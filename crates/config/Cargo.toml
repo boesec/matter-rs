@@ -18,6 +18,13 @@ role-bridge = [
 ]
 # Configuration of the MQTT adapter. Selected by the binary's `adapter-mqtt` feature.
 adapter-mqtt = ["dep:matter-rs-adapter-mqtt"]
+# The JSON schema as text and the Markdown configuration reference (`matter-rs schema`).
+# Selected by the binary's `schema` feature. Loading and validating a file does not need it: the
+# validation walks the schema generated from the config types in every build.
+schema = []
+# The binary writes JSON log lines. Without it, `[log] format = "json"` is refused by the
+# validation. Selected by the binary's `log-json` feature.
+log-json = []
 
 [dependencies]
 matter-rs-engine = { workspace = true, features = ["std"] }

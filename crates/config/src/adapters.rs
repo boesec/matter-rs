@@ -99,6 +99,7 @@ pub(crate) fn mapping_schema(kind: &str) -> Option<serde_json::Value> {
 }
 
 /// The kinds of this build whose adapters take devices, for the reference.
+#[cfg(feature = "schema")]
 #[must_use]
 pub(crate) fn kinds_with_devices() -> Vec<&'static str> {
     KINDS

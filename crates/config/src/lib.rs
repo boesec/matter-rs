@@ -6,8 +6,9 @@
 //! `adapter-*` features exist here and are forwarded to the crates they name.
 //!
 //! - [`ConfigFile`] and its section types define the file format. The JSON schema
-//!   ([`json_schema`]) and the Markdown reference ([`reference_markdown`]) are generated from
-//!   them.
+//!   ([`config_schema`]) is generated from them and drives the validation. Its text form
+//!   (`json_schema`) and the Markdown reference (`reference_markdown`) exist with the Cargo
+//!   feature `schema`.
 //! - [`load`] reads a file, checks it and returns a [`Config`] with secrets and defaults
 //!   resolved, or a [`Report`] with every error and warning, each with file, line and column.
 //!   The `[devices.<id>]` tables are checked against the mapping rules of their adapter's kind
@@ -27,6 +28,7 @@ mod diagnostic;
 mod environment;
 mod error;
 mod load;
+#[cfg(feature = "schema")]
 mod markdown;
 mod model;
 mod passcode;
@@ -45,6 +47,7 @@ pub use error::Error;
 pub use load::{Config, ConfigSource, Loaded, NodeConfig, StateConfig, load_source};
 #[cfg(feature = "role-bridge")]
 pub use load::{DeviceConfig, DeviceMapping, PartConfig};
+#[cfg(feature = "schema")]
 pub use markdown::reference_markdown;
 pub use model::{
     BridgeSection, ConfigFile, DEFAULT_PORT, DEFAULT_PRODUCT_ID, DEFAULT_VENDOR_ID, DeviceSection,
@@ -57,7 +60,9 @@ pub use passcode::{
 pub use paths::{
     CONFIG_ENV, ConfigPathSource, default_config_path, default_state_dir, resolve_config_path,
 };
-pub use schema::{config_schema, json_schema};
+pub use schema::config_schema;
+#[cfg(feature = "schema")]
+pub use schema::json_schema;
 pub use secret::{EnvSource, FileSource, SecretValue};
 pub use starter::{new_starter_config, starter_config};
 

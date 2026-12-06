@@ -17,7 +17,10 @@ use crate::load::ConfigSource;
 ///
 /// Only the MQTT adapter has rules and secrets of its own so far; a build without it keeps the
 /// adapters as they were parsed.
-#[cfg_attr(not(feature = "adapter-mqtt"), allow(unused_variables))]
+#[cfg_attr(
+    not(feature = "adapter-mqtt"),
+    allow(unused_variables, clippy::unnecessary_wraps)
+)]
 pub(super) fn resolve_adapters(
     file: &crate::model::ConfigFile,
     document: &Spanned<DeTable<'_>>,
