@@ -1,6 +1,7 @@
 # Local quality gate. Runs the same checks as the CI workflow (.github/workflows/ci.yml):
 # format check, clippy with warnings as errors, tests, the no_std tier on a bare-metal target,
-# the two feature sets of the binary, and cargo-deny.
+# the two feature sets of the binary, and cargo-deny. The minimal feature set of the binary is
+# also linted and tested here.
 #
 # Usage: ./scripts/check.ps1
 # Every step runs even if an earlier one fails; the script exits with 1 if any step failed.
@@ -33,8 +34,11 @@ $steps = @(
     # rust-toolchain.toml and needs no linker for `cargo check`.
     @{ Name = 'no_std';        Args = @('check', '-p', 'matter-rs-engine', '-p', 'matter-rs-adapter-api', '-p', 'matter-rs-bridge', '--no-default-features', '--target', 'thumbv7em-none-eabihf') },
     # A minimal build of the binary selects only its own features; the default build is the
-    # one that ships.
-    @{ Name = 'role-bridge';   Args = @('check', '-p', 'matter-rs', '--no-default-features', '--features', 'role-bridge') },
+    # one that ships. The minimal build is linted and its own tests run: the configuration, the
+    # binary's unit tests, the command line and the optional parts it leaves out (JSON logging,
+    # schema export), which must be refused clearly. The service tests need JSON logging.
+    @{ Name = 'role-bridge-clippy'; Args = @('clippy', '-p', 'matter-rs', '-p', 'matter-rs-config', '--no-default-features', '--features', 'role-bridge', '--all-targets', '--', '-D', 'warnings') },
+    @{ Name = 'role-bridge-test';   Args = @('test', '-p', 'matter-rs', '-p', 'matter-rs-config', '--no-default-features', '--features', 'role-bridge', '--lib', '--bins', '--test', 'cli', '--test', 'optional_features') },
     @{ Name = 'default-build'; Args = @('check', '-p', 'matter-rs') },
     @{ Name = 'deny';          Args = @('deny', 'check') }
 )

@@ -175,6 +175,8 @@ pub(crate) struct Build {
     pub(crate) role_bridge: bool,
     pub(crate) adapter_kinds: &'static [AdapterKind],
     pub(crate) linux: bool,
+    /// Whether the binary can write JSON log lines (feature `log-json`).
+    pub(crate) log_json: bool,
 }
 
 impl Build {
@@ -183,6 +185,7 @@ impl Build {
             role_bridge: cfg!(feature = "role-bridge"),
             adapter_kinds: adapter_kinds(),
             linux: cfg!(target_os = "linux"),
+            log_json: cfg!(feature = "log-json"),
         }
     }
 }
@@ -464,6 +467,13 @@ fn check_rules(
         );
     }
 
+    if !build.log_json && str_at(document, &["log", "format"]) == Some("json") {
+        out.error(
+            &span_of(&["log", "format"]),
+            "`log.format = \"json\"`: this build has no JSON logging (feature `log-json`)",
+        );
+    }
+
     if bool_at(document, &["log", "journald"], false) == Some(true) && !build.linux {
         out.warning(
             &span_of(&["log", "journald"]),
@@ -634,6 +644,14 @@ fn bool_at(document: &Spanned<DeTable<'_>>, path: &[&str], default: bool) -> Opt
         None => Some(default),
         Some(DeValue::Boolean(value)) => Some(*value),
         Some(_) => None,
+    }
+}
+
+/// The string at `path`, `None` when it is absent or not a string.
+fn str_at<'d>(document: &'d Spanned<DeTable<'_>>, path: &[&str]) -> Option<&'d str> {
+    match value_at(document, path).map(Spanned::get_ref) {
+        Some(DeValue::String(value)) => Some(value.as_ref()),
+        _ => None,
     }
 }
 

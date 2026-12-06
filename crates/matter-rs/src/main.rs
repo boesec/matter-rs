@@ -24,20 +24,26 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 mod logging;
+// A build without any adapter has no adapter kind to start, so the loop over the configured
+// instances can only end in the "not compiled in" error.
+#[cfg_attr(not(feature = "adapter-mqtt"), allow(clippy::never_loop))]
 mod service;
 mod signals;
 
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser, Subcommand};
 use matter_rs_config::{
-    CONFIG_ENV, Error, Loaded, SystemEnvironment, json_schema, load, new_starter_config,
-    reference_markdown, resolve_config_path,
+    CONFIG_ENV, Error, Loaded, SystemEnvironment, load, new_starter_config, resolve_config_path,
 };
 use matter_rs_engine::{NodeIdentity, ProductId, VendorId};
 use matter_rs_engine_rsmatter::pairing_info_for;
 
 /// Exit code of a command that failed.
 const EXIT_FAILURE: u8 = 1;
+
+/// Exit code of wrong usage, also of a command this build does not contain.
+#[cfg(not(feature = "schema"))]
+const EXIT_USAGE: u8 = 2;
 
 /// The long help of `run`: what stops it, where its log goes and its exit codes.
 const RUN_ABOUT: &str = "Run the node from the configuration file until it is stopped.
@@ -100,7 +106,7 @@ enum Command {
     Run,
     /// List the features compiled into this binary, one per line.
     Features,
-    /// Print the JSON schema of the configuration file.
+    /// Print the JSON schema of the configuration file (Cargo feature `schema`).
     Schema {
         /// Print the configuration reference as Markdown instead.
         #[arg(long)]
@@ -144,15 +150,31 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Command::Schema { markdown } => {
-            if markdown {
-                print!("{}", reference_markdown());
-            } else {
-                print!("{}", json_schema());
-            }
-            ExitCode::SUCCESS
-        }
+        Command::Schema { markdown } => schema(markdown),
     }
+}
+
+/// Prints the JSON schema or the Markdown reference of the configuration file.
+#[cfg(feature = "schema")]
+fn schema(markdown: bool) -> ExitCode {
+    if markdown {
+        print!("{}", matter_rs_config::reference_markdown());
+    } else {
+        print!("{}", matter_rs_config::json_schema());
+    }
+    ExitCode::SUCCESS
+}
+
+/// A build without the schema export keeps the subcommand, so that it answers with the reason
+/// instead of as an unknown command.
+#[cfg(not(feature = "schema"))]
+fn schema(_markdown: bool) -> ExitCode {
+    eprintln!(
+        "error: this build has no schema export (feature `schema`); the JSON schema and the \
+         configuration reference are published with the source as doc/config.schema.json and \
+         doc/config.md"
+    );
+    ExitCode::from(EXIT_USAGE)
 }
 
 /// Names of the features compiled into this binary, in a fixed order.
@@ -166,6 +188,12 @@ fn enabled_features() -> Vec<&'static str> {
     }
     if cfg!(feature = "journald") {
         features.push("journald");
+    }
+    if cfg!(feature = "log-json") {
+        features.push("log-json");
+    }
+    if cfg!(feature = "schema") {
+        features.push("schema");
     }
     features
 }
@@ -374,6 +402,8 @@ mod tests {
             cfg!(feature = "adapter-mqtt")
         );
         assert_eq!(features.contains(&"journald"), cfg!(feature = "journald"));
+        assert_eq!(features.contains(&"log-json"), cfg!(feature = "log-json"));
+        assert_eq!(features.contains(&"schema"), cfg!(feature = "schema"));
     }
 
     #[test]

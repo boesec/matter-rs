@@ -28,6 +28,7 @@ fn build() -> Build {
         role_bridge: true,
         adapter_kinds: adapter_kinds(),
         linux: true,
+        log_json: true,
     }
 }
 
@@ -630,6 +631,36 @@ items.temperature.factor = 100
             "{errors:#?}"
         );
     }
+}
+
+#[test]
+fn json_log_format_without_the_feature_is_refused() {
+    let build = Build {
+        log_json: false,
+        ..build()
+    };
+    let text = format!(
+        "{MINIMAL}[log]
+format = \"json\"
+"
+    );
+    let errors = errors_with(&text, &environment(), &build);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert_eq!(errors[0].location, at(5, 10));
+    assert!(
+        errors[0]
+            .message
+            .contains("this build has no JSON logging (feature `log-json`)"),
+        "{}",
+        errors[0]
+    );
+    // Text logging needs no feature.
+    let text = format!(
+        "{MINIMAL}[log]
+format = \"text\"
+"
+    );
+    load_with_build(&source(&text), &environment(), &build).unwrap();
 }
 
 #[test]

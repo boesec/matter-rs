@@ -2,7 +2,10 @@
 //!
 //! The documents describe a build with every role and adapter, so the tests only run when those
 //! features are on (as in a workspace build). With the environment variable `MATTER_RS_BLESS`
-//! set, the tests rewrite the documents instead of comparing them.
+//! set, the tests rewrite the documents instead of comparing them. The text forms of the schema
+//! and the reference exist with the feature `schema` only.
+
+#![cfg(feature = "schema")]
 
 use std::fs;
 use std::path::{Path, PathBuf};

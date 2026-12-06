@@ -27,6 +27,7 @@ pub(crate) fn schema_of<T: schemars::JsonSchema>() -> Value {
 }
 
 /// The JSON schema as pretty-printed text with a final newline, as committed to the repository.
+#[cfg(feature = "schema")]
 #[must_use]
 pub fn json_schema() -> String {
     let mut text =

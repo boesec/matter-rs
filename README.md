@@ -197,9 +197,10 @@ cargo install --locked cargo-deny   # once
 
 The binary is measured against budgets so that it keeps fitting small Linux boards. Two build
 profiles of the binary are measured: `minimal-bridge` (`--no-default-features --features
-role-bridge`, no MQTT adapter, no journald) and `full-bridge` (the default features); a
-`controller` profile follows with the controller role. `cargo xtask footprint` builds them with
-the Cargo profile `release-small` (stripped, fat LTO, one codegen unit), measures the binary
+role-bridge`: no MQTT adapter, no journald, no JSON logging, no schema export; under 4 MB on
+armv7 and aarch64) and `full-bridge` (the default features); a `controller` profile follows with
+the controller role. `cargo xtask footprint` builds them with the Cargo profile `release-small`
+(optimised for size, stripped, fat LTO, one codegen unit), measures the binary
 size, the idle memory of `matter-rs run`, and the memory and heap peak of the engine example
 with 20 bridged devices, and compares the numbers with the budgets in
 [`footprint.toml`](footprint.toml); `--cross` adds the binary sizes for

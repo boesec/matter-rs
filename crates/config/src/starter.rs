@@ -51,6 +51,7 @@ mod tests {
     use super::{TEMPLATE, starter_config};
 
     /// The marker line after which the commented example follows.
+    #[cfg(all(feature = "role-bridge", feature = "adapter-mqtt"))]
     const EXAMPLE_MARKER: &str = "remove the leading `# `";
 
     #[test]

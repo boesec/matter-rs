@@ -3,7 +3,9 @@
 //! The `[log]` section decides the output and the level:
 //!
 //! - `format = "text"` writes human-readable lines to standard error, coloured only when standard
-//!   error is a terminal; `format = "json"` writes one JSON object per line instead.
+//!   error is a terminal; `format = "json"` writes one JSON object per line instead (Cargo
+//!   feature `log-json`; a build without it refuses the format, the configuration validation
+//!   first, naming the feature).
 //! - `journald = true` writes to the systemd journal (Linux, Cargo feature `journald`); on other
 //!   platforms the configuration ignores the key with a warning and the output stays on standard
 //!   error.
@@ -107,7 +109,7 @@ type Filtered = Layered<EnvFilter, Registry>;
 ///
 /// # Errors
 ///
-/// A message when the journal cannot be reached.
+/// A message when the journal cannot be reached, or JSON is asked for in a build without it.
 pub(crate) fn dispatch<W>(
     output: Output,
     filter: EnvFilter,
@@ -122,15 +124,32 @@ where
             .with_writer(writer)
             .with_ansi(ansi)
             .boxed(),
-        Output::Json => tracing_subscriber::fmt::layer()
-            .json()
-            .with_writer(writer)
-            .with_ansi(false)
-            .boxed(),
+        Output::Json => json_layer(writer)?,
         Output::Journald => journald_layer()?,
     };
     Ok(Dispatch::new(
         tracing_subscriber::registry().with(filter).with(layer),
+    ))
+}
+
+#[cfg(feature = "log-json")]
+#[allow(clippy::unnecessary_wraps)] // The same signature as the build without JSON.
+fn json_layer<W>(writer: W) -> Result<Box<dyn Layer<Filtered> + Send + Sync>, String>
+where
+    W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
+{
+    Ok(tracing_subscriber::fmt::layer()
+        .json()
+        .with_writer(writer)
+        .with_ansi(false)
+        .boxed())
+}
+
+/// The validation refuses `format = "json"` in this build already; this is the second line.
+#[cfg(not(feature = "log-json"))]
+fn json_layer<W>(_writer: W) -> Result<Box<dyn Layer<Filtered> + Send + Sync>, String> {
+    Err(String::from(
+        "this build has no JSON logging (feature `log-json`)",
     ))
 }
 
@@ -292,6 +311,7 @@ mod tests {
         assert!(invalid.contains("RUST_LOG"), "{invalid}");
     }
 
+    #[cfg(feature = "log-json")]
     #[test]
     fn log_records_keep_their_target_and_level() {
         let text = capture(Output::Json, "debug", || {
@@ -318,6 +338,17 @@ mod tests {
         assert_eq!(debug["target"], "rs_matter::mdns");
         assert_eq!(find("from the binary")["level"], "WARN");
         assert!(!text.contains("filtered out"), "{text}");
+    }
+
+    #[cfg(not(feature = "log-json"))]
+    #[test]
+    fn json_output_needs_the_feature() {
+        let filter = filter(LogLevel::Info, None).unwrap();
+        let refused = dispatch(Output::Json, filter, io::sink, false).expect_err("not built in");
+        assert_eq!(
+            refused,
+            "this build has no JSON logging (feature `log-json`)"
+        );
     }
 
     #[test]
