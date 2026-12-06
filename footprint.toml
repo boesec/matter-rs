@@ -14,7 +14,7 @@ cross_targets = ["aarch64-unknown-linux-musl", "armv7-unknown-linux-musleabihf"]
 
 [[profile]]
 name = "minimal-bridge"
-description = "Bridge role only: no MQTT adapter, no journald (--no-default-features --features role-bridge)"
+description = "Bridge role only: no MQTT adapter, journald, JSON logging or schema export (--no-default-features --features role-bridge)"
 default_features = false
 features = ["role-bridge"]
 
@@ -33,7 +33,7 @@ max_binary_bytes = 4_699_136
 
 [[profile]]
 name = "full-bridge"
-description = "The default features: bridge role, MQTT adapter, journald"
+description = "The default features: bridge role, MQTT adapter, journald, JSON logging, schema export"
 default_features = true
 features = []
 

@@ -216,12 +216,12 @@ only its own features.
 
 **Build profiles.** Named feature sets of the binary, listed with their budgets in
 `footprint.toml` and measured by `cargo xtask footprint` with the Cargo profile `release-small`
-(the `release` profile plus `strip`, fat LTO and one codegen unit; `panic` stays `unwind`, because
-the adapter supervisor catches the panics of an adapter task):
+(the `release` profile plus `opt-level = "z"`, `strip`, fat LTO and one codegen unit; `panic`
+stays `unwind`, because the adapter supervisor catches the panics of an adapter task):
 
 | Profile | Features | Status |
 |---|---|---|
-| `minimal-bridge` | `--no-default-features --features role-bridge` | measured |
+| `minimal-bridge` | `--no-default-features --features role-bridge` (no MQTT adapter, journald, JSON logging or schema export) | measured; budget under 4 000 000 bytes on armv7 and aarch64 |
 | `full-bridge` | the defaults | measured |
 | `controller` | `role-controller` | planned (release 2) |
 
