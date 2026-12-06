@@ -33,8 +33,13 @@ log-json = ["tracing-subscriber/json", "matter-rs-config/log-json"]
 # Without it the subcommand exits with code 2 and names this feature; loading and validating a
 # configuration work the same in every build.
 schema = ["matter-rs-config/schema"]
-# Optional parts by their name (`mgmt-api`, `ui`) and cluster groups (`clusters-<group>`) are
-# added with the crates and groups they select; the scheme is described in ARCHITECTURE.md.
+# The local management API (`[management]`): status, devices, pairing information and the
+# configuration file over HTTP. Off by default: it brings an HTTP stack (axum, hyper) that the
+# default and the minimal build do not contain. Without it the validation refuses a
+# `[management]` section, naming this feature.
+mgmt-api = ["dep:matter-rs-mgmt-api", "matter-rs-config/mgmt-api"]
+# Further optional parts by their name (`ui`) and cluster groups (`clusters-<group>`) are added
+# with the crates and groups they select; the scheme is described in ARCHITECTURE.md.
 
 [dependencies]
 matter-rs-engine = { workspace = true, features = ["std"] }
@@ -43,6 +48,7 @@ matter-rs-bridge = { workspace = true, features = ["std"], optional = true }
 matter-rs-adapter-api = { workspace = true, features = ["std"] }
 matter-rs-adapter-mqtt = { workspace = true, optional = true }
 matter-rs-config = { workspace = true }
+matter-rs-mgmt-api = { workspace = true, optional = true }
 clap = { workspace = true }
 getrandom = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "macros", "sync", "time"] }
