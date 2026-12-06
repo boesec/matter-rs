@@ -406,7 +406,13 @@ fn run_refuses_an_unusable_device_mapping() {
 
 #[test]
 fn log_never_contains_secrets() {
-    for format in ["text", "json"] {
+    // The JSON half needs the `log-json` feature; the text half always runs.
+    let formats = [
+        "text",
+        #[cfg(feature = "log-json")]
+        "json",
+    ];
+    for format in formats {
         let directory = scratch(&format!("secrets-{format}"));
         let port = if format == "text" { 45_614 } else { 45_615 };
         let config = write_config(&directory, port, format, "debug");
@@ -435,6 +441,8 @@ fn log_never_contains_secrets() {
     }
 }
 
+// Reads the log as JSON lines, which only a build with `log-json` can write.
+#[cfg(feature = "log-json")]
 #[test]
 fn engine_logs_flow_through_tracing() {
     let directory = scratch("engine-logs");
