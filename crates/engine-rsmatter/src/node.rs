@@ -22,9 +22,9 @@ use std::time::Duration;
 use async_io::Async;
 use embassy_time::Timer;
 use matter_rs_engine::{
-    Attestation, AttributeValue, CommissioningState, EndpointId, Error, Event, FabricIndex,
-    FabricInfo, NetworkConfig, NodeIdentity, NodeRole, StopReason, Storage, Value, VendorId,
-    Window, bridged_device,
+    Attestation, AttributeValue, CommissioningState, EndpointId, Error, FabricIndex, FabricInfo,
+    NetworkConfig, NodeIdentity, NodeRole, StopReason, Storage, Value, VendorId, Window,
+    bridged_device,
 };
 use rs_matter::Matter;
 use rs_matter::crypto::{Crypto, default_crypto};
@@ -47,6 +47,7 @@ use rs_matter::utils::futures::{Coalesce, Either, select, select4};
 use rs_matter::utils::storage::pooled::ByteBuffers;
 
 use crate::attestation::NodeAttestation;
+use crate::changes::{ChangeWatch, Snapshot};
 use crate::channel::{Reply, Request, Shared};
 use crate::error::facade_error;
 use crate::handler::{DynamicHandler, TableMetadata};
@@ -55,10 +56,6 @@ use crate::pairing;
 use crate::store::{FacadeKvStore, KeyIndex};
 use crate::table::{Changed, DESCRIPTOR, PARTS_LIST, Table};
 use crate::tlv::write_event_fields;
-
-/// How often the service loop compares the commissioning state and the fabric table with the
-/// last snapshot to report changes as events.
-const POLL_INTERVAL: embassy_time::Duration = embassy_time::Duration::from_millis(250);
 
 /// How long the interaction model keeps running after the shut-down event, so that subscribers
 /// receive it and deferred persistence can flush.
@@ -255,11 +252,13 @@ fn run_node(
     ));
     let mut respond = pin!(responder.run::<4, 4>());
     let mut im_job = pin!(im.run());
+    let changes = ChangeWatch::new(shared, || snapshot(&matter));
     let mut service = pin!(service_loop(
-        shared, &im, &matter, &kv, &table, &index, &identity, stop_reply
+        shared, &im, &matter, &kv, &table, &index, &identity, &changes, stop_reply
     ));
     let jobs = select4(&mut transport, &mut mdns_job, &mut respond, &mut im_job).coalesce();
-    let result = block_on(select(jobs, &mut service));
+    // Whatever a job or a request changes is reported by the poll that changed it.
+    let result = block_on(changes.after_every_poll(select(jobs, &mut service)));
 
     match result {
         Either::Second(Ok(())) => Ok(()),
@@ -288,13 +287,7 @@ fn apply_node_label(matter: &Matter<'_>, label: &str) {
     });
 }
 
-/// What the product sees of the node's commissioning and fabrics, for change detection.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Snapshot {
-    state: CommissioningState,
-    fabrics: BTreeMap<u8, FabricInfo>,
-}
-
+/// What the node shows of its commissioning and fabrics right now.
 fn snapshot(matter: &Matter<'_>) -> Snapshot {
     let window = match matter.comm_window_state() {
         CommWindowState::Closed => None,
@@ -341,34 +334,10 @@ fn snapshot(matter: &Matter<'_>) -> Snapshot {
     }
 }
 
-/// Reports the differences between two snapshots as events.
-fn report_changes(shared: &Shared, before: &Snapshot, after: &Snapshot) {
-    for (index, info) in &after.fabrics {
-        if !before.fabrics.contains_key(index) {
-            log::info!("fabric {index} added");
-            shared.push_event(Event::FabricAdded(info.clone()));
-        }
-    }
-    for index in before.fabrics.keys() {
-        if !after.fabrics.contains_key(index) {
-            log::info!("fabric {index} removed");
-            shared.push_event(Event::FabricRemoved(FabricIndex::new(*index)));
-        }
-    }
-    if before.state != after.state {
-        log::info!(
-            "commissioning state: commissioned {}, window {:?}",
-            after.state.commissioned,
-            after.state.window
-        );
-        shared.push_event(Event::CommissioningChanged(after.state));
-    }
-}
-
-/// Drains the product's requests and watches the node for changes, next to rs-matter's jobs.
-/// Returns when the product stops the node.
+/// Drains the product's requests, next to rs-matter's jobs, and reports what each request
+/// changed before the next one is handled. Returns when the product stops the node.
 #[allow(clippy::too_many_arguments)]
-async fn service_loop<C, B, T, K, const NS: usize, const NE: usize>(
+async fn service_loop<C, B, T, K, O, const NS: usize, const NE: usize>(
     shared: &Arc<Shared>,
     im: &InteractionModel<'_, C, B, T, K, (), NS, NE>,
     matter: &Matter<'_>,
@@ -376,6 +345,7 @@ async fn service_loop<C, B, T, K, const NS: usize, const NE: usize>(
     table: &Rc<RefCell<Table>>,
     index: &KeyIndex,
     identity: &NodeIdentity,
+    changes: &ChangeWatch<'_, O>,
     stop_reply: &mut Option<Reply<Result<(), Error>>>,
 ) -> Result<(), rs_matter::error::Error>
 where
@@ -383,31 +353,23 @@ where
     B: ByteBuffers,
     T: DataModel,
     K: KvBlobStoreAccess + Copy,
+    O: Fn() -> Snapshot,
 {
-    let mut last = snapshot(matter);
     loop {
-        let request = match select(shared.next_request(), Timer::after(POLL_INTERVAL)).await {
-            Either::First(request) => Some(request),
-            Either::Second(()) => None,
-        };
-        if let Some(request) = request {
-            match request {
-                Request::Stop(reply) => {
-                    if let Err(error) = im.emit_shut_down() {
-                        log::debug!("shut-down event not emitted: {error:?}");
-                    }
-                    Timer::after(SHUTDOWN_GRACE).await;
-                    *stop_reply = Some(reply);
-                    return Ok(());
+        match shared.next_request().await {
+            Request::Stop(reply) => {
+                if let Err(error) = im.emit_shut_down() {
+                    log::debug!("shut-down event not emitted: {error:?}");
                 }
-                other => {
-                    handle_request(other, shared, im, matter, kv, table, index, identity).await;
-                }
+                Timer::after(SHUTDOWN_GRACE).await;
+                *stop_reply = Some(reply);
+                return Ok(());
+            }
+            other => {
+                handle_request(other, shared, im, matter, kv, table, index, identity).await;
             }
         }
-        let now = snapshot(matter);
-        report_changes(shared, &last, &now);
-        last = now;
+        changes.report();
     }
 }
 

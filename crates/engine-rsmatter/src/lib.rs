@@ -23,9 +23,13 @@
 //!   table the engine thread waits on.
 //!
 //! The engine thread runs a service loop next to rs-matter's jobs (transport, mDNS, exchange
-//! responders, interaction model) that drains the requests and, four times a second, compares
-//! the commissioning window and the fabric table with its last snapshot to report changes as
-//! [`Event::CommissioningChanged`], [`Event::FabricAdded`] and [`Event::FabricRemoved`].
+//! responders, interaction model) that drains the requests. After every poll of these futures
+//! the thread compares the commissioning window and the fabric table with its last snapshot and
+//! reports changes as [`Event::CommissioningChanged`], [`Event::FabricAdded`] and
+//! [`Event::FabricRemoved`]: a change is reported by the poll that made it, so the event is
+//! queued, and the new state readable, before the thread sleeps again. rs-matter has no
+//! notification to wait on for these; comparing on a timer instead would report a completed
+//! commissioning up to a timer period after the commissioner has its answer.
 //! [`Running::stop`] emits the shut-down event, keeps the interaction model running for half a
 //! second so that subscribers receive it and deferred persistence can flush, then ends the
 //! thread; [`Event::Stopped`] is the last event.
@@ -354,6 +358,7 @@ use embassy_time as _;
 use embassy_time_queue_utils as _;
 
 mod attestation;
+mod changes;
 mod channel;
 #[cfg(test)]
 mod contract_on_rsmatter;
