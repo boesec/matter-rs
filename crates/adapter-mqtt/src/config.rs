@@ -547,6 +547,33 @@ mod tests {
     }
 
     #[test]
+    fn plain_urls_pass_the_checks() {
+        for url in [
+            "mqtt://broker.local",
+            "tcp://broker.local:1884",
+            "MQTT://10.0.0.5",
+            "mqtt://me:secret@[fd00::1]:1883/",
+        ] {
+            let config = config(&format!("url = \"{url}\"\n"));
+            assert!(config.check().is_empty(), "{url}: {:?}", config.check());
+        }
+    }
+
+    #[test]
+    fn tls_is_refused_by_a_build_without_tls() {
+        for url in ["mqtts://broker.local", "ssl://broker.local:8883"] {
+            let issues = config(&format!("url = \"{url}\"\n")).check();
+            assert_eq!(issues.len(), 1, "{url}: {issues:?}");
+            assert_eq!(issues[0].key, "url");
+            assert!(issues[0].message.contains("TLS"), "{issues:?}");
+        }
+        let issues = config("url = \"mqtt://b\"\ntls_ca = \"/etc/ca.pem\"\n").check();
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert_eq!(issues[0].key, "tls_ca");
+        assert!(issues[0].message.contains("TLS"), "{issues:?}");
+    }
+
+    #[test]
     fn urls_parse_with_defaults_credentials_and_ipv6() {
         let url = BrokerUrl::parse("mqtt://broker.local").unwrap();
         assert_eq!(
