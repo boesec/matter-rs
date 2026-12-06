@@ -76,6 +76,10 @@ jobs:
         run: rustup toolchain install
       - name: cargo check (bridge role only)
         run: cargo check -p matter-rs --no-default-features --features role-bridge
+      - name: cargo clippy (minimal build)
+        run: cargo clippy -p matter-rs -p matter-rs-config --no-default-features --features role-bridge --all-targets -- -D warnings
+      - name: cargo test (minimal build)
+        run: cargo test -p matter-rs -p matter-rs-config --no-default-features --features role-bridge
       - name: cargo check (default features)
         run: cargo check -p matter-rs
 

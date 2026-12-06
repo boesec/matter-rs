@@ -262,6 +262,9 @@ pub(crate) fn start_adapters(adapters: &Adapters, config: &Config) -> Result<(),
             vendor_id: config.node.vendor_id,
             product_id: config.node.product_id,
         });
+    // A build without any adapter has no adapter kind to start, so the loop over the configured
+    // instances can only end in the "not compiled in" error.
+    #[cfg_attr(not(feature = "adapter-mqtt"), allow(clippy::never_loop))]
     for (id, instance) in &config.adapters {
         let adapter_id = AdapterId::new(instance_kind(instance), id.clone());
         match instance {

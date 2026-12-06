@@ -27,9 +27,6 @@ use std::process::ExitCode;
 mod logging;
 #[cfg(all(feature = "mgmt-api", feature = "role-bridge"))]
 mod management;
-// A build without any adapter has no adapter kind to start, so the loop over the configured
-// instances can only end in the "not compiled in" error.
-#[cfg_attr(not(feature = "adapter-mqtt"), allow(clippy::never_loop))]
 mod service;
 mod signals;
 

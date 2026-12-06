@@ -36,9 +36,9 @@ $steps = @(
     # A minimal build of the binary selects only its own features; the default build is the
     # one that ships. The minimal build is linted and its own tests run: the configuration, the
     # binary's unit tests, the command line and the optional parts it leaves out (JSON logging,
-    # schema export), which must be refused clearly. The service tests need JSON logging.
+    # schema export), which must be refused clearly. Tests that need an optional feature are gated on it.
     @{ Name = 'role-bridge-clippy'; Args = @('clippy', '-p', 'matter-rs', '-p', 'matter-rs-config', '--no-default-features', '--features', 'role-bridge', '--all-targets', '--', '-D', 'warnings') },
-    @{ Name = 'role-bridge-test';   Args = @('test', '-p', 'matter-rs', '-p', 'matter-rs-config', '--no-default-features', '--features', 'role-bridge', '--lib', '--bins', '--test', 'cli', '--test', 'optional_features') },
+    @{ Name = 'role-bridge-test';   Args = @('test', '-p', 'matter-rs', '-p', 'matter-rs-config', '--no-default-features', '--features', 'role-bridge') },
     @{ Name = 'default-build'; Args = @('check', '-p', 'matter-rs') },
     @{ Name = 'deny';          Args = @('deny', 'check') }
 )

@@ -45,11 +45,11 @@ run no_std check -p matter-rs-engine -p matter-rs-adapter-api -p matter-rs-bridg
 # A minimal build of the binary selects only its own features; the default build is the one
 # that ships. The minimal build is linted and its own tests run: the configuration, the binary's
 # unit tests, the command line and the optional parts it leaves out (JSON logging, schema
-# export), which must be refused clearly. The service tests need JSON logging.
+# export), which must be refused clearly. Tests that need an optional feature are gated on it.
 run role-bridge-clippy clippy -p matter-rs -p matter-rs-config --no-default-features \
     --features role-bridge --all-targets -- -D warnings
 run role-bridge-test test -p matter-rs -p matter-rs-config --no-default-features \
-    --features role-bridge --lib --bins --test cli --test optional_features
+    --features role-bridge
 run default-build check -p matter-rs
 run deny deny check
 
