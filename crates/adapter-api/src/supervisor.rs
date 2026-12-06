@@ -7,6 +7,12 @@
 //! the bridge's events: commands are routed to the adapter that owns the device, everything else
 //! (commissioning, fabrics, the stop) is published on [`Supervisor::events`].
 //!
+//! The supervisor also keeps the adapters informed about the node: every context offers the
+//! node's identity (set by the host with [`Supervisor::set_node_identity`]) and its
+//! commissioning state, which the supervisor reads from the bridge when the run starts and again
+//! after every commissioning or fabric event; and every context of an instance offers the device
+//! definitions the instance was added with ([`Supervisor::add_with_devices`]).
+//!
 //! This is the one library crate on the product side that spawns tasks; the contract itself
 //! stays runtime-neutral.
 
@@ -23,15 +29,17 @@ use std::vec::Vec;
 
 use matter_rs_bridge::{Bridge, BridgeEvent, CommandEvent, DeviceCommand, Timer};
 use matter_rs_engine::{BoxFuture, Status};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep, timeout};
 
 use crate::adapter::Adapter;
-use crate::context::{AdapterContext, Ownership, Push, RunState};
+use crate::context::{AdapterContext, Devices, Ownership, Placement, Push, RunState};
+use crate::definition::DeviceDefinition;
 use crate::error::Error;
 use crate::health::Health;
 use crate::id::AdapterId;
+use crate::node::{NodeCell, NodeIdentity, NodeInfo, NodeState};
 
 /// How the supervisor restarts, stops and buffers. Start from [`Default`] and override what
 /// differs.
@@ -87,12 +95,16 @@ struct Inner {
     events_tx: mpsc::Sender<BridgeEvent>,
     events_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<BridgeEvent>>>,
     running: AtomicBool,
+    node: Arc<NodeCell>,
+    /// Raised by the event pump when the node's commissioning state may have changed.
+    node_changed: Notify,
 }
 
 struct Slot {
     index: usize,
     id: AdapterId,
     factory: Factory,
+    definitions: Arc<[DeviceDefinition]>,
     state: Mutex<SlotState>,
 }
 
@@ -165,6 +177,8 @@ impl Supervisor {
                 events_tx,
                 events_rx: Arc::new(tokio::sync::Mutex::new(events_rx)),
                 running: AtomicBool::new(false),
+                node: NodeCell::new(),
+                node_changed: Notify::new(),
             }),
         }
     }
@@ -175,15 +189,36 @@ impl Supervisor {
         &self.inner.bridge
     }
 
-    /// Adds an adapter instance. `factory` builds it before every start, so that a restart
-    /// begins from a fresh instance; for an adapter crate that is a call of its
+    /// Adds an adapter instance without device definitions; see
+    /// [`add_with_devices`](Self::add_with_devices).
+    ///
+    /// # Errors
+    ///
+    /// As [`add_with_devices`](Self::add_with_devices).
+    pub fn add<F>(&self, id: AdapterId, factory: F) -> Result<(), Error>
+    where
+        F: Fn() -> Result<Box<dyn Adapter>, Error> + Send + Sync + 'static,
+    {
+        self.add_with_devices(id, Vec::new(), factory)
+    }
+
+    /// Adds an adapter instance with the devices the configuration defines for it. `factory`
+    /// builds the instance before every start, so that a restart begins from a fresh instance;
+    /// for an adapter crate that is a call of its
     /// [`AdapterFactory::build`](crate::AdapterFactory::build) with the instance's config.
+    /// Every run gets the same `definitions` through
+    /// [`DeviceRegistrar::definitions`](crate::DeviceRegistrar::definitions).
     ///
     /// # Errors
     ///
     /// [`Error::Config`] when an adapter with this id is added already; [`Error::Internal`]
     /// when the supervisor runs already.
-    pub fn add<F>(&self, id: AdapterId, factory: F) -> Result<(), Error>
+    pub fn add_with_devices<F>(
+        &self,
+        id: AdapterId,
+        definitions: Vec<DeviceDefinition>,
+        factory: F,
+    ) -> Result<(), Error>
     where
         F: Fn() -> Result<Box<dyn Adapter>, Error> + Send + Sync + 'static,
     {
@@ -203,9 +238,22 @@ impl Supervisor {
             index,
             id,
             factory: Box::new(factory),
+            definitions: Arc::from(definitions),
             state: Mutex::new(SlotState::Idle),
         }));
         Ok(())
+    }
+
+    /// Sets the identity the node announces; every adapter context reports it through
+    /// [`NodeInfo::identity`].
+    pub fn set_node_identity(&self, identity: NodeIdentity) {
+        self.inner.node.set_identity(identity);
+    }
+
+    /// The node as the adapters see it: its identity and its commissioning state.
+    #[must_use]
+    pub fn node(&self) -> NodeInfo {
+        NodeInfo::new(Arc::clone(&self.inner.node))
     }
 
     /// The node's events that are not commands: commissioning changes, fabrics, the stop.
@@ -250,6 +298,9 @@ impl Supervisor {
             return Err(Error::Internal(String::from("the supervisor runs already")));
         }
         let inner = &self.inner;
+        // The adapters start with the node's state known.
+        inner.refresh_node_state().await;
+        let _node_feed = AbortOnDrop(tokio::spawn(feed_node_state(Arc::clone(inner))));
         let slots: Vec<Arc<Slot>> = lock(&inner.slots).clone();
         let mut adapters = JoinSet::new();
         for slot in slots {
@@ -310,6 +361,23 @@ impl Inner {
     fn publish(&self, event: BridgeEvent) {
         if let Err(mpsc::error::TrySendError::Full(event)) = self.events_tx.try_send(event) {
             log::warn!("node event dropped, nobody reads the event stream: {event:?}");
+        }
+    }
+
+    /// Reads the node's commissioning state and fabrics from the bridge and passes them to the
+    /// adapters. A failed read leaves the last state standing.
+    async fn refresh_node_state(&self) {
+        let (commissioning, fabrics) =
+            tokio::join!(self.bridge.commissioning_state(), self.bridge.fabrics());
+        match (commissioning, fabrics) {
+            (Ok(state), Ok(fabrics)) => self.node.set_state(Some(NodeState {
+                commissioned: state.commissioned,
+                window_open: state.window.is_some(),
+                fabric_count: u32::try_from(fabrics.len()).unwrap_or(u32::MAX),
+            })),
+            (Err(error), _) | (_, Err(error)) => {
+                log::warn!("node state unknown: {error}");
+            }
         }
     }
 
@@ -375,12 +443,29 @@ fn backoff_delay(attempt: u32, initial: Duration, max: Duration) -> Duration {
     initial.saturating_mul(factor).min(max)
 }
 
+/// Refreshes the node's state whenever the event pump says it may have changed. A task of its
+/// own, so that reading the bridge never holds up the routing of commands.
+async fn feed_node_state(inner: Arc<Inner>) {
+    loop {
+        inner.node_changed.notified().await;
+        inner.refresh_node_state().await;
+    }
+}
+
 /// Pumps the bridge's events until the bridge stops.
 async fn pump(inner: Arc<Inner>) {
     loop {
         match inner.bridge.next_event().await {
             Ok(BridgeEvent::Command(command)) => inner.route(command).await,
             Ok(event) => {
+                if matches!(
+                    event,
+                    BridgeEvent::CommissioningChanged(_)
+                        | BridgeEvent::FabricAdded(_)
+                        | BridgeEvent::FabricRemoved(_)
+                ) {
+                    inner.node_changed.notify_one();
+                }
                 let stopped = matches!(event, BridgeEvent::Stopped(_));
                 inner.publish(event);
                 if stopped {
@@ -452,9 +537,15 @@ async fn supervise(inner: Arc<Inner>, slot: Arc<Slot>) {
         let ctx = AdapterContext::new(
             slot.id.clone(),
             Arc::clone(&run),
-            Arc::clone(&inner.bridge),
-            Arc::clone(&inner.ownership),
-            slot.index,
+            Placement {
+                node: Arc::clone(&inner.node),
+                devices: Devices {
+                    bridge: Arc::clone(&inner.bridge),
+                    ownership: Arc::clone(&inner.ownership),
+                    slot: slot.index,
+                    definitions: Arc::clone(&slot.definitions),
+                },
+            },
         );
         slot.set_state(SlotState::Running(Arc::clone(&run)));
         let started = Instant::now();

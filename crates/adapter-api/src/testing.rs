@@ -4,11 +4,14 @@
 //! (as many as the supervisor restarts), tells the running instance what to do (add a device,
 //! set a value, report health, fail, panic, hang, stop) and receives the commands the instance
 //! was given. Every action is executed by the adapter's own task, so a test that gets an answer
-//! has proven that the task is alive and unblocked.
+//! has proven that the task is alive and unblocked. The instance also follows the node's state
+//! through its context ([`MockControl::wait_node_state`]) and, on request, checks the settings
+//! of its device definitions at start ([`MockControl::require_settings`]).
 //!
 //! This is how the supervisor is tested, and how adapter wiring (a config kind, a service) can be
 //! tested before a real adapter exists.
 
+use std::any::Any;
 use std::boxed::Box;
 use std::collections::VecDeque;
 use std::string::String;
@@ -22,8 +25,10 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::adapter::Adapter;
 use crate::context::AdapterContext;
+use crate::definition::DeviceDefinition;
 use crate::error::Error;
 use crate::health::Health;
+use crate::node::NodeState;
 
 /// The test's handle on a mock adapter; see the [module](self) documentation.
 #[derive(Clone)]
@@ -57,7 +62,13 @@ struct Shared {
     commands_tx: mpsc::UnboundedSender<CommandEvent>,
     commands_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<CommandEvent>>,
     context: Mutex<Option<AdapterContext>>,
+    /// The node state the running instance saw last through its context.
+    node_state: watch::Sender<Option<NodeState>>,
+    settings_check: Mutex<Option<SettingsCheck>>,
 }
+
+/// Checks the settings of one device definition at the start of a run.
+type SettingsCheck = Box<dyn Fn(&DeviceDefinition) -> Result<(), Error> + Send + Sync>;
 
 enum Action {
     AddDevice {
@@ -103,6 +114,7 @@ impl MockControl {
     pub fn new() -> Self {
         let (commands_tx, commands_rx) = mpsc::unbounded_channel();
         let (status, _) = watch::channel(MockStatus::default());
+        let (node_state, _) = watch::channel(None);
         Self {
             shared: Arc::new(Shared {
                 actions: Mutex::new(VecDeque::new()),
@@ -111,6 +123,8 @@ impl MockControl {
                 commands_tx,
                 commands_rx: tokio::sync::Mutex::new(commands_rx),
                 context: Mutex::new(None),
+                node_state,
+                settings_check: Mutex::new(None),
             }),
         }
     }
@@ -158,6 +172,32 @@ impl MockControl {
     /// Waits until `ended` runs have ended.
     pub async fn wait_for_ended(&self, ended: usize) {
         self.wait_for(|status| status.ended >= ended).await;
+    }
+
+    /// Makes every later run check, before anything else, that each of its device definitions
+    /// carries settings of type `T`; a run whose check fails returns the error of
+    /// [`DeviceSettings::require`](crate::DeviceSettings::require), a configuration error.
+    pub fn require_settings<T: Any>(&self) {
+        *lock(&self.shared.settings_check) = Some(Box::new(|definition| {
+            definition
+                .settings
+                .require::<T>(&definition.key)
+                .map(|_| ())
+        }));
+    }
+
+    /// Waits until the node state the running instance saw through its context satisfies
+    /// `condition`, and returns it.
+    pub async fn wait_node_state(
+        &self,
+        mut condition: impl FnMut(&Option<NodeState>) -> bool,
+    ) -> Option<NodeState> {
+        let mut receiver = self.shared.node_state.subscribe();
+        match receiver.wait_for(|state| condition(state)).await {
+            Ok(state) => *state,
+            // The control holds the sender, so the channel never closes.
+            Err(_) => *self.shared.node_state.borrow(),
+        }
     }
 
     /// The context of the current or last run.
@@ -306,6 +346,13 @@ impl Adapter for MockAdapter {
             *lock(&shared.context) = Some(ctx.clone());
             shared.status.send_modify(|status| status.runs += 1);
             let _guard = EndGuard(Arc::clone(&shared));
+            if let Some(check) = &*lock(&shared.settings_check) {
+                for definition in ctx.devices().definitions().iter() {
+                    check(definition)?;
+                }
+            }
+            let mut node = ctx.node().state();
+            shared.node_state.send_replace(node.current());
             let mut commands = ctx.commands();
             let mut shutdown = ctx.shutdown();
             loop {
@@ -363,6 +410,9 @@ impl Adapter for MockAdapter {
                             return Ok(());
                         }
                     },
+                    state = node.changed() => {
+                        shared.node_state.send_replace(state);
+                    }
                     () = shared.wake.notified() => {}
                 }
             }
