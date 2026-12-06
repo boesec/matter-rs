@@ -47,7 +47,16 @@ pub struct MqttAdapter {
     instance: String,
     config: Config,
     url: BrokerUrl,
+    /// The TLS client configuration for `mqtts://`, built when the instance is built.
+    tls: Option<Tls>,
 }
+
+/// The TLS client configuration of an `mqtts://` instance.
+#[cfg(feature = "tls")]
+type Tls = std::sync::Arc<rustls::ClientConfig>;
+/// A build without TLS never has a TLS configuration: its checks refuse `mqtts://`.
+#[cfg(not(feature = "tls"))]
+type Tls = core::convert::Infallible;
 
 impl core::fmt::Debug for MqttAdapter {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -62,19 +71,22 @@ impl AdapterFactory for MqttAdapter {
     const KIND: &'static str = KIND;
     type Config = Config;
 
-    /// Builds an instance. Cheap and side-effect free: nothing connects before
-    /// [`Adapter::run`].
+    /// Builds an instance. Nothing connects before [`Adapter::run`]; for `mqtts://` the build
+    /// reads the CA file `tls_ca` (or the system's root certificates), so that every start and
+    /// every restart of the instance uses the file as it is then.
     ///
     /// # Errors
     ///
-    /// [`Error::Config`] when the configuration is not usable: a bad URL, TLS, or an unresolved
-    /// password.
+    /// [`Error::Config`] when the configuration is not usable: a bad URL, TLS in a build without
+    /// it, an unusable CA file or no system root certificates, or an unresolved password.
     fn build(id: AdapterId, config: Config) -> Result<Box<dyn Adapter>, Error> {
         let url = check_config(&config)?;
+        let tls = tls_config(&config, &url)?;
         Ok(Box::new(Self {
             instance: id.instance,
             config,
             url,
+            tls,
         }))
     }
 }
@@ -96,6 +108,66 @@ fn check_config(config: &Config) -> Result<BrokerUrl, Error> {
         )));
     }
     Ok(url)
+}
+
+/// The TLS client configuration of an `mqtts://` URL; `None` for `mqtt://`.
+#[cfg(feature = "tls")]
+fn tls_config(config: &Config, url: &BrokerUrl) -> Result<Option<Tls>, Error> {
+    if !url.tls {
+        return Ok(None);
+    }
+    crate::tls::client_config(config.tls_ca.as_deref())
+        .map(Some)
+        .map_err(Error::Config)
+}
+
+/// A build without TLS: [`Config::check`] has refused `mqtts://` already.
+#[cfg(not(feature = "tls"))]
+#[allow(clippy::unnecessary_wraps)]
+fn tls_config(_config: &Config, url: &BrokerUrl) -> Result<Option<Tls>, Error> {
+    debug_assert!(!url.tls, "the checks refuse `mqtts://` without TLS");
+    Ok(None)
+}
+
+/// The client options of an instance: broker address, keep-alive, the will, the credentials and,
+/// for `mqtts://`, the TLS transport. rumqttc checks the broker's certificate against the
+/// broker address, so the URL's host is the server name.
+fn mqtt_options(config: &Config, instance: &str, url: &BrokerUrl, tls: Option<Tls>) -> MqttOptions {
+    let mut options = MqttOptions::new(config.client_id(instance), url.host.clone(), url.port);
+    options.set_keep_alive(Duration::from_secs(u64::from(config.keep_alive)));
+    options.set_clean_session(true);
+    options.set_max_packet_size(256 * 1024, 256 * 1024);
+    options.set_last_will(LastWill::new(
+        format!("{}/connected", config.name),
+        "0",
+        QoS::AtMostOnce,
+        true,
+    ));
+    let username = config.username.clone().or_else(|| url.username.clone());
+    let password = config
+        .password
+        .as_ref()
+        .and_then(SecretText::plain)
+        .or(url.password.as_ref());
+    if let Some(username) = username {
+        options.set_credentials(
+            username,
+            password
+                .map(|secret| secret.expose().clone())
+                .unwrap_or_default(),
+        );
+    }
+    #[cfg(feature = "tls")]
+    if let Some(tls) = tls {
+        options.set_transport(rumqttc::Transport::tls_with_config(
+            rumqttc::TlsConfiguration::Rustls(tls),
+        ));
+    }
+    #[cfg(not(feature = "tls"))]
+    if let Some(never) = tls {
+        match never {}
+    }
+    options
 }
 
 /// Resolves the device definitions of an instance with configuration `config` into what the
@@ -184,8 +256,13 @@ impl Adapter for MqttAdapter {
 enum Net {
     /// An event of the MQTT event loop.
     Event(Event),
-    /// The connection failed or was lost; the task retries after `retry_in`.
-    Lost { reason: String, retry_in: Duration },
+    /// The connection failed or was lost; the task retries after `retry_in`. `tls` marks a
+    /// failure of the TLS layer (handshake, certificate), which is logged at every attempt.
+    Lost {
+        reason: String,
+        retry_in: Duration,
+        tls: bool,
+    },
 }
 
 /// Where a subscribed topic leads.
@@ -256,6 +333,7 @@ impl Runner {
             instance,
             config,
             url,
+            tls,
         } = adapter;
         let identity = ctx.node().identity();
         let node_state = ctx.node().state();
@@ -308,30 +386,7 @@ impl Runner {
             });
         }
 
-        let mut options = MqttOptions::new(config.client_id(&instance), url.host.clone(), url.port);
-        options.set_keep_alive(Duration::from_secs(u64::from(config.keep_alive)));
-        options.set_clean_session(true);
-        options.set_max_packet_size(256 * 1024, 256 * 1024);
-        options.set_last_will(LastWill::new(
-            format!("{}/connected", config.name),
-            "0",
-            QoS::AtMostOnce,
-            true,
-        ));
-        let username = config.username.clone().or_else(|| url.username.clone());
-        let password = config
-            .password
-            .as_ref()
-            .and_then(SecretText::plain)
-            .or(url.password.as_ref());
-        if let Some(username) = username {
-            options.set_credentials(
-                username,
-                password
-                    .map(|secret| secret.expose().clone())
-                    .unwrap_or_default(),
-            );
-        }
+        let options = mqtt_options(&config, &instance, &url, tls);
         let capacity = 128 + 4 * states.len() + routes.len();
         let (client, eventloop) = AsyncClient::new(options, capacity);
         let (events_tx, events) = mpsc::channel(256);
@@ -382,7 +437,9 @@ impl Runner {
                         return Err(Error::Internal(String::from("the MQTT network task ended")));
                     }
                     Some(Net::Event(event)) => self.on_event(event).await,
-                    Some(Net::Lost { reason, retry_in }) => self.on_lost(&reason, retry_in),
+                    Some(Net::Lost { reason, retry_in, tls }) => {
+                        self.on_lost(&reason, retry_in, tls);
+                    }
                 },
                 command = commands.next() => match command {
                     None => {
@@ -531,7 +588,11 @@ impl Runner {
         }
     }
 
-    fn on_lost(&mut self, reason: &str, retry_in: Duration) {
+    /// A failed or lost connection. A TLS failure (unknown CA, wrong name, expired
+    /// certificate) is logged at every attempt with the broker's host, because it does not
+    /// heal without a change on one side; other failures are logged once and then at debug
+    /// level. The messages never carry credentials: the URL's display has none.
+    fn on_lost(&mut self, reason: &str, retry_in: Duration, tls: bool) {
         self.connected = false;
         self.losses += 1;
         let message = format!(
@@ -539,14 +600,20 @@ impl Runner {
             self.ctx.instance(),
             self.url
         );
-        if self.losses == 1 {
+        if tls || self.losses == 1 {
             log::warn!("{message}");
         } else {
             log::debug!("{message}");
         }
-        self.ctx.set_health(Health::Degraded(format!(
-            "broker connection lost: {reason}"
-        )));
+        let health = if tls {
+            format!(
+                "TLS connection to broker {} failed: {reason}",
+                self.url.host
+            )
+        } else {
+            format!("broker connection lost: {reason}")
+        };
+        self.ctx.set_health(Health::Degraded(health));
     }
 
     async fn on_message(&mut self, topic: &str, bytes: &[u8]) {
@@ -849,6 +916,7 @@ async fn network_task(
                 let lost = Net::Lost {
                     reason: error.to_string(),
                     retry_in,
+                    tls: is_tls_failure(&error),
                 };
                 if events.send(lost).await.is_err() {
                     return;
@@ -860,6 +928,18 @@ async fn network_task(
             }
         }
     }
+}
+
+/// Whether a connection error comes from the TLS layer.
+#[cfg(feature = "tls")]
+fn is_tls_failure(error: &rumqttc::ConnectionError) -> bool {
+    matches!(error, rumqttc::ConnectionError::Tls(_))
+}
+
+/// A build without TLS has no TLS layer.
+#[cfg(not(feature = "tls"))]
+fn is_tls_failure(_error: &rumqttc::ConnectionError) -> bool {
+    false
 }
 
 /// The delay before reconnect attempt `attempt` (0 for the first): `initial` doubled per attempt,
@@ -930,11 +1010,109 @@ password = { env = \"P\" }",
             matches!(error, Error::Config(ref m) if m.contains("resolved")),
             "{error}"
         );
-        let error = refused("url = \"mqtts://b\"");
+    }
+
+    #[cfg(not(feature = "tls"))]
+    #[test]
+    fn factory_refuses_tls_without_the_feature() {
+        for text in ["url = \"mqtts://b\"", "url = \"ssl://b\""] {
+            let error = refused(text);
+            assert!(
+                matches!(error, Error::Config(ref m) if m.contains("TLS") && m.contains("`mqtt-tls`")),
+                "{error}"
+            );
+        }
+    }
+
+    /// The path of a test CA certificate of the crate.
+    #[cfg(feature = "tls")]
+    fn fixture(name: &str) -> String {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name)
+            .display()
+            .to_string()
+            .replace('\\', "/")
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn factory_builds_tls_from_the_ca_file() {
+        let id = AdapterId::new(MqttAdapter::KIND, "home");
+        let ca = fixture("ca-a.pem");
+        let text = format!(
+            "url = \"mqtts://broker\"
+tls_ca = \"{ca}\""
+        );
+        assert!(MqttAdapter::build(id, config(&text)).is_ok());
+
+        let missing = fixture("missing.pem");
+        let error = refused(&format!(
+            "url = \"mqtts://broker\"
+tls_ca = \"{missing}\""
+        ));
         assert!(
-            matches!(error, Error::Config(ref m) if m.contains("TLS")),
+            matches!(error, Error::Config(ref m) if m.contains("missing.pem") && m.contains("cannot be read")),
             "{error}"
         );
+        let error = refused(
+            "url = \"mqtts://broker\"
+tls_ca = \"relative.pem\"",
+        );
+        assert!(
+            matches!(error, Error::Config(ref m) if m.contains("absolute")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn options_carry_the_url_host_port_and_transport() {
+        let config = config("url = \"mqtt://user:pw@broker.example:1884\"");
+        let url = super::BrokerUrl::parse(&config.url).unwrap();
+        let options = super::mqtt_options(&config, "home", &url, None);
+        assert_eq!(
+            options.broker_address(),
+            (String::from("broker.example"), 1884)
+        );
+        assert!(matches!(options.transport(), rumqttc::Transport::Tcp));
+        assert_eq!(options.client_id(), "matter-rs-home");
+    }
+
+    /// rumqttc takes the server name of the TLS handshake from the broker address: the URL's
+    /// host, here a DNS name and an IP address, with the TLS transport this build made.
+    #[cfg(feature = "tls")]
+    #[test]
+    fn the_url_host_is_the_tls_server_name() {
+        for (text, host, port) in [
+            ("mqtts://broker.example", "broker.example", 8883),
+            ("ssl://10.0.0.5:8884", "10.0.0.5", 8884),
+        ] {
+            let config = config(&format!(
+                "url = \"{text}\"
+tls_ca = \"{}\"",
+                fixture("ca-a.pem")
+            ));
+            let url = super::BrokerUrl::parse(&config.url).unwrap();
+            let tls = super::tls_config(&config, &url).unwrap();
+            assert!(tls.is_some());
+            let options = super::mqtt_options(&config, "home", &url, tls);
+            assert_eq!(options.broker_address(), (String::from(host), port));
+            assert!(
+                matches!(
+                    options.transport(),
+                    rumqttc::Transport::Tls(rumqttc::TlsConfiguration::Rustls(_))
+                ),
+                "{text}"
+            );
+            assert!(
+                rustls_pki_types::ServerName::try_from(host).is_ok(),
+                "{host}"
+            );
+        }
+        // A plain URL never gets TLS, even next to a TLS build.
+        let config = config("url = \"mqtt://broker\"");
+        let url = super::BrokerUrl::parse(&config.url).unwrap();
+        assert!(super::tls_config(&config, &url).unwrap().is_none());
     }
     fn lamp(source: &str) -> DeviceDefinition {
         DeviceDefinition {

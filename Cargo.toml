@@ -35,11 +35,19 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 # Property-based tests of the engine facade and of the MQTT transforms (dev-dependency only).
 proptest = "1.6"
-# The MQTT client of the MQTT adapter, on tokio, without rumqttc's TLS features: they pin
-# `rustls-webpki` 0.102 and `rustls-pemfile`, both under open advisories, so `mqtts://` waits for
-# a TLS layer whose dependencies pass the advisory check. `rumqttd` is the same project's broker,
-# used in process by the adapter's integration tests only (no TLS, no websockets needed there).
+# The MQTT client of the MQTT adapter, on tokio. Its default features are off; the adapter's
+# feature `tls` enables `use-rustls-no-provider` and hands rumqttc a rustls client configuration
+# of its own (see below), so rumqttc's PEM parsing and crypto provider selection are never used.
+# `rumqttd` is the same project's broker, used in process by the adapter's integration tests
+# only (no TLS, no websockets needed there).
 rumqttc = { version = "0.25.1", default-features = false }
+# TLS of the MQTT adapter (`mqtts://`): rustls with the `ring` provider only (no aws-lc-rs, no
+# CMake build), TLS 1.2 and 1.3; the PEM parser of `rustls-pki-types` for the CA file; the
+# system's root certificates through `rustls-native-certs`. All three are already what rumqttc's
+# TLS transport is built on.
+rustls = { version = "0.23.35", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "1.12", features = ["std"] }
+rustls-native-certs = "0.8.1"
 rumqttd = { version = "0.20.0", default-features = false }
 # The `no_std` lock of the bridge role: a critical-section mutex the embedded target implements;
 # the std build enables its `std` implementation. Already in the dependency graph through

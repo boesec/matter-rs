@@ -13,7 +13,7 @@ name = "matter-rs"
 path = "src/main.rs"
 
 [features]
-default = ["role-bridge", "adapter-mqtt", "journald", "log-json", "schema"]
+default = ["role-bridge", "adapter-mqtt", "mqtt-tls", "journald", "log-json", "schema"]
 # Roles: `role-<name>`. Each one pulls in its role crate and the role-specific parts of the
 # crates above it. `role-controller` is added with the controller crate.
 role-bridge = [
@@ -23,6 +23,9 @@ role-bridge = [
 ]
 # Adapters: `adapter-<name>`. Each one pulls in its adapter crate and its config section.
 adapter-mqtt = ["dep:matter-rs-adapter-mqtt", "matter-rs-config/adapter-mqtt"]
+# TLS for the MQTT adapter (`mqtts://`, `tls_ca`), through rustls with the ring provider.
+# Without it the validation refuses both, naming this feature; it never falls back to plain MQTT.
+mqtt-tls = ["adapter-mqtt", "matter-rs-adapter-mqtt/tls"]
 # Logging to the systemd journal (`[log] journald = true`). Linux only: on other platforms the
 # feature selects nothing and the configuration ignores the key with a warning.
 journald = ["dep:tracing-journald"]

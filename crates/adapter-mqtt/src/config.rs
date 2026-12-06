@@ -21,6 +21,9 @@ pub const DEFAULT_RECONNECT_MAX: f64 = 60.0;
 pub const DEFAULT_PORT: u16 = 1883;
 /// The port of `mqtts://` when the URL names none.
 pub const DEFAULT_TLS_PORT: u16 = 8883;
+/// Whether this build connects over TLS (`mqtts://`, `tls_ca`): the crate's feature `tls`,
+/// selected by the binary's feature `mqtt-tls`.
+pub const TLS_BUILT: bool = cfg!(feature = "tls");
 
 /// The keys of an `[adapters.<id>]` table with `kind = "mqtt"`.
 ///
@@ -35,9 +38,11 @@ pub const DEFAULT_TLS_PORT: u16 = 8883;
                    adapter."
 )]
 pub struct Config {
-    /// Broker URL: `mqtt://host[:port]` (port 1883 when absent). `mqtts://` is reserved for a
-    /// TLS build. The URL may carry `user:password@`, but the `username` and `password` keys
-    /// are the recommended place for credentials and win over the URL.
+    /// Broker URL: `mqtt://host[:port]` (port 1883 when absent), or `mqtts://host[:port]` for
+    /// TLS (port 8883 when absent; needs a build with the Cargo feature `mqtt-tls`, which the
+    /// default build has). With TLS the broker's certificate must be issued for the URL's host.
+    /// The URL may carry `user:password@`, but the `username` and `password` keys are the
+    /// recommended place for credentials and win over the URL.
     #[schemars(length(min = 1))]
     pub url: String,
     /// User name for the broker.
@@ -57,7 +62,10 @@ pub struct Config {
     #[serde(default = "default_name")]
     #[schemars(length(min = 1))]
     pub name: String,
-    /// CA certificate file (PEM) for `mqtts://` with a private CA. Reserved for a TLS build.
+    /// CA certificate file for `mqtts://`: an absolute path to a PEM file with one or more
+    /// `CERTIFICATE` blocks and nothing else. `mqtts://` then trusts these certificates only;
+    /// without the key it trusts the system's root certificates. Read when the adapter starts,
+    /// so a renewed CA takes effect at the next start.
     #[serde(default)]
     pub tls_ca: Option<PathBuf>,
     /// Publish the bridge's status items as `{ "val": ..., "ts": ..., "lc": ... }` objects
@@ -252,22 +260,14 @@ impl Config {
     pub fn check(&self) -> Vec<ConfigIssue> {
         let mut issues = Vec::new();
         let issue = |key, message: String| ConfigIssue { key, message };
-        match BrokerUrl::parse(&self.url) {
-            Ok(url) if url.tls => issues.push(issue(
-                "url",
-                String::from(
-                    "`mqtts://` needs TLS, which this build does not include; use `mqtt://`",
-                ),
-            )),
-            Ok(_) => {}
-            Err(error) => issues.push(issue("url", error.to_string())),
-        }
-        if self.tls_ca.is_some() {
-            issues.push(issue(
-                "tls_ca",
-                String::from("TLS is not included in this build; remove the key"),
-            ));
-        }
+        let tls = match BrokerUrl::parse(&self.url) {
+            Ok(url) => Some(url.tls),
+            Err(error) => {
+                issues.push(issue("url", error.to_string()));
+                None
+            }
+        };
+        self.check_tls(tls, TLS_BUILT, &mut issues);
         if let Err(reason) = check_topic_level(&self.name) {
             issues.push(issue("name", format!("the instance name {reason}")));
         }
@@ -295,6 +295,51 @@ impl Config {
             ));
         }
         issues
+    }
+
+    /// The TLS checks: `url_tls` is whether the URL asks for TLS (`None` for an unusable URL),
+    /// `built` whether this build has TLS. Without TLS, `mqtts://` and `tls_ca` are refused with
+    /// the feature's name, never served over plain MQTT; with it, `tls_ca` needs `mqtts://` and
+    /// an absolute path.
+    fn check_tls(&self, url_tls: Option<bool>, built: bool, issues: &mut Vec<ConfigIssue>) {
+        let issue = |key, message: &str| ConfigIssue {
+            key,
+            message: String::from(message),
+        };
+        if !built {
+            if url_tls == Some(true) {
+                issues.push(issue(
+                    "url",
+                    "`mqtts://` needs TLS, which this build does not include (Cargo feature \
+                     `mqtt-tls`); use `mqtt://`",
+                ));
+            }
+            if self.tls_ca.is_some() {
+                issues.push(issue(
+                    "tls_ca",
+                    "TLS is not included in this build (Cargo feature `mqtt-tls`); remove the \
+                     key",
+                ));
+            }
+            return;
+        }
+        let Some(path) = &self.tls_ca else {
+            return;
+        };
+        if url_tls == Some(false) {
+            issues.push(issue(
+                "tls_ca",
+                "is only used with TLS; write the broker URL as `mqtts://` or remove the key",
+            ));
+        }
+        if path.as_os_str().is_empty() {
+            issues.push(issue("tls_ca", "must not be empty"));
+        } else if !path.is_absolute() {
+            issues.push(issue(
+                "tls_ca",
+                "must be an absolute path to the CA certificate file",
+            ));
+        }
     }
 
     /// The client id: the configured one, or `matter-rs-<instance>`.
@@ -482,7 +527,7 @@ fn percent_decode(text: &str) -> Option<String> {
 mod tests {
     use matter_rs_engine::{REDACTED, Secret};
 
-    use super::{BrokerUrl, Config, SecretText, UrlProblem, check_topic_level};
+    use super::{BrokerUrl, Config, ConfigIssue, SecretText, UrlProblem, check_topic_level};
     use crate::error::Error;
 
     fn config(text: &str) -> Config {
@@ -536,14 +581,103 @@ mod tests {
             "url = \"ftp://b\"\nname = \"a/b\"\ntls_ca = \"ca.pem\"\nreconnect = { initial = 5, max = 1 }\n",
         );
         let keys: Vec<&str> = config.check().iter().map(|issue| issue.key).collect();
+        // Both builds report the relative `tls_ca`: one because TLS is missing, the other
+        // because the path is relative.
         assert_eq!(keys, ["url", "tls_ca", "name", "reconnect"]);
+    }
 
-        let tls = super::Config {
-            url: String::from("mqtts://b"),
-            ..config.clone()
+    /// The TLS checks of `config` as a build with or without TLS makes them.
+    fn tls_issues(config: &Config, built: bool) -> Vec<ConfigIssue> {
+        let url_tls = BrokerUrl::parse(&config.url).ok().map(|url| url.tls);
+        let mut issues = Vec::new();
+        config.check_tls(url_tls, built, &mut issues);
+        issues
+    }
+
+    #[test]
+    fn this_build_checks_tls_as_its_feature_says() {
+        assert_eq!(super::TLS_BUILT, cfg!(feature = "tls"));
+        let tls = config("url = \"mqtts://b\"\n");
+        assert_eq!(
+            tls.check().is_empty(),
+            super::TLS_BUILT,
+            "{:?}",
+            tls.check()
+        );
+    }
+
+    #[test]
+    fn plain_urls_pass_the_checks() {
+        for url in [
+            "mqtt://broker.local",
+            "tcp://broker.local:1884",
+            "MQTT://10.0.0.5",
+            "mqtt://me:secret@[fd00::1]:1883/",
+        ] {
+            let config = config(&format!("url = \"{url}\"\n"));
+            assert!(config.check().is_empty(), "{url}: {:?}", config.check());
+        }
+    }
+
+    #[test]
+    fn tls_is_refused_by_a_build_without_tls() {
+        for url in ["mqtts://broker.local", "ssl://broker.local:8883"] {
+            let issues = tls_issues(&config(&format!("url = \"{url}\"\n")), false);
+            assert_eq!(issues.len(), 1, "{url}: {issues:?}");
+            assert_eq!(issues[0].key, "url");
+            assert!(issues[0].message.contains("TLS"), "{issues:?}");
+            assert!(issues[0].message.contains("`mqtt-tls`"), "{issues:?}");
+        }
+        let issues = tls_issues(
+            &config("url = \"mqtt://b\"\ntls_ca = \"/etc/ca.pem\"\n"),
+            false,
+        );
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert_eq!(issues[0].key, "tls_ca");
+        assert!(issues[0].message.contains("TLS"), "{issues:?}");
+        assert!(issues[0].message.contains("`mqtt-tls`"), "{issues:?}");
+        // A plain URL is not affected by the missing feature.
+        assert!(tls_issues(&config("url = \"mqtt://b\"\n"), false).is_empty());
+    }
+
+    #[test]
+    fn tls_is_accepted_by_a_build_with_tls() {
+        let ca = if cfg!(windows) {
+            "C:/ca/broker.pem"
+        } else {
+            "/etc/ca/broker.pem"
         };
-        let messages: Vec<String> = tls.check().iter().map(ToString::to_string).collect();
-        assert!(messages[0].contains("TLS"), "{messages:?}");
+        for text in [
+            String::from("url = \"mqtts://broker.local\"\n"),
+            String::from("url = \"ssl://broker.local:8884\"\n"),
+            format!("url = \"mqtts://broker.local\"\ntls_ca = \"{ca}\"\n"),
+        ] {
+            let issues = tls_issues(&config(&text), true);
+            assert!(issues.is_empty(), "{text}: {issues:?}");
+        }
+        assert!(tls_issues(&config("url = \"mqtt://b\"\n"), true).is_empty());
+    }
+
+    #[test]
+    fn tls_ca_needs_mqtts_and_an_absolute_path() {
+        let ca = if cfg!(windows) {
+            "C:/ca/broker.pem"
+        } else {
+            "/etc/ca/broker.pem"
+        };
+        let issues = tls_issues(
+            &config(&format!("url = \"mqtt://b\"\ntls_ca = \"{ca}\"\n")),
+            true,
+        );
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert_eq!(issues[0].key, "tls_ca");
+        assert!(issues[0].message.contains("`mqtts://`"), "{issues:?}");
+
+        let issues = tls_issues(&config("url = \"mqtts://b\"\ntls_ca = \"ca.pem\"\n"), true);
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert!(issues[0].message.contains("absolute"), "{issues:?}");
+        let issues = tls_issues(&config("url = \"mqtts://b\"\ntls_ca = \"\"\n"), true);
+        assert!(issues[0].message.contains("empty"), "{issues:?}");
     }
 
     #[test]

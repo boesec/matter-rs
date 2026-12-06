@@ -21,6 +21,10 @@
 //!   every problem with its key path; the configuration loader runs it for its diagnostics.
 //! - [`payload`] parses whatever a broker delivers without a panic; the `fuzz/` crate feeds it.
 //!
+//! - With the feature `tls`, `mqtts://` connects over TLS (rustls with the `ring` provider),
+//!   trusting the CA file `tls_ca` or the system's root certificates; without it the
+//!   configuration checks refuse `mqtts://` and `tls_ca` ([`TLS_BUILT`]).
+//!
 //! The crate needs the standard library (network I/O on tokio). Everything that touches devices
 //! exists with the `role-bridge` feature.
 
@@ -37,6 +41,8 @@ pub mod instance;
 #[cfg(feature = "role-bridge")]
 pub mod mapping;
 pub mod payload;
+#[cfg(all(feature = "tls", feature = "role-bridge"))]
+mod tls;
 pub mod transform;
 
 #[cfg(feature = "role-bridge")]
@@ -44,7 +50,7 @@ pub use adapter::{KIND, MqttAdapter, resolve_devices};
 pub use config::{
     BrokerUrl, Config, ConfigIssue, DEFAULT_KEEP_ALIVE, DEFAULT_NAME, DEFAULT_PORT,
     DEFAULT_RECONNECT_INITIAL, DEFAULT_RECONNECT_MAX, DEFAULT_TLS_PORT, Reconnect, SecretText,
-    UrlProblem,
+    TLS_BUILT, UrlProblem,
 };
 pub use error::Error;
 #[cfg(feature = "role-bridge")]

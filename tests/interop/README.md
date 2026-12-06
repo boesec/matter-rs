@@ -32,8 +32,8 @@ uploads `logs/` as an artefact.
 | Path | Purpose |
 |---|---|
 | `conftest.py` | Fixtures: configuration, redactor, harness log, both DUTs, their chip-tools, the commissioned DUTs |
-| `harness/` | The harness: process control with log collection (`process.py`), redaction (`redact.py`), chip-tool with its interactive session (`chiptool.py`), the engine DUT driver (`enginedut.py`), the service DUT (`servicedut.py`), the Mosquitto broker and the service with an MQTT adapter (`mqtt.py`), the shell (`shell.py`), the Python framework runner (`pythontc.py`), pins and configuration (`config.py`), manual pairing code (`pairing.py`) |
-| `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_service.py` and `test_mqtt.py` the service scenarios |
+| `harness/` | The harness: process control with log collection (`process.py`), redaction (`redact.py`), chip-tool with its interactive session (`chiptool.py`), the engine DUT driver (`enginedut.py`), the service DUT (`servicedut.py`), the Mosquitto broker (plain, or with TLS and a password on a CA generated at test time) and the service with an MQTT adapter (`mqtt.py`), the shell (`shell.py`), the Python framework runner (`pythontc.py`), pins and configuration (`config.py`), manual pairing code (`pairing.py`) |
+| `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios |
 | `selftest/test_*.py` | Tests of the harness itself; run without Docker |
 | `containers/images.toml` | Every image with tag and digest; the harness pulls by digest |
 | `containers/matterjs/` | `Dockerfile`, `package.json`, `package-lock.json` and `device.mjs` of the matter.js image |
@@ -175,9 +175,31 @@ endpoint 3 whose source publishes degrees (`factor = 100`). The contract the sce
 | `test_mqtt_broker_restart_recovers` | after `docker stop` the service logs the lost connection and keeps the devices reachable; after `docker start` it reconnects, `matter/connected` `2`, `matter/info` and the commissioning items are on the broker again (the broker lost its retained state with the restart), and a new level flows to `CurrentLevel` (the subscriptions were made anew) |
 | `test_mqtt_sections_are_complete` | the appended configuration names the adapter, the broker port and both devices; the percentage-to-level arithmetic the scenarios use (no Docker needed) |
 
+### The MQTT adapter over TLS
+
+`scenarios/test_mqtt_tls.py` runs the service with an `mqtts://` adapter against a second
+Mosquitto container that listens with TLS only on `INTEROP_MQTT_TLS_PORT` (8884) and requires a
+user name and password (`allow_anonymous false`, a password file in Mosquitto's PBKDF2 format
+written by the harness). When the module starts, `harness/mqtt.py` generates with `openssl` in a
+temporary directory a throw-away CA, a broker certificate signed by it for `localhost` and
+`127.0.0.1`, and a second, unrelated CA; the CA keys are deleted right after signing and the
+directory is removed with the broker, so no key or certificate is committed. The broker's own
+clients connect with `--cafile` and the login. No controller is needed: the round trip runs
+between the broker and the bridge. The services run on ports 5544 and 5545 (discriminators 3844
+and 3845) with their logs in `logs/dut-mqtt-tls/` and `logs/dut-mqtt-tls-wrong-ca/`.
+
+| Test | What it proves |
+|---|---|
+| `test_mqtt_tls_round_trip` | with `tls_ca` naming the right CA the adapter connects to `mqtts://localhost:8884` with its password; `matter/connected` `2` and `matter/info` arrive over TLS; the source's retained items reach the bridge and make both devices reachable, which it publishes back; `source/connected` `0` makes the lamp unreachable (a value published after the start flows too); `SIGTERM` stops the service with exit code 0 |
+| `test_mqtt_tls_wrong_ca_is_refused` | with `tls_ca` naming the unrelated CA the service starts, but the adapter never connects: every attempt is logged at `warn` as `connection to mqtts://localhost:8884 failed: TLS: ...` with the rustls reason (`invalid peer certificate: UnknownIssuer`), the same text the adapter's health carries |
+| `test_mqtt_tls_logs_carry_no_password` | no file under `logs/` contains the broker password (a test value the redactor does not mask, so a leak would show) |
+| `test_mqtt_tls_sections_are_complete` | the TLS adapter table names `mqtts://localhost`, an absolute `tls_ca` and the login (no Docker needed) |
+
 `selftest/` covers the harness without Docker: the manual pairing code against the well-known
 development vector (`20202021`/`3840` gives `34970112332`), redaction and secret capture, process
-control with timeouts, configuration and DUT swapping, parsing of the framework summary.
+control with timeouts, configuration and DUT swapping, parsing of the framework summary, the TLS
+material of the MQTT TLS broker (the broker certificate checks against its CA only; needs
+`openssl`) and its password file format.
 
 ## The runner on GitHub Actions
 
@@ -314,6 +336,7 @@ All settings are environment variables with defaults (`harness/config.py`):
 | `INTEROP_SERVICE_DUT` | unset | Path of the built `matter-rs` binary; without it the service scenarios build it with `cargo build --release -p matter-rs` |
 | `INTEROP_SERVICE_DUT_PORT`, `INTEROP_SERVICE_DISCRIMINATOR` | `5542`, `3842` | UDP port and long discriminator of the service DUT |
 | `INTEROP_MQTT_PORT` | `1884` | Port of the Mosquitto broker of the MQTT scenarios |
+| `INTEROP_MQTT_TLS_PORT` | `8884` | Port of the TLS-only Mosquitto broker of the MQTT TLS scenarios |
 | `INTEROP_MQTT_SERVICE_DUT_PORT`, `INTEROP_MQTT_DISCRIMINATOR` | `5543`, `3843` | UDP port and long discriminator of the service with the MQTT adapter |
 
 ### Swapping the device under test

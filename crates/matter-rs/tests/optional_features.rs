@@ -1,6 +1,7 @@
 //! The optional parts of the binary that a small build leaves out: JSON log output (feature
-//! `log-json`), the schema export (feature `schema`) and the management API (feature
-//! `mgmt-api`, off by default). A build without them refuses the
+//! `log-json`), the schema export (feature `schema`), TLS for the MQTT adapter (feature
+//! `mqtt-tls`) and the management API (feature `mgmt-api`, off by default). A build without them
+//! refuses the
 //! function clearly, naming the feature, and never falls back silently; a build with them uses
 //! it. Which half of each pair runs depends on the features the test build has, so the quality
 //! gate runs this file with the default features and with `role-bridge` alone.
@@ -161,6 +162,56 @@ fn features_list_the_optional_parts() {
     assert_eq!(listed.contains(&"log-json"), cfg!(feature = "log-json"));
     assert_eq!(listed.contains(&"schema"), cfg!(feature = "schema"));
     assert_eq!(listed.contains(&"mgmt-api"), cfg!(feature = "mgmt-api"));
+    assert_eq!(listed.contains(&"mqtt-tls"), cfg!(feature = "mqtt-tls"));
+}
+
+/// A starter configuration with an MQTT adapter on an `mqtts://` broker.
+#[cfg(feature = "adapter-mqtt")]
+fn mqtts_config(directory: &Path) -> PathBuf {
+    let path = directory.join("config.toml");
+    let output = run(matter_rs().arg("init").arg("--output").arg(&path));
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let mut text = fs::read_to_string(&path).expect("read the starter configuration");
+    text.push_str(
+        "
+[adapters.home]
+kind = \"mqtt\"
+url = \"mqtts://broker.example\"
+",
+    );
+    fs::write(&path, text).expect("write the configuration");
+    path
+}
+
+/// A build with the MQTT adapter but without TLS refuses `mqtts://`, naming the feature, instead
+/// of connecting in the clear.
+#[cfg(all(feature = "adapter-mqtt", not(feature = "mqtt-tls")))]
+#[test]
+fn mqtts_needs_the_tls_feature() {
+    let directory = scratch("mqtts-refused");
+    let path = mqtts_config(&directory);
+    let validate = run(matter_rs().arg("validate").arg(&path));
+    let start = run(matter_rs().arg("--config").arg(&path).arg("run"));
+    for output in [validate, start] {
+        assert_eq!(output.status.code(), Some(1), "{}", describe(&output));
+        let stderr = text(&output.stderr);
+        assert!(
+            stderr.contains("`mqtts://` needs TLS") && stderr.contains("`mqtt-tls`"),
+            "{}",
+            describe(&output)
+        );
+    }
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[cfg(feature = "mqtt-tls")]
+#[test]
+fn mqtts_is_accepted_with_the_tls_feature() {
+    let directory = scratch("mqtts-accepted");
+    let path = mqtts_config(&directory);
+    let output = run(matter_rs().arg("validate").arg(&path));
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let _ = fs::remove_dir_all(&directory);
 }
 
 const MANAGEMENT_REFUSED: &str =

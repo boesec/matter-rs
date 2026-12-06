@@ -302,7 +302,7 @@
             },
             "url": {
               "type": "string",
-              "description": "Broker URL: `mqtt://host[:port]` (port 1883 when absent). `mqtts://` is reserved for a\nTLS build. The URL may carry `user:password@`, but the `username` and `password` keys\nare the recommended place for credentials and win over the URL.",
+              "description": "Broker URL: `mqtt://host[:port]` (port 1883 when absent), or `mqtts://host[:port]` for\nTLS (port 8883 when absent; needs a build with the Cargo feature `mqtt-tls`, which the\ndefault build has). With TLS the broker's certificate must be issued for the URL's host.\nThe URL may carry `user:password@`, but the `username` and `password` keys are the\nrecommended place for credentials and win over the URL.",
               "minLength": 1
             },
             "username": {
@@ -327,7 +327,7 @@
             },
             "tls_ca": {
               "type": "string",
-              "description": "CA certificate file (PEM) for `mqtts://` with a private CA. Reserved for a TLS build."
+              "description": "CA certificate file for `mqtts://`: an absolute path to a PEM file with one or more\n`CERTIFICATE` blocks and nothing else. `mqtts://` then trusts these certificates only;\nwithout the key it trusts the system's root certificates. Read when the adapter starts,\nso a renewed CA takes effect at the next start."
             },
             "json_payloads": {
               "type": "boolean",

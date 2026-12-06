@@ -14,6 +14,20 @@ ignore = [
     # only, by `pinned-init`, a dependency of the pinned rs-matter; nothing of it is linked into
     # a binary. Revisit with the next rs-matter upgrade.
     { id = "RUSTSEC-2024-0436", reason = "compile-time proc-macro of a transitive rs-matter dependency; no vulnerability" },
+    # `rustls-webpki` 0.102 comes with rumqttc 0.25's TLS feature (`use-rustls-no-provider`), but
+    # rumqttc only names its error type in one enum variant and never calls into it. Certificate
+    # validation of `mqtts://` runs in rustls 0.23, which uses `rustls-webpki` 0.103 (patched for
+    # all five advisories). Remove these five when rumqttc drops 0.102 (upstream rumqttc pull
+    # request #1037).
+    { id = "RUSTSEC-2026-0049", reason = "rustls-webpki 0.102 is only an error type of rumqttc 0.25; certificate validation runs in rustls 0.23 with rustls-webpki 0.103 (patched); remove when rumqttc drops 0.102 (upstream PR #1037)" },
+    { id = "RUSTSEC-2026-0098", reason = "rustls-webpki 0.102 is only an error type of rumqttc 0.25; certificate validation runs in rustls 0.23 with rustls-webpki 0.103 (patched); remove when rumqttc drops 0.102 (upstream PR #1037)" },
+    { id = "RUSTSEC-2026-0099", reason = "rustls-webpki 0.102 is only an error type of rumqttc 0.25; certificate validation runs in rustls 0.23 with rustls-webpki 0.103 (patched); remove when rumqttc drops 0.102 (upstream PR #1037)" },
+    { id = "RUSTSEC-2026-0104", reason = "rustls-webpki 0.102 is only an error type of rumqttc 0.25; certificate validation runs in rustls 0.23 with rustls-webpki 0.103 (patched); remove when rumqttc drops 0.102 (upstream PR #1037)" },
+    { id = "RUSTSEC-2026-0382", reason = "rustls-webpki 0.102 is only an error type of rumqttc 0.25; certificate validation runs in rustls 0.23 with rustls-webpki 0.103 (patched); remove when rumqttc drops 0.102 (upstream PR #1037)" },
+    # `rustls-pemfile` is unmaintained, not vulnerable. rumqttc uses it only for its own PEM
+    # parsing (`TlsConfiguration::Simple`); the MQTT adapter hands rumqttc a finished rustls
+    # configuration and parses PEM with `rustls-pki-types`, so it is never called.
+    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile is unmaintained and not called: PEM is parsed with rustls-pki-types; remove when rumqttc drops it (upstream PR #1074)" },
 ]
 
 [licenses]

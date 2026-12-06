@@ -523,7 +523,7 @@ items.temperature.factor = 100
     #[test]
     fn mqtt_adapter_rules_have_locations() {
         let text = format!(
-            "{MINIMAL}[adapters.home]\nkind = \"mqtt\"\nurl = \"mqtts://broker\"\nname = \"a/b\"\n\
+            "{MINIMAL}[adapters.home]\nkind = \"mqtt\"\nurl = \"ftp://broker\"\nname = \"a/b\"\n\
              reconnect = {{ initial = 9, max = 1 }}\n"
         );
         let errors = errors(&text);
@@ -531,8 +531,8 @@ items.temperature.factor = 100
         assert_eq!(
             messages,
             [
-                "config.toml:6:7: error: `adapters.home.url`: `mqtts://` needs TLS, which this \
-                 build does not include; use `mqtt://`",
+                "config.toml:6:7: error: `adapters.home.url`: the broker URL must start with \
+                 `mqtt://` or `mqtts://`",
                 "config.toml:7:8: error: `adapters.home.name`: the instance name must not contain \
                  `/`, `+` or `#`",
                 "config.toml:8:13: error: `adapters.home.reconnect`: `initial` must not exceed \
