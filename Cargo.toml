@@ -81,11 +81,14 @@ tracing-journald = "0.3.2"
 # unsafe and the workspace forbids unsafe code in every target, examples included.
 cap = { version = "0.1.2", features = ["stats"] }
 
-# The size-optimised release build of the footprint measurement (`cargo xtask footprint`).
-# `panic` stays `unwind`, as in `release`, because the adapter supervisor catches the panics of
-# an adapter task; the default `release` profile is left as it is.
+# The size-optimised release build of the footprint measurement (`cargo xtask footprint`) and
+# of small boards. `opt-level = "z"` makes the stripped binary about a quarter smaller than the
+# speed-optimised `3` (and smaller than `"s"`); the bridge is I/O-bound, so the slower code does
+# not matter there. `panic` stays `unwind`, as in `release`, because the adapter supervisor
+# catches the panics of an adapter task; the default `release` profile is left as it is.
 [profile.release-small]
 inherits = "release"
+opt-level = "z"
 strip = true
 lto = "fat"
 codegen-units = 1
