@@ -189,6 +189,9 @@ fn enabled_features() -> Vec<&'static str> {
     if cfg!(feature = "adapter-mqtt") {
         features.push("adapter-mqtt");
     }
+    if cfg!(feature = "mqtt-tls") {
+        features.push("mqtt-tls");
+    }
     if cfg!(feature = "journald") {
         features.push("journald");
     }
@@ -407,6 +410,7 @@ mod tests {
             features.contains(&"adapter-mqtt"),
             cfg!(feature = "adapter-mqtt")
         );
+        assert_eq!(features.contains(&"mqtt-tls"), cfg!(feature = "mqtt-tls"));
         assert_eq!(features.contains(&"journald"), cfg!(feature = "journald"));
         assert_eq!(features.contains(&"log-json"), cfg!(feature = "log-json"));
         assert_eq!(features.contains(&"schema"), cfg!(feature = "schema"));
