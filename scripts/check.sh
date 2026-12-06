@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Local quality gate. Runs the same checks as the CI workflow (.github/workflows/ci.yml):
 # format check, clippy with warnings as errors, tests, the no_std tier on a bare-metal target,
-# the two feature sets of the binary, and cargo-deny.
+# the two feature sets of the binary, and cargo-deny. The minimal feature set of the binary is
+# also linted and tested here.
 #
 # Usage: ./scripts/check.sh
 # Every step runs even if an earlier one fails; the script exits with 1 if any step failed.
@@ -42,8 +43,11 @@ run test test --workspace --all-features
 run no_std check -p matter-rs-engine -p matter-rs-adapter-api -p matter-rs-bridge \
     --no-default-features --target thumbv7em-none-eabihf
 # A minimal build of the binary selects only its own features; the default build is the one
-# that ships.
-run role-bridge check -p matter-rs --no-default-features --features role-bridge
+# that ships. The minimal build is linted and its own tests run: the configuration, the binary's
+# unit tests, the command line and the optional parts it leaves out (JSON logging, schema
+# export), which must be refused clearly. The service tests need JSON logging.
+run role-bridge-clippy clippy -p matter-rs -p matter-rs-config --no-default-features     --features role-bridge --all-targets -- -D warnings
+run role-bridge-test test -p matter-rs -p matter-rs-config --no-default-features     --features role-bridge --lib --bins --test cli --test optional_features
 run default-build check -p matter-rs
 run deny deny check
 

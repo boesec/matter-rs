@@ -1,0 +1,162 @@
+//! The optional parts of the binary that a small build leaves out: JSON log output (feature
+//! `log-json`) and the schema export (feature `schema`). A build without them refuses the
+//! function clearly, naming the feature, and never falls back silently; a build with them uses
+//! it. Which half of each pair runs depends on the features the test build has, so the quality
+//! gate runs this file with the default features and with `role-bridge` alone.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const BINARY: &str = env!("CARGO_BIN_EXE_matter-rs");
+
+/// A fresh, empty scratch directory for one test.
+fn scratch(name: &str) -> PathBuf {
+    let directory =
+        std::env::temp_dir().join(format!("matter-rs-optional-{}-{name}", std::process::id()));
+    if directory.exists() {
+        fs::remove_dir_all(&directory).expect("remove an old scratch directory");
+    }
+    fs::create_dir_all(&directory).expect("create the scratch directory");
+    directory
+}
+
+/// The binary with a predictable environment.
+fn matter_rs() -> Command {
+    let mut command = Command::new(BINARY);
+    command
+        .env_remove("MATTER_RS_CONFIG")
+        .env_remove("RUST_LOG");
+    command
+}
+
+fn run(command: &mut Command) -> Output {
+    command.output().expect("run the matter-rs binary")
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).replace("\r\n", "\n")
+}
+
+fn describe(output: &Output) -> String {
+    format!(
+        "exit code {:?}\nstdout:\n{}\nstderr:\n{}",
+        output.status.code(),
+        text(&output.stdout),
+        text(&output.stderr)
+    )
+}
+
+/// A starter configuration whose log format is JSON.
+fn json_log_config(directory: &Path) -> PathBuf {
+    let path = directory.join("config.toml");
+    let output = run(matter_rs().arg("init").arg("--output").arg(&path));
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let starter = fs::read_to_string(&path).expect("read the starter configuration");
+    assert!(starter.contains("format = \"text\""), "{starter}");
+    let json = starter.replacen("format = \"text\"", "format = \"json\"", 1);
+    fs::write(&path, json).expect("write the configuration");
+    path
+}
+
+const JSON_REFUSED: &str = "this build has no JSON logging (feature `log-json`)";
+
+#[cfg(not(feature = "log-json"))]
+#[test]
+fn json_log_format_needs_feature() {
+    let directory = scratch("json-refused");
+    let path = json_log_config(&directory);
+
+    let output = run(matter_rs().arg("validate").arg(&path));
+    assert_eq!(output.status.code(), Some(1), "{}", describe(&output));
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains(JSON_REFUSED), "{}", describe(&output));
+    assert!(
+        stderr.contains("config.toml:"),
+        "the error names its location: {}",
+        describe(&output)
+    );
+    assert!(
+        text(&output.stdout).contains("invalid, 1 error"),
+        "{}",
+        describe(&output)
+    );
+
+    // `run` loads the same way and refuses to start instead of logging text.
+    let output = run(matter_rs().arg("--config").arg(&path).arg("run"));
+    assert_eq!(output.status.code(), Some(1), "{}", describe(&output));
+    assert!(
+        text(&output.stderr).contains(JSON_REFUSED),
+        "{}",
+        describe(&output)
+    );
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[cfg(feature = "log-json")]
+#[test]
+fn json_log_format_is_accepted_with_the_feature() {
+    let directory = scratch("json-accepted");
+    let path = json_log_config(&directory);
+    let output = run(matter_rs().arg("validate").arg(&path));
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    assert!(
+        !text(&output.stderr).contains(JSON_REFUSED),
+        "{}",
+        describe(&output)
+    );
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[cfg(not(feature = "schema"))]
+#[test]
+fn schema_export_needs_feature() {
+    for args in [&["schema"][..], &["schema", "--markdown"][..]] {
+        let output = run(matter_rs().args(args));
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            describe(&output)
+        );
+        assert!(
+            text(&output.stdout).is_empty(),
+            "{args:?}: nothing on stdout: {}",
+            describe(&output)
+        );
+        assert!(
+            text(&output.stderr).contains("this build has no schema export (feature `schema`)"),
+            "{args:?}: {}",
+            describe(&output)
+        );
+    }
+}
+
+#[cfg(feature = "schema")]
+#[test]
+fn schema_export_works_with_the_feature() {
+    let output = run(matter_rs().arg("schema"));
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let schema: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("the schema is JSON");
+    assert_eq!(schema["title"], "matter-rs configuration");
+
+    let output = run(matter_rs().args(["schema", "--markdown"]));
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    assert!(
+        text(&output.stdout).contains("## `[log]`"),
+        "{}",
+        describe(&output)
+    );
+}
+
+/// The `features` subcommand names the optional parts this build has.
+#[test]
+fn features_list_the_optional_parts() {
+    let output = run(matter_rs().arg("features"));
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let listed = text(&output.stdout);
+    let listed: Vec<&str> = listed.lines().collect();
+    assert_eq!(listed.contains(&"log-json"), cfg!(feature = "log-json"));
+    assert_eq!(listed.contains(&"schema"), cfg!(feature = "schema"));
+}

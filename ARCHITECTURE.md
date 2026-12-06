@@ -201,6 +201,9 @@ Features of the binary package `matter-rs`:
 |---|---|---|
 | `role-bridge` | on | `matter-rs-bridge` and the bridge parts of the adapter contract, the adapters and the config |
 | `adapter-mqtt` | on | `matter-rs-adapter-mqtt` and its config section |
+| `journald` | on | Logging to the systemd journal (`[log] journald = true`, Linux) |
+| `log-json` | on | JSON log lines (`[log] format = "json"`); without it the validation refuses the format, naming the feature |
+| `schema` | on | `matter-rs schema`: the JSON schema and the Markdown reference of the configuration file; without it the subcommand exits with code 2, naming the feature. Loading and validating a file work the same without it |
 | `role-controller` | off | `matter-rs-controller` and the controller parts above it (release 2; added with the crate) |
 | `mgmt-api` | off | `matter-rs-mgmt-api`, the local management API (added with the crate) |
 | `ui` | off | `matter-rs-ui`, which implies `mgmt-api` (added with the crate) |

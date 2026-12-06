@@ -13,7 +13,7 @@ name = "matter-rs"
 path = "src/main.rs"
 
 [features]
-default = ["role-bridge", "adapter-mqtt", "journald"]
+default = ["role-bridge", "adapter-mqtt", "journald", "log-json", "schema"]
 # Roles: `role-<name>`. Each one pulls in its role crate and the role-specific parts of the
 # crates above it. `role-controller` is added with the controller crate.
 role-bridge = [
@@ -26,6 +26,13 @@ adapter-mqtt = ["dep:matter-rs-adapter-mqtt", "matter-rs-config/adapter-mqtt"]
 # Logging to the systemd journal (`[log] journald = true`). Linux only: on other platforms the
 # feature selects nothing and the configuration ignores the key with a warning.
 journald = ["dep:tracing-journald"]
+# Log lines as JSON objects (`[log] format = "json"`). Without it the validation refuses the
+# format, naming this feature; text logging is always built.
+log-json = ["tracing-subscriber/json", "matter-rs-config/log-json"]
+# `matter-rs schema`: the JSON schema of the configuration file and its Markdown reference.
+# Without it the subcommand exits with code 2 and names this feature; loading and validating a
+# configuration work the same in every build.
+schema = ["matter-rs-config/schema"]
 # Optional parts by their name (`mgmt-api`, `ui`) and cluster groups (`clusters-<group>`) are
 # added with the crates and groups they select; the scheme is described in ARCHITECTURE.md.
 

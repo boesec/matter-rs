@@ -367,12 +367,18 @@ fn features_matches_cfg() {
     if cfg!(feature = "journald") {
         expected.push("journald");
     }
+    if cfg!(feature = "log-json") {
+        expected.push("log-json");
+    }
+    if cfg!(feature = "schema") {
+        expected.push("schema");
+    }
     assert_eq!(listed, expected);
 }
 
 #[test]
 #[cfg_attr(
-    not(all(feature = "role-bridge", feature = "adapter-mqtt")),
+    not(all(feature = "role-bridge", feature = "adapter-mqtt", feature = "schema")),
     ignore = "the committed documents describe a build with every role and adapter"
 )]
 fn schema_prints_the_committed_documents() {
