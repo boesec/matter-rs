@@ -1,0 +1,390 @@
+//! Shared helpers of the management API tests: a source with fixed data over a configuration
+//! file in a scratch directory, a log that keeps every record, and a way to send a request to
+//! the router without a socket.
+//!
+//! Each integration test is its own crate and uses only part of this module, hence the
+//! dead-code allowance.
+
+#![allow(dead_code)]
+
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use axum::http::header::{AUTHORIZATION, HOST, IF_MATCH};
+use axum::http::{HeaderMap, Method, Request, StatusCode};
+use matter_rs_adapter_api::{AdapterId, Health, NodeState};
+use matter_rs_engine::{BoxFuture, Secret};
+use matter_rs_mgmt_api::{
+    AdapterStatus, Device, DevicePart, ManagementSource, Pairing, PairingCode, Status, Unavailable,
+    router,
+};
+use serde_json::Value;
+use tower::ServiceExt as _;
+
+/// The management token of the tests.
+pub const TOKEN: &str = "mgmt-token-SECRET-0123456789";
+/// The setup passcode of the tests.
+pub const PASSCODE: u32 = 73_914_826;
+/// The broker password of the tests.
+pub const BROKER_PASSWORD: &str = "broker-password-SECRET";
+/// The password inside the second broker's URL.
+pub const URL_PASSWORD: &str = "url-password-SECRET";
+/// The QR payload the fake source hands out.
+pub const QR_PAYLOAD: &str = "MT:Y.K9042C00KA0648G00";
+/// The manual pairing code the fake source hands out.
+pub const MANUAL_CODE: &str = "34970112332";
+
+/// Every secret of the tests, by name: none of them may show up where it does not belong.
+pub fn secrets() -> Vec<(&'static str, String)> {
+    vec![
+        ("management token", String::from(TOKEN)),
+        ("passcode", PASSCODE.to_string()),
+        ("broker password", String::from(BROKER_PASSWORD)),
+        ("broker password in the URL", String::from(URL_PASSWORD)),
+        ("QR payload", String::from(QR_PAYLOAD)),
+        ("manual pairing code", String::from(MANUAL_CODE)),
+    ]
+}
+
+/// Asserts that `text` contains none of the secrets.
+#[track_caller]
+pub fn assert_no_secret(text: &str, context: &str) {
+    for (name, secret) in secrets() {
+        assert!(
+            !text.contains(&secret),
+            "{context}: contains the {name}: {text}"
+        );
+    }
+}
+
+/// A valid configuration with every kind of secret written into it.
+pub fn config_text() -> String {
+    format!(
+        "# the test configuration
+[node]
+passcode = {PASSCODE}
+discriminator = 2049
+
+[state]
+dir = \"state\"
+
+[bridge]
+
+[management]
+enabled = true
+token = \"{TOKEN}\"
+
+[adapters.home]
+kind = \"mqtt\"
+url = \"mqtt://broker.local:1883\"
+password = \"{BROKER_PASSWORD}\"
+
+[adapters.second]
+kind = \"mqtt\"
+url = \"mqtt://user:{URL_PASSWORD}@other.local\"
+name = \"second\"
+"
+    )
+}
+
+/// A fresh, empty scratch directory for one test.
+pub fn scratch(name: &str) -> PathBuf {
+    let directory =
+        std::env::temp_dir().join(format!("matter-rs-mgmt-api-{}-{name}", std::process::id()));
+    if directory.exists() {
+        fs::remove_dir_all(&directory).expect("remove an old scratch directory");
+    }
+    fs::create_dir_all(&directory).expect("create the scratch directory");
+    directory
+}
+
+/// Writes a file that only its owner may read, as a configuration with secrets should be.
+pub fn write_private(path: &Path, text: &str) {
+    fs::write(path, text).expect("write the file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+/// A source with fixed data.
+pub struct FakeSource {
+    pub path: PathBuf,
+    pub node: Option<NodeState>,
+    pub code: Result<PairingCode, Unavailable>,
+}
+
+impl FakeSource {
+    /// A source over a new configuration file `config.toml` in `directory`.
+    pub fn new(directory: &Path) -> Self {
+        let path = directory.join("config.toml");
+        write_private(&path, &config_text());
+        Self {
+            path,
+            node: Some(NodeState {
+                commissioned: false,
+                window_open: true,
+                fabric_count: 0,
+            }),
+            code: Ok(PairingCode {
+                qr_payload: Secret::new(String::from(QR_PAYLOAD)),
+                manual_code: Secret::new(String::from(MANUAL_CODE)),
+            }),
+        }
+    }
+}
+
+impl ManagementSource for FakeSource {
+    fn status(&self) -> BoxFuture<'_, Status> {
+        Box::pin(async move {
+            Status {
+                version: String::from("1.2.3"),
+                node: self.node,
+                adapters: vec![
+                    AdapterStatus {
+                        id: AdapterId::new("mqtt", "home"),
+                        health: Health::Healthy,
+                    },
+                    AdapterStatus {
+                        id: AdapterId::new("mqtt", "second"),
+                        health: Health::Degraded(String::from("broker unreachable")),
+                    },
+                ],
+            }
+        })
+    }
+
+    fn devices(&self) -> BoxFuture<'_, Vec<Device>> {
+        Box::pin(async move {
+            vec![
+                Device {
+                    key: String::from("lamp"),
+                    name: String::from("Desk lamp"),
+                    parts: vec![DevicePart {
+                        kind: String::from("dimmable-light"),
+                        label: None,
+                    }],
+                    adapter: String::from("home"),
+                    reachable: Some(true),
+                },
+                Device {
+                    key: String::from("strip"),
+                    name: String::from("Power strip"),
+                    parts: vec![
+                        DevicePart {
+                            kind: String::from("on-off-plug-in-unit"),
+                            label: Some(String::from("left")),
+                        },
+                        DevicePart {
+                            kind: String::from("on-off-plug-in-unit"),
+                            label: Some(String::from("right")),
+                        },
+                    ],
+                    adapter: String::from("second"),
+                    reachable: None,
+                },
+            ]
+        })
+    }
+
+    fn pairing(&self) -> BoxFuture<'_, Pairing> {
+        Box::pin(async move {
+            Pairing {
+                discriminator: 2049,
+                vendor_id: 0xFFF1,
+                product_id: 0x8001,
+                state: self.node,
+            }
+        })
+    }
+
+    fn pairing_code(&self) -> BoxFuture<'_, Result<PairingCode, Unavailable>> {
+        Box::pin(async move { self.code.clone() })
+    }
+
+    fn config_path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// The router over a fake source in a new scratch directory, with or without a token, and the
+/// path of the configuration file.
+pub fn app(name: &str, with_token: bool) -> (Router, PathBuf) {
+    let source = FakeSource::new(&scratch(name));
+    let path = source.path.clone();
+    (app_over(source, with_token), path)
+}
+
+/// The router over `source`.
+pub fn app_over(source: FakeSource, with_token: bool) -> Router {
+    let token = with_token.then(|| Secret::new(String::from(TOKEN)));
+    router(Arc::new(source), token)
+}
+
+/// An answer of the router.
+pub struct Answer {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub text: String,
+}
+
+impl Answer {
+    /// The body as JSON.
+    #[track_caller]
+    pub fn json(&self) -> Value {
+        serde_json::from_str(&self.text)
+            .unwrap_or_else(|error| panic!("the body is not JSON ({error}): {}", self.text))
+    }
+
+    /// A header as text.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).and_then(|value| value.to_str().ok())
+    }
+}
+
+/// A request under construction.
+pub struct Call {
+    method: Method,
+    path: String,
+    headers: Vec<(axum::http::HeaderName, String)>,
+    body: Vec<u8>,
+    peer: Option<SocketAddr>,
+}
+
+/// A request to `path` (with the API prefix).
+pub fn call(method: Method, path: &str) -> Call {
+    Call {
+        method,
+        path: path.to_owned(),
+        headers: Vec::new(),
+        body: Vec::new(),
+        peer: Some("127.0.0.1:50000".parse().unwrap()),
+    }
+}
+
+pub fn get(path: &str) -> Call {
+    call(Method::GET, path)
+}
+
+impl Call {
+    /// Presents `token` as the bearer token.
+    pub fn bearer(mut self, token: &str) -> Self {
+        self.headers
+            .push((AUTHORIZATION, format!("Bearer {token}")));
+        self
+    }
+
+    /// Presents the right token.
+    pub fn authorized(self) -> Self {
+        self.bearer(TOKEN)
+    }
+
+    pub fn host(mut self, host: &str) -> Self {
+        self.headers.push((HOST, host.to_owned()));
+        self
+    }
+
+    pub fn if_match(mut self, etag: &str) -> Self {
+        self.headers.push((IF_MATCH, etag.to_owned()));
+        self
+    }
+
+    pub fn body(mut self, body: impl Into<Vec<u8>>) -> Self {
+        self.body = body.into();
+        self
+    }
+
+    /// The address the request comes from; `None` for a router served without connection
+    /// information.
+    pub fn peer(mut self, peer: Option<&str>) -> Self {
+        self.peer = peer.map(|peer| peer.parse().unwrap());
+        self
+    }
+
+    /// Sends the request to the router and reads the whole answer.
+    pub async fn send(self, app: &Router) -> Answer {
+        let mut builder = Request::builder().method(self.method).uri(&self.path);
+        for (name, value) in &self.headers {
+            builder = builder.header(name, value);
+        }
+        let mut request = builder
+            .body(Body::from(self.body))
+            .expect("build the request");
+        if let Some(peer) = self.peer {
+            request.extensions_mut().insert(ConnectInfo(peer));
+        }
+        let response = app
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("the router answers");
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read the body");
+        Answer {
+            status,
+            headers,
+            text: String::from_utf8_lossy(&bytes).into_owned(),
+        }
+    }
+}
+
+/// A log that keeps every record of the test process.
+struct Capture {
+    records: Mutex<Vec<String>>,
+}
+
+impl log::Log for Capture {
+    fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        self.records
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(format!(
+                "{} {} {}",
+                record.level(),
+                record.target(),
+                record.args()
+            ));
+    }
+
+    fn flush(&self) {}
+}
+
+static CAPTURE: OnceLock<&'static Capture> = OnceLock::new();
+
+fn capture() -> &'static Capture {
+    CAPTURE.get_or_init(|| {
+        let capture: &'static Capture = Box::leak(Box::new(Capture {
+            records: Mutex::new(Vec::new()),
+        }));
+        log::set_logger(capture).expect("no other logger is installed");
+        log::set_max_level(log::LevelFilter::Trace);
+        capture
+    })
+}
+
+/// Starts keeping the log records. Call it before the requests whose records matter.
+pub fn capture_log() {
+    let _ = capture();
+}
+
+/// Every log record so far, of all tests of the process.
+pub fn log_records() -> Vec<String> {
+    capture()
+        .records
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}

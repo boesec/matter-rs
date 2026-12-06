@@ -1,0 +1,512 @@
+openapi: 3.1.0
+info:
+  title: matter-rs management API
+  version: "1"
+  summary: Status, devices, pairing information and the configuration file of a matter-rs service.
+  description: |
+    The local management API of matter-rs. It is optional (Cargo feature `mgmt-api`, section
+    `[management]` of the configuration) and described in prose in `mgmt-api.md` next to this
+    file.
+
+    This document is maintained by hand. A test of the `matter-rs-mgmt-api` crate compares its
+    paths and methods with the routes the service really serves, in both directions.
+
+    Authentication: with a token configured every request needs `Authorization: Bearer <token>`.
+    Without one the server listens on a loopback address only, the operations marked "open on
+    loopback" are served to local clients, and the others answer 403.
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+servers:
+  - url: http://127.0.0.1:8080
+    description: The default listen address.
+security:
+  - bearerToken: []
+paths:
+  /api/v1/status:
+    get:
+      operationId: getStatus
+      summary: The state of the service, the node and the adapters.
+      description: Open on loopback when no token is configured.
+      security:
+        - bearerToken: []
+        - {}
+      responses:
+        "200":
+          description: The status.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Status"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /api/v1/devices:
+    get:
+      operationId: getDevices
+      summary: The bridged devices of the configuration.
+      description: Open on loopback when no token is configured.
+      security:
+        - bearerToken: []
+        - {}
+      responses:
+        "200":
+          description: The devices.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [devices]
+                properties:
+                  devices:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Device"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /api/v1/pairing:
+    get:
+      operationId: getPairing
+      summary: What identifies the node to a commissioner, without any pairing code.
+      description: |
+        Never contains the setup passcode, the QR payload or the manual pairing code. Open on
+        loopback when no token is configured.
+      security:
+        - bearerToken: []
+        - {}
+      responses:
+        "200":
+          description: The pairing information.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Pairing"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /api/v1/pairing/code:
+    get:
+      operationId: getPairingCode
+      summary: The QR payload and the manual pairing code.
+      description: |
+        Both codes encode the setup passcode. The operation always needs the token: a server
+        without a configured token answers 403 with the reason, also on loopback. Every access
+        is logged, without the codes.
+      responses:
+        "200":
+          description: The codes.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PairingCode"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "503":
+          description: The node cannot give the codes right now (`pairing_code_unavailable`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/config:
+    get:
+      operationId: getConfig
+      summary: The configuration file, as TOML text and as JSON, without its secrets.
+      description: |
+        Every secret written into the file (setup passcode, management token, broker passwords,
+        a broker URL with credentials) is replaced by the string `<redacted>`. A secret that is
+        read from an environment variable or a file names its source and is shown as it is.
+        Open on loopback when no token is configured.
+      security:
+        - bearerToken: []
+        - {}
+      responses:
+        "200":
+          description: The configuration.
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Config"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          description: |
+            The file cannot be read (`config_unreadable`) or is not valid TOML, so that it
+            cannot be shown without its secrets (`config_not_shown`, with diagnostics).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    put:
+      operationId: putConfig
+      summary: Replace the configuration file.
+      description: |
+        The body is the new configuration as TOML text. It is checked first and written only
+        when it is valid. A secret given as `"<redacted>"` keeps the value of the current file.
+        The file is replaced atomically and the previous file is kept as `<name>.bak` next to
+        it. The service does not reload: the new configuration applies after a restart.
+
+        The `If-Match` header must carry the entity tag of the version that was edited, as
+        `GET /api/v1/config` returned it. The operation always needs the token.
+      parameters:
+        - name: If-Match
+          in: header
+          required: true
+          description: The entity tag of the configuration that was edited. `*` is not accepted.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        description: The configuration as TOML text, at most 256 KiB.
+        content:
+          application/toml:
+            schema:
+              type: string
+          text/plain:
+            schema:
+              type: string
+      responses:
+        "200":
+          description: The file was written.
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConfigWritten"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "412":
+          description: |
+            The file is not the version `If-Match` names (`config_changed`): it changed on disk,
+            or the service restarted since it was read. The `ETag` header names the current
+            version.
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/BodyTooLarge"
+        "422":
+          description: The configuration is not valid (`invalid_config`); nothing was written.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "428":
+          description: The `If-Match` header is missing (`if_match_required`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "500":
+          description: |
+            The file cannot be read (`config_unreadable`) or written (`config_not_written`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/config/validate:
+    post:
+      operationId: validateConfig
+      summary: Check a configuration without writing it.
+      description: |
+        The body is a configuration as TOML text. It is checked exactly as `PUT /api/v1/config`
+        would check it, including the secrets given as `"<redacted>"`, and the answer lists
+        every error and warning with its line and column. Nothing is written. Open on loopback
+        when no token is configured.
+      security:
+        - bearerToken: []
+        - {}
+      requestBody:
+        required: true
+        description: The configuration as TOML text, at most 256 KiB.
+        content:
+          application/toml:
+            schema:
+              type: string
+          text/plain:
+            schema:
+              type: string
+      responses:
+        "200":
+          description: The result of the check, for a valid and for an invalid configuration.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Validation"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "413":
+          $ref: "#/components/responses/BodyTooLarge"
+components:
+  securitySchemes:
+    bearerToken:
+      type: http
+      scheme: bearer
+      description: The token of `management.token` or `management.token_file`.
+  headers:
+    ETag:
+      description: |
+        The entity tag of the configuration file: an opaque, quoted value that changes whenever
+        the file's content does. It is valid until the service restarts.
+      schema:
+        type: string
+        examples: ['"3f9a1c0b5d2e7a44"']
+  responses:
+    Unauthorized:
+      description: A token is configured and the request did not present it (`unauthorized`).
+      headers:
+        WWW-Authenticate:
+          schema:
+            type: string
+            const: Bearer realm="matter-rs"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Forbidden:
+      description: |
+        No token is configured and the operation needs one (`token_required`), or the request
+        does not come from the machine itself (`not_local`) or does not address the server as
+        `localhost` or by a loopback address (`host_not_allowed`).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    BadRequest:
+      description: The body cannot be read or is not UTF-8 text (`bad_request`).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    BodyTooLarge:
+      description: The body is larger than 256 KiB (`body_too_large`).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+  schemas:
+    Error:
+      type: object
+      required: [error, message]
+      properties:
+        error:
+          type: string
+          description: A stable code for programs.
+        message:
+          type: string
+          description: The reason for people. It never contains a secret.
+        diagnostics:
+          type: array
+          description: The errors and warnings of a configuration, where the answer is about one.
+          items:
+            $ref: "#/components/schemas/Diagnostic"
+    Diagnostic:
+      type: object
+      required: [severity, line, column, message]
+      properties:
+        severity:
+          type: string
+          enum: [error, warning]
+        line:
+          type: integer
+          minimum: 1
+        column:
+          type: integer
+          minimum: 1
+          description: The column in characters.
+        message:
+          type: string
+          description: Names keys and expected values, never the value of a secret.
+    Status:
+      type: object
+      required: [version, node, adapters]
+      properties:
+        version:
+          type: string
+          description: The version of the service.
+        node:
+          $ref: "#/components/schemas/NodeState"
+        adapters:
+          type: array
+          description: The adapter instances, in the order of the configuration.
+          items:
+            $ref: "#/components/schemas/Adapter"
+    NodeState:
+      type: object
+      required: [running, commissioned, window_open, fabric_count]
+      description: The members other than `running` are null while the node is not running.
+      properties:
+        running:
+          type: boolean
+        commissioned:
+          type: [boolean, "null"]
+          description: Whether the node is part of at least one fabric.
+        window_open:
+          type: [boolean, "null"]
+          description: Whether a commissioning window is open.
+        fabric_count:
+          type: [integer, "null"]
+          minimum: 0
+    Adapter:
+      type: object
+      required: [id, kind, health]
+      properties:
+        id:
+          type: string
+          description: The name of the instance's `[adapters.<id>]` table.
+        kind:
+          type: string
+          examples: [mqtt]
+        health:
+          $ref: "#/components/schemas/Health"
+    Health:
+      type: object
+      required: [state]
+      properties:
+        state:
+          type: string
+          enum: [starting, healthy, degraded, failed, restarting, stopped, unknown]
+        detail:
+          type: string
+          description: The reason, for `degraded`, `failed` and `unknown`.
+        attempt:
+          type: integer
+          description: The number of the restart attempt, for `restarting`.
+        next_in_seconds:
+          type: number
+          description: The delay before the restart attempt, for `restarting`.
+    Device:
+      type: object
+      required: [key, name, parts, adapter, reachable]
+      properties:
+        key:
+          type: string
+          description: The id of the device's `[devices.<id>]` table.
+        name:
+          type: string
+          description: The label controllers show.
+        parts:
+          type: array
+          description: The parts, in order; one for a single device.
+          items:
+            type: object
+            required: [kind, label]
+            properties:
+              kind:
+                type: string
+                examples: [dimmable-light]
+              label:
+                type: [string, "null"]
+        adapter:
+          type: string
+          description: The id of the adapter instance that feeds the device.
+        reachable:
+          type: [boolean, "null"]
+          description: Null while the adapter has not added the device to the node.
+    Pairing:
+      type: object
+      required: [discriminator, vendor_id, product_id, commissioned, window_open]
+      properties:
+        discriminator:
+          type: integer
+          minimum: 0
+          maximum: 4095
+        vendor_id:
+          type: integer
+        product_id:
+          type: integer
+        commissioned:
+          type: [boolean, "null"]
+          description: Null while the node is not running.
+        window_open:
+          type: [boolean, "null"]
+          description: Null while the node is not running.
+    PairingCode:
+      type: object
+      required: [qr_payload, manual_code]
+      properties:
+        qr_payload:
+          type: string
+          description: The payload of the QR code (`MT:...`).
+        manual_code:
+          type: string
+          description: The manual pairing code, 11 or 21 digits.
+    Config:
+      type: object
+      required: [path, etag, redacted, toml, config]
+      properties:
+        path:
+          type: string
+          description: The configuration file of the service.
+        etag:
+          type: string
+          description: The entity tag, as in the `ETag` header.
+        redacted:
+          type: string
+          const: <redacted>
+          description: The placeholder that stands for a secret.
+        toml:
+          type: string
+          description: The text of the file, comments and layout included, secrets replaced.
+        config:
+          type: object
+          description: |
+            The same content as JSON: tables are objects, date-times and numbers that JSON
+            cannot hold are strings.
+    Validation:
+      type: object
+      required: [valid, diagnostics]
+      properties:
+        valid:
+          type: boolean
+          description: False when there is at least one error.
+        diagnostics:
+          type: array
+          items:
+            $ref: "#/components/schemas/Diagnostic"
+    ConfigWritten:
+      type: object
+      required: [restart_required, path, backup, etag, diagnostics]
+      properties:
+        restart_required:
+          type: boolean
+          const: true
+          description: The service applies the new configuration at its next start.
+        path:
+          type: string
+          description: The file that was written.
+        backup:
+          type: string
+          description: The previous file.
+        etag:
+          type: string
+          description: The entity tag of the written file, as in the `ETag` header.
+        diagnostics:
+          type: array
+          description: The warnings about the written configuration.
+          items:
+            $ref: "#/components/schemas/Diagnostic"

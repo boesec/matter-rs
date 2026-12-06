@@ -29,6 +29,7 @@ fn build() -> Build {
         adapter_kinds: adapter_kinds(),
         linux: true,
         log_json: true,
+        mgmt_api: true,
     }
 }
 
@@ -605,6 +606,22 @@ items.temperature.factor = 100
     }
 
     #[test]
+    fn placeholder_password_is_refused() {
+        let text = format!(
+            "{MINIMAL}[adapters.home]\nkind = \"mqtt\"\nurl = \"mqtt://b\"\npassword = \"<redacted>\"\n"
+        );
+        let errors = errors(&text);
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        assert!(
+            errors[0]
+                .message
+                .starts_with("`adapters.home.password` is the placeholder"),
+            "{}",
+            errors[0]
+        );
+    }
+
+    #[test]
     fn test_adapter_feeds_no_devices() {
         let text = format!(
             "{MINIMAL}[bridge]\n[adapters.t]\nkind = \"test\"\ntopic = \"x\"\n\n\
@@ -923,4 +940,247 @@ fn integers_in_every_notation_are_checked() {
     assert!(error.message.contains("between 0 and 4095"), "{error}");
     let error = single_error("[node]\npasscode = 13572468\ndiscriminator = 1.5\n");
     assert!(error.message.contains("found a float"), "{error}");
+}
+
+mod management {
+    use std::net::SocketAddr;
+
+    use matter_rs_engine::Secret;
+
+    use super::{
+        Build, MINIMAL, at, build, environment, errors, errors_with, load_with_build, loaded,
+        single_error, source, warnings,
+    };
+
+    const TOKEN: &str = "t0ken-0123456789-abcdef";
+
+    fn listen(address: &str) -> SocketAddr {
+        address.parse().unwrap()
+    }
+
+    #[test]
+    fn section_is_optional_and_defaults_to_loopback_and_off() {
+        assert_eq!(loaded(MINIMAL).config.management, None);
+
+        let loaded = loaded(&format!("{MINIMAL}[management]\n"));
+        let management = loaded.config.management.expect("the section is present");
+        assert!(!management.enabled);
+        assert_eq!(management.listen, listen("127.0.0.1:8080"));
+        assert_eq!(management.token, None);
+        assert!(loaded.sections.contains(&String::from("management")));
+        assert!(loaded.report.diagnostics().is_empty(), "{}", loaded.report);
+    }
+
+    #[test]
+    fn token_is_resolved_from_every_form() {
+        let environment = environment()
+            .with_var("MGMT_TOKEN", &format!(" {TOKEN}\n"))
+            .with_file("token.txt", &format!("{TOKEN}\n"));
+        for token in [
+            format!("token = \"{TOKEN}\""),
+            String::from("token = { env = \"MGMT_TOKEN\" }"),
+            String::from("token = { file = \"token.txt\" }"),
+            String::from("token_file = \"token.txt\""),
+        ] {
+            let text = format!(
+                "{MINIMAL}[management]\nenabled = true\nlisten = \"0.0.0.0:9000\"\n{token}\n"
+            );
+            let loaded = load_with_build(&source(&text), &environment, &build())
+                .unwrap_or_else(|error| panic!("{token}: {error:?}"));
+            let management = loaded.config.management.clone().expect("the section");
+            assert!(management.enabled);
+            assert_eq!(management.listen, listen("0.0.0.0:9000"));
+            assert_eq!(
+                management.token,
+                Some(Secret::new(String::from(TOKEN))),
+                "{token}"
+            );
+            assert!(loaded.report.diagnostics().is_empty(), "{}", loaded.report);
+            let debug = format!(
+                "{loaded:?} {:?}",
+                toml::from_str::<crate::ConfigFile>(&text)
+            );
+            assert!(!debug.contains(TOKEN), "{debug}");
+        }
+    }
+
+    #[test]
+    fn non_loopback_listen_without_token_is_refused() {
+        for address in ["0.0.0.0:8080", "[::]:8080", "192.168.1.20:8080"] {
+            let error = single_error(&format!(
+                "{MINIMAL}[management]\nenabled = true\nlisten = \"{address}\"\n"
+            ));
+            assert_eq!(error.location, at(6, 10), "{address}");
+            assert!(
+                error.message.starts_with(
+                    "`management.listen` is not a loopback address, so the management API \
+                     needs a token"
+                ),
+                "{error}"
+            );
+        }
+        // The rule holds for a section that is switched off as well.
+        let error = single_error(&format!("{MINIMAL}[management]\nlisten = \"0.0.0.0:1\"\n"));
+        assert!(error.message.contains("needs a token"), "{error}");
+
+        // Loopback needs none, in either address family; port 0 takes a free port.
+        for address in ["127.0.0.1:0", "127.8.9.10:8080", "[::1]:8080"] {
+            let loaded = loaded(&format!("{MINIMAL}[management]\nlisten = \"{address}\"\n"));
+            assert_eq!(loaded.config.management.unwrap().listen, listen(address));
+        }
+        // With a token any address is accepted.
+        let loaded = loaded(&format!(
+            "{MINIMAL}[management]\nlisten = \"[::]:8080\"\ntoken = \"{TOKEN}\"\n"
+        ));
+        assert_eq!(
+            loaded.config.management.unwrap().listen,
+            listen("[::]:8080")
+        );
+    }
+
+    #[test]
+    fn listen_must_be_an_address_with_a_port() {
+        for address in [
+            "localhost:8080",
+            "127.0.0.1",
+            "8080",
+            "http://127.0.0.1:8080",
+        ] {
+            let error = single_error(&format!("{MINIMAL}[management]\nlisten = \"{address}\"\n"));
+            assert_eq!(error.location, at(5, 10), "{address}");
+            assert!(
+                error.message.contains("must be an IP address with a port"),
+                "{error}"
+            );
+        }
+        let error = single_error(&format!("{MINIMAL}[management]\nlisten = 8080\n"));
+        assert!(error.message.contains("must be a string"), "{error}");
+        let error = single_error(&format!("{MINIMAL}[management]\nport = 8080\n"));
+        assert!(error.message.contains("unknown key `port`"), "{error}");
+    }
+
+    #[test]
+    fn token_and_token_file_exclude_each_other() {
+        let error = single_error(&format!(
+            "{MINIMAL}[management]\ntoken = \"{TOKEN}\"\ntoken_file = \"token.txt\"\n"
+        ));
+        assert_eq!(error.location, at(6, 14));
+        assert!(error.message.contains("are both set"), "{error}");
+        assert!(!error.message.contains(TOKEN), "{error}");
+    }
+
+    #[test]
+    fn unusable_tokens_are_refused_without_echoing_them() {
+        for (token, reason) in [
+            ("", "must not be empty"),
+            ("two words-0123456789", "printable ASCII"),
+            ("geheim-äöü-0123456789", "printable ASCII"),
+            ("tab\\t-0123456789-abcdef", "printable ASCII"),
+        ] {
+            let error = single_error(&format!("{MINIMAL}[management]\ntoken = \"{token}\"\n"));
+            assert_eq!(error.location, at(5, 9), "{token:?}");
+            assert!(error.message.contains(reason), "{error}");
+            assert!(
+                token.is_empty() || !error.message.contains(token),
+                "{error}"
+            );
+        }
+        // A source that does not exist, and a file that holds nothing.
+        let errors = errors(&format!(
+            "{MINIMAL}[management]\ntoken_file = \"missing.txt\"\n"
+        ));
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        assert!(
+            errors[0].message.starts_with(
+                "`management.token_file`: the secret file `missing.txt` cannot be read"
+            ),
+            "{}",
+            errors[0]
+        );
+        let environment = environment().with_file("empty.txt", " \n");
+        let errors = errors_with(
+            &format!("{MINIMAL}[management]\ntoken_file = \"empty.txt\"\n"),
+            &environment,
+            &build(),
+        );
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        assert!(
+            errors[0].message.contains("must not be empty"),
+            "{}",
+            errors[0]
+        );
+        // A token of the wrong type is a schema error that does not show it.
+        let error = single_error(&format!("{MINIMAL}[management]\ntoken = 1234567890123\n"));
+        assert!(!error.message.contains("1234567890123"), "{error}");
+    }
+
+    #[test]
+    fn weak_and_exposed_tokens_warn() {
+        let short = loaded(&format!("{MINIMAL}[management]\ntoken = \"short\"\n"));
+        let messages = warnings(&short);
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(
+            messages[0].contains("shorter than 16 characters"),
+            "{messages:?}"
+        );
+        assert!(!messages[0].contains("\"short\""), "{messages:?}");
+
+        let text = format!("{MINIMAL}[management]\ntoken = \"{TOKEN}\"\n");
+        let source = super::ConfigSource {
+            mode: Some(0o644),
+            ..source(&text)
+        };
+        let loaded = load_with_build(&source, &environment(), &build()).unwrap();
+        let messages = warnings(&loaded);
+        // The passcode and the token are both written into the readable file.
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(
+            messages[1].starts_with(
+                "config.toml:5:9: warning: `management.token` is written into a file that other \
+                 users can read (mode 644)"
+            ),
+            "{messages:?}"
+        );
+        assert!(!messages.join(" ").contains(TOKEN), "{messages:?}");
+    }
+
+    #[test]
+    fn section_without_the_feature_is_refused() {
+        let build = Build {
+            mgmt_api: false,
+            ..build()
+        };
+        // Whatever the section holds: the build cannot serve it, and says so once.
+        for section in [
+            String::from("[management]\n"),
+            String::from("[management]\nenabled = false\n"),
+            format!(
+                "[management]\nenabled = true\nlisten = \"nonsense\"\ntoken = \"{TOKEN}\"\nx = 1\n"
+            ),
+        ] {
+            let errors = errors_with(&format!("{MINIMAL}{section}"), &environment(), &build);
+            assert_eq!(errors.len(), 1, "{errors:#?}");
+            assert_eq!(errors[0].location, at(4, 2));
+            assert_eq!(
+                errors[0].message,
+                "the `[management]` section: this build has no management API (Cargo feature \
+                 `mgmt-api`)"
+            );
+        }
+        // A file without the section loads as before.
+        let loaded = load_with_build(&source(MINIMAL), &environment(), &build).unwrap();
+        assert_eq!(loaded.config.management, None);
+    }
+
+    #[test]
+    fn the_redaction_placeholder_is_never_a_secret() {
+        let error = single_error(&format!("{MINIMAL}[management]\ntoken = \"<redacted>\"\n"));
+        assert_eq!(error.location, at(5, 9));
+        assert!(
+            error
+                .message
+                .starts_with("`management.token` is the placeholder `\"<redacted>\"`"),
+            "{error}"
+        );
+    }
 }

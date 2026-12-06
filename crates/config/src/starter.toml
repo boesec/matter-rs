@@ -41,6 +41,14 @@ level = "info"      # error, warn, info, debug, trace
 format = "text"     # text, json
 journald = false    # Linux only
 
+# The local management API: status, devices, pairing information and this file over HTTP. It
+# needs a build with the Cargo feature `mgmt-api`; see doc/mgmt-api.md of the repository.
+# Without a token it listens on a loopback address only.
+# [management]
+# enabled = true
+# listen = "127.0.0.1:8080"
+# token = { file = "/etc/matter-rs/management-token" }
+
 {{bridge}}
 # Adapters feed devices into the bridge. One table per adapter instance; `kind` selects the
 # adapter and the other keys depend on it. Devices are `[devices.<id>]` tables that name their

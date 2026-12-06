@@ -24,3 +24,10 @@ path = "fuzz_targets/config_parse.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "config_redact"
+path = "fuzz_targets/config_redact.rs"
+test = false
+doc = false
+bench = false

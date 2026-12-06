@@ -21,6 +21,7 @@ matter-rs-bridge = { path = "crates/bridge", default-features = false }
 matter-rs-adapter-api = { path = "crates/adapter-api", default-features = false }
 matter-rs-adapter-mqtt = { path = "crates/adapter-mqtt" }
 matter-rs-config = { path = "crates/config" }
+matter-rs-mgmt-api = { path = "crates/mgmt-api" }
 
 # External crates. `thiserror` is used without default features so that the `no_std` crates can
 # derive their error types too; crates on the std tier enable its `std` feature themselves.
@@ -76,6 +77,16 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std", "fmt", "ansi", "env-filter", "json", "tracing-log", "registry"] }
 tracing-log = { version = "0.2", default-features = false, features = ["log-tracer", "std"] }
 tracing-journald = "0.3.2"
+# The HTTP stack of the management API (`matter-rs-mgmt-api`, behind the binary's feature
+# `mgmt-api`): axum on the tokio runtime the service runs on, with HTTP/1 and JSON only. No
+# routing macros, query or form extractors, HTTP/2 or WebSockets, to keep the feature small.
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+# Drives the router in the management API's tests without a socket (dev-dependency only; axum
+# is built on it).
+tower = { version = "0.5.3", default-features = false, features = ["util"] }
+# The constant-time comparison of the management API's bearer token. Already in the dependency
+# graph through rs-matter's cryptography.
+subtle = "2.6"
 # The counting global allocator of the engine example (`--heap-stats`): it wraps `System` and
 # keeps the current and the peak heap size. A dependency because implementing `GlobalAlloc` is
 # unsafe and the workspace forbids unsafe code in every target, examples included.

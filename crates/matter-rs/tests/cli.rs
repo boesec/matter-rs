@@ -373,6 +373,9 @@ fn features_matches_cfg() {
     if cfg!(feature = "schema") {
         expected.push("schema");
     }
+    if cfg!(feature = "mgmt-api") {
+        expected.push("mgmt-api");
+    }
     assert_eq!(listed, expected);
 }
 

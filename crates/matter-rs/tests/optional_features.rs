@@ -1,5 +1,6 @@
 //! The optional parts of the binary that a small build leaves out: JSON log output (feature
-//! `log-json`) and the schema export (feature `schema`). A build without them refuses the
+//! `log-json`), the schema export (feature `schema`) and the management API (feature
+//! `mgmt-api`, off by default). A build without them refuses the
 //! function clearly, naming the feature, and never falls back silently; a build with them uses
 //! it. Which half of each pair runs depends on the features the test build has, so the quality
 //! gate runs this file with the default features and with `role-bridge` alone.
@@ -159,4 +160,73 @@ fn features_list_the_optional_parts() {
     let listed: Vec<&str> = listed.lines().collect();
     assert_eq!(listed.contains(&"log-json"), cfg!(feature = "log-json"));
     assert_eq!(listed.contains(&"schema"), cfg!(feature = "schema"));
+    assert_eq!(listed.contains(&"mgmt-api"), cfg!(feature = "mgmt-api"));
+}
+
+const MANAGEMENT_REFUSED: &str =
+    "the `[management]` section: this build has no management API (Cargo feature `mgmt-api`)";
+
+/// A starter configuration with the management API enabled on a loopback address.
+fn management_config(directory: &Path) -> PathBuf {
+    let path = directory.join("config.toml");
+    let output = run(matter_rs().arg("init").arg("--output").arg(&path));
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let mut text = fs::read_to_string(&path).expect("read the starter configuration");
+    text.push_str("\n[management]\nenabled = true\nlisten = \"127.0.0.1:0\"\n");
+    fs::write(&path, text).expect("write the configuration");
+    path
+}
+
+/// A build without the management API refuses the section instead of ignoring it: a user who
+/// configured the API must not believe it is served.
+#[cfg(not(feature = "mgmt-api"))]
+#[test]
+fn management_section_needs_feature() {
+    let directory = scratch("management-refused");
+    let path = management_config(&directory);
+
+    let output = run(matter_rs().arg("validate").arg(&path));
+    assert_eq!(output.status.code(), Some(1), "{}", describe(&output));
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains(MANAGEMENT_REFUSED), "{}", describe(&output));
+    assert!(
+        stderr.contains("config.toml:"),
+        "the error names its location: {}",
+        describe(&output)
+    );
+    assert!(
+        text(&output.stdout).contains("invalid, 1 error"),
+        "{}",
+        describe(&output)
+    );
+
+    // `run` loads the same way and refuses to start without the API.
+    let output = run(matter_rs().arg("--config").arg(&path).arg("run"));
+    assert_eq!(output.status.code(), Some(1), "{}", describe(&output));
+    assert!(
+        text(&output.stderr).contains(MANAGEMENT_REFUSED),
+        "{}",
+        describe(&output)
+    );
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[cfg(feature = "mgmt-api")]
+#[test]
+fn management_section_is_accepted_with_the_feature() {
+    let directory = scratch("management-accepted");
+    let path = management_config(&directory);
+    let output = run(matter_rs().arg("validate").arg(&path));
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    assert!(
+        !text(&output.stderr).contains(MANAGEMENT_REFUSED),
+        "{}",
+        describe(&output)
+    );
+    assert!(
+        text(&output.stdout).contains("management"),
+        "the section is listed: {}",
+        describe(&output)
+    );
+    let _ = fs::remove_dir_all(&directory);
 }

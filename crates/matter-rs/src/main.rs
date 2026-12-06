@@ -7,7 +7,8 @@
 //!
 //! `matter-rs run` runs the node (see the `service` module): the rs-matter engine on its own
 //! thread, the bridge role on it, and the product side on a tokio runtime, until a stop signal.
-//! The other commands cover the configuration: writing a starter file, validating a file,
+//! With the Cargo feature `mgmt-api` and a `[management]` section it also serves the local
+//! management API (see the `management` module). The other commands cover the configuration: writing a starter file, validating a file,
 //! printing its schema and reference, printing the pairing information of the configured node,
 //! and listing the compiled-in features.
 //!
@@ -24,6 +25,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 mod logging;
+#[cfg(all(feature = "mgmt-api", feature = "role-bridge"))]
+mod management;
 // A build without any adapter has no adapter kind to start, so the loop over the configured
 // instances can only end in the "not compiled in" error.
 #[cfg_attr(not(feature = "adapter-mqtt"), allow(clippy::never_loop))]
@@ -194,6 +197,9 @@ fn enabled_features() -> Vec<&'static str> {
     }
     if cfg!(feature = "schema") {
         features.push("schema");
+    }
+    if cfg!(feature = "mgmt-api") {
+        features.push("mgmt-api");
     }
     features
 }
@@ -404,6 +410,7 @@ mod tests {
         assert_eq!(features.contains(&"journald"), cfg!(feature = "journald"));
         assert_eq!(features.contains(&"log-json"), cfg!(feature = "log-json"));
         assert_eq!(features.contains(&"schema"), cfg!(feature = "schema"));
+        assert_eq!(features.contains(&"mgmt-api"), cfg!(feature = "mgmt-api"));
     }
 
     #[test]

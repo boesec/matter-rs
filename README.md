@@ -123,6 +123,10 @@ every device's reachability; never a pairing code). The contract, with every dev
 specification and its reason, is [`doc/mqtt.md`](doc/mqtt.md); the starter file carries a
 commented example.
 
+**Management API.** A build with the Cargo feature `mgmt-api` can serve a local HTTP API for
+status, devices, pairing and the configuration file (`[management] enabled = true`); it is off by
+default and described in [`doc/mgmt-api.md`](doc/mgmt-api.md).
+
 ```sh
 matter-rs init --output config.toml
 matter-rs run --config config.toml

@@ -1,0 +1,34 @@
+[package]
+name = "matter-rs-mgmt-api"
+description = "Local management API of matter-rs: status, devices, pairing information and the configuration file over HTTP."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+# The configuration file is read, checked and redacted by the config crate; a build with this
+# crate accepts the `[management]` section.
+matter-rs-config = { workspace = true, features = ["mgmt-api"] }
+# Facade types only: the boxed future of the source trait and `Secret`.
+matter-rs-engine = { workspace = true, features = ["std"] }
+# The health of the adapters and the node's commissioning state, as the supervisor reports them.
+matter-rs-adapter-api = { workspace = true, features = ["std"] }
+thiserror = { workspace = true, features = ["std"] }
+serde_json = { workspace = true }
+log = { workspace = true }
+axum = { workspace = true }
+# The listener, the lock around a configuration write and the blocking file work of it.
+tokio = { workspace = true, features = ["net", "rt", "sync"] }
+subtle = { workspace = true }
+
+[dev-dependencies]
+# The tests load configurations with broker passwords, so they need the MQTT adapter's section.
+matter-rs-config = { workspace = true, features = ["mgmt-api", "role-bridge", "adapter-mqtt"] }
+tokio = { workspace = true, features = ["net", "rt", "sync", "macros", "time", "io-util"] }
+tower = { workspace = true }
+
+[lints]
+workspace = true
