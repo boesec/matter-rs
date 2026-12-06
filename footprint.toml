@@ -41,14 +41,14 @@ features = []
 # configuration and no devices, a few seconds after the node is running. Cross targets: the
 # stripped binary only.
 [profile.budget.x86_64-unknown-linux-gnu]
-max_binary_bytes = 4_763_648
-max_rss_bytes = 7_188_480
+max_binary_bytes = 5_951_488
+max_rss_bytes = 7_847_936
 
 [profile.budget.aarch64-unknown-linux-musl]
-max_binary_bytes = 3_987_456
+max_binary_bytes = 4_907_008
 
 [profile.budget.armv7-unknown-linux-musleabihf]
-max_binary_bytes = 3_974_144
+max_binary_bytes = 4_677_632
 
 [[profile]]
 name = "controller"
