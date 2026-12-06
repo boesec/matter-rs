@@ -11,9 +11,8 @@ mod support;
 use std::time::Duration;
 
 use matter_rs_adapter_api::Health;
-use matter_rs_adapter_mqtt::NodeState;
 use matter_rs_bridge::DeviceKind;
-use matter_rs_engine::{CommandId, EndpointId, Status, Value};
+use matter_rs_engine::{CommandId, EndpointId, FabricIndex, FabricInfo, Status, Value, VendorId};
 use serde_json::json;
 
 use support::{
@@ -274,6 +273,8 @@ async fn bridge_instance_topics() {
     assert_eq!(info["matter"]["vendor_id"], 0xFFF1);
     assert_eq!(info["matter"]["product_id"], 0x8001);
 
+    // The supervisor tells the adapter the node's state: a fresh node is not commissioned and
+    // has its basic commissioning window open.
     let object = watcher
         .expect("matter/status/commissioning/commissioned")
         .await
@@ -285,7 +286,7 @@ async fn bridge_instance_topics() {
             .expect("matter/status/commissioning/window_open")
             .await
             .val(),
-        json!(false)
+        json!(true)
     );
     assert_eq!(
         watcher
@@ -322,14 +323,17 @@ async fn bridge_instance_topics() {
     }
     assert_eq!(stored.len(), 7, "{stored:?}");
 
-    // The host reports a fabric: the commissioning items follow.
+    // A commissioner joins the node: the supervisor feeds the new state, the commissioning
+    // items follow (the window closes with the commissioning).
     harness
-        .node_state
-        .send(Some(NodeState {
-            commissioned: true,
-            window_open: true,
-            fabric_count: 1,
-        }))
+        .fake
+        .add_fabric(FabricInfo {
+            index: FabricIndex::new(1),
+            fabric_id: 7,
+            node_id: 42,
+            vendor_id: VendorId::new(0xFFF1),
+            label: "Home".into(),
+        })
         .unwrap();
     assert_eq!(
         watcher
@@ -343,7 +347,7 @@ async fn bridge_instance_topics() {
             .expect("matter/status/commissioning/window_open")
             .await
             .val(),
-        json!(true)
+        json!(false)
     );
     assert_eq!(
         watcher

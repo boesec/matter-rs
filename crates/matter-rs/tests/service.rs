@@ -378,6 +378,32 @@ fn run_reports_startup_errors() {
     drop(blocker);
 }
 
+/// A device mapping that the configuration accepts but the MQTT adapter cannot serve (its
+/// source is the bridge's own instance name) stops `run` before the adapters start: exit 1 with
+/// the reason, not an instance that fails later in the health report.
+#[cfg(feature = "adapter-mqtt")]
+#[test]
+fn run_refuses_an_unusable_device_mapping() {
+    let directory = scratch("bad-mapping");
+    let config = write_config(&directory, 45_618, "text", "info");
+    let mut text = fs::read_to_string(&config).expect("read the configuration");
+    text.push_str(
+        "\n[adapters.home]\nkind = \"mqtt\"\nurl = \"mqtt://127.0.0.1:1\"\n\n\
+         [devices.lamp]\nkind = \"on-off-light\"\nadapter = \"home\"\n\
+         mapping = { source = \"matter/lamp\" }\n",
+    );
+    write_private(&config, &text);
+
+    let started = Instant::now();
+    let (code, output) = run_once(matter_rs().arg("run").arg("--config").arg(&config));
+    assert_eq!(code, Some(1), "{output}");
+    assert!(output.contains("adapter `home` cannot start"), "{output}");
+    assert!(output.contains("device `lamp`"), "{output}");
+    assert!(output.contains("own instance name"), "{output}");
+    assert!(!output.contains(READY), "{output}");
+    assert!(started.elapsed() < START_TIMEOUT, "{:?}", started.elapsed());
+}
+
 #[test]
 fn log_never_contains_secrets() {
     for format in ["text", "json"] {

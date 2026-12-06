@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use matter_rs_adapter_api::testing::MockControl;
 use matter_rs_adapter_api::{
-    Adapter, AdapterContext, AdapterFactory, AdapterId, BoxFuture, Error, Health, Supervisor,
-    SupervisorOptions, TokioTimer,
+    Adapter, AdapterContext, AdapterFactory, AdapterId, BoxFuture, DeviceDefinition,
+    DeviceSettings, Error, Health, NodeIdentity as MatterIdentity, NodeState, PartDefinition,
+    Supervisor, SupervisorOptions, TokioTimer,
 };
 use matter_rs_bridge::{
     Attribute, Bridge, BridgeEvent, DeviceCommand, DeviceHandle, DeviceKey, DeviceKind, DeviceSpec,
@@ -864,4 +865,215 @@ async fn failure_logs_redact() {
     );
 
     harness.shutdown().await.expect("orderly shutdown");
+}
+
+/// The adapter-specific part of a test device definition: what a real adapter keeps in its own
+/// settings type (for MQTT, the topic mapping).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LampSettings {
+    topic: String,
+}
+
+fn definition(name: &str, settings: DeviceSettings) -> DeviceDefinition {
+    DeviceDefinition {
+        key: key(name),
+        name: name.to_uppercase(),
+        parts: vec![PartDefinition {
+            kind: DeviceKind::OnOffLight,
+            label: None,
+        }],
+        settings,
+    }
+}
+
+fn lamp_definitions() -> Vec<DeviceDefinition> {
+    vec![
+        definition(
+            "lamp",
+            DeviceSettings::new(LampSettings {
+                topic: "hue/lamp".into(),
+            }),
+        ),
+        definition(
+            "porch",
+            DeviceSettings::new(LampSettings {
+                topic: "hue/porch".into(),
+            }),
+        ),
+    ]
+}
+
+/// Starts a supervisor with one mock adapter that was added with `definitions`.
+async fn start_with_definitions(mock: &MockControl, definitions: Vec<DeviceDefinition>) -> Harness {
+    let fake = FakeEngine::new();
+    let supervisor = Supervisor::new(start_bridge(&fake).await, SupervisorOptions::default());
+    supervisor
+        .add_with_devices(id("lights"), definitions, mock.factory())
+        .unwrap();
+    let task = tokio::spawn({
+        let supervisor = supervisor.clone();
+        async move { supervisor.run().await }
+    });
+    Harness {
+        fake,
+        supervisor,
+        task,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn node_state_reaches_adapter() {
+    let mock = MockControl::new();
+    let harness = Harness::start(SupervisorOptions::default(), &[("mock", &mock)]).await;
+    harness.supervisor.set_node_identity(MatterIdentity {
+        vendor_id: 0xFFF1,
+        product_id: 0x8001,
+    });
+    mock.wait_until_running().await;
+
+    // The supervisor reads the state before the adapters start: a fresh node is not
+    // commissioned and has its basic window open.
+    let ctx = mock.context().expect("the adapter runs");
+    assert_eq!(
+        ctx.node().state().current(),
+        Some(NodeState {
+            commissioned: false,
+            window_open: true,
+            fabric_count: 0,
+        })
+    );
+    assert_eq!(
+        ctx.node().identity(),
+        Some(MatterIdentity {
+            vendor_id: 0xFFF1,
+            product_id: 0x8001,
+        })
+    );
+
+    // A commissioner joins: the adapter's own watch sees the state the supervisor feeds.
+    harness
+        .fake
+        .add_fabric(FabricInfo {
+            index: FabricIndex::new(1),
+            fabric_id: 7,
+            node_id: 42,
+            vendor_id: VendorId::new(0xFFF1),
+            label: "Home".into(),
+        })
+        .unwrap();
+    let seen = timeout(
+        Duration::from_secs(60),
+        mock.wait_node_state(|state| state.is_some_and(|state| state.commissioned)),
+    )
+    .await
+    .expect("the change reaches the adapter");
+    assert_eq!(
+        seen,
+        Some(NodeState {
+            commissioned: true,
+            window_open: false,
+            fabric_count: 1,
+        })
+    );
+    assert_eq!(harness.supervisor.node().state().current(), seen);
+
+    // The host still sees the events.
+    let events = harness.supervisor.events();
+    assert!(matches!(
+        events.next().await,
+        Some(BridgeEvent::FabricAdded(_))
+    ));
+
+    harness.shutdown().await.expect("orderly shutdown");
+}
+
+#[tokio::test(start_paused = true)]
+async fn definitions_reach_adapter_with_settings() {
+    let mock = MockControl::new();
+    mock.require_settings::<LampSettings>();
+    let harness = start_with_definitions(&mock, lamp_definitions()).await;
+    mock.wait_until_running().await;
+    mock.report(Health::Healthy);
+    harness.wait_health(0, |h| *h == Health::Healthy).await;
+
+    let definitions = mock.context().unwrap().devices().definitions();
+    let keys: Vec<&str> = definitions.iter().map(|d| d.key.as_str()).collect();
+    assert_eq!(keys, ["lamp", "porch"]);
+    assert_eq!(definitions[0].name, "LAMP");
+    assert_eq!(definitions[0].parts[0].kind, DeviceKind::OnOffLight);
+    assert_eq!(
+        definitions[1].settings.get::<LampSettings>(),
+        Some(&LampSettings {
+            topic: "hue/porch".into()
+        })
+    );
+    // A definition is only a definition: nothing is added until the adapter adds it.
+    assert!(harness.supervisor.bridge().device(&key("lamp")).is_none());
+
+    harness.shutdown().await.expect("orderly shutdown");
+}
+
+#[tokio::test(start_paused = true)]
+async fn definitions_survive_restart() {
+    let mock = MockControl::new();
+    mock.require_settings::<LampSettings>();
+    let harness = start_with_definitions(&mock, lamp_definitions()).await;
+    mock.wait_until_running().await;
+    let first = mock.context().unwrap().devices().definitions();
+
+    mock.fail(Error::Connection("lost".into()));
+    mock.wait_for_ended(1).await;
+    mock.wait_for_runs(2).await;
+    let second = mock.context().unwrap().devices().definitions();
+    // The restarted instance gets the very same list.
+    assert!(std::sync::Arc::ptr_eq(&first, &second));
+    assert_eq!(second.len(), 2);
+    assert_eq!(
+        second[0].settings.get::<LampSettings>().unwrap().topic,
+        "hue/lamp"
+    );
+
+    harness.shutdown().await.expect("orderly shutdown");
+}
+
+#[tokio::test(start_paused = true)]
+async fn wrong_settings_type_is_a_start_error() {
+    let mock = MockControl::new();
+    mock.require_settings::<LampSettings>();
+    let definitions = vec![
+        definition(
+            "lamp",
+            DeviceSettings::new(LampSettings {
+                topic: "hue/lamp".into(),
+            }),
+        ),
+        definition("porch", DeviceSettings::new(String::from("hue/porch"))),
+    ];
+    let harness = start_with_definitions(&mock, definitions).await;
+
+    // The run ends with a configuration error, which is final: no restart, no panic.
+    let health = harness
+        .wait_health(0, |h| matches!(h, Health::Failed(_)))
+        .await;
+    let Health::Failed(reason) = health else {
+        unreachable!()
+    };
+    assert!(reason.contains("`porch`"), "{reason}");
+    assert!(reason.contains("LampSettings"), "{reason}");
+    sleep(Duration::from_secs(600)).await;
+    assert_eq!(mock.status().runs, 1);
+    assert_eq!(mock.status().ended, 1);
+
+    // Missing settings are refused the same way.
+    let missing = MockControl::new();
+    missing.require_settings::<LampSettings>();
+    let other =
+        start_with_definitions(&missing, vec![definition("lamp", DeviceSettings::none())]).await;
+    let health = other
+        .wait_health(0, |h| matches!(h, Health::Failed(_)))
+        .await;
+    assert!(health.to_string().contains("no settings"), "{health}");
+
+    harness.shutdown().await.expect("orderly shutdown");
+    other.shutdown().await.expect("orderly shutdown");
 }

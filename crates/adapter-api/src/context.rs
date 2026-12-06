@@ -2,7 +2,8 @@
 //!
 //! The context is the adapter's only connection to the product. It carries the adapter's
 //! identity, the health cell the adapter reports into, the shutdown signal the host raises, and,
-//! with the bridge role, the device registrar and the stream of commands for the adapter's own
+//! with the bridge role, the node (its identity and commissioning state), the device registrar
+//! with the device definitions of the instance, and the stream of commands for the adapter's own
 //! devices. It is cheap to clone and every clone sees the same state, so an adapter can hand it
 //! to the tasks it spawns.
 //!
@@ -29,7 +30,7 @@ use crate::sync::Lock;
 #[cfg(feature = "role-bridge")]
 pub use self::bridge::{CommandStream, DeviceRegistrar};
 #[cfg(all(feature = "std", feature = "role-bridge"))]
-pub(crate) use self::bridge::{Ownership, Push};
+pub(crate) use self::bridge::{Devices, Ownership, Placement, Push};
 
 /// The context of one run of an adapter.
 ///
@@ -45,6 +46,8 @@ struct Inner {
     run: Arc<RunState>,
     #[cfg(feature = "role-bridge")]
     devices: Arc<bridge::Devices>,
+    #[cfg(feature = "role-bridge")]
+    node: Arc<crate::node::NodeCell>,
 }
 
 impl fmt::Debug for AdapterContext {
@@ -213,38 +216,45 @@ mod bridge {
     };
 
     use super::{AdapterContext, Inner, RunState};
+    use crate::definition::DeviceDefinition;
     use crate::error::Error;
     use crate::id::AdapterId;
+    use crate::node::{NodeCell, NodeInfo};
     use crate::sync::Lock;
 
-    /// What the adapter needs to work with devices: the bridge, the shared ownership table and
-    /// its own slot in it.
+    /// What the adapter needs to work with devices: the bridge, the shared ownership table, its
+    /// own slot in it and the devices the configuration defines for it.
     pub(crate) struct Devices {
         pub(crate) bridge: Arc<Bridge>,
         pub(crate) ownership: Arc<Ownership>,
         pub(crate) slot: usize,
+        pub(crate) definitions: Arc<[DeviceDefinition]>,
+    }
+
+    /// Where a context of the bridge role is placed: the node, the bridge, the ownership table
+    /// and the adapter's slot with its device definitions.
+    pub(crate) struct Placement {
+        pub(crate) node: Arc<NodeCell>,
+        pub(crate) devices: Devices,
     }
 
     impl AdapterContext {
-        /// A context for a run of the adapter in `slot` on `bridge`.
-        pub(crate) fn new(
-            id: AdapterId,
-            run: Arc<RunState>,
-            bridge: Arc<Bridge>,
-            ownership: Arc<Ownership>,
-            slot: usize,
-        ) -> Self {
+        /// A context for a run of the adapter in `placement`.
+        pub(crate) fn new(id: AdapterId, run: Arc<RunState>, placement: Placement) -> Self {
             Self {
                 inner: Arc::new(Inner {
                     id,
                     run,
-                    devices: Arc::new(Devices {
-                        bridge,
-                        ownership,
-                        slot,
-                    }),
+                    devices: Arc::new(placement.devices),
+                    node: placement.node,
                 }),
             }
+        }
+
+        /// The node this adapter feeds: its identity and a watch on its commissioning state.
+        #[must_use]
+        pub fn node(&self) -> NodeInfo {
+            NodeInfo::new(Arc::clone(&self.inner.node))
         }
 
         /// The registrar through which the adapter adds, removes and forgets its devices.
@@ -369,6 +379,14 @@ mod bridge {
         #[must_use]
         pub fn keys(&self) -> Vec<DeviceKey> {
             self.devices.ownership.keys_of(self.devices.slot)
+        }
+
+        /// The devices the configuration defines for this adapter instance, in the order of
+        /// the configuration. Every run of the instance gets the same list; the adapter decides
+        /// which of them it adds. Cloning the returned list is cheap.
+        #[must_use]
+        pub fn definitions(&self) -> Arc<[DeviceDefinition]> {
+            Arc::clone(&self.devices.definitions)
         }
 
         /// Claims `key` for this adapter; `Ok(true)` when it was unowned before.
@@ -612,9 +630,15 @@ mod tests {
             AdapterContext::new(
                 AdapterId::new("mock", "a"),
                 Arc::clone(run),
-                Arc::new(bridge),
-                super::bridge::Ownership::new(),
-                0,
+                super::bridge::Placement {
+                    node: crate::node::NodeCell::new(),
+                    devices: super::bridge::Devices {
+                        bridge: Arc::new(bridge),
+                        ownership: super::bridge::Ownership::new(),
+                        slot: 0,
+                        definitions: Arc::from(alloc::vec::Vec::new()),
+                    },
+                },
             )
         }
     }
@@ -827,9 +851,15 @@ mod tests {
             let other = AdapterContext::new(
                 AdapterId::new("mock", "b"),
                 RunState::new(4),
-                Arc::clone(&ctx.inner.devices.bridge),
-                Arc::clone(&ctx.inner.devices.ownership),
-                1,
+                super::super::bridge::Placement {
+                    node: Arc::clone(&ctx.inner.node),
+                    devices: super::super::bridge::Devices {
+                        bridge: Arc::clone(&ctx.inner.devices.bridge),
+                        ownership: Arc::clone(&ctx.inner.devices.ownership),
+                        slot: 1,
+                        definitions: Arc::from(alloc::vec::Vec::new()),
+                    },
+                },
             );
             let foreign = other.devices();
             let (spec, initial) = light("lamp");
