@@ -96,12 +96,12 @@ An MQTT broker; see the MQTT contract in `doc/mqtt.md`.
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `kind` | string | required |  |
-| `url` | string, not empty | required | Broker URL: `mqtt://host[:port]` (port 1883 when absent). `mqtts://` is reserved for a TLS build. The URL may carry `user:password@`, but the `username` and `password` keys are the recommended place for credentials and win over the URL. |
+| `url` | string, not empty | required | Broker URL: `mqtt://host[:port]` (port 1883 when absent), or `mqtts://host[:port]` for TLS (port 8883 when absent; needs a build with the Cargo feature `mqtt-tls`, which the default build has). With TLS the broker's certificate must be issued for the URL's host. The URL may carry `user:password@`, but the `username` and `password` keys are the recommended place for credentials and win over the URL. |
 | `username` | string, not empty | – | User name for the broker. |
 | `password` | string, or a table with `env`, or a table with `file` | – | Password for the broker. A secret: write it here, or read it with `{ env = "NAME" }` or `{ file = "PATH" }`. |
 | `client_id` | string, not empty | – | MQTT client id. Default `matter-rs-<id>` with the id of this adapter table. |
 | `name` | string, not empty | `"matter"` | The instance name of the bridge on this broker: the first topic level of its own items, `<name>/connected`, `<name>/info`, `<name>/status/...`. Must not contain `/`, `+` or `#`. |
-| `tls_ca` | string | – | CA certificate file (PEM) for `mqtts://` with a private CA. Reserved for a TLS build. |
+| `tls_ca` | string | – | CA certificate file for `mqtts://`: an absolute path to a PEM file with one or more `CERTIFICATE` blocks and nothing else. `mqtts://` then trusts these certificates only; without the key it trusts the system's root certificates. Read when the adapter starts, so a renewed CA takes effect at the next start. |
 | `json_payloads` | boolean | `true` | Publish the bridge's status items as `{ "val": ..., "ts": ..., "lc": ... }` objects (the mqtt-smarthome default). `false` publishes plain values. |
 | `set_json` | boolean | `false` | Publish `set` messages for the devices as `{ "val": ... }` objects instead of plain values. |
 | `keep_alive` | integer, 0 to 65535 | `30` | Seconds between keep-alive pings when nothing else is sent; `0` switches them off. |

@@ -186,14 +186,40 @@ window is dropped with a log line, and the bridge keeps serving the target value
   On reconnect it republishes `connected`, `info`, the commissioning items and every `reachable`,
   and subscribes to every mapped topic again; the retained status items of the sources then
   arrive anew.
-- `mqtts://` and `tls_ca` are reserved: this build contains no TLS and refuses both with a
-  message, because the MQTT client's TLS dependencies are under open security advisories.
+- TLS (`mqtts://`) is described in [TLS](#tls) below.
+
+### TLS
+
+- `url = "mqtts://host[:port]"` (also `ssl://`; port 8883 by default) connects over TLS 1.2 or
+  1.3 (rustls with the *ring* crypto provider). The broker's certificate must be valid for the
+  URL's host: a DNS name or an IP address, as the certificate's subject alternative names list it.
+- `tls_ca = "/absolute/path/ca.pem"` names the CA the broker's certificate is checked against, for
+  a broker with a certificate from a private CA. The file holds one or more PEM `CERTIFICATE`
+  blocks and nothing else (text outside the blocks is ignored); a private key or any other PEM
+  block is refused, naming the file but never its content. With `tls_ca` only these certificates
+  are trusted. The path must be absolute.
+- Without `tls_ca` the system's root certificates are trusted (on Linux the `ca-certificates`
+  store). A system without any usable root certificate is a start error.
+- The CA file is read when the adapter starts. A renewed CA takes effect at the adapter's next
+  start: a restart of the service, or a restart of the adapter after a failure.
+- There is **no switch that turns the certificate check off** and no plain-MQTT fallback: a
+  broker whose certificate does not check out is not connected to. **Client certificates (mutual
+  TLS) are not supported**; the broker authenticates the bridge with `username` and `password`,
+  which travel inside the TLS connection.
+- A failed TLS connection (unknown CA, a certificate for another name, an expired certificate) is
+  logged at `warn` at every attempt with the rustls error and the broker's host, never with
+  credentials. The adapter's health is `degraded` with the message `TLS connection to broker
+  <host> failed: ...` and the normal reconnect backoff applies.
+- TLS needs a build with the Cargo feature `mqtt-tls`, which the default build has. A build
+  without it refuses `mqtts://` and `tls_ca` when it loads the configuration, naming the feature;
+  it never connects in the clear instead.
 
 ## 4. Logging
 
 Following section 11: the lifecycle (connecting, connected, subscribed, device added, device
 reachable or unreachable, stopping) at `info`; a lost connection at `warn` once, with the delay
-before the next attempt, and the following attempts at `debug`; raw traffic at `debug` with the
+before the next attempt, and the following attempts at `debug` (a TLS failure at `warn` at every
+attempt); raw traffic at `debug` with the
 prefixes `mqtt >` (published) and `mqtt <` (received); a value the bridge refuses at `warn`; a
 payload the mapping cannot read at `debug`.
 
