@@ -3,15 +3,21 @@
 //! table below is the one source of truth in code; the same table is printed in
 //! `ARCHITECTURE.md`, and a sibling test keeps the two in step.
 //!
+//! A second kind of rule is about what a build contains: the HTTP stack of the management API
+//! is resolved only with the feature `mgmt-api`, which is off by default
+//! (`no_http_stack_without_feature`).
+//!
 //! The checker is pure (packages in, violations out) so that it can be tested with fabricated
 //! violations: a test that only ever sees the real, correct workspace would not prove that it
 //! fails when it should.
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::fmt;
+use std::process::Command;
 
-use common::{direct_dependencies, workspace_packages};
+use common::{direct_dependencies, workspace_packages, workspace_root};
 
 /// The only crate that may depend on rs-matter.
 const ENGINE_RSMATTER: &str = "matter-rs-engine-rsmatter";
@@ -335,4 +341,104 @@ fn checker_rejects_rs_matter_outside_engine_rsmatter() {
             },
         ]
     );
+}
+
+/// The crates of the management API's HTTP stack. None of them may be part of a build without
+/// the feature `mgmt-api`.
+const HTTP_STACK: [&str; 8] = [
+    "matter-rs-mgmt-api",
+    "axum",
+    "axum-core",
+    "hyper",
+    "hyper-util",
+    "http",
+    "http-body",
+    "tower",
+];
+
+/// The names of the packages a build of the binary with `feature_arguments` links: what cargo
+/// resolves for the normal and build dependencies of `matter-rs` on this platform. Development
+/// dependencies are left out; they never reach a binary.
+fn resolved_packages(feature_arguments: &[&str]) -> BTreeSet<String> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let output = Command::new(cargo)
+        .current_dir(workspace_root())
+        .args([
+            "tree",
+            "--locked",
+            "--package",
+            "matter-rs",
+            "--edges",
+            "normal,build",
+            "--prefix",
+            "none",
+            "--format",
+            "{p}",
+        ])
+        .args(feature_arguments)
+        .output()
+        .expect("run cargo tree");
+    assert!(
+        output.status.success(),
+        "cargo tree {feature_arguments:?} failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn no_http_stack_without_feature() {
+    let binary = workspace_packages()
+        .into_iter()
+        .find(|package| package.name == "matter-rs")
+        .expect("the binary package");
+    let default_features = binary.manifest["features"]["default"]
+        .as_array()
+        .expect("default features");
+    assert!(
+        !default_features
+            .iter()
+            .any(|feature| feature.as_str() == Some("mgmt-api")),
+        "`mgmt-api` must not be a default feature"
+    );
+
+    for (profile, arguments) in [
+        (
+            "minimal bridge",
+            &["--no-default-features", "--features", "role-bridge"][..],
+        ),
+        ("default", &[][..]),
+    ] {
+        let packages = resolved_packages(arguments);
+        // Guard against a vacuous pass: the build does contain the crates it is made of.
+        for expected in ["matter-rs", "matter-rs-config", "matter-rs-bridge", "tokio"] {
+            assert!(
+                packages.contains(expected),
+                "{profile}: {expected} is missing from the resolved packages; is the reader \
+                 broken? {packages:?}"
+            );
+        }
+        let found: Vec<&str> = HTTP_STACK
+            .iter()
+            .copied()
+            .filter(|name| packages.contains(*name))
+            .collect();
+        assert!(
+            found.is_empty(),
+            "the {profile} build resolves the HTTP stack of the management API: {found:?}"
+        );
+    }
+
+    // And the feature does bring it, so the check above can fail.
+    let packages = resolved_packages(&["--features", "mgmt-api"]);
+    for expected in ["matter-rs-mgmt-api", "axum", "hyper"] {
+        assert!(
+            packages.contains(expected),
+            "`mgmt-api` does not resolve {expected}: {packages:?}"
+        );
+    }
 }

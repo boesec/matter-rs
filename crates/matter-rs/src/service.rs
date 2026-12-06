@@ -11,8 +11,11 @@
 //!    `[devices.<id>]` tables that name it; the supervisor tells every adapter the node's
 //!    identity and commissioning state);
 //! 5. pulls the node's events from the supervisor in one task and logs the node's lifecycle;
-//! 6. waits for a stop signal, then stops the adapters and the bridge, in that order, and drops
-//!    the supervisor, which owns the bridge and so the engine. The engine flushes its deferred
+//! 6. serves the management API, if the build has it (Cargo feature `mgmt-api`) and the
+//!    configuration enables it; its address is bound before the node starts, so that an
+//!    address in use is a start-up error;
+//! 7. waits for a stop signal, then stops the management API, the adapters and the bridge, in
+//!    that order, and drops the supervisor, which owns the bridge and so the engine. The engine flushes its deferred
 //!    persistence before its thread ends, and the drop waits for that thread, so the state
 //!    directory is complete when the process exits.
 //!
@@ -64,7 +67,7 @@ const UNIQUE_ID_KEY: &str = "service/unique-id";
 pub(crate) struct StartError(String);
 
 impl StartError {
-    fn new(context: &str, error: &dyn std::error::Error) -> Self {
+    pub(crate) fn new(context: &str, error: &dyn std::error::Error) -> Self {
         Self(format!("{context}: {}", error_chain(error)))
     }
 }
@@ -112,7 +115,7 @@ pub(crate) fn run(path: &Path) -> ExitCode {
             );
         }
     };
-    let outcome = runtime.block_on(serve(loaded.config));
+    let outcome = runtime.block_on(serve(loaded.config, path));
     // The engine thread has been joined inside `serve` (through the supervisor's drop); nothing
     // that still runs on the runtime holds state that must reach the disk.
     runtime.shutdown_timeout(Duration::from_secs(1));
@@ -312,15 +315,17 @@ fn instance_kind(instance: &AdapterConfig) -> &'static str {
     instance.kind()
 }
 
-/// Starts the node and runs it until a stop signal.
-async fn serve(config: Config) -> Result<(), StartError> {
+/// Starts the node and runs it until a stop signal. `path` is the configuration file the
+/// configuration was loaded from; the management API shows and writes it.
+#[cfg_attr(not(feature = "mgmt-api"), allow(unused_variables))]
+async fn serve(config: Config, path: &Path) -> Result<(), StartError> {
     let signals = StopSignals::install()
         .map_err(|error| StartError::new("cannot install the signal handlers", &error))?;
 
     #[cfg(feature = "role-bridge")]
     {
         if config.bridge.as_ref().is_some_and(|bridge| bridge.enabled) {
-            return serve_bridge(config, signals).await;
+            return serve_bridge(config, path, signals).await;
         }
         Err(StartError(String::from(
             "no role is enabled: add a `[bridge]` section to the configuration (or set \
@@ -337,7 +342,17 @@ async fn serve(config: Config) -> Result<(), StartError> {
 }
 
 #[cfg(feature = "role-bridge")]
-async fn serve_bridge(config: Config, mut signals: StopSignals) -> Result<(), StartError> {
+#[cfg_attr(not(feature = "mgmt-api"), allow(unused_variables))]
+async fn serve_bridge(
+    config: Config,
+    path: &Path,
+    mut signals: StopSignals,
+) -> Result<(), StartError> {
+    // The management API's address is bound first: an address in use stops the start before
+    // the node exists.
+    #[cfg(feature = "mgmt-api")]
+    let management = crate::management::bind(&config).await?;
+
     let state_dir = config.state.dir.clone();
     let storage: Arc<dyn Storage> =
         Arc::new(DirectoryStorage::open(&state_dir).map_err(|error| {
@@ -374,6 +389,15 @@ async fn serve_bridge(config: Config, mut signals: StopSignals) -> Result<(), St
     }
     adapters.run();
     let mut events = tokio::spawn(pump_events(adapters.supervisor.clone()));
+    #[cfg(feature = "mgmt-api")]
+    let management = management.map(|server| {
+        crate::management::start(
+            server,
+            adapters.supervisor.clone(),
+            Arc::new(config.clone()),
+            path,
+        )
+    });
 
     match adapters.supervisor.bridge().commissioning_state().await {
         Ok(state) => {
@@ -403,6 +427,10 @@ async fn serve_bridge(config: Config, mut signals: StopSignals) -> Result<(), St
                 Ok(other) => format!("{other:?}"),
                 Err(error) => format!("the event task ended: {error}"),
             };
+            #[cfg(feature = "mgmt-api")]
+            if let Some(management) = management {
+                management.stop().await;
+            }
             adapters.stop().await;
             drop_adapters(adapters).await;
             return Err(StartError(format!("the node stopped unexpectedly: {reason}")));
@@ -421,6 +449,11 @@ async fn serve_bridge(config: Config, mut signals: StopSignals) -> Result<(), St
     info!(signal, "stop signal received, shutting down");
 
     let shutdown = async move {
+        // The API reads from the supervisor and the bridge, so it stops before them.
+        #[cfg(feature = "mgmt-api")]
+        if let Some(management) = management {
+            management.stop().await;
+        }
         adapters.stop().await;
         match events.await {
             Ok(reason) => debug!(?reason, "event stream ended"),

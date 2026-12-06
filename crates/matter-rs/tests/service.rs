@@ -502,3 +502,313 @@ fn run_help_describes_signals_and_exit_codes() {
         assert!(text.contains(expected), "{expected:?} missing:\n{text}");
     }
 }
+
+/// The management API of a running service, reached over its real socket.
+#[cfg(feature = "mgmt-api")]
+mod management {
+    use std::io::{Read as _, Write as _};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::time::{Duration, Instant};
+
+    use super::{
+        PASSCODE, READY, START_TIMEOUT, Service, fs, matter_rs, pairing_codes, run_once, scratch,
+        write_config, write_private,
+    };
+
+    const TOKEN: &str = "e2e-management-token-0123456789";
+
+    /// One HTTP/1.1 exchange on a connection of its own: the status code and the body.
+    fn http(
+        address: SocketAddr,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> (u16, String) {
+        let mut stream = TcpStream::connect(address).expect("connect to the management API");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .expect("set the read timeout");
+        let mut request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+             Content-Length: {}\r\n",
+            body.len()
+        );
+        for (name, value) in headers {
+            request.push_str(&format!("{name}: {value}\r\n"));
+        }
+        request.push_str("\r\n");
+        request.push_str(body);
+        stream
+            .write_all(request.as_bytes())
+            .expect("send the request");
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).expect("read the answer");
+        let answer = String::from_utf8_lossy(&answer).into_owned();
+        let (head, body) = answer
+            .split_once("\r\n\r\n")
+            .unwrap_or_else(|| panic!("not an HTTP answer: {answer:?}"));
+        let status = head
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or_else(|| panic!("no status code in {head:?}"));
+        (status, body.to_owned())
+    }
+
+    fn get(address: SocketAddr, path: &str, token: Option<&str>) -> (u16, serde_json::Value) {
+        let authorization = token.map(|token| format!("Bearer {token}"));
+        let headers: Vec<(&str, &str)> = authorization
+            .iter()
+            .map(|value| ("Authorization", value.as_str()))
+            .collect();
+        let (status, body) = http(address, "GET", path, &headers, "");
+        let json = serde_json::from_str(&body)
+            .unwrap_or_else(|error| panic!("{path}: the body is not JSON ({error}): {body}"));
+        (status, json)
+    }
+
+    /// The address the service says its management API listens on.
+    fn listen_address(service: &Service) -> SocketAddr {
+        let line = service.wait_for("management API listening", START_TIMEOUT);
+        line.split_whitespace()
+            .find_map(|word| word.strip_prefix("address="))
+            .and_then(|address| address.parse().ok())
+            .unwrap_or_else(|| panic!("no address in {line:?}"))
+    }
+
+    /// Asks for the status until the node reports as running: the API is up before the
+    /// supervisor has read the node's state for the first time.
+    fn running_status(address: SocketAddr, token: Option<&str>) -> serde_json::Value {
+        let deadline = Instant::now() + START_TIMEOUT;
+        loop {
+            let (code, status) = get(address, "/api/v1/status", token);
+            assert_eq!(code, 200, "{status}");
+            if status["node"]["running"] == true {
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the node never reported as running: {status}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// A service configuration with a `[management]` section appended.
+    fn config_with(directory: &std::path::Path, port: u16, management: &str) -> std::path::PathBuf {
+        let config = write_config(directory, port, "text", "debug");
+        let mut text = fs::read_to_string(&config).expect("read the configuration");
+        text.push_str(management);
+        write_private(&config, &text);
+        config
+    }
+
+    #[test]
+    fn management_api_serves_status() {
+        let directory = scratch("management");
+        let config = config_with(
+            &directory,
+            45_619,
+            "\n[management]\nenabled = true\nlisten = \"127.0.0.1:0\"\n",
+        );
+        let (manual_code, qr_text) = pairing_codes(&config);
+
+        let service = Service::start(&config);
+        let address = listen_address(&service);
+        assert!(address.ip().is_loopback(), "{address}");
+        service.wait_for(READY, START_TIMEOUT);
+
+        let status = running_status(address, None);
+        assert_eq!(status["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            status["node"],
+            serde_json::json!({
+                "running": true,
+                "commissioned": false,
+                "window_open": true,
+                "fabric_count": 0,
+            })
+        );
+        assert_eq!(status["adapters"], serde_json::json!([]));
+
+        let (code, devices) = get(address, "/api/v1/devices", None);
+        assert_eq!(code, 200, "{devices}");
+        assert_eq!(devices, serde_json::json!({ "devices": [] }));
+
+        let (code, pairing) = get(address, "/api/v1/pairing", None);
+        assert_eq!(code, 200, "{pairing}");
+        assert_eq!(pairing["discriminator"], 2049);
+        assert_eq!(pairing["vendor_id"], 0xFFF1);
+        assert_eq!(pairing["commissioned"], false);
+
+        // Without a token the codes and the configuration's secrets stay closed.
+        let (code, refused) = get(address, "/api/v1/pairing/code", None);
+        assert_eq!(code, 403, "{refused}");
+        assert_eq!(refused["error"], "token_required");
+        let (code, shown) = get(address, "/api/v1/config", None);
+        assert_eq!(code, 200, "{shown}");
+        assert_eq!(shown["config"]["node"]["passcode"], "<redacted>");
+
+        let answers = format!("{status}{pairing}{refused}{shown}");
+        let log = service.kill().join("\n");
+        for (name, secret) in [
+            ("passcode", PASSCODE.to_string()),
+            ("manual pairing code", manual_code),
+            ("QR text", qr_text),
+        ] {
+            assert!(!answers.contains(&secret), "an answer contains the {name}");
+            assert!(!log.contains(&secret), "the log contains the {name}");
+        }
+    }
+
+    #[test]
+    fn management_api_with_a_token_hands_out_codes_and_writes_the_config() {
+        let directory = scratch("management-token");
+        let config = config_with(
+            &directory,
+            45_620,
+            &format!(
+                "\n[management]\nenabled = true\nlisten = \"127.0.0.1:0\"\ntoken = \"{TOKEN}\"\n"
+            ),
+        );
+        let original = fs::read_to_string(&config).expect("read the configuration");
+        let (manual_code, qr_text) = pairing_codes(&config);
+
+        let service = Service::start(&config);
+        let address = listen_address(&service);
+        service.wait_for(READY, START_TIMEOUT);
+
+        // Every endpoint needs the token now.
+        let (code, refused) = get(address, "/api/v1/status", None);
+        assert_eq!(code, 401, "{refused}");
+        let (code, refused) = get(address, "/api/v1/status", Some("not-the-token"));
+        assert_eq!(code, 401, "{refused}");
+        running_status(address, Some(TOKEN));
+
+        // The codes are those of `pairing-info`.
+        let (code, codes) = get(address, "/api/v1/pairing/code", Some(TOKEN));
+        assert_eq!(code, 200, "{codes}");
+        assert_eq!(codes["manual_code"], manual_code.as_str());
+        assert_eq!(codes["qr_payload"], qr_text.as_str());
+
+        // Read the configuration, change one setting, write it back: the secrets the answer
+        // hid are still in the file, and the previous file is kept.
+        let (code, shown) = get(address, "/api/v1/config", Some(TOKEN));
+        assert_eq!(code, 200, "{shown}");
+        let etag = shown["etag"].as_str().expect("an entity tag");
+        let text = shown["toml"].as_str().expect("the text");
+        assert!(
+            !text.contains(TOKEN) && !text.contains(&PASSCODE.to_string()),
+            "{text}"
+        );
+        let edited = text.replace("discriminator = 2049", "discriminator = 2050");
+        let authorization = format!("Bearer {TOKEN}");
+        let (code, body) = http(
+            address,
+            "PUT",
+            "/api/v1/config",
+            &[("Authorization", &authorization), ("If-Match", etag)],
+            &edited,
+        );
+        assert_eq!(code, 200, "{body}");
+        let written: serde_json::Value = serde_json::from_str(&body).expect("JSON");
+        assert_eq!(written["restart_required"], true, "{written}");
+        assert_eq!(
+            fs::read_to_string(&config).expect("read the written configuration"),
+            original.replace("discriminator = 2049", "discriminator = 2050")
+        );
+        assert_eq!(
+            fs::read_to_string(directory.join("config.toml.bak")).expect("read the backup"),
+            original
+        );
+        // The running node keeps its configuration until it is restarted.
+        let (_, pairing) = get(address, "/api/v1/pairing", Some(TOKEN));
+        assert_eq!(pairing["discriminator"], 2049, "{pairing}");
+
+        let log = service.kill().join("\n");
+        assert!(log.contains("refused: authentication failed"), "{log}");
+        assert!(log.contains("pairing codes read by 127.0.0.1:"), "{log}");
+        assert!(log.contains("configuration file"), "{log}");
+        for (name, secret) in [
+            ("token", String::from(TOKEN)),
+            ("presented token", String::from("not-the-token")),
+            ("passcode", PASSCODE.to_string()),
+            ("manual pairing code", manual_code),
+            ("QR text", qr_text),
+        ] {
+            assert!(
+                !log.contains(&secret),
+                "the log contains the {name}:\n{log}"
+            );
+        }
+    }
+
+    /// The API stops with the service: a signal ends the process cleanly while the API is
+    /// served, and the address is free afterwards.
+    #[cfg(unix)]
+    #[test]
+    fn management_api_stops_with_the_service() {
+        let directory = scratch("management-stop");
+        let config = config_with(
+            &directory,
+            45_622,
+            "\n[management]\nenabled = true\nlisten = \"127.0.0.1:0\"\n",
+        );
+        let service = Service::start(&config);
+        let address = listen_address(&service);
+        service.wait_for(READY, START_TIMEOUT);
+        running_status(address, None);
+
+        service.signal("TERM");
+        let (status, lines, _) = service.wait_exit(super::STOP_TIMEOUT);
+        let output = lines.join("\n");
+        assert_eq!(status.code(), Some(0), "{output}");
+        assert!(output.contains("management API stopped"), "{output}");
+        assert!(output.contains("matter-rs stopped"), "{output}");
+        assert!(
+            TcpStream::connect(address).is_err(),
+            "the address is still served"
+        );
+    }
+
+    #[test]
+    fn management_api_address_in_use_is_a_startup_error() {
+        let directory = scratch("management-in-use");
+        let blocker = TcpListener::bind("127.0.0.1:0").expect("bind a port");
+        let taken = blocker.local_addr().expect("the bound address");
+        let config = config_with(
+            &directory,
+            45_621,
+            &format!("\n[management]\nenabled = true\nlisten = \"{taken}\"\n"),
+        );
+        let started = Instant::now();
+        let (code, output) = run_once(matter_rs().arg("run").arg("--config").arg(&config));
+        assert_eq!(code, Some(1), "{output}");
+        assert!(
+            output.contains(&format!(
+                "the management API cannot start: cannot listen on {taken}"
+            )),
+            "{output}"
+        );
+        assert!(!output.contains(READY), "{output}");
+        assert!(started.elapsed() < START_TIMEOUT, "{:?}", started.elapsed());
+        drop(blocker);
+    }
+
+    #[test]
+    fn management_api_is_not_served_unless_enabled() {
+        let directory = scratch("management-disabled");
+        let config = config_with(
+            &directory,
+            45_623,
+            "\n[management]\nenabled = false\nlisten = \"127.0.0.1:0\"\n",
+        );
+        let service = Service::start(&config);
+        service.wait_for(READY, START_TIMEOUT);
+        service.wait_for("matter-rs pairing-info", START_TIMEOUT);
+        let output = service.kill().join("\n");
+        assert!(output.contains("configured but not enabled"), "{output}");
+        assert!(!output.contains("management API listening"), "{output}");
+    }
+}
