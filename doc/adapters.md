@@ -9,7 +9,7 @@ The crates involved:
 
 | Crate | What you use from it |
 |---|---|
-| `matter-rs-adapter-api` | The contract: `Adapter`, `AdapterContext`, `AdapterFactory`, `Health`, `Error`; the `Supervisor` and the mock adapter for tests |
+| `matter-rs-adapter-api` | The contract: `Adapter`, `AdapterContext`, `AdapterFactory`, `Health`, `Error`, `DeviceDefinition`, `NodeState`; the `Supervisor` and the mock adapter for tests |
 | `matter-rs-bridge` | The typed device API: `DeviceSpec`, `DeviceKind`, `Attribute`, `InitialValues`, `DeviceHandle`, `DeviceCommand`, `DeviceEvent` |
 | `matter-rs-engine` | Values and ids (`Value`, `ClusterId`), `Secret<T>` for anything that must not be logged, the fake engine for tests |
 
@@ -57,7 +57,8 @@ impl Adapter for Nothing {
 | Method | Purpose |
 |---|---|
 | `instance()` | The `AdapterId` of this instance, for log lines |
-| `devices()` | The `DeviceRegistrar`: `add`, `remove`, `forget`, `get`, `keys` |
+| `devices()` | The `DeviceRegistrar`: `add`, `remove`, `forget`, `get`, `keys`, and `definitions()`, the devices the configuration defines for this instance (section 4) |
+| `node()` | The node: `identity()` (vendor and product id, when the host gives them) and `state()`, a `NodeStateWatch` on its commissioning state (section 4) |
 | `commands()` | The `CommandStream`: `next().await` yields the next `CommandEvent` for one of your devices, `None` after shutdown |
 | `set_health(Health)` | Report `Starting`, `Healthy`, `Degraded(reason)` or `Failed(reason)` |
 | `shutdown()` | A future that resolves when the host asks you to stop; `is_shutting_down()` is the same as a flag |
@@ -211,6 +212,76 @@ url = "http://example.invalid"
 interval = 60
 ```
 
+### Devices from the configuration, and the node
+
+Some adapters define their devices themselves (a discovery protocol, a fixed device as in
+section 7); others are told by the configuration which devices to serve. A `[devices.<id>]` table
+names its adapter instance, a kind (or parts) and a label, plus a `mapping` that only that
+adapter kind understands. The service hands these tables to the instance as a list of
+`DeviceDefinition { key, name, parts, settings }` with its context:
+`ctx.devices().definitions()`. Key, label and parts are typed; the mapping travels in
+`DeviceSettings`, an opaque carrier the adapter reads back with its own type. `get::<T>()` gives
+`Option<&T>`; `require::<T>(&key)` turns a missing or wrongly typed value into
+`Error::Config` naming the device, so the supervisor marks the instance failed instead of
+restarting it. Every restart gets the same list. Definitions are only a description: the
+adapter still adds each device itself, so that it can report its initial values.
+
+`ctx.node()` tells the adapter about the node it feeds: `identity()` and `state()`. The state is
+`Option<NodeState { commissioned, window_open, fabric_count }>`, `None` while the node is not
+running; `current()` reads it, `changed().await` waits for the next change. The supervisor reads
+it from the bridge before the adapters start and again after every commissioning or fabric
+event, so the adapter needs no wiring of its own.
+
+```rust
+use matter_rs_adapter_api::{Adapter, AdapterContext, BoxFuture, Error, Health};
+use matter_rs_bridge::{Attribute, DeviceSpec, InitialValues, PartSpec};
+
+/// The per-device part of this adapter's mapping: where the device sits on the bus.
+pub struct BusAddress(pub u8);
+
+pub struct Bus;
+
+impl Adapter for Bus {
+    fn run(self: Box<Self>, ctx: AdapterContext) -> BoxFuture<'static, Result<(), Error>> {
+        Box::pin(async move {
+            for definition in ctx.devices().definitions().iter() {
+                let BusAddress(address) = definition.settings.require::<BusAddress>(&definition.key)?;
+                log::info!("{}: {} at bus address {address}", ctx.instance(), definition.key);
+                let spec = DeviceSpec {
+                    key: definition.key.clone(),
+                    name: definition.name.clone(),
+                    parts: definition.parts.iter().map(|part| PartSpec::new(part.kind)).collect(),
+                };
+                // Read the real value from the device here; this sketch assumes a light that is off.
+                ctx.devices().add(spec, InitialValues::new().value(Attribute::OnOff, false)).await?;
+            }
+            ctx.set_health(Health::Healthy);
+
+            if let Some(identity) = ctx.node().identity() {
+                log::info!("bridging for vendor {:#06x}", identity.vendor_id);
+            }
+            let mut node = ctx.node().state();
+            let mut shutdown = ctx.shutdown();
+            loop {
+                tokio::select! {
+                    () = &mut shutdown => return Ok(()),
+                    state = node.changed() => match state {
+                        Some(state) => log::info!("commissioned: {}", state.commissioned),
+                        None => log::info!("the node is not running"),
+                    },
+                }
+            }
+        })
+    }
+}
+```
+
+The service builds the definitions for an adapter kind from its configuration and checks them
+before the node starts, so that a mapping the adapter cannot serve is a start-up error. For a
+new kind with configured devices that takes a conversion from the config crate's device tables
+to `DeviceDefinition` (the MQTT adapter converts its own `DeviceDefinition` with `Into`) and a
+call of `Supervisor::add_with_devices(id, definitions, factory)` instead of `add(id, factory)`.
+
 Wiring the kind into the product takes three small additions outside your crate, described in
 the rustdoc of the configuration crate's `adapters` module: a variant `Poller(Config)` of the
 adapter config enum behind `#[cfg(feature = "adapter-poller")]`, an entry in the list of known
@@ -288,6 +359,11 @@ What the supervisor guarantees:
   unreachable.
 - **Node events** that are not commands (commissioning changes, fabrics added or removed, the
   stop) are available on `events()`.
+- **Node information** for every adapter: the identity the host sets with
+  `set_node_identity`, and the commissioning state, refreshed from the bridge when the run
+  starts and after every commissioning or fabric event (`ctx.node()`, `supervisor.node()`).
+- **Device definitions** added with `add_with_devices(id, definitions, factory)` reach every
+  run of that instance unchanged (`ctx.devices().definitions()`).
 - **Orderly shutdown**: `shutdown()` signals every adapter, waits up to the stop timeout, aborts
   what is left, then stops the bridge; `run()` returns afterwards.
 
@@ -304,8 +380,10 @@ simulates commissioning, `attribute_log` and `event_log` record what the node re
 
 The mock adapter (`MockControl`, feature `testing` of `matter-rs-adapter-api`) stands in for an
 adapter when the thing under test is the wiring around it: it adds devices, sets values, reports
-health, fails, panics or hangs on request, and forwards the commands it receives. The supervisor's
-own tests use it, and so can a service test before a real adapter exists.
+health, fails, panics or hangs on request, and forwards the commands it receives; it follows the
+node's state (`wait_node_state`) and checks the type of its definitions' settings on request
+(`require_settings::<T>()`). The supervisor's own tests use it, and so can a service test before
+a real adapter exists.
 
 ```rust
 use std::sync::Arc;
