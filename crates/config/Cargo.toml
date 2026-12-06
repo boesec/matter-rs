@@ -25,6 +25,9 @@ schema = []
 # The binary writes JSON log lines. Without it, `[log] format = "json"` is refused by the
 # validation. Selected by the binary's `log-json` feature.
 log-json = []
+# The binary serves the management API. Without it, a `[management]` section is refused by the
+# validation. Selected by the binary's `mgmt-api` feature and by the management API crate.
+mgmt-api = []
 
 [dependencies]
 matter-rs-engine = { workspace = true, features = ["std"] }

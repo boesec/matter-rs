@@ -43,6 +43,46 @@ pub struct ConfigFile {
     /// finds it. Needs the bridge role.
     #[serde(default)]
     pub devices: BTreeMap<String, DeviceSection>,
+    /// The local management API: an HTTP interface to read the status, the devices and the
+    /// pairing information of the node and to read, check and write this file. It needs a build
+    /// with the Cargo feature `mgmt-api`; the API itself is described in `doc/mgmt-api.md`.
+    #[serde(default)]
+    pub management: Option<ManagementSection>,
+}
+
+/// The local management API.
+///
+/// The API speaks plain HTTP. Without a token it must listen on a loopback address, where the
+/// read endpoints are then open; the pairing codes and writing the configuration always need a
+/// token.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ManagementSection {
+    /// Serve the management API. `false` keeps the section without serving it.
+    #[serde(default)]
+    pub enabled: bool,
+    /// The address and port to listen on, an IP address with a port: `127.0.0.1:8080`,
+    /// `[::1]:8080`, `0.0.0.0:8080`. An address that is not a loopback address needs a token.
+    /// Port `0` takes a free port, which the log names.
+    #[serde(default = "default_management_listen")]
+    #[schemars(length(min = 1))]
+    pub listen: String,
+    /// The bearer token clients present (`Authorization: Bearer <token>`): printable ASCII
+    /// without spaces. A secret: write it here, or read it with `{ env = "NAME" }` or
+    /// `{ file = "PATH" }`. With a token every endpoint needs it.
+    #[serde(default)]
+    pub token: Option<SecretValue<String>>,
+    /// A file that holds the token; surrounding whitespace is ignored. The same as
+    /// `token = { file = "PATH" }`; only one of `token` and `token_file` may be set.
+    #[serde(default)]
+    pub token_file: Option<PathBuf>,
+}
+
+/// The default of `management.listen`: loopback only.
+pub const DEFAULT_MANAGEMENT_LISTEN: &str = "127.0.0.1:8080";
+
+fn default_management_listen() -> String {
+    String::from(DEFAULT_MANAGEMENT_LISTEN)
 }
 
 /// A bridged device fed by an adapter.

@@ -7,6 +7,7 @@ libFuzzer (Linux or macOS; on Windows use WSL).
 | Target | What it feeds |
 |---|---|
 | `config_parse` | Arbitrary bytes as a configuration file to the loader. Loading must return a configuration or a report for every input and never panic. |
+| `config_redact` | Arbitrary bytes as a configuration file to the redaction of secrets and to their restoration, which the management API runs before it shows or accepts a file. Neither may panic, and redacting a redacted file again must change nothing. |
 
 ## Run it locally
 

@@ -46,6 +46,10 @@
         "$ref": "#/$defs/DeviceSection"
       },
       "description": "Bridged devices, one table `[devices.<id>]` per device. The id is the device's stable\nkey; every device names the adapter that feeds it and, in `mapping`, where the adapter\nfinds it. Needs the bridge role."
+    },
+    "management": {
+      "description": "The local management API: an HTTP interface to read the status, the devices and the\npairing information of the node and to read, check and write this file. It needs a build\nwith the Cargo feature `mgmt-api`; the API itself is described in `doc/mgmt-api.md`.",
+      "$ref": "#/$defs/ManagementSection"
     }
   },
   "required": [
@@ -471,6 +475,49 @@
         "kind"
       ],
       "description": "One part of a composed device."
+    },
+    "ManagementSection": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Serve the management API. `false` keeps the section without serving it.",
+          "default": false
+        },
+        "listen": {
+          "type": "string",
+          "description": "The address and port to listen on, an IP address with a port: `127.0.0.1:8080`,\n`[::1]:8080`, `0.0.0.0:8080`. An address that is not a loopback address needs a token.\nPort `0` takes a free port, which the log names.",
+          "minLength": 1,
+          "default": "127.0.0.1:8080"
+        },
+        "token": {
+          "description": "The bearer token clients present (`Authorization: Bearer <token>`): printable ASCII\nwithout spaces. A secret: write it here, or read it with `{ env = \"NAME\" }` or\n`{ file = \"PATH\" }`. With a token every endpoint needs it.",
+          "$ref": "#/$defs/SecretValue2"
+        },
+        "token_file": {
+          "type": "string",
+          "description": "A file that holds the token; surrounding whitespace is ignored. The same as\n`token = { file = \"PATH\" }`; only one of `token` and `token_file` may be set."
+        }
+      },
+      "description": "The local management API.\n\nThe API speaks plain HTTP. Without a token it must listen on a loopback address, where the\nread endpoints are then open; the pairing codes and writing the configuration always need a\ntoken."
+    },
+    "SecretValue2": {
+      "anyOf": [
+        {
+          "type": "string",
+          "description": "The secret written into the configuration file itself."
+        },
+        {
+          "$ref": "#/$defs/EnvSource",
+          "description": "The secret is read from an environment variable."
+        },
+        {
+          "$ref": "#/$defs/FileSource",
+          "description": "The secret is read from a file."
+        }
+      ],
+      "description": "A secret: the value itself, `{ env = \"NAME\" }` to read it from an environment variable, or `{ file = \"PATH\" }` to read it from a file (surrounding whitespace is ignored)."
     }
   }
 }

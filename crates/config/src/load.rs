@@ -25,6 +25,9 @@ use crate::validate::{KeyPath, Validator};
 mod adapters;
 #[cfg(feature = "role-bridge")]
 mod devices;
+mod management;
+
+pub use management::ManagementConfig;
 
 /// A configuration file to load: its text and what is known about where it came from.
 #[derive(Debug, Clone, Copy)]
@@ -58,6 +61,9 @@ pub struct Config {
     pub bridge: Option<BridgeSection>,
     /// Adapter instances by id.
     pub adapters: BTreeMap<String, AdapterConfig>,
+    /// The management API, if the section is present. A build without the Cargo feature
+    /// `mgmt-api` refuses the section, so this is `None` there.
+    pub management: Option<ManagementConfig>,
     /// Bridged devices by id, each with the mapping of its adapter's kind.
     #[cfg(feature = "role-bridge")]
     pub devices: BTreeMap<String, DeviceConfig>,
@@ -164,8 +170,8 @@ pub struct Loaded {
     /// Warnings; contains no errors.
     pub report: Report,
     /// The sections present in the file, in file order of their names: `node`, `network`,
-    /// `state`, `log`, `bridge`, `adapters.<id>` per adapter instance and `devices.<id>` per
-    /// device.
+    /// `state`, `log`, `bridge`, `management`, `adapters.<id>` per adapter instance and
+    /// `devices.<id>` per device.
     pub sections: Vec<String>,
 }
 
@@ -177,6 +183,8 @@ pub(crate) struct Build {
     pub(crate) linux: bool,
     /// Whether the binary can write JSON log lines (feature `log-json`).
     pub(crate) log_json: bool,
+    /// Whether the binary serves the management API (feature `mgmt-api`).
+    pub(crate) mgmt_api: bool,
 }
 
 impl Build {
@@ -186,6 +194,7 @@ impl Build {
             adapter_kinds: adapter_kinds(),
             linux: cfg!(target_os = "linux"),
             log_json: cfg!(feature = "log-json"),
+            mgmt_api: cfg!(feature = "mgmt-api"),
         }
     }
 }
@@ -255,6 +264,7 @@ pub(crate) fn load_with_build(
                 passcode: Some(passcode),
                 state: Some(state),
                 adapters: Some(adapters),
+                management: Some(management),
                 #[cfg(feature = "role-bridge")]
                     devices: Some(devices),
             },
@@ -264,6 +274,7 @@ pub(crate) fn load_with_build(
                 passcode,
                 state,
                 adapters,
+                management,
                 #[cfg(feature = "role-bridge")]
                 devices,
             ),
@@ -292,7 +303,12 @@ fn check_structure(
         document.get_ref(),
         &document.span(),
         &KeyPath::default(),
-        &["bridge", "adapters", "devices"],
+        // Without the management API the section is refused as a whole, below.
+        if build.mgmt_api {
+            &["bridge", "adapters", "devices"]
+        } else {
+            &["bridge", "adapters", "devices", "management"]
+        },
         out,
     );
 
@@ -322,6 +338,11 @@ fn check_structure(
                 }
             }
             "adapters" => check_adapters(&validator, schema, value, build, out),
+            "management" if !build.mgmt_api => out.error(
+                &key.span(),
+                "the `[management]` section: this build has no management API (Cargo feature \
+                 `mgmt-api`)",
+            ),
             _ => {}
         }
     }
@@ -439,6 +460,8 @@ struct Resolved {
     passcode: Option<Secret<u32>>,
     state: Option<StateConfig>,
     adapters: Option<BTreeMap<String, AdapterConfig>>,
+    /// The management API; the inner `None` when the file has no `[management]` section.
+    management: Option<Option<ManagementConfig>>,
     #[cfg(feature = "role-bridge")]
     devices: Option<BTreeMap<String, DeviceConfig>>,
 }
@@ -481,11 +504,29 @@ fn check_rules(
         );
     }
 
+    // The placeholder of a redacted configuration is never a secret: a file that holds it was
+    // copied from the management API's output without the secret being filled in.
+    for (span, key) in crate::redact::placeholder_positions(document.get_ref()) {
+        out.error(
+            &span,
+            format!(
+                "`{key}` is the placeholder `\"{}\"` that stands for a secret in the output of \
+                 the management API; write the secret itself",
+                crate::redact::REDACTED_PLACEHOLDER
+            ),
+        );
+    }
+
     Resolved {
         passcode: check_passcode_rules(file, document, source, environment, out),
         state: resolve_state_dir(document, source, environment, out),
         adapters: file
             .and_then(|file| adapters::resolve_adapters(file, document, source, environment, out)),
+        management: if build.mgmt_api {
+            management::resolve_management(file, document, source, environment, out)
+        } else {
+            Some(None)
+        },
         #[cfg(feature = "role-bridge")]
         devices: file.and_then(|file| devices::resolve_devices(file, document, out)),
     }
@@ -594,6 +635,7 @@ fn build_config(
     passcode: Secret<u32>,
     state: StateConfig,
     adapters: BTreeMap<String, AdapterConfig>,
+    management: Option<ManagementConfig>,
     #[cfg(feature = "role-bridge")] devices: BTreeMap<String, DeviceConfig>,
 ) -> Config {
     let node = file.node;
@@ -613,6 +655,7 @@ fn build_config(
         log: file.log,
         bridge: file.bridge,
         adapters,
+        management,
         #[cfg(feature = "role-bridge")]
         devices,
     }

@@ -15,6 +15,9 @@
 //!   and come back typed (with the bridge role).
 //! - [`SecretValue`] is the form of a secret in the file; loading turns it into the engine's
 //!   [`Secret`](matter_rs_engine::Secret).
+//! - [`redact_secrets`] shows a file without its secrets and [`restore_secrets`] puts the secrets
+//!   of the current file back into an edited copy; the management API reads and writes the file
+//!   through the two.
 //! - [`new_starter_config`] produces the commented starter file with a fresh passcode and
 //!   discriminator.
 //!
@@ -33,6 +36,7 @@ mod markdown;
 mod model;
 mod passcode;
 mod paths;
+mod redact;
 mod schema;
 mod secret;
 mod starter;
@@ -44,14 +48,17 @@ pub use adapters::{AdapterConfig, AdapterKind, adapter_kinds};
 pub use diagnostic::{Diagnostic, Location, Report, Severity};
 pub use environment::{Environment, Platform, SystemEnvironment};
 pub use error::Error;
-pub use load::{Config, ConfigSource, Loaded, NodeConfig, StateConfig, load_source};
+pub use load::{
+    Config, ConfigSource, Loaded, ManagementConfig, NodeConfig, StateConfig, load_source,
+};
 #[cfg(feature = "role-bridge")]
 pub use load::{DeviceConfig, DeviceMapping, PartConfig};
 #[cfg(feature = "schema")]
 pub use markdown::reference_markdown;
 pub use model::{
-    BridgeSection, ConfigFile, DEFAULT_PORT, DEFAULT_PRODUCT_ID, DEFAULT_VENDOR_ID, DeviceSection,
-    LogFormat, LogLevel, LogSection, NetworkSection, NodeSection, PartSection, StateSection,
+    BridgeSection, ConfigFile, DEFAULT_MANAGEMENT_LISTEN, DEFAULT_PORT, DEFAULT_PRODUCT_ID,
+    DEFAULT_VENDOR_ID, DeviceSection, LogFormat, LogLevel, LogSection, ManagementSection,
+    NetworkSection, NodeSection, PartSection, StateSection,
 };
 pub use passcode::{
     DISCRIMINATOR_MAX, PASSCODE_MAX, PasscodeError, TEST_PASSCODE, check_passcode,
@@ -60,6 +67,7 @@ pub use passcode::{
 pub use paths::{
     CONFIG_ENV, ConfigPathSource, default_config_path, default_state_dir, resolve_config_path,
 };
+pub use redact::{REDACTED_PLACEHOLDER, RedactedConfig, redact_secrets, restore_secrets};
 pub use schema::config_schema;
 #[cfg(feature = "schema")]
 pub use schema::json_schema;

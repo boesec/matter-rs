@@ -166,3 +166,16 @@ The mapping of one part of a composed device.
 |---|---|---|---|
 | `prefix` | string, not empty | – | The item level of this part's attributes; the part's index when absent. |
 | `items` | a table | – | Deviations per attribute of this part, as in the device's `items`. |
+
+## `[management]`
+
+The local management API: an HTTP interface to read the status, the devices and the pairing information of the node and to read, check and write this file. It needs a build with the Cargo feature `mgmt-api`; the API itself is described in `doc/mgmt-api.md`.
+
+This section is optional.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | boolean | `false` | Serve the management API. `false` keeps the section without serving it. |
+| `listen` | string, not empty | `"127.0.0.1:8080"` | The address and port to listen on, an IP address with a port: `127.0.0.1:8080`, `[::1]:8080`, `0.0.0.0:8080`. An address that is not a loopback address needs a token. Port `0` takes a free port, which the log names. |
+| `token` | string, or a table with `env`, or a table with `file` | – | The bearer token clients present (`Authorization: Bearer <token>`): printable ASCII without spaces. A secret: write it here, or read it with `{ env = "NAME" }` or `{ file = "PATH" }`. With a token every endpoint needs it. |
+| `token_file` | string | – | A file that holds the token; surrounding whitespace is ignored. The same as `token = { file = "PATH" }`; only one of `token` and `token_file` may be set. |
