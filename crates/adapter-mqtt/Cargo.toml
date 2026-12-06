@@ -13,6 +13,15 @@ default = []
 # Feeds a bridge: the device mapping and the adapter itself. Selected by the binary's
 # `role-bridge` feature. Without it the crate holds the configuration types only.
 role-bridge = ["dep:matter-rs-bridge", "matter-rs-adapter-api/role-bridge"]
+# `mqtts://` and `tls_ca`: TLS to the broker through rustls (ring provider). Selected by the
+# binary's `mqtt-tls` feature. Without it both are refused by the configuration checks, never
+# replaced by plain MQTT.
+tls = [
+    "dep:rustls",
+    "dep:rustls-pki-types",
+    "dep:rustls-native-certs",
+    "rumqttc/use-rustls-no-provider",
+]
 
 [dependencies]
 matter-rs-engine = { workspace = true, features = ["std"] }
@@ -23,8 +32,12 @@ log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 schemars = { workspace = true }
-# The MQTT client; see the workspace manifest for why its TLS features are off.
+# The MQTT client; see the workspace manifest for how its TLS transport is used.
 rumqttc = { workspace = true }
+# TLS (feature `tls`): the client configuration, the CA file's PEM, the system's roots.
+rustls = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true, optional = true }
+rustls-native-certs = { workspace = true, optional = true }
 # The adapter runs on tokio: sockets through rumqttc, the backoff timer, the node-state channel.
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 
