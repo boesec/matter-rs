@@ -170,7 +170,9 @@ fn schema(markdown: bool) -> ExitCode {
 #[cfg(not(feature = "schema"))]
 fn schema(_markdown: bool) -> ExitCode {
     eprintln!(
-        "error: this build has no schema export (feature `schema`); the JSON schema and the          configuration reference are published with the source as doc/config.schema.json and          doc/config.md"
+        "error: this build has no schema export (feature `schema`); the JSON schema and the \
+         configuration reference are published with the source as doc/config.schema.json and \
+         doc/config.md"
     );
     ExitCode::from(EXIT_USAGE)
 }
