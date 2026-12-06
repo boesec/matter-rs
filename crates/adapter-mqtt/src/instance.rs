@@ -2,6 +2,9 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "role-bridge")]
+use matter_rs_adapter_api::NodeIdentity;
+#[cfg(feature = "role-bridge")]
 use serde_json::{Map, Value, json};
 
 /// The specification version the instance implements.
@@ -9,23 +12,16 @@ pub const SPEC_VERSION: &str = "2.0";
 /// The adapter name in `info`.
 pub const ADAPTER_NAME: &str = "matter-rs";
 
-/// The Matter identity of the node, published in `info` under `matter`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BridgeIdentity {
-    /// The vendor id the node announces.
-    pub vendor_id: u16,
-    /// The product id the node announces.
-    pub product_id: u16,
-}
-
-/// Builds the retained `<name>/info` document (specification section 6).
+/// Builds the retained `<name>/info` document (specification section 6); the node's Matter
+/// identity, when the host gives it, goes under `matter`.
+#[cfg(feature = "role-bridge")]
 #[must_use]
 pub fn info_document(
     version: &str,
     host: Option<&str>,
     pid: u32,
     started: SystemTime,
-    identity: Option<BridgeIdentity>,
+    identity: Option<NodeIdentity>,
 ) -> String {
     let mut info = Map::new();
     info.insert(String::from("name"), json!(ADAPTER_NAME));
@@ -114,9 +110,7 @@ pub fn host_name() -> Option<String> {
 mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
-    use serde_json::Value;
-
-    use super::{BridgeIdentity, info_document, iso8601};
+    use super::iso8601;
 
     #[test]
     fn iso8601_formats_known_instants() {
@@ -129,14 +123,20 @@ mod tests {
         assert_eq!(iso8601(late), "2099-12-31T23:59:59Z");
     }
 
+    #[cfg(feature = "role-bridge")]
     #[test]
     fn info_has_the_fields_of_section_six() {
+        use matter_rs_adapter_api::NodeIdentity;
+        use serde_json::Value;
+
+        use super::info_document;
+
         let text = info_document(
             "0.1.0",
             Some("bridge-host"),
             4242,
             UNIX_EPOCH + Duration::from_secs(86_400),
-            Some(BridgeIdentity {
+            Some(NodeIdentity {
                 vendor_id: 0xFFF1,
                 product_id: 0x8001,
             }),

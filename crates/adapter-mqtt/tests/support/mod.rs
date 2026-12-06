@@ -11,8 +11,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use matter_rs_adapter_api::{AdapterId, Health, Supervisor, SupervisorOptions, TokioTimer};
-use matter_rs_adapter_mqtt::{BridgeIdentity, Config, DeviceDefinition, MqttAdapter, NodeState};
+use matter_rs_adapter_api::{
+    AdapterFactory, AdapterId, Health, Supervisor, SupervisorOptions, TokioTimer,
+};
+use matter_rs_adapter_mqtt::{Config, DeviceDefinition, MqttAdapter};
 use matter_rs_bridge::{Bridge, DeviceKey, DeviceKind, Options};
 use matter_rs_engine::testing::FakeEngine;
 use matter_rs_engine::{
@@ -22,7 +24,7 @@ use matter_rs_engine::{
 use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, QoS};
 use tokio::io::copy_bidirectional;
 use tokio::net::TcpStream as TokioTcpStream;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 pub const VENDOR_ID: u16 = 0xFFF1;
@@ -311,7 +313,6 @@ impl Drop for TestClient {
 pub struct Harness {
     pub fake: FakeEngine,
     pub supervisor: Supervisor,
-    pub node_state: watch::Sender<Option<NodeState>>,
     run: JoinHandle<Result<(), matter_rs_adapter_api::Error>>,
 }
 
@@ -384,20 +385,15 @@ impl Harness {
         .await
         .expect("the bridge starts");
         let supervisor = Supervisor::new(bridge, SupervisorOptions::default());
-        let (node_state, receiver) = watch::channel(Some(NodeState::default()));
+        supervisor.set_node_identity(matter_rs_adapter_api::NodeIdentity {
+            vendor_id: VENDOR_ID,
+            product_id: PRODUCT_ID,
+        });
         let id = AdapterId::new("mqtt", "test");
+        let definitions = devices.into_iter().map(Into::into).collect();
         supervisor
-            .add(id.clone(), move || {
-                MqttAdapter::build(
-                    id.clone(),
-                    config.clone(),
-                    devices.clone(),
-                    Some(BridgeIdentity {
-                        vendor_id: VENDOR_ID,
-                        product_id: PRODUCT_ID,
-                    }),
-                    receiver.clone(),
-                )
+            .add_with_devices(id.clone(), definitions, move || {
+                MqttAdapter::build(id.clone(), config.clone())
             })
             .expect("the adapter is added");
         let run = tokio::spawn({
@@ -407,7 +403,6 @@ impl Harness {
         Self {
             fake,
             supervisor,
-            node_state,
             run,
         }
     }

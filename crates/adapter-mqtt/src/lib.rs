@@ -11,9 +11,12 @@
 //! - [`Config`] is the `[adapters.<id>]` section of kind `mqtt`; [`Mapping`] the `mapping` of a
 //!   `[devices.<id>]` table on such an adapter. Both carry serde and schemars derives, so the
 //!   configuration crate composes them into its schema.
-//! - [`MqttFactory`] implements the adapter factory of the contract; [`MqttAdapter::build`] is
-//!   the constructor the service uses, with the devices, the node's identity and the channel
-//!   that tells the adapter whether the node runs.
+//! - [`MqttAdapter`] implements the adapter factory of the contract: it is built from its
+//!   configuration alone and takes its devices, the node's identity and the node's
+//!   commissioning state from the adapter context when it runs. A configured device reaches it
+//!   as a contract `DeviceDefinition` whose settings are the device's [`Mapping`] (the
+//!   conversion from [`DeviceDefinition`] does that); [`resolve_devices`] checks such a list
+//!   before the node starts.
 //! - [`mapping::resolve`] turns a device definition into topics and [`Transform`]s and reports
 //!   every problem with its key path; the configuration loader runs it for its diagnostics.
 //! - [`payload`] parses whatever a broker delivers without a panic; the `fuzz/` crate feeds it.
@@ -37,14 +40,13 @@ pub mod payload;
 pub mod transform;
 
 #[cfg(feature = "role-bridge")]
-pub use adapter::{KIND, MqttAdapter, MqttFactory, NodeState, NodeStateReceiver, no_node_state};
+pub use adapter::{KIND, MqttAdapter, resolve_devices};
 pub use config::{
     BrokerUrl, Config, ConfigIssue, DEFAULT_KEEP_ALIVE, DEFAULT_NAME, DEFAULT_PORT,
     DEFAULT_RECONNECT_INITIAL, DEFAULT_RECONNECT_MAX, DEFAULT_TLS_PORT, Reconnect, SecretText,
     UrlProblem,
 };
 pub use error::Error;
-pub use instance::BridgeIdentity;
 #[cfg(feature = "role-bridge")]
 pub use mapping::{
     DeviceDefinition, ItemMapping, Mapping, MappingError, PartDefinition, PartMapping,

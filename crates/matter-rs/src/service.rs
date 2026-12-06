@@ -8,9 +8,9 @@
 //! 3. starts the rs-matter engine (on its own thread) with the bridge role on it;
 //! 4. starts the adapters on the bridge under the adapter supervisor ([`start_adapters`], the
 //!    wiring point of the adapters: one instance per `[adapters.<id>]` table, each with the
-//!    `[devices.<id>]` tables that name it);
-//! 5. pulls the node's events from the supervisor in one task, logs the node's lifecycle and
-//!    keeps the adapters informed about the node's state;
+//!    `[devices.<id>]` tables that name it; the supervisor tells every adapter the node's
+//!    identity and commissioning state);
+//! 5. pulls the node's events from the supervisor in one task and logs the node's lifecycle;
 //! 6. waits for a stop signal, then stops the adapters and the bridge, in that order, and drops
 //!    the supervisor, which owns the bridge and so the engine. The engine flushes its deferred
 //!    persistence before its thread ends, and the drop waits for that thread, so the state
@@ -37,16 +37,16 @@ use crate::logging::{self, Output};
 use crate::signals::StopSignals;
 use crate::{EXIT_FAILURE, error_chain};
 
+#[cfg(all(feature = "role-bridge", feature = "adapter-mqtt"))]
+use matter_rs_adapter_api::{AdapterFactory, DeviceDefinition};
 #[cfg(feature = "role-bridge")]
 use matter_rs_adapter_api::{AdapterId, Supervisor, SupervisorOptions, TokioTimer};
 #[cfg(all(feature = "role-bridge", feature = "adapter-mqtt"))]
-use matter_rs_adapter_mqtt::{BridgeIdentity, MqttAdapter, NodeState};
+use matter_rs_adapter_mqtt::{MqttAdapter, resolve_devices};
 #[cfg(feature = "role-bridge")]
 use matter_rs_bridge::{Bridge, BridgeEvent, Options};
 #[cfg(feature = "role-bridge")]
 use matter_rs_config::AdapterConfig;
-#[cfg(all(feature = "role-bridge", feature = "adapter-mqtt"))]
-use tokio::sync::watch;
 #[cfg(feature = "role-bridge")]
 use tokio::task::JoinHandle;
 
@@ -202,56 +202,14 @@ pub(crate) fn unique_id(storage: &dyn Storage) -> Result<String, StartError> {
 ///
 /// This is the wiring point of the adapters: [`start_adapters`] adds one adapter instance per
 /// `[adapters.<id>]` table to the supervisor through the adapter's factory, with the
-/// `[devices.<id>]` tables that name the instance and a channel that tells the adapter the
-/// node's state; [`Adapters::run`] runs the supervisor, [`Adapters::stop`] stops the adapters
-/// and the bridge.
+/// `[devices.<id>]` tables that name the instance as its device definitions, and gives the
+/// supervisor the node's identity; [`Adapters::run`] runs the supervisor, which also keeps the
+/// adapters informed about the node's commissioning state, and [`Adapters::stop`] stops the
+/// adapters and the bridge.
 #[cfg(feature = "role-bridge")]
 pub(crate) struct Adapters {
     supervisor: Supervisor,
     run: Option<JoinHandle<Result<(), matter_rs_adapter_api::Error>>>,
-    node_state: NodeStateFeed,
-}
-
-/// What the adapters learn about the node: whether it is commissioned, whether a commissioning
-/// window is open and how many fabrics it has. Fed from the node's events; read by the adapters
-/// that publish it (the MQTT adapter's bridge instance).
-#[cfg(feature = "role-bridge")]
-#[derive(Clone)]
-struct NodeStateFeed {
-    #[cfg(feature = "adapter-mqtt")]
-    sender: Arc<watch::Sender<Option<NodeState>>>,
-}
-
-#[cfg(feature = "role-bridge")]
-impl NodeStateFeed {
-    fn new() -> Self {
-        Self {
-            #[cfg(feature = "adapter-mqtt")]
-            sender: Arc::new(watch::channel(None).0),
-        }
-    }
-
-    /// Reads the node's state from the bridge and passes it on.
-    #[allow(clippy::unused_async, unused_variables)]
-    async fn refresh(&self, bridge: &Bridge) {
-        #[cfg(feature = "adapter-mqtt")]
-        {
-            let (commissioning, fabrics) =
-                tokio::join!(bridge.commissioning_state(), bridge.fabrics());
-            match (commissioning, fabrics) {
-                (Ok(state), Ok(fabrics)) => {
-                    self.sender.send_replace(Some(NodeState {
-                        commissioned: state.commissioned,
-                        window_open: state.window.is_some(),
-                        fabric_count: u32::try_from(fabrics.len()).unwrap_or(u32::MAX),
-                    }));
-                }
-                (Err(error), _) | (_, Err(error)) => {
-                    warn!(error = %error_chain(&error), "node state unknown");
-                }
-            }
-        }
-    }
 }
 
 #[cfg(feature = "role-bridge")]
@@ -285,7 +243,8 @@ impl Adapters {
     }
 }
 
-/// Adds the configured adapter instances to the supervisor, each with its devices.
+/// Adds the configured adapter instances to the supervisor, each with its devices, and gives
+/// the supervisor the node's identity for the adapters.
 ///
 /// # Errors
 ///
@@ -294,41 +253,35 @@ impl Adapters {
 #[cfg(feature = "role-bridge")]
 #[cfg_attr(not(feature = "adapter-mqtt"), allow(unused_variables))]
 pub(crate) fn start_adapters(adapters: &Adapters, config: &Config) -> Result<(), StartError> {
+    adapters
+        .supervisor
+        .set_node_identity(matter_rs_adapter_api::NodeIdentity {
+            vendor_id: config.node.vendor_id,
+            product_id: config.node.product_id,
+        });
     for (id, instance) in &config.adapters {
         let adapter_id = AdapterId::new(instance_kind(instance), id.clone());
         match instance {
             #[cfg(feature = "adapter-mqtt")]
             AdapterConfig::Mqtt(mqtt) => {
-                let devices = config.mqtt_devices(id);
-                let identity = BridgeIdentity {
-                    vendor_id: config.node.vendor_id,
-                    product_id: config.node.product_id,
-                };
-                let node_state = adapters.node_state.sender.subscribe();
-                // Build once now so that a configuration error is a start-up error, not a
-                // failed instance in the health report.
-                MqttAdapter::build(
-                    adapter_id.clone(),
-                    mqtt.clone(),
-                    devices.clone(),
-                    Some(identity),
-                    node_state.clone(),
-                )
-                .map_err(|error| {
-                    StartError::new(&format!("adapter `{id}` cannot start"), &error)
-                })?;
+                let devices: Vec<DeviceDefinition> = config
+                    .mqtt_devices(id)
+                    .into_iter()
+                    .map(Into::into)
+                    .collect();
+                // Build and resolve once now, so that a bad configuration or mapping is a
+                // start-up error, not a failed instance in the health report.
+                MqttAdapter::build(adapter_id.clone(), mqtt.clone())
+                    .and_then(|_| resolve_devices(mqtt, &devices))
+                    .map_err(|error| {
+                        StartError::new(&format!("adapter `{id}` cannot start"), &error)
+                    })?;
                 let (mqtt, factory_id) = (mqtt.clone(), adapter_id.clone());
                 let device_count = devices.len();
                 adapters
                     .supervisor
-                    .add(adapter_id, move || {
-                        MqttAdapter::build(
-                            factory_id.clone(),
-                            mqtt.clone(),
-                            devices.clone(),
-                            Some(identity),
-                            node_state.clone(),
-                        )
+                    .add_with_devices(adapter_id, devices, move || {
+                        MqttAdapter::build(factory_id.clone(), mqtt.clone())
                     })
                     .map_err(|error| {
                         StartError::new(&format!("adapter `{id}` cannot be added"), &error)
@@ -413,22 +366,14 @@ async fn serve_bridge(config: Config, mut signals: StopSignals) -> Result<(), St
     let mut adapters = Adapters {
         supervisor: Supervisor::new(bridge, SupervisorOptions::default()),
         run: None,
-        node_state: NodeStateFeed::new(),
     };
-    adapters
-        .node_state
-        .refresh(adapters.supervisor.bridge())
-        .await;
     if let Err(error) = start_adapters(&adapters, &config) {
         let _ = adapters.supervisor.bridge().stop().await;
         drop_adapters(adapters).await;
         return Err(error);
     }
     adapters.run();
-    let mut events = tokio::spawn(pump_events(
-        adapters.supervisor.clone(),
-        adapters.node_state.clone(),
-    ));
+    let mut events = tokio::spawn(pump_events(adapters.supervisor.clone()));
 
     match adapters.supervisor.bridge().commissioning_state().await {
         Ok(state) => {
@@ -505,10 +450,10 @@ async fn drop_adapters(adapters: Adapters) {
 }
 
 /// Pulls the node's events from the supervisor until the node stops and returns why it stopped.
-/// Device commands never arrive here: the supervisor routes them to the adapters. Every change
-/// of the commissioning state or the fabrics is passed on to the adapters.
+/// Device commands never arrive here: the supervisor routes them to the adapters, and it passes
+/// every change of the commissioning state or the fabrics on to them itself.
 #[cfg(feature = "role-bridge")]
-async fn pump_events(supervisor: Supervisor, node_state: NodeStateFeed) -> StopReason {
+async fn pump_events(supervisor: Supervisor) -> StopReason {
     let events = supervisor.events();
     loop {
         match events.next().await {
@@ -518,7 +463,6 @@ async fn pump_events(supervisor: Supervisor, node_state: NodeStateFeed) -> StopR
                     window = ?state.window,
                     "commissioning state changed"
                 );
-                node_state.refresh(supervisor.bridge()).await;
             }
             Some(BridgeEvent::FabricAdded(fabric)) => {
                 info!(
@@ -527,11 +471,9 @@ async fn pump_events(supervisor: Supervisor, node_state: NodeStateFeed) -> StopR
                     label = fabric.label.as_str(),
                     "joined a fabric"
                 );
-                node_state.refresh(supervisor.bridge()).await;
             }
             Some(BridgeEvent::FabricRemoved(index)) => {
                 info!(fabric = index.raw(), "left a fabric");
-                node_state.refresh(supervisor.bridge()).await;
             }
             Some(BridgeEvent::Stopped(reason)) => {
                 info!(?reason, "node stopped");
