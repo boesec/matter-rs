@@ -6,12 +6,17 @@
 //! before the next attempt. The adapter task does everything else: it adds the devices to the
 //! bridge, routes incoming messages to attributes and reachability, turns device commands into
 //! `set` messages, publishes the bridge's own state and answers the host's shutdown.
+//!
+//! Everything the run needs besides its configuration comes from the context: the device
+//! definitions with their [`Mapping`] as settings, the node's identity for `info` and its
+//! commissioning state for `connected` and `status/commissioning/...`.
 
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime};
 
 use matter_rs_adapter_api::{
-    Adapter, AdapterContext, AdapterFactory, AdapterId, BoxFuture, Error, Health,
+    Adapter, AdapterContext, AdapterFactory, AdapterId, BoxFuture, DeviceDefinition as Definition,
+    DeviceSettings, Error, Health, NodeIdentity, NodeStateWatch, PartDefinition as GenericPart,
 };
 use matter_rs_bridge::{
     Attribute, CommandEvent, DeviceCommand, DeviceHandle, InitialValues, PartIndex,
@@ -25,47 +30,23 @@ use tokio::time::sleep;
 
 use crate::attributes;
 use crate::config::{BrokerUrl, Config, Reconnect, SecretText};
-use crate::instance::{self, BridgeIdentity};
-use crate::mapping::{self, DeviceDefinition, ResolvedDevice};
+use crate::instance;
+use crate::mapping::{self, DeviceDefinition, Mapping, ResolvedDevice};
 use crate::payload;
 
 /// The kind the configuration selects this adapter with.
 pub const KIND: &str = "mqtt";
 
-/// The state of the node that the bridge instance publishes under
-/// `<name>/status/commissioning/...`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct NodeState {
-    /// Whether the node is part of at least one fabric.
-    pub commissioned: bool,
-    /// Whether a commissioning window is open.
-    pub window_open: bool,
-    /// How many fabrics the node is part of.
-    pub fabric_count: u32,
-}
-
-/// Where the adapter learns the node's state from: a watch channel the host feeds. `None` means
-/// the node is not running yet (the instance then publishes `connected` as `1`); `Some` means it
-/// runs (`2`).
-pub type NodeStateReceiver = watch::Receiver<Option<NodeState>>;
-
-/// A node state channel that never says the node runs, for hosts without a node.
-#[must_use]
-pub fn no_node_state() -> NodeStateReceiver {
-    let (sender, receiver) = watch::channel(None);
-    // Keeping the sender alive keeps `changed()` pending instead of erroring.
-    std::mem::forget(sender);
-    receiver
-}
-
-/// The adapter instance before it runs.
+/// The adapter instance before it runs; also its factory.
+///
+/// [`build`](AdapterFactory::build) takes the instance's configuration only. The devices come
+/// with the context when the instance runs: each [`DeviceDefinition`](Definition) of the
+/// context carries the device's [`Mapping`] as its settings (see the conversion from the
+/// configuration's [`mapping::DeviceDefinition`]).
 pub struct MqttAdapter {
     instance: String,
     config: Config,
     url: BrokerUrl,
-    devices: Vec<ResolvedDevice>,
-    identity: Option<BridgeIdentity>,
-    node_state: NodeStateReceiver,
 }
 
 impl core::fmt::Debug for MqttAdapter {
@@ -73,96 +54,127 @@ impl core::fmt::Debug for MqttAdapter {
         f.debug_struct("MqttAdapter")
             .field("instance", &self.instance)
             .field("url", &self.url)
-            .field("devices", &self.devices.len())
             .finish_non_exhaustive()
     }
 }
 
-impl MqttAdapter {
-    /// Builds an instance with its devices, the node's identity for `info` and the channel it
-    /// learns the node's state from. Cheap and side-effect free: nothing connects before
+impl AdapterFactory for MqttAdapter {
+    const KIND: &'static str = KIND;
+    type Config = Config;
+
+    /// Builds an instance. Cheap and side-effect free: nothing connects before
     /// [`Adapter::run`].
     ///
     /// # Errors
     ///
-    /// [`Error::Config`] when the configuration or a mapping is not usable: a bad URL, an
-    /// unresolved password, a device whose mapping does not fit its kind, two devices with one
-    /// key, or a device whose source is the bridge's own instance name.
-    pub fn build(
-        id: AdapterId,
-        config: Config,
-        devices: Vec<DeviceDefinition>,
-        identity: Option<BridgeIdentity>,
-        node_state: NodeStateReceiver,
-    ) -> Result<Box<dyn Adapter>, Error> {
-        let issues = config.check();
-        if let Some(issue) = issues.first() {
-            return Err(Error::Config(issue.to_string()));
-        }
-        let url =
-            BrokerUrl::parse(&config.url).map_err(|error| Error::Config(error.to_string()))?;
-        if matches!(
-            config.password,
-            Some(SecretText::Env(_) | SecretText::File(_))
-        ) {
-            return Err(Error::Config(String::from(
-                "`password` must be resolved before the adapter is built; the configuration \
-                 loader resolves the `env` and `file` forms",
-            )));
-        }
-        let mut resolved = Vec::with_capacity(devices.len());
-        for definition in &devices {
-            let device = mapping::resolve(definition).map_err(|errors| {
-                let texts: Vec<String> = errors.iter().map(ToString::to_string).collect();
-                Error::Config(format!("device `{}`: {}", definition.key, texts.join("; ")))
-            })?;
-            if device.source.split('/').next() == Some(config.name.as_str()) {
-                return Err(Error::Config(format!(
-                    "device `{}`: its source is the bridge's own instance name `{}`",
-                    definition.key, config.name
-                )));
-            }
-            if resolved
-                .iter()
-                .any(|other: &ResolvedDevice| other.key() == device.key())
-            {
-                return Err(Error::Config(format!(
-                    "device `{}` is defined twice",
-                    definition.key
-                )));
-            }
-            resolved.push(device);
-        }
+    /// [`Error::Config`] when the configuration is not usable: a bad URL, TLS, or an unresolved
+    /// password.
+    fn build(id: AdapterId, config: Config) -> Result<Box<dyn Adapter>, Error> {
+        let url = check_config(&config)?;
         Ok(Box::new(Self {
             instance: id.instance,
             config,
             url,
-            devices: resolved,
-            identity,
-            node_state,
         }))
     }
 }
 
-/// The factory the configuration crate composes: an instance without devices and without a
-/// node, which publishes the broker side of the bridge instance only. The service uses
-/// [`MqttAdapter::build`] to hand over the devices and the node's state.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct MqttFactory;
+/// Checks the instance's configuration and returns its broker URL.
+fn check_config(config: &Config) -> Result<BrokerUrl, Error> {
+    let issues = config.check();
+    if let Some(issue) = issues.first() {
+        return Err(Error::Config(issue.to_string()));
+    }
+    let url = BrokerUrl::parse(&config.url).map_err(|error| Error::Config(error.to_string()))?;
+    if matches!(
+        config.password,
+        Some(SecretText::Env(_) | SecretText::File(_))
+    ) {
+        return Err(Error::Config(String::from(
+            "`password` must be resolved before the adapter is built; the configuration \
+             loader resolves the `env` and `file` forms",
+        )));
+    }
+    Ok(url)
+}
 
-impl AdapterFactory for MqttFactory {
-    const KIND: &'static str = KIND;
-    type Config = Config;
+/// Resolves the device definitions of an instance with configuration `config` into what the
+/// adapter serves. The adapter runs it at every start; the service runs it before the node
+/// starts, so that an unusable mapping is a start-up error.
+///
+/// # Errors
+///
+/// [`Error::Config`] when a definition carries no [`Mapping`] as its settings, a mapping does
+/// not fit its device, two devices have one key, or a device's source is the bridge's own
+/// instance name.
+pub fn resolve_devices(
+    config: &Config,
+    definitions: &[Definition],
+) -> Result<Vec<ResolvedDevice>, Error> {
+    let mut resolved = Vec::with_capacity(definitions.len());
+    for generic in definitions {
+        let definition = DeviceDefinition {
+            key: generic.key.clone(),
+            name: generic.name.clone(),
+            parts: generic
+                .parts
+                .iter()
+                .map(|part| mapping::PartDefinition {
+                    kind: part.kind,
+                    label: part.label.clone(),
+                })
+                .collect(),
+            mapping: generic.settings.require::<Mapping>(&generic.key)?.clone(),
+        };
+        let device = mapping::resolve(&definition).map_err(|errors| {
+            let texts: Vec<String> = errors.iter().map(ToString::to_string).collect();
+            Error::Config(format!("device `{}`: {}", definition.key, texts.join("; ")))
+        })?;
+        if device.source.split('/').next() == Some(config.name.as_str()) {
+            return Err(Error::Config(format!(
+                "device `{}`: its source is the bridge's own instance name `{}`",
+                definition.key, config.name
+            )));
+        }
+        if resolved
+            .iter()
+            .any(|other: &ResolvedDevice| other.key() == device.key())
+        {
+            return Err(Error::Config(format!(
+                "device `{}` is defined twice",
+                definition.key
+            )));
+        }
+        resolved.push(device);
+    }
+    Ok(resolved)
+}
 
-    fn build(id: AdapterId, config: Config) -> Result<Box<dyn Adapter>, Error> {
-        MqttAdapter::build(id, config, Vec::new(), None, no_node_state())
+/// A device of the configuration as the adapter contract carries it: the mapping becomes the
+/// definition's settings.
+impl From<DeviceDefinition> for Definition {
+    fn from(definition: DeviceDefinition) -> Self {
+        Self {
+            key: definition.key,
+            name: definition.name,
+            parts: definition
+                .parts
+                .into_iter()
+                .map(|part| GenericPart {
+                    kind: part.kind,
+                    label: part.label,
+                })
+                .collect(),
+            settings: DeviceSettings::new(definition.mapping),
+        }
     }
 }
 
 impl Adapter for MqttAdapter {
     fn run(self: Box<Self>, ctx: AdapterContext) -> BoxFuture<'static, Result<(), Error>> {
         Box::pin(async move {
-            let mut runner = Runner::start(*self, ctx).await?;
+            let devices = resolve_devices(&self.config, &ctx.devices().definitions())?;
+            let mut runner = Runner::start(*self, devices, ctx).await?;
             runner.serve().await
         })
     }
@@ -217,9 +229,8 @@ struct Runner {
     ctx: AdapterContext,
     config: Config,
     url: BrokerUrl,
-    identity: Option<BridgeIdentity>,
-    node_state: NodeStateReceiver,
-    node_state_live: bool,
+    identity: Option<NodeIdentity>,
+    node_state: NodeStateWatch,
     client: AsyncClient,
     events: mpsc::Receiver<Net>,
     stop_network: watch::Sender<bool>,
@@ -236,15 +247,18 @@ struct Runner {
 }
 
 impl Runner {
-    async fn start(adapter: MqttAdapter, ctx: AdapterContext) -> Result<Self, Error> {
+    async fn start(
+        adapter: MqttAdapter,
+        devices: Vec<ResolvedDevice>,
+        ctx: AdapterContext,
+    ) -> Result<Self, Error> {
         let MqttAdapter {
             instance,
             config,
             url,
-            devices,
-            identity,
-            node_state,
         } = adapter;
+        let identity = ctx.node().identity();
+        let node_state = ctx.node().state();
 
         let mut states = Vec::with_capacity(devices.len());
         let mut routes: HashMap<String, Vec<Route>> = HashMap::new();
@@ -340,7 +354,6 @@ impl Runner {
             url,
             identity,
             node_state,
-            node_state_live: true,
             client,
             events,
             stop_network,
@@ -378,14 +391,9 @@ impl Runner {
                     }
                     Some(command) => self.on_command(command).await,
                 },
-                changed = self.node_state.changed(), if self.node_state_live => {
-                    if changed.is_err() {
-                        // The host dropped its sender; the last state stands.
-                        self.node_state_live = false;
-                    } else {
-                        self.publish_node_state();
-                        self.publish_connected();
-                    }
+                _ = self.node_state.changed() => {
+                    self.publish_node_state();
+                    self.publish_connected();
                 }
             }
         }
@@ -436,7 +444,7 @@ impl Runner {
     }
 
     fn publish_connected(&self) {
-        let level = if self.node_state.borrow().is_some() {
+        let level = if self.node_state.current().is_some() {
             "2"
         } else {
             "1"
@@ -456,7 +464,7 @@ impl Runner {
     }
 
     fn publish_node_state(&mut self) {
-        let state = self.node_state.borrow_and_update().unwrap_or_default();
+        let state = self.node_state.current().unwrap_or_default();
         self.publish_status(
             self.topic("status/commissioning/commissioned"),
             Json::Bool(state.commissioned),
@@ -866,10 +874,12 @@ fn backoff(attempt: u32, reconnect: &Reconnect) -> Duration {
 mod tests {
     use std::time::Duration;
 
-    use matter_rs_adapter_api::{AdapterFactory, AdapterId, Error};
+    use matter_rs_adapter_api::{AdapterFactory, AdapterId, DeviceSettings, Error};
+    use matter_rs_bridge::{DeviceKey, DeviceKind};
 
-    use super::{MqttFactory, backoff};
+    use super::{Definition, MqttAdapter, backoff, resolve_devices};
     use crate::config::{Config, Reconnect};
+    use crate::mapping::{DeviceDefinition, Mapping, PartDefinition};
 
     fn config(text: &str) -> Config {
         toml::from_str(text).unwrap()
@@ -896,7 +906,7 @@ mod tests {
 
     /// The error of a refused build; a build that succeeds is a test failure.
     fn refused(text: &str) -> Error {
-        match MqttFactory::build(AdapterId::new(MqttFactory::KIND, "home"), config(text)) {
+        match MqttAdapter::build(AdapterId::new(MqttAdapter::KIND, "home"), config(text)) {
             Ok(_) => panic!("the configuration was accepted: {text}"),
             Err(error) => error,
         }
@@ -904,9 +914,9 @@ mod tests {
 
     #[test]
     fn factory_builds_and_refuses_bad_configurations() {
-        let id = AdapterId::new(MqttFactory::KIND, "home");
-        assert_eq!(MqttFactory::KIND, "mqtt");
-        assert!(MqttFactory::build(id, config("url = \"mqtt://broker\"")).is_ok());
+        let id = AdapterId::new(MqttAdapter::KIND, "home");
+        assert_eq!(MqttAdapter::KIND, "mqtt");
+        assert!(MqttAdapter::build(id, config("url = \"mqtt://broker\"")).is_ok());
         let error = refused("url = \"broker\"");
         assert!(
             matches!(error, Error::Config(ref m) if m.contains("`url`")),
@@ -925,5 +935,58 @@ password = { env = \"P\" }",
             matches!(error, Error::Config(ref m) if m.contains("TLS")),
             "{error}"
         );
+    }
+    fn lamp(source: &str) -> DeviceDefinition {
+        DeviceDefinition {
+            key: DeviceKey::new("lamp").unwrap(),
+            name: "Lamp".into(),
+            parts: vec![PartDefinition {
+                kind: DeviceKind::OnOffLight,
+                label: None,
+            }],
+            mapping: toml::from_str(&format!("source = \"{source}\"")).unwrap(),
+        }
+    }
+
+    #[test]
+    fn definitions_carry_the_mapping_as_settings() {
+        let definition = lamp("hue/lamp");
+        let generic = Definition::from(definition.clone());
+        assert_eq!(generic.key, definition.key);
+        assert_eq!(generic.name, "Lamp");
+        assert_eq!(generic.parts[0].kind, DeviceKind::OnOffLight);
+        assert_eq!(generic.settings.get::<Mapping>(), Some(&definition.mapping));
+
+        let config = config("url = \"mqtt://broker\"");
+        let resolved = resolve_devices(&config, &[generic]).expect("the mapping resolves");
+        assert_eq!(resolved[0].source, "hue/lamp");
+        assert_eq!(resolved[0].connected_topic, "hue/connected");
+    }
+
+    #[test]
+    fn unusable_definitions_are_configuration_errors() {
+        let config = config("url = \"mqtt://broker\"");
+        let resolve = |definitions: &[Definition]| match resolve_devices(&config, definitions) {
+            Ok(_) => panic!("the definitions were accepted"),
+            Err(Error::Config(message)) => message,
+            Err(other) => panic!("not a configuration error: {other}"),
+        };
+
+        let own = resolve(&[lamp("matter/lamp").into()]);
+        assert!(own.contains("own instance name"), "{own}");
+
+        let twice = resolve(&[lamp("hue/lamp").into(), lamp("hue/other").into()]);
+        assert!(twice.contains("defined twice"), "{twice}");
+
+        let bad = resolve(&[lamp("hue").into()]);
+        assert!(bad.contains("device `lamp`: `mapping.source`"), "{bad}");
+
+        let mut foreign: Definition = lamp("hue/lamp").into();
+        foreign.settings = DeviceSettings::new(String::from("hue/lamp"));
+        let wrong = resolve(&[foreign.clone()]);
+        assert!(wrong.contains("Mapping"), "{wrong}");
+        foreign.settings = DeviceSettings::none();
+        let missing = resolve(&[foreign]);
+        assert!(missing.contains("no settings"), "{missing}");
     }
 }
