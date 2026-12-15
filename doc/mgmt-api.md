@@ -153,7 +153,7 @@ curl -s -H "$auth" -X POST $api/config/reload
 ```
 
 The service reads its configuration file again, with the devices file it names, when it gets
-`SIGHUP` (Unix: `kill -HUP <pid>`, or `systemctl kill -s HUP matter-rs` under systemd) and on
+`SIGHUP` (Unix: `kill -HUP <pid>`, or `systemctl reload matter-rs` under systemd) and on
 `POST /config/reload`. It never watches the file. On Windows the API is the only trigger. Both
 do the same, one reload at a time:
 
