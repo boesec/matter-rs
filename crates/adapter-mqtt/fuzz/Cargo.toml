@@ -41,3 +41,10 @@ path = "fuzz_targets/z2m_devices.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "z2m_bridge_info"
+path = "fuzz_targets/z2m_bridge_info.rs"
+test = false
+doc = false
+bench = false

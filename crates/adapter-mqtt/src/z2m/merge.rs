@@ -10,12 +10,13 @@
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::info::{AvailabilitySetting, bridge_info_topic};
 use super::map::{
     ID_PREFIX, ImportOptions, ImportedDevice, Mapped, availability_lines, availability_topic,
     bridge_state_topic, map_device, printable, quoted,
 };
 use super::parse::Device;
-use super::render::{FILE_HEADER, availability_table, render_device};
+use super::render::{availability_table, file_header, render_device};
 
 /// Why an import cannot work with the existing devices file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +70,8 @@ pub struct Entry {
 pub struct ImportReport {
     /// The base topic of the `Zigbee2MQTT` instance the run was for.
     pub base_topic: String,
+    /// Whether `Zigbee2MQTT` publishes the availability of its devices, as far as the run knew.
+    pub availability: AvailabilitySetting,
     /// The entries of the device list, the coordinator not counted.
     pub listed: usize,
     /// Devices whose tables are appended.
@@ -125,6 +128,7 @@ pub fn plan_import(
 
     let mut report = ImportReport {
         base_topic: options.base_topic.to_owned(),
+        availability: options.availability,
         ..ImportReport::default()
     };
     let mut new_tables = String::new();
@@ -178,7 +182,7 @@ pub fn plan_import(
             continue;
         }
         if let Some(table) = tables.get(&imported.id) {
-            let missing = missing_availability(table);
+            let missing = missing_availability(table, options.availability);
             if !missing.is_empty() {
                 report
                     .without_availability
@@ -208,7 +212,7 @@ pub fn plan_import(
         String::new()
     } else {
         match existing {
-            None => format!("{FILE_HEADER}{new_tables}"),
+            None => format!("{}{new_tables}", file_header(options.availability)),
             // A last line without its newline is completed, not changed.
             Some(text) if !text.is_empty() && !text.ends_with('\n') => format!("\n{new_tables}"),
             Some(_) => new_tables,
@@ -330,13 +334,21 @@ fn differences(table: &toml::Value, imported: &ImportedDevice) -> Vec<String> {
     differences
 }
 
-/// The availability keys the mapping of a table does not have.
-fn missing_availability(table: &toml::Value) -> Vec<&'static str> {
+/// The availability keys the mapping of a table does not have. With `Zigbee2MQTT`'s device
+/// availability off, the device's own key is not missing.
+fn missing_availability(
+    table: &toml::Value,
+    availability: AvailabilitySetting,
+) -> Vec<&'static str> {
     let mapping = table.get("mapping");
-    ["source_availability", "availability"]
-        .into_iter()
-        .filter(|key| mapping.and_then(|mapping| mapping.get(key)).is_none())
-        .map(|key| match key {
+    let keys: &[&str] = if availability == AvailabilitySetting::Disabled {
+        &["source_availability"]
+    } else {
+        &["source_availability", "availability"]
+    };
+    keys.iter()
+        .filter(|key| mapping.and_then(|mapping| mapping.get(**key)).is_none())
+        .map(|key| match *key {
             "source_availability" => "`source_availability`",
             _ => "`availability`",
         })
@@ -427,6 +439,27 @@ impl fmt::Display for ImportReport {
                 "devices"
             }
         )?;
+        match self.availability {
+            AvailabilitySetting::Enabled => writeln!(
+                f,
+                "Zigbee2MQTT publishes the availability of its devices (its availability feature \
+                 is on)."
+            )?,
+            AvailabilitySetting::Disabled => writeln!(
+                f,
+                "Zigbee2MQTT's availability feature is off, so it publishes no availability per \
+                 device: the tables read only `source_availability` and have no `availability` \
+                 line."
+            )?,
+            AvailabilitySetting::Unknown => writeln!(
+                f,
+                "warning: the import could not read whether Zigbee2MQTT's availability feature \
+                 is on (no usable `{}` within the timeout). The tables read both availability \
+                 topics; if the feature is off, the devices stay unreachable: switch it on in \
+                 Zigbee2MQTT or remove the `availability` line of the tables.",
+                bridge_info_topic(&self.base_topic)
+            )?,
+        }
         let named = |entry: &Entry| format!("{} {}", entry.id, quoted(&entry.name));
         if !self.added.is_empty() {
             writeln!(f, "\nAdded ({}):", self.added.len())?;
@@ -478,7 +511,14 @@ impl fmt::Display for ImportReport {
                 "  To read the availability, add to the `mapping` table of such a device \
                  (before its item tables):"
             )?;
-            for (name, availability) in availability_lines(&self.base_topic) {
+            for (name, availability) in
+                availability_lines(&self.base_topic)
+                    .into_iter()
+                    .filter(|(name, _)| {
+                        self.availability != AvailabilitySetting::Disabled
+                            || *name != "availability"
+                    })
+            {
                 writeln!(f, "    {name} = {}", availability_table(&availability))?;
             }
         }
@@ -499,15 +539,24 @@ impl fmt::Display for ImportReport {
             }
         }
         if !self.added.is_empty() {
-            writeln!(
-                f,
-                "\nAn added device is reachable while Zigbee2MQTT says `online` on `{}` and on \
-                 the device's `{}`. Zigbee2MQTT publishes the latter only with its availability \
-                 feature switched on; without it, remove the `availability` line of the added \
-                 tables.",
-                bridge_state_topic(&self.base_topic),
-                availability_topic(&self.base_topic, "<friendly name>")
-            )?;
+            let state = bridge_state_topic(&self.base_topic);
+            match self.availability {
+                AvailabilitySetting::Disabled => writeln!(
+                    f,
+                    "\nAn added device is reachable while Zigbee2MQTT says `online` on `{state}`. \
+                     It has no `availability` line because the availability feature of \
+                     Zigbee2MQTT is off; with it on, add the line as shown above for devices \
+                     without one."
+                )?,
+                _ => writeln!(
+                    f,
+                    "\nAn added device is reachable while Zigbee2MQTT says `online` on `{state}` \
+                     and on the device's `{}`. Zigbee2MQTT publishes the latter only with its \
+                     availability feature switched on; without it, remove the `availability` \
+                     line of the added tables.",
+                    availability_topic(&self.base_topic, "<friendly name>")
+                )?,
+            }
         }
         Ok(())
     }

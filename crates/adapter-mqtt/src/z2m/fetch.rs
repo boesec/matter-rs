@@ -12,6 +12,7 @@ use std::time::Duration;
 use rumqttc::{AsyncClient, Event, Incoming, Outgoing, QoS};
 use tokio::time::{Instant, timeout_at};
 
+use super::info::bridge_info_topic;
 use crate::adapter::{check_config, connection_options, tls_config};
 use crate::config::Config;
 
@@ -21,6 +22,10 @@ const MAX_LIST_BYTES: usize = 32 * 1024 * 1024;
 
 /// How long the clean disconnect may take once the list is there.
 const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long the retained bridge information may take after the device list. Both are
+/// delivered right after the subscription; the grace only covers a slow broker.
+const INFO_GRACE: Duration = Duration::from_millis(1500);
 
 /// Why the device list could not be read. No message carries a credential.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +74,16 @@ pub fn devices_topic(base_topic: &str) -> String {
     format!("{base_topic}/bridge/devices")
 }
 
+/// What the broker retains of a `Zigbee2MQTT` instance for the import.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fetched {
+    /// The payload of `<base>/bridge/devices`.
+    pub devices: Vec<u8>,
+    /// The payload of `<base>/bridge/info`; `None` when the broker delivered none in the grace
+    /// time after the device list. The import does not fail for it.
+    pub bridge_info: Option<Vec<u8>>,
+}
+
 /// Connects to the broker of the adapter instance `instance` with configuration `config`,
 /// reads the message on `<base_topic>/bridge/devices` (`Zigbee2MQTT` retains it) and disconnects.
 ///
@@ -85,6 +100,35 @@ pub async fn fetch_device_list(
     base_topic: &str,
     wait: Duration,
 ) -> Result<Vec<u8>, FetchError> {
+    fetch(config, instance, base_topic, wait, false)
+        .await
+        .map(|fetched| fetched.devices)
+}
+
+/// Like [`fetch_device_list`], and also reads the retained `<base_topic>/bridge/info`. The
+/// device list is required; once it is there, the information gets a short grace time to
+/// arrive (the broker delivers both retained messages right after the subscription), and its
+/// absence is no error.
+///
+/// # Errors
+///
+/// As [`fetch_device_list`].
+pub async fn fetch_import_data(
+    config: &Config,
+    instance: &str,
+    base_topic: &str,
+    wait: Duration,
+) -> Result<Fetched, FetchError> {
+    fetch(config, instance, base_topic, wait, true).await
+}
+
+async fn fetch(
+    config: &Config,
+    instance: &str,
+    base_topic: &str,
+    wait: Duration,
+    with_info: bool,
+) -> Result<Fetched, FetchError> {
     let url = check_config(config).map_err(|error| FetchError::Config(config_message(&error)))?;
     let tls =
         tls_config(config, &url).map_err(|error| FetchError::Config(config_message(&error)))?;
@@ -92,6 +136,7 @@ pub async fn fetch_device_list(
     let mut options = connection_options(config, client_id, &url, tls);
     options.set_max_packet_size(MAX_LIST_BYTES, 64 * 1024);
     let topic = devices_topic(base_topic);
+    let info_topic = bridge_info_topic(base_topic);
     let connection = |reason: String| FetchError::Connection {
         host: url.host.clone(),
         reason,
@@ -99,8 +144,19 @@ pub async fn fetch_device_list(
 
     let (client, mut eventloop) = AsyncClient::new(options, 8);
     let deadline = Instant::now() + wait;
-    let payload = loop {
-        let Ok(polled) = timeout_at(deadline, eventloop.poll()).await else {
+    let mut devices: Option<Vec<u8>> = None;
+    let mut bridge_info: Option<Vec<u8>> = None;
+    // Set once the device list is there: how long the information may still take.
+    let mut info_deadline: Option<Instant> = None;
+    loop {
+        if devices.is_some() && (bridge_info.is_some() || !with_info) {
+            break;
+        }
+        let until = info_deadline.unwrap_or(deadline);
+        let Ok(polled) = timeout_at(until, eventloop.poll()).await else {
+            if devices.is_some() {
+                break;
+            }
             return Err(FetchError::Timeout {
                 topic,
                 waited: wait,
@@ -111,13 +167,30 @@ pub async fn fetch_device_list(
                 client
                     .try_subscribe(topic.as_str(), QoS::AtMostOnce)
                     .map_err(|error| connection(error.to_string()))?;
+                if with_info {
+                    client
+                        .try_subscribe(info_topic.as_str(), QoS::AtMostOnce)
+                        .map_err(|error| connection(error.to_string()))?;
+                }
             }
             Ok(Event::Incoming(Incoming::Publish(publish))) if publish.topic == topic => {
-                break publish.payload.to_vec();
+                devices = Some(publish.payload.to_vec());
+                info_deadline = Some(Instant::now() + INFO_GRACE);
+            }
+            Ok(Event::Incoming(Incoming::Publish(publish)))
+                if with_info && publish.topic == info_topic =>
+            {
+                bridge_info = Some(publish.payload.to_vec());
             }
             Ok(_) => {}
             Err(error) => return Err(connection(error.to_string())),
         }
+    }
+    let Some(devices) = devices else {
+        return Err(FetchError::Timeout {
+            topic,
+            waited: wait,
+        });
     };
 
     // Leave cleanly, so that the broker does not log a lost client. The list is there; a
@@ -130,7 +203,10 @@ pub async fn fetch_device_list(
             }
         }
     }
-    Ok(payload)
+    Ok(Fetched {
+        devices,
+        bridge_info,
+    })
 }
 
 /// The message of a configuration error of the adapter contract, without its wrapper.

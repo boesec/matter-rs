@@ -10,23 +10,53 @@ use std::collections::BTreeMap;
 
 use serde_json::Value as Json;
 
+use super::info::AvailabilitySetting;
 use super::map::{ImportedDevice, list, printable};
 use crate::attributes;
 use crate::mapping::{AvailabilityMapping, ItemMapping};
 
-/// The first lines of a devices file the import creates.
-pub const FILE_HEADER: &str = "\
+/// The first lines of a devices file the import creates; the last ones depend on whether
+/// `Zigbee2MQTT` publishes the availability of its devices.
+#[must_use]
+pub fn file_header(availability: AvailabilitySetting) -> String {
+    let mut out = String::from(
+        "\
 # Devices imported from Zigbee2MQTT by `matter-rs mqtt import-z2m`.
 #
 # This file is yours to edit: a later import only appends the tables of devices that are not
 # here yet and never changes or removes a line. Devices that have gone from Zigbee2MQTT, and
 # tables that differ from what Zigbee2MQTT exposes now, are only reported by the import.
 #
+",
+    );
+    out.push_str(match availability {
+        AvailabilitySetting::Enabled => {
+            "\
 # A device is reachable while Zigbee2MQTT says `online` on its `bridge/state` topic
 # (`source_availability`) and on the device's `availability` topic (`availability`).
-# Zigbee2MQTT publishes the latter only with its availability feature switched on; without
-# it, remove the `availability` line of the tables.
-";
+# Zigbee2MQTT publishes the latter because its availability feature was on at the import.
+"
+        }
+        AvailabilitySetting::Disabled => {
+            "\
+# A device is reachable while Zigbee2MQTT says `online` on its `bridge/state` topic
+# (`source_availability`). Zigbee2MQTT's availability feature was off at the import, so the
+# tables have no `availability` line; with the feature switched on, add one as the import
+# writes it for a Zigbee2MQTT that has it.
+"
+        }
+        AvailabilitySetting::Unknown => {
+            "\
+# A device is reachable while Zigbee2MQTT says `online` on its `bridge/state` topic
+# (`source_availability`) and on the device's `availability` topic (`availability`).
+# Zigbee2MQTT publishes the latter only with its availability feature switched on, and the
+# import could not read that setting. If it is off, every device stays unreachable: switch
+# the feature on, or remove the `availability` line of the tables.
+"
+        }
+    });
+    out
+}
 
 /// The table of one device, with its comment; ends with a newline.
 #[must_use]

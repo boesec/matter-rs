@@ -15,7 +15,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use matter_rs_adapter_mqtt::z2m::{
-    ImportOptions, devices_topic, fetch_device_list, parse_device_list, plan_import,
+    AvailabilitySetting, ImportOptions, devices_topic, fetch_import_data, parse_bridge_info,
+    parse_device_list, plan_import,
 };
 use matter_rs_config::{AdapterConfig, Environment, Error, Platform, SystemEnvironment, load};
 
@@ -107,9 +108,10 @@ pub(crate) fn run(config: Option<PathBuf>, args: &ImportArgs) -> ExitCode {
         }
     };
 
-    let options = ImportOptions {
+    let mut options = ImportOptions {
         base_topic: &args.base_topic,
         adapter: adapter_id,
+        availability: AvailabilitySetting::Unknown,
     };
     if let Err(message) = options.check() {
         return fail(&message);
@@ -135,16 +137,21 @@ pub(crate) fn run(config: Option<PathBuf>, args: &ImportArgs) -> ExitCode {
         Ok(runtime) => runtime,
         Err(error) => return fail(&format!("cannot start the runtime: {error}")),
     };
-    let payload = match runtime.block_on(fetch_device_list(
+    let fetched = match runtime.block_on(fetch_import_data(
         adapter,
         adapter_id,
         &args.base_topic,
         Duration::from_secs(args.timeout),
     )) {
-        Ok(payload) => payload,
+        Ok(fetched) => fetched,
         Err(error) => return fail(&format!("adapter `{adapter_id}`: {error}")),
     };
-    let devices = match parse_device_list(&payload) {
+    // Without bridge information the setting stays unknown; the report says so.
+    options.availability = fetched
+        .bridge_info
+        .as_deref()
+        .map_or(AvailabilitySetting::Unknown, parse_bridge_info);
+    let devices = match parse_device_list(&fetched.devices) {
         Ok(devices) => devices,
         Err(error) => {
             return fail(&format!(
