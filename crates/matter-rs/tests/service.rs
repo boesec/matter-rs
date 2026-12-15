@@ -451,6 +451,63 @@ fn run_refuses_an_unusable_device_mapping() {
     assert!(started.elapsed() < START_TIMEOUT, "{:?}", started.elapsed());
 }
 
+/// The node is sized by the configuration: the log names the endpoints needed, the limit and
+/// where the limit comes from.
+#[test]
+fn run_logs_the_endpoint_capacity() {
+    let directory = scratch("capacity");
+    let config = write_config(&directory, "text", "info");
+    let service = Service::start(&config);
+    let line = service.wait_for("endpoint capacity", START_TIMEOUT);
+    for expected in [
+        "needed=2",
+        "limit=18",
+        "headroom=16",
+        "derived from the configured devices",
+    ] {
+        assert!(line.contains(expected), "{expected:?} missing in {line:?}");
+    }
+    service.wait_for(READY, START_TIMEOUT);
+    service.signal("TERM");
+    let (status, lines, _) = service.wait_exit(STOP_TIMEOUT);
+    assert_eq!(status.code(), Some(0), "{}", lines.join("\n"));
+}
+
+/// A configuration whose devices need more endpoints than `node.max_endpoints` stops `run`
+/// before the node exists, with the need and the limit in the message.
+#[cfg(feature = "adapter-mqtt")]
+#[test]
+fn run_refuses_devices_beyond_max_endpoints() {
+    let directory = scratch("beyond-capacity");
+    let config = write_config(&directory, "text", "info");
+    let mut text = fs::read_to_string(&config)
+        .expect("read the configuration")
+        .replace(
+            "discriminator = 2049",
+            "discriminator = 2049\nmax_endpoints = 3",
+        );
+    text.push_str(
+        "\n[adapters.home]\nkind = \"mqtt\"\nurl = \"mqtt://127.0.0.1:1\"\n\n\
+         [devices.lamp]\nkind = \"on-off-light\"\nadapter = \"home\"\n\
+         mapping = { source = \"x/lamp\" }\n\n\
+         [devices.plug]\nkind = \"on-off-plug-in-unit\"\nadapter = \"home\"\n\
+         mapping = { source = \"x/plug\" }\n",
+    );
+    write_private(&config, &text);
+
+    let (code, output) = run_once(matter_rs().arg("run").arg("--config").arg(&config));
+    assert_eq!(code, Some(1), "{output}");
+    assert!(
+        output.contains("the configuration needs 4 endpoints"),
+        "{output}"
+    );
+    assert!(
+        output.contains("`node.max_endpoints` is 3; raise it to at least 4"),
+        "{output}"
+    );
+    assert!(!output.contains(READY), "{output}");
+}
+
 #[test]
 fn log_never_contains_secrets() {
     // The JSON half needs the `log-json` feature; the text half always runs.
