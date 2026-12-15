@@ -25,6 +25,12 @@ const THERMOMETER: u16 = 3;
 const ON: CommandId = CommandId::new(0x01);
 const MOVE_TO_LEVEL_WITH_ON_OFF: CommandId = CommandId::new(0x04);
 
+async fn wait_reachable(harness: &Harness, endpoint: u16, reachable: bool) {
+    harness
+        .wait_value(endpoint, BRIDGED_DEVICE, REACHABLE, &Value::Bool(reachable))
+        .await;
+}
+
 /// Starts the broker, a source client with `hue/connected` = 2 retained, and the adapter with
 /// the two devices; waits until the adapter is healthy.
 async fn lamp_and_thermometer(extra: &str) -> (u16, TestClient, Harness) {
@@ -486,11 +492,13 @@ async fn reconnect_restores_subscriptions_and_state() {
         .await;
     let _ = watcher.collect(Duration::from_millis(300)).await;
 
-    // The broker goes away: degraded, the will fires, the devices keep their last state.
+    // The broker goes away: degraded, the will fires, every device is unreachable.
     proxy.cut();
     assert_eq!(watcher.expect("matter/connected").await.text(), "0");
     harness.wait_degraded().await;
-    assert_eq!(harness.reachable(THERMOMETER), Some(Value::Bool(true)));
+    wait_reachable(&harness, THERMOMETER, false).await;
+    // The retained `connected` is cleared while the bridge is away.
+    source.publish("hue/connected", "", true).await;
     // Several reconnect attempts fail meanwhile (backoff 50 ms, 100 ms, 200 ms, ...).
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(matches!(harness.health(), Health::Degraded(_)));
@@ -507,6 +515,10 @@ async fn reconnect_restores_subscriptions_and_state() {
     harness
         .wait_value(THERMOMETER, TEMPERATURE, MEASURED, &Value::I16(2300))
         .await;
+    // Nothing says the source is there: the device stays unreachable.
+    assert_eq!(harness.reachable(THERMOMETER), Some(Value::Bool(false)));
+    source.publish("hue/connected", "2", true).await;
+    wait_reachable(&harness, THERMOMETER, true).await;
     harness.shutdown().await;
 }
 

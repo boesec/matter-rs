@@ -138,8 +138,7 @@ configuration error reported at its key by `matter-rs validate`.
 A device is reachable (`Reachable` true for controllers, `<name>/status/devices/<id>/reachable`
 true on the broker) while all of this holds:
 
-- the bridge is connected to the broker (this counts for devices with an availability topic;
-  see below for the others);
+- the bridge is connected to the broker (this counts for every device);
 - its **source is available**: `<adapter>/connected` of its source is `2` (section 3.1); `0`,
   `1` and "never published" are unreachable. A mapping with `source_availability` reads the
   topic named there instead and does not look at `<adapter>/connected`;
@@ -194,10 +193,11 @@ How the state of such a topic is kept:
   document without the value at `path`, an array or an object where a word is expected. The
   state stays what it was and the payload is logged at debug level. No state is ever derived
   from a payload the map does not name.
-- **When the broker connection is lost the state is unknown again**, so the devices that depend
-  on an availability topic are unreachable until the topic has been received anew after the
-  reconnect (a retained topic arrives with the subscription). Devices that only follow
-  `<adapter>/connected` keep their reachability while the broker is away, as they always did.
+- **When the broker connection is lost the state is unknown again**, for the availability
+  topics and for `<adapter>/connected` alike, so every device is unreachable while the broker
+  is away. After the reconnect reachability is derived again only from what arrives (a
+  retained topic arrives with the subscription); a device stays unreachable until its source
+  has said so anew.
 - One unavailable device does not touch another: each device follows its own `availability`
   topic, and all devices that name the same `source_availability` follow that one topic
   together.
@@ -246,9 +246,8 @@ window is dropped with a log line, and the bridge keeps serving the target value
   `{ file = ... }`), or from `user:password@` in the URL. The URL is logged without them; the
   password appears in no log line, error message or report.
 - When the connection is lost the adapter reports the health `degraded` to the service, keeps the
-  bridged devices as they are (their last values stand, and so does their reachability, except
-  for devices with an [availability topic](#availability-topics), which become unreachable
-  until the topic is received again) and reconnects with
+  bridged devices' last values, marks every device unreachable (see
+  [reachability](#24-reachability)) and reconnects with
   exponential backoff from `reconnect.initial` seconds (1) doubling up to `reconnect.max` (60).
   On reconnect it republishes `connected`, `info`, the commissioning items and every `reachable`,
   and subscribes to every mapped topic again; the retained status items of the sources then
