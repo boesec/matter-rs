@@ -39,6 +39,17 @@ pub trait Environment {
     /// Any error of reading the file.
     fn read_file(&self, path: &Path) -> io::Result<String>;
 
+    /// Reads the devices file a configuration names with `devices_file`. The default reads it
+    /// like any other file; a caller that is about to create the file can answer for a missing
+    /// one.
+    ///
+    /// # Errors
+    ///
+    /// Any error of reading the file.
+    fn read_devices_file(&self, path: &Path) -> io::Result<String> {
+        self.read_file(path)
+    }
+
     /// The platform whose defaults apply.
     fn platform(&self) -> Platform;
 

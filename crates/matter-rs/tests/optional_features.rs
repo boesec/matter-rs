@@ -1,8 +1,7 @@
 //! The optional parts of the binary that a small build leaves out: JSON log output (feature
 //! `log-json`), the schema export (feature `schema`), TLS for the MQTT adapter (feature
-//! `mqtt-tls`) and the management API (feature `mgmt-api`, off by default). A build without them
-//! refuses the
-//! function clearly, naming the feature, and never falls back silently; a build with them uses
+//! `mqtt-tls`), the `Zigbee2MQTT` import (feature `z2m-import`) and the management API (feature
+//! `mgmt-api`, off by default). A build without them refuses the function clearly, naming the feature, and never falls back silently; a build with them uses
 //! it. Which half of each pair runs depends on the features the test build has, so the quality
 //! gate runs this file with the default features and with `role-bridge` alone.
 
@@ -280,4 +279,48 @@ fn management_section_is_accepted_with_the_feature() {
         describe(&output)
     );
     let _ = fs::remove_dir_all(&directory);
+}
+
+/// A build without the `Zigbee2MQTT` import keeps the subcommand and refuses it with the name
+/// of the feature, before it reads a configuration or opens a connection.
+#[cfg(not(feature = "z2m-import"))]
+#[test]
+fn import_z2m_needs_feature() {
+    let directory = scratch("import-refused");
+    let output = run(matter_rs()
+        .current_dir(&directory)
+        .args(["mqtt", "import-z2m"]));
+    assert_eq!(output.status.code(), Some(2), "{}", describe(&output));
+    assert!(
+        text(&output.stderr)
+            .contains("this build has no Zigbee2MQTT import (feature `z2m-import`)"),
+        "{}",
+        describe(&output)
+    );
+    assert!(output.stdout.is_empty(), "{}", describe(&output));
+    assert!(
+        fs::read_dir(&directory)
+            .expect("list the directory")
+            .next()
+            .is_none(),
+        "nothing is written"
+    );
+    let listed = text(&run(matter_rs().arg("features")).stdout);
+    assert!(!listed.contains("z2m-import"), "{listed}");
+    let _ = fs::remove_dir_all(&directory);
+}
+
+/// With the feature the subcommand exists and is listed; what it does is in `import_z2m.rs`.
+#[cfg(feature = "z2m-import")]
+#[test]
+fn import_z2m_is_listed_with_the_feature() {
+    let listed = text(&run(matter_rs().arg("features")).stdout);
+    assert!(listed.lines().any(|line| line == "z2m-import"), "{listed}");
+    let help = run(matter_rs().args(["mqtt", "import-z2m", "--help"]));
+    assert_eq!(help.status.code(), Some(0), "{}", describe(&help));
+    assert!(
+        text(&help.stdout).contains("--base-topic"),
+        "{}",
+        describe(&help)
+    );
 }

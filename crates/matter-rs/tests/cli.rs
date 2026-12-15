@@ -379,6 +379,9 @@ fn features_matches_cfg() {
     if cfg!(feature = "mgmt-api") {
         expected.push("mgmt-api");
     }
+    if cfg!(feature = "z2m-import") {
+        expected.push("z2m-import");
+    }
     assert_eq!(listed, expected);
 }
 

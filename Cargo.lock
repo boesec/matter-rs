@@ -1733,6 +1733,8 @@ dependencies = [
  "matter-rs-engine",
  "matter-rs-engine-rsmatter",
  "matter-rs-mgmt-api",
+ "rumqttc",
+ "rumqttd",
  "serde_json",
  "tokio",
  "toml 1.1.8+spec-1.1.0",

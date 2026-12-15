@@ -1,0 +1,353 @@
+//! `matter-rs mqtt import-z2m` from the command line, against an in-process broker that retains
+//! an invented `Zigbee2MQTT` device list: the devices file is written and the configuration
+//! that includes it is valid, a second run changes nothing, and a hand-edited file only grows.
+//!
+//! A build without the feature `z2m-import` refuses the command; that half is in
+//! `optional_features.rs`.
+
+#![cfg(feature = "z2m-import")]
+
+mod common;
+
+use std::collections::HashMap;
+use std::fs;
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use common::workspace_root;
+use rumqttc::{Client, Event, Incoming, MqttOptions, QoS};
+
+const BINARY: &str = env!("CARGO_BIN_EXE_matter-rs");
+const WAIT: Duration = Duration::from_secs(10);
+
+fn scratch(name: &str) -> PathBuf {
+    let directory =
+        std::env::temp_dir().join(format!("matter-rs-import-{}-{name}", std::process::id()));
+    if directory.exists() {
+        fs::remove_dir_all(&directory).expect("remove an old scratch directory");
+    }
+    fs::create_dir_all(&directory).expect("create the scratch directory");
+    directory
+}
+
+fn matter_rs() -> Command {
+    let mut command = Command::new(BINARY);
+    command
+        .env_remove("MATTER_RS_CONFIG")
+        .env_remove("RUST_LOG");
+    command
+}
+
+fn run(command: &mut Command) -> Output {
+    command.output().expect("run the matter-rs binary")
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).replace("\r\n", "\n")
+}
+
+fn describe(output: &Output) -> String {
+    format!(
+        "exit code {:?}\nstdout:\n{}\nstderr:\n{}",
+        output.status.code(),
+        text(&output.stdout),
+        text(&output.stderr)
+    )
+}
+
+/// The invented device list the importer's own tests use.
+fn fixture() -> Vec<u8> {
+    fs::read(workspace_root().join("crates/adapter-mqtt/tests/fixtures/z2m/devices.json"))
+        .expect("read the device list fixture")
+}
+
+/// Starts a rumqttd broker on a free loopback port; its threads live until the test process
+/// ends.
+fn start_broker() -> u16 {
+    let port = TcpListener::bind("127.0.0.1:0")
+        .expect("bind an ephemeral port")
+        .local_addr()
+        .expect("local address")
+        .port();
+    let listen: SocketAddr = ([127, 0, 0, 1], port).into();
+    let mut v4 = HashMap::new();
+    v4.insert(
+        String::from("1"),
+        rumqttd::ServerSettings {
+            name: String::from("v4-1"),
+            listen,
+            tls: None,
+            next_connection_delay_ms: 1,
+            connections: rumqttd::ConnectionSettings {
+                connection_timeout_ms: 60_000,
+                max_payload_size: 1024 * 1024,
+                max_inflight_count: 100,
+                auth: None,
+                external_auth: None,
+                dynamic_filters: true,
+            },
+        },
+    );
+    let config = rumqttd::Config {
+        id: 0,
+        router: rumqttd::RouterConfig {
+            max_connections: 100,
+            max_outgoing_packet_count: 200,
+            max_segment_size: 104_857_600,
+            max_segment_count: 10,
+            ..rumqttd::RouterConfig::default()
+        },
+        v4: Some(v4),
+        ..rumqttd::Config::default()
+    };
+    let mut broker = rumqttd::Broker::new(config);
+    thread::Builder::new()
+        .name(format!("rumqttd-{port}"))
+        .spawn(move || {
+            if let Err(error) = broker.start() {
+                eprintln!("rumqttd stopped: {error}");
+            }
+        })
+        .expect("spawn the broker thread");
+    let deadline = Instant::now() + WAIT;
+    while TcpStream::connect(listen).is_err() {
+        assert!(Instant::now() < deadline, "the broker does not listen");
+        thread::sleep(Duration::from_millis(20));
+    }
+    port
+}
+
+/// Plays `Zigbee2MQTT`: publishes `payload` retained on `topic` and returns once the broker has
+/// acknowledged it.
+fn retain(port: u16, topic: &str, payload: Vec<u8>) {
+    let mut options = MqttOptions::new("zigbee2mqtt", "127.0.0.1", port);
+    options.set_keep_alive(Duration::from_secs(5));
+    options.set_max_packet_size(1024 * 1024, 1024 * 1024);
+    let (client, mut connection) = Client::new(options, 16);
+    let (acknowledged_tx, acknowledged) = mpsc::channel();
+    thread::spawn(move || {
+        for event in connection.iter() {
+            match event {
+                Ok(Event::Incoming(Incoming::PubAck(_))) => {
+                    let _ = acknowledged_tx.send(());
+                }
+                Ok(_) => {}
+                Err(_) => return,
+            }
+        }
+    });
+    client
+        .publish(topic, QoS::AtLeastOnce, true, payload)
+        .expect("queue the device list");
+    acknowledged
+        .recv_timeout(WAIT)
+        .expect("the broker acknowledges the retained device list");
+    client.disconnect().expect("disconnect");
+}
+
+/// A starter configuration with an MQTT adapter on the broker at `port`; `head` goes before the
+/// first section.
+fn config(directory: &Path, port: u16, head: &str) -> PathBuf {
+    let path = directory.join("config.toml");
+    let output = run(matter_rs().arg("init").arg("--output").arg(&path));
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let starter = fs::read_to_string(&path).expect("read the starter configuration");
+    let text = format!(
+        "{head}{starter}\n[adapters.home]\nkind = \"mqtt\"\nurl = \"mqtt://127.0.0.1:{port}\"\n"
+    );
+    fs::write(&path, text).expect("write the configuration");
+    path
+}
+
+fn import(config: &Path) -> Command {
+    let mut command = matter_rs();
+    command
+        .arg("--config")
+        .arg(config)
+        .args(["mqtt", "import-z2m"]);
+    command
+}
+
+#[test]
+fn import_writes_the_devices_file_the_configuration_includes() {
+    let directory = scratch("first");
+    let port = start_broker();
+    retain(port, "zigbee2mqtt/bridge/devices", fixture());
+    // The configuration names the file before it exists; the first import creates it, next to
+    // the configuration file.
+    let path = config(&directory, port, "devices_file = \"devices.toml\"\n\n");
+    let devices = directory.join("devices.toml");
+
+    let output = import(&path).output().expect("run the import");
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let stdout = text(&output.stdout);
+    let written = fs::read_to_string(&devices).expect("the devices file is written");
+
+    // Every supported kind arrives, each table with a comment that says what was mapped.
+    for kind in [
+        "on-off-light",
+        "dimmable-light",
+        "color-temperature-light",
+        "extended-color-light",
+        "on-off-plug-in-unit",
+        "contact-sensor",
+        "occupancy-sensor",
+        "temperature-sensor",
+        "humidity-sensor",
+        "pressure-sensor",
+        "light-sensor",
+    ] {
+        assert!(
+            written.contains(&format!("kind = \"{kind}\"")),
+            "no device of kind {kind}:\n{written}"
+        );
+    }
+    assert!(
+        written.contains("[devices.z2m-0x0000000000000a01]"),
+        "{written}"
+    );
+    assert!(written.contains("\n# "), "{written}");
+    assert!(written.contains("adapter = \"home\""), "{written}");
+
+    // What cannot be mapped is not written, and listed with its reason.
+    assert!(stdout.contains("Added ("), "{stdout}");
+    assert!(stdout.contains("Not imported ("), "{stdout}");
+    for unsupported in ["cover", "climate", "lock"] {
+        assert!(stdout.contains(unsupported), "{unsupported}: {stdout}");
+        assert!(
+            !written.contains(&format!("kind = \"{unsupported}\"")),
+            "{written}"
+        );
+    }
+    assert!(stdout.contains("Wrote "), "{stdout}");
+    assert!(
+        !stdout.contains("does not include this file"),
+        "the configuration includes the file: {stdout}"
+    );
+    assert!(stdout.contains("zigbee2mqtt/connected"), "{stdout}");
+
+    // The configuration with the imported devices is valid.
+    let validate = run(matter_rs().arg("validate").arg(&path));
+    assert_eq!(validate.status.code(), Some(0), "{}", describe(&validate));
+
+    // A second import has nothing to add and leaves the file as it is.
+    let again = import(&path).output().expect("run the import again");
+    assert_eq!(again.status.code(), Some(0), "{}", describe(&again));
+    let stdout = text(&again.stdout);
+    assert!(stdout.contains("is unchanged"), "{stdout}");
+    assert!(!stdout.contains("Added ("), "{stdout}");
+    assert_eq!(
+        fs::read_to_string(&devices).expect("read the devices file"),
+        written
+    );
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn reimport_appends_and_keeps_a_hand_edited_file_byte_for_byte() {
+    let directory = scratch("reimport");
+    let port = start_broker();
+    retain(port, "z2m/bridge/devices", fixture());
+    let path = config(&directory, port, "");
+    let devices = directory.join("lists").join("zigbee.toml");
+
+    // The first import, into a file the configuration does not include yet.
+    let first = import(&path)
+        .args(["--base-topic", "z2m", "--output"])
+        .arg(&devices)
+        .output()
+        .expect("run the import");
+    assert_eq!(first.status.code(), Some(0), "{}", describe(&first));
+    assert!(
+        text(&first.stdout).contains("does not include this file"),
+        "{}",
+        describe(&first)
+    );
+    let written = fs::read_to_string(&devices).expect("the devices file is written");
+    assert!(written.contains("source = \"z2m/"), "{written}");
+
+    // The owner edits it: a comment of their own, another name, odd spacing, and one imported
+    // table removed.
+    let removed = "[devices.z2m-0x0000000000000a01]";
+    let start = written.find(removed).expect("the table is in the file");
+    let comment_start = written[..start].rfind("\n\n").map_or(0, |at| at + 1);
+    let end = written[start..]
+        .find("\n\n#")
+        .map_or(written.len(), |at| start + at + 1);
+    let mut edited = String::from("# My Zigbee devices.   Do not reorder!\n\n");
+    edited.push_str(&written[..comment_start]);
+    edited.push_str(&written[end..]);
+    let edited = edited.replacen("name = \"", "name    =   \"Mine: ", 1);
+    assert!(!edited.contains(removed), "{edited}");
+    fs::write(&devices, &edited).expect("write the edited file");
+
+    let second = import(&path)
+        .args(["--base-topic", "z2m", "--output"])
+        .arg(&devices)
+        .output()
+        .expect("run the import again");
+    assert_eq!(second.status.code(), Some(0), "{}", describe(&second));
+    let stdout = text(&second.stdout);
+    assert!(stdout.contains("Added (1)"), "{stdout}");
+    assert!(stdout.contains("Appended 1 device to "), "{stdout}");
+
+    let after = fs::read_to_string(&devices).expect("read the devices file");
+    assert!(
+        after.starts_with(&edited),
+        "what was in the file is byte for byte what it was"
+    );
+    assert!(after[edited.len()..].contains(removed), "{after}");
+    assert_eq!(after.matches(removed).count(), 1);
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn import_fails_clearly_without_a_device_list_or_an_adapter() {
+    let directory = scratch("failures");
+    let port = start_broker();
+    let path = config(&directory, port, "");
+
+    // Nothing is retained on the topic.
+    let output = import(&path)
+        .args(["--timeout", "1"])
+        .output()
+        .expect("run the import");
+    assert_eq!(output.status.code(), Some(1), "{}", describe(&output));
+    assert!(
+        text(&output.stderr).contains("zigbee2mqtt/bridge/devices"),
+        "{}",
+        describe(&output)
+    );
+    assert!(!directory.join("devices.toml").exists());
+
+    // A base topic of more than one level, and an adapter the configuration does not have.
+    for arguments in [["--base-topic", "a/b"], ["--adapter", "other"]] {
+        let output = import(&path).args(arguments).output().expect("run");
+        assert_eq!(output.status.code(), Some(1), "{}", describe(&output));
+        assert!(
+            text(&output.stderr).contains("error:"),
+            "{}",
+            describe(&output)
+        );
+    }
+
+    // A payload that is no device list.
+    retain(
+        port,
+        "zigbee2mqtt/bridge/devices",
+        b"{\"no\": \"list\"}".to_vec(),
+    );
+    let output = import(&path).output().expect("run the import");
+    assert_eq!(output.status.code(), Some(1), "{}", describe(&output));
+    assert!(
+        text(&output.stderr).contains("is no device list of Zigbee2MQTT"),
+        "{}",
+        describe(&output)
+    );
+    assert!(!directory.join("devices.toml").exists());
+    let _ = fs::remove_dir_all(&directory);
+}

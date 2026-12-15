@@ -12,8 +12,9 @@ use crate::secret::SecretValue;
 
 /// The configuration file of matter-rs.
 ///
-/// One TOML file configures the service. Configuration and state are kept apart: the service
-/// never writes to this file, and everything it learns at run time lives in the state directory.
+/// One TOML file configures the service; it may name one more file that holds devices only.
+/// Configuration and state are kept apart: the service never writes to these files, and
+/// everything it learns at run time lives in the state directory.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(title = "matter-rs configuration")]
@@ -43,6 +44,14 @@ pub struct ConfigFile {
     /// finds it. Needs the bridge role.
     #[serde(default)]
     pub devices: BTreeMap<String, DeviceSection>,
+    /// A second file with more `[devices.<id>]` tables, for a long device list that is kept
+    /// apart from the settings (`devices_file = "devices.toml"`). A relative path is relative
+    /// to the directory of this file. The file holds `[devices.<id>]` tables and nothing else;
+    /// they follow the same rules as the tables of this file, are checked with it, and count
+    /// towards the endpoint capacity. An id that both files define is an error. As a top-level
+    /// key it has to stand before the first table header. Needs the bridge role.
+    #[serde(default)]
+    pub devices_file: Option<PathBuf>,
     /// The local management API: an HTTP interface to read the status, the devices and the
     /// pairing information of the node and to read, check and write this file. It needs a build
     /// with the Cargo feature `mgmt-api`; the API itself is described in `doc/mgmt-api.md`.

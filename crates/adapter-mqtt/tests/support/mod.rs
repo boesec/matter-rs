@@ -49,6 +49,11 @@ pub fn free_port() -> u16 {
 /// Starts a rumqttd broker on a free port of the loopback interface and waits until it accepts
 /// connections. The broker's threads live until the test process ends.
 pub fn start_broker() -> u16 {
+    start_broker_for_payloads(20_480)
+}
+
+/// Like [`start_broker`], for payloads of up to `max_payload_size` bytes.
+pub fn start_broker_for_payloads(max_payload_size: usize) -> u16 {
     let port = free_port();
     let listen: SocketAddr = ([127, 0, 0, 1], port).into();
     let mut v4 = HashMap::new();
@@ -61,7 +66,7 @@ pub fn start_broker() -> u16 {
             next_connection_delay_ms: 1,
             connections: rumqttd::ConnectionSettings {
                 connection_timeout_ms: 60_000,
-                max_payload_size: 20_480,
+                max_payload_size,
                 max_inflight_count: 100,
                 auth: None,
                 external_auth: None,
@@ -206,6 +211,8 @@ impl TestClient {
     pub async fn connect(port: u16, id: &str) -> Self {
         let mut options = MqttOptions::new(id, "127.0.0.1", port);
         options.set_keep_alive(Duration::from_secs(5));
+        // Room for a retained device list; the default is 10 KiB in both directions.
+        options.set_max_packet_size(1024 * 1024, 1024 * 1024);
         let (client, mut eventloop) = AsyncClient::new(options, 64);
         let (messages_tx, messages) = mpsc::unbounded_channel();
         let (acks_tx, mut acks) = mpsc::unbounded_channel();

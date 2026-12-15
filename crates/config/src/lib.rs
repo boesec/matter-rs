@@ -12,7 +12,9 @@
 //! - [`load`] reads a file, checks it and returns a [`Config`] with secrets and defaults
 //!   resolved, or a [`Report`] with every error and warning, each with file, line and column.
 //!   The `[devices.<id>]` tables are checked against the mapping rules of their adapter's kind
-//!   and come back typed (with the bridge role).
+//!   and come back typed (with the bridge role). A file may name a second one that holds
+//!   device tables only (`devices_file`); it is read and checked as part of the configuration,
+//!   and its diagnostics carry its own name.
 //! - [`EndpointCapacity`] is how many endpoints the node is sized for: what the configured
 //!   devices need plus a headroom, or `[node] max_endpoints`; a file that needs more than the
 //!   limit does not load.

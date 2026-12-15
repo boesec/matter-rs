@@ -10,7 +10,8 @@
 //! With the Cargo feature `mgmt-api` and a `[management]` section it also serves the local
 //! management API (see the `management` module). The other commands cover the configuration: writing a starter file, validating a file,
 //! printing its schema and reference, printing the pairing information of the configured node,
-//! and listing the compiled-in features.
+//! and listing the compiled-in features. `matter-rs mqtt import-z2m` (Cargo feature `z2m-import`)
+//! writes the devices of a `Zigbee2MQTT` instance into a devices file (see the `import` module).
 //!
 //! Exit codes: 0 on success (a valid file, warnings allowed; a clean stop of `run`), 1 when the
 //! command failed (an invalid or unreadable file, a file that already exists, a node that could
@@ -30,6 +31,8 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+#[cfg(feature = "z2m-import")]
+mod import;
 mod logging;
 #[cfg(all(feature = "mgmt-api", feature = "role-bridge"))]
 mod management;
@@ -48,7 +51,7 @@ use matter_rs_engine_rsmatter::pairing_info_for;
 const EXIT_FAILURE: u8 = 1;
 
 /// Exit code of wrong usage, also of a command this build does not contain.
-#[cfg(not(feature = "schema"))]
+#[cfg(not(all(feature = "schema", feature = "z2m-import")))]
 const EXIT_USAGE: u8 = 2;
 
 /// The long help of `run`: what stops it, where its log goes and its exit codes.
@@ -118,6 +121,49 @@ enum Command {
         #[arg(long)]
         markdown: bool,
     },
+    /// Commands for the MQTT adapter.
+    Mqtt {
+        #[command(subcommand)]
+        command: MqttCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum MqttCommand {
+    /// Write the devices of `Zigbee2MQTT` into a devices file (Cargo feature `z2m-import`); see
+    /// --help.
+    #[command(name = "import-z2m", long_about = IMPORT_ABOUT)]
+    ImportZ2m(ImportArgs),
+}
+
+/// The long help of `mqtt import-z2m`.
+const IMPORT_ABOUT: &str = "Write the devices of Zigbee2MQTT into a devices file.
+
+Reads the device list Zigbee2MQTT retains on <base topic>/bridge/devices from the broker of the configured MQTT adapter (with its credentials and TLS settings) and writes a [devices.<id>] table for every device whose exposes map to a supported device kind. Each table carries a comment that says what was mapped. Devices that cannot be mapped are not written; they are listed with the reason.
+
+The file is yours afterwards: when it exists, the import only appends the tables of devices it does not have yet and never changes or removes a line. Devices that are gone from Zigbee2MQTT and tables that differ from what Zigbee2MQTT exposes now are only reported. The id of a table is made from the IEEE address of the device, so a rename in Zigbee2MQTT does not make a second device.
+
+The configuration includes the file with the top-level key devices_file. The report goes to standard output.
+
+Exit codes: 0 when the import ran (also when some devices could not be mapped); 1 when it failed (invalid configuration, broker not reachable, no device list on the topic, a devices file that cannot be read or appended to); 2 on wrong usage or in a build without the feature.";
+
+/// The options of `mqtt import-z2m`.
+#[derive(Debug, clap::Args)]
+struct ImportArgs {
+    /// The base topic of `Zigbee2MQTT`, one topic level.
+    #[arg(long, value_name = "TOPIC", default_value = "zigbee2mqtt")]
+    base_topic: String,
+    /// The devices file to write or append to. Without it: the file the configuration names
+    /// with `devices_file`, else `devices.toml` next to the configuration file.
+    #[arg(long, value_name = "PATH")]
+    output: Option<PathBuf>,
+    /// The id of the MQTT adapter whose broker `Zigbee2MQTT` is on. Needed only when the
+    /// configuration has several.
+    #[arg(long, value_name = "ID")]
+    adapter: Option<String>,
+    /// How many seconds to wait for the device list.
+    #[arg(long, value_name = "SECONDS", default_value_t = 10)]
+    timeout: u64,
 }
 
 fn main() -> ExitCode {
@@ -157,7 +203,27 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Command::Schema { markdown } => schema(markdown),
+        Command::Mqtt {
+            command: MqttCommand::ImportZ2m(args),
+        } => import_z2m(cli.config, &args),
     }
+}
+
+/// Imports the devices of `Zigbee2MQTT` into a devices file.
+#[cfg(feature = "z2m-import")]
+fn import_z2m(config: Option<PathBuf>, args: &ImportArgs) -> ExitCode {
+    import::run(config, args)
+}
+
+/// A build without the import keeps the subcommand, so that it answers with the reason instead
+/// of as an unknown command.
+#[cfg(not(feature = "z2m-import"))]
+fn import_z2m(_config: Option<PathBuf>, _args: &ImportArgs) -> ExitCode {
+    eprintln!(
+        "error: this build has no Zigbee2MQTT import (feature `z2m-import`); run the import \
+         with a build that has it and copy the devices file"
+    );
+    ExitCode::from(EXIT_USAGE)
 }
 
 /// Prints the JSON schema or the Markdown reference of the configuration file.
@@ -206,6 +272,9 @@ fn enabled_features() -> Vec<&'static str> {
     }
     if cfg!(feature = "mgmt-api") {
         features.push("mgmt-api");
+    }
+    if cfg!(feature = "z2m-import") {
+        features.push("z2m-import");
     }
     features
 }
@@ -418,6 +487,10 @@ mod tests {
         assert_eq!(features.contains(&"log-json"), cfg!(feature = "log-json"));
         assert_eq!(features.contains(&"schema"), cfg!(feature = "schema"));
         assert_eq!(features.contains(&"mgmt-api"), cfg!(feature = "mgmt-api"));
+        assert_eq!(
+            features.contains(&"z2m-import"),
+            cfg!(feature = "z2m-import")
+        );
     }
 
     #[test]

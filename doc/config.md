@@ -13,13 +13,23 @@ The file is found in this order: the `--config <path>` option, the environment v
 `%ProgramData%\matter-rs\config.toml` on Windows.
 
 Keys that are not listed here are errors, so that a mistyped key cannot be silently ignored.
-Relative paths are relative to the directory of the configuration file.
+Relative paths are relative to the directory of the configuration file. A long device list can
+be kept in a second file, [the devices file](#the-devices-file).
 
 **Secrets** such as the setup passcode accept three forms: the value itself, `{ env = "NAME" }`
 to read it from an environment variable, or `{ file = "PATH" }` to read it from a file
 (surrounding whitespace is ignored). `matter-rs validate` checks that the variable or file exists
 but never prints a secret. On Unix, a secret written into a configuration file that other users
 can read is reported as a warning.
+
+## Top-level keys
+
+Keys of the file itself. TOML reads a key as part of the table whose header precedes it, so
+these stand before the first `[section]` header.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `devices_file` | string | – | A second file with more `[devices.<id>]` tables, for a long device list that is kept apart from the settings (`devices_file = "devices.toml"`). A relative path is relative to the directory of this file. The file holds `[devices.<id>]` tables and nothing else; they follow the same rules as the tables of this file, are checked with it, and count towards the endpoint capacity. An id that both files define is an error. As a top-level key it has to stand before the first table header. Needs the bridge role. |
 
 ## `[node]`
 
@@ -167,6 +177,30 @@ The mapping of one part of a composed device.
 |---|---|---|---|
 | `prefix` | string, not empty | – | The item level of this part's attributes; the part's index when absent. |
 | `items` | a table | – | Deviations per attribute of this part, as in the device's `items`. |
+
+### The devices file
+
+A long device list can live in a file of its own. The configuration file names it with the
+top-level key `devices_file`:
+
+```toml
+devices_file = "devices.toml"
+
+[node]
+# ...
+```
+
+The devices file holds `[devices.<id>]` tables and nothing else, with the keys described above;
+any other key in it is an error. A relative path is relative to the directory of the
+configuration file. The file is part of the configuration: `matter-rs validate` checks it with
+the configuration file and reports its errors and warnings with the devices file's name, line
+and column; its devices name the `[adapters.<id>]` tables of the configuration file and count
+towards the endpoint limit (`node.max_endpoints`). A device id that both files define is an
+error that names both places. A devices file that is named but cannot be read is an error; an
+empty one is valid.
+
+`matter-rs mqtt import-z2m` writes such a file from the device list of Zigbee2MQTT and only ever
+appends to it, so the file can be edited by hand afterwards (see [the MQTT contract](mqtt.md)).
 
 ## `[management]`
 
