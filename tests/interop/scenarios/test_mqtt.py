@@ -227,16 +227,16 @@ def test_mqtt_reachability_follows_the_source(mqtt_commissioned: ChipTool, mqtt_
 def test_mqtt_broker_restart_recovers(
     mqtt_commissioned: ChipTool, mqtt_broker: MosquittoBroker, mqtt_service_dut: MqttServiceDut
 ) -> None:
-    """After the broker container is stopped and started, the adapter reconnects, publishes anew and reads again."""
+    """Devices are unreachable while the broker is stopped; after the restart the adapter recovers fully."""
     service = mqtt_service_dut.running()
     mark = service.mark()
     mqtt_broker.stop_container()
     service.wait_for(ADAPTER_LOST.format(port=mqtt_broker.port), 30.0, since=mark)
-    # The devices keep their last state while the broker is away.
-    reachable = mqtt_commissioned.read_value(
-        "bridgeddevicebasicinformation", "reachable", "Reachable", MQTT_CHIPTOOL_NODE_ID, LAMP_ENDPOINT
+    # Every device is unreachable while the broker is away: the availability state is unknown again.
+    reachable = read_until(
+        mqtt_commissioned, "bridgeddevicebasicinformation", "reachable", "Reachable", LAMP_ENDPOINT, "FALSE"
     )
-    assert reachable == "TRUE"
+    assert reachable == "FALSE"
 
     mqtt_broker.start_container()
     service.wait_for(ADAPTER_CONNECTED.format(port=mqtt_broker.port), 60.0, since=mark)
@@ -247,9 +247,14 @@ def test_mqtt_broker_restart_recovers(
         assert time.monotonic() < deadline, "matter/connected was not published after the reconnect"
     assert mqtt_broker.read_retained_val(f"{INSTANCE}/info") is not None
     assert mqtt_broker.read_retained_val(f"{INSTANCE}/status/commissioning/commissioned") is True
-    # Values flow again: the subscriptions were made anew.
+    # Values flow again: the subscriptions were made anew. The restart also dropped the source's
+    # retained `connected`, so the device is reachable again only once the source says so anew.
     mqtt_broker.publish(f"{SOURCE}/connected", "2", retain=True)
     mqtt_broker.publish(f"{SOURCE}/status/lamp/level", "10", retain=True)
+    reachable = read_until(
+        mqtt_commissioned, "bridgeddevicebasicinformation", "reachable", "Reachable", LAMP_ENDPOINT, "TRUE"
+    )
+    assert reachable == "TRUE", f"Reachable after the restart: {reachable}"
     expected = str(percent_to_level(10))
     level = read_until(mqtt_commissioned, "levelcontrol", "current-level", "CurrentLevel", LAMP_ENDPOINT, expected)
     assert level == str(percent_to_level(10)), f"CurrentLevel after the restart: {level}"
