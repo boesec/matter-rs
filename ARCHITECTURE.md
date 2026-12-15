@@ -202,6 +202,7 @@ Features of the binary package `matter-rs`:
 | `role-bridge` | on | `matter-rs-bridge` and the bridge parts of the adapter contract, the adapters and the config |
 | `adapter-mqtt` | on | `matter-rs-adapter-mqtt` and its config section |
 | `mqtt-tls` | on | TLS for the MQTT adapter (`mqtts://`, `tls_ca`): rustls with the ring provider; implies `adapter-mqtt`; without it the validation refuses both, naming the feature, and never connects in the clear |
+| `z2m-import` | on | `matter-rs mqtt import-z2m`: writes the devices of a Zigbee2MQTT instance into a devices file, read from the broker of the MQTT adapter; implies `adapter-mqtt` and `role-bridge`; without it the subcommand exits with code 2, naming the feature. A devices file is read the same in every build with the bridge role |
 | `journald` | on | Logging to the systemd journal (`[log] journald = true`, Linux) |
 | `log-json` | on | JSON log lines (`[log] format = "json"`); without it the validation refuses the format, naming the feature |
 | `schema` | on | `matter-rs schema`: the JSON schema and the Markdown reference of the configuration file; without it the subcommand exits with code 2, naming the feature. Loading and validating a file work the same without it |
