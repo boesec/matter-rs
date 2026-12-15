@@ -23,6 +23,8 @@ After=network-online.target
 [Service]
 Type=simple
 ExecStart=/usr/bin/matter-rs run --config /etc/matter-rs/config.toml
+# `systemctl reload matter-rs` sends SIGHUP: the service reads its configuration file again.
+ExecReload=/bin/kill -HUP $MAINPID
 User=matter-rs
 Group=matter-rs
 # The default state directory of a non-root user is $XDG_STATE_HOME/matter-rs; pointing it at
