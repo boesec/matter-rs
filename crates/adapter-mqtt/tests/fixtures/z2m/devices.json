@@ -1,0 +1,1723 @@
+[
+  {
+    "ieee_address": "0x0000000000000a00",
+    "friendly_name": "Coordinator",
+    "type": "Coordinator",
+    "network_address": 0,
+    "supported": true,
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "definition": null,
+    "endpoints": {}
+  },
+  {
+    "ieee_address": "0x0000000000000a01",
+    "friendly_name": "Hallway ceiling",
+    "type": "Router",
+    "network_address": 1001,
+    "supported": true,
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "interview_state": "SUCCESSFUL",
+    "manufacturer": "Acme",
+    "model_id": "AL-100-Z",
+    "power_source": "Mains (single phase)",
+    "software_build_id": "1.0.1",
+    "date_code": "20250101",
+    "endpoints": {
+      "1": {
+        "bindings": [],
+        "clusters": {
+          "input": [
+            "genBasic"
+          ],
+          "output": []
+        },
+        "configured_reportings": [],
+        "scenes": []
+      }
+    },
+    "definition": {
+      "model": "AL-100",
+      "vendor": "Acme",
+      "description": "On/off ceiling light",
+      "source": "native",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "light",
+          "features": [
+            {
+              "type": "binary",
+              "name": "state",
+              "label": "State",
+              "property": "state",
+              "access": 7,
+              "value_on": "ON",
+              "value_off": "OFF",
+              "value_toggle": "TOGGLE"
+            }
+          ]
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000a02",
+    "friendly_name": "Desk lamp",
+    "type": "Router",
+    "network_address": 1002,
+    "supported": true,
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "interview_state": "SUCCESSFUL",
+    "manufacturer": "Acme",
+    "model_id": "AL-200-Z",
+    "power_source": "Mains (single phase)",
+    "software_build_id": "1.0.2",
+    "date_code": "20250101",
+    "endpoints": {
+      "1": {
+        "bindings": [],
+        "clusters": {
+          "input": [
+            "genBasic"
+          ],
+          "output": []
+        },
+        "configured_reportings": [],
+        "scenes": []
+      }
+    },
+    "definition": {
+      "model": "AL-200",
+      "vendor": "Acme",
+      "description": "Dimmable bulb",
+      "source": "native",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "light",
+          "features": [
+            {
+              "type": "binary",
+              "name": "state",
+              "label": "State",
+              "property": "state",
+              "access": 7,
+              "value_on": "ON",
+              "value_off": "OFF",
+              "value_toggle": "TOGGLE"
+            },
+            {
+              "type": "numeric",
+              "name": "brightness",
+              "label": "Brightness",
+              "property": "brightness",
+              "access": 7,
+              "value_min": 0,
+              "value_max": 254
+            }
+          ]
+        },
+        {
+          "type": "enum",
+          "name": "power_on_behavior",
+          "label": "Power_on_behavior",
+          "property": "power_on_behavior",
+          "access": 7,
+          "values": [
+            "off",
+            "on",
+            "toggle",
+            "previous"
+          ],
+          "category": "config"
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000a03",
+    "friendly_name": "Kitchen spots",
+    "type": "Router",
+    "network_address": 1003,
+    "supported": true,
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "interview_state": "SUCCESSFUL",
+    "manufacturer": "Lumen Works",
+    "model_id": "LW-CT1-Z",
+    "power_source": "Mains (single phase)",
+    "software_build_id": "1.0.3",
+    "date_code": "20250101",
+    "endpoints": {
+      "1": {
+        "bindings": [],
+        "clusters": {
+          "input": [
+            "genBasic"
+          ],
+          "output": []
+        },
+        "configured_reportings": [],
+        "scenes": []
+      }
+    },
+    "definition": {
+      "model": "LW-CT1",
+      "vendor": "Lumen Works",
+      "description": "Tunable white spot",
+      "source": "native",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "light",
+          "features": [
+            {
+              "type": "binary",
+              "name": "state",
+              "label": "State",
+              "property": "state",
+              "access": 7,
+              "value_on": "ON",
+              "value_off": "OFF",
+              "value_toggle": "TOGGLE"
+            },
+            {
+              "type": "numeric",
+              "name": "brightness",
+              "label": "Brightness",
+              "property": "brightness",
+              "access": 7,
+              "value_min": 0,
+              "value_max": 254
+            },
+            {
+              "type": "numeric",
+              "name": "color_temp",
+              "label": "Color temp",
+              "property": "color_temp",
+              "access": 7,
+              "unit": "mired",
+              "value_min": 153,
+              "value_max": 500,
+              "presets": [
+                {
+                  "name": "coolest",
+                  "value": 153,
+                  "description": "Coolest temperature supported"
+                }
+              ]
+            },
+            {
+              "type": "numeric",
+              "name": "color_temp_startup",
+              "label": "Color temp startup",
+              "property": "color_temp_startup",
+              "access": 7,
+              "unit": "mired",
+              "value_min": 153,
+              "value_max": 500
+            }
+          ]
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000a04",
+    "friendly_name": "Sofa strip",
+    "type": "Router",
+    "network_address": 1004,
+    "supported": true,
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "interview_state": "SUCCESSFUL",
+    "manufacturer": "Lumen Works",
+    "model_id": "LW-RGB2-Z",
+    "power_source": "Mains (single phase)",
+    "software_build_id": "1.0.4",
+    "date_code": "20250101",
+    "endpoints": {
+      "1": {
+        "bindings": [],
+        "clusters": {
+          "input": [
+            "genBasic"
+          ],
+          "output": []
+        },
+        "configured_reportings": [],
+        "scenes": []
+      }
+    },
+    "definition": {
+      "model": "LW-RGB2",
+      "vendor": "Lumen Works",
+      "description": "Colour LED strip",
+      "source": "native",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "light",
+          "features": [
+            {
+              "type": "binary",
+              "name": "state",
+              "label": "State",
+              "property": "state",
+              "access": 7,
+              "value_on": "ON",
+              "value_off": "OFF",
+              "value_toggle": "TOGGLE"
+            },
+            {
+              "type": "numeric",
+              "name": "brightness",
+              "label": "Brightness",
+              "property": "brightness",
+              "access": 7,
+              "value_min": 0,
+              "value_max": 254
+            },
+            {
+              "type": "numeric",
+              "name": "color_temp",
+              "label": "Color temp",
+              "property": "color_temp",
+              "access": 7,
+              "unit": "mired",
+              "value_min": 150,
+              "value_max": 500,
+              "presets": [
+                {
+                  "name": "coolest",
+                  "value": 150,
+                  "description": "Coolest temperature supported"
+                }
+              ]
+            },
+            {
+              "type": "composite",
+              "name": "color_xy",
+              "label": "Color (X/Y)",
+              "property": "color",
+              "access": 7,
+              "features": [
+                {
+                  "type": "numeric",
+                  "name": "x",
+                  "label": "X",
+                  "property": "x",
+                  "access": 7
+                },
+                {
+                  "type": "numeric",
+                  "name": "y",
+                  "label": "Y",
+                  "property": "y",
+                  "access": 7
+                }
+              ]
+            },
+            {
+              "type": "composite",
+              "name": "color_hs",
+              "label": "Color (HS)",
+              "property": "color",
+              "access": 7,
+              "features": [
+                {
+                  "type": "numeric",
+                  "name": "hue",
+                  "label": "Hue",
+                  "property": "hue",
+                  "access": 7
+                },
+                {
+                  "type": "numeric",
+                  "name": "saturation",
+                  "label": "Saturation",
+                  "property": "saturation",
+                  "access": 7
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "enum",
+          "name": "effect",
+          "label": "Effect",
+          "property": "effect",
+          "access": 2,
+          "values": [
+            "blink",
+            "breathe",
+            "okay",
+            "stop_effect"
+          ]
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000a05",
+    "friendly_name": "Coffee plug",
+    "type": "Router",
+    "network_address": 1005,
+    "supported": true,
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "interview_state": "SUCCESSFUL",
+    "manufacturer": "Plugwise Labs",
+    "model_id": "PL-16A-Z",
+    "power_source": "Mains (single phase)",
+    "software_build_id": "1.0.5",
+    "date_code": "20250101",
+    "endpoints": {
+      "1": {
+        "bindings": [],
+        "clusters": {
+          "input": [
+            "genBasic"
+          ],
+          "output": []
+        },
+        "configured_reportings": [],
+        "scenes": []
+      }
+    },
+    "definition": {
+      "model": "PL-16A",
+      "vendor": "Plugwise Labs",
+      "description": "Smart plug with power metering",
+      "source": "native",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "switch",
+          "features": [
+            {
+              "type": "binary",
+              "name": "state",
+              "label": "State",
+              "property": "state",
+              "access": 7,
+              "value_on": "ON",
+              "value_off": "OFF",
+              "value_toggle": "TOGGLE"
+            }
+          ]
+        },
+        {
+          "type": "numeric",
+          "name": "power",
+          "label": "Power",
+          "property": "power",
+          "access": 5,
+          "unit": "W"
+        },
+        {
+          "type": "numeric",
+          "name": "energy",
+          "label": "Energy",
+          "property": "energy",
+          "access": 1,
+          "unit": "kWh"
+        },
+        {
+          "type": "enum",
+          "name": "power_on_behavior",
+          "label": "Power_on_behavior",
+          "property": "power_on_behavior",
+          "access": 7,
+          "values": [
+            "off",
+            "on",
+            "previous"
+          ],
+          "category": "config"
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000a06",
+    "friendly_name": "Balcony door",
+    "type": "EndDevice",
+    "network_address": 1006,
+    "supported": true,
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "interview_state": "SUCCESSFUL",
+    "manufacturer": "Sensorix",
+    "model_id": "SX-DW1-Z",
+    "power_source": "Battery",
+    "software_build_id": "1.0.6",
+    "date_code": "20250101",
+    "endpoints": {
+      "1": {
+        "bindings": [],
+        "clusters": {
+          "input": [
+            "genBasic"
+          ],
+          "output": []
+        },
+        "configured_reportings": [],
+        "scenes": []
+      }
+    },
+    "definition": {
+      "model": "SX-DW1",
+      "vendor": "Sensorix",
+      "description": "Door and window sensor",
+      "source": "native",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "binary",
+          "name": "contact",
+          "label": "Contact",
+          "property": "contact",
+          "access": 1,
+          "value_on": false,
+          "value_off": true
+        },
+        {
+          "type": "binary",
+          "name": "battery_low",
+          "label": "Battery low",
+          "property": "battery_low",
+          "access": 1,
+          "value_on": true,
+          "value_off": false,
+          "category": "diagnostic"
+        },
+        {
+          "type": "numeric",
+          "name": "battery",
+          "label": "Battery",
+          "property": "battery",
+          "access": 1,
+          "unit": "%",
+          "value_min": 0,
+          "value_max": 100,
+          "category": "diagnostic"
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000a07",
+    "friendly_name": "Bath thermometer",
+    "type": "EndDevice",
+    "network_address": 1007,
+    "supported": true,
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "interview_state": "SUCCESSFUL",
+    "manufacturer": "Sensorix",
+    "model_id": "SX-T1-Z",
+    "power_source": "Battery",
+    "software_build_id": "1.0.7",
+    "date_code": "20250101",
+    "endpoints": {
+      "1": {
+        "bindings": [],
+        "clusters": {
+          "input": [
+            "genBasic"
+          ],
+          "output": []
+        },
+        "configured_reportings": [],
+        "scenes": []
+      }
+    },
+    "definition": {
+      "model": "SX-T1",
+      "vendor": "Sensorix",
+      "description": "Temperature sensor",
+      "source": "native",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "numeric",
+          "name": "temperature",
+          "label": "Temperature",
+          "property": "temperature",
+          "access": 1,
+          "unit": "°C"
+        },
+        {
+          "type": "numeric",
+          "name": "battery",
+          "label": "Battery",
+          "property": "battery",
+          "access": 1,
+          "unit": "%",
+          "value_min": 0,
+          "value_max": 100,
+          "category": "diagnostic"
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000a08",
+    "friendly_name": "Cellar climate",
+    "type": "EndDevice",
+    "network_address": 1008,
+    "supported": true,
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "interview_state": "SUCCESSFUL",
+    "manufacturer": "Sensorix",
+    "model_id": "SX-THP-Z",
+    "power_source": "Battery",
+    "software_build_id": "1.0.8",
+    "date_code": "20250101",
+    "endpoints": {
+      "1": {
+        "bindings": [],
+        "clusters": {
+          "input": [
+            "genBasic"
+          ],
+          "output": []
+        },
+        "configured_reportings": [],
+        "scenes": []
+      }
+    },
+    "definition": {
+      "model": "SX-THP",
+      "vendor": "Sensorix",
+      "description": "Temperature, humidity and pressure sensor",
+      "source": "native",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "numeric",
+          "name": "temperature",
+          "label": "Temperature",
+          "property": "temperature",
+          "access": 1,
+          "unit": "°C"
+        },
+        {
+          "type": "numeric",
+          "name": "humidity",
+          "label": "Humidity",
+          "property": "humidity",
+          "access": 1,
+          "unit": "%"
+        },
+        {
+          "type": "numeric",
+          "name": "pressure",
+          "label": "Pressure",
+          "property": "pressure",
+          "access": 1,
+          "unit": "hPa"
+        },
+        {
+          "type": "numeric",
+          "name": "battery",
+          "label": "Battery",
+          "property": "battery",
+          "access": 1,
+          "unit": "%",
+          "value_min": 0,
+          "value_max": 100,
+          "category": "diagnostic"
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000a09",
+    "friendly_name": "Stairs motion",
+    "type": "EndDevice",
+    "network_address": 1009,
+    "supported": true,
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "interview_state": "SUCCESSFUL",
+    "manufacturer": "Sensorix",
+    "model_id": "SX-PIR2-Z",
+    "power_source": "Battery",
+    "software_build_id": "1.0.9",
+    "date_code": "20250101",
+    "endpoints": {
+      "1": {
+        "bindings": [],
+        "clusters": {
+          "input": [
+            "genBasic"
+          ],
+          "output": []
+        },
+        "configured_reportings": [],
+        "scenes": []
+      }
+    },
+    "definition": {
+      "model": "SX-PIR2",
+      "vendor": "Sensorix",
+      "description": "Motion sensor with light sensor",
+      "source": "native",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "binary",
+          "name": "occupancy",
+          "label": "Occupancy",
+          "property": "occupancy",
+          "access": 1,
+          "value_on": true,
+          "value_off": false
+        },
+        {
+          "type": "numeric",
+          "name": "illuminance",
+          "label": "Illuminance",
+          "property": "illuminance",
+          "access": 1,
+          "unit": "lx"
+        },
+        {
+          "type": "numeric",
+          "name": "illuminance_raw",
+          "label": "Illuminance raw",
+          "property": "illuminance_raw",
+          "access": 1
+        },
+        {
+          "type": "numeric",
+          "name": "battery",
+          "label": "Battery",
+          "property": "battery",
+          "access": 1,
+          "unit": "%",
+          "value_min": 0,
+          "value_max": 100,
+          "category": "diagnostic"
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000a0a",
+    "friendly_name": "Office presence",
+    "type": "Router",
+    "network_address": 1010,
+    "supported": true,
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "interview_state": "SUCCESSFUL",
+    "manufacturer": "Sensorix",
+    "model_id": "SX-MW1-Z",
+    "power_source": "Mains (single phase)",
+    "software_build_id": "1.0.10",
+    "date_code": "20250101",
+    "endpoints": {
+      "1": {
+        "bindings": [],
+        "clusters": {
+          "input": [
+            "genBasic"
+          ],
+          "output": []
+        },
+        "configured_reportings": [],
+        "scenes": []
+      }
+    },
+    "definition": {
+      "model": "SX-MW1",
+      "vendor": "Sensorix",
+      "description": "Presence sensor",
+      "source": "native",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "binary",
+          "name": "presence",
+          "label": "Presence",
+          "property": "presence",
+          "access": 1,
+          "value_on": true,
+          "value_off": false
+        },
+        {
+          "type": "numeric",
+          "name": "detection_range",
+          "label": "Detection range",
+          "property": "detection_range",
+          "access": 7,
+          "unit": "m",
+          "value_min": 0,
+          "value_max": 6,
+          "category": "config"
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000a0b",
+    "friendly_name": "Double switch",
+    "type": "Router",
+    "network_address": 1011,
+    "supported": true,
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "interview_state": "SUCCESSFUL",
+    "manufacturer": "Plugwise Labs",
+    "model_id": "PL-2G-Z",
+    "power_source": "Mains (single phase)",
+    "software_build_id": "1.0.11",
+    "date_code": "20250101",
+    "endpoints": {
+      "1": {
+        "bindings": [],
+        "clusters": {
+          "input": [
+            "genBasic"
+          ],
+          "output": []
+        },
+        "configured_reportings": [],
+        "scenes": []
+      }
+    },
+    "definition": {
+      "model": "PL-2G",
+      "vendor": "Plugwise Labs",
+      "description": "Two-gang wall switch",
+      "source": "native",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "switch",
+          "features": [
+            {
+              "type": "binary",
+              "name": "state",
+              "label": "State",
+              "property": "state_left",
+              "access": 7,
+              "value_on": "ON",
+              "value_off": "OFF",
+              "value_toggle": "TOGGLE",
+              "endpoint": "left"
+            }
+          ],
+          "endpoint": "left"
+        },
+        {
+          "type": "switch",
+          "features": [
+            {
+              "type": "binary",
+              "name": "state",
+              "label": "State",
+              "property": "state_right",
+              "access": 7,
+              "value_on": "ON",
+              "value_off": "OFF",
+              "value_toggle": "TOGGLE",
+              "endpoint": "right"
+            }
+          ],
+          "endpoint": "right"
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000a0c",
+    "friendly_name": "Bedroom blind",
+    "type": "Router",
+    "network_address": 1012,
+    "supported": true,
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "interview_state": "SUCCESSFUL",
+    "manufacturer": "Shadeco",
+    "model_id": "SC-R1-Z",
+    "power_source": "Mains (single phase)",
+    "software_build_id": "1.0.12",
+    "date_code": "20250101",
+    "endpoints": {
+      "1": {
+        "bindings": [],
+        "clusters": {
+          "input": [
+            "genBasic"
+          ],
+          "output": []
+        },
+        "configured_reportings": [],
+        "scenes": []
+      }
+    },
+    "definition": {
+      "model": "SC-R1",
+      "vendor": "Shadeco",
+      "description": "Roller blind motor",
+      "source": "native",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "cover",
+          "features": [
+            {
+              "type": "enum",
+              "name": "state",
+              "label": "State",
+              "property": "state",
+              "access": 3,
+              "values": [
+                "OPEN",
+                "CLOSE",
+                "STOP"
+              ]
+            },
+            {
+              "type": "numeric",
+              "name": "position",
+              "label": "Position",
+              "property": "position",
+              "access": 7,
+              "unit": "%",
+              "value_min": 0,
+              "value_max": 100
+            }
+          ]
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000a0d",
+    "friendly_name": "Radiator",
+    "type": "EndDevice",
+    "network_address": 1013,
+    "supported": true,
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "interview_state": "SUCCESSFUL",
+    "manufacturer": "Thermix",
+    "model_id": "TX-V3-Z",
+    "power_source": "Battery",
+    "software_build_id": "1.0.13",
+    "date_code": "20250101",
+    "endpoints": {
+      "1": {
+        "bindings": [],
+        "clusters": {
+          "input": [
+            "genBasic"
+          ],
+          "output": []
+        },
+        "configured_reportings": [],
+        "scenes": []
+      }
+    },
+    "definition": {
+      "model": "TX-V3",
+      "vendor": "Thermix",
+      "description": "Radiator valve",
+      "source": "native",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "climate",
+          "features": [
+            {
+              "type": "numeric",
+              "name": "occupied_heating_setpoint",
+              "label": "Occupied heating setpoint",
+              "property": "occupied_heating_setpoint",
+              "access": 7,
+              "unit": "°C",
+              "value_min": 5,
+              "value_max": 30,
+              "value_step": 0.5
+            },
+            {
+              "type": "numeric",
+              "name": "local_temperature",
+              "label": "Local temperature",
+              "property": "local_temperature",
+              "access": 5,
+              "unit": "°C"
+            },
+            {
+              "type": "enum",
+              "name": "system_mode",
+              "label": "System_mode",
+              "property": "system_mode",
+              "access": 7,
+              "values": [
+                "off",
+                "heat",
+                "auto"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "numeric",
+          "name": "battery",
+          "label": "Battery",
+          "property": "battery",
+          "access": 1,
+          "unit": "%",
+          "value_min": 0,
+          "value_max": 100,
+          "category": "diagnostic"
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000a0e",
+    "friendly_name": "Wall remote",
+    "type": "EndDevice",
+    "network_address": 1014,
+    "supported": true,
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "interview_state": "SUCCESSFUL",
+    "manufacturer": "Clickit",
+    "model_id": "CK-4B-Z",
+    "power_source": "Battery",
+    "software_build_id": "1.0.14",
+    "date_code": "20250101",
+    "endpoints": {
+      "1": {
+        "bindings": [],
+        "clusters": {
+          "input": [
+            "genBasic"
+          ],
+          "output": []
+        },
+        "configured_reportings": [],
+        "scenes": []
+      }
+    },
+    "definition": {
+      "model": "CK-4B",
+      "vendor": "Clickit",
+      "description": "Four-button remote",
+      "source": "native",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "enum",
+          "name": "action",
+          "label": "Action",
+          "property": "action",
+          "access": 1,
+          "values": [
+            "1_single",
+            "1_double",
+            "2_single",
+            "2_double"
+          ]
+        },
+        {
+          "type": "numeric",
+          "name": "battery",
+          "label": "Battery",
+          "property": "battery",
+          "access": 1,
+          "unit": "%",
+          "value_min": 0,
+          "value_max": 100,
+          "category": "diagnostic"
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000a0f",
+    "friendly_name": "Front door lock",
+    "type": "EndDevice",
+    "network_address": 1015,
+    "supported": true,
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "interview_state": "SUCCESSFUL",
+    "manufacturer": "Lockwell",
+    "model_id": "LK-1-Z",
+    "power_source": "Battery",
+    "software_build_id": "1.0.15",
+    "date_code": "20250101",
+    "endpoints": {
+      "1": {
+        "bindings": [],
+        "clusters": {
+          "input": [
+            "genBasic"
+          ],
+          "output": []
+        },
+        "configured_reportings": [],
+        "scenes": []
+      }
+    },
+    "definition": {
+      "model": "LK-1",
+      "vendor": "Lockwell",
+      "description": "Door lock",
+      "source": "native",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "lock",
+          "features": [
+            {
+              "type": "binary",
+              "name": "state",
+              "label": "State",
+              "property": "state",
+              "access": 7,
+              "value_on": "LOCK",
+              "value_off": "UNLOCK"
+            },
+            {
+              "type": "enum",
+              "name": "lock_state",
+              "label": "Lock_state",
+              "property": "lock_state",
+              "access": 1,
+              "values": [
+                "not_fully_locked",
+                "locked",
+                "unlocked"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "numeric",
+          "name": "battery",
+          "label": "Battery",
+          "property": "battery",
+          "access": 1,
+          "unit": "%",
+          "value_min": 0,
+          "value_max": 100,
+          "category": "diagnostic"
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000a10",
+    "friendly_name": "0x0000000000000a10",
+    "type": "EndDevice",
+    "network_address": 1016,
+    "supported": false,
+    "disabled": false,
+    "interview_completed": false,
+    "interviewing": false,
+    "interview_state": "FAILED",
+    "definition": null,
+    "endpoints": {}
+  },
+  {
+    "ieee_address": "0x0000000000000a11",
+    "friendly_name": "Old plug",
+    "type": "Router",
+    "network_address": 1017,
+    "supported": true,
+    "disabled": true,
+    "interview_completed": true,
+    "interviewing": false,
+    "interview_state": "SUCCESSFUL",
+    "manufacturer": "Plugwise Labs",
+    "model_id": "PL-10A-Z",
+    "power_source": "Mains (single phase)",
+    "software_build_id": "1.0.17",
+    "date_code": "20250101",
+    "endpoints": {
+      "1": {
+        "bindings": [],
+        "clusters": {
+          "input": [
+            "genBasic"
+          ],
+          "output": []
+        },
+        "configured_reportings": [],
+        "scenes": []
+      }
+    },
+    "definition": {
+      "model": "PL-10A",
+      "vendor": "Plugwise Labs",
+      "description": "Smart plug",
+      "source": "native",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "switch",
+          "features": [
+            {
+              "type": "binary",
+              "name": "state",
+              "label": "State",
+              "property": "state",
+              "access": 7,
+              "value_on": "ON",
+              "value_off": "OFF",
+              "value_toggle": "TOGGLE"
+            }
+          ]
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000a12",
+    "friendly_name": "Küche/Unterschrank",
+    "type": "Router",
+    "network_address": 1018,
+    "supported": true,
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "interview_state": "SUCCESSFUL",
+    "manufacturer": "Lumen Works",
+    "model_id": "LW-D255-Z",
+    "power_source": "Mains (single phase)",
+    "software_build_id": "1.0.18",
+    "date_code": "20250101",
+    "endpoints": {
+      "1": {
+        "bindings": [],
+        "clusters": {
+          "input": [
+            "genBasic"
+          ],
+          "output": []
+        },
+        "configured_reportings": [],
+        "scenes": []
+      }
+    },
+    "definition": {
+      "model": "LW-D255",
+      "vendor": "Lumen Works",
+      "description": "Dimmable under-cabinet light",
+      "source": "native",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "light",
+          "features": [
+            {
+              "type": "binary",
+              "name": "state",
+              "label": "State",
+              "property": "state",
+              "access": 7,
+              "value_on": "ON",
+              "value_off": "OFF",
+              "value_toggle": "TOGGLE"
+            },
+            {
+              "type": "numeric",
+              "name": "brightness",
+              "label": "Brightness",
+              "property": "brightness",
+              "access": 7,
+              "value_min": 0,
+              "value_max": 255
+            }
+          ]
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000a13",
+    "friendly_name": "Mood globe",
+    "type": "Router",
+    "network_address": 1019,
+    "supported": true,
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "interview_state": "SUCCESSFUL",
+    "manufacturer": "Lumen Works",
+    "model_id": "LW-XY1-Z",
+    "power_source": "Mains (single phase)",
+    "software_build_id": "1.0.19",
+    "date_code": "20250101",
+    "endpoints": {
+      "1": {
+        "bindings": [],
+        "clusters": {
+          "input": [
+            "genBasic"
+          ],
+          "output": []
+        },
+        "configured_reportings": [],
+        "scenes": []
+      }
+    },
+    "definition": {
+      "model": "LW-XY1",
+      "vendor": "Lumen Works",
+      "description": "Colour globe without white channel",
+      "source": "native",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "light",
+          "features": [
+            {
+              "type": "binary",
+              "name": "state",
+              "label": "State",
+              "property": "state",
+              "access": 7,
+              "value_on": "ON",
+              "value_off": "OFF",
+              "value_toggle": "TOGGLE"
+            },
+            {
+              "type": "numeric",
+              "name": "brightness",
+              "label": "Brightness",
+              "property": "brightness",
+              "access": 7,
+              "value_min": 0,
+              "value_max": 254
+            },
+            {
+              "type": "composite",
+              "name": "color_xy",
+              "label": "Color (X/Y)",
+              "property": "color",
+              "access": 7,
+              "features": [
+                {
+                  "type": "numeric",
+                  "name": "x",
+                  "label": "X",
+                  "property": "x",
+                  "access": 7
+                },
+                {
+                  "type": "numeric",
+                  "name": "y",
+                  "label": "Y",
+                  "property": "y",
+                  "access": 7
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000a14",
+    "friendly_name": "Wohnzimmer Stehlampe neben dem großen Fenster",
+    "type": "Router",
+    "network_address": 1020,
+    "supported": true,
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "interview_state": "SUCCESSFUL",
+    "manufacturer": "Acme",
+    "model_id": "AL-100-Z",
+    "power_source": "Mains (single phase)",
+    "software_build_id": "1.0.20",
+    "date_code": "20250101",
+    "endpoints": {
+      "1": {
+        "bindings": [],
+        "clusters": {
+          "input": [
+            "genBasic"
+          ],
+          "output": []
+        },
+        "configured_reportings": [],
+        "scenes": []
+      }
+    },
+    "definition": {
+      "model": "AL-100",
+      "vendor": "Acme",
+      "description": "On/off floor lamp",
+      "source": "native",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "light",
+          "features": [
+            {
+              "type": "binary",
+              "name": "state",
+              "label": "State",
+              "property": "state",
+              "access": 7,
+              "value_on": "ON",
+              "value_off": "OFF",
+              "value_toggle": "TOGGLE"
+            }
+          ]
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000a15",
+    "friendly_name": "Greenhouse thermometer",
+    "type": "EndDevice",
+    "network_address": 1021,
+    "supported": true,
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "interview_state": "SUCCESSFUL",
+    "manufacturer": "Sensorix",
+    "model_id": "SX-TF-Z",
+    "power_source": "Battery",
+    "software_build_id": "1.0.21",
+    "date_code": "20250101",
+    "endpoints": {
+      "1": {
+        "bindings": [],
+        "clusters": {
+          "input": [
+            "genBasic"
+          ],
+          "output": []
+        },
+        "configured_reportings": [],
+        "scenes": []
+      }
+    },
+    "definition": {
+      "model": "SX-TF",
+      "vendor": "Sensorix",
+      "description": "Temperature sensor (Fahrenheit)",
+      "source": "native",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "numeric",
+          "name": "temperature",
+          "label": "Temperature",
+          "property": "temperature",
+          "access": 1,
+          "unit": "°F"
+        },
+        {
+          "type": "numeric",
+          "name": "battery",
+          "label": "Battery",
+          "property": "battery",
+          "access": 1,
+          "unit": "%",
+          "value_min": 0,
+          "value_max": 100,
+          "category": "diagnostic"
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)"
+        }
+      ]
+    }
+  }
+]

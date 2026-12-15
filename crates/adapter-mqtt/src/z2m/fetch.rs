@@ -1,0 +1,142 @@
+//! Reads the retained device list of a `Zigbee2MQTT` instance from the broker of an adapter
+//! instance.
+//!
+//! The connection uses the adapter's configuration: its broker URL, credentials, keep-alive and
+//! TLS settings. It is a second client next to the running bridge, so it has a client id of its
+//! own and no Last Will: it must neither take the bridge's session over nor publish the
+//! bridge's `connected` state. It publishes nothing at all.
+
+use core::fmt;
+use std::time::Duration;
+
+use rumqttc::{AsyncClient, Event, Incoming, Outgoing, QoS};
+use tokio::time::{Instant, timeout_at};
+
+use crate::adapter::{check_config, connection_options, tls_config};
+use crate::config::Config;
+
+/// The largest device list the import accepts. A device takes a few kilobytes; a few hundred
+/// devices stay far below this.
+const MAX_LIST_BYTES: usize = 32 * 1024 * 1024;
+
+/// How long the clean disconnect may take once the list is there.
+const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Why the device list could not be read. No message carries a credential.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FetchError {
+    /// The adapter's configuration is not usable (the URL, TLS, the CA file).
+    Config(String),
+    /// The connection to the broker failed or was lost.
+    Connection {
+        /// The broker's host.
+        host: String,
+        /// What happened.
+        reason: String,
+    },
+    /// The broker delivered no device list in time.
+    Timeout {
+        /// The topic that was read.
+        topic: String,
+        /// How long the import waited.
+        waited: Duration,
+    },
+}
+
+impl fmt::Display for FetchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Config(message) => write!(f, "the adapter's configuration: {message}"),
+            Self::Connection { host, reason } => {
+                write!(f, "the connection to the broker {host} failed: {reason}")
+            }
+            Self::Timeout { topic, waited } => write!(
+                f,
+                "the broker delivered no retained message on `{topic}` within {} s; check the \
+                 base topic of Zigbee2MQTT and that this user may read the topic",
+                waited.as_secs_f32()
+            ),
+        }
+    }
+}
+
+impl core::error::Error for FetchError {}
+
+/// The topic of the device list below a base topic.
+#[must_use]
+pub fn devices_topic(base_topic: &str) -> String {
+    format!("{base_topic}/bridge/devices")
+}
+
+/// Connects to the broker of the adapter instance `instance` with configuration `config`,
+/// reads the message on `<base_topic>/bridge/devices` (`Zigbee2MQTT` retains it) and disconnects.
+///
+/// `config` is the adapter's configuration as the configuration loader hands it out, with the
+/// password resolved.
+///
+/// # Errors
+///
+/// [`FetchError`] when the configuration is not usable, the broker cannot be reached or
+/// refuses the connection, or no device list arrives within `wait`.
+pub async fn fetch_device_list(
+    config: &Config,
+    instance: &str,
+    base_topic: &str,
+    wait: Duration,
+) -> Result<Vec<u8>, FetchError> {
+    let url = check_config(config).map_err(|error| FetchError::Config(config_message(&error)))?;
+    let tls =
+        tls_config(config, &url).map_err(|error| FetchError::Config(config_message(&error)))?;
+    let client_id = format!("{}-import", config.client_id(instance));
+    let mut options = connection_options(config, client_id, &url, tls);
+    options.set_max_packet_size(MAX_LIST_BYTES, 64 * 1024);
+    let topic = devices_topic(base_topic);
+    let connection = |reason: String| FetchError::Connection {
+        host: url.host.clone(),
+        reason,
+    };
+
+    let (client, mut eventloop) = AsyncClient::new(options, 8);
+    let deadline = Instant::now() + wait;
+    let payload = loop {
+        let Ok(polled) = timeout_at(deadline, eventloop.poll()).await else {
+            return Err(FetchError::Timeout {
+                topic,
+                waited: wait,
+            });
+        };
+        match polled {
+            Ok(Event::Incoming(Incoming::ConnAck(_))) => {
+                client
+                    .try_subscribe(topic.as_str(), QoS::AtMostOnce)
+                    .map_err(|error| connection(error.to_string()))?;
+            }
+            Ok(Event::Incoming(Incoming::Publish(publish))) if publish.topic == topic => {
+                break publish.payload.to_vec();
+            }
+            Ok(_) => {}
+            Err(error) => return Err(connection(error.to_string())),
+        }
+    };
+
+    // Leave cleanly, so that the broker does not log a lost client. The list is there; a
+    // disconnect that fails changes nothing.
+    if client.try_disconnect().is_ok() {
+        let deadline = Instant::now() + DISCONNECT_TIMEOUT;
+        while let Ok(Ok(event)) = timeout_at(deadline, eventloop.poll()).await {
+            if matches!(event, Event::Outgoing(Outgoing::Disconnect)) {
+                break;
+            }
+        }
+    }
+    Ok(payload)
+}
+
+/// The message of a configuration error of the adapter contract, without its wrapper.
+fn config_message(error: &matter_rs_adapter_api::Error) -> String {
+    match error {
+        matter_rs_adapter_api::Error::Config(message) => message.clone(),
+        other => other.to_string(),
+    }
+}

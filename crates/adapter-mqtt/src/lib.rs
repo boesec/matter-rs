@@ -25,6 +25,9 @@
 //!   trusting the CA file `tls_ca` or the system's root certificates; without it the
 //!   configuration checks refuse `mqtts://` and `tls_ca` ([`TLS_BUILT`]).
 //!
+//! - With the feature `z2m-import`, [`z2m`] turns the device list of a `Zigbee2MQTT` instance
+//!   into `[devices.<id>]` tables for a devices file that is edited by hand afterwards.
+//!
 //! The crate needs the standard library (network I/O on tokio). Everything that touches devices
 //! exists with the `role-bridge` feature.
 
@@ -44,6 +47,8 @@ pub mod payload;
 #[cfg(all(feature = "tls", feature = "role-bridge"))]
 mod tls;
 pub mod transform;
+#[cfg(feature = "z2m-import")]
+pub mod z2m;
 
 #[cfg(feature = "role-bridge")]
 pub use adapter::{KIND, MqttAdapter, resolve_devices};

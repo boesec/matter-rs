@@ -23,6 +23,10 @@ tls = [
     "rumqttc/use-rustls-no-provider",
 ]
 
+# The import of Zigbee2MQTT's device list into a devices file (`z2m`). Selected by the binary's
+# `z2m-import` feature. It reads the existing devices file as TOML to see which devices it has.
+z2m-import = ["role-bridge", "dep:toml"]
+
 [dependencies]
 matter-rs-engine = { workspace = true, features = ["std"] }
 matter-rs-bridge = { workspace = true, features = ["std"], optional = true }
@@ -38,6 +42,8 @@ rumqttc = { workspace = true }
 rustls = { workspace = true, optional = true }
 rustls-pki-types = { workspace = true, optional = true }
 rustls-native-certs = { workspace = true, optional = true }
+# The Zigbee2MQTT import (feature `z2m-import`) reads the devices file it appends to.
+toml = { workspace = true, optional = true }
 # The adapter runs on tokio: sockets through rumqttc, the backoff timer, the node-state channel.
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 

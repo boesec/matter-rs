@@ -1,0 +1,416 @@
+//! One import run: the device list against the devices file as it is, giving the text to append
+//! and a report.
+//!
+//! The file is the truth once it exists. An import adds the tables of devices that are not in
+//! it and changes nothing else: not a table, not a comment, not a blank line. Devices that have
+//! gone from `Zigbee2MQTT` and tables that no longer match what `Zigbee2MQTT` exposes are named in
+//! the report, for the owner of the file to act on.
+
+use core::fmt;
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::map::{ID_PREFIX, ImportOptions, ImportedDevice, Mapped, map_device, printable, quoted};
+use super::parse::Device;
+use super::render::{FILE_HEADER, render_device};
+
+/// Why an import cannot work with the existing devices file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MergeError {
+    /// The existing file is not valid TOML. The import does not append to a file it cannot
+    /// read; the message says where the problem is.
+    InvalidFile(String),
+    /// The options are not usable (the base topic).
+    Options(String),
+}
+
+impl fmt::Display for MergeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidFile(message) => write!(
+                f,
+                "the existing devices file is not valid TOML, so nothing is appended to it: \
+                 {message}"
+            ),
+            Self::Options(message) => f.write_str(message),
+        }
+    }
+}
+
+impl core::error::Error for MergeError {}
+
+/// A device named in the report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// The id of its table; empty for a device without a usable IEEE address.
+    pub id: String,
+    /// Its friendly name in `Zigbee2MQTT`. For a device that is not imported: how the report
+    /// names it, the friendly name in quotes with the address as far as they are known.
+    pub name: String,
+    /// What there is to say: the kinds of an added device, the differences of a changed one,
+    /// the reason of one that is left out.
+    pub detail: String,
+}
+
+/// What an import run found and did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportReport {
+    /// The entries of the device list, the coordinator not counted.
+    pub listed: usize,
+    /// Devices whose tables are appended.
+    pub added: Vec<Entry>,
+    /// Devices that are in the file already and match it.
+    pub unchanged: Vec<Entry>,
+    /// Devices that are in the file already, with a table that differs from what the import
+    /// would write now. The file is not changed.
+    pub differing: Vec<Entry>,
+    /// Imported devices of the file that `Zigbee2MQTT` no longer lists. The file is not changed.
+    pub gone: Vec<String>,
+    /// Devices whose id is defined elsewhere in the configuration, not in the devices file.
+    pub elsewhere: Vec<Entry>,
+    /// Devices that cannot be imported, with the reason.
+    pub not_imported: Vec<Entry>,
+}
+
+/// The outcome of an import run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportPlan {
+    /// The text to append to the devices file; empty when there is nothing to add. For a file
+    /// that does not exist yet it is the whole file.
+    pub append: String,
+    /// The report.
+    pub report: ImportReport,
+}
+
+/// Plans an import.
+///
+/// `existing` is the text of the devices file, `None` when it does not exist yet. `defined
+/// elsewhere` are the device ids the configuration defines outside that file; they are never
+/// written a second time.
+///
+/// # Errors
+///
+/// [`MergeError`] when the existing file is not valid TOML or the options are not usable.
+pub fn plan_import(
+    devices: &[Device],
+    existing: Option<&str>,
+    defined_elsewhere: &BTreeSet<String>,
+    options: &ImportOptions<'_>,
+) -> Result<ImportPlan, MergeError> {
+    options.check().map_err(MergeError::Options)?;
+    let tables = match existing {
+        Some(text) => existing_tables(text)?,
+        None => BTreeMap::new(),
+    };
+
+    let mut report = ImportReport::default();
+    let mut new_tables = String::new();
+    let mut seen = BTreeSet::new();
+    for device in devices {
+        let imported = match map_device(device, options) {
+            Mapped::Coordinator => continue,
+            Mapped::Imported(imported) => {
+                report.listed += 1;
+                imported
+            }
+            Mapped::NotImported(not_imported) => {
+                report.listed += 1;
+                if let Some(id) = &not_imported.id {
+                    seen.insert(id.clone());
+                    if tables.contains_key(id) {
+                        report.differing.push(Entry {
+                            id: id.clone(),
+                            name: device.friendly_name.clone().unwrap_or_default(),
+                            detail: format!(
+                                "the import would no longer write it: {}",
+                                not_imported.reason
+                            ),
+                        });
+                        continue;
+                    }
+                }
+                report.not_imported.push(Entry {
+                    id: not_imported.id.unwrap_or_default(),
+                    name: not_imported.label,
+                    detail: not_imported.reason,
+                });
+                continue;
+            }
+        };
+        let entry = |detail: String| Entry {
+            id: imported.id.clone(),
+            name: imported.friendly_name.clone(),
+            detail,
+        };
+        if !seen.insert(imported.id.clone()) {
+            report.not_imported.push(Entry {
+                id: imported.id.clone(),
+                name: format!(
+                    "{} ({})",
+                    quoted(&imported.friendly_name),
+                    imported.ieee_address
+                ),
+                detail: String::from("its IEEE address is in the device list a second time"),
+            });
+            continue;
+        }
+        if let Some(table) = tables.get(&imported.id) {
+            let differences = differences(table, &imported);
+            if differences.is_empty() {
+                report.unchanged.push(entry(String::new()));
+            } else {
+                report.differing.push(entry(differences.join("; ")));
+            }
+        } else if defined_elsewhere.contains(&imported.id) {
+            report.elsewhere.push(entry(String::new()));
+        } else {
+            new_tables.push('\n');
+            new_tables.push_str(&render_device(&imported, options.adapter));
+            report.added.push(entry(imported.kinds().join(" + ")));
+        }
+    }
+    report.gone = tables
+        .keys()
+        .filter(|id| id.starts_with(ID_PREFIX) && !seen.contains(*id))
+        .cloned()
+        .collect();
+
+    let append = if new_tables.is_empty() {
+        String::new()
+    } else {
+        match existing {
+            None => format!("{FILE_HEADER}{new_tables}"),
+            // A last line without its newline is completed, not changed.
+            Some(text) if !text.is_empty() && !text.ends_with('\n') => format!("\n{new_tables}"),
+            Some(_) => new_tables,
+        }
+    };
+    Ok(ImportPlan { append, report })
+}
+
+/// The device tables of the existing file by id.
+fn existing_tables(text: &str) -> Result<BTreeMap<String, toml::Value>, MergeError> {
+    let table: toml::Table = text
+        .parse()
+        .map_err(|error: toml::de::Error| MergeError::InvalidFile(error.to_string()))?;
+    Ok(match table.get("devices") {
+        Some(toml::Value::Table(devices)) => devices
+            .iter()
+            .map(|(id, device)| (id.clone(), device.clone()))
+            .collect(),
+        _ => BTreeMap::new(),
+    })
+}
+
+/// What of a table differs from what the import would write for the device now: the kinds, the
+/// mapped attributes, the topic the device publishes on. The label, the `set` topics and the
+/// transforms are the owner's to change and are not compared.
+fn differences(table: &toml::Value, imported: &ImportedDevice) -> Vec<String> {
+    let mut differences = Vec::new();
+    let code = |names: &[String]| {
+        if names.is_empty() {
+            String::from("none")
+        } else {
+            names
+                .iter()
+                .map(|name| format!("`{}`", printable(name, 60)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    };
+
+    let table_kinds = kinds_of(table);
+    let imported_kinds: Vec<String> = imported.kinds().into_iter().map(str::to_owned).collect();
+    if table_kinds != imported_kinds {
+        differences.push(format!(
+            "the table has the kind {}, the exposes now map to {}",
+            code(&table_kinds),
+            code(&imported_kinds)
+        ));
+    }
+
+    let mapping = table.get("mapping");
+    let table_items = items_of(mapping);
+    let imported_items: Vec<Vec<String>> = if imported.mapping.parts.is_empty() {
+        vec![imported.mapping.items.keys().cloned().collect()]
+    } else {
+        imported
+            .mapping
+            .parts
+            .iter()
+            .map(|part| part.items.keys().cloned().collect())
+            .collect()
+    };
+    if table_kinds == imported_kinds && table_items != imported_items {
+        let flat = |items: &[Vec<String>]| items.concat();
+        differences.push(format!(
+            "the table maps {}, the exposes now map {}",
+            code(&flat(&table_items)),
+            code(&flat(&imported_items))
+        ));
+    }
+
+    // A device publishes its state on one topic, `<base>/<friendly name>`. A table that reads
+    // other topics only still carries the name the device had when it was imported.
+    let mut table_topics = BTreeSet::new();
+    collect_status_topics(mapping, &mut table_topics);
+    let imported_topics: BTreeSet<String> = imported
+        .mapping
+        .items
+        .values()
+        .chain(
+            imported
+                .mapping
+                .parts
+                .iter()
+                .flat_map(|part| part.items.values()),
+        )
+        .filter_map(|item| item.status.clone())
+        .collect();
+    if !table_topics.is_empty() && table_topics.is_disjoint(&imported_topics) {
+        let table_topics: Vec<String> = table_topics.into_iter().collect();
+        let imported_topics: Vec<String> = imported_topics.into_iter().collect();
+        differences.push(format!(
+            "the table reads {}, the device now publishes on {} (renamed in Zigbee2MQTT?)",
+            code(&table_topics),
+            code(&imported_topics)
+        ));
+    }
+    differences
+}
+
+/// The kinds of a device table: its `kind`, or the kinds of its `parts`.
+fn kinds_of(table: &toml::Value) -> Vec<String> {
+    if let Some(kind) = table.get("kind").and_then(toml::Value::as_str) {
+        return vec![kind.to_owned()];
+    }
+    match table.get("parts") {
+        Some(toml::Value::Array(parts)) => parts
+            .iter()
+            .map(|part| {
+                part.get("kind")
+                    .and_then(toml::Value::as_str)
+                    .unwrap_or("?")
+                    .to_owned()
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The attribute names a mapping lists, per part (one list for a single device).
+fn items_of(mapping: Option<&toml::Value>) -> Vec<Vec<String>> {
+    let names = |holder: Option<&toml::Value>| -> Vec<String> {
+        match holder.and_then(|holder| holder.get("items")) {
+            Some(toml::Value::Table(items)) => {
+                let mut names: Vec<String> = items.keys().cloned().collect();
+                names.sort();
+                names
+            }
+            _ => Vec::new(),
+        }
+    };
+    match mapping.and_then(|mapping| mapping.get("parts")) {
+        Some(toml::Value::Array(parts)) if !parts.is_empty() => {
+            parts.iter().map(|part| names(Some(part))).collect()
+        }
+        _ => vec![names(mapping)],
+    }
+}
+
+/// Every `status` topic below a mapping.
+fn collect_status_topics(value: Option<&toml::Value>, topics: &mut BTreeSet<String>) {
+    match value {
+        Some(toml::Value::Table(table)) => {
+            for (key, value) in table {
+                match value {
+                    toml::Value::String(topic) if key == "status" => {
+                        topics.insert(topic.clone());
+                    }
+                    other => collect_status_topics(Some(other), topics),
+                }
+            }
+        }
+        Some(toml::Value::Array(items)) => {
+            for item in items {
+                collect_status_topics(Some(item), topics);
+            }
+        }
+        _ => {}
+    }
+}
+
+impl ImportReport {
+    /// Whether the run found something the owner of the file should look at.
+    #[must_use]
+    pub fn needs_attention(&self) -> bool {
+        !(self.differing.is_empty() && self.gone.is_empty() && self.not_imported.is_empty())
+    }
+}
+
+impl fmt::Display for ImportReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "Zigbee2MQTT lists {} {} (the coordinator not counted).",
+            self.listed,
+            if self.listed == 1 {
+                "device"
+            } else {
+                "devices"
+            }
+        )?;
+        let named = |entry: &Entry| format!("{} {}", entry.id, quoted(&entry.name));
+        if !self.added.is_empty() {
+            writeln!(f, "\nAdded ({}):", self.added.len())?;
+            for entry in &self.added {
+                writeln!(f, "  {}: {}", named(entry), entry.detail)?;
+            }
+        }
+        if !self.unchanged.is_empty() {
+            writeln!(
+                f,
+                "\nAlready in the file and left as they are: {}.",
+                self.unchanged.len()
+            )?;
+        }
+        if !self.elsewhere.is_empty() {
+            writeln!(
+                f,
+                "\nDefined elsewhere in the configuration and not written ({}):",
+                self.elsewhere.len()
+            )?;
+            for entry in &self.elsewhere {
+                writeln!(f, "  {}", named(entry))?;
+            }
+        }
+        if !self.differing.is_empty() {
+            writeln!(
+                f,
+                "\nIn the file, but different from what Zigbee2MQTT exposes now; the file is \
+                 not changed ({}):",
+                self.differing.len()
+            )?;
+            for entry in &self.differing {
+                writeln!(f, "  {}: {}", named(entry), entry.detail)?;
+            }
+        }
+        if !self.gone.is_empty() {
+            writeln!(
+                f,
+                "\nIn the file, but gone from Zigbee2MQTT; the file is not changed ({}):",
+                self.gone.len()
+            )?;
+            for id in &self.gone {
+                writeln!(f, "  {id}")?;
+            }
+        }
+        if !self.not_imported.is_empty() {
+            writeln!(f, "\nNot imported ({}):", self.not_imported.len())?;
+            for entry in &self.not_imported {
+                writeln!(f, "  {}: {}", entry.name, entry.detail)?;
+            }
+        }
+        Ok(())
+    }
+}

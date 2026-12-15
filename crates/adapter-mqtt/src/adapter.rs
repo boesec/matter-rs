@@ -53,10 +53,10 @@ pub struct MqttAdapter {
 
 /// The TLS client configuration of an `mqtts://` instance.
 #[cfg(feature = "tls")]
-type Tls = std::sync::Arc<rustls::ClientConfig>;
+pub(crate) type Tls = std::sync::Arc<rustls::ClientConfig>;
 /// A build without TLS never has a TLS configuration: its checks refuse `mqtts://`.
 #[cfg(not(feature = "tls"))]
-type Tls = core::convert::Infallible;
+pub(crate) type Tls = core::convert::Infallible;
 
 impl core::fmt::Debug for MqttAdapter {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -92,7 +92,7 @@ impl AdapterFactory for MqttAdapter {
 }
 
 /// Checks the instance's configuration and returns its broker URL.
-fn check_config(config: &Config) -> Result<BrokerUrl, Error> {
+pub(crate) fn check_config(config: &Config) -> Result<BrokerUrl, Error> {
     let issues = config.check();
     if let Some(issue) = issues.first() {
         return Err(Error::Config(issue.to_string()));
@@ -112,7 +112,7 @@ fn check_config(config: &Config) -> Result<BrokerUrl, Error> {
 
 /// The TLS client configuration of an `mqtts://` URL; `None` for `mqtt://`.
 #[cfg(feature = "tls")]
-fn tls_config(config: &Config, url: &BrokerUrl) -> Result<Option<Tls>, Error> {
+pub(crate) fn tls_config(config: &Config, url: &BrokerUrl) -> Result<Option<Tls>, Error> {
     if !url.tls {
         return Ok(None);
     }
@@ -124,18 +124,15 @@ fn tls_config(config: &Config, url: &BrokerUrl) -> Result<Option<Tls>, Error> {
 /// A build without TLS: [`Config::check`] has refused `mqtts://` already.
 #[cfg(not(feature = "tls"))]
 #[allow(clippy::unnecessary_wraps)]
-fn tls_config(_config: &Config, url: &BrokerUrl) -> Result<Option<Tls>, Error> {
+pub(crate) fn tls_config(_config: &Config, url: &BrokerUrl) -> Result<Option<Tls>, Error> {
     debug_assert!(!url.tls, "the checks refuse `mqtts://` without TLS");
     Ok(None)
 }
 
-/// The client options of an instance: broker address, keep-alive, the will, the credentials and,
-/// for `mqtts://`, the TLS transport. rumqttc checks the broker's certificate against the
-/// broker address, so the URL's host is the server name.
+/// The client options of an instance: those of [`connection_options`] with the instance's
+/// client id, plus the packet size limit and the will.
 fn mqtt_options(config: &Config, instance: &str, url: &BrokerUrl, tls: Option<Tls>) -> MqttOptions {
-    let mut options = MqttOptions::new(config.client_id(instance), url.host.clone(), url.port);
-    options.set_keep_alive(Duration::from_secs(u64::from(config.keep_alive)));
-    options.set_clean_session(true);
+    let mut options = connection_options(config, config.client_id(instance), url, tls);
     options.set_max_packet_size(256 * 1024, 256 * 1024);
     options.set_last_will(LastWill::new(
         format!("{}/connected", config.name),
@@ -143,6 +140,21 @@ fn mqtt_options(config: &Config, instance: &str, url: &BrokerUrl, tls: Option<Tl
         QoS::AtMostOnce,
         true,
     ));
+    options
+}
+
+/// What every connection to the instance's broker shares: the broker address, the keep-alive,
+/// a clean session, the credentials and, for `mqtts://`, the TLS transport. rumqttc checks the
+/// broker's certificate against the broker address, so the URL's host is the server name.
+pub(crate) fn connection_options(
+    config: &Config,
+    client_id: String,
+    url: &BrokerUrl,
+    tls: Option<Tls>,
+) -> MqttOptions {
+    let mut options = MqttOptions::new(client_id, url.host.clone(), url.port);
+    options.set_keep_alive(Duration::from_secs(u64::from(config.keep_alive)));
+    options.set_clean_session(true);
     let username = config.username.clone().or_else(|| url.username.clone());
     let password = config
         .password
