@@ -99,7 +99,8 @@ fn is_local_host(host: &[u8]) -> bool {
 ///
 /// With a token: the request must present it. Without one: routes that need a token are
 /// refused, and reading is open to requests that come from this machine and address the
-/// server as `localhost` or by a loopback address. The `Host` check is what stops a web page
+/// server as `localhost` or by a loopback address; a request whose peer address is unknown is
+/// refused (fail closed). The `Host` check is what stops a web page
 /// from reading the API through a host name it points at the loopback address (DNS
 /// rebinding).
 pub(crate) fn check(
@@ -117,7 +118,8 @@ pub(crate) fn check(
             if access == Access::Token {
                 return Err(Refusal::TokenNotConfigured);
             }
-            if peer.is_some_and(|peer| !peer.ip().is_loopback()) {
+            // An unknown peer is not known to be local: fail closed.
+            if !peer.is_some_and(|peer| peer.ip().is_loopback()) {
                 return Err(Refusal::PeerNotLocal);
             }
             if headers
@@ -237,7 +239,10 @@ mod tests {
         let remote = Some("192.168.1.20:5000".parse().unwrap());
         let none = HeaderMap::new();
         assert_eq!(check(None, Access::Read, &none, local), Ok(()));
-        assert_eq!(check(None, Access::Read, &none, None), Ok(()));
+        assert_eq!(
+            check(None, Access::Read, &none, None),
+            Err(Refusal::PeerNotLocal)
+        );
         assert_eq!(
             check(
                 None,
