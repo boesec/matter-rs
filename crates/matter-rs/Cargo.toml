@@ -75,6 +75,9 @@ tracing-log = { workspace = true }
 tracing-journald = { workspace = true, optional = true }
 
 [dev-dependencies]
+# The fake engine: the reload tests run the bridge and the adapters on it and read what the
+# engine was told about every endpoint.
+matter-rs-engine = { workspace = true, features = ["std", "testing"] }
 toml = { workspace = true }
 serde_json = { workspace = true }
 # Log records in the shape rs-matter writes them, for the logging unit tests.

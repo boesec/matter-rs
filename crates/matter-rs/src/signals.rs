@@ -5,6 +5,9 @@
 //! and shut-down notifications of the console. The handlers are installed before the node starts,
 //! so a signal that arrives during start-up stops the node as soon as it runs instead of killing
 //! the process.
+//!
+//! The reload signal is `SIGHUP` on Unix: the service reads its configuration file again.
+//! Windows has no such signal; there a reload is asked for through the management API.
 
 use std::io;
 
@@ -77,5 +80,54 @@ impl StopSignals {
             _ = self.ctrl_shutdown.recv() => "system shutdown",
             _ = self.ctrl_logoff.recv() => "log-off",
         }
+    }
+}
+
+/// The installed reload signal handler.
+pub(crate) struct ReloadSignal {
+    #[cfg(unix)]
+    hangup: tokio::signal::unix::Signal,
+}
+
+impl ReloadSignal {
+    /// Installs the handler. Must be called inside the tokio runtime. Once it is installed, a
+    /// `SIGHUP` no longer ends the process.
+    ///
+    /// # Errors
+    ///
+    /// The operating system's error when the handler cannot be installed.
+    #[cfg(unix)]
+    pub(crate) fn install() -> io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            hangup: signal(SignalKind::hangup())?,
+        })
+    }
+
+    /// Windows has no reload signal: there is nothing to install.
+    ///
+    /// # Errors
+    ///
+    /// None on this platform.
+    #[cfg(not(unix))]
+    #[allow(clippy::unnecessary_wraps)] // The same signature as on Unix.
+    pub(crate) fn install() -> io::Result<Self> {
+        Ok(Self {})
+    }
+
+    /// Waits for the next reload signal. Signals that arrive while nobody waits are remembered
+    /// as one.
+    #[cfg(unix)]
+    pub(crate) async fn next(&mut self) {
+        if self.hangup.recv().await.is_none() {
+            // The signal stream ended; there will be no further signal.
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// Never resolves: Windows has no reload signal.
+    #[cfg(not(unix))]
+    pub(crate) async fn next(&mut self) {
+        std::future::pending::<()>().await;
     }
 }
