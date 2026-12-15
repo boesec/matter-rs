@@ -2,9 +2,10 @@
 
 use core::fmt;
 use std::path::Path;
+use std::time::SystemTime;
 
 use matter_rs_adapter_api::{AdapterId, Health, NodeState};
-use matter_rs_config::{ConfigSource, Loaded, SystemEnvironment, load_source};
+use matter_rs_config::{ConfigSource, Diagnostic, Loaded, SystemEnvironment, load_source};
 use matter_rs_engine::{BoxFuture, Secret};
 
 /// The state of the service: its version, the node and the adapters.
@@ -14,8 +15,85 @@ pub struct Status {
     pub version: String,
     /// The node's commissioning state; `None` while the node is not running.
     pub node: Option<NodeState>,
-    /// The adapter instances with their health, in the order of the configuration.
+    /// The adapter instances with their health, in the order they were added: that of the
+    /// configuration at the start, then those a reload added.
     pub adapters: Vec<AdapterStatus>,
+    /// The last reload of the configuration since the service started; `None` when there
+    /// was none.
+    pub reload: Option<ReloadReport>,
+}
+
+/// How a reload of the configuration ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReloadResult {
+    /// Everything a running service can apply was applied.
+    Applied,
+    /// Some adapters or devices could not be applied; the others were.
+    Partial,
+    /// The file is not valid; nothing changed.
+    Invalid,
+    /// The file is valid but does not fit the running node; nothing changed.
+    Refused,
+    /// The file could not be read; nothing changed.
+    Failed,
+}
+
+impl ReloadResult {
+    /// The result as the API spells it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Applied => "applied",
+            Self::Partial => "partial",
+            Self::Invalid => "invalid",
+            Self::Refused => "refused",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// What a reload of the configuration did. Nothing in it may hold a secret: it names adapter
+/// and device ids and configuration keys, and its messages are the loader's and the adapters'.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReloadReport {
+    /// When the reload ended.
+    pub time: SystemTime,
+    /// What asked for it: `signal` or `api`.
+    pub trigger: String,
+    /// How it ended.
+    pub result: ReloadResult,
+    /// The outcome in one sentence, for people.
+    pub message: String,
+    /// The keys of the file that differ from the running configuration and are not applied
+    /// before a restart; empty when the running configuration is current.
+    pub restart_required: Vec<String>,
+    /// The adapter instances the reload added (started).
+    pub adapters_added: Vec<String>,
+    /// The adapter instances the reload removed (stopped).
+    pub adapters_removed: Vec<String>,
+    /// The adapter instances the reload restarted: their own configuration changed, or their
+    /// devices did and the adapter does not take that while it runs.
+    pub adapters_restarted: Vec<String>,
+    /// The devices the reload added.
+    pub devices_added: Vec<String>,
+    /// The devices the reload removed.
+    pub devices_removed: Vec<String>,
+    /// The devices the reload replaced: their definition changed.
+    pub devices_replaced: Vec<String>,
+    /// What could not be applied; the rest was.
+    pub failed: Vec<ReloadFailure>,
+    /// What the loader said about the file: the errors of an invalid one, the warnings of a
+    /// valid one.
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// One adapter or device a reload could not apply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReloadFailure {
+    /// What failed, such as ``adapter `home` ``.
+    pub subject: String,
+    /// Why. Must not contain a secret.
+    pub message: String,
 }
 
 /// One adapter instance and its health.
@@ -106,6 +184,21 @@ pub trait ManagementSource: Send + Sync + 'static {
     /// The configuration file of the service: the file the API shows and writes.
     fn config_path(&self) -> &Path;
 
+    /// Reloads the configuration file into the running service and reports what that did; the
+    /// report is also the `reload` of the next [`status`](Self::status). The API calls it for
+    /// clients that presented the token only. The default is a source that cannot reload.
+    ///
+    /// # Errors
+    ///
+    /// [`Unavailable`] when the source cannot reload at all or not right now.
+    fn reload(&self) -> BoxFuture<'_, Result<ReloadReport, Unavailable>> {
+        Box::pin(async {
+            Err(Unavailable(String::from(
+                "this service does not reload its configuration",
+            )))
+        })
+    }
+
     /// Loads a configuration from its text, as the service would at its next start. The
     /// default uses the real environment (variables, secret files) of the process.
     ///
@@ -114,5 +207,82 @@ pub trait ManagementSource: Send + Sync + 'static {
     /// The errors of [`matter_rs_config::load_source`].
     fn load_config(&self, source: &ConfigSource<'_>) -> Result<Loaded, matter_rs_config::Error> {
         load_source(source, &SystemEnvironment)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use matter_rs_engine::BoxFuture;
+
+    use super::{
+        Device, ManagementSource, Pairing, PairingCode, ReloadResult, Status, Unavailable,
+    };
+
+    /// A source that implements what the trait demands and nothing else.
+    struct Minimal;
+
+    impl ManagementSource for Minimal {
+        fn status(&self) -> BoxFuture<'_, Status> {
+            Box::pin(async {
+                Status {
+                    version: String::new(),
+                    node: None,
+                    adapters: Vec::new(),
+                    reload: None,
+                }
+            })
+        }
+
+        fn devices(&self) -> BoxFuture<'_, Vec<Device>> {
+            Box::pin(async { Vec::new() })
+        }
+
+        fn pairing(&self) -> BoxFuture<'_, Pairing> {
+            Box::pin(async {
+                Pairing {
+                    discriminator: 0,
+                    vendor_id: 0,
+                    product_id: 0,
+                    state: None,
+                }
+            })
+        }
+
+        fn pairing_code(&self) -> BoxFuture<'_, Result<PairingCode, Unavailable>> {
+            Box::pin(async { Err(Unavailable(String::new())) })
+        }
+
+        fn config_path(&self) -> &Path {
+            Path::new("config.toml")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_source_without_reload_says_so() {
+        let error = Minimal.reload().await.expect_err("no reload");
+        assert_eq!(
+            error.to_string(),
+            "this service does not reload its configuration"
+        );
+    }
+
+    #[test]
+    fn reload_results_have_stable_names() {
+        let names: Vec<&str> = [
+            ReloadResult::Applied,
+            ReloadResult::Partial,
+            ReloadResult::Invalid,
+            ReloadResult::Refused,
+            ReloadResult::Failed,
+        ]
+        .into_iter()
+        .map(ReloadResult::name)
+        .collect();
+        assert_eq!(
+            names,
+            ["applied", "partial", "invalid", "refused", "failed"]
+        );
     }
 }

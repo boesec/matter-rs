@@ -2,8 +2,9 @@
 //!
 //! The service binds the API's address before the node starts, so that an address in use is a
 //! start-up error, and serves it once the adapters run: the API reads the node's state and the
-//! adapters' health from the supervisor, the devices from the loaded configuration and the
-//! bridge, and the configuration file from the path the service was started with. It runs as
+//! adapters' health from the supervisor, the devices from the configuration the service runs
+//! with and the bridge, and the configuration file from the path the service was started with;
+//! a reload asked for through the API goes to the service's reloader. It runs as
 //! one task on the service's runtime and is stopped before the adapters and the bridge.
 
 use std::path::{Path, PathBuf};
@@ -15,14 +16,15 @@ use matter_rs_bridge::DeviceKey;
 use matter_rs_config::Config;
 use matter_rs_engine::BoxFuture;
 use matter_rs_mgmt_api::{
-    AdapterStatus, Device, DevicePart, ManagementSource, Pairing, PairingCode, Server, Status,
-    Unavailable,
+    AdapterStatus, Device, DevicePart, ManagementSource, Pairing, PairingCode, ReloadFailure,
+    ReloadReport, ReloadResult, Server, Status, Unavailable,
 };
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
 use crate::error_chain;
+use crate::reload::{Outcome, Reloader, Report, Trigger};
 use crate::service::StartError;
 
 /// How long the API gets to finish the requests in flight when the service stops.
@@ -57,7 +59,7 @@ pub(crate) struct Running {
 pub(crate) fn start(
     server: Server,
     supervisor: Supervisor,
-    config: Arc<Config>,
+    reloader: Reloader,
     path: &Path,
 ) -> Running {
     info!(
@@ -67,13 +69,13 @@ pub(crate) fn start(
     );
     if !server.has_token() {
         info!(
-            "the management API has no token: local clients can read, the pairing codes and \
-             writing the configuration are closed"
+            "the management API has no token: local clients can read; the pairing codes, writing \
+             the configuration and reloading it are closed"
         );
     }
     let source = Arc::new(ServiceSource {
         supervisor,
-        config,
+        reloader,
         path: path.to_owned(),
     });
     let (stop, stopped) = oneshot::channel::<()>();
@@ -104,11 +106,48 @@ impl Running {
 }
 
 /// What the management API serves: the supervisor's view of the node and the adapters, the
-/// configuration the service runs with, and the configuration file.
+/// configuration the service runs with (the reloader keeps it current), and the configuration
+/// file.
 struct ServiceSource {
     supervisor: Supervisor,
-    config: Arc<Config>,
+    reloader: Reloader,
     path: PathBuf,
+}
+
+/// A reload report as the management API carries it.
+fn reload_report(report: Report) -> ReloadReport {
+    ReloadReport {
+        time: report.time,
+        trigger: String::from(report.trigger.name()),
+        result: match report.outcome {
+            Outcome::Applied => ReloadResult::Applied,
+            Outcome::Partial => ReloadResult::Partial,
+            Outcome::Invalid => ReloadResult::Invalid,
+            Outcome::Refused => ReloadResult::Refused,
+            Outcome::Failed => ReloadResult::Failed,
+        },
+        message: report.message,
+        restart_required: report
+            .restart_required
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        adapters_added: report.adapters_added,
+        adapters_removed: report.adapters_removed,
+        adapters_restarted: report.adapters_restarted,
+        devices_added: report.devices_added,
+        devices_removed: report.devices_removed,
+        devices_replaced: report.devices_replaced,
+        failed: report
+            .failed
+            .into_iter()
+            .map(|failure| ReloadFailure {
+                subject: failure.subject,
+                message: failure.message,
+            })
+            .collect(),
+        diagnostics: report.diagnostics,
+    }
 }
 
 impl ManagementSource for ServiceSource {
@@ -123,13 +162,15 @@ impl ManagementSource for ServiceSource {
                     .into_iter()
                     .map(|(id, health)| AdapterStatus { id, health })
                     .collect(),
+                reload: self.reloader.last().map(reload_report),
             }
         })
     }
 
     fn devices(&self) -> BoxFuture<'_, Vec<Device>> {
         Box::pin(async move {
-            self.config
+            let config: Arc<Config> = self.reloader.config();
+            config
                 .devices
                 .iter()
                 .map(|(id, device)| Device {
@@ -157,10 +198,12 @@ impl ManagementSource for ServiceSource {
 
     fn pairing(&self) -> BoxFuture<'_, Pairing> {
         Box::pin(async move {
+            // The node's identity is fixed at start: a reload never changes it.
+            let config = self.reloader.config();
             Pairing {
-                discriminator: self.config.node.discriminator,
-                vendor_id: self.config.node.vendor_id,
-                product_id: self.config.node.product_id,
+                discriminator: config.node.discriminator,
+                vendor_id: config.node.vendor_id,
+                product_id: config.node.product_id,
                 state: self.supervisor.node().state().current(),
             }
         })
@@ -182,5 +225,15 @@ impl ManagementSource for ServiceSource {
 
     fn config_path(&self) -> &Path {
         &self.path
+    }
+
+    fn reload(&self) -> BoxFuture<'_, Result<ReloadReport, Unavailable>> {
+        Box::pin(async move {
+            self.reloader
+                .reload(Trigger::Api)
+                .await
+                .map(reload_report)
+                .ok_or_else(|| Unavailable(String::from("the service is stopping")))
+        })
     }
 }

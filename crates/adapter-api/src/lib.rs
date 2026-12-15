@@ -21,7 +21,8 @@
 //!   piece the configuration crate composes its adapter kinds from.
 //! - The [`Supervisor`] (`std` and `role-bridge`) runs adapter instances on tokio in isolation:
 //!   one task each, a failed adapter's devices unreachable at once, restart with exponential
-//!   backoff, commands routed by device ownership, orderly shutdown.
+//!   backoff, commands routed by device ownership, orderly shutdown. Adapters can be started,
+//!   stopped and restarted while it runs, each without touching the others.
 //! - The [`testing`] module (`testing`) holds a mock adapter the test drives.
 //!
 //! The contract itself is `no_std` with `alloc` and runtime-neutral: it uses `core::future`
@@ -154,6 +155,9 @@
 //! the instance) finds them in [`DeviceRegistrar::definitions`]: key, label and parts typed, the
 //! adapter's own per-device settings in [`DeviceSettings`], read back with the adapter's type.
 //! The host adds them with [`Supervisor::add_with_devices`]; every restart gets the same list.
+//! A host that reloads its configuration changes the list with [`Supervisor::update_devices`]:
+//! an adapter that asked for changes ([`DeviceRegistrar::watch_definitions`]) gets a
+//! [`DeviceChange`] while it runs, any other is restarted with the new list.
 //! [`AdapterContext::node`] tells the adapter the node's identity and commissioning state, which
 //! the supervisor keeps current from the bridge's events.
 //!
@@ -302,9 +306,9 @@ pub mod testing;
 pub use adapter::Adapter;
 pub use context::{AdapterContext, Shutdown};
 #[cfg(feature = "role-bridge")]
-pub use context::{CommandStream, DeviceRegistrar};
+pub use context::{CommandStream, DeviceChanges, DeviceRegistrar};
 #[cfg(feature = "role-bridge")]
-pub use definition::{DeviceDefinition, DeviceSettings, PartDefinition};
+pub use definition::{DeviceChange, DeviceDefinition, DeviceSettings, PartDefinition};
 pub use error::Error;
 #[cfg(feature = "std")]
 pub use factory::AdapterFactory;
@@ -314,7 +318,9 @@ pub use matter_rs_engine::BoxFuture;
 #[cfg(feature = "role-bridge")]
 pub use node::{NodeIdentity, NodeInfo, NodeState, NodeStateWatch};
 #[cfg(all(feature = "std", feature = "role-bridge"))]
-pub use supervisor::{EventStream, Factory, Supervisor, SupervisorOptions, TokioTimer};
+pub use supervisor::{
+    DeviceUpdate, EventStream, Factory, Supervisor, SupervisorOptions, TokioTimer,
+};
 
 /// The public adapter author guide, compiled as doc tests so that its examples stay current.
 #[cfg(all(doctest, feature = "testing"))]

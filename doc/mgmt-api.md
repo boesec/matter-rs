@@ -1,7 +1,7 @@
 # Management API
 
 A local HTTP API of the running service: the node's status, the bridged devices, the pairing
-data, and reading, checking and writing the configuration file. It is what a web UI or a script
+data, and reading, checking, writing and reloading the configuration file. It is what a web UI or a script
 on the same machine talks to. It is optional twice: a build needs the Cargo feature `mgmt-api`
 (off by default), and the configuration has to enable it. Everything it does can also be done
 with the configuration file and the command line.
@@ -49,6 +49,7 @@ behind a reverse proxy that adds TLS. The token travels in clear text.
 | `GET /status`, `/devices`, `/pairing`, `/config`, `POST /config/validate` | open to clients on the same machine | token |
 | `GET /pairing/code` | `403 token_required` | token |
 | `PUT /config` | `403 token_required` | token |
+| `POST /config/reload` | `403 token_required` | token |
 
 - The token is sent as `Authorization: Bearer <token>` and compared in constant time. A wrong or
   missing token is answered with `401` and logged with the client's address, never with the value
@@ -70,16 +71,18 @@ body may be at most 256 KiB (`413 body_too_large`).
 
 | Method and path | Answer |
 |---|---|
-| `GET /status` | `version`, the `node` state (`running`, `commissioned`, `window_open`, `fabric_count`; the last three are `null` while the node is not running) and the health of every adapter |
+| `GET /status` | `version`, the `node` state (`running`, `commissioned`, `window_open`, `fabric_count`; the last three are `null` while the node is not running), the health of every adapter, and `reload`: the last reload of the configuration since the start, `null` when there was none |
 | `GET /devices` | The configured devices: key, name, parts with kind and label, adapter, and `reachable` (`null` until the adapter has added the device) |
 | `GET /pairing` | `discriminator`, `vendor_id`, `product_id`, `commissioned`, `window_open`. Never the passcode or a pairing code |
 | `GET /pairing/code` | `qr_payload` and `manual_code`. Always needs the token |
 | `GET /config` | The configuration file as `toml` text and as `config` JSON, with every secret replaced by `"<redacted>"`, and its entity tag (`etag`, also the `ETag` header) |
 | `POST /config/validate` | Body: the TOML text. `valid` and the `diagnostics` (severity, line, column, message) the loader reports; nothing is written |
 | `PUT /config` | Body: the TOML text; header `If-Match` with the entity tag. Validates, then replaces the file |
+| `POST /config/reload` | No body. Reads the file again and applies what a running service can apply; answers with the reload report. Always needs the token |
 
-Status and devices describe the configuration the service was started with; a written
-configuration takes effect at the next start.
+Status and devices describe the configuration the service runs with: the one it was started
+with, changed by every reload since. A written configuration takes effect with a reload, as far
+as a running service can apply it, and at the next start as a whole.
 
 ### Errors
 
@@ -96,12 +99,13 @@ Every error has the same shape; `error` is a stable code, `message` is for peopl
 | `401` | `unauthorized` |
 | `403` | `token_required`, `not_local`, `host_not_allowed` |
 | `404`, `405` | `not_found`, `method_not_allowed` |
+| `409` | `reload_refused` (the reloaded file needs more endpoints than the node runs with) |
 | `412` | `config_changed` (the answer carries the current `ETag`) |
 | `413` | `body_too_large` |
 | `422` | `invalid_config` (with `diagnostics`) |
 | `428` | `if_match_required` |
 | `500` | `config_unreadable`, `config_not_shown`, `config_not_written`, `internal` |
-| `503` | `pairing_code_unavailable` |
+| `503` | `pairing_code_unavailable`, `reload_unavailable` |
 
 Error messages and diagnostics never contain a secret.
 
@@ -138,5 +142,72 @@ curl -s -H "$auth" -H "If-Match: $etag" -X PUT --data-binary @edited.toml $api/c
   `<name>.bak` with the same permissions. The service therefore needs write access to the
   directory of the configuration file; without it the answer is `500 config_not_written` and the
   file is unchanged.
-- **Restart required.** The answer says `"restart_required": true`: the running node keeps the
-  configuration it started with until the service is restarted.
+- **Not applied by the write.** The answer says `"restart_required": true`: writing the file
+  changes nothing in the running node. A reload (below) applies what a running service can
+  apply; a restart applies everything.
+
+## Reloading the configuration
+
+```sh
+curl -s -H "$auth" -X POST $api/config/reload
+```
+
+The service reads its configuration file again, with the devices file it names, when it gets
+`SIGHUP` (Unix: `kill -HUP <pid>`, or `systemctl kill -s HUP matter-rs` under systemd) and on
+`POST /config/reload`. It never watches the file. On Windows the API is the only trigger. Both
+do the same, one reload at a time:
+
+1. **Checked as a whole first.** The file is loaded exactly as at a start. An invalid file
+   changes nothing: the node keeps running with what it has, the error is logged, and the
+   answer is `422 invalid_config` with the loader's diagnostics.
+2. **It has to fit.** The node is sized for its endpoint limit when it starts (`[node]
+   max_endpoints`, or what the devices needed then plus the headroom). A file whose devices need
+   more than that limit is refused as a whole with `409 reload_refused`; the message names what
+   is needed and the limit.
+3. **Adapters and devices are applied.** An adapter that was added is started, one that was
+   removed is stopped and its devices leave the node, one whose table changed is restarted.
+   Devices are added, removed and replaced. An adapter whose table and devices are the same is
+   not touched, and its devices see nothing of the reload: no endpoint change, no report, no new
+   subscription.
+4. **Everything else waits for a restart.** `[node]`, `[network]`, `[state]`, `[log]`, the role
+   and `[management]` are fixed at start. Where the file differs there, the report lists the
+   keys in `restart_required` and the running values stay; the adapters and devices of the same
+   file are applied all the same. The keys are listed in the
+   [configuration reference](config.md).
+5. **One failure does not stop the rest.** An adapter that cannot be built from its new table,
+   or whose devices cannot be resolved, is listed in `failed` and keeps what it ran with (a new
+   one is not started); every other adapter and device is applied, and the result is `partial`.
+   What fails later, while an adapter runs, shows in the adapter's health as always.
+
+When only the devices of an adapter differ, an adapter kind that takes such a change while it
+runs keeps its other devices untouched. The MQTT adapter does not do that yet: it is restarted
+with its new device list, is listed under `adapters.restarted`, and all devices of that instance
+are unreachable until it has added them again. The devices of other adapter instances are not
+touched either way.
+
+The report, which is also the answer to a successful `POST /config/reload`:
+
+```json
+{ "time": 1765800000, "trigger": "api", "result": "applied",
+  "message": "the configuration was reloaded; restart required for network.port",
+  "restart_required": ["network.port"],
+  "adapters": { "added": [], "removed": [], "restarted": ["home"] },
+  "devices": { "added": ["porch"], "removed": [], "replaced": [] },
+  "failed": [],
+  "diagnostics": [] }
+```
+
+| Member | Meaning |
+|---|---|
+| `time` | When the reload ended, in seconds since the Unix epoch |
+| `trigger` | `signal` or `api` |
+| `result` | `applied`, `partial` (see `failed`), or one of the results that changed nothing: `invalid`, `refused`, `failed` |
+| `message` | The outcome in one sentence |
+| `restart_required` | The keys that differ from the running configuration and wait for a restart |
+| `adapters`, `devices` | The ids that were `added`, `removed` and `restarted` or `replaced` |
+| `failed` | What could not be applied, each with `subject` and `message` |
+| `diagnostics` | The loader's errors for an invalid file, its warnings for a valid one |
+
+`GET /status` shows the last reload under `reload`, whatever its result and whoever asked for
+it, so a reload by signal can be checked there (or in the log). The report never contains a
+secret: it names ids and keys, not values.

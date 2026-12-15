@@ -6,7 +6,9 @@
 //! was given. Every action is executed by the adapter's own task, so a test that gets an answer
 //! has proven that the task is alive and unblocked. The instance also follows the node's state
 //! through its context ([`MockControl::wait_node_state`]) and, on request, checks the settings
-//! of its device definitions at start ([`MockControl::require_settings`]).
+//! of its device definitions at start ([`MockControl::require_settings`]). On request it takes
+//! changes of its device definitions while it runs ([`MockControl::watch_definitions`]) and
+//! passes them on to the test ([`MockControl::next_device_change`]).
 //!
 //! This is how the supervisor is tested, and how adapter wiring (a config kind, a service) can be
 //! tested before a real adapter exists.
@@ -15,6 +17,7 @@ use std::any::Any;
 use std::boxed::Box;
 use std::collections::VecDeque;
 use std::string::String;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use matter_rs_bridge::{
@@ -25,7 +28,7 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::adapter::Adapter;
 use crate::context::AdapterContext;
-use crate::definition::DeviceDefinition;
+use crate::definition::{DeviceChange, DeviceDefinition};
 use crate::error::Error;
 use crate::health::Health;
 use crate::node::NodeState;
@@ -65,6 +68,10 @@ struct Shared {
     /// The node state the running instance saw last through its context.
     node_state: watch::Sender<Option<NodeState>>,
     settings_check: Mutex<Option<SettingsCheck>>,
+    /// Whether later runs take changes of their device definitions.
+    watch_definitions: AtomicBool,
+    changes_tx: mpsc::UnboundedSender<DeviceChange>,
+    changes_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<DeviceChange>>,
 }
 
 /// Checks the settings of one device definition at the start of a run.
@@ -115,6 +122,7 @@ impl MockControl {
         let (commands_tx, commands_rx) = mpsc::unbounded_channel();
         let (status, _) = watch::channel(MockStatus::default());
         let (node_state, _) = watch::channel(None);
+        let (changes_tx, changes_rx) = mpsc::unbounded_channel();
         Self {
             shared: Arc::new(Shared {
                 actions: Mutex::new(VecDeque::new()),
@@ -125,6 +133,9 @@ impl MockControl {
                 context: Mutex::new(None),
                 node_state,
                 settings_check: Mutex::new(None),
+                watch_definitions: AtomicBool::new(false),
+                changes_tx,
+                changes_rx: tokio::sync::Mutex::new(changes_rx),
             }),
         }
     }
@@ -184,6 +195,19 @@ impl MockControl {
                 .require::<T>(&definition.key)
                 .map(|_| ())
         }));
+    }
+
+    /// Makes every later run take changes of its device definitions while it runs
+    /// ([`DeviceRegistrar::watch_definitions`](crate::DeviceRegistrar::watch_definitions)); the
+    /// test receives them with [`next_device_change`](Self::next_device_change) and applies
+    /// them with [`add_device`](Self::add_device) as it sees fit.
+    pub fn watch_definitions(&self) {
+        self.shared.watch_definitions.store(true, Ordering::SeqCst);
+    }
+
+    /// Waits for the next change of the device definitions a run received.
+    pub async fn next_device_change(&self) -> Option<DeviceChange> {
+        self.shared.changes_rx.lock().await.recv().await
     }
 
     /// Waits until the node state the running instance saw through its context satisfies
@@ -355,6 +379,10 @@ impl Adapter for MockAdapter {
             shared.node_state.send_replace(node.current());
             let mut commands = ctx.commands();
             let mut shutdown = ctx.shutdown();
+            let mut changes = shared
+                .watch_definitions
+                .load(Ordering::SeqCst)
+                .then(|| ctx.devices().watch_definitions().1);
             loop {
                 while let Some(action) = shared.pop_action() {
                     match action {
@@ -413,6 +441,18 @@ impl Adapter for MockAdapter {
                     state = node.changed() => {
                         shared.node_state.send_replace(state);
                     }
+                    change = async {
+                        match changes.as_mut() {
+                            Some(changes) => changes.next().await,
+                            None => std::future::pending().await,
+                        }
+                    } => match change {
+                        Some(change) => {
+                            let _ = shared.changes_tx.send(change);
+                        }
+                        // The stream ends with the shutdown signal, which the next turn sees.
+                        None => changes = None,
+                    },
                     () = shared.wake.notified() => {}
                 }
             }

@@ -1,8 +1,8 @@
 //! Local management API of matter-rs (layer 6, optional).
 //!
 //! An HTTP interface for scripts and for the web UI: the status of the node and its adapters,
-//! the bridged devices, the pairing information, and the configuration file to read, check and
-//! write. The public contract is `doc/mgmt-api.md` with the `OpenAPI` document
+//! the bridged devices, the pairing information, and the configuration file to read, check,
+//! write and reload. The public contract is `doc/mgmt-api.md` with the `OpenAPI` document
 //! `doc/mgmt-api.openapi.yaml`; a test keeps that document and the routes of this crate in step.
 //!
 //! - [`ManagementSource`] is what the API serves: the service implements it over its supervisor
@@ -18,8 +18,8 @@
 //! a TLS proxy in front of it. With a token configured, every request must present it
 //! (`Authorization: Bearer <token>`, compared in constant time). Without one the server only
 //! binds a loopback address, the read endpoints are open to local clients that address it as
-//! `localhost` or by a loopback address, and the two endpoints that reveal or change secrets
-//! (the pairing codes, writing the configuration) answer 403. Secrets never leave through
+//! `localhost` or by a loopback address, and the endpoints that reveal secrets or change the
+//! service (the pairing codes, writing the configuration, reloading it) answer 403. Secrets never leave through
 //! another door: the configuration is shown redacted, and neither log lines nor error bodies
 //! contain a token, a passcode, a pairing code or a password.
 
@@ -37,5 +37,6 @@ pub use error::Error;
 pub use router::{API_PREFIX, Access, MAX_BODY_BYTES, Route, router, routes};
 pub use server::Server;
 pub use source::{
-    AdapterStatus, Device, DevicePart, ManagementSource, Pairing, PairingCode, Status, Unavailable,
+    AdapterStatus, Device, DevicePart, ManagementSource, Pairing, PairingCode, ReloadFailure,
+    ReloadReport, ReloadResult, Status, Unavailable,
 };

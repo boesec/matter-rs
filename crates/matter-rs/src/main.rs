@@ -6,7 +6,9 @@
 //! error; the library crates each have their own error type.
 //!
 //! `matter-rs run` runs the node (see the `service` module): the rs-matter engine on its own
-//! thread, the bridge role on it, and the product side on a tokio runtime, until a stop signal.
+//! thread, the bridge role on it, and the product side on a tokio runtime, until a stop signal;
+//! on the reload signal or on request it applies a changed configuration file to the running
+//! node (see the `reload` module).
 //! With the Cargo feature `mgmt-api` and a `[management]` section it also serves the local
 //! management API (see the `management` module). The other commands cover the configuration: writing a starter file, validating a file,
 //! printing its schema and reference, printing the pairing information of the configured node,
@@ -36,6 +38,8 @@ mod import;
 mod logging;
 #[cfg(all(feature = "mgmt-api", feature = "role-bridge"))]
 mod management;
+#[cfg(feature = "role-bridge")]
+mod reload;
 mod service;
 mod signals;
 
@@ -59,7 +63,7 @@ const RUN_ABOUT: &str = "Run the node from the configuration file until it is st
 
 The node is the Matter engine with the bridge role. When it is not commissioned yet, the log says so; `matter-rs pairing-info` prints the pairing codes, the log never does.
 
-Signals: SIGTERM and SIGINT (Unix), Ctrl-C, Ctrl-Break and closing the console (Windows) stop the node cleanly: the adapters stop, then the bridge, then the engine, which writes its state to the state directory before the process exits. A second stop signal during the shutdown exits at once with code 1.
+Signals: SIGTERM and SIGINT (Unix), Ctrl-C, Ctrl-Break and closing the console (Windows) stop the node cleanly: the adapters stop, then the bridge, then the engine, which writes its state to the state directory before the process exits. A second stop signal during the shutdown exits at once with code 1. SIGHUP (Unix) reads the configuration file again and applies the adapters and devices that were added, removed or changed; an invalid file changes nothing, and settings that are fixed at start are named in the log as waiting for a restart. The management API offers the same reload on every platform.
 
 Log: standard error, as text or JSON lines (`[log] format`), or the systemd journal (`[log] journald = true`, Linux). `[log] level` sets the level; a non-empty RUST_LOG replaces it with a full filter such as `info,rs_matter=debug`.
 

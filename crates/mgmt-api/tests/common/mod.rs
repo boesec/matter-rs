@@ -20,8 +20,8 @@ use axum::http::{HeaderMap, Method, Request, StatusCode};
 use matter_rs_adapter_api::{AdapterId, Health, NodeState};
 use matter_rs_engine::{BoxFuture, Secret};
 use matter_rs_mgmt_api::{
-    AdapterStatus, Device, DevicePart, ManagementSource, Pairing, PairingCode, Status, Unavailable,
-    router,
+    AdapterStatus, Device, DevicePart, ManagementSource, Pairing, PairingCode, ReloadReport,
+    Status, Unavailable, router,
 };
 use serde_json::Value;
 use tower::ServiceExt as _;
@@ -118,6 +118,10 @@ pub struct FakeSource {
     pub path: PathBuf,
     pub node: Option<NodeState>,
     pub code: Result<PairingCode, Unavailable>,
+    /// What a reload answers; `None` leaves the trait's default, a source that cannot reload.
+    pub reload: Option<Result<ReloadReport, Unavailable>>,
+    /// The last report a reload returned, as the status shows it.
+    pub last_reload: Mutex<Option<ReloadReport>>,
 }
 
 impl FakeSource {
@@ -136,6 +140,8 @@ impl FakeSource {
                 qr_payload: Secret::new(String::from(QR_PAYLOAD)),
                 manual_code: Secret::new(String::from(MANUAL_CODE)),
             }),
+            reload: None,
+            last_reload: Mutex::new(None),
         }
     }
 }
@@ -156,6 +162,11 @@ impl ManagementSource for FakeSource {
                         health: Health::Degraded(String::from("broker unreachable")),
                     },
                 ],
+                reload: self
+                    .last_reload
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone(),
             }
         })
     }
@@ -210,6 +221,21 @@ impl ManagementSource for FakeSource {
 
     fn config_path(&self) -> &Path {
         &self.path
+    }
+
+    fn reload(&self) -> BoxFuture<'_, Result<ReloadReport, Unavailable>> {
+        Box::pin(async move {
+            let Some(result) = &self.reload else {
+                return Err(Unavailable(String::from("the fake source has no reload")));
+            };
+            if let Ok(report) = result {
+                *self
+                    .last_reload
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(report.clone());
+            }
+            result.clone()
+        })
     }
 }
 

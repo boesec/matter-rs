@@ -603,6 +603,7 @@ fn run_help_describes_signals_and_exit_codes() {
         "SIGINT",
         "Ctrl-C",
         "second stop signal",
+        "SIGHUP (Unix) reads the configuration file again",
         "Exit codes: 0 after a clean stop",
         "1 when the node could not start",
         "RUST_LOG",
@@ -612,6 +613,91 @@ fn run_help_describes_signals_and_exit_codes() {
     }
 }
 
+/// A device table for the MQTT adapter instance `home`.
+#[cfg(feature = "adapter-mqtt")]
+fn device(id: &str) -> String {
+    format!(
+        "\n[devices.{id}]\nkind = \"on-off-light\"\nadapter = \"home\"\n\
+         mapping = {{ source = \"lights/{id}\" }}\n"
+    )
+}
+
+/// An MQTT adapter instance `home` on a broker address nothing listens on: the adapter
+/// bridges its devices and keeps trying to connect.
+#[cfg(feature = "adapter-mqtt")]
+const ADAPTER_HOME: &str = "\n[adapters.home]\nkind = \"mqtt\"\nurl = \"mqtt://127.0.0.1:1\"\n";
+
+/// `SIGHUP` reloads the configuration: a new device is bridged, an invalid file changes
+/// nothing and is reported, a setting that is fixed at start is named as waiting for a
+/// restart, and the service keeps running through all of it until it is stopped.
+#[cfg(all(unix, feature = "adapter-mqtt"))]
+#[test]
+fn sighup_reloads_the_configuration() {
+    let directory = scratch("sighup");
+    let config = write_config(&directory, "text", "info");
+    let base = fs::read_to_string(&config).expect("read the configuration");
+    let start = format!("{base}{ADAPTER_HOME}{}", device("lamp"));
+    write_private(&config, &start);
+
+    let service = Service::start(&config);
+    service.wait_for(READY, START_TIMEOUT);
+    service.wait_for("device lamp (1 part(s)) added", START_TIMEOUT);
+
+    // A device more: the reload adds it.
+    write_private(&config, &format!("{start}{}", device("porch")));
+    service.signal("HUP");
+    service.wait_for(
+        "reloading the configuration trigger=\"signal\"",
+        START_TIMEOUT,
+    );
+    service.wait_for(
+        "the configuration was reloaded: 1 adapter restarted, 1 device added",
+        START_TIMEOUT,
+    );
+    service.wait_for("device porch (1 part(s)) added", START_TIMEOUT);
+
+    // An invalid file: the error is logged with its place, nothing changes.
+    write_private(
+        &config,
+        &format!(
+            "{start}{}{}",
+            device("porch"),
+            device("hall").replace("home", "nowhere")
+        ),
+    );
+    service.signal("HUP");
+    service.wait_for(
+        "`devices.hall.adapter` names no `[adapters.<id>]` table",
+        START_TIMEOUT,
+    );
+    service.wait_for("the configuration was not reloaded", START_TIMEOUT);
+
+    // A valid file again, with a removed device and a setting that is fixed at start.
+    write_private(
+        &config,
+        &format!("{start}{}", device("hall")).replace("port = 0", "port = 5999"),
+    );
+    service.signal("HUP");
+    service.wait_for("1 device added, 1 device removed", START_TIMEOUT);
+    let restart = service.wait_for("restart required:", START_TIMEOUT);
+    assert!(restart.contains("keys=\"network.port\""), "{restart}");
+    service.wait_for("device hall (1 part(s)) added", START_TIMEOUT);
+
+    service.signal("TERM");
+    let (status, lines, _) = service.wait_exit(STOP_TIMEOUT);
+    let output = lines.join("\n");
+    assert_eq!(status.code(), Some(0), "{output}");
+    assert!(output.contains("matter-rs stopped"), "{output}");
+    // The invalid file added nothing, and the node was never restarted.
+    assert_eq!(output.matches(READY).count(), 1, "{output}");
+    assert_eq!(
+        output.matches("device hall (1 part(s)) added").count(),
+        1,
+        "{output}"
+    );
+    assert!(!output.contains(&PASSCODE.to_string()), "{output}");
+}
+
 /// The management API of a running service, reached over its real socket.
 #[cfg(feature = "mgmt-api")]
 mod management {
@@ -619,6 +705,8 @@ mod management {
     use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::time::{Duration, Instant};
 
+    #[cfg(feature = "adapter-mqtt")]
+    use super::{ADAPTER_HOME, device};
     use super::{
         PASSCODE, READY, START_TIMEOUT, Service, fs, matter_rs, pairing_codes, run_once, scratch,
         write_config, write_private,
@@ -849,6 +937,211 @@ mod management {
                 "the log contains the {name}:\n{log}"
             );
         }
+    }
+
+    /// The keys of the devices the API lists.
+    #[cfg(feature = "adapter-mqtt")]
+    fn device_keys(address: SocketAddr, token: Option<&str>) -> Vec<String> {
+        let (code, devices) = get(address, "/api/v1/devices", token);
+        assert_eq!(code, 200, "{devices}");
+        devices["devices"]
+            .as_array()
+            .expect("the device list")
+            .iter()
+            .map(|device| device["key"].as_str().expect("a key").to_owned())
+            .collect()
+    }
+
+    /// The service does not watch its configuration file: a change of the file alone changes
+    /// nothing in the running node.
+    #[cfg(feature = "adapter-mqtt")]
+    #[test]
+    fn a_changed_file_is_not_applied_on_its_own() {
+        let directory = scratch("management-no-watch");
+        let config = config_with(
+            &directory,
+            &format!(
+                "\n[management]\nenabled = true\nlisten = \"127.0.0.1:0\"\n{ADAPTER_HOME}{}",
+                device("lamp")
+            ),
+        );
+        let service = Service::start(&config);
+        let address = listen_address(&service);
+        service.wait_for(READY, START_TIMEOUT);
+        running_status(address, None);
+        assert_eq!(device_keys(address, None), ["lamp"]);
+
+        let mut text = fs::read_to_string(&config).expect("read the configuration");
+        text.push_str(&device("porch"));
+        write_private(&config, &text);
+        std::thread::sleep(Duration::from_secs(2));
+
+        assert_eq!(device_keys(address, None), ["lamp"]);
+        let status = running_status(address, None);
+        assert_eq!(status["adapters"].as_array().map(Vec::len), Some(1));
+        let output = service.kill().join("\n");
+        assert!(!output.contains("porch"), "{output}");
+    }
+
+    /// `POST` without a body, with the token when there is one: the status code and the JSON.
+    #[cfg(feature = "adapter-mqtt")]
+    fn post(address: SocketAddr, path: &str, token: Option<&str>) -> (u16, serde_json::Value) {
+        let authorization = token.map(|token| format!("Bearer {token}"));
+        let headers: Vec<(&str, &str)> = authorization
+            .iter()
+            .map(|value| ("Authorization", value.as_str()))
+            .collect();
+        let (status, body) = http(address, "POST", path, &headers, "");
+        let json = serde_json::from_str(&body)
+            .unwrap_or_else(|error| panic!("{path}: the body is not JSON ({error}): {body}"));
+        (status, json)
+    }
+
+    /// The reload through the API, end to end: the route needs the token, applies a changed
+    /// file, refuses an invalid one without changing anything, and the status shows the last
+    /// reload, also one a signal asked for.
+    #[cfg(feature = "adapter-mqtt")]
+    #[test]
+    fn management_api_reloads_the_configuration() {
+        const RELOAD: &str = "/api/v1/config/reload";
+        let directory = scratch("management-reload");
+        let config = config_with(
+            &directory,
+            &format!(
+                "\n[management]\nenabled = true\nlisten = \"127.0.0.1:0\"\ntoken = \"{TOKEN}\"\n\
+                 {ADAPTER_HOME}{}",
+                device("lamp")
+            ),
+        );
+        let start = fs::read_to_string(&config).expect("read the configuration");
+        let service = Service::start(&config);
+        let address = listen_address(&service);
+        service.wait_for(READY, START_TIMEOUT);
+        let status = running_status(address, Some(TOKEN));
+        assert_eq!(status["reload"], serde_json::Value::Null, "{status}");
+        assert_eq!(device_keys(address, Some(TOKEN)), ["lamp"]);
+
+        // Not without the token.
+        write_private(&config, &format!("{start}{}", device("porch")));
+        for token in [None, Some("not-the-token")] {
+            let (code, refused) = post(address, RELOAD, token);
+            assert_eq!(code, 401, "{refused}");
+        }
+        assert_eq!(device_keys(address, Some(TOKEN)), ["lamp"]);
+
+        let (code, report) = post(address, RELOAD, Some(TOKEN));
+        assert_eq!(code, 200, "{report}");
+        assert_eq!(report["result"], "applied", "{report}");
+        assert_eq!(report["trigger"], "api", "{report}");
+        assert_eq!(report["devices"]["added"], serde_json::json!(["porch"]));
+        assert_eq!(report["devices"]["removed"], serde_json::json!([]));
+        assert_eq!(report["adapters"]["restarted"], serde_json::json!(["home"]));
+        assert_eq!(report["restart_required"], serde_json::json!([]));
+        assert_eq!(report["failed"], serde_json::json!([]));
+        assert!(
+            report["time"]
+                .as_u64()
+                .is_some_and(|time| time > 1_700_000_000)
+        );
+        assert_eq!(device_keys(address, Some(TOKEN)), ["lamp", "porch"]);
+        let (_, status) = get(address, "/api/v1/status", Some(TOKEN));
+        assert_eq!(status["reload"], report, "{status}");
+        assert_eq!(status["adapters"].as_array().map(Vec::len), Some(1));
+
+        // An invalid file is refused with the loader's diagnostics and changes nothing; the
+        // status shows the failed reload.
+        write_private(
+            &config,
+            &format!("{start}{}", device("hall").replace("home", "nowhere")),
+        );
+        let (code, refused) = post(address, RELOAD, Some(TOKEN));
+        assert_eq!(code, 422, "{refused}");
+        assert_eq!(refused["error"], "invalid_config", "{refused}");
+        let diagnostic = refused["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(diagnostic.contains("devices.hall.adapter"), "{refused}");
+        assert_eq!(device_keys(address, Some(TOKEN)), ["lamp", "porch"]);
+        let (_, status) = get(address, "/api/v1/status", Some(TOKEN));
+        assert_eq!(status["reload"]["result"], "invalid", "{status}");
+        assert_eq!(status["reload"]["message"], refused["message"], "{status}");
+
+        // A setting that is fixed at start is named and not applied; the devices of the same
+        // file are.
+        write_private(
+            &config,
+            &format!("{start}{}", device("hall"))
+                .replace("discriminator = 2049", "discriminator = 2050"),
+        );
+        let (code, report) = post(address, RELOAD, Some(TOKEN));
+        assert_eq!(code, 200, "{report}");
+        assert_eq!(
+            report["restart_required"],
+            serde_json::json!(["node.discriminator"])
+        );
+        assert_eq!(report["devices"]["added"], serde_json::json!(["hall"]));
+        assert_eq!(report["devices"]["removed"], serde_json::json!(["porch"]));
+        assert_eq!(device_keys(address, Some(TOKEN)), ["hall", "lamp"]);
+        let (_, pairing) = get(address, "/api/v1/pairing", Some(TOKEN));
+        assert_eq!(pairing["discriminator"], 2049, "{pairing}");
+
+        // A reload by signal shows in the status as well.
+        #[cfg(unix)]
+        {
+            write_private(&config, &start);
+            service.signal("HUP");
+            let deadline = Instant::now() + START_TIMEOUT;
+            loop {
+                let (_, status) = get(address, "/api/v1/status", Some(TOKEN));
+                if status["reload"]["trigger"] == "signal" {
+                    assert_eq!(status["reload"]["result"], "applied", "{status}");
+                    assert_eq!(
+                        status["reload"]["devices"]["removed"],
+                        serde_json::json!(["hall"])
+                    );
+                    break;
+                }
+                assert!(Instant::now() < deadline, "no reload by signal: {status}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert_eq!(device_keys(address, Some(TOKEN)), ["lamp"]);
+        }
+
+        let log = service.kill().join("\n");
+        assert!(
+            log.contains("configuration reload requested by 127.0.0.1:"),
+            "{log}"
+        );
+        for (name, secret) in [
+            ("token", String::from(TOKEN)),
+            ("passcode", PASSCODE.to_string()),
+        ] {
+            assert!(
+                !log.contains(&secret),
+                "the log contains the {name}:\n{log}"
+            );
+        }
+    }
+
+    /// Without a token the reload route is closed, also to a local client.
+    #[test]
+    fn management_api_without_a_token_does_not_reload() {
+        let directory = scratch("management-reload-closed");
+        let config = config_with(
+            &directory,
+            "\n[management]\nenabled = true\nlisten = \"127.0.0.1:0\"\n",
+        );
+        let service = Service::start(&config);
+        let address = listen_address(&service);
+        service.wait_for(READY, START_TIMEOUT);
+        running_status(address, None);
+        let (code, body) = http(address, "POST", "/api/v1/config/reload", &[], "");
+        assert_eq!(code, 403, "{body}");
+        assert!(body.contains("token_required"), "{body}");
+        let status = running_status(address, None);
+        assert_eq!(status["reload"], serde_json::Value::Null, "{status}");
+        let log = service.kill().join("\n");
+        assert!(!log.contains("reloading the configuration"), "{log}");
     }
 
     /// The API stops with the service: a signal ends the process cleanly while the API is

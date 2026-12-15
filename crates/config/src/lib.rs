@@ -18,6 +18,10 @@
 //! - [`EndpointCapacity`] is how many endpoints the node is sized for: what the configured
 //!   devices need plus a headroom, or `[node] max_endpoints`; a file that needs more than the
 //!   limit does not load.
+//! - [`ConfigDiff`] is what a reload of the file changes for a running service: the adapters
+//!   and devices that were added, removed or changed, and the keys that need a restart
+//!   ([`RESTART_ONLY_KEYS`]); [`check_reload_capacity`] holds a reload to the endpoint limit the
+//!   node started with.
 //! - [`SecretValue`] is the form of a secret in the file; loading turns it into the engine's
 //!   [`Secret`](matter_rs_engine::Secret).
 //! - [`redact_secrets`] shows a file without its secrets and [`restore_secrets`] puts the secrets
@@ -43,6 +47,7 @@ mod model;
 mod passcode;
 mod paths;
 mod redact;
+mod reload;
 mod schema;
 mod secret;
 mod starter;
@@ -78,6 +83,9 @@ pub use paths::{
     CONFIG_ENV, ConfigPathSource, default_config_path, default_state_dir, resolve_config_path,
 };
 pub use redact::{REDACTED_PLACEHOLDER, RedactedConfig, redact_secrets, restore_secrets};
+pub use reload::{
+    Changes, ConfigDiff, RESTART_ONLY_KEYS, ReloadCapacityError, check_reload_capacity,
+};
 pub use schema::config_schema;
 #[cfg(feature = "schema")]
 pub use schema::json_schema;

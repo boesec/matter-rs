@@ -1,0 +1,543 @@
+//! What a reload of the configuration changes: the difference between the configuration a node
+//! runs with and a newly loaded one.
+//!
+//! A running service applies adapters and devices that were added, removed or changed. Every
+//! other setting is fixed when the service starts: the node's identity and commissioning data,
+//! its network, its state directory, the log, the role and the management API. A reload reports
+//! the keys of those that differ ([`ConfigDiff::restart_required`]) and leaves them as they are.
+//! The endpoint limit is among them, so a reload has to fit into the limit the node started
+//! with ([`check_reload_capacity`]).
+
+use core::fmt;
+use std::collections::BTreeMap;
+
+use crate::capacity::{EndpointCapacity, FIXED_ENDPOINTS};
+use crate::load::Config;
+
+/// The keys of the configuration file a running service cannot apply: a reload names those
+/// whose value differs and keeps the value the service started with. `management.token` stands
+/// for `management.token_file` as well, and `bridge.enabled` for the presence of the section.
+pub const RESTART_ONLY_KEYS: &[&str] = &[
+    "node.vendor_id",
+    "node.product_id",
+    "node.vendor_name",
+    "node.product_name",
+    "node.node_label",
+    "node.serial_number",
+    "node.passcode",
+    "node.discriminator",
+    "node.max_endpoints",
+    "network.interface",
+    "network.ipv4",
+    "network.ipv6",
+    "network.port",
+    "state.dir",
+    "log.level",
+    "log.format",
+    "log.journald",
+    "bridge.enabled",
+    "management.enabled",
+    "management.listen",
+    "management.token",
+];
+
+/// The ids of one kind of table (`[adapters.<id>]` or `[devices.<id>]`), sorted by what a
+/// reload does with them. Every list is in the order of the ids.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Changes {
+    /// In the new configuration only.
+    pub added: Vec<String>,
+    /// In the running configuration only.
+    pub removed: Vec<String>,
+    /// In both, with a different content.
+    pub changed: Vec<String>,
+    /// In both, with the same content.
+    pub unchanged: Vec<String>,
+}
+
+impl Changes {
+    /// Whether nothing was added, removed or changed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty() && self.changed.is_empty()
+    }
+
+    fn between<T: PartialEq>(running: &BTreeMap<String, T>, new: &BTreeMap<String, T>) -> Self {
+        let mut changes = Self::default();
+        for (id, value) in new {
+            match running.get(id) {
+                None => changes.added.push(id.clone()),
+                Some(current) if current == value => changes.unchanged.push(id.clone()),
+                Some(_) => changes.changed.push(id.clone()),
+            }
+        }
+        changes.removed = running
+            .keys()
+            .filter(|id| !new.contains_key(*id))
+            .cloned()
+            .collect();
+        changes
+    }
+}
+
+/// The difference between the configuration a node runs with and a newly loaded one.
+///
+/// It names tables and keys only, never a value, so it can be logged and shown as it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigDiff {
+    /// The adapter instances. An instance is changed when any key of its table differs.
+    pub adapters: Changes,
+    /// The devices, those of the devices file included. A device is changed when its adapter,
+    /// its label, its parts or its mapping differ; a device that moves to another adapter is
+    /// therefore a changed one.
+    #[cfg(feature = "role-bridge")]
+    pub devices: Changes,
+    /// The keys of [`RESTART_ONLY_KEYS`] whose value differs, in that order. A running service
+    /// keeps what it started with for them.
+    pub restart_required: Vec<&'static str>,
+}
+
+impl ConfigDiff {
+    /// Compares the configuration a node runs with (`running`) with a newly loaded one.
+    #[must_use]
+    pub fn between(running: &Config, new: &Config) -> Self {
+        Self {
+            adapters: Changes::between(&running.adapters, &new.adapters),
+            #[cfg(feature = "role-bridge")]
+            devices: Changes::between(&running.devices, &new.devices),
+            restart_required: restart_required(running, new),
+        }
+    }
+
+    /// Whether the two configurations are the same as far as a running service cares: no
+    /// adapter or device differs and no key needs a restart.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        #[cfg(feature = "role-bridge")]
+        if !self.devices.is_empty() {
+            return false;
+        }
+        self.adapters.is_empty() && self.restart_required.is_empty()
+    }
+}
+
+/// The limit of a configuration when `node.max_endpoints` sets it.
+fn configured_limit(capacity: &EndpointCapacity) -> Option<usize> {
+    capacity.configured.then_some(capacity.limit)
+}
+
+/// The keys of [`RESTART_ONLY_KEYS`] whose value differs between the two configurations.
+fn restart_required(running: &Config, new: &Config) -> Vec<&'static str> {
+    let (a, b) = (&running.node, &new.node);
+    let (net_a, net_b) = (&running.network, &new.network);
+    let enabled = |config: &Config| config.bridge.as_ref().is_some_and(|bridge| bridge.enabled);
+    // A section that is absent serves nothing, like one that is not enabled; its other keys
+    // have a value to compare only when both files have the section.
+    let (management_a, management_b) = (running.management.as_ref(), new.management.as_ref());
+    let both = management_a.zip(management_b);
+    let differs: [(&'static str, bool); 21] = [
+        ("node.vendor_id", a.vendor_id != b.vendor_id),
+        ("node.product_id", a.product_id != b.product_id),
+        ("node.vendor_name", a.vendor_name != b.vendor_name),
+        ("node.product_name", a.product_name != b.product_name),
+        ("node.node_label", a.node_label != b.node_label),
+        ("node.serial_number", a.serial_number != b.serial_number),
+        ("node.passcode", a.passcode != b.passcode),
+        ("node.discriminator", a.discriminator != b.discriminator),
+        (
+            "node.max_endpoints",
+            configured_limit(&a.endpoints) != configured_limit(&b.endpoints),
+        ),
+        ("network.interface", net_a.interface != net_b.interface),
+        ("network.ipv4", net_a.ipv4 != net_b.ipv4),
+        ("network.ipv6", net_a.ipv6 != net_b.ipv6),
+        ("network.port", net_a.port != net_b.port),
+        ("state.dir", running.state.dir != new.state.dir),
+        ("log.level", running.log.level != new.log.level),
+        ("log.format", running.log.format != new.log.format),
+        ("log.journald", running.log.journald != new.log.journald),
+        ("bridge.enabled", enabled(running) != enabled(new)),
+        (
+            "management.enabled",
+            management_a.is_some_and(|management| management.enabled)
+                != management_b.is_some_and(|management| management.enabled),
+        ),
+        (
+            "management.listen",
+            both.is_some_and(|(a, b)| a.listen != b.listen),
+        ),
+        (
+            "management.token",
+            both.is_some_and(|(a, b)| a.token != b.token),
+        ),
+    ];
+    debug_assert!(
+        differs
+            .iter()
+            .map(|(key, _)| key)
+            .eq(RESTART_ONLY_KEYS.iter()),
+        "the comparison covers the restart-only keys in their order"
+    );
+    differs
+        .into_iter()
+        .filter_map(|(key, differs)| differs.then_some(key))
+        .collect()
+}
+
+/// A reloaded configuration that needs more endpoints than the running node has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReloadCapacityError {
+    /// The endpoints the new configuration needs.
+    pub needed: usize,
+    /// The limit the node runs with.
+    pub limit: usize,
+}
+
+impl fmt::Display for ReloadCapacityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { needed, limit } = *self;
+        let devices = needed.saturating_sub(FIXED_ENDPOINTS);
+        write!(
+            f,
+            "the new configuration needs {needed} endpoints (endpoint 0, the aggregator and \
+             {devices} for the devices and their parts), but the node runs with a limit of \
+             {limit}, which is fixed when the service starts; restart the service to size the \
+             node for the new configuration"
+        )
+    }
+}
+
+impl core::error::Error for ReloadCapacityError {}
+
+/// Checks that a reloaded configuration fits into the node that runs: the engine was sized for
+/// `running.limit` endpoints when the service started, and that cannot change while it runs.
+///
+/// # Errors
+///
+/// [`ReloadCapacityError`] when the new configuration needs more endpoints than that limit.
+pub fn check_reload_capacity(
+    running: &EndpointCapacity,
+    new: &EndpointCapacity,
+) -> Result<(), ReloadCapacityError> {
+    if new.needed > running.limit {
+        return Err(ReloadCapacityError {
+            needed: new.needed,
+            limit: running.limit,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Changes, ConfigDiff, RESTART_ONLY_KEYS, ReloadCapacityError, check_reload_capacity,
+    };
+    use crate::adapters::adapter_kinds;
+    use crate::capacity::EndpointCapacity;
+    use crate::environment::fake::FakeEnvironment;
+    use crate::error::Error;
+    use crate::load::{Build, Config, ConfigSource, load_with_build};
+
+    const NODE: &str = "[node]\npasscode = 13572468\ndiscriminator = 3840\n";
+
+    fn config(text: &str) -> Config {
+        let source = ConfigSource {
+            name: "config.toml",
+            text,
+            directory: None,
+            mode: None,
+        };
+        let build = Build {
+            role_bridge: true,
+            adapter_kinds: adapter_kinds(),
+            linux: true,
+            log_json: true,
+            mgmt_api: true,
+        };
+        let environment = FakeEnvironment::default().with_var("HOME", "/home/someone");
+        match load_with_build(&source, &environment, &build) {
+            Ok(loaded) => loaded.config,
+            Err(Error::Invalid(report)) => panic!("unexpected errors:\n{report}"),
+            Err(error) => panic!("unexpected error: {error}"),
+        }
+    }
+
+    fn diff(running: &str, new: &str) -> ConfigDiff {
+        ConfigDiff::between(&config(running), &config(new))
+    }
+
+    /// An instance of the adapter kind that exists in this crate's unit tests.
+    fn adapter(id: &str, topic: &str) -> String {
+        format!("[adapters.{id}]\nkind = \"test\"\ntopic = \"{topic}\"\n")
+    }
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|id| (*id).to_owned()).collect()
+    }
+
+    #[test]
+    fn the_same_file_differs_in_nothing() {
+        let text = format!("{NODE}[bridge]\n{}", adapter("home", "a"));
+        let diff = diff(&text, &text);
+        assert!(diff.is_empty(), "{diff:?}");
+        assert_eq!(diff.adapters.unchanged, ids(&["home"]));
+        assert!(diff.restart_required.is_empty());
+        // Comments, order and spacing are not content.
+        let reordered = format!("# a comment\n{}\n[bridge]\n\n{NODE}", adapter("home", "a"));
+        assert!(ConfigDiff::between(&config(&text), &config(&reordered)).is_empty());
+    }
+
+    #[test]
+    fn adapters_are_sorted_into_added_removed_changed_and_unchanged() {
+        let running = format!(
+            "{NODE}{}{}{}",
+            adapter("gone", "a"),
+            adapter("kept", "b"),
+            adapter("tuned", "c")
+        );
+        let new = format!(
+            "{NODE}{}{}{}",
+            adapter("kept", "b"),
+            adapter("new", "d"),
+            adapter("tuned", "other")
+        );
+        let diff = diff(&running, &new);
+        assert_eq!(
+            diff.adapters,
+            Changes {
+                added: ids(&["new"]),
+                removed: ids(&["gone"]),
+                changed: ids(&["tuned"]),
+                unchanged: ids(&["kept"]),
+            }
+        );
+        assert!(!diff.is_empty());
+        assert!(diff.restart_required.is_empty());
+    }
+
+    #[cfg(feature = "adapter-mqtt")]
+    mod devices {
+        use super::{Changes, NODE, diff, ids};
+
+        const HOME: &str = "[adapters.home]\nkind = \"mqtt\"\nurl = \"mqtt://127.0.0.1:1883\"\n";
+        const SECOND: &str =
+            "[adapters.second]\nkind = \"mqtt\"\nurl = \"mqtt://127.0.0.1:1884\"\n";
+
+        fn device(id: &str, adapter: &str, rest: &str) -> String {
+            format!(
+                "[devices.{id}]\nkind = \"on-off-light\"\nadapter = \"{adapter}\"\n\
+                 mapping = {{ source = \"lights/{id}\" }}\n{rest}"
+            )
+        }
+
+        #[test]
+        fn devices_are_sorted_into_added_removed_changed_and_unchanged() {
+            let running = format!(
+                "{NODE}[bridge]\n{HOME}{}{}{}",
+                device("gone", "home", ""),
+                device("kept", "home", ""),
+                device("renamed", "home", "")
+            );
+            let new = format!(
+                "{NODE}[bridge]\n{HOME}{}{}{}",
+                device("kept", "home", ""),
+                device("new", "home", ""),
+                device("renamed", "home", "name = \"Hall\"\n")
+            );
+            let diff = diff(&running, &new);
+            assert_eq!(
+                diff.devices,
+                Changes {
+                    added: ids(&["new"]),
+                    removed: ids(&["gone"]),
+                    changed: ids(&["renamed"]),
+                    unchanged: ids(&["kept"]),
+                }
+            );
+            assert!(diff.adapters.is_empty());
+            assert_eq!(diff.adapters.unchanged, ids(&["home"]));
+            assert!(!diff.is_empty());
+        }
+
+        #[test]
+        fn a_changed_kind_mapping_or_adapter_is_a_changed_device() {
+            let running = format!(
+                "{NODE}[bridge]\n{HOME}{SECOND}{}{}{}{}",
+                device("kind", "home", ""),
+                device("mapping", "home", ""),
+                device("moved", "home", ""),
+                device("same", "second", "")
+            );
+            let new = format!(
+                "{NODE}[bridge]\n{HOME}{SECOND}{}{}{}{}",
+                device("kind", "home", "").replace("on-off-light", "on-off-plug-in-unit"),
+                device("mapping", "home", "").replace("lights/mapping", "lights/elsewhere"),
+                device("moved", "second", ""),
+                device("same", "second", "")
+            );
+            let diff = diff(&running, &new);
+            assert_eq!(diff.devices.changed, ids(&["kind", "mapping", "moved"]));
+            assert_eq!(diff.devices.unchanged, ids(&["same"]));
+            assert!(diff.adapters.is_empty());
+        }
+
+        /// A changed adapter leaves its devices unchanged in the difference: what happens to
+        /// them follows from the adapter.
+        #[test]
+        fn a_changed_adapter_does_not_make_its_devices_changed() {
+            let running = format!("{NODE}[bridge]\n{HOME}{}", device("lamp", "home", ""));
+            let new = running.replace("1883", "1885");
+            let diff = diff(&running, &new);
+            assert_eq!(diff.adapters.changed, ids(&["home"]));
+            assert!(diff.devices.is_empty());
+        }
+    }
+
+    #[test]
+    fn every_restart_only_key_is_reported_by_its_name() {
+        let running = format!(
+            "{NODE}[network]\nipv4 = true\nipv6 = false\n[bridge]\n\
+             [management]\nenabled = true\nlisten = \"127.0.0.1:8080\"\n\
+             token = \"a-token-of-sixteen-chars\"\n"
+        );
+        let new = "[node]\npasscode = 24681357\ndiscriminator = 3841\nvendor_id = 65522\n\
+                   product_id = 32770\nvendor_name = \"v\"\nproduct_name = \"p\"\n\
+                   node_label = \"l\"\nserial_number = \"s\"\nmax_endpoints = 100\n\
+                   [network]\ninterface = \"eth0\"\nipv4 = false\nipv6 = true\nport = 5541\n\
+                   [state]\ndir = \"/var/lib/elsewhere\"\n\
+                   [log]\nlevel = \"debug\"\nformat = \"json\"\njournald = true\n\
+                   [bridge]\nenabled = false\n\
+                   [management]\nenabled = false\nlisten = \"127.0.0.1:8081\"\n\
+                   token = \"another-token-of-some-length\"\n";
+        let diff = diff(&running, new);
+        assert_eq!(diff.restart_required, RESTART_ONLY_KEYS);
+        assert!(diff.adapters.is_empty());
+        assert!(!diff.is_empty());
+        // The difference names keys, never values.
+        let shown = format!("{diff:?}");
+        for secret in [
+            "13572468",
+            "24681357",
+            "a-token-of-sixteen-chars",
+            "another-token",
+        ] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
+    }
+
+    #[test]
+    fn single_restart_only_keys_are_told_apart() {
+        let base = format!("{NODE}[bridge]\n");
+        for (change, expected) in [
+            (base.replace("3840", "3841"), vec!["node.discriminator"]),
+            (base.replace("13572468", "24681357"), vec!["node.passcode"]),
+            (
+                format!("{base}[network]\nport = 5541\n"),
+                vec!["network.port"],
+            ),
+            (
+                format!("{base}[log]\nlevel = \"debug\"\n"),
+                vec!["log.level"],
+            ),
+            (
+                format!("{base}[log]\nformat = \"json\"\n"),
+                vec!["log.format"],
+            ),
+            (base.replace("[bridge]\n", ""), vec!["bridge.enabled"]),
+            (
+                base.replace("discriminator", "max_endpoints = 18\ndiscriminator"),
+                vec!["node.max_endpoints"],
+            ),
+            (
+                format!("{base}[management]\nenabled = true\n"),
+                vec!["management.enabled"],
+            ),
+            // A section that serves nothing is like no section.
+            (format!("{base}[management]\n"), vec![]),
+        ] {
+            assert_eq!(diff(&base, &change).restart_required, expected, "{change}");
+        }
+        // Writing a default out changes nothing.
+        let explicit = format!("{base}[network]\nport = 5540\n[log]\nlevel = \"info\"\n");
+        assert!(diff(&base, &explicit).is_empty());
+
+        let served = format!("{base}[management]\nenabled = true\n");
+        for (change, expected) in [
+            (
+                format!("{served}listen = \"127.0.0.1:8081\"\n"),
+                vec!["management.listen"],
+            ),
+            (
+                format!("{served}token = \"a-token-of-sixteen-chars\"\n"),
+                vec!["management.token"],
+            ),
+        ] {
+            assert_eq!(
+                diff(&served, &change).restart_required,
+                expected,
+                "{change}"
+            );
+        }
+    }
+
+    /// The derived limit follows the devices and is no key of the file: only a changed
+    /// `max_endpoints` is reported.
+    #[cfg(feature = "adapter-mqtt")]
+    #[test]
+    fn a_derived_limit_that_moves_with_the_devices_needs_no_restart() {
+        let running = format!(
+            "{NODE}[bridge]\n[adapters.home]\nkind = \"mqtt\"\nurl = \"mqtt://127.0.0.1:1883\"\n"
+        );
+        let mut new = running.clone();
+        for index in 0..70 {
+            new.push_str(&format!(
+                "[devices.d{index}]\nkind = \"on-off-light\"\nadapter = \"home\"\n\
+                 mapping = {{ source = \"lights/d{index}\" }}\n"
+            ));
+        }
+        let (running, new) = (config(&running), config(&new));
+        assert_ne!(running.node.endpoints.limit, new.node.endpoints.limit);
+        let diff = ConfigDiff::between(&running, &new);
+        assert!(diff.restart_required.is_empty(), "{diff:?}");
+        assert_eq!(diff.devices.added.len(), 70);
+        // The running node has room for 16 more endpoints, not for 70.
+        let error = check_reload_capacity(&running.node.endpoints, &new.node.endpoints)
+            .expect_err("the reload does not fit");
+        assert_eq!(
+            error,
+            ReloadCapacityError {
+                needed: 72,
+                limit: 18
+            }
+        );
+    }
+
+    #[test]
+    fn a_reload_fits_up_to_the_running_limit() {
+        let running = EndpointCapacity::new(7, None).unwrap();
+        assert_eq!(running.limit, 23);
+        let fits = EndpointCapacity::new(23, None).unwrap();
+        assert_eq!(check_reload_capacity(&running, &fits), Ok(()));
+        let shrinks = EndpointCapacity::new(2, None).unwrap();
+        assert_eq!(check_reload_capacity(&running, &shrinks), Ok(()));
+
+        // The new file's own limit does not count: the node keeps the one it started with.
+        let too_many = EndpointCapacity::new(24, Some(400)).unwrap();
+        let error = check_reload_capacity(&running, &too_many).unwrap_err();
+        assert_eq!(
+            error,
+            ReloadCapacityError {
+                needed: 24,
+                limit: 23
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            "the new configuration needs 24 endpoints (endpoint 0, the aggregator and 22 for \
+             the devices and their parts), but the node runs with a limit of 23, which is fixed \
+             when the service starts; restart the service to size the node for the new \
+             configuration"
+        );
+    }
+}

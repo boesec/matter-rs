@@ -10,7 +10,10 @@ use common::{
     BROKER_PASSWORD, FakeSource, MANUAL_CODE, PASSCODE, QR_PAYLOAD, TOKEN, URL_PASSWORD, app,
     app_over, assert_no_secret, call, capture_log, config_text, get, log_records, scratch,
 };
-use matter_rs_mgmt_api::{Access, MAX_BODY_BYTES, Unavailable, routes};
+use matter_rs_config::{Diagnostic, Location, Severity};
+use matter_rs_mgmt_api::{
+    Access, MAX_BODY_BYTES, ReloadFailure, ReloadReport, ReloadResult, Unavailable, routes,
+};
 use serde_json::{Value, json};
 
 const STATUS: &str = "/api/v1/status";
@@ -19,6 +22,7 @@ const PAIRING: &str = "/api/v1/pairing";
 const PAIRING_CODE: &str = "/api/v1/pairing/code";
 const CONFIG: &str = "/api/v1/config";
 const VALIDATE: &str = "/api/v1/config/validate";
+const RELOAD: &str = "/api/v1/config/reload";
 
 fn put(path: &str) -> common::Call {
     call(Method::PUT, path)
@@ -71,6 +75,7 @@ async fn status_reports_version_node_and_adapters() {
                     "health": { "state": "degraded", "detail": "broker unreachable" },
                 },
             ],
+            "reload": null,
         })
     );
 }
@@ -906,5 +911,199 @@ async fn answers_are_never_cached_and_carry_no_cors_header() {
         StatusCode::METHOD_NOT_ALLOWED,
         "{}",
         answer.text
+    );
+}
+
+/// A reload report as a service would return it after a reload that applied most of a file.
+fn reload_report(result: ReloadResult) -> ReloadReport {
+    ReloadReport {
+        time: std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_765_800_000),
+        trigger: String::from("api"),
+        result,
+        message: String::from("the configuration was reloaded"),
+        restart_required: vec![String::from("network.port")],
+        adapters_added: vec![String::from("garden")],
+        adapters_removed: vec![String::from("attic")],
+        adapters_restarted: vec![String::from("home")],
+        devices_added: vec![String::from("porch")],
+        devices_removed: vec![String::from("old")],
+        devices_replaced: vec![String::from("lamp")],
+        failed: vec![ReloadFailure {
+            subject: String::from("adapter `cellar`"),
+            message: String::from("the CA file cannot be read"),
+        }],
+        diagnostics: vec![Diagnostic {
+            severity: Severity::Warning,
+            file: String::from("config.toml"),
+            location: Location { line: 4, column: 1 },
+            message: String::from("the token is short"),
+        }],
+    }
+}
+
+fn reloading_app(
+    name: &str,
+    reload: Result<ReloadReport, Unavailable>,
+    with_token: bool,
+) -> axum::Router {
+    let mut source = FakeSource::new(&scratch(name));
+    source.reload = Some(reload);
+    app_over(source, with_token)
+}
+
+#[tokio::test]
+async fn reload_answers_with_its_report_and_the_status_keeps_it() {
+    capture_log();
+    let app = reloading_app("reload", Ok(reload_report(ReloadResult::Partial)), true);
+    assert_eq!(
+        get(STATUS).authorized().send(&app).await.json()["reload"],
+        Value::Null
+    );
+
+    let answer = post(RELOAD)
+        .authorized()
+        .peer(Some("127.0.0.1:50321"))
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    let expected = json!({
+        "time": 1_765_800_000_u64,
+        "trigger": "api",
+        "result": "partial",
+        "message": "the configuration was reloaded",
+        "restart_required": ["network.port"],
+        "adapters": { "added": ["garden"], "removed": ["attic"], "restarted": ["home"] },
+        "devices": { "added": ["porch"], "removed": ["old"], "replaced": ["lamp"] },
+        "failed": [
+            { "subject": "adapter `cellar`", "message": "the CA file cannot be read" },
+        ],
+        "diagnostics": [
+            { "severity": "warning", "line": 4, "column": 1, "message": "the token is short" },
+        ],
+    });
+    assert_eq!(answer.json(), expected);
+    assert_eq!(answer.header("cache-control"), Some("no-store"));
+    assert_no_secret(&answer.text, "POST /config/reload");
+
+    // The last reload is part of the status from then on.
+    assert_eq!(
+        get(STATUS).authorized().send(&app).await.json()["reload"],
+        expected
+    );
+    let records = log_records();
+    assert!(
+        records
+            .iter()
+            .any(|record| record.contains("configuration reload requested by 127.0.0.1:50321")),
+        "{records:#?}"
+    );
+}
+
+#[tokio::test]
+async fn reload_always_needs_the_token() {
+    // Without a configured token the route is closed, also to a local client.
+    let app = reloading_app(
+        "reload-no-token",
+        Ok(reload_report(ReloadResult::Applied)),
+        false,
+    );
+    for request in [post(RELOAD), post(RELOAD).bearer(TOKEN)] {
+        let answer = request.send(&app).await;
+        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{}", answer.text);
+        assert_eq!(answer.json()["error"], "token_required");
+    }
+    assert_eq!(get(STATUS).send(&app).await.json()["reload"], Value::Null);
+
+    let app = reloading_app(
+        "reload-token",
+        Ok(reload_report(ReloadResult::Applied)),
+        true,
+    );
+    for request in [post(RELOAD), post(RELOAD).bearer("not-the-token")] {
+        let answer = request.send(&app).await;
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{}", answer.text);
+    }
+    assert_eq!(
+        get(STATUS).authorized().send(&app).await.json()["reload"],
+        Value::Null
+    );
+    // Reloading is asked for, not read.
+    let answer = get(RELOAD).authorized().send(&app).await;
+    assert_eq!(
+        answer.status,
+        StatusCode::METHOD_NOT_ALLOWED,
+        "{}",
+        answer.text
+    );
+}
+
+#[tokio::test]
+async fn reload_that_changed_nothing_is_an_error_with_its_reason() {
+    let mut invalid = reload_report(ReloadResult::Invalid);
+    invalid.message = String::from("config.toml is not valid; the running configuration stays");
+    invalid.diagnostics[0].severity = Severity::Error;
+    let mut refused = reload_report(ReloadResult::Refused);
+    refused.message = String::from("the new configuration needs 24 endpoints, the limit is 23");
+    let mut failed = reload_report(ReloadResult::Failed);
+    failed.message = String::from("config.toml cannot be read");
+
+    for (name, report, status, code) in [
+        (
+            "invalid",
+            invalid,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_config",
+        ),
+        ("refused", refused, StatusCode::CONFLICT, "reload_refused"),
+        (
+            "failed",
+            failed,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "config_unreadable",
+        ),
+    ] {
+        let message = report.message.clone();
+        let app = reloading_app(&format!("reload-{name}"), Ok(report), true);
+        let answer = post(RELOAD).authorized().send(&app).await;
+        assert_eq!(answer.status, status, "{name}: {}", answer.text);
+        let body = answer.json();
+        assert_eq!(body["error"], code, "{body}");
+        assert_eq!(body["message"], message.as_str(), "{body}");
+        if name == "invalid" {
+            assert_eq!(
+                body["diagnostics"],
+                json!([
+                    { "severity": "error", "line": 4, "column": 1, "message": "the token is short" },
+                ])
+            );
+        } else {
+            assert_eq!(body.get("diagnostics"), None, "{body}");
+        }
+        // The failed reload is the last reload the status shows.
+        let shown = get(STATUS).authorized().send(&app).await.json();
+        assert_eq!(shown["reload"]["result"], name, "{shown}");
+        assert_eq!(shown["reload"]["message"], message.as_str(), "{shown}");
+    }
+}
+
+#[tokio::test]
+async fn reload_of_a_source_that_cannot_reload_is_unavailable() {
+    let app = reloading_app(
+        "reload-unavailable",
+        Err(Unavailable(String::from("the service is shutting down"))),
+        true,
+    );
+    let answer = post(RELOAD).authorized().send(&app).await;
+    assert_eq!(
+        answer.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        answer.text
+    );
+    let body = answer.json();
+    assert_eq!(body["error"], "reload_unavailable");
+    assert_eq!(
+        body["message"],
+        "the configuration cannot be reloaded: the service is shutting down"
     );
 }

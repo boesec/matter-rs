@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 pub use crate::auth::Access;
 use crate::auth::{Refusal, TokenVerifier, check};
 use crate::config_file::{self, Current};
-use crate::source::ManagementSource;
+use crate::source::{ManagementSource, ReloadReport, ReloadResult};
 
 /// The path prefix of every route.
 pub const API_PREFIX: &str = "/api/v1";
@@ -99,6 +99,12 @@ fn table() -> Vec<Entry> {
             Method::POST,
             Access::Read,
             post(validate_config),
+        ),
+        entry(
+            "/config/reload",
+            Method::POST,
+            Access::Token,
+            post(reload_config),
         ),
     ]
 }
@@ -374,7 +380,80 @@ async fn status(State(state): State<AppState>) -> Json<Value> {
         "version": status.version,
         "node": node_state_json(status.node),
         "adapters": adapters,
+        "reload": status.reload.as_ref().map(reload_json),
     }))
+}
+
+/// A reload report as JSON. The time is in seconds since the Unix epoch.
+fn reload_json(report: &ReloadReport) -> Value {
+    let failed: Vec<Value> = report
+        .failed
+        .iter()
+        .map(|failure| json!({ "subject": failure.subject, "message": failure.message }))
+        .collect();
+    json!({
+        "time": report
+            .time
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs()),
+        "trigger": report.trigger,
+        "result": report.result.name(),
+        "message": report.message,
+        "restart_required": report.restart_required,
+        "adapters": {
+            "added": report.adapters_added,
+            "removed": report.adapters_removed,
+            "restarted": report.adapters_restarted,
+        },
+        "devices": {
+            "added": report.devices_added,
+            "removed": report.devices_removed,
+            "replaced": report.devices_replaced,
+        },
+        "failed": failed,
+        "diagnostics": report.diagnostics.iter().map(diagnostic_json).collect::<Vec<_>>(),
+    })
+}
+
+/// Reloads the configuration file into the running service. A reload that changed the service
+/// is answered 200 with its report, also when single adapters or devices failed or keys wait
+/// for a restart; a reload that changed nothing because the file cannot be used is an error.
+async fn reload_config(State(state): State<AppState>, request: Request) -> Response {
+    log::info!(
+        "management API: configuration reload requested by {}",
+        peer_text(peer_of(&request))
+    );
+    let report = match state.source.reload().await {
+        Ok(report) => report,
+        Err(unavailable) => {
+            return ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "reload_unavailable",
+                format!("the configuration cannot be reloaded: {unavailable}"),
+            )
+            .into_response();
+        }
+    };
+    let diagnostics = || Value::Array(report.diagnostics.iter().map(diagnostic_json).collect());
+    match report.result {
+        ReloadResult::Applied | ReloadResult::Partial => Json(reload_json(&report)).into_response(),
+        ReloadResult::Invalid => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_config",
+            report.message.clone(),
+        )
+        .with_diagnostics(diagnostics())
+        .into_response(),
+        ReloadResult::Refused => ApiError::new(
+            StatusCode::CONFLICT,
+            "reload_refused",
+            report.message.clone(),
+        )
+        .into_response(),
+        ReloadResult::Failed => {
+            ApiError::internal("config_unreadable", report.message.clone()).into_response()
+        }
+    }
 }
 
 async fn devices(State(state): State<AppState>) -> Json<Value> {
@@ -722,7 +801,7 @@ mod tests {
     #[test]
     fn every_route_is_under_the_prefix_and_listed_once() {
         let routes = routes();
-        assert_eq!(routes.len(), 7);
+        assert_eq!(routes.len(), 8);
         for route in &routes {
             assert!(route.path.starts_with(API_PREFIX), "{route:?}");
             let same = routes
@@ -742,7 +821,11 @@ mod tests {
             .collect();
         assert_eq!(
             needs_token,
-            ["GET /api/v1/pairing/code", "PUT /api/v1/config"]
+            [
+                "GET /api/v1/pairing/code",
+                "PUT /api/v1/config",
+                "POST /api/v1/config/reload"
+            ]
         );
     }
 

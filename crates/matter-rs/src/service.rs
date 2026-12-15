@@ -14,7 +14,11 @@
 //! 6. serves the management API, if the build has it (Cargo feature `mgmt-api`) and the
 //!    configuration enables it; its address is bound before the node starts, so that an
 //!    address in use is a start-up error;
-//! 7. waits for a stop signal, then stops the management API, the adapters and the bridge, in
+//! 7. reloads the configuration file on the reload signal (`SIGHUP` on Unix) and, through the
+//!    management API, on request (see the `reload` module): adapters and devices that were
+//!    added, removed or changed are applied to the running node, everything else waits for a
+//!    restart;
+//! 8. waits for a stop signal, then stops the management API, the adapters and the bridge, in
 //!    that order, and drops the supervisor, which owns the bridge and so the engine. The engine flushes its deferred
 //!    persistence before its thread ends, and the drop waits for that thread, so the state
 //!    directory is complete when the process exits.
@@ -37,13 +41,17 @@ use matter_rs_engine_rsmatter::RsMatterEngine;
 use tracing::{debug, error, info, warn};
 
 use crate::logging::{self, Output};
-use crate::signals::StopSignals;
+#[cfg(feature = "role-bridge")]
+use crate::reload::{Reloader, Trigger};
+use crate::signals::{ReloadSignal, StopSignals};
 use crate::{EXIT_FAILURE, error_chain};
 
 #[cfg(all(feature = "role-bridge", feature = "adapter-mqtt"))]
-use matter_rs_adapter_api::{AdapterFactory, DeviceDefinition};
+use matter_rs_adapter_api::AdapterFactory;
 #[cfg(feature = "role-bridge")]
-use matter_rs_adapter_api::{AdapterId, Supervisor, SupervisorOptions, TokioTimer};
+use matter_rs_adapter_api::{
+    AdapterId, DeviceDefinition, Supervisor, SupervisorOptions, TokioTimer,
+};
 #[cfg(all(feature = "role-bridge", feature = "adapter-mqtt"))]
 use matter_rs_adapter_mqtt::{MqttAdapter, resolve_devices};
 #[cfg(feature = "role-bridge")]
@@ -69,6 +77,12 @@ pub(crate) struct StartError(String);
 impl StartError {
     pub(crate) fn new(context: &str, error: &dyn std::error::Error) -> Self {
         Self(format!("{context}: {}", error_chain(error)))
+    }
+
+    /// The reason without its context: what went wrong below the first colon-separated part.
+    #[cfg(feature = "role-bridge")]
+    pub(crate) fn message(&self) -> &str {
+        &self.0
     }
 }
 
@@ -253,76 +267,99 @@ impl Adapters {
     }
 }
 
+/// Builds a fresh adapter of one instance; the supervisor calls it before every start.
+#[cfg(feature = "role-bridge")]
+pub(crate) type SharedFactory = Arc<
+    dyn Fn() -> Result<Box<dyn matter_rs_adapter_api::Adapter>, matter_rs_adapter_api::Error>
+        + Send
+        + Sync,
+>;
+
+/// One adapter instance of the configuration, checked and ready for the supervisor.
+#[cfg(feature = "role-bridge")]
+pub(crate) struct Prepared {
+    pub(crate) id: AdapterId,
+    pub(crate) definitions: Vec<DeviceDefinition>,
+    pub(crate) factory: SharedFactory,
+}
+
+/// Prepares the adapter instance `id` of `config` with the devices of `config` that name it
+/// and `wanted` accepts: builds the adapter once and resolves its devices, so that a
+/// configuration or a mapping the adapter cannot use is known before anything starts.
+///
+/// # Errors
+///
+/// The reason the instance cannot be started, without any secret.
+#[cfg(feature = "role-bridge")]
+#[cfg_attr(not(feature = "adapter-mqtt"), allow(unused_variables))]
+pub(crate) fn prepare(
+    id: &str,
+    instance: &AdapterConfig,
+    config: &Config,
+    wanted: &dyn Fn(&str) -> bool,
+) -> Result<Prepared, StartError> {
+    let adapter_id = AdapterId::new(instance.kind(), id);
+    match instance {
+        #[cfg(feature = "adapter-mqtt")]
+        AdapterConfig::Mqtt(mqtt) => {
+            let definitions: Vec<DeviceDefinition> = config
+                .mqtt_devices(id)
+                .into_iter()
+                .filter(|device| wanted(device.key.as_str()))
+                .map(Into::into)
+                .collect();
+            MqttAdapter::build(adapter_id.clone(), mqtt.clone())
+                .and_then(|_| resolve_devices(mqtt, &definitions))
+                .map_err(|error| {
+                    StartError::new(&format!("adapter `{id}` cannot start"), &error)
+                })?;
+            let (mqtt, factory_id) = (mqtt.clone(), adapter_id.clone());
+            Ok(Prepared {
+                id: adapter_id,
+                definitions,
+                factory: Arc::new(move || MqttAdapter::build(factory_id.clone(), mqtt.clone())),
+            })
+        }
+        #[allow(unreachable_patterns)]
+        other => {
+            let _ = adapter_id;
+            Err(StartError(format!(
+                "adapter `{id}` is of kind `{}`, which this build cannot start",
+                other.kind()
+            )))
+        }
+    }
+}
+
 /// Adds the configured adapter instances to the supervisor, each with its devices, and gives
 /// the supervisor the node's identity for the adapters.
 ///
 /// # Errors
 ///
 /// A start-up error when an instance cannot be built: its configuration or one of its device
-/// mappings is not usable.
+/// mappings is not usable. A bad configuration or mapping is a start-up error, not a failed
+/// instance in the health report.
 #[cfg(feature = "role-bridge")]
-#[cfg_attr(not(feature = "adapter-mqtt"), allow(unused_variables))]
-pub(crate) fn start_adapters(adapters: &Adapters, config: &Config) -> Result<(), StartError> {
-    adapters
-        .supervisor
-        .set_node_identity(matter_rs_adapter_api::NodeIdentity {
-            vendor_id: config.node.vendor_id,
-            product_id: config.node.product_id,
-        });
-    // A build without any adapter has no adapter kind to start, so the loop over the configured
-    // instances can only end in the "not compiled in" error.
-    #[cfg_attr(not(feature = "adapter-mqtt"), allow(clippy::never_loop))]
+pub(crate) fn start_adapters(supervisor: &Supervisor, config: &Config) -> Result<(), StartError> {
+    supervisor.set_node_identity(matter_rs_adapter_api::NodeIdentity {
+        vendor_id: config.node.vendor_id,
+        product_id: config.node.product_id,
+    });
     for (id, instance) in &config.adapters {
-        let adapter_id = AdapterId::new(instance_kind(instance), id.clone());
-        match instance {
-            #[cfg(feature = "adapter-mqtt")]
-            AdapterConfig::Mqtt(mqtt) => {
-                let devices: Vec<DeviceDefinition> = config
-                    .mqtt_devices(id)
-                    .into_iter()
-                    .map(Into::into)
-                    .collect();
-                // Build and resolve once now, so that a bad configuration or mapping is a
-                // start-up error, not a failed instance in the health report.
-                MqttAdapter::build(adapter_id.clone(), mqtt.clone())
-                    .and_then(|_| resolve_devices(mqtt, &devices))
-                    .map_err(|error| {
-                        StartError::new(&format!("adapter `{id}` cannot start"), &error)
-                    })?;
-                let (mqtt, factory_id) = (mqtt.clone(), adapter_id.clone());
-                let device_count = devices.len();
-                adapters
-                    .supervisor
-                    .add_with_devices(adapter_id, devices, move || {
-                        MqttAdapter::build(factory_id.clone(), mqtt.clone())
-                    })
-                    .map_err(|error| {
-                        StartError::new(&format!("adapter `{id}` cannot be added"), &error)
-                    })?;
-                info!(
-                    adapter = id.as_str(),
-                    kind = instance.kind(),
-                    devices = device_count,
-                    "adapter instance added"
-                );
-            }
-            #[allow(unreachable_patterns)]
-            other => {
-                let _ = adapter_id;
-                return Err(StartError(format!(
-                    "adapter `{id}` is of kind `{}`, which this build cannot start",
-                    other.kind()
-                )));
-            }
-        }
+        let prepared = prepare(id, instance, config, &|_| true)?;
+        let device_count = prepared.definitions.len();
+        let factory = prepared.factory;
+        supervisor
+            .add_with_devices(prepared.id, prepared.definitions, move || factory())
+            .map_err(|error| StartError::new(&format!("adapter `{id}` cannot be added"), &error))?;
+        info!(
+            adapter = id.as_str(),
+            kind = instance.kind(),
+            devices = device_count,
+            "adapter instance added"
+        );
     }
     Ok(())
-}
-
-/// The kind of an adapter instance as a static string, for its id.
-#[cfg(feature = "role-bridge")]
-fn instance_kind(instance: &AdapterConfig) -> &'static str {
-    instance.kind()
 }
 
 /// The engine the bridge owns, shared with the service just long enough to read the port the
@@ -357,11 +394,14 @@ impl matter_rs_engine::Engine for SharedEngine {
 async fn serve(config: Config, path: &Path) -> Result<(), StartError> {
     let signals = StopSignals::install()
         .map_err(|error| StartError::new("cannot install the signal handlers", &error))?;
+    // The reload signal is handled from here on as well: by default it would end the process.
+    let reload = ReloadSignal::install()
+        .map_err(|error| StartError::new("cannot install the signal handlers", &error))?;
 
     #[cfg(feature = "role-bridge")]
     {
         if config.bridge.as_ref().is_some_and(|bridge| bridge.enabled) {
-            return serve_bridge(config, path, signals).await;
+            return serve_bridge(config, path, signals, reload).await;
         }
         Err(StartError(String::from(
             "no role is enabled: add a `[bridge]` section to the configuration (or set \
@@ -370,7 +410,7 @@ async fn serve(config: Config, path: &Path) -> Result<(), StartError> {
     }
     #[cfg(not(feature = "role-bridge"))]
     {
-        let _ = (config, signals);
+        let _ = (config, signals, reload);
         Err(StartError(String::from(
             "this binary contains no role; build it with the Cargo feature `role-bridge`",
         )))
@@ -383,6 +423,7 @@ async fn serve_bridge(
     config: Config,
     path: &Path,
     mut signals: StopSignals,
+    mut reload: ReloadSignal,
 ) -> Result<(), StartError> {
     // The management API's address is bound first: an address in use stops the start before
     // the node exists.
@@ -435,21 +476,17 @@ async fn serve_bridge(
         supervisor: Supervisor::new(bridge, SupervisorOptions::default()),
         run: None,
     };
-    if let Err(error) = start_adapters(&adapters, &config) {
+    if let Err(error) = start_adapters(&adapters.supervisor, &config) {
         let _ = adapters.supervisor.bridge().stop().await;
         drop_adapters(adapters).await;
         return Err(error);
     }
     adapters.run();
     let mut events = tokio::spawn(pump_events(adapters.supervisor.clone()));
+    let reloader = Reloader::new(adapters.supervisor.clone(), config, path);
     #[cfg(feature = "mgmt-api")]
     let management = management.map(|server| {
-        crate::management::start(
-            server,
-            adapters.supervisor.clone(),
-            Arc::new(config.clone()),
-            path,
-        )
+        crate::management::start(server, adapters.supervisor.clone(), reloader.clone(), path)
     });
 
     match adapters.supervisor.bridge().commissioning_state().await {
@@ -471,22 +508,31 @@ async fn serve_bridge(
         Err(error) => warn!(error = %error_chain(&error), "commissioning state unknown"),
     }
 
-    let signal = tokio::select! {
-        signal = signals.next() => signal,
-        ended = &mut events => {
-            // The node stopped on its own: the engine failed.
-            let reason = match ended {
-                Ok(StopReason::Failed(reason)) => reason,
-                Ok(other) => format!("{other:?}"),
-                Err(error) => format!("the event task ended: {error}"),
-            };
-            #[cfg(feature = "mgmt-api")]
-            if let Some(management) = management {
-                management.stop().await;
+    let signal = loop {
+        tokio::select! {
+            signal = signals.next() => break signal,
+            () = reload.next() => {
+                // A task of its own, so that a stop signal is not held up by a reload.
+                let reloader = reloader.clone();
+                tokio::spawn(async move { reloader.reload(Trigger::Signal).await });
             }
-            adapters.stop().await;
-            drop_adapters(adapters).await;
-            return Err(StartError(format!("the node stopped unexpectedly: {reason}")));
+            ended = &mut events => {
+                // The node stopped on its own: the engine failed.
+                let reason = match ended {
+                    Ok(StopReason::Failed(reason)) => reason,
+                    Ok(other) => format!("{other:?}"),
+                    Err(error) => format!("the event task ended: {error}"),
+                };
+                #[cfg(feature = "mgmt-api")]
+                if let Some(management) = management {
+                    management.stop().await;
+                }
+                reloader.close().await;
+                drop(reloader);
+                adapters.stop().await;
+                drop_adapters(adapters).await;
+                return Err(StartError(format!("the node stopped unexpectedly: {reason}")));
+            }
         }
     };
     // A second signal ends the process at once. The handlers stay installed, so a signal that
@@ -507,6 +553,11 @@ async fn serve_bridge(
         if let Some(management) = management {
             management.stop().await;
         }
+        // The adapters are asked to stop first, so that a reload that is under way ends
+        // quickly; it is waited for, and no further one begins.
+        adapters.supervisor.shutdown();
+        reloader.close().await;
+        drop(reloader);
         adapters.stop().await;
         match events.await {
             Ok(reason) => debug!(?reason, "event stream ended"),
