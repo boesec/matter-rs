@@ -104,6 +104,11 @@ class ManagedProcess:
             self._condition.notify_all()
 
     @property
+    def pid(self) -> int | None:
+        """The process id of the started command, for example to read its ``/proc`` entry."""
+        return None if self._process is None else self._process.pid
+
+    @property
     def returncode(self) -> int | None:
         return None if self._process is None else self._process.poll()
 
