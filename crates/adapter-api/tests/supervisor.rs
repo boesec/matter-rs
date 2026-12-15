@@ -1077,3 +1077,69 @@ async fn wrong_settings_type_is_a_start_error() {
     harness.shutdown().await.expect("orderly shutdown");
     other.shutdown().await.expect("orderly shutdown");
 }
+
+/// What the engine holds for one endpoint: its description, and every attribute change and
+/// event it has seen for it. Two equal snapshots mean that nothing touched the endpoint in
+/// between: it was not removed or added again, no value was reported, no event emitted.
+fn endpoint_trace(fake: &FakeEngine, endpoint: EndpointId) -> String {
+    let description: Vec<_> = fake
+        .endpoints()
+        .into_iter()
+        .filter(|description| description.id == endpoint)
+        .collect();
+    let attributes: Vec<_> = fake
+        .attribute_log()
+        .into_iter()
+        .filter(|change| change.endpoint == endpoint)
+        .collect();
+    let events: Vec<_> = fake
+        .event_log()
+        .into_iter()
+        .filter(|event| event.endpoint == endpoint)
+        .collect();
+    format!("{description:?}\n{attributes:?}\n{events:?}")
+}
+
+/// One adapter failing, restarting and adding its device again never touches the device of
+/// another adapter: the endpoint stays, with its number, and the engine sees no report for it.
+#[tokio::test(start_paused = true)]
+async fn restart_of_one_adapter_leaves_the_devices_of_another_alone() {
+    let (failing, steady) = (MockControl::new(), MockControl::new());
+    let harness = Harness::start(
+        SupervisorOptions::default(),
+        &[("failing", &failing), ("steady", &steady)],
+    )
+    .await;
+    failing.wait_until_running().await;
+    steady.wait_until_running().await;
+    let lamp = add_light(&failing, "lamp").await;
+    let plug = add_light(&steady, "plug").await;
+    let lamp_numbers = lamp.endpoints().unwrap();
+    let plug_endpoint = plug.endpoints().unwrap()[0].endpoint;
+    let before = endpoint_trace(&harness.fake, plug_endpoint);
+    let health_order: Vec<String> = harness
+        .supervisor
+        .health()
+        .into_iter()
+        .map(|(id, _)| id.instance)
+        .collect();
+    assert_eq!(health_order, ["failing", "steady"]);
+
+    failing.fail(Error::Connection("lost".into()));
+    wait_unreachable(&lamp).await;
+    failing.wait_for_runs(2).await;
+    // The restarted run adds its device again: it is replaced and keeps its numbers.
+    let again = add_light(&failing, "lamp").await;
+    assert_eq!(again.endpoints().unwrap(), lamp_numbers);
+
+    assert_eq!(endpoint_trace(&harness.fake, plug_endpoint), before);
+    assert!(plug.is_reachable());
+    assert_eq!(steady.status().runs, 1);
+    assert_eq!(
+        harness.invoke(plug_endpoint.raw(), ON_OFF, ON).await,
+        Status::Success
+    );
+    assert_eq!(harness.health(1), Health::Starting);
+
+    harness.shutdown().await.expect("orderly shutdown");
+}

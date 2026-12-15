@@ -851,6 +851,64 @@ mod management {
         }
     }
 
+    /// A device table for the MQTT adapter instance `home`.
+    #[cfg(feature = "adapter-mqtt")]
+    fn device(id: &str) -> String {
+        format!(
+            "\n[devices.{id}]\nkind = \"on-off-light\"\nadapter = \"home\"\n\
+             mapping = {{ source = \"lights/{id}\" }}\n"
+        )
+    }
+
+    /// An MQTT adapter instance `home` on a broker address nothing listens on: the adapter
+    /// bridges its devices and keeps trying to connect.
+    #[cfg(feature = "adapter-mqtt")]
+    const ADAPTER_HOME: &str = "\n[adapters.home]\nkind = \"mqtt\"\nurl = \"mqtt://127.0.0.1:1\"\n";
+
+    /// The keys of the devices the API lists.
+    #[cfg(feature = "adapter-mqtt")]
+    fn device_keys(address: SocketAddr, token: Option<&str>) -> Vec<String> {
+        let (code, devices) = get(address, "/api/v1/devices", token);
+        assert_eq!(code, 200, "{devices}");
+        devices["devices"]
+            .as_array()
+            .expect("the device list")
+            .iter()
+            .map(|device| device["key"].as_str().expect("a key").to_owned())
+            .collect()
+    }
+
+    /// The service does not watch its configuration file: a change of the file alone changes
+    /// nothing in the running node.
+    #[cfg(feature = "adapter-mqtt")]
+    #[test]
+    fn a_changed_file_is_not_applied_on_its_own() {
+        let directory = scratch("management-no-watch");
+        let config = config_with(
+            &directory,
+            &format!(
+                "\n[management]\nenabled = true\nlisten = \"127.0.0.1:0\"\n{ADAPTER_HOME}{}",
+                device("lamp")
+            ),
+        );
+        let service = Service::start(&config);
+        let address = listen_address(&service);
+        service.wait_for(READY, START_TIMEOUT);
+        running_status(address, None);
+        assert_eq!(device_keys(address, None), ["lamp"]);
+
+        let mut text = fs::read_to_string(&config).expect("read the configuration");
+        text.push_str(&device("porch"));
+        write_private(&config, &text);
+        std::thread::sleep(Duration::from_secs(2));
+
+        assert_eq!(device_keys(address, None), ["lamp"]);
+        let status = running_status(address, None);
+        assert_eq!(status["adapters"].as_array().map(Vec::len), Some(1));
+        let output = service.kill().join("\n");
+        assert!(!output.contains("porch"), "{output}");
+    }
+
     /// The API stops with the service: a signal ends the process cleanly while the API is
     /// served, and the address is free afterwards.
     #[cfg(unix)]
