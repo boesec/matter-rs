@@ -22,7 +22,7 @@ use rs_matter::dm::{
     ReadContext, ReadReply, Reply, WriteContext,
 };
 use rs_matter::error::{Error, ErrorCode};
-use rs_matter::tlv::TLVWrite;
+use rs_matter::tlv::{TLVWrite, TagType, ToTLV};
 use rs_matter::utils::futures::{Either, select};
 
 use crate::channel::Shared;
@@ -126,6 +126,65 @@ pub(crate) fn error_for_status(status: Status) -> Error {
     code.into()
 }
 
+/// The room, in bytes, that stays free in the report buffer behind every attribute this handler
+/// writes.
+///
+/// rs-matter keeps a reserve at the end of a report for the closing elements of the message,
+/// but closes the list of attribute reports and opens the list of event reports before it
+/// releases that reserve: one byte for the end of the attribute reports, two for the start of
+/// the event reports and one for their end. When the last attribute of a report fills the
+/// buffer to within those four bytes, the report fails with `NoSpace` instead of continuing in
+/// another message; a read is abandoned, a subscription is dropped while it is primed. The
+/// content of a report follows from the node's endpoints and the request alone, so a
+/// controller that retries meets the same failure again. Seen at the pinned revision with
+/// twenty bridged devices and a wildcard subscription.
+///
+/// A wildcard report ends with the highest endpoint, which this handler serves. Refusing an
+/// attribute that would leave less than this room makes rs-matter start the next message
+/// with it, where it fits with room to spare. The value is the four bytes and as many again.
+const REPORT_TAIL_ROOM: usize = 8;
+
+/// The two container ends that complete an attribute report after its value.
+const REPORT_END_LEN: usize = 2;
+
+/// A read reply that completes only when [`REPORT_TAIL_ROOM`] bytes stay free behind it, and
+/// is `NoSpace` otherwise, the error on which rs-matter continues in the next message.
+struct WithTailRoom<R>(R);
+
+impl<R: Reply> WithTailRoom<R> {
+    /// Checks that the end of the attribute report and the room behind it fit, by writing
+    /// that many bytes and taking them back.
+    fn check_room(&mut self) -> Result<(), Error> {
+        let mut tw = self.0.writer();
+        let tail = tw.get_tail();
+        let fits = (0..REPORT_END_LEN + REPORT_TAIL_ROOM).try_for_each(|_| tw.write(0));
+        tw.rewind_to(tail);
+        fits.map_err(|_| ErrorCode::NoSpace.into())
+    }
+}
+
+impl<R: Reply> Reply for WithTailRoom<R> {
+    const TAG: TagType = R::TAG;
+
+    fn set<T: ToTLV>(mut self, value: T) -> Result<(), Error> {
+        value.to_tlv(&Self::TAG, self.0.writer())?;
+        self.complete()
+    }
+
+    fn reset(&mut self) {
+        self.0.reset();
+    }
+
+    fn writer(&mut self) -> impl TLVWrite + Send + '_ {
+        self.0.writer()
+    }
+
+    fn complete(mut self) -> Result<(), Error> {
+        self.check_room()?;
+        self.0.complete()
+    }
+}
+
 /// Writes `value` as the reply to `attr`, honouring the array read protocol: an empty array
 /// first, then one element per index until the end.
 fn reply_with_value(
@@ -170,6 +229,7 @@ impl AsyncHandler for DynamicHandler {
         let Some(writer) = reply.with_dataver(dataver)? else {
             return Ok(());
         };
+        let writer = WithTailRoom(writer);
         match value {
             None => attr.cluster(ctx.metadata(), |cluster| cluster.read(attr, writer)),
             Some(value) => reply_with_value(attr, &value, writer),
@@ -269,9 +329,97 @@ impl AsyncHandler for DynamicHandler {
 #[cfg(test)]
 mod tests {
     use matter_rs_engine::Status;
-    use rs_matter::error::ErrorCode;
+    use rs_matter::dm::Reply;
+    use rs_matter::error::{Error, ErrorCode};
+    use rs_matter::tlv::{TLVTag, TLVWrite, TagType, ToTLV};
+    use rs_matter::utils::storage::WriteBuf;
 
-    use super::error_for_status;
+    use super::{REPORT_END_LEN, REPORT_TAIL_ROOM, WithTailRoom, error_for_status};
+
+    /// A reply over a buffer that completes like rs-matter's attribute reply: two container
+    /// ends behind the value.
+    struct BufferReply<'a, 'b>(&'a mut WriteBuf<'b>);
+
+    impl Reply for BufferReply<'_, '_> {
+        const TAG: TagType = TLVTag::Context(2);
+
+        fn set<T: ToTLV>(mut self, value: T) -> Result<(), Error> {
+            value.to_tlv(&Self::TAG, self.writer())?;
+            self.complete()
+        }
+
+        fn reset(&mut self) {
+            self.0.reset();
+        }
+
+        fn writer(&mut self) -> impl TLVWrite + Send + '_ {
+            &mut *self.0
+        }
+
+        fn complete(self) -> Result<(), Error> {
+            self.0.end_container()?;
+            self.0.end_container()?;
+            Ok(())
+        }
+    }
+
+    /// The bytes a `u8` value takes under the reply's context tag: control, tag, value.
+    const VALUE_LEN: usize = 3;
+
+    /// Writes a `u8` through the guarded reply into a buffer of `size` bytes; returns the
+    /// outcome and how many bytes the buffer holds afterwards.
+    fn set_into(size: usize) -> (Result<(), ErrorCode>, usize) {
+        let mut buffer = vec![0_u8; size];
+        let mut wb = WriteBuf::new(&mut buffer);
+        let outcome = WithTailRoom(BufferReply(&mut wb))
+            .set(7_u8)
+            .map_err(|error| error.code());
+        (outcome, wb.get_tail())
+    }
+
+    #[test]
+    fn reply_completes_when_the_tail_room_stays_free() {
+        let needed = VALUE_LEN + REPORT_END_LEN + REPORT_TAIL_ROOM;
+        assert_eq!(set_into(needed), (Ok(()), VALUE_LEN + REPORT_END_LEN));
+        assert_eq!(set_into(needed + 100), (Ok(()), VALUE_LEN + REPORT_END_LEN));
+    }
+
+    #[test]
+    fn reply_is_no_space_when_it_would_end_within_the_tail_room() {
+        let needed = VALUE_LEN + REPORT_END_LEN + REPORT_TAIL_ROOM;
+        // Every size from "the reply fits exactly" up to one byte short of the room: without
+        // the guard the reply would complete and leave the buffer too full to be closed.
+        for size in VALUE_LEN + REPORT_END_LEN..needed {
+            let (outcome, _) = set_into(size);
+            assert_eq!(outcome, Err(ErrorCode::NoSpace), "buffer of {size} bytes");
+        }
+        // A value that does not fit at all stays the same error.
+        assert_eq!(set_into(1).0, Err(ErrorCode::NoSpace));
+    }
+
+    #[test]
+    fn manual_reply_is_guarded_like_a_set_value() {
+        let write = |size: usize| {
+            let mut buffer = vec![0_u8; size];
+            let mut wb = WriteBuf::new(&mut buffer);
+            let mut reply = WithTailRoom(BufferReply(&mut wb));
+            let tag = reply.tag().clone();
+            let outcome = (|| {
+                {
+                    let mut tw = reply.writer();
+                    tw.start_array(&tag)?;
+                    tw.end_container()?;
+                }
+                reply.complete()
+            })()
+            .map_err(|error: Error| error.code());
+            (outcome, wb.get_tail())
+        };
+        // An empty array under a context tag: control, tag, end.
+        let needed = 3 + REPORT_END_LEN + REPORT_TAIL_ROOM;
+        assert_eq!(write(needed), (Ok(()), 3 + REPORT_END_LEN));
+        assert_eq!(write(needed - 1).0, Err(ErrorCode::NoSpace));
+    }
 
     #[test]
     fn statuses_map_to_rs_matter_codes() {
