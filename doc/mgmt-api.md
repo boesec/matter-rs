@@ -180,10 +180,12 @@ do the same, one reload at a time:
    What fails later, while an adapter runs, shows in the adapter's health as always.
 
 When only the devices of an adapter differ, an adapter kind that takes such a change while it
-runs keeps its other devices untouched. The MQTT adapter does not do that yet: it is restarted
-with its new device list, is listed under `adapters.restarted`, and all devices of that instance
-are unreachable until it has added them again. The devices of other adapter instances are not
-touched either way.
+runs keeps its other devices untouched and is not listed under `adapters.restarted`. The MQTT
+adapter does that: it adds, removes and replaces the named devices and keeps its broker
+connection (see the [MQTT contract](mqtt.md#26-devices-that-change-while-the-instance-runs)). An
+adapter kind that does not is restarted with its new device list, is listed under
+`adapters.restarted`, and all devices of that instance are unreachable until it has added them
+again. The devices of other adapter instances are not touched either way.
 
 The report, which is also the answer to a successful `POST /config/reload`:
 
@@ -191,7 +193,7 @@ The report, which is also the answer to a successful `POST /config/reload`:
 { "time": 1765800000, "trigger": "api", "result": "applied",
   "message": "the configuration was reloaded; restart required for network.port",
   "restart_required": ["network.port"],
-  "adapters": { "added": [], "removed": [], "restarted": ["home"] },
+  "adapters": { "added": [], "removed": [], "restarted": [] },
   "devices": { "added": ["porch"], "removed": [], "replaced": [] },
   "failed": [],
   "diagnostics": [] }
