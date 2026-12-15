@@ -130,6 +130,10 @@ commented example.
 status, devices, pairing and the configuration file (`[management] enabled = true`); it is off by
 default and described in [`doc/mgmt-api.md`](doc/mgmt-api.md).
 
+**Reload.** A running service reads its configuration file again with `systemctl reload matter-rs`
+(`SIGHUP`), or with `POST /api/v1/config/reload` of the management API; the reload rules are in
+[`doc/config.md`](doc/config.md) and [`doc/mgmt-api.md`](doc/mgmt-api.md).
+
 ```sh
 matter-rs init --output config.toml
 matter-rs run --config config.toml
