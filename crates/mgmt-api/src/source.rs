@@ -15,7 +15,8 @@ pub struct Status {
     pub version: String,
     /// The node's commissioning state; `None` while the node is not running.
     pub node: Option<NodeState>,
-    /// The adapter instances with their health, in the order of the configuration.
+    /// The adapter instances with their health, in the order they were added: that of the
+    /// configuration at the start, then those a reload added.
     pub adapters: Vec<AdapterStatus>,
     /// The last reload of the configuration since the service started; `None` when there
     /// was none.

@@ -409,7 +409,9 @@ components:
           $ref: "#/components/schemas/NodeState"
         adapters:
           type: array
-          description: The adapter instances, in the order of the configuration.
+          description: |
+            The adapter instances, in the order they were added: that of the configuration at
+            the start, then those a reload added.
           items:
             $ref: "#/components/schemas/Adapter"
         reload:
