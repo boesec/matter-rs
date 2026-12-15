@@ -1390,11 +1390,17 @@ mapping = { source = \"hue/strip\" }
         }
     }
 
+    /// A diagnostic as text, with the path separator of the platform written as `/`: the
+    /// devices file's path is joined onto the directory of the main file, which gives
+    /// `/etc/matter-rs\devices.toml` on Windows.
+    fn portable(diagnostic: &Diagnostic) -> String {
+        diagnostic
+            .to_string()
+            .replace(std::path::MAIN_SEPARATOR, "/")
+    }
+
     fn messages(text: &str, devices: &str) -> Vec<String> {
-        errors(text, devices)
-            .iter()
-            .map(ToString::to_string)
-            .collect()
+        errors(text, devices).iter().map(portable).collect()
     }
 
     #[test]
@@ -1487,7 +1493,7 @@ mapping = { source = \"hue/strip\" }
         ) else {
             panic!("a missing devices file must not load");
         };
-        let errors: Vec<String> = report.errors().map(ToString::to_string).collect();
+        let errors: Vec<String> = report.errors().map(portable).collect();
         assert_eq!(
             errors,
             ["config.toml:1:16: error: cannot read the devices file \
