@@ -991,32 +991,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn devices_are_added_removed_and_replaced_and_other_adapters_are_not_touched() {
+    async fn devices_are_added_removed_and_replaced_and_other_devices_are_not_touched() {
         let start = format!(
-            "{}{}{}{}{}{}",
+            "{}{}{}{}{}{}{}",
             base(),
             adapter("home"),
             adapter("second"),
             device("lamp", "home", ""),
             device("porch", "home", ""),
+            device("shelf", "home", ""),
             device("plug", "second", "")
         );
         let node = Node::start("devices", &start).await;
         let lamp = node.device("lamp").await;
         let porch = node.device("porch").await;
+        let shelf = node.device("shelf").await;
         let plug = node.device("plug").await;
-        let (lamp_endpoint, porch_endpoint, plug_endpoint) =
-            (endpoint(&lamp), endpoint(&porch), endpoint(&plug));
+        let (lamp_endpoint, porch_endpoint, shelf_endpoint, plug_endpoint) = (
+            endpoint(&lamp),
+            endpoint(&porch),
+            endpoint(&shelf),
+            endpoint(&plug),
+        );
+        let shelf_before = node.trace(shelf_endpoint);
         let plug_before = node.trace(plug_endpoint);
 
         let report = node
             .reload(&format!(
-                "{}{}{}{}{}{}",
+                "{}{}{}{}{}{}{}",
                 base(),
                 adapter("home"),
                 adapter("second"),
                 device("lamp", "home", "name = \"Desk lamp\"\n"),
                 device("hall", "home", ""),
+                device("shelf", "home", ""),
                 device("plug", "second", "")
             ))
             .await;
@@ -1025,13 +1033,12 @@ mod tests {
         assert_eq!(report.devices_removed, strings(&["porch"]));
         assert_eq!(report.devices_replaced, strings(&["lamp"]));
         assert!(report.adapters_added.is_empty() && report.adapters_removed.is_empty());
-        // The MQTT adapter does not take device changes while it runs: it was restarted.
-        assert_eq!(report.adapters_restarted, strings(&["home"]));
+        // The MQTT adapter takes device changes while it runs: no instance was restarted.
+        assert!(report.adapters_restarted.is_empty(), "{report:?}");
         assert!(report.failed.is_empty() && report.restart_required.is_empty());
         assert_eq!(
             report.message,
-            "the configuration was reloaded: 1 adapter restarted, 1 device added, 1 device \
-             removed, 1 device replaced"
+            "the configuration was reloaded: 1 device added, 1 device removed, 1 device replaced"
         );
 
         // The added device is there, the removed one is gone with its endpoint number, and
@@ -1051,9 +1058,13 @@ mod tests {
             })
             .await;
         assert_eq!(endpoint(&replaced), lamp_endpoint);
-        assert_eq!(node.configured_devices(), ["hall", "lamp", "plug"]);
+        assert_eq!(node.configured_devices(), ["hall", "lamp", "plug", "shelf"]);
 
-        // The device of the adapter the reload did not touch: the same endpoint, no report.
+        // The unchanged device of the same adapter: the same endpoint, no report. Its adapter
+        // kept running and applied the change around it.
+        assert_eq!(node.trace(shelf_endpoint), shelf_before);
+        assert_eq!(endpoint(&node.device("shelf").await), shelf_endpoint);
+        // The device of the adapter the reload did not touch: the same.
         assert_eq!(node.trace(plug_endpoint), plug_before);
         assert_eq!(endpoint(&node.device("plug").await), plug_endpoint);
         assert_eq!(node.adapters(), ["home", "second"]);
@@ -1357,7 +1368,8 @@ mod tests {
         // The rest was applied.
         assert_eq!(report.adapters_added, strings(&["good"]));
         assert_eq!(report.devices_added, strings(&["fan", "socket"]));
-        assert_eq!(report.adapters_restarted, strings(&["second"]));
+        // The running adapter that got a device took it while it ran.
+        assert!(report.adapters_restarted.is_empty(), "{report:?}");
         node.device("fan").await;
         node.device("socket").await;
         assert_eq!(node.adapters(), ["home", "second", "good"]);
@@ -1407,7 +1419,8 @@ mod tests {
             .await;
         assert_eq!(report.outcome, Outcome::Applied, "{report:?}");
         assert_eq!(report.devices_replaced, strings(&["plug"]));
-        assert_eq!(report.adapters_restarted, strings(&["home", "second"]));
+        // Both adapters took their side of the move while they ran.
+        assert!(report.adapters_restarted.is_empty(), "{report:?}");
         node.device("plug").await;
         node.device("lamp").await;
         // Both adapters run; the one that took the device over did not give up on it.
