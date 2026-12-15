@@ -13,6 +13,13 @@
 //! after every commissioning or fabric event; and every context of an instance offers the device
 //! definitions the instance was added with ([`Supervisor::add_with_devices`]).
 //!
+//! The set of adapters can change while the supervisor runs, which is how a host applies a
+//! reloaded configuration: [`Supervisor::start_adapter`] adds and starts an instance,
+//! [`Supervisor::stop_adapter`] stops one and forgets its devices,
+//! [`Supervisor::restart_adapter`] starts one again from a new factory, and
+//! [`Supervisor::update_devices`] changes the devices of one. None of them touches another
+//! instance or its devices.
+//!
 //! This is the one library crate on the product side that spawns tasks; the contract itself
 //! stays runtime-neutral.
 
@@ -21,21 +28,21 @@ use std::boxed::Box;
 use std::future::Future;
 use std::pin::Pin;
 use std::string::{String, ToString};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use std::vec::Vec;
 
-use matter_rs_bridge::{Bridge, BridgeEvent, CommandEvent, DeviceCommand, Timer};
+use matter_rs_bridge::{Bridge, BridgeEvent, CommandEvent, DeviceCommand, DeviceKey, Timer};
 use matter_rs_engine::{BoxFuture, Status};
 use tokio::sync::{Notify, mpsc, watch};
-use tokio::task::{JoinError, JoinHandle, JoinSet};
+use tokio::task::{JoinError, JoinHandle};
 use tokio::time::{Instant, sleep, timeout};
 
 use crate::adapter::Adapter;
 use crate::context::{AdapterContext, Devices, Ownership, Placement, Push, RunState};
-use crate::definition::DeviceDefinition;
+use crate::definition::{DeviceChange, DeviceDefinition};
 use crate::error::Error;
 use crate::health::Health;
 use crate::id::AdapterId;
@@ -76,6 +83,21 @@ impl Default for SupervisorOptions {
 /// Builds a fresh instance of an adapter; called before every start.
 pub type Factory = Box<dyn Fn() -> Result<Box<dyn Adapter>, Error> + Send + Sync>;
 
+/// How [`Supervisor::update_devices`] brought a changed device list to an adapter instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DeviceUpdate {
+    /// The running adapter takes device changes
+    /// ([`DeviceRegistrar::watch_definitions`](crate::DeviceRegistrar::watch_definitions)) and
+    /// was handed the change: the devices the change does not name were not touched.
+    Live,
+    /// The adapter does not take device changes while it runs, or did not run: it was stopped
+    /// and starts again with the new list. Every device of the instance is unreachable until
+    /// the new run has added it again. Before the supervisor runs, nothing is restarted: the
+    /// first start uses the new list.
+    Restarted,
+}
+
 /// Runs adapters on a bridge; see the [module](self) documentation.
 ///
 /// Cloning gives another handle on the same supervisor, so that one task can
@@ -90,7 +112,14 @@ struct Inner {
     bridge: Arc<Bridge>,
     options: SupervisorOptions,
     ownership: Arc<Ownership>,
+    /// The adapter instances, in the order they were added.
     slots: Mutex<Vec<Arc<Slot>>>,
+    /// The number of the next slot. Numbers are never reused: the ownership table names an
+    /// adapter by its number.
+    next_slot: AtomicUsize,
+    /// Held while the set of adapters or the devices of one change at run time, so that two
+    /// such changes never interleave.
+    changing: tokio::sync::Mutex<()>,
     shutdown: watch::Sender<bool>,
     events_tx: mpsc::Sender<BridgeEvent>,
     events_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<BridgeEvent>>>,
@@ -103,9 +132,19 @@ struct Inner {
 struct Slot {
     index: usize,
     id: AdapterId,
-    factory: Factory,
-    definitions: Arc<[DeviceDefinition]>,
+    setup: Mutex<Setup>,
     state: Mutex<SlotState>,
+    /// Asks the supervising task of this slot to stop its adapter and end.
+    stop: watch::Sender<bool>,
+    /// The supervising task, while one exists.
+    task: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// What the next start of an adapter uses.
+#[derive(Clone)]
+struct Setup {
+    factory: Arc<dyn Fn() -> Result<Box<dyn Adapter>, Error> + Send + Sync>,
+    definitions: Arc<[DeviceDefinition]>,
 }
 
 enum SlotState {
@@ -128,6 +167,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Slot {
     fn set_state(&self, state: SlotState) {
         *lock(&self.state) = state;
+    }
+
+    fn setup(&self) -> Setup {
+        lock(&self.setup).clone()
     }
 
     fn running(&self) -> Option<Arc<RunState>> {
@@ -173,6 +216,8 @@ impl Supervisor {
                 options,
                 ownership: Ownership::new(),
                 slots: Mutex::new(Vec::new()),
+                next_slot: AtomicUsize::new(0),
+                changing: tokio::sync::Mutex::new(()),
                 shutdown,
                 events_tx,
                 events_rx: Arc::new(tokio::sync::Mutex::new(events_rx)),
@@ -212,7 +257,8 @@ impl Supervisor {
     /// # Errors
     ///
     /// [`Error::Config`] when an adapter with this id is added already; [`Error::Internal`]
-    /// when the supervisor runs already.
+    /// when the supervisor runs already ([`start_adapter`](Self::start_adapter) adds an
+    /// instance to a running supervisor).
     pub fn add_with_devices<F>(
         &self,
         id: AdapterId,
@@ -227,21 +273,147 @@ impl Supervisor {
                 "adapters are added before the supervisor runs",
             )));
         }
-        let mut slots = lock(&self.inner.slots);
-        if slots.iter().any(|slot| slot.id == id) {
-            return Err(Error::Config(std::format!(
-                "adapter {id} is configured twice"
-            )));
+        self.inner
+            .add_slot(id, definitions, Arc::new(factory))
+            .map(|_| ())
+    }
+
+    /// Adds an adapter instance while the supervisor runs, and starts it. Before
+    /// [`run`](Self::run) this is [`add_with_devices`](Self::add_with_devices).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Config`] when an adapter with this id is added already; [`Error::Internal`]
+    /// when the supervisor is shutting down.
+    pub async fn start_adapter<F>(
+        &self,
+        id: AdapterId,
+        definitions: Vec<DeviceDefinition>,
+        factory: F,
+    ) -> Result<(), Error>
+    where
+        F: Fn() -> Result<Box<dyn Adapter>, Error> + Send + Sync + 'static,
+    {
+        let inner = &self.inner;
+        let _changing = inner.changing.lock().await;
+        let slot = inner.add_slot(id, definitions, Arc::new(factory))?;
+        if !inner.running.load(Ordering::SeqCst) {
+            return Ok(());
         }
-        let index = slots.len();
-        slots.push(Arc::new(Slot {
-            index,
-            id,
-            factory: Box::new(factory),
+        let launched = inner.launch(&slot);
+        if launched.is_err() {
+            inner.drop_slot(&slot);
+        }
+        launched
+    }
+
+    /// Stops an adapter instance and takes it out of the supervisor: the adapter is asked to
+    /// stop and aborted after the stop timeout, then every device it owns is forgotten (its
+    /// endpoints are removed, its endpoint numbers released, its persisted values deleted). The
+    /// instance no longer shows in [`health`](Self::health). Other instances and their devices
+    /// are not touched.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Config`] when no adapter has this id. The first error of the bridge when a
+    /// device cannot be forgotten; the adapter is stopped and removed all the same, and the
+    /// other devices are forgotten.
+    pub async fn stop_adapter(&self, id: &AdapterId) -> Result<(), Error> {
+        let inner = &self.inner;
+        let _changing = inner.changing.lock().await;
+        let slot = inner.find(id)?;
+        inner.halt(&slot).await;
+        let keys = inner.ownership.keys_of(slot.index);
+        let forgotten = inner.forget(&slot, &keys).await;
+        inner.drop_slot(&slot);
+        log::info!("adapter {id} removed");
+        forgotten
+    }
+
+    /// Starts an adapter instance again from a new factory and with new device definitions:
+    /// the configuration of the instance changed. The running adapter is asked to stop and
+    /// aborted after the stop timeout, its devices are marked unreachable, the devices in
+    /// `removed` are forgotten, and a fresh adapter starts. A device that stays keeps its
+    /// endpoint numbers when the new run adds it again. Other instances and their devices are
+    /// not touched.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Config`] when no adapter has this id; [`Error::Internal`] when the supervisor
+    /// is shutting down. The first error of the bridge when a device cannot be forgotten; the
+    /// adapter is restarted all the same.
+    pub async fn restart_adapter<F>(
+        &self,
+        id: &AdapterId,
+        definitions: Vec<DeviceDefinition>,
+        removed: &[DeviceKey],
+        factory: F,
+    ) -> Result<(), Error>
+    where
+        F: Fn() -> Result<Box<dyn Adapter>, Error> + Send + Sync + 'static,
+    {
+        let inner = &self.inner;
+        let _changing = inner.changing.lock().await;
+        let slot = inner.find(id)?;
+        *lock(&slot.setup) = Setup {
+            factory: Arc::new(factory),
             definitions: Arc::from(definitions),
-            state: Mutex::new(SlotState::Idle),
-        }));
-        Ok(())
+        };
+        inner.restart(&slot, removed).await
+    }
+
+    /// Changes the devices of an adapter instance whose own configuration stays as it is.
+    /// `definitions` is the new list for the instance and `change` what differs from the list
+    /// the instance has.
+    ///
+    /// The devices in `change.removed` are forgotten. An adapter that takes device changes
+    /// while it runs
+    /// ([`DeviceRegistrar::watch_definitions`](crate::DeviceRegistrar::watch_definitions)) is
+    /// then handed the change, and its other devices are not touched
+    /// ([`DeviceUpdate::Live`]). Any other adapter is stopped and started again with the new
+    /// list ([`DeviceUpdate::Restarted`]). Other instances and their devices are not touched
+    /// either way.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Config`] when no adapter has this id; [`Error::Internal`] when the supervisor
+    /// is shutting down. The first error of the bridge when a device cannot be forgotten; the
+    /// change is applied all the same.
+    pub async fn update_devices(
+        &self,
+        id: &AdapterId,
+        definitions: Vec<DeviceDefinition>,
+        change: DeviceChange,
+    ) -> Result<DeviceUpdate, Error> {
+        let inner = &self.inner;
+        let _changing = inner.changing.lock().await;
+        let slot = inner.find(id)?;
+        let definitions: Arc<[DeviceDefinition]> = Arc::from(definitions);
+        // The list of the next start first: a run that begins from here on has it. Should the
+        // adapter fail and start again right now, the new run may see the change a second
+        // time; adding a device again replaces it, so that costs a report and nothing else.
+        lock(&slot.setup).definitions = Arc::clone(&definitions);
+        let removed = change.removed.clone();
+        let live = match slot.running() {
+            Some(run) => {
+                let forgotten = inner.forget(&slot, &removed).await;
+                match run.push_device_change(definitions, change) {
+                    Ok(()) => Some(forgotten),
+                    Err(_) => None,
+                }
+            }
+            None => None,
+        };
+        match live {
+            Some(forgotten) => {
+                log::info!("adapter {id} takes its changed devices while it runs");
+                forgotten.map(|()| DeviceUpdate::Live)
+            }
+            None => inner
+                .restart(&slot, &removed)
+                .await
+                .map(|()| DeviceUpdate::Restarted),
+        }
     }
 
     /// Sets the identity the node announces; every adapter context reports it through
@@ -302,9 +474,9 @@ impl Supervisor {
         inner.refresh_node_state().await;
         let _node_feed = AbortOnDrop(tokio::spawn(feed_node_state(Arc::clone(inner))));
         let slots: Vec<Arc<Slot>> = lock(&inner.slots).clone();
-        let mut adapters = JoinSet::new();
-        for slot in slots {
-            adapters.spawn(supervise(Arc::clone(inner), slot));
+        for slot in &slots {
+            // Refused only when shutdown was requested before the run began.
+            let _ = inner.launch(slot);
         }
         let mut pump = AbortOnDrop(tokio::spawn(pump(Arc::clone(inner))));
         let mut shutdown = inner.shutdown.subscribe();
@@ -314,13 +486,31 @@ impl Supervisor {
         };
         log::info!("supervisor stops the adapters");
         inner.shutdown.send_replace(true);
-        // Every supervising task stops or aborts its own adapter within the stop timeout; the
-        // margin covers the task itself.
+        // From here on no adapter is started any more. Every supervising task stops or aborts
+        // its own adapter within the stop timeout; the margin covers the task itself.
+        let mut tasks: Vec<Option<JoinHandle<()>>> = lock(&inner.slots)
+            .iter()
+            .map(|slot| {
+                slot.stop.send_replace(true);
+                lock(&slot.task).take()
+            })
+            .collect();
         let grace = inner.options.stop_timeout + Duration::from_secs(1);
-        let all_done = async { while adapters.join_next().await.is_some() {} };
+        let all_done = async {
+            for task in &mut tasks {
+                if let Some(handle) = task {
+                    let _ = handle.await;
+                    *task = None;
+                }
+            }
+        };
         if timeout(grace, all_done).await.is_err() {
-            adapters.abort_all();
-            while adapters.join_next().await.is_some() {}
+            for handle in tasks.iter().flatten() {
+                handle.abort();
+            }
+            for handle in tasks.into_iter().flatten() {
+                let _ = handle.await;
+            }
         }
         if bridge_stopped {
             return Ok(());
@@ -333,12 +523,135 @@ impl Supervisor {
 }
 
 impl Inner {
+    /// Adds a slot for an adapter instance.
+    fn add_slot(
+        &self,
+        id: AdapterId,
+        definitions: Vec<DeviceDefinition>,
+        factory: Arc<dyn Fn() -> Result<Box<dyn Adapter>, Error> + Send + Sync>,
+    ) -> Result<Arc<Slot>, Error> {
+        let mut slots = lock(&self.slots);
+        if slots.iter().any(|slot| slot.id == id) {
+            return Err(Error::Config(std::format!(
+                "adapter {id} is configured twice"
+            )));
+        }
+        let (stop, _) = watch::channel(false);
+        let slot = Arc::new(Slot {
+            index: self.next_slot.fetch_add(1, Ordering::SeqCst),
+            id,
+            setup: Mutex::new(Setup {
+                factory,
+                definitions: Arc::from(definitions),
+            }),
+            state: Mutex::new(SlotState::Idle),
+            stop,
+            task: Mutex::new(None),
+        });
+        slots.push(Arc::clone(&slot));
+        Ok(slot)
+    }
+
+    /// The slot of the adapter `id`.
+    fn find(&self, id: &AdapterId) -> Result<Arc<Slot>, Error> {
+        lock(&self.slots)
+            .iter()
+            .find(|slot| slot.id == *id)
+            .cloned()
+            .ok_or_else(|| Error::Config(std::format!("adapter {id} is not known")))
+    }
+
+    /// Takes a slot out of the list of adapters.
+    fn drop_slot(&self, slot: &Arc<Slot>) {
+        lock(&self.slots).retain(|other| !Arc::ptr_eq(other, slot));
+    }
+
+    /// Starts the supervising task of a slot that has none.
+    fn launch(self: &Arc<Self>, slot: &Arc<Slot>) -> Result<(), Error> {
+        // Under the lock of the slots, which the shutdown takes to stop every slot: a task
+        // started here is either refused or seen by the shutdown.
+        let _slots = lock(&self.slots);
+        if *self.shutdown.borrow() {
+            return Err(Error::Internal(String::from(
+                "the supervisor is shutting down",
+            )));
+        }
+        slot.stop.send_replace(false);
+        slot.set_state(SlotState::Idle);
+        let task = tokio::spawn(supervise(Arc::clone(self), Arc::clone(slot)));
+        *lock(&slot.task) = Some(task);
+        Ok(())
+    }
+
+    /// Stops the adapter of a slot and waits until its supervising task has ended. The task
+    /// stops or aborts the adapter within the stop timeout; the margin covers the task itself.
+    async fn halt(&self, slot: &Slot) {
+        slot.stop.send_replace(true);
+        let task = lock(&slot.task).take();
+        if let Some(mut task) = task {
+            let grace = self.options.stop_timeout + Duration::from_secs(1);
+            if timeout(grace, &mut task).await.is_err() {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+        slot.set_state(SlotState::Stopped);
+    }
+
+    /// Stops the adapter of a slot, forgets the devices in `removed` and starts the adapter
+    /// again from the slot's setup. Before the supervisor runs there is nothing to restart.
+    async fn restart(
+        self: &Arc<Self>,
+        slot: &Arc<Slot>,
+        removed: &[DeviceKey],
+    ) -> Result<(), Error> {
+        if !self.running.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.halt(slot).await;
+        self.set_unreachable(slot.index).await;
+        let forgotten = self.forget(slot, removed).await;
+        log::info!("adapter {} starts again with its new setup", slot.id);
+        self.launch(slot)?;
+        forgotten
+    }
+
+    /// Forgets those of `keys` the adapter of `slot` owns: the device leaves the bridge with
+    /// its endpoint numbers and persisted values, and the adapter's ownership ends. Every key
+    /// is tried; the first error is returned.
+    async fn forget(&self, slot: &Slot, keys: &[DeviceKey]) -> Result<(), Error> {
+        let mut first = Ok(());
+        for key in keys {
+            if self
+                .ownership
+                .owner_of(key)
+                .is_none_or(|owner| owner.slot != slot.index)
+            {
+                continue;
+            }
+            match self.bridge.forget_device(key).await {
+                Ok(()) => self.ownership.release(key, slot.index),
+                Err(error) => {
+                    log::warn!(
+                        "device {key} of adapter {} is not forgotten: {error}",
+                        slot.id
+                    );
+                    if first.is_ok() {
+                        first = Err(Error::from(error));
+                    }
+                }
+            }
+        }
+        first
+    }
+
     /// Hands a command to the adapter that owns the device, or answers it when it cannot.
     async fn route(&self, command: CommandEvent) {
         let owner = self.ownership.owner_of(&command.key);
         let run = owner.as_ref().and_then(|owner| {
             lock(&self.slots)
-                .get(owner.slot)
+                .iter()
+                .find(|slot| slot.index == owner.slot)
                 .and_then(|slot| slot.running())
         });
         let (command, status) = match run {
@@ -505,17 +818,19 @@ fn panic_message(payload: &Box<dyn Any + Send>) -> String {
     }
 }
 
-/// Runs, watches and restarts the adapter of one slot until shutdown.
+/// Runs, watches and restarts the adapter of one slot until the slot is asked to stop: at the
+/// shutdown of the supervisor, or when the adapter is stopped or restarted at run time.
 async fn supervise(inner: Arc<Inner>, slot: Arc<Slot>) {
     let options = &inner.options;
-    let mut shutdown = inner.shutdown.subscribe();
+    let mut shutdown = slot.stop.subscribe();
     let mut attempt: u32 = 0;
     loop {
         if *shutdown.borrow() {
             slot.set_state(SlotState::Stopped);
             return;
         }
-        let adapter = match (slot.factory)() {
+        let setup = slot.setup();
+        let adapter = match (setup.factory)() {
             Ok(adapter) => adapter,
             Err(Error::Config(reason)) => {
                 log::error!("adapter {} cannot be built: {reason}", slot.id);
@@ -543,7 +858,7 @@ async fn supervise(inner: Arc<Inner>, slot: Arc<Slot>) {
                     bridge: Arc::clone(&inner.bridge),
                     ownership: Arc::clone(&inner.ownership),
                     slot: slot.index,
-                    definitions: Arc::clone(&slot.definitions),
+                    definitions: setup.definitions,
                 },
             },
         );

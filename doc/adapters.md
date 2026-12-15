@@ -223,8 +223,56 @@ adapter kind understands. The service hands these tables to the instance as a li
 `DeviceSettings`, an opaque carrier the adapter reads back with its own type. `get::<T>()` gives
 `Option<&T>`; `require::<T>(&key)` turns a missing or wrongly typed value into
 `Error::Config` naming the device, so the supervisor marks the instance failed instead of
-restarting it. Every restart gets the same list. Definitions are only a description: the
-adapter still adds each device itself, so that it can report its initial values.
+restarting it. Every restart gets the same list, until the configuration is reloaded.
+Definitions are only a description: the adapter still adds each device itself, so that it can
+report its initial values.
+
+**Devices that change while the adapter runs.** The service can reload its configuration
+(`SIGHUP`, or the management API). When the devices of an instance differ afterwards and its own
+section does not, the supervisor has two ways to bring the new list to the adapter:
+
+- By default it stops the adapter and starts a fresh one with the new list. That needs nothing
+  from the adapter, but every device of the instance is unreachable until the new run has added
+  it again, and controllers see the endpoints go and come back.
+- An adapter that calls `ctx.devices().watch_definitions()` instead of `definitions()` says that
+  it applies changes itself. The call returns the current list and a stream; `next().await` on
+  the stream yields a `DeviceChange { added, changed, removed }` per reload, and `None` once the
+  host asked the adapter to stop. Devices the change does not name are not touched, which is the
+  point: no endpoint change, no report, no new subscription for them.
+
+What to do with a change: add every device in `added`; add every device in `changed` again with
+its new specification (`add` replaces a device of the same key and keeps its endpoint numbers);
+and drop what you keep for the keys in `removed` (subscriptions, timers). The supervisor has
+forgotten the removed devices already: their endpoints, numbers and persisted values are gone
+and they no longer belong to your instance, so a value you still report for one fails with
+`UnknownDevice`, which you ignore. A device of the change that you cannot serve is reported
+through your health, as at the start; keep serving the others.
+
+```rust
+use matter_rs_adapter_api::{AdapterContext, DeviceChange, Error};
+
+async fn serve(ctx: AdapterContext) -> Result<(), Error> {
+    let (definitions, mut changes) = ctx.devices().watch_definitions();
+    for definition in definitions.iter() {
+        // Add the device and whatever you need to follow it.
+        let _ = definition;
+    }
+    let mut shutdown = ctx.shutdown();
+    loop {
+        tokio::select! {
+            () = &mut shutdown => return Ok(()),
+            change = changes.next() => {
+                let Some(DeviceChange { added, changed, removed }) = change else {
+                    return Ok(());
+                };
+                // Stop following `removed`, add `added`, add `changed` again.
+                let _ = (added, changed, removed);
+            }
+        }
+    }
+}
+# fn main() {}
+```
 
 `ctx.node()` tells the adapter about the node it feeds: `identity()` and `state()`. The state is
 `Option<NodeState { commissioned, window_open, fabric_count }>`, `None` while the node is not
@@ -363,7 +411,16 @@ What the supervisor guarantees:
   `set_node_identity`, and the commissioning state, refreshed from the bridge when the run
   starts and after every commissioning or fabric event (`ctx.node()`, `supervisor.node()`).
 - **Device definitions** added with `add_with_devices(id, definitions, factory)` reach every
-  run of that instance unchanged (`ctx.devices().definitions()`).
+  run of that instance unchanged (`ctx.devices().definitions()`), until the host changes them.
+- **Changes while it runs**, for a host that reloads its configuration. `start_adapter(id,
+  definitions, factory)` adds an instance and starts it; `stop_adapter(id)` stops one (stop
+  timeout, then abort) and forgets its devices; `restart_adapter(id, definitions, removed,
+  factory)` stops one, forgets the devices in `removed` and starts it from the new factory;
+  `update_devices(id, definitions, change)` changes the devices of an instance whose own
+  configuration stays, live (`DeviceUpdate::Live`) for an adapter that watches its definitions
+  and by a restart (`DeviceUpdate::Restarted`) for any other. None of the four touches another
+  instance or its devices, a failure of one is the error of that call alone, and they do not
+  interleave: a second call waits for the first.
 - **Orderly shutdown**: `shutdown()` signals every adapter, waits up to the stop timeout, aborts
   what is left, then stops the bridge; `run()` returns afterwards.
 

@@ -28,7 +28,7 @@ use crate::id::AdapterId;
 use crate::sync::Lock;
 
 #[cfg(feature = "role-bridge")]
-pub use self::bridge::{CommandStream, DeviceRegistrar};
+pub use self::bridge::{CommandStream, DeviceChanges, DeviceRegistrar};
 #[cfg(all(feature = "std", feature = "role-bridge"))]
 pub(crate) use self::bridge::{Devices, Ownership, Placement, Push};
 
@@ -144,6 +144,8 @@ pub(crate) struct RunState {
     shutdown: Lock<Signal>,
     #[cfg(feature = "role-bridge")]
     commands: Lock<bridge::CommandQueue>,
+    #[cfg(feature = "role-bridge")]
+    definitions: Lock<bridge::DefinitionFeed>,
 }
 
 struct Signal {
@@ -164,6 +166,8 @@ impl RunState {
             }),
             #[cfg(feature = "role-bridge")]
             commands: Lock::new(bridge::CommandQueue::new(command_capacity)),
+            #[cfg(feature = "role-bridge")]
+            definitions: Lock::new(bridge::DefinitionFeed::new()),
         })
     }
 
@@ -173,7 +177,7 @@ impl RunState {
     }
 
     /// Asks the adapter to stop: resolves every [`Shutdown`] future and closes the command
-    /// queue, so that the command stream ends once it is drained.
+    /// queue and the stream of device changes, so that both end once they are drained.
     pub(crate) fn request_shutdown(&self) {
         let wakers = self.shutdown.with(|signal| {
             signal.requested = true;
@@ -183,7 +187,10 @@ impl RunState {
             waker.wake();
         }
         #[cfg(feature = "role-bridge")]
-        self.commands.with(bridge::CommandQueue::close);
+        {
+            self.commands.with(bridge::CommandQueue::close);
+            self.close_device_changes();
+        }
     }
 
     /// Whether shutdown was requested.
@@ -216,14 +223,14 @@ mod bridge {
     };
 
     use super::{AdapterContext, Inner, RunState};
-    use crate::definition::DeviceDefinition;
+    use crate::definition::{DeviceChange, DeviceDefinition};
     use crate::error::Error;
     use crate::id::AdapterId;
     use crate::node::{NodeCell, NodeInfo};
     use crate::sync::Lock;
 
     /// What the adapter needs to work with devices: the bridge, the shared ownership table, its
-    /// own slot in it and the devices the configuration defines for it.
+    /// own slot in it and the devices the configuration defines for it when the run starts.
     pub(crate) struct Devices {
         pub(crate) bridge: Arc<Bridge>,
         pub(crate) ownership: Arc<Ownership>,
@@ -241,6 +248,9 @@ mod bridge {
     impl AdapterContext {
         /// A context for a run of the adapter in `placement`.
         pub(crate) fn new(id: AdapterId, run: Arc<RunState>, placement: Placement) -> Self {
+            run.definitions.with(|feed| {
+                feed.current = Arc::clone(&placement.devices.definitions);
+            });
             Self {
                 inner: Arc::new(Inner {
                     id,
@@ -263,6 +273,7 @@ mod bridge {
             DeviceRegistrar {
                 id: self.inner.id.clone(),
                 devices: Arc::clone(&self.inner.devices),
+                run: Arc::clone(&self.inner.run),
             }
         }
 
@@ -289,6 +300,7 @@ mod bridge {
     pub struct DeviceRegistrar {
         id: AdapterId,
         devices: Arc<Devices>,
+        run: Arc<RunState>,
     }
 
     impl fmt::Debug for DeviceRegistrar {
@@ -382,11 +394,50 @@ mod bridge {
         }
 
         /// The devices the configuration defines for this adapter instance, in the order of
-        /// the configuration. Every run of the instance gets the same list; the adapter decides
-        /// which of them it adds. Cloning the returned list is cheap.
+        /// the configuration; the adapter decides which of them it adds. A run that started
+        /// gets the list of its start; it only changes for a run that takes device changes
+        /// while it runs ([`watch_definitions`](Self::watch_definitions)). Cloning the returned
+        /// list is cheap.
         #[must_use]
         pub fn definitions(&self) -> Arc<[DeviceDefinition]> {
-            Arc::clone(&self.devices.definitions)
+            self.run.definitions.with(|feed| Arc::clone(&feed.current))
+        }
+
+        /// The device definitions, and from now on every change of them while the adapter
+        /// runs: the adapter says with this call that it applies a changed device list
+        /// itself, without a restart.
+        ///
+        /// When the host reloads its configuration and the devices of this instance differ,
+        /// a run that called this gets a [`DeviceChange`] on the returned stream; the devices
+        /// the change does not name stay as they are. A run that never called it is stopped
+        /// and started again with the new list instead, which takes every device of the
+        /// instance off the node for a moment. The list and the stream are taken in one step:
+        /// no change is lost between them and none is delivered twice.
+        ///
+        /// What the adapter does with a change:
+        ///
+        /// - `added`: add the device ([`add`](Self::add)) and serve it.
+        /// - `changed`: the definition of a device it serves differs. [`add`](Self::add) with
+        ///   the new specification replaces the device and keeps its endpoint numbers.
+        /// - `removed`: the host has forgotten these devices already (their endpoints, numbers
+        ///   and persisted values are gone, and so is this adapter's ownership); the adapter
+        ///   drops what it keeps for them. A value it still reports for one in the meantime
+        ///   fails with `UnknownDevice`, which it ignores.
+        ///
+        /// A device the adapter cannot apply is its own failure, as at the start: it reports
+        /// it through its health and keeps serving the others.
+        #[must_use]
+        pub fn watch_definitions(&self) -> (Arc<[DeviceDefinition]>, DeviceChanges) {
+            let current = self.run.definitions.with(|feed| {
+                feed.watched = true;
+                Arc::clone(&feed.current)
+            });
+            (
+                current,
+                DeviceChanges {
+                    run: Arc::clone(&self.run),
+                },
+            )
         }
 
         /// Claims `key` for this adapter; `Ok(true)` when it was unowned before.
@@ -448,6 +499,102 @@ mod bridge {
                 })
             })
             .await
+        }
+    }
+
+    /// The changes of the device definitions of one adapter instance while it runs; see
+    /// [`DeviceRegistrar::watch_definitions`].
+    pub struct DeviceChanges {
+        run: Arc<RunState>,
+    }
+
+    impl fmt::Debug for DeviceChanges {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("DeviceChanges")
+                .field(
+                    "queued",
+                    &self.run.definitions.with(|feed| feed.changes.len()),
+                )
+                .finish()
+        }
+    }
+
+    impl DeviceChanges {
+        /// Waits for the next change of the instance's device definitions.
+        ///
+        /// `None` once the host has asked the adapter to stop and the queue is drained; the
+        /// stream then stays ended.
+        pub async fn next(&mut self) -> Option<DeviceChange> {
+            core::future::poll_fn(|cx| {
+                self.run.definitions.with(|feed| {
+                    if let Some(change) = feed.changes.pop_front() {
+                        return Poll::Ready(Some(change));
+                    }
+                    if feed.closed {
+                        return Poll::Ready(None);
+                    }
+                    feed.waker = Some(cx.waker().clone());
+                    Poll::Pending
+                })
+            })
+            .await
+        }
+    }
+
+    /// The device definitions of one run and the changes the run has not taken yet.
+    pub(crate) struct DefinitionFeed {
+        current: Arc<[DeviceDefinition]>,
+        /// Whether the adapter asked for changes; without that the host restarts it instead.
+        watched: bool,
+        changes: VecDeque<DeviceChange>,
+        closed: bool,
+        waker: Option<Waker>,
+    }
+
+    impl DefinitionFeed {
+        pub(crate) fn new() -> Self {
+            Self {
+                current: Arc::from(Vec::new()),
+                watched: false,
+                changes: VecDeque::new(),
+                closed: false,
+                waker: None,
+            }
+        }
+    }
+
+    impl RunState {
+        /// Hands a change of the device definitions to the adapter of this run, with the list
+        /// the change leads to. The change comes back when the adapter does not take changes
+        /// (it never asked for them, or the run was asked to stop).
+        pub(crate) fn push_device_change(
+            &self,
+            definitions: Arc<[DeviceDefinition]>,
+            change: DeviceChange,
+        ) -> Result<(), DeviceChange> {
+            let waker = self.definitions.with(|feed| {
+                if !feed.watched || feed.closed {
+                    return Err(change);
+                }
+                feed.current = definitions;
+                feed.changes.push_back(change);
+                Ok(feed.waker.take())
+            })?;
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+            Ok(())
+        }
+
+        /// Ends the stream of device changes once it is drained.
+        pub(crate) fn close_device_changes(&self) {
+            let waker = self.definitions.with(|feed| {
+                feed.closed = true;
+                feed.waker.take()
+            });
+            if let Some(waker) = waker {
+                waker.wake();
+            }
         }
     }
 

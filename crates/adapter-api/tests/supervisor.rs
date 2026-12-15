@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use matter_rs_adapter_api::testing::MockControl;
 use matter_rs_adapter_api::{
-    Adapter, AdapterContext, AdapterFactory, AdapterId, BoxFuture, DeviceDefinition,
-    DeviceSettings, Error, Health, NodeIdentity as MatterIdentity, NodeState, PartDefinition,
-    Supervisor, SupervisorOptions, TokioTimer,
+    Adapter, AdapterContext, AdapterFactory, AdapterId, BoxFuture, DeviceChange, DeviceDefinition,
+    DeviceSettings, DeviceUpdate, Error, Health, NodeIdentity as MatterIdentity, NodeState,
+    PartDefinition, Supervisor, SupervisorOptions, TokioTimer,
 };
 use matter_rs_bridge::{
     Attribute, Bridge, BridgeEvent, DeviceCommand, DeviceHandle, DeviceKey, DeviceKind, DeviceSpec,
@@ -1140,6 +1140,447 @@ async fn restart_of_one_adapter_leaves_the_devices_of_another_alone() {
         Status::Success
     );
     assert_eq!(harness.health(1), Health::Starting);
+
+    harness.shutdown().await.expect("orderly shutdown");
+}
+
+/// The instances the supervisor reports, in order.
+fn instances(supervisor: &Supervisor) -> Vec<String> {
+    supervisor
+        .health()
+        .into_iter()
+        .map(|(id, _)| id.instance)
+        .collect()
+}
+
+fn lamp_settings(topic: &str) -> DeviceSettings {
+    DeviceSettings::new(LampSettings {
+        topic: topic.into(),
+    })
+}
+
+fn keys(definitions: &[DeviceDefinition]) -> Vec<&str> {
+    definitions.iter().map(|d| d.key.as_str()).collect()
+}
+
+/// An adapter added while the supervisor runs starts at once and is an adapter like any other.
+#[tokio::test(start_paused = true)]
+async fn adapter_started_at_run_time_runs_and_serves_its_device() {
+    let (first, late) = (MockControl::new(), MockControl::new());
+    let harness = Harness::start(SupervisorOptions::default(), &[("first", &first)]).await;
+    first.wait_until_running().await;
+    let lamp = add_light(&first, "lamp").await;
+    let before = endpoint_trace(&harness.fake, lamp.endpoints().unwrap()[0].endpoint);
+
+    harness
+        .supervisor
+        .start_adapter(
+            id("late"),
+            vec![definition("plug", lamp_settings("z/plug"))],
+            late.factory(),
+        )
+        .await
+        .expect("the adapter is added");
+    late.wait_until_running().await;
+    assert_eq!(instances(&harness.supervisor), ["first", "late"]);
+    assert_eq!(
+        keys(&late.context().unwrap().devices().definitions()),
+        ["plug"]
+    );
+    let plug = add_light(&late, "plug").await;
+    let endpoint = plug.endpoints().unwrap()[0].endpoint.raw();
+    assert_eq!(harness.invoke(endpoint, ON_OFF, ON).await, Status::Success);
+    let command = late.next_command().await.expect("the command is routed");
+    assert_eq!(command.key, key("plug"));
+    late.report(Health::Healthy);
+    harness.wait_health(1, |h| *h == Health::Healthy).await;
+    // The adapter that ran already saw nothing of it.
+    assert_eq!(
+        endpoint_trace(&harness.fake, lamp.endpoints().unwrap()[0].endpoint),
+        before
+    );
+    assert_eq!(first.status().runs, 1);
+
+    // An id is still unique.
+    assert_eq!(
+        harness
+            .supervisor
+            .start_adapter(id("late"), Vec::new(), late.factory())
+            .await,
+        Err(Error::Config(
+            "adapter mock/late is configured twice".into()
+        ))
+    );
+
+    // The shutdown stops it with the others, and nothing starts afterwards.
+    let supervisor = harness.supervisor.clone();
+    harness.shutdown().await.expect("orderly shutdown");
+    assert_eq!(late.status().shutdowns, 1);
+    assert_eq!(supervisor.health()[1].1, Health::Stopped);
+    let after = MockControl::new();
+    assert_eq!(
+        supervisor
+            .start_adapter(id("after"), Vec::new(), after.factory())
+            .await,
+        Err(Error::Internal("the supervisor is shutting down".into()))
+    );
+    assert_eq!(instances(&supervisor), ["first", "late"]);
+    assert_eq!(after.status().runs, 0);
+}
+
+/// Before the supervisor runs, `start_adapter` only adds: the run starts the adapter.
+#[tokio::test(start_paused = true)]
+async fn adapter_started_before_the_run_starts_with_it() {
+    let mock = MockControl::new();
+    let fake = FakeEngine::new();
+    let supervisor = Supervisor::new(start_bridge(&fake).await, SupervisorOptions::default());
+    supervisor
+        .start_adapter(id("early"), Vec::new(), mock.factory())
+        .await
+        .unwrap();
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(mock.status().runs, 0);
+    let task = tokio::spawn({
+        let supervisor = supervisor.clone();
+        async move { supervisor.run().await }
+    });
+    mock.wait_until_running().await;
+    supervisor.shutdown();
+    task.await.unwrap().expect("orderly shutdown");
+}
+
+/// A stopped adapter leaves with its devices; the other adapter and its device stay as they
+/// are.
+#[tokio::test(start_paused = true)]
+async fn stopped_adapter_is_removed_with_its_devices_and_others_stay() {
+    let (leaving, staying) = (MockControl::new(), MockControl::new());
+    let harness = Harness::start(
+        SupervisorOptions::default(),
+        &[("leaving", &leaving), ("staying", &staying)],
+    )
+    .await;
+    leaving.wait_until_running().await;
+    staying.wait_until_running().await;
+    let lamp = add_light(&leaving, "lamp").await;
+    let plug = add_light(&staying, "plug").await;
+    let lamp_endpoint = lamp.endpoints().unwrap()[0].endpoint;
+    let plug_endpoint = plug.endpoints().unwrap()[0].endpoint;
+    let before = endpoint_trace(&harness.fake, plug_endpoint);
+
+    harness
+        .supervisor
+        .stop_adapter(&id("leaving"))
+        .await
+        .expect("the adapter stops");
+    assert_eq!(leaving.status().shutdowns, 1);
+    assert!(!leaving.status().is_running());
+    assert_eq!(instances(&harness.supervisor), ["staying"]);
+    // The device is gone for good: its endpoint, its number and its ownership.
+    let bridge = harness.supervisor.bridge();
+    assert!(bridge.device(&key("lamp")).is_none());
+    assert!(!bridge.reserved_endpoints().contains(&lamp_endpoint));
+    assert!(
+        harness
+            .fake
+            .endpoints()
+            .iter()
+            .all(|endpoint| endpoint.id != lamp_endpoint)
+    );
+    add_light(&staying, "lamp").await;
+
+    assert_eq!(endpoint_trace(&harness.fake, plug_endpoint), before);
+    assert_eq!(staying.status().runs, 1);
+    // Commands are still routed by ownership, although the adapters moved up in the list.
+    assert_eq!(
+        harness.invoke(plug_endpoint.raw(), ON_OFF, ON).await,
+        Status::Success
+    );
+    assert_eq!(staying.next_command().await.unwrap().key, key("plug"));
+
+    assert_eq!(
+        harness.supervisor.stop_adapter(&id("leaving")).await,
+        Err(Error::Config("adapter mock/leaving is not known".into()))
+    );
+    harness.shutdown().await.expect("orderly shutdown");
+}
+
+/// An adapter that ignores the request to stop is aborted after the stop timeout; the other
+/// adapter is not held up longer than that and keeps its device.
+#[tokio::test(start_paused = true)]
+async fn hanging_adapter_is_aborted_when_it_is_stopped_at_run_time() {
+    let (hanging, steady) = (MockControl::new(), MockControl::new());
+    let harness = Harness::start(
+        SupervisorOptions::default(),
+        &[("hanging", &hanging), ("steady", &steady)],
+    )
+    .await;
+    hanging.wait_until_running().await;
+    steady.wait_until_running().await;
+    add_light(&hanging, "lamp").await;
+    let plug = add_light(&steady, "plug").await;
+    hanging.hang();
+    sleep(Duration::from_millis(10)).await;
+
+    let started = Instant::now();
+    harness
+        .supervisor
+        .stop_adapter(&id("hanging"))
+        .await
+        .expect("the adapter is removed");
+    assert!(
+        started.elapsed() <= Duration::from_secs(11),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(hanging.status().ended, 1);
+    assert_eq!(hanging.status().shutdowns, 0);
+    assert!(harness.supervisor.bridge().device(&key("lamp")).is_none());
+    assert!(plug.is_reachable());
+    assert_eq!(steady.status().runs, 1);
+
+    harness.shutdown().await.expect("orderly shutdown");
+}
+
+/// A restart with a new factory: the old instance stops, the removed device is forgotten, the
+/// new instance gets the new definitions and its remaining device keeps its numbers.
+#[tokio::test(start_paused = true)]
+async fn restarted_adapter_gets_the_new_factory_and_definitions() {
+    let (old, new, other) = (MockControl::new(), MockControl::new(), MockControl::new());
+    let fake = FakeEngine::new();
+    let supervisor = Supervisor::new(start_bridge(&fake).await, SupervisorOptions::default());
+    supervisor
+        .add_with_devices(id("lights"), lamp_definitions(), old.factory())
+        .unwrap();
+    supervisor.add(id("other"), other.factory()).unwrap();
+    let task = tokio::spawn({
+        let supervisor = supervisor.clone();
+        async move { supervisor.run().await }
+    });
+    old.wait_until_running().await;
+    other.wait_until_running().await;
+    let lamp = add_light(&old, "lamp").await;
+    let porch = add_light(&old, "porch").await;
+    let plug = add_light(&other, "plug").await;
+    let lamp_numbers = lamp.endpoints().unwrap();
+    let porch_endpoint = porch.endpoints().unwrap()[0].endpoint;
+    let plug_endpoint = plug.endpoints().unwrap()[0].endpoint;
+    let before = endpoint_trace(&fake, plug_endpoint);
+
+    supervisor
+        .restart_adapter(
+            &id("lights"),
+            vec![definition("lamp", lamp_settings("z/lamp"))],
+            &[key("porch")],
+            new.factory(),
+        )
+        .await
+        .expect("the adapter restarts");
+    assert_eq!(old.status().shutdowns, 1);
+    assert!(!old.status().is_running());
+    new.wait_until_running().await;
+    assert_eq!(instances(&supervisor), ["lights", "other"]);
+    let definitions = new.context().unwrap().devices().definitions();
+    assert_eq!(keys(&definitions), ["lamp"]);
+    assert_eq!(
+        definitions[0].settings.get::<LampSettings>().unwrap().topic,
+        "z/lamp"
+    );
+
+    // The removed device is forgotten; the one that stays waits, unreachable, for the new run.
+    assert!(supervisor.bridge().device(&key("porch")).is_none());
+    assert!(
+        !supervisor
+            .bridge()
+            .reserved_endpoints()
+            .contains(&porch_endpoint)
+    );
+    assert!(!lamp.is_reachable());
+    let again = add_light(&new, "lamp").await;
+    assert_eq!(again.endpoints().unwrap(), lamp_numbers);
+    assert!(again.is_reachable());
+
+    assert_eq!(endpoint_trace(&fake, plug_endpoint), before);
+    assert_eq!(other.status().runs, 1);
+
+    assert_eq!(
+        supervisor
+            .restart_adapter(&id("nobody"), Vec::new(), &[], new.factory())
+            .await,
+        Err(Error::Config("adapter mock/nobody is not known".into()))
+    );
+    supervisor.shutdown();
+    task.await.unwrap().expect("orderly shutdown");
+}
+
+/// An adapter that watches its definitions is handed a change while it runs: no restart, and
+/// the device the change does not name is not touched.
+#[tokio::test(start_paused = true)]
+async fn device_change_reaches_a_watching_adapter_without_a_restart() {
+    let mock = MockControl::new();
+    mock.watch_definitions();
+    let harness = start_with_definitions(&mock, lamp_definitions()).await;
+    mock.wait_until_running().await;
+    let lamp = add_light(&mock, "lamp").await;
+    let porch = add_light(&mock, "porch").await;
+    let lamp_endpoint = lamp.endpoints().unwrap()[0].endpoint;
+    let porch_endpoint = porch.endpoints().unwrap()[0].endpoint;
+    let before = endpoint_trace(&harness.fake, lamp_endpoint);
+
+    let new_list = vec![
+        definition("lamp", lamp_settings("hue/lamp")),
+        definition("hall", lamp_settings("hue/hall")),
+    ];
+    let change = DeviceChange {
+        added: vec![definition("hall", lamp_settings("hue/hall"))],
+        changed: Vec::new(),
+        removed: vec![key("porch")],
+    };
+    assert!(!change.is_empty());
+    let update = harness
+        .supervisor
+        .update_devices(&id("lights"), new_list, change)
+        .await
+        .expect("the change is applied");
+    assert_eq!(update, DeviceUpdate::Live);
+
+    let received = timeout(Duration::from_secs(60), mock.next_device_change())
+        .await
+        .expect("the change reaches the adapter")
+        .expect("a change");
+    assert_eq!(keys(&received.added), ["hall"]);
+    assert!(received.changed.is_empty());
+    assert_eq!(received.removed, vec![key("porch")]);
+    assert_eq!(
+        keys(&mock.context().unwrap().devices().definitions()),
+        ["lamp", "hall"]
+    );
+    // The removed device was forgotten by the supervisor; the adapter can add the new one.
+    assert!(harness.supervisor.bridge().device(&key("porch")).is_none());
+    assert!(
+        !harness
+            .supervisor
+            .bridge()
+            .reserved_endpoints()
+            .contains(&porch_endpoint)
+    );
+    assert!(mock.context().unwrap().devices().keys() == vec![key("lamp")]);
+    add_light(&mock, "hall").await;
+
+    assert_eq!(mock.status().runs, 1);
+    assert_eq!(mock.status().ended, 0);
+    assert_eq!(endpoint_trace(&harness.fake, lamp_endpoint), before);
+    assert!(lamp.is_reachable());
+
+    // A run that starts later begins with the new list.
+    mock.fail(Error::Connection("lost".into()));
+    mock.wait_for_runs(2).await;
+    assert_eq!(
+        keys(&mock.context().unwrap().devices().definitions()),
+        ["lamp", "hall"]
+    );
+
+    harness.shutdown().await.expect("orderly shutdown");
+}
+
+/// An adapter that does not watch its definitions is restarted with the new list. Its own
+/// devices leave the node for a moment; the devices of another adapter are not touched.
+#[tokio::test(start_paused = true)]
+async fn device_change_restarts_an_adapter_that_does_not_watch() {
+    let (mock, other) = (MockControl::new(), MockControl::new());
+    let fake = FakeEngine::new();
+    let supervisor = Supervisor::new(start_bridge(&fake).await, SupervisorOptions::default());
+    supervisor
+        .add_with_devices(id("lights"), lamp_definitions(), mock.factory())
+        .unwrap();
+    supervisor.add(id("other"), other.factory()).unwrap();
+
+    // Before the run there is nothing to restart: the first start uses the new list.
+    let update = supervisor
+        .update_devices(&id("lights"), lamp_definitions(), DeviceChange::default())
+        .await
+        .unwrap();
+    assert_eq!(update, DeviceUpdate::Restarted);
+    assert_eq!(mock.status().runs, 0);
+
+    let task = tokio::spawn({
+        let supervisor = supervisor.clone();
+        async move { supervisor.run().await }
+    });
+    mock.wait_until_running().await;
+    other.wait_until_running().await;
+    let lamp = add_light(&mock, "lamp").await;
+    add_light(&mock, "porch").await;
+    let plug = add_light(&other, "plug").await;
+    let lamp_numbers = lamp.endpoints().unwrap();
+    let plug_endpoint = plug.endpoints().unwrap()[0].endpoint;
+    let before = endpoint_trace(&fake, plug_endpoint);
+
+    let update = supervisor
+        .update_devices(
+            &id("lights"),
+            vec![definition("lamp", lamp_settings("hue/lamp"))],
+            DeviceChange {
+                removed: vec![key("porch")],
+                ..DeviceChange::default()
+            },
+        )
+        .await
+        .expect("the change is applied");
+    assert_eq!(update, DeviceUpdate::Restarted);
+    mock.wait_for_runs(2).await;
+    assert_eq!(mock.status().shutdowns, 1);
+    assert_eq!(
+        keys(&mock.context().unwrap().devices().definitions()),
+        ["lamp"]
+    );
+    assert!(supervisor.bridge().device(&key("porch")).is_none());
+    assert!(!lamp.is_reachable());
+    let again = add_light(&mock, "lamp").await;
+    assert_eq!(again.endpoints().unwrap(), lamp_numbers);
+
+    assert_eq!(endpoint_trace(&fake, plug_endpoint), before);
+    assert_eq!(other.status().runs, 1);
+
+    assert_eq!(
+        supervisor
+            .update_devices(&id("nobody"), Vec::new(), DeviceChange::default())
+            .await,
+        Err(Error::Config("adapter mock/nobody is not known".into()))
+    );
+    supervisor.shutdown();
+    task.await.unwrap().expect("orderly shutdown");
+}
+
+/// An adapter that gave up on its configuration gets a fresh start when its devices change.
+#[tokio::test(start_paused = true)]
+async fn device_change_starts_a_failed_adapter_again() {
+    let mock = MockControl::new();
+    mock.require_settings::<LampSettings>();
+    let harness = start_with_definitions(
+        &mock,
+        vec![definition("lamp", DeviceSettings::new(String::from("x")))],
+    )
+    .await;
+    harness
+        .wait_health(0, |h| matches!(h, Health::Failed(_)))
+        .await;
+
+    let update = harness
+        .supervisor
+        .update_devices(
+            &id("lights"),
+            vec![definition("lamp", lamp_settings("hue/lamp"))],
+            DeviceChange {
+                changed: vec![definition("lamp", lamp_settings("hue/lamp"))],
+                ..DeviceChange::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(update, DeviceUpdate::Restarted);
+    mock.wait_for(|status| status.runs == 2 && status.is_running())
+        .await;
+    assert_eq!(harness.health(0), Health::Starting);
 
     harness.shutdown().await.expect("orderly shutdown");
 }

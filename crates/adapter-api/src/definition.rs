@@ -30,6 +30,30 @@ pub struct DeviceDefinition {
     pub settings: DeviceSettings,
 }
 
+/// What changed in the device definitions of one adapter instance while it runs: the host
+/// reloaded its configuration. Devices the change does not name are as they were.
+///
+/// The host passes it to [`Supervisor::update_devices`](crate::Supervisor::update_devices); an
+/// adapter that takes changes while it runs gets it from
+/// [`DeviceRegistrar::watch_definitions`](crate::DeviceRegistrar::watch_definitions).
+#[derive(Debug, Clone, Default)]
+pub struct DeviceChange {
+    /// Devices that are new for the instance.
+    pub added: Vec<DeviceDefinition>,
+    /// Devices of the instance whose definition differs: label, parts or settings.
+    pub changed: Vec<DeviceDefinition>,
+    /// Devices that are no longer defined for the instance.
+    pub removed: Vec<DeviceKey>,
+}
+
+impl DeviceChange {
+    /// Whether the change names no device.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.changed.is_empty() && self.removed.is_empty()
+    }
+}
+
 /// One part of a defined device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartDefinition {
