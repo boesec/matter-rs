@@ -515,3 +515,92 @@ async fn logs_never_contain_the_password() {
         );
     }
 }
+
+/// A device the engine refuses (here: it needs more endpoints than are left) among good ones.
+fn lamp_thermometer_and_a_big_device() -> Vec<matter_rs_adapter_mqtt::DeviceDefinition> {
+    let mut devices = two_devices();
+    let mut big = device("big", DeviceKind::DimmableLight, "source = \"hue/big\"\n");
+    for _ in 0..8 {
+        big.parts.push(big.parts[0].clone());
+    }
+    devices.insert(1, big);
+    devices
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_refused_device_does_not_stop_the_others() {
+    let capture = support::LogCapture::install();
+    let port = start_broker();
+    let source = TestClient::connect(port, "hue").await;
+    source.publish("hue/connected", "2", true).await;
+    let fake =
+        matter_rs_engine::testing::FakeEngine::with_capabilities(matter_rs_engine::Capabilities {
+            max_endpoints: Some(6),
+            ..matter_rs_engine::Capabilities::unbounded()
+        });
+    let harness =
+        Harness::start_on(fake, config(port, ""), lamp_thermometer_and_a_big_device()).await;
+
+    // The adapter runs and says that a device is missing; it does not fail.
+    harness
+        .wait_for(|| matches!(harness.health(), Health::Degraded(_)))
+        .await;
+    let health = harness.health();
+    assert!(
+        matches!(&health, Health::Degraded(text) if text.contains("big")),
+        "{health}"
+    );
+    // The devices before and after the refused one are bridged and follow their sources.
+    source.publish("hue/status/lamp/on_off", "true", true).await;
+    source
+        .publish("hue/status/thermometer/temperature", "21.5", true)
+        .await;
+    harness
+        .wait_value(LAMP, ON_OFF, MEASURED, &Value::Bool(true))
+        .await;
+    let temperature = || {
+        (2..=20).find_map(|endpoint| {
+            harness
+                .fake
+                .read(EndpointId::new(endpoint), TEMPERATURE, MEASURED)
+                .filter(|value| *value == Value::I16(2150))
+        })
+    };
+    harness.wait_for(|| temperature().is_some()).await;
+    assert!(temperature().is_some(), "the thermometer is not bridged");
+    let lines = capture.lines();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("big") && line.contains("not added")),
+        "{lines:#?}"
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn all_devices_refused_fails_the_adapter() {
+    let port = start_broker();
+    let fake =
+        matter_rs_engine::testing::FakeEngine::with_capabilities(matter_rs_engine::Capabilities {
+            max_endpoints: Some(6),
+            ..matter_rs_engine::Capabilities::unbounded()
+        });
+    let mut devices = lamp_thermometer_and_a_big_device();
+    devices.retain(|device| device.key.as_str() == "big");
+    let harness = Harness::start_on(fake, config(port, ""), devices).await;
+    harness
+        .wait_for(|| {
+            matches!(
+                harness.health(),
+                Health::Failed(_) | Health::Restarting { .. }
+            )
+        })
+        .await;
+    let health = harness.health();
+    assert!(
+        matches!(&health, Health::Failed(text) if text.contains("big")),
+        "{health}"
+    );
+    harness.shutdown().await;
+}
