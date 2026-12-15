@@ -123,6 +123,7 @@ impl ManagementSource for ServiceSource {
                     .into_iter()
                     .map(|(id, health)| AdapterStatus { id, health })
                     .collect(),
+                reload: None,
             }
         })
     }

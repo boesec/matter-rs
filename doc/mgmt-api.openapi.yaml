@@ -261,6 +261,63 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "413":
           $ref: "#/components/responses/BodyTooLarge"
+  /api/v1/config/reload:
+    post:
+      operationId: reloadConfig
+      summary: Read the configuration file again and apply what a running service can apply.
+      description: |
+        Loads the configuration file with its devices file and checks it as a whole before
+        anything changes. Adapters and devices that were added, removed or changed are applied;
+        what is the same is not touched. Keys that are fixed at start are listed in
+        `restart_required` and keep their running value. The request has no body. Always needs
+        the token: the answer is 403 when none is configured.
+
+        A reload that changed the service is answered 200 with its report, also when single
+        adapters or devices failed (`result` is `partial`). A reload that changed nothing is an
+        error: 422 for an invalid file, 409 for a file that needs more endpoints than the node
+        runs with, 500 for a file that cannot be read. Every reload, whatever its result, is
+        the `reload` of `GET /api/v1/status` afterwards.
+      security:
+        - bearerToken: []
+      responses:
+        "200":
+          description: The reload was applied, as a whole or in part.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Reload"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: |
+            `reload_refused`: the new configuration needs more endpoints than the limit the
+            node started with; the message names both. Nothing changed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "422":
+          description: |
+            `invalid_config`: the file is not valid; `diagnostics` lists the errors. Nothing
+            changed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "500":
+          description: "`config_unreadable`: the file cannot be read. Nothing changed."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: "`reload_unavailable`: the service cannot reload right now, for example while it stops."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 components:
   securitySchemes:
     bearerToken:
@@ -343,7 +400,7 @@ components:
           description: Names keys and expected values, never the value of a secret.
     Status:
       type: object
-      required: [version, node, adapters]
+      required: [version, node, adapters, reload]
       properties:
         version:
           type: string
@@ -355,6 +412,106 @@ components:
           description: The adapter instances, in the order of the configuration.
           items:
             $ref: "#/components/schemas/Adapter"
+        reload:
+          description: |
+            The last reload of the configuration since the service started, whatever its
+            result; null when there was none.
+          oneOf:
+            - $ref: "#/components/schemas/Reload"
+            - type: "null"
+    Reload:
+      type: object
+      required:
+        - time
+        - trigger
+        - result
+        - message
+        - restart_required
+        - adapters
+        - devices
+        - failed
+        - diagnostics
+      description: What a reload of the configuration did. It never contains a secret.
+      properties:
+        time:
+          type: integer
+          description: When the reload ended, in seconds since the Unix epoch.
+        trigger:
+          type: string
+          enum: [signal, api]
+          description: What asked for the reload, `SIGHUP` or this API.
+        result:
+          type: string
+          enum: [applied, partial, invalid, refused, failed]
+          description: |
+            `applied`: everything a running service can apply was applied. `partial`: some
+            adapters or devices failed and are listed in `failed`, the others were applied.
+            `invalid`, `refused`, `failed`: the file is not valid, does not fit the running
+            node, or cannot be read; nothing changed.
+        message:
+          type: string
+          description: The outcome in one sentence.
+        restart_required:
+          type: array
+          description: |
+            The keys of the file that differ from the running configuration and are applied by
+            a restart only, such as `network.port`. Empty when nothing waits for a restart.
+          items:
+            type: string
+        adapters:
+          type: object
+          required: [added, removed, restarted]
+          description: The ids of the adapter instances the reload changed.
+          properties:
+            added:
+              type: array
+              items:
+                type: string
+            removed:
+              type: array
+              items:
+                type: string
+            restarted:
+              type: array
+              description: |
+                Instances whose own configuration changed, and instances whose devices changed
+                when the adapter does not take that while it runs.
+              items:
+                type: string
+        devices:
+          type: object
+          required: [added, removed, replaced]
+          description: The ids of the devices the reload changed.
+          properties:
+            added:
+              type: array
+              items:
+                type: string
+            removed:
+              type: array
+              items:
+                type: string
+            replaced:
+              type: array
+              items:
+                type: string
+        failed:
+          type: array
+          description: What could not be applied; everything else was.
+          items:
+            type: object
+            required: [subject, message]
+            properties:
+              subject:
+                type: string
+                description: What failed, an adapter or a device with its id.
+              message:
+                type: string
+        diagnostics:
+          type: array
+          description: The errors of an invalid file, the warnings of a valid one.
+          items:
+            $ref: "#/components/schemas/Diagnostic"
     NodeState:
       type: object
       required: [running, commissioned, window_open, fabric_count]
@@ -495,7 +652,9 @@ components:
         restart_required:
           type: boolean
           const: true
-          description: The service applies the new configuration at its next start.
+          description: |
+            Writing does not apply the configuration. The service applies it at its next start;
+            `POST /api/v1/config/reload` applies what a running service can apply.
         path:
           type: string
           description: The file that was written.
