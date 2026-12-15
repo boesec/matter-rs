@@ -9,7 +9,6 @@
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use matter_rs_engine::contract::{EngineUnderTest, block_on_within};
@@ -424,18 +423,21 @@ fn unanswered_command_times_out() {
         Err(Error::UnknownCorrelation(correlation))
     );
 
-    // Answered in time, the response gets through.
+    // Answered in time, the response gets through. The product answers before the handler
+    // waits: the response is queued for the correlation and the first poll of the wait finds
+    // it, so no scheduler or clock decides the outcome (the wait polls the response before
+    // its timer, so even an elapsed timeout cannot win).
     let correlation = shared.issue();
-    let responder = {
-        let shared = Arc::clone(&shared);
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(20));
-            shared.respond(correlation, Response::status(Status::ConstraintError))
-        })
-    };
+    shared
+        .respond(correlation, Response::status(Status::ConstraintError))
+        .unwrap();
     let response = block_on_within(handler.response(correlation), Duration::from_secs(5)).unwrap();
     assert_eq!(response.status, Status::ConstraintError);
-    responder.join().unwrap().unwrap();
+    // The answer was consumed; a second one is unknown.
+    assert_eq!(
+        shared.respond(correlation, Response::success()),
+        Err(Error::UnknownCorrelation(correlation))
+    );
 }
 
 /// A DNS query for the commissionable service type.
