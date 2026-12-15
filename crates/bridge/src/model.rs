@@ -97,6 +97,18 @@ pub type PartIndex = u16;
 /// The most parts a device may have.
 pub const MAX_PARTS: usize = 64;
 
+/// How many endpoints a device with `parts` parts takes on the node: one for a device with a
+/// single part, and the Bridged Node parent endpoint plus one endpoint per part for a composed
+/// device. A device has at least one part, so `0` counts as one.
+///
+/// This is the rule the bridge plans its endpoints by; whoever sizes the node for a set of
+/// devices (the configuration does, for the engine's endpoint capacity) uses it instead of
+/// repeating it.
+#[must_use]
+pub const fn endpoint_count(parts: usize) -> usize {
+    if parts > 1 { parts + 1 } else { 1 }
+}
+
 /// What an adapter adds to the bridge: a device with one or more parts.
 ///
 /// A device with one part is a plain bridged device: one endpoint that carries the part's device
@@ -129,6 +141,12 @@ impl DeviceSpec {
     #[must_use]
     pub fn is_composed(&self) -> bool {
         self.parts.len() > 1
+    }
+
+    /// How many endpoints the device takes on the node, see [`endpoint_count`].
+    #[must_use]
+    pub fn endpoint_count(&self) -> usize {
+        endpoint_count(self.parts.len())
     }
 }
 
@@ -636,8 +654,33 @@ mod tests {
 
     use matter_rs_engine::{AttributeId, ClusterId, Value, VendorId};
 
-    use super::{Attribute, DeviceKey, InitialValues, SemanticTag};
+    use super::{
+        Attribute, DeviceKey, DeviceSpec, InitialValues, MAX_PARTS, PartSpec, SemanticTag,
+        endpoint_count,
+    };
     use crate::error::Error;
+    use crate::kinds::DeviceKind;
+
+    #[test]
+    fn endpoint_count_adds_a_parent_for_composed_devices_only() {
+        assert_eq!(endpoint_count(0), 1);
+        assert_eq!(endpoint_count(1), 1);
+        assert_eq!(endpoint_count(2), 3);
+        assert_eq!(endpoint_count(MAX_PARTS), MAX_PARTS + 1);
+
+        let key = DeviceKey::new("strip").unwrap();
+        let single = DeviceSpec::single(key.clone(), "Lamp", DeviceKind::OnOffLight);
+        assert_eq!(single.endpoint_count(), 1);
+        let composed = DeviceSpec {
+            key,
+            name: "Strip".into(),
+            parts: vec![
+                PartSpec::new(DeviceKind::OnOffPlugInUnit),
+                PartSpec::new(DeviceKind::TemperatureSensor),
+            ],
+        };
+        assert_eq!(composed.endpoint_count(), 3);
+    }
 
     #[test]
     fn device_key_is_validated() {

@@ -286,6 +286,9 @@ fn numbering_is_stable_across_restart() {
     };
     assert_eq!(numbers(&a), vec![ep(2)]);
     assert_eq!(numbers(&strip), vec![ep(3), ep(4), ep(5), ep(6)]);
+    // The rule a node is sized by counts what the bridge really adds.
+    assert_eq!(numbers(&a).len(), matter_rs_bridge::endpoint_count(1));
+    assert_eq!(numbers(&strip).len(), composed_strip().0.endpoint_count());
     assert_eq!(numbers(&c), vec![ep(7)]);
     block_on(first.bridge.remove_device(&key("a"))).unwrap();
     first.stop();
