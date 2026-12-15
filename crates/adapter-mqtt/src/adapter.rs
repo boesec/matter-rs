@@ -695,10 +695,9 @@ impl Runner {
     /// heal without a change on one side; other failures are logged once and then at debug
     /// level. The messages never carry credentials: the URL's display has none.
     ///
-    /// Without the broker nothing is known about an availability topic any more: its state is
-    /// forgotten, and the devices that depend on one are unreachable until the topic has
-    /// spoken again after the reconnect. Devices on the `connected` default keep their
-    /// reachability, as they always did.
+    /// Without the broker nothing is known about a source any more: the `connected` levels and
+    /// the availability topics are forgotten, and every device is unreachable until what
+    /// decides its reachability has spoken again after the reconnect.
     async fn on_lost(&mut self, reason: &str, retry_in: Duration, tls: bool) {
         self.connected = false;
         self.losses += 1;
@@ -721,13 +720,14 @@ impl Runner {
             format!("broker connection lost: {reason}")
         };
         self.ctx.set_health(Health::Degraded(health));
-        if self.watches.iter().any(|watch| watch.state.is_some()) {
-            for watch in &mut self.watches {
-                watch.state = None;
-            }
-            for device in 0..self.devices.len() {
-                self.update_reachable(device).await;
-            }
+        for watch in &mut self.watches {
+            watch.state = None;
+        }
+        for level in self.sources.values_mut() {
+            *level = None;
+        }
+        for device in 0..self.devices.len() {
+            self.update_reachable(device).await;
         }
     }
 
