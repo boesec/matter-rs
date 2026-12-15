@@ -7,8 +7,8 @@
 //! 1. The file, with the devices file it names, is loaded and checked as at a start. An
 //!    invalid or unreadable file changes nothing.
 //! 2. The loaded configuration is compared with the one the service runs with
-//!    ([`ConfigDiff`]). Keys a running service cannot apply are reported as "restart required"
-//!    and keep their running value.
+//!    ([`ConfigDiff`]). A new `log.level` is applied to the running log. Keys a running service
+//!    cannot apply are reported as "restart required" and keep their running value.
 //! 3. Every adapter instance the reload would start, restart or give other devices is built
 //!    once and its devices are resolved ([`prepare`]), still without any effect. An instance
 //!    that fails this check keeps what it runs with (a new one is not started) and is reported;
@@ -30,12 +30,13 @@ use std::time::SystemTime;
 use matter_rs_adapter_api::{AdapterId, DeviceChange, DeviceDefinition, DeviceUpdate, Supervisor};
 use matter_rs_bridge::{DeviceKey, endpoint_count};
 use matter_rs_config::{
-    AdapterConfig, Changes, Config, ConfigDiff, Diagnostic, Error as ConfigError,
+    AdapterConfig, Changes, Config, ConfigDiff, Diagnostic, Error as ConfigError, LogLevel,
     ReloadCapacityError, SystemEnvironment, endpoints_needed, load,
 };
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::error_chain;
+use crate::logging::LogHandle;
 use crate::service::{Prepared, prepare};
 
 /// What asked for a reload.
@@ -92,6 +93,8 @@ pub(crate) struct Report {
     pub(crate) message: String,
     /// The keys that differ from the running configuration and wait for a restart.
     pub(crate) restart_required: Vec<&'static str>,
+    /// The log level the reload set, when `log.level` changed and could be applied.
+    pub(crate) log_level: Option<LogLevel>,
     pub(crate) adapters_added: Vec<String>,
     pub(crate) adapters_removed: Vec<String>,
     /// Adapters whose table changed, and adapters whose devices changed and that do not take
@@ -114,6 +117,7 @@ impl Report {
             outcome,
             message,
             restart_required: Vec::new(),
+            log_level: None,
             adapters_added: Vec::new(),
             adapters_removed: Vec::new(),
             adapters_restarted: Vec::new(),
@@ -141,19 +145,28 @@ struct Inner {
     /// reload since. The settings a reload cannot apply are those of the start.
     running: RwLock<Arc<Config>>,
     last: Mutex<Option<Report>>,
+    /// The filter of the log, which a reload sets the level of; `None` where no log of the
+    /// service is installed (tests).
+    log: Option<LogHandle>,
     /// Held for the length of a reload: one at a time.
     gate: tokio::sync::Mutex<()>,
 }
 
 impl Reloader {
     /// A reloader for the service that runs `config`, loaded from `path`, on `supervisor`.
-    pub(crate) fn new(supervisor: Supervisor, config: Config, path: &Path) -> Self {
+    pub(crate) fn new(
+        supervisor: Supervisor,
+        config: Config,
+        path: &Path,
+        log: Option<LogHandle>,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 path: path.to_owned(),
                 supervisor: Mutex::new(Some(supervisor)),
                 running: RwLock::new(Arc::new(config)),
                 last: Mutex::new(None),
+                log,
                 gate: tokio::sync::Mutex::new(()),
             }),
         }
@@ -281,7 +294,11 @@ impl Inner {
         let new = loaded.config;
         let running = Arc::clone(&self.running.read().unwrap_or_else(PoisonError::into_inner));
 
-        let restart_required = ConfigDiff::between(&running, &new).restart_required;
+        let ConfigDiff {
+            restart_required,
+            log_level: new_level,
+            ..
+        } = ConfigDiff::between(&running, &new);
         let plan = plan(&running, &new);
         if let Err(refusal) = plan.capacity {
             let mut refused = Report::unchanged(
@@ -312,6 +329,18 @@ impl Inner {
             vec![between, target]
         };
         let mut current: Arc<Config> = running;
+        let mut log_level = None;
+        if let Some(level) = new_level {
+            if self.log.as_ref().is_some_and(|log| log.set_level(level)) {
+                log_level = Some(level);
+                debug!(?level, "reload: the log level was changed");
+            } else {
+                warn!(
+                    ?level,
+                    "reload: `log.level` is not applied because `RUST_LOG` sets the log filter"
+                );
+            }
+        }
         for step in steps {
             apply(
                 supervisor,
@@ -323,6 +352,9 @@ impl Inner {
             )
             .await;
             current = Arc::new(step);
+        }
+        if let Some(level) = new_level {
+            Arc::make_mut(&mut current).log.level = level;
         }
         *self.running.write().unwrap_or_else(PoisonError::into_inner) = current;
 
@@ -338,6 +370,7 @@ impl Inner {
             outcome,
             message: String::new(),
             restart_required,
+            log_level,
             adapters_added: diff.adapters.added,
             adapters_removed: diff.adapters.removed,
             adapters_restarted: restarted.into_iter().collect(),
@@ -698,6 +731,17 @@ fn counted(count: usize, singular: &str) -> Option<String> {
     }
 }
 
+/// The level as the configuration file spells it.
+fn level_name(level: LogLevel) -> &'static str {
+    match level {
+        LogLevel::Error => "error",
+        LogLevel::Warn => "warn",
+        LogLevel::Info => "info",
+        LogLevel::Debug => "debug",
+        LogLevel::Trace => "trace",
+    }
+}
+
 /// The outcome of an applied reload in one sentence.
 fn summary(report: &Report) -> String {
     let parts: Vec<String> = [
@@ -707,6 +751,9 @@ fn summary(report: &Report) -> String {
         counted(report.devices_added.len(), "device").map(|n| format!("{n} added")),
         counted(report.devices_removed.len(), "device").map(|n| format!("{n} removed")),
         counted(report.devices_replaced.len(), "device").map(|n| format!("{n} replaced")),
+        report
+            .log_level
+            .map(|level| format!("log level set to {}", level_name(level))),
     ]
     .into_iter()
     .flatten()
@@ -850,7 +897,7 @@ mod tests {
                 let supervisor = supervisor.clone();
                 async move { supervisor.run().await }
             });
-            let reloader = Reloader::new(supervisor.clone(), loaded.config, &config);
+            let reloader = Reloader::new(supervisor.clone(), loaded.config, &config, None);
             Self {
                 fake,
                 supervisor,
@@ -1219,15 +1266,12 @@ mod tests {
         );
         let report = node.reload(&changed).await;
         assert_eq!(report.outcome, Outcome::Applied, "{report:?}");
-        assert_eq!(
-            report.restart_required,
-            ["node.passcode", "network.port", "log.level"]
-        );
+        assert_eq!(report.restart_required, ["node.passcode", "network.port"]);
         assert_eq!(report.devices_added, strings(&["fan"]));
         assert!(
             report
                 .message
-                .ends_with("; restart required for node.passcode, network.port, log.level"),
+                .ends_with("; restart required for node.passcode, network.port"),
             "{}",
             report.message
         );

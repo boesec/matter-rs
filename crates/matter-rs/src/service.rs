@@ -40,7 +40,7 @@ use matter_rs_engine::{
 use matter_rs_engine_rsmatter::RsMatterEngine;
 use tracing::{debug, error, info, warn};
 
-use crate::logging::{self, Output};
+use crate::logging::{self, LogHandle, Output};
 #[cfg(feature = "role-bridge")]
 use crate::reload::{Reloader, Trigger};
 use crate::signals::{ReloadSignal, StopSignals};
@@ -103,8 +103,8 @@ pub(crate) fn run(path: &Path) -> ExitCode {
         }
         Err(error) => return fail_early(&error_chain(&error)),
     };
-    let output = match logging::init(&loaded.config.log) {
-        Ok(output) => output,
+    let (output, log) = match logging::init(&loaded.config.log) {
+        Ok(initialised) => initialised,
         Err(message) => return fail_early(&message),
     };
     for warning in loaded.report.warnings() {
@@ -129,7 +129,7 @@ pub(crate) fn run(path: &Path) -> ExitCode {
             );
         }
     };
-    let outcome = runtime.block_on(serve(loaded.config, path));
+    let outcome = runtime.block_on(serve(loaded.config, path, log));
     // The engine thread has been joined inside `serve` (through the supervisor's drop); nothing
     // that still runs on the runtime holds state that must reach the disk.
     runtime.shutdown_timeout(Duration::from_secs(1));
@@ -391,7 +391,7 @@ impl matter_rs_engine::Engine for SharedEngine {
 /// Starts the node and runs it until a stop signal. `path` is the configuration file the
 /// configuration was loaded from; the management API shows and writes it.
 #[cfg_attr(not(feature = "mgmt-api"), allow(unused_variables))]
-async fn serve(config: Config, path: &Path) -> Result<(), StartError> {
+async fn serve(config: Config, path: &Path, log: LogHandle) -> Result<(), StartError> {
     let signals = StopSignals::install()
         .map_err(|error| StartError::new("cannot install the signal handlers", &error))?;
     // The reload signal is handled from here on as well: by default it would end the process.
@@ -401,7 +401,7 @@ async fn serve(config: Config, path: &Path) -> Result<(), StartError> {
     #[cfg(feature = "role-bridge")]
     {
         if config.bridge.as_ref().is_some_and(|bridge| bridge.enabled) {
-            return serve_bridge(config, path, signals, reload).await;
+            return serve_bridge(config, path, log, signals, reload).await;
         }
         Err(StartError(String::from(
             "no role is enabled: add a `[bridge]` section to the configuration (or set \
@@ -410,7 +410,7 @@ async fn serve(config: Config, path: &Path) -> Result<(), StartError> {
     }
     #[cfg(not(feature = "role-bridge"))]
     {
-        let _ = (config, signals, reload);
+        let _ = (config, log, signals, reload);
         Err(StartError(String::from(
             "this binary contains no role; build it with the Cargo feature `role-bridge`",
         )))
@@ -422,6 +422,7 @@ async fn serve(config: Config, path: &Path) -> Result<(), StartError> {
 async fn serve_bridge(
     config: Config,
     path: &Path,
+    log: LogHandle,
     mut signals: StopSignals,
     mut reload: ReloadSignal,
 ) -> Result<(), StartError> {
@@ -483,7 +484,7 @@ async fn serve_bridge(
     }
     adapters.run();
     let mut events = tokio::spawn(pump_events(adapters.supervisor.clone()));
-    let reloader = Reloader::new(adapters.supervisor.clone(), config, path);
+    let reloader = Reloader::new(adapters.supervisor.clone(), config, path, Some(log));
     #[cfg(feature = "mgmt-api")]
     let management = management.map(|server| {
         crate::management::start(server, adapters.supervisor.clone(), reloader.clone(), path)

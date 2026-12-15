@@ -1,9 +1,10 @@
 //! What a reload of the configuration changes: the difference between the configuration a node
 //! runs with and a newly loaded one.
 //!
-//! A running service applies adapters and devices that were added, removed or changed. Every
-//! other setting is fixed when the service starts: the node's identity and commissioning data,
-//! its network, its state directory, the log, the role and the management API. A reload reports
+//! A running service applies adapters and devices that were added, removed or changed, and a new
+//! log level ([`ConfigDiff::log_level`]). Every other setting is fixed when the service starts:
+//! the node's identity and commissioning data, its network, its state directory, the log format
+//! and output, the role and the management API. A reload reports
 //! the keys of those that differ ([`ConfigDiff::restart_required`]) and leaves them as they are.
 //! The endpoint limit is among them, so a reload has to fit into the limit the node started
 //! with ([`check_reload_capacity`]).
@@ -11,6 +12,7 @@
 use core::fmt;
 use std::collections::BTreeMap;
 
+use crate::LogLevel;
 use crate::capacity::{EndpointCapacity, FIXED_ENDPOINTS};
 use crate::load::Config;
 
@@ -32,7 +34,6 @@ pub const RESTART_ONLY_KEYS: &[&str] = &[
     "network.ipv6",
     "network.port",
     "state.dir",
-    "log.level",
     "log.format",
     "log.journald",
     "bridge.enabled",
@@ -95,6 +96,9 @@ pub struct ConfigDiff {
     /// The keys of [`RESTART_ONLY_KEYS`] whose value differs, in that order. A running service
     /// keeps what it started with for them.
     pub restart_required: Vec<&'static str>,
+    /// The new `log.level`, when it differs from the running one. A running service applies it
+    /// at once.
+    pub log_level: Option<LogLevel>,
 }
 
 impl ConfigDiff {
@@ -106,18 +110,19 @@ impl ConfigDiff {
             #[cfg(feature = "role-bridge")]
             devices: Changes::between(&running.devices, &new.devices),
             restart_required: restart_required(running, new),
+            log_level: (running.log.level != new.log.level).then_some(new.log.level),
         }
     }
 
     /// Whether the two configurations are the same as far as a running service cares: no
-    /// adapter or device differs and no key needs a restart.
+    /// adapter or device differs, the log level is the same and no key needs a restart.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         #[cfg(feature = "role-bridge")]
         if !self.devices.is_empty() {
             return false;
         }
-        self.adapters.is_empty() && self.restart_required.is_empty()
+        self.adapters.is_empty() && self.restart_required.is_empty() && self.log_level.is_none()
     }
 }
 
@@ -135,7 +140,7 @@ fn restart_required(running: &Config, new: &Config) -> Vec<&'static str> {
     // have a value to compare only when both files have the section.
     let (management_a, management_b) = (running.management.as_ref(), new.management.as_ref());
     let both = management_a.zip(management_b);
-    let differs: [(&'static str, bool); 21] = [
+    let differs: [(&'static str, bool); 20] = [
         ("node.vendor_id", a.vendor_id != b.vendor_id),
         ("node.product_id", a.product_id != b.product_id),
         ("node.vendor_name", a.vendor_name != b.vendor_name),
@@ -153,7 +158,6 @@ fn restart_required(running: &Config, new: &Config) -> Vec<&'static str> {
         ("network.ipv6", net_a.ipv6 != net_b.ipv6),
         ("network.port", net_a.port != net_b.port),
         ("state.dir", running.state.dir != new.state.dir),
-        ("log.level", running.log.level != new.log.level),
         ("log.format", running.log.format != new.log.format),
         ("log.journald", running.log.journald != new.log.journald),
         ("bridge.enabled", enabled(running) != enabled(new)),
@@ -233,6 +237,7 @@ mod tests {
     use super::{
         Changes, ConfigDiff, RESTART_ONLY_KEYS, ReloadCapacityError, check_reload_capacity,
     };
+    use crate::LogLevel;
     use crate::adapters::adapter_kinds;
     use crate::capacity::EndpointCapacity;
     use crate::environment::fake::FakeEnvironment;
@@ -412,6 +417,9 @@ mod tests {
                    token = \"another-token-of-some-length\"\n";
         let diff = diff(&running, new);
         assert_eq!(diff.restart_required, RESTART_ONLY_KEYS);
+        assert!(!RESTART_ONLY_KEYS.contains(&"log.level"));
+        // The level is applied by a reload, so it is a change of its own.
+        assert_eq!(diff.log_level, Some(LogLevel::Debug));
         assert!(diff.adapters.is_empty());
         assert!(!diff.is_empty());
         // The difference names keys, never values.
@@ -436,10 +444,8 @@ mod tests {
                 format!("{base}[network]\nport = 5541\n"),
                 vec!["network.port"],
             ),
-            (
-                format!("{base}[log]\nlevel = \"debug\"\n"),
-                vec!["log.level"],
-            ),
+            // The level is applied by a reload and waits for no restart.
+            (format!("{base}[log]\nlevel = \"debug\"\n"), vec![]),
             (
                 format!("{base}[log]\nformat = \"json\"\n"),
                 vec!["log.format"],
@@ -458,6 +464,9 @@ mod tests {
         ] {
             assert_eq!(diff(&base, &change).restart_required, expected, "{change}");
         }
+        let raised = diff(&base, &format!("{base}[log]\nlevel = \"debug\"\n"));
+        assert_eq!(raised.log_level, Some(LogLevel::Debug));
+        assert!(!raised.is_empty());
         // Writing a default out changes nothing.
         let explicit = format!("{base}[network]\nport = 5540\n[log]\nlevel = \"info\"\n");
         assert!(diff(&base, &explicit).is_empty());
