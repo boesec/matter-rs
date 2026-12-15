@@ -328,7 +328,7 @@ mod tests {
             "| `adapter` | string, not empty | required |",
             "| `passcode` |",
             "| `discriminator` | integer, 0 to 4095 | required |",
-            "| `port` | integer, 1 to 65535 | `5540` |",
+            "| `port` | integer, 0 to 65535 | `5540` |",
             "| `level` | one of",
         ] {
             assert!(text.contains(needle), "missing {needle:?} in\n{text}");
