@@ -273,17 +273,17 @@ async fn availability_is_unknown_while_the_broker_is_away() {
     wait_reachable(&harness, FIRST, true).await;
     wait_reachable(&harness, SECOND, true).await;
 
-    // Without the broker nothing is known about the availability topics: unreachable. The
-    // device on the `connected` default keeps its state, as before.
+    // Without the broker nothing is known about the availability topics: unreachable, and so
+    // is the device on the `connected` default.
     proxy.cut();
     harness.wait_degraded().await;
     wait_reachable(&harness, FIRST, false).await;
-    assert_eq!(harness.reachable(SECOND), Some(Value::Bool(true)));
+    wait_reachable(&harness, SECOND, false).await;
 
     // The broker is back and delivers the retained topics again.
     proxy.restore();
     harness.wait_health(&Health::Healthy).await;
     wait_reachable(&harness, FIRST, true).await;
-    assert_eq!(harness.reachable(SECOND), Some(Value::Bool(true)));
+    wait_reachable(&harness, SECOND, true).await;
     harness.shutdown().await;
 }
