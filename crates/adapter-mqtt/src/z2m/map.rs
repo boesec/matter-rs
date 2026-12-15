@@ -20,6 +20,11 @@
 //! | numeric `pressure` in hPa or kPa | `pressure-sensor` | `pressure`: as it is for hPa, `factor` 10 for kPa |
 //! | numeric `illuminance_raw` | `light-sensor` | `illuminance`, the raw Zigbee value, which is the Matter value |
 //!
+//! Reachability comes from the two topics `Zigbee2MQTT` has for it: `<base>/bridge/state` for
+//! the instance (the mapping's `source_availability`) and `<base>/<friendly name>/availability`
+//! for the device (its `availability`), both read as `online` and `offline`, plain or in the
+//! JSON object `{"state": ...}`.
+//!
 //! A device with several of these becomes a composed device with one part each. Everything
 //! else is left out and named: nothing is guessed, and a value the exposes do not give (a
 //! range, a unit) is never filled in.
@@ -31,7 +36,9 @@ use serde_json::Value as Json;
 
 use super::parse::{Device, Expose};
 use crate::config::check_topic_level;
-use crate::mapping::{self, DeviceDefinition, ItemMapping, Mapping, PartDefinition, PartMapping};
+use crate::mapping::{
+    self, AvailabilityMapping, DeviceDefinition, ItemMapping, Mapping, PartDefinition, PartMapping,
+};
 use crate::payload;
 
 /// The prefix of the ids of imported devices; the IEEE address follows.
@@ -250,8 +257,11 @@ pub fn map_device(device: &Device, options: &ImportOptions<'_>) -> Mapped {
         mapping: Mapping {
             source: format!("{}/{ieee_address}", options.base_topic),
             online: None,
-            source_availability: None,
-            availability: None,
+            source_availability: Some(availability(bridge_state_topic(options.base_topic))),
+            availability: Some(availability(availability_topic(
+                options.base_topic,
+                &friendly_name,
+            ))),
             items,
             parts: part_mappings,
         },
@@ -278,6 +288,47 @@ pub fn map_device(device: &Device, options: &ImportOptions<'_>) -> Mapped {
         ));
     }
     Mapped::Imported(Box::new(imported))
+}
+
+/// The topic on which `Zigbee2MQTT` says whether it runs.
+pub(super) fn bridge_state_topic(base_topic: &str) -> String {
+    format!("{base_topic}/bridge/state")
+}
+
+/// The topic on which `Zigbee2MQTT` says whether a device is there, when its availability
+/// feature is on.
+pub(super) fn availability_topic(base_topic: &str, friendly_name: &str) -> String {
+    format!("{base_topic}/{friendly_name}/availability")
+}
+
+/// An availability topic as `Zigbee2MQTT` publishes it: `online` or `offline`, as plain text
+/// or as the JSON object `{"state": "online"}`, depending on its version and settings. The
+/// pointer reads the object, and a plain payload is matched as it is, so the mapping takes
+/// both.
+fn availability(topic: String) -> AvailabilityMapping {
+    AvailabilityMapping {
+        topic,
+        path: Some(pointer(&["state"])),
+        map: BTreeMap::from([
+            (String::from("online"), true),
+            (String::from("offline"), false),
+        ]),
+    }
+}
+
+/// The two availability keys of an imported mapping, with `<friendly name>` in place of a
+/// device's name: what a table written before the import knew them lacks.
+pub(super) fn availability_lines(base_topic: &str) -> [(&'static str, AvailabilityMapping); 2] {
+    [
+        (
+            "source_availability",
+            availability(bridge_state_topic(base_topic)),
+        ),
+        (
+            "availability",
+            availability(availability_topic(base_topic, "<friendly name>")),
+        ),
+    ]
 }
 
 /// A friendly name must work as the levels of a topic below the base topic.

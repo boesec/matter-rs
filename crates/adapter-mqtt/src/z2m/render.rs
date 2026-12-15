@@ -12,7 +12,7 @@ use serde_json::Value as Json;
 
 use super::map::{ImportedDevice, list, printable};
 use crate::attributes;
-use crate::mapping::ItemMapping;
+use crate::mapping::{AvailabilityMapping, ItemMapping};
 
 /// The first lines of a devices file the import creates.
 pub const FILE_HEADER: &str = "\
@@ -21,6 +21,11 @@ pub const FILE_HEADER: &str = "\
 # This file is yours to edit: a later import only appends the tables of devices that are not
 # here yet and never changes or removes a line. Devices that have gone from Zigbee2MQTT, and
 # tables that differ from what Zigbee2MQTT exposes now, are only reported by the import.
+#
+# A device is reachable while Zigbee2MQTT says `online` on its `bridge/state` topic
+# (`source_availability`) and on the device's `availability` topic (`availability`).
+# Zigbee2MQTT publishes the latter only with its availability feature switched on; without
+# it, remove the `availability` line of the tables.
 ";
 
 /// The table of one device, with its comment; ends with a newline.
@@ -82,6 +87,14 @@ pub fn render_device(device: &ImportedDevice, adapter: &str) -> String {
 
     let _ = writeln!(out, "\n[devices.{id}.mapping]");
     let _ = writeln!(out, "source = {}", string(&device.mapping.source));
+    for (name, availability) in [
+        ("source_availability", &device.mapping.source_availability),
+        ("availability", &device.mapping.availability),
+    ] {
+        if let Some(availability) = availability {
+            let _ = writeln!(out, "{name} = {}", availability_table(availability));
+        }
+    }
     items(
         &mut out,
         &format!("devices.{id}.mapping.items"),
@@ -136,6 +149,21 @@ fn items(out: &mut String, header: &str, items: &BTreeMap<String, ItemMapping>) 
             let _ = writeln!(out, "value = {}", scalar(value));
         }
     }
+}
+
+/// An availability topic as an inline table, on one line.
+pub(super) fn availability_table(availability: &AvailabilityMapping) -> String {
+    let mut out = format!("{{ topic = {}", string(&availability.topic));
+    if let Some(path) = &availability.path {
+        let _ = write!(out, ", path = {}", string(path));
+    }
+    let entries: Vec<String> = availability
+        .map
+        .iter()
+        .map(|(text, available)| format!("{} = {available}", key(text)))
+        .collect();
+    let _ = write!(out, ", map = {{ {} }} }}", entries.join(", "));
+    out
 }
 
 /// A comment line; long text is wrapped at word boundaries.

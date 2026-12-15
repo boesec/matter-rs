@@ -203,6 +203,11 @@ fn import(devices: &[Device]) {
         again.report
     );
     assert!(again.report.gone.is_empty());
+    assert!(
+        again.report.without_availability.is_empty(),
+        "a second import misses the availability topics it wrote: {}",
+        again.report
+    );
 }
 
 fuzz_target!(|data: &[u8]| {

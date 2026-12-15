@@ -189,7 +189,6 @@ pub(crate) fn run(config: Option<PathBuf>, args: &ImportArgs) -> ExitCode {
         config.devices_file.as_deref(),
         adapter_id,
         adapter,
-        args,
     );
     ExitCode::SUCCESS
 }
@@ -199,14 +198,13 @@ fn plural(count: usize) -> &'static str {
 }
 
 /// What the owner has to know beyond the report: whether the configuration includes the file,
-/// and what the imported devices need from the broker and the adapter.
+/// and what the imported devices need from the adapter.
 fn notes(
     config: &Path,
     output: &Path,
     included: Option<&Path>,
     adapter_id: &str,
     adapter: &matter_rs_adapter_mqtt::Config,
-    args: &ImportArgs,
 ) {
     let same_file = |a: &Path, b: &Path| match (fs::canonicalize(a), fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,
@@ -226,12 +224,6 @@ fn notes(
              of the imported devices only as they are, without the `{{\"val\": ...}}` wrapper."
         );
     }
-    println!(
-        "note: a bridged device is reachable while `{base}/connected` is `2`. Zigbee2MQTT \
-         publishes its own state on `{base}/bridge/state` instead, so the imported devices \
-         show as unreachable until something publishes `{base}/connected`.",
-        base = args.base_topic
-    );
 }
 
 /// Appends `text` to the devices file, or creates the file with it. An existing file is opened

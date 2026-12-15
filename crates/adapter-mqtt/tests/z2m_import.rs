@@ -646,6 +646,13 @@ fn a_first_import_writes_every_mappable_device_with_a_comment() {
          path = \"/state\"\n\
          map = { \"OFF\" = false, \"ON\" = true }\n",
         "parts = [\n    { kind = \"on-off-plug-in-unit\", label = \"left\" },\n",
+        // Both availability levels: the instance's topic and the device's own.
+        "[devices.z2m-0x0000000000000a02.mapping]\n\
+         source = \"zigbee2mqtt/0x0000000000000a02\"\n\
+         source_availability = { topic = \"zigbee2mqtt/bridge/state\", path = \"/state\", \
+         map = { offline = false, online = true } }\n\
+         availability = { topic = \"zigbee2mqtt/Desk lamp/availability\", path = \"/state\", \
+         map = { offline = false, online = true } }\n",
     ] {
         assert!(text.contains(expected), "missing {expected:?} in\n{text}");
     }
@@ -669,6 +676,126 @@ fn a_first_import_writes_every_mappable_device_with_a_comment() {
     for id in ["0a0c", "0a0d", "0a0e", "0a0f", "0a10", "0a11", "0a15"] {
         assert!(!text.contains(id), "{id} is in the file");
     }
+
+    // Every table names both topics, and the report says what they need from Zigbee2MQTT.
+    assert_eq!(text.matches("\nsource_availability = ").count(), 14);
+    assert_eq!(text.matches("\navailability = ").count(), 14);
+    assert!(report.without_availability.is_empty());
+    assert!(
+        shown.contains(
+            "An added device is reachable while Zigbee2MQTT says `online` on \
+             `zigbee2mqtt/bridge/state` and on the device's \
+             `zigbee2mqtt/<friendly name>/availability`."
+        ),
+        "{shown}"
+    );
+    assert!(shown.contains("availability feature"), "{shown}");
+    // Nothing tells the owner to publish an mqtt-smarthome `connected` item any more.
+    assert!(!shown.contains("connected"), "{shown}");
+    assert!(!text.contains("connected"), "{text}");
+}
+
+#[test]
+fn every_imported_device_reads_both_availability_topics() {
+    for device in &fixture() {
+        let Mapped::Imported(device) = map_device(device, &OPTIONS) else {
+            continue;
+        };
+        let resolved = resolve(&device.definition()).expect("the mapping resolves");
+        let source = resolved.source_availability.expect("the instance's topic");
+        assert_eq!(source.topic, "zigbee2mqtt/bridge/state");
+        let own = resolved.availability.expect("the device's topic");
+        assert_eq!(
+            own.topic,
+            format!("zigbee2mqtt/{}/availability", device.friendly_name)
+        );
+        // Both forms Zigbee2MQTT publishes, depending on its version and settings.
+        for availability in [&source, &own] {
+            assert_eq!(availability.read(b"online"), Some(true));
+            assert_eq!(availability.read(b"offline"), Some(false));
+            assert_eq!(availability.read(br#"{"state":"online"}"#), Some(true));
+            assert_eq!(availability.read(br#"{"state":"offline"}"#), Some(false));
+            assert_eq!(availability.read(b""), None);
+        }
+    }
+}
+
+/// The devices file as an import wrote it before it knew the availability topics.
+fn without_availability(text: &str) -> String {
+    text.lines()
+        .filter(|line| {
+            !(line.starts_with("source_availability = ") || line.starts_with("availability = "))
+        })
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
+#[test]
+fn a_reimport_reports_tables_without_availability_and_leaves_them_alone() {
+    let first = plan(&fixture(), None);
+    let old = without_availability(&first.append);
+    assert_ne!(old, first.append);
+    assert!(!old.contains("availability = "), "{old}");
+
+    let second = plan(&fixture(), Some(&old));
+    // Nothing is written: the file stays byte for byte what it was.
+    assert_eq!(second.append, "");
+    assert!(second.report.added.is_empty());
+    assert_eq!(second.report.unchanged.len(), 14);
+    assert!(second.report.differing.is_empty(), "{}", second.report);
+    // Every table is named, with what it lacks.
+    assert_eq!(second.report.without_availability.len(), 14);
+    let entry = &second.report.without_availability[0];
+    assert_eq!(entry.id, "z2m-0x0000000000000a01");
+    assert_eq!(
+        entry.detail,
+        "no `source_availability` and no `availability`"
+    );
+    assert!(second.report.needs_attention());
+    let shown = second.report.to_string();
+    for expected in [
+        "In the file without an availability topic, so not reachable as Zigbee2MQTT reports \
+         it; the file is not changed (14):",
+        "  z2m-0x0000000000000a02 \"Desk lamp\": no `source_availability` and no `availability`",
+        "    source_availability = { topic = \"zigbee2mqtt/bridge/state\", path = \"/state\", \
+         map = { offline = false, online = true } }",
+        "    availability = { topic = \"zigbee2mqtt/<friendly name>/availability\", path = \
+         \"/state\", map = { offline = false, online = true } }",
+    ] {
+        assert!(shown.contains(expected), "missing {expected:?} in\n{shown}");
+    }
+    // The note about added devices belongs to a run that added some.
+    assert!(!shown.contains("An added device"), "{shown}");
+
+    // A table that has one of the two is named with the other; one with both is not named.
+    let lamp = "source_availability = { topic = \"zigbee2mqtt/bridge/state\", map = { online = \
+                true } }\n";
+    let partly = old.replacen(
+        "source = \"zigbee2mqtt/0x0000000000000a02\"\n",
+        &format!("source = \"zigbee2mqtt/0x0000000000000a02\"\n{lamp}"),
+        1,
+    );
+    assert_ne!(partly, old);
+    let third = plan(&fixture(), Some(&partly));
+    assert_eq!(third.append, "");
+    assert_eq!(third.report.without_availability.len(), 14);
+    let entry = third
+        .report
+        .without_availability
+        .iter()
+        .find(|entry| entry.id == "z2m-0x0000000000000a02")
+        .expect("the lamp");
+    assert_eq!(entry.detail, "no `availability`");
+
+    // A file the import wrote with the topics has nothing to report.
+    let current = plan(&fixture(), Some(&first.append));
+    assert!(current.report.without_availability.is_empty());
+    assert!(
+        !current
+            .report
+            .to_string()
+            .contains("without an availability")
+    );
 }
 
 #[test]
@@ -753,6 +880,16 @@ fn a_reimport_keeps_a_hand_edited_file_byte_for_byte_and_only_appends() {
         ["z2m-0x0000000000000a04", "z2m-0x0000000000000a0b"]
     );
     // The hand-edited tables count as present whatever their style; the own device is ignored.
+    // The one table its owner rewrote without the availability topics is named for that.
+    assert_eq!(
+        second
+            .report
+            .without_availability
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>(),
+        ["z2m-0x0000000000000a07"]
+    );
     assert_eq!(second.report.unchanged.len(), 12);
     assert!(second.report.differing.is_empty(), "{}", second.report);
     assert!(second.report.gone.is_empty(), "{}", second.report);
@@ -1130,9 +1267,14 @@ async fn imported_devices_work_on_the_adapter() {
 
     let port = start_broker();
     let zigbee = TestClient::connect(port, "zigbee2mqtt").await;
-    // The mapping's reachability follows `<source adapter>/connected`, which Zigbee2MQTT does
-    // not publish itself; the test stands in for whoever does.
-    zigbee.publish("zigbee2mqtt/connected", "2", true).await;
+    // Zigbee2MQTT says on `bridge/state` that it runs (here in its JSON form) and on a topic
+    // per device whether the device is there (here in its plain form).
+    zigbee
+        .publish("zigbee2mqtt/bridge/state", r#"{"state":"online"}"#, true)
+        .await;
+    zigbee
+        .publish("zigbee2mqtt/Desk lamp/availability", "online", true)
+        .await;
     let devices = vec![
         imported("Desk lamp").definition(),
         imported("Bath thermometer").definition(),
@@ -1165,6 +1307,37 @@ async fn imported_devices_work_on_the_adapter() {
         .await;
     harness
         .wait_value(LAMP, BRIDGED_DEVICE, REACHABLE, &Value::Bool(true))
+        .await;
+    // The thermometer has its value, but Zigbee2MQTT has not said that it is there.
+    assert_eq!(harness.reachable(THERMOMETER), Some(Value::Bool(false)));
+    zigbee
+        .publish(
+            "zigbee2mqtt/Bath thermometer/availability",
+            r#"{"state":"online"}"#,
+            true,
+        )
+        .await;
+    harness
+        .wait_value(THERMOMETER, BRIDGED_DEVICE, REACHABLE, &Value::Bool(true))
+        .await;
+    // Zigbee2MQTT stops: both devices are unreachable; it is back: both are reachable.
+    zigbee
+        .publish("zigbee2mqtt/bridge/state", r#"{"state":"offline"}"#, true)
+        .await;
+    harness
+        .wait_value(LAMP, BRIDGED_DEVICE, REACHABLE, &Value::Bool(false))
+        .await;
+    harness
+        .wait_value(THERMOMETER, BRIDGED_DEVICE, REACHABLE, &Value::Bool(false))
+        .await;
+    zigbee
+        .publish("zigbee2mqtt/bridge/state", "online", true)
+        .await;
+    harness
+        .wait_value(LAMP, BRIDGED_DEVICE, REACHABLE, &Value::Bool(true))
+        .await;
+    harness
+        .wait_value(THERMOMETER, BRIDGED_DEVICE, REACHABLE, &Value::Bool(true))
         .await;
 
     // A state message without the brightness leaves the level as it is.
