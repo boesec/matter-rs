@@ -370,7 +370,16 @@ pub fn two_devices() -> Vec<DeviceDefinition> {
 impl Harness {
     /// Starts the bridge and the adapter; the node runs (the instance publishes `connected` 2).
     pub async fn start(config: Config, devices: Vec<DeviceDefinition>) -> Self {
-        let fake = FakeEngine::new();
+        Self::start_on(FakeEngine::new(), config, devices).await
+    }
+
+    /// Like [`start`](Self::start), on an engine the test prepared (for example one with a
+    /// limited endpoint capacity).
+    pub async fn start_on(
+        fake: FakeEngine,
+        config: Config,
+        devices: Vec<DeviceDefinition>,
+    ) -> Self {
         let bridge = Bridge::start_with(
             Box::new(fake.clone()),
             identity(),

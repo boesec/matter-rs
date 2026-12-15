@@ -313,6 +313,8 @@ struct Runner {
     stop_network: watch::Sender<bool>,
     network: Option<JoinHandle<()>>,
     devices: Vec<DeviceState>,
+    /// The keys of the configured devices the engine refused; the adapter runs without them.
+    refused: Vec<String>,
     routes: HashMap<String, Vec<Route>>,
     /// The `connected` level of every source adapter, by its `connected` topic.
     sources: HashMap<String, Option<u8>>,
@@ -341,16 +343,36 @@ impl Runner {
         let mut states = Vec::with_capacity(devices.len());
         let mut routes: HashMap<String, Vec<Route>> = HashMap::new();
         let mut sources = HashMap::new();
-        for (index, resolved) in devices.into_iter().enumerate() {
+        let configured = devices.len();
+        let mut refused: Vec<String> = Vec::new();
+        for resolved in devices {
             let mut initial = InitialValues::new().reachable(false);
             let mut seen = Vec::with_capacity(resolved.items.len());
-            for (item_index, item) in resolved.items.iter().enumerate() {
+            for item in &resolved.items {
                 let value = item
                     .constant
                     .clone()
                     .unwrap_or_else(|| attributes::placeholder(item.attribute));
                 initial = initial.with(item.part, item.attribute.attribute, value);
                 seen.push(item.constant.is_some());
+            }
+            // One device the engine refuses (capacity, a duplicate key, a spec it cannot
+            // serve) is reported and left out; the others are still bridged.
+            let handle = match ctx.devices().add(resolved.spec.clone(), initial).await {
+                Ok(handle) => handle,
+                Err(error) => {
+                    log::warn!(
+                        "{}: device {} not added: {error}; the other devices are bridged",
+                        ctx.instance(),
+                        resolved.key()
+                    );
+                    refused.push(resolved.key().to_string());
+                    continue;
+                }
+            };
+            // The routes name the device by its position among the bridged ones.
+            let index = states.len();
+            for (item_index, item) in resolved.items.iter().enumerate() {
                 if let Some(topic) = &item.status_topic {
                     routes
                         .entry(topic.clone())
@@ -369,7 +391,6 @@ impl Runner {
                     .or_default()
                     .push(Route::Online(index));
             }
-            let handle = ctx.devices().add(resolved.spec.clone(), initial).await?;
             log::info!(
                 "{}: device {} ({} part(s)) added from {}",
                 ctx.instance(),
@@ -384,6 +405,14 @@ impl Runner {
                 online: None,
                 reachable: false,
             });
+        }
+        if configured > 0 && states.is_empty() {
+            // Nothing to bridge: a running adapter that serves no device would only look
+            // healthy. The error is not retried, because the same devices fail again.
+            return Err(Error::Config(format!(
+                "none of the {configured} configured devices could be added ({})",
+                refused.join(", ")
+            )));
         }
 
         let options = mqtt_options(&config, &instance, &url, tls);
@@ -414,6 +443,7 @@ impl Runner {
             stop_network,
             network: Some(network),
             devices: states,
+            refused,
             routes,
             sources,
             published: HashMap::new(),
@@ -563,7 +593,11 @@ impl Runner {
         self.losses = 0;
         self.published.clear();
         log::info!("{}: connected to {}", self.ctx.instance(), self.url);
-        self.ctx.set_health(Health::Healthy);
+        self.ctx.set_health(if self.refused.is_empty() {
+            Health::Healthy
+        } else {
+            Health::Degraded(format!("devices not added: {}", self.refused.join(", ")))
+        });
         self.publish_connected();
         self.publish_info();
         self.publish_node_state();

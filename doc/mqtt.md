@@ -223,6 +223,11 @@ attempt); raw traffic at `debug` with the
 prefixes `mqtt >` (published) and `mqtt <` (received); a value the bridge refuses at `warn`; a
 payload the mapping cannot read at `debug`.
 
+A device the engine refuses at start (no endpoint capacity left, a duplicate key) is logged at
+`warn` with its key and the reason, left out, and does not stop the others; the instance reports
+`degraded: devices not added: <keys>`. If none of the configured devices can be added, the
+instance fails with a configuration error and is not restarted.
+
 ## Deviations from the specification
 
 | Specification | matter-rs | Reason |
