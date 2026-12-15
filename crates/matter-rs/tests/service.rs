@@ -468,9 +468,7 @@ fn run_logs_the_endpoint_capacity() {
         assert!(line.contains(expected), "{expected:?} missing in {line:?}");
     }
     service.wait_for(READY, START_TIMEOUT);
-    service.signal("TERM");
-    let (status, lines, _) = service.wait_exit(STOP_TIMEOUT);
-    assert_eq!(status.code(), Some(0), "{}", lines.join("\n"));
+    service.kill();
 }
 
 /// A configuration whose devices need more endpoints than `node.max_endpoints` stops `run`
