@@ -160,6 +160,15 @@ pub struct NodeSection {
     /// Discriminator that commissioners use to find the node, 0 to 4095.
     #[schemars(range(max = 4095))]
     pub discriminator: u16,
+    /// The most endpoints the node serves, with endpoint 0 and the aggregator counted. A
+    /// single device takes one endpoint; a composed device takes one per part and one for
+    /// itself. When absent the limit follows the configured devices: what they need plus a
+    /// quarter of that, at least 16, as room for devices that are added while the node runs.
+    /// A file whose devices need more endpoints than the limit is refused. A device added
+    /// beyond the limit while the node runs is refused on its own; the others keep working.
+    #[serde(default)]
+    #[schemars(range(min = 2, max = 65535))]
+    pub max_endpoints: Option<u32>,
 }
 
 /// How the node is reached on the network.

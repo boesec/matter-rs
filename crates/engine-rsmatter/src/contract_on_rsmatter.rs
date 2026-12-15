@@ -236,6 +236,103 @@ fn configured_capacity_is_reported() {
     stop(&*node);
 }
 
+/// An endpoint added beyond the capacity is refused on its own: the node keeps running, the
+/// endpoints it has keep their values and take new ones, and the room a removal frees is
+/// usable again. A composed device that only partly fits leaves what was added before the
+/// refusal for the product to remove (the bridge role does).
+#[test]
+fn add_beyond_capacity_fails_for_that_endpoint_only() {
+    let engine = engine().with_endpoint_capacity(3);
+    let node = start(&engine, Arc::new(MemoryStorage::new()));
+    let (first, second, parent, child) = (
+        EndpointId::new(2),
+        EndpointId::new(3),
+        EndpointId::new(10),
+        EndpointId::new(11),
+    );
+    block_on(node.add_endpoint(light(first))).unwrap();
+    block_on(node.add_endpoint(light(second))).unwrap();
+    block_on(node.set_attribute(first, ON_OFF, ON_OFF_ATTRIBUTE, Value::Bool(true))).unwrap();
+
+    // A composed device: its parent takes the last free place, its part finds none.
+    block_on(node.add_endpoint(light(parent))).unwrap();
+    let part = EndpointDescription {
+        parent: Some(parent),
+        ..light(child)
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            block_on(node.add_endpoint(part.clone())),
+            Err(Error::CapacityExceeded { what: "endpoints" })
+        );
+    }
+
+    // Nothing of the refused endpoint exists, and the others are untouched and still served.
+    assert_eq!(engine.read_attribute(child, ON_OFF, ON_OFF_ATTRIBUTE), None);
+    assert_eq!(
+        engine.read_attribute(first, ON_OFF, ON_OFF_ATTRIBUTE),
+        Some(Value::Bool(true))
+    );
+    assert_eq!(
+        engine.read_attribute(second, ON_OFF, ON_OFF_ATTRIBUTE),
+        Some(Value::Bool(false))
+    );
+    block_on(node.set_attribute(second, LEVEL, CURRENT_LEVEL, Value::U8(200))).unwrap();
+    assert_eq!(
+        engine.read_attribute(second, LEVEL, CURRENT_LEVEL),
+        Some(Value::U8(200))
+    );
+    assert_eq!(
+        block_on(node.set_attribute(child, ON_OFF, ON_OFF_ATTRIBUTE, Value::Bool(true))),
+        Err(Error::UnknownEndpoint(child))
+    );
+
+    // The product removes the half-added device; the freed place takes another endpoint.
+    block_on(node.remove_endpoint(parent)).unwrap();
+    block_on(node.add_endpoint(light(child))).unwrap();
+    assert_eq!(
+        engine.read_attribute(child, ON_OFF, ON_OFF_ATTRIBUTE),
+        Some(Value::Bool(false))
+    );
+    assert_eq!(
+        block_on(node.add_endpoint(light(parent))),
+        Err(Error::CapacityExceeded { what: "endpoints" })
+    );
+    // The node never stopped over any of it.
+    assert_eq!(
+        block_on(node.commissioning_state()).map(|state| state.commissioned),
+        Ok(false)
+    );
+    stop(&*node);
+}
+
+/// The capacity is a number, not a preallocation: a node sized for several hundred endpoints
+/// takes them all, serves the last like the first and refuses the one beyond.
+#[test]
+fn several_hundred_endpoints_fit_a_capacity_sized_for_them() {
+    const ENDPOINTS: u16 = 400;
+    let engine = engine().with_endpoint_capacity(usize::from(ENDPOINTS));
+    assert_eq!(
+        Engine::capabilities(&engine).max_endpoints,
+        Some(usize::from(ENDPOINTS))
+    );
+    let node = start(&engine, Arc::new(MemoryStorage::new()));
+    for id in 2..2 + ENDPOINTS {
+        block_on(node.add_endpoint(light(EndpointId::new(id)))).unwrap();
+    }
+    let last = EndpointId::new(ENDPOINTS + 1);
+    block_on(node.set_attribute(last, LEVEL, CURRENT_LEVEL, Value::U8(7))).unwrap();
+    assert_eq!(
+        engine.read_attribute(last, LEVEL, CURRENT_LEVEL),
+        Some(Value::U8(7))
+    );
+    assert_eq!(
+        block_on(node.add_endpoint(light(EndpointId::new(ENDPOINTS + 2)))),
+        Err(Error::CapacityExceeded { what: "endpoints" })
+    );
+    stop(&*node);
+}
+
 /// Installs a fabric into `storage` the way a commissioner would leave it: a root CA, a node
 /// operational certificate signed by it and the fabric record under rs-matter's keys.
 fn install_fabric(storage: &Arc<dyn Storage>, fabric_id: u64, node_id: u64) -> u8 {

@@ -24,6 +24,11 @@ node_label = "matter-rs"
 passcode = {{passcode}}
 discriminator = {{discriminator}}
 
+# The most endpoints the node serves, endpoint 0 and the aggregator counted. When absent it
+# follows the configured devices: what they need plus a quarter, at least 16, as room for
+# devices added while the node runs.
+# max_endpoints = 300
+
 [network]
 # interface = "eth0"   # all interfaces when absent
 ipv4 = true

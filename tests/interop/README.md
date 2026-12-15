@@ -32,8 +32,8 @@ uploads `logs/` as an artefact.
 | Path | Purpose |
 |---|---|
 | `conftest.py` | Fixtures: configuration, redactor, harness log, both DUTs, their chip-tools, the commissioned DUTs |
-| `harness/` | The harness: process control with log collection (`process.py`), redaction (`redact.py`), chip-tool with its interactive session (`chiptool.py`), the engine DUT driver (`enginedut.py`), the service DUT (`servicedut.py`), the Mosquitto broker (plain, or with TLS and a password on a CA generated at test time) and the service with an MQTT adapter (`mqtt.py`), the shell (`shell.py`), the Python framework runner (`pythontc.py`), pins and configuration (`config.py`), manual pairing code (`pairing.py`) |
-| `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios |
+| `harness/` | The harness: process control with log collection (`process.py`), redaction (`redact.py`), chip-tool with its interactive session (`chiptool.py`), the engine DUT driver (`enginedut.py`), the plan and the DUT of the scale scenario (`scale.py`), the service DUT (`servicedut.py`), the Mosquitto broker (plain, or with TLS and a password on a CA generated at test time) and the service with an MQTT adapter (`mqtt.py`), the shell (`shell.py`), the Python framework runner (`pythontc.py`), pins and configuration (`config.py`), manual pairing code (`pairing.py`) |
+| `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_scale.py` the scenarios with several hundred bridged devices, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios |
 | `selftest/test_*.py` | Tests of the harness itself; run without Docker |
 | `containers/images.toml` | Every image with tag and digest; the harness pulls by digest |
 | `containers/matterjs/` | `Dockerfile`, `package.json`, `package-lock.json` and `device.mjs` of the matter.js image |
@@ -130,6 +130,31 @@ findings from the first runs shape how the conformance scenario is arranged:
   the engine DUT for that reason; a scenario that needs chip-tool's fabric on this node after a
   framework run would fail at session setup.
 
+### A node with several hundred bridged devices
+
+`scenarios/test_scale.py` starts the engine example a second time as its own device under test
+(`harness/scale.py`): port `INTEROP_SCALE_DUT_PORT` (5546), discriminator
+`INTEROP_SCALE_DISCRIMINATOR` (3846), chip-tool node id 41, without the initial light. Before any
+controller connects, the harness adds `INTEROP_SCALE_DEVICES` bridged devices (250 by default)
+with consecutive endpoint ids from 2 on: four single device types in turn (`on-off-light`,
+`dimmable-light`, `contact-sensor`, `temperature-sensor`) and, as every fifth device, a composed
+one (a `bridged-node` with two tagged on/off lights as its parts). 250 devices are 350 endpoints
+below the aggregator. The example runs with `--endpoint-capacity` set to the plan plus the four
+endpoints the scenarios add at run time, so the node is exactly full when they are added, and
+with `--heap-stats`.
+
+| Scenario | What it shows |
+|---|---|
+| `test_scale_chiptool_commissions_and_reads_every_device` | chip-tool commissions the node; the aggregator's `PartsList` is exactly the planned endpoints, the root's the same plus the aggregator, a composed device lists its two parts, and the light at the highest endpoint id answers a read |
+| `test_scale_chiptool_wildcard_subscription_reports_changes_adds_and_removals` | one wildcard subscription in an interactive chip-tool session: the priming report names every endpoint; a single change is reported with its new value; a burst of 40 changes spread over the node (more than the engine tracks one by one, so it falls back to reporting whole endpoints or the whole node) delivers all 40 new values; a single and a composed device added at run time are reported, listed and readable, and `ConfigurationVersion` increased; one device more than the capacity is refused by the DUT with a capacity error while the subscription keeps reporting and the endpoint answers `UnsupportedEndpoint`; removing the composed device removes its parts, shortens the lists, and frees the capacity |
+| `test_scale_matterjs_subscribes_and_follows_changes` | the matter.js shell joins through an enhanced commissioning window as a second fabric, subscribes to everything and knows every endpoint; it prints a changed value, a device added at run time (its endpoint and the new `PartsList`), a change on that device, and the shorter `PartsList` after each of two removals; chip-tool then reads the aggregator's `PartsList` as planned again |
+| `test_scale_node_reports_its_memory_use` | the node stops cleanly; its resident set (`VmRSS`, `VmHWM` from `/proc`) and the heap peak its counting allocator prints on exit are written to the test output and `logs/harness.log`. The numbers are recorded, not judged |
+
+The device count follows `INTEROP_SCALE_DEVICES`; a run with fewer devices uses the same
+scenarios. The reports of chip-tool are matched attribute by attribute (`ReportScanner` in
+`harness/chiptool.py`): a value counts only below the report header of its own endpoint, cluster
+and attribute.
+
 ### The service binary as device under test
 
 `scenarios/test_service.py` runs the service binary `matter-rs run` itself, as a third device
@@ -197,7 +222,8 @@ and 3845) with their logs in `logs/dut-mqtt-tls/` and `logs/dut-mqtt-tls-wrong-c
 
 `selftest/` covers the harness without Docker: the manual pairing code against the well-known
 development vector (`20202021`/`3840` gives `34970112332`), redaction and secret capture, process
-control with timeouts, configuration and DUT swapping, parsing of the framework summary, the TLS
+control with timeouts, configuration and DUT swapping, parsing of the framework summary, the plan
+of the scale scenario and the scanner for chip-tool's reports, the TLS
 material of the MQTT TLS broker (the broker certificate checks against its CA only; needs
 `openssl`) and its password file format.
 
@@ -338,6 +364,8 @@ All settings are environment variables with defaults (`harness/config.py`):
 | `INTEROP_MQTT_PORT` | `1884` | Port of the Mosquitto broker of the MQTT scenarios |
 | `INTEROP_MQTT_TLS_PORT` | `8884` | Port of the TLS-only Mosquitto broker of the MQTT TLS scenarios |
 | `INTEROP_MQTT_SERVICE_DUT_PORT`, `INTEROP_MQTT_DISCRIMINATOR` | `5543`, `3843` | UDP port and long discriminator of the service with the MQTT adapter |
+| `INTEROP_SCALE_DUT_PORT`, `INTEROP_SCALE_DISCRIMINATOR` | `5546`, `3846` | UDP port and long discriminator of the engine example in the scale scenarios |
+| `INTEROP_SCALE_DEVICES` | `250` | Number of bridged devices of the scale scenarios (every fifth one composed of three endpoints) |
 
 ### Swapping the device under test
 
@@ -361,7 +389,8 @@ goes into `pics/` and is referenced from the Python scenario.
 
 Every process the harness starts writes to a file under `logs/` (`dut/` for both devices,
 `chip-tool/`, `matterjs-shell/`, `python-tc/`, `broken-dut/`, and for the engine device
-`engine-chip-tool/` with the interactive sessions and `engine-python-tc/`), the harness itself
+`engine-chip-tool/` with the interactive sessions and `engine-python-tc/`, for the scale node
+`scale-chip-tool/` and `scale-matterjs-shell/`), the harness itself
 to `logs/harness.log`, and the workflow adds `logs/pytest.log`. All of it passes through one
 redactor:
 

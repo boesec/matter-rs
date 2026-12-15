@@ -307,8 +307,43 @@
 //!   not be described, the engine serves it.
 //! - Writes of single list elements (chunked list writes) are refused with `InvalidAction`;
 //!   whole-list writes reach the product.
-//! - The capabilities are compile-time: 5 fabrics, 15 subscriptions, and the endpoint capacity
-//!   of this engine ([`DEFAULT_ENDPOINT_CAPACITY`], configurable).
+//! - 5 fabrics and 15 subscriptions are compile-time limits of rs-matter's defaults. The
+//!   endpoint capacity is a run-time number ([`RsMatterEngine::with_endpoint_capacity`],
+//!   [`DEFAULT_ENDPOINT_CAPACITY`] when it is not set): it bounds what the product may add and
+//!   reserves no memory, an endpoint costs memory only once it exists. An add beyond it fails
+//!   with [`matter_rs_engine::Error::CapacityExceeded`] and leaves the node as it was.
+//!
+//! # Nodes with many endpoints
+//!
+//! Shown with 250 bridged devices on 350 endpoints against chip-tool and the matter.js shell
+//! (the interop scenarios `test_scale_*`), and with 1000 devices on 1400 endpoints against the
+//! matter.js shell alone. What a large node meets in rs-matter at the pinned revision:
+//!
+//! - **A report that ends exactly at the end of a message fails.** rs-matter reserves bytes
+//!   for the end of a report message, but closes the attribute report array (and writes an
+//!   empty event report array) before it releases that reserve. A report whose last attribute
+//!   leaves fewer than four free bytes is abandoned with `NoSpace`, the subscription is
+//!   dropped, and the same request fails again while the node's content is the same. A
+//!   wildcard read of a few dozen endpoints meets this by layout alone. The handler of this
+//!   crate therefore answers `NoSpace` itself when an attribute would end within the last bytes
+//!   of a message (`REPORT_TAIL_ROOM` in `handler.rs`), which makes rs-matter start a new
+//!   chunk. The attributes rs-matter's own handlers serve on endpoint 0 are not covered; they
+//!   are reported first, the endpoints of this crate follow in the same request.
+//! - **More than 16 pending changes are reported coarsely.** rs-matter remembers at most 16
+//!   changed attributes; beyond that it widens them to whole endpoints and then to the whole
+//!   node. A burst of changes on many endpoints therefore makes every subscriber receive the
+//!   node once in full (about 210 messages for 350 endpoints). Nothing is lost.
+//! - **A subscription request is kept in 256 bytes.** rs-matter drops the data version filters
+//!   of a larger request (the controller then receives everything once) and refuses a request
+//!   whose paths alone do not fit; by the sizes in rs-matter that is the case from roughly a
+//!   dozen concrete attribute paths on (computed, not measured). Wildcard subscriptions are not
+//!   affected.
+//! - **Events are kept in three ring buffers of 256 bytes**, one per priority; older events
+//!   are overwritten.
+//!
+//! At an upgrade of the pin, check whether the first item is fixed upstream (the `end_container`
+//! calls in `report_attributes` and `report_events` of `rs-matter-im` against the `expand` in
+//! `end_reply`) and remove the tail room if so.
 //!
 //! # Secrets
 //!

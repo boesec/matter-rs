@@ -14,11 +14,13 @@ from __future__ import annotations
 
 import logging
 import re
+import time
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 from harness.config import HarnessConfig
 from harness.docker import DBUS_CLIENT_SECURITY_OPTS, run_command
-from harness.process import HarnessError, ManagedProcess
+from harness.process import HarnessError, HarnessTimeout, ManagedProcess
 from harness.redact import Redactor
 
 CHIP_TOOL = "/root/chip-tool"
@@ -31,11 +33,54 @@ LIST_HEADER = r"{name}:\s*(\d+) entries"
 LIST_ENTRY = re.compile(r"\[\d+\]:\s*(\S+)")
 RESPONSE_FAILURE = r"Response Failure: (.*)"
 UNSUPPORTED_ENDPOINT = r"UNSUPPORTED_ENDPOINT"
+# The header chip-tool prints for every attribute of a report; the value follows on the next
+# lines, up to the header of the next attribute.
+REPORT_HEADER = re.compile(
+    r"Endpoint: (\d+) Cluster: 0x([0-9A-Fa-f]{4})_([0-9A-Fa-f]{4}) Attribute 0x([0-9A-Fa-f]{4})_([0-9A-Fa-f]{4})"
+)
+# How often a wait for report values looks at the output again.
+REPORT_POLL_SECONDS = 0.2
+
+# One attribute of a report: endpoint, cluster id, attribute id.
+ReportPath = tuple[int, int, int]
 
 
 def attribute_report(endpoint: int, cluster: int) -> str:
     """The pattern of chip-tool's report header for an attribute of ``cluster`` on ``endpoint``."""
     return rf"Endpoint: {endpoint} Cluster: 0x{cluster >> 16:04X}_{cluster & 0xFFFF:04X} Attribute 0x"
+
+
+class ReportScanner:
+    """Follows chip-tool's report output line by line and ticks off expected attribute values.
+
+    ``expected`` maps an attribute to the pattern of its value line. A value counts when it is
+    printed below the header of exactly that attribute, so the same text for another endpoint
+    does not satisfy the wait. The scanner also remembers every endpoint it saw a header for.
+    """
+
+    def __init__(self, expected: Mapping[ReportPath, str] | None = None) -> None:
+        self._pending = {path: re.compile(pattern) for path, pattern in (expected or {}).items()}
+        self._current: ReportPath | None = None
+        self.endpoints: set[int] = set()
+
+    @property
+    def pending(self) -> tuple[ReportPath, ...]:
+        """The expected attributes whose value was not seen yet, in ascending order."""
+        return tuple(sorted(self._pending))
+
+    def feed(self, lines: Iterable[str]) -> None:
+        for line in lines:
+            header = REPORT_HEADER.search(line)
+            if header:
+                endpoint = int(header.group(1))
+                cluster = int(header.group(2) + header.group(3), 16)
+                attribute = int(header.group(4) + header.group(5), 16)
+                self._current = (endpoint, cluster, attribute)
+                self.endpoints.add(endpoint)
+                continue
+            pattern = self._pending.get(self._current) if self._current is not None else None
+            if pattern is not None and pattern.search(line):
+                del self._pending[self._current]
 
 
 class ChipTool:
@@ -319,11 +364,48 @@ class ChipToolInteractive:
     def subscribe_on_off(self, node_id: int, endpoint: int, *, min_interval: int = 0, max_interval: int = 10) -> int:
         return self.subscribe(f"onoff subscribe on-off {min_interval} {max_interval} {node_id} {endpoint}")
 
-    def subscribe_all(self, node_id: int, *, min_interval: int = 0, max_interval: int = 10) -> int:
+    def subscribe_all(
+        self, node_id: int, *, min_interval: int = 0, max_interval: int = 10, timeout: float = 60.0
+    ) -> int:
         """A wildcard subscription to every attribute of every cluster on every endpoint."""
         return self.subscribe(
-            f"any subscribe-by-id 0xFFFFFFFF 0xFFFFFFFF {min_interval} {max_interval} {node_id} 0xFFFF"
+            f"any subscribe-by-id 0xFFFFFFFF 0xFFFFFFFF {min_interval} {max_interval} {node_id} 0xFFFF", timeout
         )
+
+    def reported_endpoints(self, since: int = 0, until: int | None = None) -> set[int]:
+        """Every endpoint the session printed an attribute report for between two output marks."""
+        scanner = ReportScanner()
+        scanner.feed(self._running().lines[since:until])
+        return scanner.endpoints
+
+    def wait_for_values(self, expected: Mapping[ReportPath, str], timeout: float, since: int = 0) -> None:
+        """Block until every attribute in ``expected`` was reported with a matching value line.
+
+        ``expected`` maps ``(endpoint, cluster, attribute)`` to the pattern of the value chip-tool
+        prints below that attribute's header. Raises :class:`HarnessTimeout` naming what is
+        still missing.
+        """
+        process = self._running()
+        scanner = ReportScanner(expected)
+        deadline = time.monotonic() + timeout
+        position = since
+        while True:
+            lines = process.lines
+            scanner.feed(lines[position:])
+            position = len(lines)
+            if not scanner.pending:
+                return
+            if time.monotonic() >= deadline or process.returncode is not None:
+                missing = ", ".join(
+                    f"{endpoint}/0x{cluster:04X}/0x{attribute:04X}"
+                    for endpoint, cluster, attribute in scanner.pending[:10]
+                )
+                raise HarnessTimeout(
+                    f"{process.name}: {len(scanner.pending)} of {len(expected)} expected attribute reports did not "
+                    f"arrive within {timeout:.0f} s (first missing: {missing}).\n"
+                    f"Last lines of {process.log_path.name}:\n{process.tail()}"
+                )
+            time.sleep(REPORT_POLL_SECONDS)
 
     def close(self) -> None:
         if self.process is None:

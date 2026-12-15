@@ -13,6 +13,9 @@
 //!   resolved, or a [`Report`] with every error and warning, each with file, line and column.
 //!   The `[devices.<id>]` tables are checked against the mapping rules of their adapter's kind
 //!   and come back typed (with the bridge role).
+//! - [`EndpointCapacity`] is how many endpoints the node is sized for: what the configured
+//!   devices need plus a headroom, or `[node] max_endpoints`; a file that needs more than the
+//!   limit does not load.
 //! - [`SecretValue`] is the form of a secret in the file; loading turns it into the engine's
 //!   [`Secret`](matter_rs_engine::Secret).
 //! - [`redact_secrets`] shows a file without its secrets and [`restore_secrets`] puts the secrets
@@ -27,6 +30,7 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 
 mod adapters;
+mod capacity;
 mod diagnostic;
 mod environment;
 mod error;
@@ -45,6 +49,10 @@ mod validate;
 use std::path::Path;
 
 pub use adapters::{AdapterConfig, AdapterKind, adapter_kinds};
+pub use capacity::{
+    CapacityError, ENDPOINT_HEADROOM_PERCENT, EndpointCapacity, FIXED_ENDPOINTS, MAX_ENDPOINTS,
+    MIN_ENDPOINT_HEADROOM, derived_limit, endpoints_needed,
+};
 pub use diagnostic::{Diagnostic, Location, Report, Severity};
 pub use environment::{Environment, Platform, SystemEnvironment};
 pub use error::Error;

@@ -174,6 +174,13 @@ pub(crate) fn network(config: &Config) -> NetworkConfig {
     }
 }
 
+/// The engine for the configuration: sized for the endpoints the configuration allows. The
+/// limit of the configuration counts endpoint 0 and the aggregator; the engine's capacity is
+/// what the bridged devices may take besides the two.
+pub(crate) fn engine(config: &Config) -> RsMatterEngine {
+    RsMatterEngine::new().with_endpoint_capacity(config.node.endpoints.bridged())
+}
+
 /// The unique id of the node: generated once (16 random bytes in hexadecimal) and kept in the
 /// state directory, so that it is stable across restarts and distinct between installations.
 /// The engine derives the node's mDNS host name from it.
@@ -392,7 +399,19 @@ async fn serve_bridge(
         })?);
     let identity = identity(&config, unique_id(&*storage)?);
     let network = network(&config);
-    let engine = Arc::new(RsMatterEngine::new());
+    let engine = Arc::new(engine(&config));
+    let endpoints = config.node.endpoints;
+    info!(
+        needed = endpoints.needed,
+        limit = endpoints.limit,
+        headroom = endpoints.headroom(),
+        source = if endpoints.configured {
+            "node.max_endpoints"
+        } else {
+            "derived from the configured devices"
+        },
+        "endpoint capacity"
+    );
     let bridge = Bridge::start_with(
         Box::new(SharedEngine(Arc::clone(&engine))),
         identity,
@@ -554,9 +573,53 @@ async fn pump_events(supervisor: Supervisor) -> StopReason {
 
 #[cfg(test)]
 mod tests {
-    use matter_rs_engine::{MemoryStorage, Storage};
+    use matter_rs_config::{ConfigSource, SystemEnvironment, load_source};
+    use matter_rs_engine::{Engine, MemoryStorage, Storage};
 
-    use super::{UNIQUE_ID_KEY, unique_id};
+    use super::{UNIQUE_ID_KEY, engine, unique_id};
+
+    /// The endpoint capacity the engine reports for a configuration text.
+    fn engine_capacity(text: &str) -> Option<usize> {
+        let source = ConfigSource {
+            name: "config.toml",
+            text,
+            directory: None,
+            mode: None,
+        };
+        let loaded = load_source(&source, &SystemEnvironment).expect("the configuration loads");
+        engine(&loaded.config).capabilities().max_endpoints
+    }
+
+    const NODE: &str =
+        "[node]\npasscode = 73914826\ndiscriminator = 2049\n[state]\ndir = \"state\"\n";
+
+    #[test]
+    fn engine_capacity_follows_the_configuration() {
+        // No devices: the minimum headroom of 16 endpoints for devices added later.
+        assert_eq!(engine_capacity(NODE), Some(16));
+        // `max_endpoints` counts endpoint 0 and the aggregator, the engine's capacity does not.
+        let limited = NODE.replace(
+            "discriminator = 2049",
+            "discriminator = 2049\nmax_endpoints = 300",
+        );
+        assert_eq!(engine_capacity(&limited), Some(298));
+    }
+
+    /// A single device and a composed one with two parts need four endpoints besides the two
+    /// fixed ones; the derived limit adds the minimum headroom.
+    #[cfg(feature = "adapter-mqtt")]
+    #[test]
+    fn engine_capacity_counts_the_configured_devices_and_parts() {
+        let text = format!(
+            "{NODE}[bridge]\n[adapters.home]\nkind = \"mqtt\"\nurl = \"mqtt://127.0.0.1:1\"\n\n\
+             [devices.lamp]\nkind = \"on-off-light\"\nadapter = \"home\"\n\
+             mapping = {{ source = \"x/lamp\" }}\n\n\
+             [devices.strip]\nadapter = \"home\"\n\
+             parts = [{{ kind = \"on-off-plug-in-unit\" }}, {{ kind = \"on-off-plug-in-unit\" }}]\n\
+             mapping = {{ source = \"x/strip\", parts = [{{ prefix = \"left\" }}, {{ prefix = \"right\" }}] }}\n"
+        );
+        assert_eq!(engine_capacity(&text), Some(4 + 16));
+    }
 
     #[test]
     fn unique_id_is_generated_once_and_kept() {

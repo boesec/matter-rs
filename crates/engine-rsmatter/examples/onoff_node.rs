@@ -12,7 +12,7 @@
 //! ```text
 //! onoff_node [--state-dir DIR] [--interface NAME] [--port N] [--discriminator N]
 //!            [--passcode N] [--ipv4-only] [--print-pairing] [--no-initial-device]
-//!            [--heap-stats]
+//!            [--endpoint-capacity N] [--heap-stats]
 //! ```
 //!
 //! Unless `--no-initial-device` is given, the node starts with one on/off light at endpoint 2,
@@ -20,6 +20,10 @@
 //! directory also keeps the engine's fabrics. `--print-pairing` prints the manual pairing
 //! code and the QR text on standard output at start; both are secrets and are printed only on
 //! this explicit request (or on the `pairing` command below).
+//!
+//! `--endpoint-capacity` sets how many endpoints the node takes besides endpoint 0 and the
+//! aggregator (the engine's default when absent); an `add` beyond it is answered `err` and
+//! changes nothing else.
 //!
 //! `--heap-stats` prints the heap use of the process when it exits after `quit`: the lines
 //! `heap peak: <bytes>` (the most heap ever allocated at once) and `heap current: <bytes>`. The
@@ -160,6 +164,7 @@ struct Options {
     ipv4_only: bool,
     print_pairing: bool,
     initial_device: bool,
+    endpoint_capacity: Option<usize>,
     heap_stats: bool,
 }
 
@@ -173,6 +178,7 @@ fn parse_options() -> Result<Options, String> {
         ipv4_only: false,
         print_pairing: false,
         initial_device: true,
+        endpoint_capacity: None,
         heap_stats: false,
     };
     let mut args = std::env::args().skip(1);
@@ -199,6 +205,13 @@ fn parse_options() -> Result<Options, String> {
             "--ipv4-only" => options.ipv4_only = true,
             "--print-pairing" => options.print_pairing = true,
             "--no-initial-device" => options.initial_device = false,
+            "--endpoint-capacity" => {
+                options.endpoint_capacity = Some(
+                    value("--endpoint-capacity")?
+                        .parse()
+                        .map_err(|e| format!("--endpoint-capacity: {e}"))?,
+                );
+            }
             "--heap-stats" => options.heap_stats = true,
             other => return Err(format!("unknown argument {other}")),
         }
@@ -1041,7 +1054,10 @@ fn run(options: Options) -> Result<(), String> {
         print_pairing(info.manual_code.expose(), info.qr_text.expose());
     }
 
-    let engine = RsMatterEngine::new();
+    let engine = match options.endpoint_capacity {
+        Some(capacity) => RsMatterEngine::new().with_endpoint_capacity(capacity),
+        None => RsMatterEngine::new(),
+    };
     let node = block_on(engine.start(
         identity.clone(),
         network,

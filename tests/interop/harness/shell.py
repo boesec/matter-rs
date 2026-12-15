@@ -28,17 +28,20 @@ class MatterShell:
         logs_dir: Path,
         *,
         node_num: int = 1,
+        component: str = "shell",
     ) -> None:
+        """A shell whose container and storage volume are named after ``component``."""
         self._config = config
         self._redactor = redactor
         self._logger = logger
         self._logs_dir = logs_dir
         self._node_num = node_num
-        self.volume = config.volume_name("shell")
+        self._component = component
+        self.volume = config.volume_name(component)
         self.process: ManagedProcess | None = None
 
     def start(self, timeout: float = 120.0) -> None:
-        name = self._config.container_name("shell")
+        name = self._config.container_name(self._component)
         command = run_command(
             self._config.matterjs_image,
             # The shell's entry point is called directly: the package's `bin` points to a
@@ -53,7 +56,7 @@ class MatterShell:
         self.process = ManagedProcess(
             "matter.js shell",
             command,
-            self._logs_dir / "matterjs-shell.log",
+            self._logs_dir / f"matterjs-{self._component}.log",
             self._redactor,
             self._logger,
             stdin=True,
@@ -96,6 +99,28 @@ class MatterShell:
             timeout,
         )
         return match.group(1) == "true"
+
+    def mark(self) -> int:
+        """The current line count of the output; pass it to :meth:`wait_for` as ``since``."""
+        assert self.process is not None, "shell not started"
+        return self.process.mark()
+
+    def wait_for(self, pattern: str, timeout: float, since: int = 0) -> re.Match[str]:
+        """Wait for a line the shell prints on its own, such as a reported attribute change."""
+        assert self.process is not None, "shell not started"
+        return self.process.wait_for(pattern, timeout, since)
+
+    def subscribe(self, node_id: int, timeout: float = 300.0) -> int:
+        """Subscribe to every attribute and event of a node and wait until the subscription is active.
+
+        Returns the output mark at that time, so that changes after the priming report can be
+        searched from there.
+        """
+        assert self.process is not None, "shell not started"
+        since = self.process.mark()
+        self.process.send(f"subscribe {node_id}")
+        self.process.wait_for(rf"(?<![0-9]){node_id}: subscription active", timeout, since)
+        return self.process.mark()
 
     def close(self) -> None:
         if self.process is None:
