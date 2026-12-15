@@ -1299,3 +1299,351 @@ mod management {
         );
     }
 }
+
+#[test]
+fn devices_file_without_role_names_feature() {
+    let build = Build {
+        role_bridge: false,
+        ..build()
+    };
+    let errors = errors_with(
+        &format!("devices_file = \"devices.toml\"\n{MINIMAL}"),
+        &environment(),
+        &build,
+    );
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert_eq!(errors[0].location, at(1, 1));
+    assert!(errors[0].message.contains("`role-bridge`"), "{}", errors[0]);
+}
+
+#[cfg(all(feature = "role-bridge", feature = "adapter-mqtt"))]
+mod devices_file {
+    //! The devices file a configuration names with `devices_file`.
+
+    use std::path::{Path, PathBuf};
+
+    use matter_rs_bridge::DeviceKind;
+
+    use super::{FILE, MINIMAL, build, environment};
+    use crate::capacity::EndpointCapacity;
+    use crate::diagnostic::Diagnostic;
+    use crate::environment::fake::FakeEnvironment;
+    use crate::error::Error;
+    use crate::load::{ConfigSource, Loaded, load_with_build};
+
+    /// A main file in `/etc/matter-rs` that names `devices.toml` and has one device of its own.
+    fn main_file(extra: &str) -> String {
+        format!(
+            "devices_file = \"devices.toml\"\n{MINIMAL}{extra}[bridge]\n\n[adapters.home]\n\
+             kind = \"mqtt\"\nurl = \"mqtt://broker.local\"\n\n[devices.lamp]\n\
+             kind = \"on-off-light\"\nadapter = \"home\"\nmapping = {{ source = \"hue/lamp\" }}\n"
+        )
+    }
+
+    const DEVICES: &str = "# Edited by hand.
+[devices.thermometer]
+kind = \"temperature-sensor\"
+adapter = \"home\"
+name = \"Thermometer\"
+[devices.thermometer.mapping]
+source = \"hue/thermometer\"
+items.temperature.factor = 100
+
+[devices.strip]
+adapter = \"home\"
+parts = [{ kind = \"on-off-plug-in-unit\" }, { kind = \"on-off-plug-in-unit\" }]
+mapping = { source = \"hue/strip\" }
+";
+
+    fn load_in(
+        directory: Option<&Path>,
+        text: &str,
+        environment: &FakeEnvironment,
+    ) -> Result<Loaded, Error> {
+        let source = ConfigSource {
+            name: FILE,
+            text,
+            directory,
+            mode: None,
+        };
+        load_with_build(&source, environment, &build())
+    }
+
+    fn load(text: &str, devices: &str) -> Result<Loaded, Error> {
+        let environment = environment().with_file("/etc/matter-rs/devices.toml", devices);
+        load_in(Some(Path::new("/etc/matter-rs")), text, &environment)
+    }
+
+    fn loaded(text: &str, devices: &str) -> Loaded {
+        match load(text, devices) {
+            Ok(loaded) => loaded,
+            Err(Error::Invalid(report)) => panic!("unexpected errors:\n{report}"),
+            Err(error) => panic!("unexpected error: {error}"),
+        }
+    }
+
+    fn errors(text: &str, devices: &str) -> Vec<Diagnostic> {
+        match load(text, devices) {
+            Ok(loaded) => panic!("expected errors, the file loaded: {loaded:?}"),
+            Err(Error::Invalid(report)) => report.errors().cloned().collect(),
+            Err(error) => panic!("unexpected error: {error}"),
+        }
+    }
+
+    fn messages(text: &str, devices: &str) -> Vec<String> {
+        errors(text, devices)
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn devices_of_both_files_are_loaded_and_typed() {
+        let loaded = loaded(&main_file(""), DEVICES);
+        let config = &loaded.config;
+        assert_eq!(
+            config.devices_file.as_deref(),
+            Some(Path::new("/etc/matter-rs/devices.toml"))
+        );
+        assert_eq!(
+            config.devices.keys().collect::<Vec<_>>(),
+            ["lamp", "strip", "thermometer"]
+        );
+        let thermometer = &config.devices["thermometer"];
+        assert_eq!(thermometer.name, "Thermometer");
+        assert_eq!(thermometer.adapter, "home");
+        assert_eq!(thermometer.parts[0].kind, DeviceKind::TemperatureSensor);
+        assert_eq!(config.devices["strip"].parts.len(), 2);
+        assert_eq!(config.mqtt_devices("home").len(), 3);
+        assert_eq!(
+            loaded.sections,
+            [
+                "adapters.home",
+                "bridge",
+                "devices.lamp",
+                "devices.strip",
+                "devices.thermometer",
+                "node"
+            ]
+        );
+        assert_eq!(loaded.report.diagnostics(), []);
+    }
+
+    #[test]
+    fn a_file_without_the_key_has_no_devices_file() {
+        let text = main_file("").replace("devices_file = \"devices.toml\"\n", "");
+        let loaded = loaded(&text, DEVICES);
+        assert_eq!(loaded.config.devices_file, None);
+        assert_eq!(loaded.config.devices.len(), 1);
+    }
+
+    #[test]
+    fn an_empty_devices_file_is_valid() {
+        for devices in ["", "\n# nothing yet\n"] {
+            let loaded = loaded(&main_file(""), devices);
+            assert_eq!(loaded.config.devices.len(), 1);
+            assert!(loaded.config.devices_file.is_some());
+        }
+    }
+
+    #[test]
+    fn the_path_is_relative_to_the_main_file_or_absolute() {
+        // Relative: next to the main file, also in a directory below it.
+        let text = main_file("").replace("devices.toml", "lists/zigbee.toml");
+        let files = environment().with_file("/etc/matter-rs/lists/zigbee.toml", DEVICES);
+        let loaded = load_in(Some(Path::new("/etc/matter-rs")), &text, &files)
+            .expect("the configuration loads");
+        assert_eq!(
+            loaded.config.devices_file,
+            Some(PathBuf::from("/etc/matter-rs/lists/zigbee.toml"))
+        );
+        assert_eq!(loaded.config.devices.len(), 3);
+
+        // Absolute: as written, wherever the main file is.
+        let text = main_file("").replace("devices.toml", "/srv/devices.toml");
+        let files = environment().with_file("/srv/devices.toml", DEVICES);
+        let loaded = load_in(Some(Path::new("/etc/matter-rs")), &text, &files)
+            .expect("the configuration loads");
+        assert_eq!(
+            loaded.config.devices_file,
+            Some(PathBuf::from("/srv/devices.toml"))
+        );
+
+        // Without a directory of the main file the path stays as written.
+        let files = environment().with_file("devices.toml", DEVICES);
+        let loaded = load_in(None, &main_file(""), &files).expect("the configuration loads");
+        assert_eq!(
+            loaded.config.devices_file,
+            Some(PathBuf::from("devices.toml"))
+        );
+    }
+
+    #[test]
+    fn a_devices_file_that_cannot_be_read_is_an_error_at_the_key() {
+        let Err(Error::Invalid(report)) = load_in(
+            Some(Path::new("/etc/matter-rs")),
+            &main_file(""),
+            &environment(),
+        ) else {
+            panic!("a missing devices file must not load");
+        };
+        let errors: Vec<String> = report.errors().map(ToString::to_string).collect();
+        assert_eq!(
+            errors,
+            ["config.toml:1:16: error: cannot read the devices file \
+              `/etc/matter-rs/devices.toml`: file not found"]
+        );
+    }
+
+    #[test]
+    fn an_empty_path_and_a_wrong_type_are_errors() {
+        let text = main_file("").replace("\"devices.toml\"", "\"\"");
+        assert_eq!(
+            messages(&text, DEVICES),
+            ["config.toml:1:16: error: `devices_file` must not be empty"]
+        );
+        let text = main_file("").replace("\"devices.toml\"", "7");
+        assert_eq!(
+            messages(&text, DEVICES),
+            ["config.toml:1:16: error: `devices_file` must be a string, found an integer"]
+        );
+    }
+
+    #[test]
+    fn an_id_in_both_files_is_refused_with_both_locations() {
+        let devices = format!(
+            "{DEVICES}\n[devices.lamp]\nkind = \"on-off-light\"\nadapter = \"home\"\n\
+             mapping = {{ source = \"hue/other\" }}\n"
+        );
+        let expected = "device `lamp` is defined twice: at `config.toml:11:10` and at \
+                        `/etc/matter-rs/devices.toml:15:10`; remove one of the two tables";
+        assert_eq!(
+            messages(&main_file(""), &devices),
+            [
+                format!("config.toml:11:10: error: {expected}"),
+                format!("/etc/matter-rs/devices.toml:15:10: error: {expected}"),
+            ]
+        );
+    }
+
+    #[test]
+    fn errors_in_the_devices_file_name_it_with_line_and_column() {
+        let devices = "[devices.sensor]
+kind = \"thermometer\"
+adapter = \"cellar\"
+mapping = { source = \"hue/sensor\" }
+
+[devices.spot]
+kind = \"dimmable-light\"
+adapter = \"home\"
+colour = \"red\"
+[devices.spot.mapping]
+source = \"hue/spot\"
+items.level.scale = [0, 100]
+items.level.factor = 2
+";
+        let messages = messages(&main_file(""), devices);
+        assert_eq!(messages.len(), 3, "{messages:#?}");
+        assert!(
+            messages[0].starts_with(
+                "/etc/matter-rs/devices.toml:2:8: error: `devices.sensor.kind` is not a device \
+                 kind"
+            ),
+            "{messages:#?}"
+        );
+        assert_eq!(
+            messages[1],
+            "/etc/matter-rs/devices.toml:3:11: error: `devices.sensor.adapter` names no \
+             `[adapters.<id>]` table; known adapters are `home`"
+        );
+        assert!(
+            messages[2].starts_with(
+                "/etc/matter-rs/devices.toml:9:1: error: unknown key `colour` in \
+                 `[devices.spot]`"
+            ),
+            "{messages:#?}"
+        );
+        // A mapping rule of the adapter, found when the tables are typed.
+        let devices = devices.replace("colour = \"red\"\n", "").replace(
+            "kind = \"thermometer\"\nadapter = \"cellar\"",
+            "kind = \"temperature-sensor\"\nadapter = \"home\"",
+        );
+        let messages = super::devices_file::messages(&main_file(""), &devices);
+        assert_eq!(messages.len(), 1, "{messages:#?}");
+        assert!(
+            messages[0].starts_with("/etc/matter-rs/devices.toml:"),
+            "{messages:#?}"
+        );
+        assert!(
+            messages[0].contains("`mapping.items.level"),
+            "{messages:#?}"
+        );
+    }
+
+    #[test]
+    fn a_devices_file_holds_device_tables_only() {
+        let devices = format!("name = \"x\"\n{DEVICES}\n[node]\ndiscriminator = 1\n");
+        assert_eq!(
+            messages(&main_file(""), &devices),
+            [
+                "/etc/matter-rs/devices.toml:1:1: error: unknown key `name`; a devices file \
+                 holds `[devices.<id>]` tables only",
+                "/etc/matter-rs/devices.toml:16:2: error: unknown key `node`; a devices file \
+                 holds `[devices.<id>]` tables only",
+            ]
+        );
+    }
+
+    #[test]
+    fn syntax_errors_of_the_devices_file_are_reported_with_those_of_the_main_file() {
+        let text = main_file("").replace("kind = \"on-off-light\"", "kind = \"lantern\"");
+        let messages = messages(&text, "[devices.x\nkind = 1\n");
+        assert_eq!(messages.len(), 2, "{messages:#?}");
+        assert!(
+            messages[0].starts_with("config.toml:12:8: error:"),
+            "{messages:#?}"
+        );
+        assert!(
+            messages[1].starts_with("/etc/matter-rs/devices.toml:1:"),
+            "{messages:#?}"
+        );
+    }
+
+    #[test]
+    fn the_endpoint_capacity_counts_the_devices_of_both_files() {
+        // Endpoint 0, the aggregator, the lamp, the thermometer, the strip and its two sockets.
+        let capacity = loaded(&main_file(""), DEVICES).config.node.endpoints;
+        assert_eq!(
+            capacity,
+            EndpointCapacity {
+                needed: 7,
+                limit: 23,
+                configured: false
+            }
+        );
+
+        let exact = loaded(&main_file("max_endpoints = 7\n"), DEVICES);
+        assert_eq!(exact.config.node.endpoints.limit, 7);
+
+        assert_eq!(
+            messages(&main_file("max_endpoints = 6\n"), DEVICES),
+            [
+                "config.toml:5:17: error: the configuration needs 7 endpoints (endpoint 0, the \
+              aggregator and 5 for the devices and their parts), but `node.max_endpoints` is 6; \
+              raise it to at least 7, or remove it so that the limit follows the configured \
+              devices"
+            ]
+        );
+    }
+
+    #[test]
+    fn damaged_devices_files_never_panic() {
+        for cut in 0..=DEVICES.len() {
+            if !DEVICES.is_char_boundary(cut) {
+                continue;
+            }
+            let _ = load(&main_file(""), &DEVICES[..cut]);
+            let _ = load(&main_file(""), &DEVICES[cut..]);
+        }
+    }
+}

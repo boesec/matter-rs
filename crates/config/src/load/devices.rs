@@ -202,14 +202,18 @@ fn check_kind_name(kind: &Spanned<DeValue<'_>>, path: &KeyPath, out: &mut Collec
 
 /// Turns the device sections of a valid file into typed configurations; mapping problems are
 /// reported at the key they concern.
+///
+/// `sections` are the tables of one file and `document` is that file, so that the problems are
+/// reported where the tables are; `adapters` are those of the main file.
 pub(super) fn resolve_devices(
-    file: &crate::model::ConfigFile,
+    sections: &BTreeMap<String, crate::model::DeviceSection>,
+    adapters: &BTreeMap<String, crate::adapters::AdapterConfig>,
     document: &Spanned<DeTable<'_>>,
     out: &mut Collector<'_>,
 ) -> Option<BTreeMap<String, super::DeviceConfig>> {
     let mut devices = BTreeMap::new();
     let mut complete = true;
-    for (id, section) in &file.devices {
+    for (id, section) in sections {
         let parts: Vec<super::PartConfig> = match (&section.kind, section.parts.is_empty()) {
             (Some(kind), true) => vec![super::PartConfig {
                 kind: matter_rs_bridge::DeviceKind::from_name(kind)?,
@@ -229,7 +233,7 @@ pub(super) fn resolve_devices(
             _ => return None,
         };
         let name = section.name.clone().unwrap_or_else(|| id.clone());
-        let adapter = file.adapters.get(&section.adapter)?;
+        let adapter = adapters.get(&section.adapter)?;
         let Some(mapping) = resolve_mapping(id, &name, &parts, adapter, section, document, out)
         else {
             complete = false;

@@ -47,6 +47,10 @@
       },
       "description": "Bridged devices, one table `[devices.<id>]` per device. The id is the device's stable\nkey; every device names the adapter that feeds it and, in `mapping`, where the adapter\nfinds it. Needs the bridge role."
     },
+    "devices_file": {
+      "type": "string",
+      "description": "A second file with more `[devices.<id>]` tables, for a long device list that is kept\napart from the settings (`devices_file = \"devices.toml\"`). A relative path is relative\nto the directory of this file. The file holds `[devices.<id>]` tables and nothing else;\nthey follow the same rules as the tables of this file, are checked with it, and count\ntowards the endpoint capacity. An id that both files define is an error. As a top-level\nkey it has to stand before the first table header. Needs the bridge role."
+    },
     "management": {
       "description": "The local management API: an HTTP interface to read the status, the devices and the\npairing information of the node and to read, check and write this file. It needs a build\nwith the Cargo feature `mgmt-api`; the API itself is described in `doc/mgmt-api.md`.",
       "$ref": "#/$defs/ManagementSection"
@@ -56,7 +60,7 @@
     "node"
   ],
   "title": "matter-rs configuration",
-  "description": "The configuration file of matter-rs.\n\nOne TOML file configures the service. Configuration and state are kept apart: the service\nnever writes to this file, and everything it learns at run time lives in the state directory.",
+  "description": "The configuration file of matter-rs.\n\nOne TOML file configures the service; it may name one more file that holds devices only.\nConfiguration and state are kept apart: the service never writes to these files, and\neverything it learns at run time lives in the state directory.",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$defs": {
     "NodeSection": {

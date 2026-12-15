@@ -29,6 +29,34 @@ pub fn reference_markdown() -> String {
     let mut out = String::new();
     out.push_str(INTRO);
 
+    // Keys of the file itself (plain values, not tables) come first, in one table.
+    let is_plain = |name: &str| {
+        matches!(
+            validator
+                .resolve(&properties[name])
+                .get("type")
+                .and_then(Value::as_str),
+            Some("string" | "integer" | "boolean" | "number")
+        )
+    };
+    let plain: serde_json::Map<String, Value> = properties
+        .iter()
+        .filter(|(name, _)| is_plain(name))
+        .map(|(name, property)| (name.clone(), property.clone()))
+        .collect();
+    if !plain.is_empty() {
+        out.push_str(TOP_LEVEL);
+        write_key_table(
+            &validator,
+            &Value::Object(
+                [(String::from("properties"), Value::Object(plain))]
+                    .into_iter()
+                    .collect(),
+            ),
+            &mut out,
+        );
+    }
+
     let mut names: Vec<&str> = SECTION_ORDER
         .iter()
         .copied()
@@ -38,7 +66,7 @@ pub fn reference_markdown() -> String {
         properties
             .keys()
             .map(String::as_str)
-            .filter(|name| !SECTION_ORDER.contains(name)),
+            .filter(|name| !SECTION_ORDER.contains(name) && !is_plain(name)),
     );
 
     for name in names {
@@ -71,6 +99,9 @@ pub fn reference_markdown() -> String {
         }
         if name == "devices" {
             write_mapping_reference(&mut out);
+            if properties.contains_key("devices_file") {
+                out.push_str(DEVICES_FILE);
+            }
         }
     }
     out
@@ -149,13 +180,50 @@ The file is found in this order: the `--config <path>` option, the environment v
 `%ProgramData%\\matter-rs\\config.toml` on Windows.
 
 Keys that are not listed here are errors, so that a mistyped key cannot be silently ignored.
-Relative paths are relative to the directory of the configuration file.
+Relative paths are relative to the directory of the configuration file. A long device list can
+be kept in a second file, [the devices file](#the-devices-file).
 
 **Secrets** such as the setup passcode accept three forms: the value itself, `{ env = \"NAME\" }`
 to read it from an environment variable, or `{ file = \"PATH\" }` to read it from a file
 (surrounding whitespace is ignored). `matter-rs validate` checks that the variable or file exists
 but never prints a secret. On Unix, a secret written into a configuration file that other users
 can read is reported as a warning.
+";
+
+/// The heading and introduction of the keys that belong to no section.
+const TOP_LEVEL: &str = "
+## Top-level keys
+
+Keys of the file itself. TOML reads a key as part of the table whose header precedes it, so
+these stand before the first `[section]` header.
+
+";
+
+/// What a devices file is, after the reference of the device tables.
+const DEVICES_FILE: &str = "
+### The devices file
+
+A long device list can live in a file of its own. The configuration file names it with the
+top-level key `devices_file`:
+
+```toml
+devices_file = \"devices.toml\"
+
+[node]
+# ...
+```
+
+The devices file holds `[devices.<id>]` tables and nothing else, with the keys described above;
+any other key in it is an error. A relative path is relative to the directory of the
+configuration file. The file is part of the configuration: `matter-rs validate` checks it with
+the configuration file and reports its errors and warnings with the devices file's name, line
+and column; its devices name the `[adapters.<id>]` tables of the configuration file and count
+towards the endpoint limit (`node.max_endpoints`). A device id that both files define is an
+error that names both places. A devices file that is named but cannot be read is an error; an
+empty one is valid.
+
+`matter-rs mqtt import-z2m` writes such a file from the device list of Zigbee2MQTT and only ever
+appends to it, so the file can be edited by hand afterwards (see [the MQTT contract](mqtt.md)).
 ";
 
 /// Writes the table of keys of an object schema.
@@ -325,6 +393,8 @@ mod tests {
             "## `[bridge]`",
             "## `[adapters.<id>]`",
             "## `[devices.<id>]`",
+            "## Top-level keys",
+            "| `devices_file` | string | – |",
             "| `adapter` | string, not empty | required |",
             "| `passcode` |",
             "| `discriminator` | integer, 0 to 4095 | required |",

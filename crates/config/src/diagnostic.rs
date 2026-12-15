@@ -80,7 +80,8 @@ impl fmt::Display for Diagnostic {
     }
 }
 
-/// Every error and warning found in one configuration file, ordered by location.
+/// Every error and warning found in a configuration, ordered by location: those of the
+/// configuration file first, then those of its devices file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Report {
     diagnostics: Vec<Diagnostic>,
@@ -105,6 +106,12 @@ impl Report {
         self.diagnostics
             .iter()
             .filter(|diagnostic| diagnostic.severity == Severity::Warning)
+    }
+
+    /// Adds the diagnostics of another file after those of this one.
+    #[cfg(feature = "role-bridge")]
+    pub(crate) fn append(&mut self, other: Self) {
+        self.diagnostics.extend(other.diagnostics);
     }
 
     /// Whether the report contains at least one error.

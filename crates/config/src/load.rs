@@ -26,6 +26,8 @@ use crate::validate::{KeyPath, Validator};
 mod adapters;
 #[cfg(feature = "role-bridge")]
 mod devices;
+#[cfg(feature = "role-bridge")]
+mod include;
 mod management;
 
 pub use management::ManagementConfig;
@@ -37,8 +39,8 @@ pub struct ConfigSource<'a> {
     pub name: &'a str,
     /// The content of the file.
     pub text: &'a str,
-    /// The directory of the file. Relative paths in the file (state directory, secret files) are
-    /// relative to it; without it they stay as written.
+    /// The directory of the file. Relative paths in the file (state directory, secret files, the
+    /// devices file) are relative to it; without it they stay as written.
     pub directory: Option<&'a Path>,
     /// The Unix permission bits of the file, if known. A plain secret in a file that others may
     /// read is reported as a warning.
@@ -65,9 +67,13 @@ pub struct Config {
     /// The management API, if the section is present. A build without the Cargo feature
     /// `mgmt-api` refuses the section, so this is `None` there.
     pub management: Option<ManagementConfig>,
-    /// Bridged devices by id, each with the mapping of its adapter's kind.
+    /// Bridged devices by id, each with the mapping of its adapter's kind: those of the file
+    /// and those of its devices file.
     #[cfg(feature = "role-bridge")]
     pub devices: BTreeMap<String, DeviceConfig>,
+    /// The devices file the configuration names with `devices_file`, with a relative path
+    /// resolved against the directory of the configuration file. Its devices are in `devices`.
+    pub devices_file: Option<PathBuf>,
 }
 
 /// A bridged device, with its mapping typed by the kind of its adapter.
@@ -175,7 +181,7 @@ pub struct Loaded {
     pub report: Report,
     /// The sections present in the file, in file order of their names: `node`, `network`,
     /// `state`, `log`, `bridge`, `management`, `adapters.<id>` per adapter instance and
-    /// `devices.<id>` per device.
+    /// `devices.<id>` per device, the devices of the devices file included.
     pub sections: Vec<String>,
 }
 
@@ -234,6 +240,27 @@ pub(crate) fn load_with_build(
     let schema = config_schema();
     check_structure(&document, &schema, build, &mut out);
 
+    // The devices file, when the configuration names one: read and checked on its own, with its
+    // own diagnostics, against the adapters and the device ids of this file.
+    #[cfg(feature = "role-bridge")]
+    let devices_file = if build.role_bridge {
+        include::read_devices_file(&document, source, environment, &mut out)
+    } else {
+        None
+    };
+    #[cfg(feature = "role-bridge")]
+    let mut included = devices_file
+        .as_ref()
+        .map(|file| include::Included::check(file, &document, source, &schema, &mut out));
+    #[cfg(feature = "role-bridge")]
+    let included_endpoints: Vec<usize> = included
+        .as_ref()
+        .and_then(include::Included::devices)
+        .map(|devices| devices.values().map(device_endpoints).collect())
+        .unwrap_or_default();
+    #[cfg(not(feature = "role-bridge"))]
+    let included_endpoints: Vec<usize> = Vec::new();
+
     // Only a structurally valid document can be deserialized. The rules below still run on an
     // invalid one, as far as the values they need are readable, so that one run reports all
     // errors.
@@ -258,9 +285,32 @@ pub(crate) fn load_with_build(
         source,
         environment,
         build,
+        &included_endpoints,
         &mut out,
     );
-    let report = out.into_report();
+    // The devices of the devices file, typed like those of this file; empty without one.
+    #[cfg(feature = "role-bridge")]
+    let included_devices = match (&mut included, file.as_ref()) {
+        (None, _) => Some(BTreeMap::new()),
+        (Some(included), Some(file)) => included.resolve(&file.adapters),
+        (Some(_), None) => None,
+    };
+    #[cfg(feature = "role-bridge")]
+    let mut all_sections = sections(&document);
+    #[cfg(not(feature = "role-bridge"))]
+    let all_sections = sections(&document);
+    #[allow(unused_mut)]
+    let mut report = out.into_report();
+    #[cfg(feature = "role-bridge")]
+    if let Some(included) = included {
+        all_sections.extend(included.ids().iter().map(|id| format!("devices.{id}")));
+        all_sections.sort();
+        report.append(included.out.into_report());
+    }
+    #[cfg(feature = "role-bridge")]
+    let devices_file = devices_file.map(|file| file.path);
+    #[cfg(not(feature = "role-bridge"))]
+    let devices_file = None;
     match (file, resolved) {
         (
             Some(file),
@@ -271,10 +321,12 @@ pub(crate) fn load_with_build(
                 management: Some(management),
                 endpoints: Some(endpoints),
                 #[cfg(feature = "role-bridge")]
-                    devices: Some(devices),
+                    devices: Some(mut devices),
             },
-        ) if !report.has_errors() => Ok(Loaded {
-            config: build_config(
+        ) if !report.has_errors() => {
+            #[cfg(feature = "role-bridge")]
+            devices.extend(included_devices.unwrap_or_default());
+            let mut config = build_config(
                 file,
                 passcode,
                 endpoints,
@@ -283,10 +335,14 @@ pub(crate) fn load_with_build(
                 management,
                 #[cfg(feature = "role-bridge")]
                 devices,
-            ),
-            report,
-            sections: sections(&document),
-        }),
+            );
+            config.devices_file = devices_file;
+            Ok(Loaded {
+                config,
+                report,
+                sections: all_sections,
+            })
+        }
         _ => Err(Error::Invalid(report)),
     }
 }
@@ -332,6 +388,11 @@ fn check_structure(
                 &key.span(),
                 "the `[devices]` section needs the Cargo feature `role-bridge`, which is not \
                  compiled into this build",
+            ),
+            "devices_file" if !build.role_bridge => out.error(
+                &key.span(),
+                "`devices_file` needs the Cargo feature `role-bridge`, which is not compiled \
+                 into this build",
             ),
             "bridge" if !build.role_bridge => out.error(
                 &key.span(),
@@ -485,6 +546,7 @@ fn check_rules(
     source: &ConfigSource<'_>,
     environment: &dyn Environment,
     build: &Build,
+    included_endpoints: &[usize],
     out: &mut Collector<'_>,
 ) -> Resolved {
     let span_of = |path: &[&str]| span_at(document, path);
@@ -535,9 +597,12 @@ fn check_rules(
         } else {
             Some(None)
         },
-        endpoints: file.and_then(|file| check_endpoint_capacity(file, document, out)),
+        endpoints: file
+            .and_then(|file| check_endpoint_capacity(file, included_endpoints, document, out)),
         #[cfg(feature = "role-bridge")]
-        devices: file.and_then(|file| devices::resolve_devices(file, document, out)),
+        devices: file.and_then(|file| {
+            devices::resolve_devices(&file.devices, &file.adapters, document, out)
+        }),
     }
 }
 
@@ -555,15 +620,22 @@ fn device_endpoints(_device: &crate::model::DeviceSection) -> usize {
     1
 }
 
-/// The endpoint capacity of the file: what its devices need against `node.max_endpoints`, or
-/// against the limit derived from the need. A file that needs more than the limit is an error
-/// that names both.
+/// The endpoint capacity of the configuration: what the devices of the file and of its devices
+/// file (`included_endpoints`, the endpoints of each of its devices) need against
+/// `node.max_endpoints`, or against the limit derived from the need. A configuration that needs
+/// more than the limit is an error that names both.
 fn check_endpoint_capacity(
     file: &ConfigFile,
+    included_endpoints: &[usize],
     document: &Spanned<DeTable<'_>>,
     out: &mut Collector<'_>,
 ) -> Option<EndpointCapacity> {
-    let needed = endpoints_needed(file.devices.values().map(device_endpoints));
+    let needed = endpoints_needed(
+        file.devices
+            .values()
+            .map(device_endpoints)
+            .chain(included_endpoints.iter().copied()),
+    );
     let max_endpoints = file
         .node
         .max_endpoints
@@ -573,8 +645,11 @@ fn check_endpoint_capacity(
         Err(error) => {
             let span = if error.configured {
                 span_at(document, &["node", "max_endpoints"])
-            } else {
+            } else if value_at(document, &["devices"]).is_some() {
                 span_at(document, &["devices"])
+            } else {
+                // Every device comes from the devices file.
+                span_at(document, &["devices_file"])
             };
             out.error(&span, error.to_string());
             None
@@ -710,6 +785,8 @@ fn build_config(
         management,
         #[cfg(feature = "role-bridge")]
         devices,
+        // Set by the caller, which read the file.
+        devices_file: None,
     }
 }
 
@@ -780,6 +857,8 @@ fn sections(document: &Spanned<DeTable<'_>>) -> Vec<String> {
                         .map(|(id, _)| format!("{key}.{}", id.get_ref())),
                 );
             }
+            // A key of the file, not a section.
+            ("devices_file", _) => {}
             _ => sections.push(key.to_owned()),
         }
     }
