@@ -250,6 +250,8 @@ pub fn map_device(device: &Device, options: &ImportOptions<'_>) -> Mapped {
         mapping: Mapping {
             source: format!("{}/{ieee_address}", options.base_topic),
             online: None,
+            source_availability: None,
+            availability: None,
             items,
             parts: part_mappings,
         },

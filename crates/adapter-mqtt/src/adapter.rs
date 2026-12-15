@@ -29,6 +29,7 @@ use tokio::task::JoinHandle;
 use tokio::time::sleep;
 
 use crate::attributes;
+use crate::availability::Availability;
 use crate::config::{BrokerUrl, Config, Reconnect, SecretText};
 use crate::instance;
 use crate::mapping::{self, DeviceDefinition, Mapping, ResolvedDevice};
@@ -282,16 +283,40 @@ enum Net {
 enum Route {
     /// The `connected` item of a source adapter.
     Connected,
+    /// An availability topic of a source adapter or a device: the index of its watch.
+    Availability(usize),
     /// The online item of a device.
     Online(usize),
     /// An attribute of a device: the device and the index of its item.
     Status(usize, usize),
 }
 
+/// An availability topic while the adapter runs. Devices that name the same topic with the
+/// same payload map share one watch.
+struct Watch {
+    spec: Availability,
+    /// What the topic said last; `None` before its first readable message and after the broker
+    /// connection was lost.
+    state: Option<bool>,
+}
+
+/// What says whether the source adapter of a device is there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceCheck {
+    /// The mqtt-smarthome `connected` item of the source, the default.
+    Connected,
+    /// The availability topic the mapping names instead: the index of its watch.
+    Availability(usize),
+}
+
 /// One device while the adapter runs.
 struct DeviceState {
     resolved: ResolvedDevice,
     handle: DeviceHandle,
+    /// What says whether the device's source adapter is there.
+    source: SourceCheck,
+    /// The watch of the device's own availability topic, when the mapping has one.
+    availability: Option<usize>,
     /// Per item: whether a value has arrived (fixed values count as arrived).
     seen: Vec<bool>,
     /// The online item's last value, when the mapping has one.
@@ -300,10 +325,12 @@ struct DeviceState {
 }
 
 impl DeviceState {
-    /// Whether the device should be reachable: its source adapter is connected to its hardware,
-    /// its online item (when configured) says so, and every required attribute has a value.
-    fn wants_reachable(&self, source_connected: Option<u8>) -> bool {
-        source_connected.is_some_and(|level| level >= 2)
+    /// Whether the device should be reachable: its source adapter is there (`source_available`),
+    /// its own availability topic (when configured) says so (`device_available`), its online
+    /// item (when configured) says so, and every required attribute has a value.
+    fn wants_reachable(&self, source_available: bool, device_available: bool) -> bool {
+        source_available
+            && device_available
             && (self.resolved.online_topic.is_none() || self.online == Some(true))
             && self
                 .resolved
@@ -330,6 +357,8 @@ struct Runner {
     routes: HashMap<String, Vec<Route>>,
     /// The `connected` level of every source adapter, by its `connected` topic.
     sources: HashMap<String, Option<u8>>,
+    /// The availability topics the mappings name, each once.
+    watches: Vec<Watch>,
     /// The last value and `lc` of every status item the instance published.
     published: HashMap<String, (Json, u64)>,
     connected: bool,
@@ -355,6 +384,7 @@ impl Runner {
         let mut states = Vec::with_capacity(devices.len());
         let mut routes: HashMap<String, Vec<Route>> = HashMap::new();
         let mut sources = HashMap::new();
+        let mut watches: Vec<Watch> = Vec::new();
         let configured = devices.len();
         let mut refused: Vec<String> = Vec::new();
         for resolved in devices {
@@ -392,11 +422,34 @@ impl Runner {
                         .push(Route::Status(index, item_index));
                 }
             }
-            routes
-                .entry(resolved.connected_topic.clone())
-                .or_default()
-                .push(Route::Connected);
-            sources.insert(resolved.connected_topic.clone(), None);
+            let mut watch = |spec: &Availability| {
+                if let Some(known) = watches.iter().position(|watch| watch.spec == *spec) {
+                    return known;
+                }
+                watches.push(Watch {
+                    spec: spec.clone(),
+                    state: None,
+                });
+                let added = watches.len() - 1;
+                routes
+                    .entry(spec.topic.clone())
+                    .or_default()
+                    .push(Route::Availability(added));
+                added
+            };
+            let availability = resolved.availability.as_ref().map(&mut watch);
+            let source = match &resolved.source_availability {
+                Some(spec) => SourceCheck::Availability(watch(spec)),
+                None => {
+                    // The mqtt-smarthome default: the source's `connected` item.
+                    routes
+                        .entry(resolved.connected_topic.clone())
+                        .or_default()
+                        .push(Route::Connected);
+                    sources.insert(resolved.connected_topic.clone(), None);
+                    SourceCheck::Connected
+                }
+            };
             if let Some(topic) = &resolved.online_topic {
                 routes
                     .entry(topic.clone())
@@ -413,6 +466,8 @@ impl Runner {
             states.push(DeviceState {
                 resolved,
                 handle,
+                source,
+                availability,
                 seen,
                 online: None,
                 reachable: false,
@@ -458,6 +513,7 @@ impl Runner {
             refused,
             routes,
             sources,
+            watches,
             published: HashMap::new(),
             connected: false,
             losses: 0,
@@ -480,7 +536,7 @@ impl Runner {
                     }
                     Some(Net::Event(event)) => self.on_event(event).await,
                     Some(Net::Lost { reason, retry_in, tls }) => {
-                        self.on_lost(&reason, retry_in, tls);
+                        self.on_lost(&reason, retry_in, tls).await;
                     }
                 },
                 command = commands.next() => match command {
@@ -638,7 +694,12 @@ impl Runner {
     /// certificate) is logged at every attempt with the broker's host, because it does not
     /// heal without a change on one side; other failures are logged once and then at debug
     /// level. The messages never carry credentials: the URL's display has none.
-    fn on_lost(&mut self, reason: &str, retry_in: Duration, tls: bool) {
+    ///
+    /// Without the broker nothing is known about an availability topic any more: its state is
+    /// forgotten, and the devices that depend on one are unreachable until the topic has
+    /// spoken again after the reconnect. Devices on the `connected` default keep their
+    /// reachability, as they always did.
+    async fn on_lost(&mut self, reason: &str, retry_in: Duration, tls: bool) {
         self.connected = false;
         self.losses += 1;
         let message = format!(
@@ -660,6 +721,14 @@ impl Runner {
             format!("broker connection lost: {reason}")
         };
         self.ctx.set_health(Health::Degraded(health));
+        if self.watches.iter().any(|watch| watch.state.is_some()) {
+            for watch in &mut self.watches {
+                watch.state = None;
+            }
+            for device in 0..self.devices.len() {
+                self.update_reachable(device).await;
+            }
+        }
     }
 
     async fn on_message(&mut self, topic: &str, bytes: &[u8]) {
@@ -693,6 +762,33 @@ impl Runner {
                         .iter()
                         .enumerate()
                         .filter(|(_, device)| device.resolved.connected_topic == topic)
+                        .map(|(index, _)| index)
+                        .collect();
+                    for device in affected {
+                        self.update_reachable(device).await;
+                    }
+                }
+                Route::Availability(watch) => {
+                    let Some(available) = self.watches[watch].spec.read(bytes) else {
+                        log::debug!(
+                            "{}: payload on {topic} is not in the availability map; the state \
+                             stays as it is",
+                            self.ctx.instance()
+                        );
+                        continue;
+                    };
+                    if self.watches[watch].state == Some(available) {
+                        continue;
+                    }
+                    self.watches[watch].state = Some(available);
+                    let affected: Vec<usize> = self
+                        .devices
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, device)| {
+                            device.source == SourceCheck::Availability(watch)
+                                || device.availability == Some(watch)
+                        })
                         .map(|(index, _)| index)
                         .collect();
                     for device in affected {
@@ -740,12 +836,18 @@ impl Runner {
 
     async fn update_reachable(&mut self, device: usize) {
         let state = &self.devices[device];
-        let level = self
-            .sources
-            .get(&state.resolved.connected_topic)
-            .copied()
-            .flatten();
-        let wanted = state.wants_reachable(level);
+        let available = |watch: usize| self.watches[watch].state == Some(true);
+        let source_available = match state.source {
+            SourceCheck::Connected => self
+                .sources
+                .get(&state.resolved.connected_topic)
+                .copied()
+                .flatten()
+                .is_some_and(|level| level >= 2),
+            SourceCheck::Availability(watch) => available(watch),
+        };
+        let device_available = state.availability.is_none_or(available);
+        let wanted = state.wants_reachable(source_available, device_available);
         if wanted == state.reachable {
             return;
         }
