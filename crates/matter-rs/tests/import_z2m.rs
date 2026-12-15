@@ -243,6 +243,12 @@ fn import_writes_the_devices_file_the_configuration_includes() {
         written.contains("availability = { topic = \"zigbee2mqtt/"),
         "{written}"
     );
+    // No bridge information was retained: both levels are written, with a clear warning.
+    assert!(
+        stdout.contains("warning: the import could not read"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("stay unreachable"), "{stdout}");
 
     // The configuration with the imported devices is valid.
     let validate = run(matter_rs().arg("validate").arg(&path));
@@ -259,6 +265,65 @@ fn import_writes_the_devices_file_the_configuration_includes() {
         written
     );
     let _ = fs::remove_dir_all(&directory);
+}
+
+fn bridge_info(name: &str) -> Vec<u8> {
+    fs::read(workspace_root().join(format!(
+        "crates/adapter-mqtt/tests/fixtures/z2m/{name}.json"
+    )))
+    .expect("read the bridge information fixture")
+}
+
+/// Imports the device list with the retained bridge information `info` (none when `None`) and
+/// returns what the run printed and the devices file it wrote.
+fn import_with(name: &str, info: Option<&str>) -> (String, String) {
+    let directory = scratch(name);
+    let port = start_broker();
+    retain(port, "zigbee2mqtt/bridge/devices", fixture());
+    if let Some(info) = info {
+        retain(port, "zigbee2mqtt/bridge/info", bridge_info(info));
+    }
+    let path = config(&directory, port, "devices_file = \"devices.toml\"\n\n");
+    let output = import(&path).output().expect("run the import");
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let written = fs::read_to_string(directory.join("devices.toml")).expect("the file is written");
+    let _ = fs::remove_dir_all(&directory);
+    (text(&output.stdout), written)
+}
+
+#[test]
+fn import_with_availability_on_writes_both_levels_without_a_warning() {
+    let (stdout, written) = import_with("info-on", Some("bridge-info-enabled"));
+    assert!(
+        stdout.contains("its availability feature is on"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("warning"), "{stdout}");
+    assert!(written.contains("\navailability = { topic = "), "{written}");
+    assert!(written.contains("\nsource_availability = "), "{written}");
+}
+
+#[test]
+fn import_with_availability_off_writes_the_instance_level_only() {
+    let (stdout, written) = import_with("info-off", Some("bridge-info-disabled"));
+    assert!(stdout.contains("availability feature is off"), "{stdout}");
+    assert!(!stdout.contains("warning"), "{stdout}");
+    assert!(written.contains("\nsource_availability = "), "{written}");
+    assert!(!written.contains("\navailability = "), "{written}");
+    assert!(
+        written.contains("availability feature was off"),
+        "{written}"
+    );
+}
+
+#[test]
+fn import_with_information_that_does_not_say_warns_and_writes_both_levels() {
+    let (stdout, written) = import_with("info-unknown", Some("bridge-info-unknown"));
+    assert!(
+        stdout.contains("warning: the import could not read"),
+        "{stdout}"
+    );
+    assert!(written.contains("\navailability = { topic = "), "{written}");
 }
 
 #[test]

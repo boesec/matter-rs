@@ -307,9 +307,11 @@ matter-rs --config config.toml mqtt import-z2m [--base-topic zigbee2mqtt] [--out
 
 writes it for every device: it connects to the broker of the configured MQTT adapter (same URL,
 credentials and TLS settings; client id `<client_id>-import`, no last will), reads the device
-list Zigbee2MQTT retains on `<base>/bridge/devices`, and writes one `[devices.<id>]` table per
-device into a [devices file](config.md#the-devices-file), with the two topics on which
-Zigbee2MQTT reports availability. The command belongs to the Cargo
+list Zigbee2MQTT retains on `<base>/bridge/devices` (and, to learn whether its
+[availability feature](#53-what-to-know-before-bridging-the-imported-devices) is on, the bridge
+information on `<base>/bridge/info`), and writes one `[devices.<id>]` table per device into a
+[devices file](config.md#the-devices-file), with the topics on which Zigbee2MQTT reports
+availability. The command belongs to the Cargo
 feature `z2m-import` of the binary, which is on by default; a build without it answers the
 command with exit code 2 and the name of the feature. Reading a devices file needs no feature.
 
@@ -352,12 +354,12 @@ A colour light without a colour temperature becomes a `dimmable-light`, because 
 sensor for temperature and humidity, a double switch with `state_l1` and `state_l2`) becomes one
 device with `parts`, labelled by the endpoint where the exposes name one (`left`, `l1`).
 
-Every table also gets the two [availability topics](#availability-topics) of Zigbee2MQTT:
+Every table also gets the [availability topics](#availability-topics) of Zigbee2MQTT:
 
-| Key | Topic | Payloads |
-|---|---|---|
-| `source_availability` | `<base>/bridge/state` | `online` and `offline`, plain or as `{"state": "online"}` |
-| `availability` | `<base>/<friendly name>/availability` | the same |
+| Key | Topic | Payloads | Written |
+|---|---|---|---|
+| `source_availability` | `<base>/bridge/state` | `online` and `offline`, plain or as `{"state": "online"}` | always |
+| `availability` | `<base>/<friendly name>/availability` | the same | unless the availability feature of Zigbee2MQTT is known to be off ([5.3](#53-what-to-know-before-bridging-the-imported-devices)) |
 
 Zigbee2MQTT publishes the plain or the JSON form depending on its version and settings, and
 the device list does not say which; the written mapping (`path = "/state"` with
@@ -394,8 +396,10 @@ The file is the owner's after the first import. A later import
   rename). To take the new mapping, delete the table and import again; to follow a rename, edit
   the topics, the one in `availability` included;
 - only reports tables whose mapping has no `source_availability` or no `availability` (tables
-  of an import before these keys existed, or edited since), with the two lines to add. Such a
-  device keeps following `<base>/connected`, or is not checked per device.
+  of an import before these keys existed, or edited since), with the lines to add. Such a
+  device keeps following `<base>/connected`, or is not checked per device. When Zigbee2MQTT's
+  availability feature is known to be off, a missing `availability` is not reported. The
+  setting of one run never changes a table that is already there.
 
 A file the import cannot append to safely (invalid TOML, `devices` that is not a table of
 tables) is refused and left alone.
@@ -403,14 +407,28 @@ tables) is refused and left alone.
 ### 5.3 What to know before bridging the imported devices
 
 - **Reachability.** An imported device is reachable while Zigbee2MQTT says `online` on
-  `<base>/bridge/state` and on `<base>/<friendly name>/availability`
-  ([Reachability](#24-reachability)). **Zigbee2MQTT publishes the per-device topic only with
-  its availability feature switched on** (`availability` in its configuration). Without the
-  feature the topic never appears and the device stays unreachable: switch the feature on, or
-  remove the `availability` line from the tables, which leaves the device following
-  `<base>/bridge/state` alone. The import says so in its report and in the header of a file it
-  creates. A device Zigbee2MQTT has not judged yet has no retained availability and is
-  unreachable until it has.
+  `<base>/bridge/state` and, when its table has `availability`, on
+  `<base>/<friendly name>/availability` ([Reachability](#24-reachability)). Zigbee2MQTT
+  publishes the per-device topic **only with its availability feature switched on** (off by
+  default), so the import reads the retained `<base>/bridge/info` and decides:
+
+  | Zigbee2MQTT says | The import writes | The report and the file header |
+  |---|---|---|
+  | availability **on** | both `source_availability` and `availability` | says that the feature is on |
+  | availability **off** | `source_availability` only | says that the feature is off and why there is no `availability` line |
+  | **nothing usable**: no `bridge/info` within a short grace time after the device list, or no recognisable setting in it | both, as for on | a `warning:` that the devices stay unreachable if the feature is off, and what to do: switch it on or remove the `availability` lines |
+
+  The setting is never guessed, and a missing `bridge/info` does not fail the import. The
+  information carries the Zigbee2MQTT configuration (without the network key) as `config`, and
+  the setting is read from `config.availability`: an object with `enabled` (current), or a
+  plain boolean (older versions); only when that key is absent, from the oldest form
+  `config.advanced.availability_timeout` (seconds, `0` is off). Anything else, such as an object
+  without `enabled`, is "nothing usable". Zigbee2MQTT can also switch the feature on for single
+  devices; the import goes by the global setting only. A device Zigbee2MQTT has not judged yet
+  has no retained availability and is unreachable until it has.
+  The topics and settings are described in the Zigbee2MQTT documentation on
+  [device availability](https://www.zigbee2mqtt.io/guide/configuration/device-availability.html)
+  and [MQTT topics](https://www.zigbee2mqtt.io/guide/usage/mqtt_topics_and_messages.html).
 - **`set_json` stays off.** Zigbee2MQTT takes `{"state": "ON"}`; with `set_json = true` on the
   adapter the command would be wrapped in `{"val": …}` and ignored. The import warns when the
   adapter has it on.

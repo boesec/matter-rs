@@ -1,0 +1,14 @@
+{
+  "version": "9.9.9-invented",
+  "commit": "0000000",
+  "coordinator": { "type": "InventedCoordinator", "meta": { "revision": 1 } },
+  "log_level": "info",
+  "permit_join": false,
+  "config": {
+    "homeassistant": { "enabled": false },
+    "mqtt": { "base_topic": "zigbee2mqtt", "server": "mqtt://broker.invalid" },
+    "availability": { "enabled": true, "active": { "timeout": 10 }, "passive": { "timeout": 1500 } },
+    "advanced": { "channel": 11, "log_level": "info" },
+    "some_future_section": { "anything": [1, 2, 3] }
+  }
+}

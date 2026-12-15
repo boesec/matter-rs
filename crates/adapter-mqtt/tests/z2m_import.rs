@@ -15,8 +15,9 @@ use std::time::Duration;
 use matter_rs_adapter_api::Health;
 use matter_rs_adapter_mqtt::mapping::resolve;
 use matter_rs_adapter_mqtt::z2m::{
-    Device, FetchError, ID_PREFIX, ImportOptions, ImportPlan, ImportedDevice, Mapped, MergeError,
-    device_id, devices_topic, fetch_device_list, map_device, parse_device_list, plan_import,
+    AvailabilitySetting, Device, FetchError, ID_PREFIX, ImportOptions, ImportPlan, ImportedDevice,
+    Mapped, MergeError, bridge_info_topic, device_id, devices_topic, fetch_device_list,
+    fetch_import_data, map_device, parse_bridge_info, parse_device_list, plan_import,
 };
 use matter_rs_adapter_mqtt::{Mapping, ValueType, payload};
 use matter_rs_bridge::DeviceKind;
@@ -29,9 +30,13 @@ use support::{
 };
 
 const FIXTURE: &str = include_str!("fixtures/z2m/devices.json");
+const INFO_ENABLED: &str = include_str!("fixtures/z2m/bridge-info-enabled.json");
+const INFO_DISABLED: &str = include_str!("fixtures/z2m/bridge-info-disabled.json");
+const INFO_UNKNOWN: &str = include_str!("fixtures/z2m/bridge-info-unknown.json");
 const OPTIONS: ImportOptions<'static> = ImportOptions {
     base_topic: "zigbee2mqtt",
     adapter: "home",
+    availability: AvailabilitySetting::Enabled,
 };
 
 fn fixture() -> Vec<Device> {
@@ -571,6 +576,7 @@ fn the_base_topic_is_one_level() {
         let options = ImportOptions {
             base_topic,
             adapter: "home",
+            availability: AvailabilitySetting::Enabled,
         };
         assert!(options.check().is_err(), "{base_topic}");
         assert!(matches!(
@@ -1182,6 +1188,132 @@ fn replace_leaves(json: &mut Json, replacement: &Json, counter: &mut usize) {
     }
 }
 
+// --- The availability setting ---------------------------------------------------------------
+
+fn options(availability: AvailabilitySetting) -> ImportOptions<'static> {
+    ImportOptions {
+        availability,
+        ..OPTIONS
+    }
+}
+
+fn plan_with(availability: AvailabilitySetting, existing: Option<&str>) -> ImportPlan {
+    plan_import(
+        &fixture(),
+        existing,
+        &BTreeSet::new(),
+        &options(availability),
+    )
+    .expect("the import plans")
+}
+
+#[test]
+fn the_fixtures_of_the_bridge_information_give_the_three_settings() {
+    assert_eq!(
+        parse_bridge_info(INFO_ENABLED.as_bytes()),
+        AvailabilitySetting::Enabled
+    );
+    assert_eq!(
+        parse_bridge_info(INFO_DISABLED.as_bytes()),
+        AvailabilitySetting::Disabled
+    );
+    assert_eq!(
+        parse_bridge_info(INFO_UNKNOWN.as_bytes()),
+        AvailabilitySetting::Unknown
+    );
+    assert_eq!(bridge_info_topic("zigbee2mqtt"), "zigbee2mqtt/bridge/info");
+}
+
+#[test]
+fn enabled_writes_both_levels_and_says_so() {
+    let setting = parse_bridge_info(INFO_ENABLED.as_bytes());
+    let plan = plan_with(setting, None);
+    let text = &plan.append;
+    assert_eq!(text.matches("\nsource_availability = ").count(), 14);
+    assert_eq!(text.matches("\navailability = ").count(), 14);
+    assert!(
+        text.contains("because its availability feature was on"),
+        "{text}"
+    );
+    let shown = plan.report.to_string();
+    assert!(shown.contains("its availability feature is on"), "{shown}");
+    assert!(!shown.contains("warning"), "{shown}");
+}
+
+#[test]
+fn disabled_writes_only_the_instance_level_and_says_so() {
+    let setting = parse_bridge_info(INFO_DISABLED.as_bytes());
+    let plan = plan_with(setting, None);
+    let text = &plan.append;
+    assert_eq!(text.matches("\nsource_availability = ").count(), 14);
+    assert_eq!(text.matches("\navailability = ").count(), 0);
+    assert!(
+        text.contains("availability feature was off at the import"),
+        "{text}"
+    );
+    // The file is valid, its mappings resolve, and the resolved device has no own topic.
+    for table in tables(text).values() {
+        let mapping: Mapping = table["mapping"].clone().try_into().expect("a mapping");
+        assert!(mapping.source_availability.is_some());
+        assert!(mapping.availability.is_none());
+    }
+    for device in &fixture() {
+        let Mapped::Imported(device) = map_device(device, &options(setting)) else {
+            continue;
+        };
+        let resolved = resolve(&device.definition()).expect("the mapping resolves");
+        assert!(resolved.source_availability.is_some() && resolved.availability.is_none());
+    }
+    let shown = plan.report.to_string();
+    assert!(shown.contains("availability feature is off"), "{shown}");
+    assert!(shown.contains("`zigbee2mqtt/bridge/state`."), "{shown}");
+    assert!(!shown.contains("warning"), "{shown}");
+}
+
+#[test]
+fn unknown_writes_both_levels_and_warns() {
+    for info in [Some(INFO_UNKNOWN.as_bytes()), None] {
+        let setting = info.map_or(AvailabilitySetting::Unknown, parse_bridge_info);
+        let plan = plan_with(setting, None);
+        let text = &plan.append;
+        assert_eq!(text.matches("\navailability = ").count(), 14);
+        assert!(text.contains("could not read that setting"), "{text}");
+        let shown = plan.report.to_string();
+        assert!(
+            shown.contains("warning: the import could not read"),
+            "{shown}"
+        );
+        assert!(shown.contains("zigbee2mqtt/bridge/info"), "{shown}");
+        assert!(shown.contains("stay unreachable"), "{shown}");
+    }
+}
+
+#[test]
+fn a_reimport_keeps_existing_tables_byte_for_byte_whatever_the_setting() {
+    let first = plan_with(AvailabilitySetting::Enabled, None).append;
+    for setting in [AvailabilitySetting::Disabled, AvailabilitySetting::Unknown] {
+        let again = plan_with(setting, Some(&first));
+        assert!(again.append.is_empty(), "{setting:?}");
+        assert!(again.report.added.is_empty() && again.report.differing.is_empty());
+        assert!(again.report.without_availability.is_empty());
+    }
+    // With the feature off, a table without the device's own topic is complete, and one
+    // with it is left alone.
+    let off = plan_with(AvailabilitySetting::Disabled, None).append;
+    let again = plan_with(AvailabilitySetting::Disabled, Some(&off));
+    assert!(again.append.is_empty());
+    assert!(
+        again.report.without_availability.is_empty(),
+        "{}",
+        again.report
+    );
+    assert!(again.report.differing.is_empty());
+    // With it on or unknown, the same table is reported as lacking the topic.
+    let on = plan_with(AvailabilitySetting::Enabled, Some(&off));
+    assert_eq!(on.report.without_availability.len(), 14);
+    assert!(on.append.is_empty());
+}
+
 // --- The broker -----------------------------------------------------------------------------
 
 /// A broker that takes the device list, with the fixture retained on `topic`.
@@ -1208,6 +1340,57 @@ async fn the_device_list_is_read_from_the_adapters_broker() {
     let devices = parse_device_list(&payload).expect("a device list");
     assert_eq!(devices.len(), 22);
     assert!(watcher.collect(Duration::from_millis(300)).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_bridge_information_is_read_with_the_device_list() {
+    let (port, zigbee) = broker_with_list("zigbee/bridge/devices").await;
+    zigbee
+        .publish("zigbee/bridge/info", INFO_DISABLED, true)
+        .await;
+    let fetched = fetch_import_data(&config(port, ""), "home", "zigbee", Duration::from_secs(10))
+        .await
+        .expect("the data is read");
+    assert_eq!(fetched.devices, FIXTURE.as_bytes());
+    let info = fetched.bridge_info.expect("the information is there");
+    assert_eq!(info, INFO_DISABLED.as_bytes());
+    assert_eq!(parse_bridge_info(&info), AvailabilitySetting::Disabled);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_bridge_information_does_not_fail_the_import() {
+    let (port, _zigbee) = broker_with_list("zigbee/bridge/devices").await;
+    let started = std::time::Instant::now();
+    let fetched = fetch_import_data(&config(port, ""), "home", "zigbee", Duration::from_secs(10))
+        .await
+        .expect("the list is read without the information");
+    assert_eq!(fetched.devices, FIXTURE.as_bytes());
+    assert_eq!(fetched.bridge_info, None);
+    // Only the short grace time is spent on it, not the whole timeout.
+    assert!(started.elapsed() < Duration::from_secs(8));
+    let setting = fetched
+        .bridge_info
+        .as_deref()
+        .map_or(AvailabilitySetting::Unknown, parse_bridge_info);
+    assert_eq!(setting, AvailabilitySetting::Unknown);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn information_without_the_device_list_still_times_out_on_the_list() {
+    let port = start_broker_for_payloads(1024 * 1024);
+    let zigbee = TestClient::connect(port, "zigbee2mqtt").await;
+    zigbee
+        .publish("zigbee/bridge/info", INFO_ENABLED, true)
+        .await;
+    let error = fetch_import_data(
+        &config(port, ""),
+        "home",
+        "zigbee",
+        Duration::from_millis(500),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, FetchError::Timeout { .. }), "{error}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

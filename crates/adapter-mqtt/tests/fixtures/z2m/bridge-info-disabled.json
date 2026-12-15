@@ -1,0 +1,10 @@
+{
+  "version": "9.9.9-invented",
+  "coordinator": { "type": "InventedCoordinator" },
+  "permit_join": false,
+  "config": {
+    "mqtt": { "base_topic": "zigbee2mqtt", "server": "mqtt://broker.invalid" },
+    "availability": { "enabled": false },
+    "advanced": { "channel": 11 }
+  }
+}

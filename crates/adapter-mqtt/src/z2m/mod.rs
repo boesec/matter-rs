@@ -5,6 +5,9 @@
 //! The import turns that list into `[devices.<id>]` tables for a devices file:
 //!
 //! 1. [`fetch_device_list`] reads the list from the broker of an adapter instance.
+//!    [`parse_bridge_info`] reads, from `<base>/bridge/info`, whether `Zigbee2MQTT` publishes the
+//!    availability of its devices; the import writes the device-level availability topic only
+//!    unless that is off.
 //! 2. [`parse_device_list`] reads it tolerantly: only a payload that is no JSON array fails.
 //! 3. [`map_device`] maps the exposes of a device to a device kind (or the parts of a composed
 //!    device) and a [`Mapping`](crate::Mapping) with the transforms the adapter has. What does
@@ -21,16 +24,18 @@
 //! and <https://www.zigbee2mqtt.io/guide/usage/exposes.html>.
 
 mod fetch;
+mod info;
 mod map;
 mod merge;
 mod parse;
 mod render;
 
-pub use fetch::{FetchError, devices_topic, fetch_device_list};
+pub use fetch::{FetchError, Fetched, devices_topic, fetch_device_list, fetch_import_data};
+pub use info::{AvailabilitySetting, bridge_info_topic, parse_bridge_info};
 pub use map::{
     ID_PREFIX, ImportOptions, ImportedDevice, ImportedPart, Mapped, NotImported, device_id,
     map_device,
 };
 pub use merge::{Entry, ImportPlan, ImportReport, MergeError, plan_import};
 pub use parse::{Definition, Device, Expose, ListError, parse_device_list};
-pub use render::{FILE_HEADER, render_device};
+pub use render::{file_header, render_device};

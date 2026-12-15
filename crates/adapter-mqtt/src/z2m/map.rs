@@ -23,7 +23,8 @@
 //! Reachability comes from the two topics `Zigbee2MQTT` has for it: `<base>/bridge/state` for
 //! the instance (the mapping's `source_availability`) and `<base>/<friendly name>/availability`
 //! for the device (its `availability`), both read as `online` and `offline`, plain or in the
-//! JSON object `{"state": ...}`.
+//! JSON object `{"state": ...}`. `Zigbee2MQTT` publishes the second only with its availability
+//! feature on; when the import knows that it is off, the mapping has the first only.
 //!
 //! A device with several of these becomes a composed device with one part each. Everything
 //! else is left out and named: nothing is guessed, and a value the exposes do not give (a
@@ -34,6 +35,7 @@ use std::collections::BTreeMap;
 use matter_rs_bridge::{DeviceKey, DeviceKind};
 use serde_json::Value as Json;
 
+use super::info::AvailabilitySetting;
 use super::parse::{Device, Expose};
 use crate::config::check_topic_level;
 use crate::mapping::{
@@ -58,6 +60,9 @@ pub struct ImportOptions<'a> {
     pub base_topic: &'a str,
     /// The id of the adapter table the generated devices name.
     pub adapter: &'a str,
+    /// Whether `Zigbee2MQTT` publishes the availability of its devices. Off: the mapping reads
+    /// only the instance's `bridge/state`.
+    pub availability: AvailabilitySetting,
 }
 
 impl ImportOptions<'_> {
@@ -258,10 +263,8 @@ pub fn map_device(device: &Device, options: &ImportOptions<'_>) -> Mapped {
             source: format!("{}/{ieee_address}", options.base_topic),
             online: None,
             source_availability: Some(availability(bridge_state_topic(options.base_topic))),
-            availability: Some(availability(availability_topic(
-                options.base_topic,
-                &friendly_name,
-            ))),
+            availability: (options.availability != AvailabilitySetting::Disabled)
+                .then(|| availability(availability_topic(options.base_topic, &friendly_name))),
             items,
             parts: part_mappings,
         },

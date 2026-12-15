@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 use libfuzzer_sys::fuzz_target;
 use matter_rs_adapter_mqtt::Mapping;
 use matter_rs_adapter_mqtt::mapping::{DeviceDefinition, PartDefinition, resolve};
-use matter_rs_adapter_mqtt::z2m::{Device, ImportOptions, parse_device_list, plan_import};
+use matter_rs_adapter_mqtt::z2m::{AvailabilitySetting, Device, ImportOptions, parse_device_list, plan_import};
 use matter_rs_bridge::{DeviceKey, DeviceKind};
 use serde_json::Value as Json;
 
@@ -26,6 +26,7 @@ const LIST: &str = include_str!("../../tests/fixtures/z2m/devices.json");
 const OPTIONS: ImportOptions<'static> = ImportOptions {
     base_topic: "zigbee2mqtt",
     adapter: "home",
+    availability: AvailabilitySetting::Unknown,
 };
 
 fn list() -> &'static Json {
