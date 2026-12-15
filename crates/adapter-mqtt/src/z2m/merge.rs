@@ -20,6 +20,9 @@ pub enum MergeError {
     /// The existing file is not valid TOML. The import does not append to a file it cannot
     /// read; the message says where the problem is.
     InvalidFile(String),
+    /// The existing file is valid TOML, but tables cannot be appended to it: its `devices` is
+    /// not written as `[devices.<id>]` tables.
+    CannotAppend(String),
     /// The options are not usable (the base topic).
     Options(String),
 }
@@ -31,6 +34,11 @@ impl fmt::Display for MergeError {
                 f,
                 "the existing devices file is not valid TOML, so nothing is appended to it: \
                  {message}"
+            ),
+            Self::CannotAppend(message) => write!(
+                f,
+                "`[devices.<id>]` tables cannot be appended to the existing devices file, so \
+                 it is left as it is; write its devices as `[devices.<id>]` tables: {message}"
             ),
             Self::Options(message) => f.write_str(message),
         }
@@ -90,7 +98,8 @@ pub struct ImportPlan {
 ///
 /// # Errors
 ///
-/// [`MergeError`] when the existing file is not valid TOML or the options are not usable.
+/// [`MergeError`] when the existing file is not valid TOML, when tables cannot be appended to
+/// it, or when the options are not usable.
 pub fn plan_import(
     devices: &[Device],
     existing: Option<&str>,
@@ -185,6 +194,28 @@ pub fn plan_import(
             Some(_) => new_tables,
         }
     };
+    // The file with the new tables must still be one valid TOML document. It is not when the
+    // file writes `devices` as an inline table or as another value, which a table header cannot
+    // extend; such a file is not touched.
+    if let Some(text) = existing
+        && !append.is_empty()
+    {
+        let file = format!("{text}{append}")
+            .parse::<toml::Table>()
+            .map_err(|error| MergeError::CannotAppend(error.to_string()))?;
+        let arrived = match file.get("devices") {
+            Some(toml::Value::Table(devices)) => report
+                .added
+                .iter()
+                .all(|entry| devices.contains_key(&entry.id)),
+            _ => false,
+        };
+        if !arrived {
+            return Err(MergeError::CannotAppend(String::from(
+                "`devices` is not a table of devices in it",
+            )));
+        }
+    }
     Ok(ImportPlan { append, report })
 }
 

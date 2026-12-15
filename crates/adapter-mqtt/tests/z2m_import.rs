@@ -942,6 +942,27 @@ fn an_existing_file_that_is_not_toml_is_not_appended_to() {
 }
 
 #[test]
+fn a_file_whose_devices_are_no_tables_is_not_appended_to() {
+    for existing in [
+        "devices = 7\n",
+        "devices = { lamp = { kind = \"on-off-light\" } }\n",
+        "[[devices]]\nkind = \"on-off-light\"\n",
+    ] {
+        let error =
+            plan_import(&fixture(), Some(existing), &BTreeSet::new(), &OPTIONS).unwrap_err();
+        assert!(
+            matches!(error, MergeError::CannotAppend(_)),
+            "{existing}: {error}"
+        );
+        assert!(error.to_string().contains("left as it is"), "{error}");
+    }
+    // Dotted keys make ordinary tables, which take more tables.
+    let existing = "devices.lamp.kind = \"on-off-light\"\n";
+    let plan = plan(&fixture(), Some(existing));
+    assert_eq!(tables(&format!("{existing}{}", plan.append)).len(), 15);
+}
+
+#[test]
 fn an_empty_existing_file_gets_the_tables_without_the_header() {
     for existing in ["", "# mine\n"] {
         let plan = plan(&fixture(), Some(existing));
