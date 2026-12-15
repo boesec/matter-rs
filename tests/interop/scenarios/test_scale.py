@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from harness.chiptool import UNSUPPORTED_ENDPOINT, ChipTool, ChipToolInteractive, attribute_report
+from harness.chiptool import UNSUPPORTED_ENDPOINT, ChipTool, ChipToolInteractive
 from harness.config import HarnessConfig
 from harness.docker import remove_volume
 from harness.enginedut import EngineDut
@@ -36,6 +36,7 @@ SCALE_SHELL_NODE_ID = 42
 ROOT = 0
 AGGREGATOR = 1
 DESCRIPTOR_CLUSTER = 0x001D
+PARTS_LIST = 0x0003
 BOOLEAN_STATE_CLUSTER = 0x0045
 ON_OFF_CLUSTER = 0x0006
 # What the scenarios add at run time: one single device and one composed device with two parts.
@@ -164,9 +165,16 @@ def test_scale_chiptool_wildcard_subscription_reports_changes_adds_and_removals(
     one by one must still deliver every new value. A device added at run time is reported and
     listed; one more than the capacity allows is refused without disturbing the node; a removed
     device answers UnsupportedEndpoint and leaves the lists.
+
+    While the session holds the subscription, nothing else talks to the node as chip-tool: every
+    one-shot command opens a session of the same controller node and leaves it behind unclosed,
+    and the node sends reports on the peer's most recently used session. Everything is therefore
+    checked from the reports first and read back after the session ended.
     """
     node, plan, dut = scale_commissioned, scale_node.plan, scale_node.dut
     single, parent, parts = scale_node.added_single, scale_node.added_parent, scale_node.added_parts
+    parts_list = (AGGREGATOR, DESCRIPTOR_CLUSTER, PARTS_LIST)
+    version_before = scale_chiptool.read_configuration_version(node)
 
     session = ChipToolInteractive(
         scale_chiptool, config, redactor, harness_logger, config.logs_dir / "scale-chip-tool", label="wildcard"
@@ -208,45 +216,55 @@ def test_scale_chiptool_wildcard_subscription_reports_changes_adds_and_removals(
             since,
         )
 
-        # A single and a composed device added while subscribed.
-        version_before = scale_chiptool.read_configuration_version(node)
+        # A single and a composed device added while subscribed: the new endpoints are reported
+        # with their values, the aggregator's list grows by all four and the parent lists its parts.
         since = session.mark()
         dut.add(single, "contact-sensor")
         dut.add(parent, "bridged-node")
         dut.add(parts[0], "on-off-light", parent=parent, tags=["7:1"])
         dut.add(parts[1], "on-off-light", parent=parent, tags=["7:2"])
-        session.wait_for(attribute_report(single, BOOLEAN_STATE_CLUSTER), REPORT_TIMEOUT, since)
-        for part in parts:
-            session.wait_for(attribute_report(part, ON_OFF_CLUSTER), REPORT_TIMEOUT, since)
-        added = {single, parent, *parts}
-        assert set(scale_chiptool.read_parts_list(node, AGGREGATOR)) == scale_node.bridged | added
-        assert scale_chiptool.read_parts_list(node, parent) == list(parts)
-        assert scale_chiptool.read_value("booleanstate", "state-value", "StateValue", node, single) == "FALSE"
-        assert scale_chiptool.read_configuration_version(node) > version_before
+        session.wait_for_values(
+            {
+                (single, BOOLEAN_STATE_CLUSTER, 0x0000): r"StateValue:\s*FALSE",
+                (parts[0], ON_OFF_CLUSTER, 0x0000): r"OnOff:\s*FALSE",
+                (parts[1], ON_OFF_CLUSTER, 0x0000): r"OnOff:\s*FALSE",
+                (parent, DESCRIPTOR_CLUSTER, PARTS_LIST): r"PartsList:\s*2 entries",
+                parts_list: rf"PartsList:\s*{len(plan.endpoints) + 4} entries",
+            },
+            REPORT_TIMEOUT,
+            since,
+        )
 
-        # The node is full now: one more device is refused, and only that device.
+        # The node is full now: one more device is refused, and only that device. The
+        # subscription keeps reporting.
         reason = dut.err(f"add {scale_node.beyond_capacity} on-off-light")
         assert "capacity" in reason, reason
         since = session.mark()
         dut.set(parts[1], ON_OFF_CLUSTER, 0x0000, "true")
         session.wait_for_values({(parts[1], ON_OFF_CLUSTER, 0x0000): r"OnOff:\s*TRUE"}, REPORT_TIMEOUT, since)
-        failure = scale_chiptool.read_failure("onoff", "on-off", node, scale_node.beyond_capacity)
-        assert UNSUPPORTED_ENDPOINT in failure, failure
 
-        # Removing the composed device takes its parts along; the single device stays for the
-        # matter.js scenario to remove.
+        # Removing the composed device takes its parts along; the subscriber learns the shorter
+        # list. The single device stays for the matter.js scenario to remove.
         since = session.mark()
         dut.remove(parent)
-        failure = scale_chiptool.read_failure("onoff", "on-off", node, parts[0])
-        assert UNSUPPORTED_ENDPOINT in failure, failure
-        assert set(scale_chiptool.read_parts_list(node, AGGREGATOR)) == scale_node.bridged | {single}
-        # The subscriber learns the new lists of the aggregator and the root.
-        session.wait_for(attribute_report(AGGREGATOR, DESCRIPTOR_CLUSTER), REPORT_TIMEOUT, since)
-        # The freed capacity is usable again.
+        session.wait_for_values({parts_list: rf"PartsList:\s*{len(plan.endpoints) + 1} entries"}, REPORT_TIMEOUT, since)
+        # The freed capacity is usable again, and the subscriber follows.
+        since = session.mark()
         dut.add(parent, "bridged-node")
+        session.wait_for_values({parts_list: rf"PartsList:\s*{len(plan.endpoints) + 2} entries"}, REPORT_TIMEOUT, since)
+        since = session.mark()
         dut.remove(parent)
+        session.wait_for_values({parts_list: rf"PartsList:\s*{len(plan.endpoints) + 1} entries"}, REPORT_TIMEOUT, since)
     finally:
         session.close()
+
+    # Read back what the reports said.
+    assert set(scale_chiptool.read_parts_list(node, AGGREGATOR)) == scale_node.bridged | {single}
+    assert scale_chiptool.read_value("booleanstate", "state-value", "StateValue", node, single) == "FALSE"
+    for gone in (parts[0], scale_node.beyond_capacity):
+        failure = scale_chiptool.read_failure("onoff", "on-off", node, gone)
+        assert UNSUPPORTED_ENDPOINT in failure, failure
+    assert scale_chiptool.read_configuration_version(node) > version_before
 
 
 def test_scale_matterjs_subscribes_and_follows_changes(
