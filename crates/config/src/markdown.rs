@@ -5,6 +5,7 @@ use core::fmt::Write as _;
 
 use serde_json::Value;
 
+use crate::reload::RESTART_ONLY_KEYS;
 use crate::schema::config_schema;
 use crate::validate::Validator;
 
@@ -28,6 +29,7 @@ pub fn reference_markdown() -> String {
 
     let mut out = String::new();
     out.push_str(INTRO);
+    write_reload(&mut out);
 
     // Keys of the file itself (plain values, not tables) come first, in one table.
     let is_plain = |name: &str| {
@@ -105,6 +107,46 @@ pub fn reference_markdown() -> String {
         }
     }
     out
+}
+
+/// What a reload of the file applies; the keys that wait for a restart follow it.
+const RELOAD: &str = "
+**Reloading.** A running service reads the file again on `SIGHUP` (Unix) and on
+`POST /api/v1/config/reload` of the management API; it never watches the file. The new file, with
+its devices file, is checked as a whole first, and an invalid one changes nothing. A reload
+applies the `[adapters.<id>]` and `[devices.<id>]` tables: an adapter that was added is started,
+one that was removed is stopped, one whose table changed is restarted, and devices are added,
+removed and replaced the same way. An adapter whose table and devices are the same is not
+touched, and neither are its devices. When only devices of an adapter differ, an adapter kind
+that takes such a change while it runs keeps its other devices untouched; the MQTT adapter does
+not yet and is restarted, which takes all devices of that instance off the node for a moment.
+The devices must fit into the endpoint limit the node started with, or the reload is refused as
+a whole. Every other key keeps the value the service started with; a reload that finds one of
+them changed says that a restart is required and names it:
+
+";
+
+/// Writes what a reload of the file applies and which keys wait for a restart.
+fn write_reload(out: &mut String) {
+    out.push_str(RELOAD);
+    let mut line = String::new();
+    for (index, key) in RESTART_ONLY_KEYS.iter().enumerate() {
+        let end = if index + 1 == RESTART_ONLY_KEYS.len() {
+            "."
+        } else {
+            ","
+        };
+        let word = format!("`{key}`{end}");
+        if !line.is_empty() && line.len() + 1 + word.len() > 98 {
+            let _ = writeln!(out, "{line}");
+            line.clear();
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(&word);
+    }
+    let _ = writeln!(out, "{line}");
 }
 
 /// Writes the `mapping` reference of every adapter kind of this build that feeds devices: the

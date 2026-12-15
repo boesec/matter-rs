@@ -22,6 +22,25 @@ to read it from an environment variable, or `{ file = "PATH" }` to read it from 
 but never prints a secret. On Unix, a secret written into a configuration file that other users
 can read is reported as a warning.
 
+**Reloading.** A running service reads the file again on `SIGHUP` (Unix) and on
+`POST /api/v1/config/reload` of the management API; it never watches the file. The new file, with
+its devices file, is checked as a whole first, and an invalid one changes nothing. A reload
+applies the `[adapters.<id>]` and `[devices.<id>]` tables: an adapter that was added is started,
+one that was removed is stopped, one whose table changed is restarted, and devices are added,
+removed and replaced the same way. An adapter whose table and devices are the same is not
+touched, and neither are its devices. When only devices of an adapter differ, an adapter kind
+that takes such a change while it runs keeps its other devices untouched; the MQTT adapter does
+not yet and is restarted, which takes all devices of that instance off the node for a moment.
+The devices must fit into the endpoint limit the node started with, or the reload is refused as
+a whole. Every other key keeps the value the service started with; a reload that finds one of
+them changed says that a restart is required and names it:
+
+`node.vendor_id`, `node.product_id`, `node.vendor_name`, `node.product_name`, `node.node_label`,
+`node.serial_number`, `node.passcode`, `node.discriminator`, `node.max_endpoints`,
+`network.interface`, `network.ipv4`, `network.ipv6`, `network.port`, `state.dir`, `log.level`,
+`log.format`, `log.journald`, `bridge.enabled`, `management.enabled`, `management.listen`,
+`management.token`.
+
 ## Top-level keys
 
 Keys of the file itself. TOML reads a key as part of the table whose header precedes it, so
