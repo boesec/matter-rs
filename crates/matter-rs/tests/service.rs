@@ -651,7 +651,7 @@ fn sighup_reloads_the_configuration() {
         START_TIMEOUT,
     );
     service.wait_for(
-        "the configuration was reloaded: 1 adapter restarted, 1 device added",
+        "the configuration was reloaded: 1 device added",
         START_TIMEOUT,
     );
     service.wait_for("device porch (1 part(s)) added", START_TIMEOUT);
@@ -1088,7 +1088,7 @@ mod management {
         assert_eq!(report["trigger"], "api", "{report}");
         assert_eq!(report["devices"]["added"], serde_json::json!(["porch"]));
         assert_eq!(report["devices"]["removed"], serde_json::json!([]));
-        assert_eq!(report["adapters"]["restarted"], serde_json::json!(["home"]));
+        assert_eq!(report["adapters"]["restarted"], serde_json::json!([]));
         assert_eq!(report["restart_required"], serde_json::json!([]));
         assert_eq!(report["failed"], serde_json::json!([]));
         assert!(

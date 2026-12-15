@@ -7,19 +7,26 @@
 //! bridge, routes incoming messages to attributes and reachability, turns device commands into
 //! `set` messages, publishes the bridge's own state and answers the host's shutdown.
 //!
+//! The devices can change while the adapter runs: the host hands over what a reload of its
+//! configuration added, changed and removed, and the adapter task applies it between two
+//! messages. Only the named devices are touched: their routes, their availability watches and
+//! the subscriptions nobody else needs. Everything a route points to keeps its index for as
+//! long as it lives ([`Slots`]), so a change never moves an unchanged device.
+//!
 //! Everything the run needs besides its configuration comes from the context: the device
 //! definitions with their [`Mapping`] as settings, the node's identity for `info` and its
 //! commissioning state for `connected` and `status/commissioning/...`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, SystemTime};
 
 use matter_rs_adapter_api::{
-    Adapter, AdapterContext, AdapterFactory, AdapterId, BoxFuture, DeviceDefinition as Definition,
-    DeviceSettings, Error, Health, NodeIdentity, NodeStateWatch, PartDefinition as GenericPart,
+    Adapter, AdapterContext, AdapterFactory, AdapterId, BoxFuture, DeviceChange, DeviceChanges,
+    DeviceDefinition as Definition, DeviceSettings, Error, Health, NodeIdentity, NodeStateWatch,
+    PartDefinition as GenericPart,
 };
 use matter_rs_bridge::{
-    Attribute, CommandEvent, DeviceCommand, DeviceHandle, InitialValues, PartIndex,
+    Attribute, CommandEvent, DeviceCommand, DeviceHandle, DeviceKey, InitialValues, PartIndex,
 };
 use matter_rs_engine::{Status, Value};
 use rumqttc::{AsyncClient, Event, EventLoop, Incoming, LastWill, MqttOptions, Outgoing, QoS};
@@ -198,41 +205,48 @@ pub fn resolve_devices(
 ) -> Result<Vec<ResolvedDevice>, Error> {
     let mut resolved = Vec::with_capacity(definitions.len());
     for generic in definitions {
-        let definition = DeviceDefinition {
-            key: generic.key.clone(),
-            name: generic.name.clone(),
-            parts: generic
-                .parts
-                .iter()
-                .map(|part| mapping::PartDefinition {
-                    kind: part.kind,
-                    label: part.label.clone(),
-                })
-                .collect(),
-            mapping: generic.settings.require::<Mapping>(&generic.key)?.clone(),
-        };
-        let device = mapping::resolve(&definition).map_err(|errors| {
-            let texts: Vec<String> = errors.iter().map(ToString::to_string).collect();
-            Error::Config(format!("device `{}`: {}", definition.key, texts.join("; ")))
-        })?;
-        if device.source.split('/').next() == Some(config.name.as_str()) {
-            return Err(Error::Config(format!(
-                "device `{}`: its source is the bridge's own instance name `{}`",
-                definition.key, config.name
-            )));
-        }
+        let device = resolve_device(config, generic)?;
         if resolved
             .iter()
             .any(|other: &ResolvedDevice| other.key() == device.key())
         {
             return Err(Error::Config(format!(
                 "device `{}` is defined twice",
-                definition.key
+                generic.key
             )));
         }
         resolved.push(device);
     }
     Ok(resolved)
+}
+
+/// Resolves one device definition of an instance with configuration `config`; the adapter
+/// also runs it for every device a change brings while it runs.
+fn resolve_device(config: &Config, generic: &Definition) -> Result<ResolvedDevice, Error> {
+    let definition = DeviceDefinition {
+        key: generic.key.clone(),
+        name: generic.name.clone(),
+        parts: generic
+            .parts
+            .iter()
+            .map(|part| mapping::PartDefinition {
+                kind: part.kind,
+                label: part.label.clone(),
+            })
+            .collect(),
+        mapping: generic.settings.require::<Mapping>(&generic.key)?.clone(),
+    };
+    let device = mapping::resolve(&definition).map_err(|errors| {
+        let texts: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        Error::Config(format!("device `{}`: {}", definition.key, texts.join("; ")))
+    })?;
+    if device.source.split('/').next() == Some(config.name.as_str()) {
+        return Err(Error::Config(format!(
+            "device `{}`: its source is the bridge's own instance name `{}`",
+            definition.key, config.name
+        )));
+    }
+    Ok(device)
 }
 
 /// A device of the configuration as the adapter contract carries it: the mapping becomes the
@@ -258,9 +272,12 @@ impl From<DeviceDefinition> for Definition {
 impl Adapter for MqttAdapter {
     fn run(self: Box<Self>, ctx: AdapterContext) -> BoxFuture<'static, Result<(), Error>> {
         Box::pin(async move {
-            let devices = resolve_devices(&self.config, &ctx.devices().definitions())?;
+            // Asking for the changes says that the adapter applies them itself; the host
+            // restarts an instance that does not.
+            let (definitions, changes) = ctx.devices().watch_definitions();
+            let devices = resolve_devices(&self.config, &definitions)?;
             let mut runner = Runner::start(*self, devices, ctx).await?;
-            runner.serve().await
+            runner.serve(changes).await
         })
     }
 }
@@ -279,16 +296,87 @@ enum Net {
 }
 
 /// Where a subscribed topic leads.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Route {
     /// The `connected` item of a source adapter.
     Connected,
-    /// An availability topic of a source adapter or a device: the index of its watch.
+    /// An availability topic of a source adapter or a device: the slot of its watch.
     Availability(usize),
-    /// The online item of a device.
+    /// The online item of a device: the slot of the device.
     Online(usize),
-    /// An attribute of a device: the device and the index of its item.
+    /// An attribute of a device: the slot of the device and the index of its item.
     Status(usize, usize),
+}
+
+/// What routes point to: devices and availability watches. An entry keeps its index from
+/// [`insert`](Self::insert) to [`remove`](Self::remove), whatever is added or removed around
+/// it, and a freed index is used again. Whoever removes an entry removes the routes that name
+/// it in the same step, so indexing never meets an empty slot.
+struct Slots<T> {
+    entries: Vec<Option<T>>,
+}
+
+impl<T> Slots<T> {
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    fn insert(&mut self, entry: T) -> usize {
+        if let Some(free) = self.entries.iter().position(Option::is_none) {
+            self.entries[free] = Some(entry);
+            return free;
+        }
+        self.entries.push(Some(entry));
+        self.entries.len() - 1
+    }
+
+    fn remove(&mut self, index: usize) -> Option<T> {
+        self.entries.get_mut(index).and_then(Option::take)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (usize, &T)> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| entry.as_ref().map(|entry| (index, entry)))
+    }
+
+    fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.entries.iter_mut().filter_map(Option::as_mut)
+    }
+
+    /// The indices in use, for loops that change the entries.
+    fn indices(&self) -> Vec<usize> {
+        self.iter().map(|(index, _)| index).collect()
+    }
+
+    fn len(&self) -> usize {
+        self.iter().count()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl<T> core::ops::Index<usize> for Slots<T> {
+    type Output = T;
+
+    fn index(&self, index: usize) -> &T {
+        self.entries[index]
+            .as_ref()
+            .expect("a route names a slot in use")
+    }
+}
+
+impl<T> core::ops::IndexMut<usize> for Slots<T> {
+    fn index_mut(&mut self, index: usize) -> &mut T {
+        self.entries[index]
+            .as_mut()
+            .expect("a route names a slot in use")
+    }
 }
 
 /// An availability topic while the adapter runs. Devices that name the same topic with the
@@ -298,6 +386,18 @@ struct Watch {
     /// What the topic said last; `None` before its first readable message and after the broker
     /// connection was lost.
     state: Option<bool>,
+    /// How many devices read the watch, as their own or as their source's; the watch goes
+    /// with the last of them.
+    users: usize,
+}
+
+/// The `connected` item of a source adapter while the adapter runs.
+struct Source {
+    /// The level the item said last; `None` before its first readable message and after the
+    /// broker connection was lost.
+    level: Option<u8>,
+    /// How many devices have this source; the item is followed until the last of them goes.
+    users: usize,
 }
 
 /// What says whether the source adapter of a device is there.
@@ -305,7 +405,7 @@ struct Watch {
 enum SourceCheck {
     /// The mqtt-smarthome `connected` item of the source, the default.
     Connected,
-    /// The availability topic the mapping names instead: the index of its watch.
+    /// The availability topic the mapping names instead: the slot of its watch.
     Availability(usize),
 }
 
@@ -351,14 +451,27 @@ struct Runner {
     events: mpsc::Receiver<Net>,
     stop_network: watch::Sender<bool>,
     network: Option<JoinHandle<()>>,
-    devices: Vec<DeviceState>,
-    /// The keys of the configured devices the engine refused; the adapter runs without them.
+    devices: Slots<DeviceState>,
+    /// The keys of the configured devices that could not be added (the engine refused them, or
+    /// a change brought a mapping the adapter cannot serve); the adapter runs without them.
     refused: Vec<String>,
+    /// Where the messages of every subscribed topic go. A topic is subscribed exactly as long
+    /// as it has an entry here.
     routes: HashMap<String, Vec<Route>>,
-    /// The `connected` level of every source adapter, by its `connected` topic.
-    sources: HashMap<String, Option<u8>>,
+    /// The `connected` item of every source adapter, by its topic.
+    sources: HashMap<String, Source>,
     /// The availability topics the mappings name, each once.
-    watches: Vec<Watch>,
+    watches: Slots<Watch>,
+    /// Per topic the routes that wait for the broker's retained message, after a device
+    /// change subscribed the topic while the adapter runs. The retained message goes to them
+    /// only: whoever followed the topic before has its value, or a newer one. An empty list
+    /// says that a live message came first, so the retained one is older and goes nowhere.
+    replay: HashMap<String, Vec<Route>>,
+    /// Topics still to subscribe and to unsubscribe at the broker: what a device change
+    /// asked for, and at a connect every topic. Whatever the client's request queue does not
+    /// take stays here and is tried again with the next network event.
+    to_subscribe: Vec<String>,
+    to_unsubscribe: VecDeque<String>,
     /// The last value and `lc` of every status item the instance published.
     published: HashMap<String, (Json, u64)>,
     connected: bool,
@@ -381,125 +494,19 @@ impl Runner {
         let identity = ctx.node().identity();
         let node_state = ctx.node().state();
 
-        let mut states = Vec::with_capacity(devices.len());
-        let mut routes: HashMap<String, Vec<Route>> = HashMap::new();
-        let mut sources = HashMap::new();
-        let mut watches: Vec<Watch> = Vec::new();
         let configured = devices.len();
-        let mut refused: Vec<String> = Vec::new();
-        for resolved in devices {
-            let mut initial = InitialValues::new().reachable(false);
-            let mut seen = Vec::with_capacity(resolved.items.len());
-            for item in &resolved.items {
-                let value = item
-                    .constant
-                    .clone()
-                    .unwrap_or_else(|| attributes::placeholder(item.attribute));
-                initial = initial.with(item.part, item.attribute.attribute, value);
-                seen.push(item.constant.is_some());
-            }
-            // One device the engine refuses (capacity, a duplicate key, a spec it cannot
-            // serve) is reported and left out; the others are still bridged.
-            let handle = match ctx.devices().add(resolved.spec.clone(), initial).await {
-                Ok(handle) => handle,
-                Err(error) => {
-                    log::warn!(
-                        "{}: device {} not added: {error}; the other devices are bridged",
-                        ctx.instance(),
-                        resolved.key()
-                    );
-                    refused.push(resolved.key().to_string());
-                    continue;
-                }
-            };
-            // The routes name the device by its position among the bridged ones.
-            let index = states.len();
-            for (item_index, item) in resolved.items.iter().enumerate() {
-                if let Some(topic) = &item.status_topic {
-                    routes
-                        .entry(topic.clone())
-                        .or_default()
-                        .push(Route::Status(index, item_index));
-                }
-            }
-            let mut watch = |spec: &Availability| {
-                if let Some(known) = watches.iter().position(|watch| watch.spec == *spec) {
-                    return known;
-                }
-                watches.push(Watch {
-                    spec: spec.clone(),
-                    state: None,
-                });
-                let added = watches.len() - 1;
-                routes
-                    .entry(spec.topic.clone())
-                    .or_default()
-                    .push(Route::Availability(added));
-                added
-            };
-            let availability = resolved.availability.as_ref().map(&mut watch);
-            let source = match &resolved.source_availability {
-                Some(spec) => SourceCheck::Availability(watch(spec)),
-                None => {
-                    // The mqtt-smarthome default: the source's `connected` item.
-                    routes
-                        .entry(resolved.connected_topic.clone())
-                        .or_default()
-                        .push(Route::Connected);
-                    sources.insert(resolved.connected_topic.clone(), None);
-                    SourceCheck::Connected
-                }
-            };
-            if let Some(topic) = &resolved.online_topic {
-                routes
-                    .entry(topic.clone())
-                    .or_default()
-                    .push(Route::Online(index));
-            }
-            log::info!(
-                "{}: device {} ({} part(s)) added from {}",
-                ctx.instance(),
-                resolved.key(),
-                resolved.spec.parts.len(),
-                resolved.source
-            );
-            states.push(DeviceState {
-                resolved,
-                handle,
-                source,
-                availability,
-                seen,
-                online: None,
-                reachable: false,
-            });
-        }
-        if configured > 0 && states.is_empty() {
-            // Nothing to bridge: a running adapter that serves no device would only look
-            // healthy. The error is not retried, because the same devices fail again.
-            return Err(Error::Config(format!(
-                "none of the {configured} configured devices could be added ({})",
-                refused.join(", ")
-            )));
-        }
-
+        // Room in the request queue for a burst: every device's `set` messages and its
+        // reachable item, and the topics it brings.
+        let topics: usize = devices.iter().map(|device| device.items.len() + 3).sum();
+        let capacity = 128 + 4 * configured + topics;
         let options = mqtt_options(&config, &instance, &url, tls);
-        let capacity = 128 + 4 * states.len() + routes.len();
+        // Nothing connects before the network task polls the event loop.
         let (client, eventloop) = AsyncClient::new(options, capacity);
         let (events_tx, events) = mpsc::channel(256);
         let (stop_network, stop) = watch::channel(false);
-        let network = tokio::spawn(network_task(
-            eventloop,
-            events_tx,
-            stop,
-            config.reconnect.clone(),
-        ));
-        log::info!(
-            "{}: connecting to {url} as `{}`, instance name `{}`",
-            ctx.instance(),
-            config.client_id(&instance),
-            config.name
-        );
-        Ok(Self {
+        let client_id = config.client_id(&instance);
+        let reconnect = config.reconnect.clone();
+        let mut runner = Self {
             ctx,
             config,
             url,
@@ -508,20 +515,373 @@ impl Runner {
             client,
             events,
             stop_network,
-            network: Some(network),
-            devices: states,
-            refused,
-            routes,
-            sources,
-            watches,
+            network: None,
+            devices: Slots::new(),
+            refused: Vec::new(),
+            routes: HashMap::new(),
+            sources: HashMap::new(),
+            watches: Slots::new(),
+            replay: HashMap::new(),
+            to_subscribe: Vec::new(),
+            to_unsubscribe: VecDeque::new(),
             published: HashMap::new(),
             connected: false,
             losses: 0,
             started: SystemTime::now(),
-        })
+        };
+        for resolved in devices {
+            // One device the engine refuses (capacity, a duplicate key, a spec it cannot
+            // serve) is reported and left out; the others are still bridged.
+            runner.add_device(resolved).await;
+        }
+        if configured > 0 && runner.devices.is_empty() {
+            // Nothing to bridge: a running adapter that serves no device would only look
+            // healthy. The error is not retried, because the same devices fail again.
+            return Err(Error::Config(format!(
+                "none of the {configured} configured devices could be added ({})",
+                runner.refused.join(", ")
+            )));
+        }
+        runner.network = Some(tokio::spawn(network_task(
+            eventloop, events_tx, stop, reconnect,
+        )));
+        log::info!(
+            "{}: connecting to {} as `{client_id}`, instance name `{}`",
+            runner.ctx.instance(),
+            runner.url,
+            runner.config.name
+        );
+        Ok(runner)
     }
 
-    async fn serve(&mut self) -> Result<(), Error> {
+    /// Adds a device to the bridge, unreachable and with placeholders, and routes its topics
+    /// to it. Returns its slot, or `None` when the engine refused it: that is logged, the key
+    /// is kept for the health report, and nothing is routed.
+    async fn add_device(&mut self, resolved: ResolvedDevice) -> Option<usize> {
+        let mut initial = InitialValues::new().reachable(false);
+        let mut seen = Vec::with_capacity(resolved.items.len());
+        for item in &resolved.items {
+            let value = item
+                .constant
+                .clone()
+                .unwrap_or_else(|| attributes::placeholder(item.attribute));
+            initial = initial.with(item.part, item.attribute.attribute, value);
+            seen.push(item.constant.is_some());
+        }
+        let handle = match self.ctx.devices().add(resolved.spec.clone(), initial).await {
+            Ok(handle) => handle,
+            Err(error) => {
+                log::warn!(
+                    "{}: device {} not added: {error}; the other devices are bridged",
+                    self.ctx.instance(),
+                    resolved.key()
+                );
+                self.refused.push(resolved.key().to_string());
+                return None;
+            }
+        };
+        let availability = resolved.availability.as_ref().map(|spec| self.watch(spec));
+        let source = match &resolved.source_availability {
+            Some(spec) => SourceCheck::Availability(self.watch(spec)),
+            None => {
+                // The mqtt-smarthome default: the source's `connected` item.
+                let topic = &resolved.connected_topic;
+                if let Some(source) = self.sources.get_mut(topic) {
+                    source.users += 1;
+                } else {
+                    self.sources.insert(
+                        topic.clone(),
+                        Source {
+                            level: None,
+                            users: 1,
+                        },
+                    );
+                    self.route(topic, Route::Connected);
+                }
+                SourceCheck::Connected
+            }
+        };
+        log::info!(
+            "{}: device {} ({} part(s)) added from {}",
+            self.ctx.instance(),
+            resolved.key(),
+            resolved.spec.parts.len(),
+            resolved.source
+        );
+        let index = self.devices.insert(DeviceState {
+            resolved,
+            handle,
+            source,
+            availability,
+            seen,
+            online: None,
+            reachable: false,
+        });
+        let resolved = &self.devices[index].resolved;
+        let mut routes: Vec<(String, Route)> = resolved
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(item, resolved)| {
+                let topic = resolved.status_topic.clone()?;
+                Some((topic, Route::Status(index, item)))
+            })
+            .collect();
+        if let Some(topic) = &resolved.online_topic {
+            routes.push((topic.clone(), Route::Online(index)));
+        }
+        for (topic, route) in routes {
+            self.route(&topic, route);
+        }
+        Some(index)
+    }
+
+    /// The watch of an availability topic for one more device: the one other devices read
+    /// already, or a new one.
+    fn watch(&mut self, spec: &Availability) -> usize {
+        let known = self
+            .watches
+            .iter()
+            .find(|(_, watch)| watch.spec == *spec)
+            .map(|(slot, _)| slot);
+        if let Some(known) = known {
+            self.watches[known].users += 1;
+            return known;
+        }
+        let added = self.watches.insert(Watch {
+            spec: spec.clone(),
+            state: None,
+            users: 1,
+        });
+        self.route(&spec.topic, Route::Availability(added));
+        added
+    }
+
+    /// Gives up one device's use of a watch; the watch goes with its last user.
+    fn release_watch(&mut self, watch: usize) {
+        self.watches[watch].users -= 1;
+        if self.watches[watch].users > 0 {
+            return;
+        }
+        if let Some(gone) = self.watches.remove(watch) {
+            self.unroute(&gone.spec.topic, Route::Availability(watch));
+        }
+    }
+
+    /// Lets the messages of `topic` reach `route`. While the adapter is connected the topic is
+    /// subscribed with the next flush, also when it is subscribed already: only a subscription
+    /// makes the broker send the retained message, and that one is for the new route alone.
+    /// A topic that waits to be unsubscribed (its last route went in the same change, as for
+    /// a device that is replaced) is still unsubscribed first, so that the subscription is a
+    /// new one for every broker. Without a connection there is nothing to do: the next connect
+    /// subscribes every topic.
+    fn route(&mut self, topic: &str, route: Route) {
+        self.routes.entry(topic.to_owned()).or_default().push(route);
+        if !self.connected {
+            return;
+        }
+        self.replay.entry(topic.to_owned()).or_default().push(route);
+        if !self.to_subscribe.iter().any(|pending| pending == topic) {
+            self.to_subscribe.push(topic.to_owned());
+        }
+    }
+
+    /// Takes `route` off `topic`. A topic without routes is unsubscribed with the next flush;
+    /// one that others still read stays as it is.
+    fn unroute(&mut self, topic: &str, route: Route) {
+        if let Some(waiting) = self.replay.get_mut(topic) {
+            waiting.retain(|other| *other != route);
+        }
+        let Some(routes) = self.routes.get_mut(topic) else {
+            return;
+        };
+        routes.retain(|other| *other != route);
+        if !routes.is_empty() {
+            return;
+        }
+        self.routes.remove(topic);
+        self.replay.remove(topic);
+        self.to_subscribe.retain(|pending| pending != topic);
+        if self.connected && !self.to_unsubscribe.iter().any(|pending| pending == topic) {
+            self.to_unsubscribe.push_back(topic.to_owned());
+        }
+    }
+
+    /// Drops what the adapter keeps for the device in `slot`: its routes, its use of the
+    /// availability watches and of its source's `connected` item. The device on the bridge is
+    /// not touched.
+    fn remove_device(&mut self, slot: usize) {
+        let Some(state) = self.devices.remove(slot) else {
+            return;
+        };
+        for (item, resolved) in state.resolved.items.iter().enumerate() {
+            if let Some(topic) = &resolved.status_topic {
+                self.unroute(topic, Route::Status(slot, item));
+            }
+        }
+        if let Some(topic) = &state.resolved.online_topic {
+            self.unroute(topic, Route::Online(slot));
+        }
+        if let Some(watch) = state.availability {
+            self.release_watch(watch);
+        }
+        match state.source {
+            SourceCheck::Availability(watch) => self.release_watch(watch),
+            SourceCheck::Connected => {
+                let topic = &state.resolved.connected_topic;
+                if let Some(source) = self.sources.get_mut(topic) {
+                    source.users -= 1;
+                    if source.users == 0 {
+                        self.sources.remove(topic);
+                        self.unroute(topic, Route::Connected);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The slot of the device `key`, when the adapter serves it.
+    fn slot_of(&self, key: &DeviceKey) -> Option<usize> {
+        self.devices
+            .iter()
+            .find(|(_, device)| device.resolved.key() == key)
+            .map(|(slot, _)| slot)
+    }
+
+    /// Applies a change of the instance's device definitions. Removed devices go first, so
+    /// that what they free is there for the others; a changed device is replaced: what the
+    /// adapter keeps for it is dropped and the device is added again with its new definition
+    /// (the bridge gives it its endpoint numbers back). A device that cannot be added is
+    /// reported like one the engine refused at the start, and does not stop the others.
+    /// Devices the change does not name are not touched.
+    async fn on_change(&mut self, change: DeviceChange) {
+        let DeviceChange {
+            added,
+            changed,
+            removed,
+        } = change;
+        log::info!(
+            "{}: the device definitions changed: {} added, {} changed, {} removed",
+            self.ctx.instance(),
+            added.len(),
+            changed.len(),
+            removed.len()
+        );
+        for key in &removed {
+            // The host has forgotten the device already; only the adapter's side is left.
+            let served = self.forget_device(key);
+            let topic = self.topic(&format!("status/devices/{key}/reachable"));
+            if served && self.published.remove(&topic).is_some() {
+                // The retained item of a device that is gone is deleted, not left behind
+                // with its last value.
+                self.publish(&topic, String::new(), true);
+            }
+            log::info!("{}: device {key} removed", self.ctx.instance());
+        }
+        for definition in changed.iter().chain(&added) {
+            let key = &definition.key;
+            self.forget_device(key);
+            let slot = match resolve_device(&self.config, definition) {
+                Ok(resolved) => self.add_device(resolved).await,
+                Err(error) => {
+                    log::warn!(
+                        "{}: device {key} not added: {error}; the other devices are bridged",
+                        self.ctx.instance()
+                    );
+                    self.refused.push(key.to_string());
+                    None
+                }
+            };
+            let Some(slot) = slot else {
+                // Nothing follows the old definition any more: the device must not stay on
+                // the node with values nobody updates.
+                if self.ctx.devices().get(key).is_some()
+                    && let Err(error) = self.ctx.devices().remove(key).await
+                {
+                    log::warn!(
+                        "{}: device {key} could not be taken off the node: {error}",
+                        self.ctx.instance()
+                    );
+                }
+                continue;
+            };
+            if self.connected {
+                self.publish_reachable(slot);
+            }
+            // What is known already counts for the new device as well: a source that is
+            // connected, an availability topic another device reads too.
+            self.update_reachable(slot).await;
+        }
+        self.flush_subscriptions();
+        if self.connected {
+            self.report_health();
+        }
+    }
+
+    /// Drops the adapter's side of the device `key`, served or refused. Returns whether the
+    /// adapter served it.
+    fn forget_device(&mut self, key: &DeviceKey) -> bool {
+        self.refused.retain(|refused| refused != key.as_str());
+        match self.slot_of(key) {
+            Some(slot) => {
+                self.remove_device(slot);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Healthy, or degraded with the devices that could not be added. Only said while the
+    /// broker connection stands; without it the lost connection is what the health names.
+    fn report_health(&self) {
+        self.ctx.set_health(if self.refused.is_empty() {
+            Health::Healthy
+        } else {
+            Health::Degraded(format!("devices not added: {}", self.refused.join(", ")))
+        });
+    }
+
+    /// Sends the unsubscriptions and subscriptions that are due, as far as the client's
+    /// request queue takes them; the rest waits for the next network event.
+    fn flush_subscriptions(&mut self) {
+        if !self.connected {
+            // A new connection starts without subscriptions and subscribes every topic.
+            self.to_subscribe.clear();
+            self.to_unsubscribe.clear();
+            return;
+        }
+        // Unsubscriptions first: a topic in both lists is subscribed anew.
+        while let Some(topic) = self.to_unsubscribe.front() {
+            if let Err(error) = self.client.try_unsubscribe(topic.clone()) {
+                log::debug!(
+                    "{}: cannot queue the unsubscription of {topic} yet: {error}",
+                    self.ctx.instance()
+                );
+                return;
+            }
+            log::debug!("{}: unsubscribed from {topic}", self.ctx.instance());
+            self.to_unsubscribe.pop_front();
+        }
+        if !self.to_subscribe.is_empty() {
+            let filters: Vec<rumqttc::SubscribeFilter> = self
+                .to_subscribe
+                .iter()
+                .map(|topic| rumqttc::SubscribeFilter::new(topic.clone(), QoS::AtMostOnce))
+                .collect();
+            let count = filters.len();
+            if let Err(error) = self.client.try_subscribe_many(filters) {
+                log::debug!(
+                    "{}: cannot queue {count} subscriptions yet: {error}",
+                    self.ctx.instance()
+                );
+                return;
+            }
+            log::info!("{}: subscribed to {count} topics", self.ctx.instance());
+            self.to_subscribe.clear();
+        }
+    }
+
+    async fn serve(&mut self, mut changes: DeviceChanges) -> Result<(), Error> {
         let mut shutdown = self.ctx.shutdown();
         let mut commands = self.ctx.commands();
         loop {
@@ -530,6 +890,15 @@ impl Runner {
                     self.stop().await;
                     return Ok(());
                 }
+                // A change is applied as a whole between two messages: no message meets a
+                // half-built route.
+                change = changes.next() => match change {
+                    None => {
+                        self.stop().await;
+                        return Ok(());
+                    }
+                    Some(change) => self.on_change(change).await,
+                },
                 net = self.events.recv() => match net {
                     None => {
                         return Err(Error::Internal(String::from("the MQTT network task ended")));
@@ -647,12 +1016,16 @@ impl Runner {
         match event {
             Event::Incoming(Incoming::ConnAck(_)) => self.on_connected(),
             Event::Incoming(Incoming::Publish(publish)) => {
-                self.on_message(&publish.topic, &publish.payload).await;
+                self.on_message(&publish.topic, &publish.payload, publish.retain)
+                    .await;
             }
             Event::Incoming(Incoming::Disconnect) => {
                 log::info!("{}: the broker closed the connection", self.ctx.instance());
             }
             Event::Incoming(_) | Event::Outgoing(_) => {}
+        }
+        if !self.to_subscribe.is_empty() || !self.to_unsubscribe.is_empty() {
+            self.flush_subscriptions();
         }
     }
 
@@ -661,33 +1034,19 @@ impl Runner {
         self.losses = 0;
         self.published.clear();
         log::info!("{}: connected to {}", self.ctx.instance(), self.url);
-        self.ctx.set_health(if self.refused.is_empty() {
-            Health::Healthy
-        } else {
-            Health::Degraded(format!("devices not added: {}", self.refused.join(", ")))
-        });
+        self.report_health();
         self.publish_connected();
         self.publish_info();
         self.publish_node_state();
-        for device in 0..self.devices.len() {
+        for device in self.devices.indices() {
             self.publish_reachable(device);
         }
-        let topics: Vec<rumqttc::SubscribeFilter> = self
-            .routes
-            .keys()
-            .map(|topic| rumqttc::SubscribeFilter::new(topic.clone(), QoS::AtMostOnce))
-            .collect();
-        if topics.is_empty() {
-            return;
-        }
-        let count = topics.len();
-        match self.client.try_subscribe_many(topics) {
-            Ok(()) => log::info!("{}: subscribed to {count} topics", self.ctx.instance()),
-            Err(error) => log::warn!(
-                "{}: cannot queue the subscriptions: {error}",
-                self.ctx.instance()
-            ),
-        }
+        // A clean session: the broker knows no subscription of the instance, and every
+        // retained message it sends now is for every route of its topic.
+        self.replay.clear();
+        self.to_unsubscribe.clear();
+        self.to_subscribe = self.routes.keys().cloned().collect();
+        self.flush_subscriptions();
     }
 
     /// A failed or lost connection. A TLS failure (unknown CA, wrong name, expired
@@ -720,24 +1079,30 @@ impl Runner {
             format!("broker connection lost: {reason}")
         };
         self.ctx.set_health(Health::Degraded(health));
-        for watch in &mut self.watches {
+        for watch in self.watches.iter_mut() {
             watch.state = None;
         }
-        for level in self.sources.values_mut() {
-            *level = None;
+        for source in self.sources.values_mut() {
+            source.level = None;
         }
-        for device in 0..self.devices.len() {
+        self.replay.clear();
+        self.to_subscribe.clear();
+        self.to_unsubscribe.clear();
+        for device in self.devices.indices() {
             self.update_reachable(device).await;
         }
     }
 
-    async fn on_message(&mut self, topic: &str, bytes: &[u8]) {
+    /// A message of the broker. `retained` marks the broker's answer to a subscription: the
+    /// last retained message of the topic, not something that was published just now.
+    async fn on_message(&mut self, topic: &str, bytes: &[u8], retained: bool) {
         log::debug!(
-            "{}: mqtt < {topic} {}",
+            "{}: mqtt < {topic}{} {}",
             self.ctx.instance(),
+            if retained { " (retained)" } else { "" },
             String::from_utf8_lossy(&bytes[..bytes.len().min(200)])
         );
-        let Some(routes) = self.routes.get(topic).cloned() else {
+        let Some(routes) = recipients(&self.routes, &mut self.replay, topic, retained) else {
             log::debug!("{}: no route for topic {topic}", self.ctx.instance());
             return;
         };
@@ -756,12 +1121,16 @@ impl Runner {
                     // Within 0..=2 after the clamp above.
                     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                     let level = level.map(|level| level as u8);
-                    self.sources.insert(topic.to_owned(), level);
+                    if let Some(source) = self.sources.get_mut(topic) {
+                        source.level = level;
+                    }
                     let affected: Vec<usize> = self
                         .devices
                         .iter()
-                        .enumerate()
-                        .filter(|(_, device)| device.resolved.connected_topic == topic)
+                        .filter(|(_, device)| {
+                            device.source == SourceCheck::Connected
+                                && device.resolved.connected_topic == topic
+                        })
                         .map(|(index, _)| index)
                         .collect();
                     for device in affected {
@@ -784,7 +1153,6 @@ impl Runner {
                     let affected: Vec<usize> = self
                         .devices
                         .iter()
-                        .enumerate()
                         .filter(|(_, device)| {
                             device.source == SourceCheck::Availability(watch)
                                 || device.availability == Some(watch)
@@ -813,7 +1181,14 @@ impl Runner {
                         Ok(value) => {
                             let (part, attribute) = (item.part, item.attribute.attribute);
                             if let Err(error) = state.handle.set(part, attribute, value).await {
-                                log::warn!(
+                                // A device the host has just removed is still routed until
+                                // its change is taken, a moment later: nothing to warn about.
+                                let level = match error {
+                                    matter_rs_bridge::Error::UnknownDevice(_) => log::Level::Debug,
+                                    _ => log::Level::Warn,
+                                };
+                                log::log!(
+                                    level,
                                     "{}: {}: value from {topic} refused by the bridge: {error}",
                                     self.ctx.instance(),
                                     state.resolved.key()
@@ -841,8 +1216,7 @@ impl Runner {
             SourceCheck::Connected => self
                 .sources
                 .get(&state.resolved.connected_topic)
-                .copied()
-                .flatten()
+                .and_then(|source| source.level)
                 .is_some_and(|level| level >= 2),
             SourceCheck::Availability(watch) => available(watch),
         };
@@ -870,11 +1244,7 @@ impl Runner {
     }
 
     async fn on_command(&mut self, command: CommandEvent) {
-        let Some(device) = self
-            .devices
-            .iter()
-            .position(|device| device.resolved.key() == &command.key)
-        else {
+        let Some(device) = self.slot_of(&command.key) else {
             log::debug!(
                 "{}: command for unknown device {} dropped",
                 self.ctx.instance(),
@@ -1035,6 +1405,29 @@ impl Runner {
     }
 }
 
+/// The routes a message on `topic` goes to; `None` when the topic has none.
+///
+/// A live message goes to every route of its topic. A retained message is the broker's answer
+/// to a subscription. After a device change subscribed the topic (`replay` has an entry for
+/// it), it is for the routes the change added: the others have followed the topic all along
+/// and have its value, or a newer one. When a live message came first, the retained one is
+/// older than what everybody has and goes nowhere.
+fn recipients(
+    routes: &HashMap<String, Vec<Route>>,
+    replay: &mut HashMap<String, Vec<Route>>,
+    topic: &str,
+    retained: bool,
+) -> Option<Vec<Route>> {
+    let all = routes.get(topic)?;
+    if retained {
+        return Some(replay.remove(topic).unwrap_or_else(|| all.clone()));
+    }
+    if let Some(waiting) = replay.get_mut(topic) {
+        waiting.clear();
+    }
+    Some(all.clone())
+}
+
 /// Drives the MQTT event loop: every event goes to the adapter task; a failed or lost
 /// connection is reported and retried with exponential backoff.
 async fn network_task(
@@ -1105,12 +1498,82 @@ mod tests {
     use matter_rs_adapter_api::{AdapterFactory, AdapterId, DeviceSettings, Error};
     use matter_rs_bridge::{DeviceKey, DeviceKind};
 
-    use super::{Definition, MqttAdapter, backoff, resolve_devices};
+    use std::collections::HashMap;
+
+    use super::{Definition, MqttAdapter, Route, Slots, backoff, recipients, resolve_devices};
     use crate::config::{Config, Reconnect};
     use crate::mapping::{DeviceDefinition, Mapping, PartDefinition};
 
     fn config(text: &str) -> Config {
         toml::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn slots_keep_their_index_and_reuse_free_ones() {
+        let mut slots = Slots::new();
+        assert!(slots.is_empty());
+        let (a, b, c) = (slots.insert("a"), slots.insert("b"), slots.insert("c"));
+        assert_eq!((a, b, c), (0, 1, 2));
+        assert_eq!(slots.remove(b), Some("b"));
+        assert_eq!(slots.remove(b), None);
+        assert_eq!(slots.remove(7), None);
+        // The others stay where they are; the free slot is taken first.
+        assert_eq!((slots[a], slots[c]), ("a", "c"));
+        assert_eq!(slots.indices(), [0, 2]);
+        assert_eq!(slots.insert("d"), 1);
+        assert_eq!(slots.insert("e"), 3);
+        slots[a] = "A";
+        for entry in slots.iter_mut() {
+            assert!(!entry.is_empty());
+        }
+        let entries: Vec<(usize, &str)> = slots.iter().map(|(i, e)| (i, *e)).collect();
+        assert_eq!(entries, [(0, "A"), (1, "d"), (2, "c"), (3, "e")]);
+        assert_eq!(slots.len(), 4);
+    }
+
+    #[test]
+    fn a_retained_message_after_a_change_is_for_the_new_routes_only() {
+        let (old, new) = (Route::Status(0, 0), Route::Status(1, 0));
+        let routes: HashMap<String, Vec<Route>> =
+            HashMap::from([(String::from("hue/status/lamp/on_off"), vec![old, new])]);
+        let topic = "hue/status/lamp/on_off";
+        let waiting = || HashMap::from([(topic.to_owned(), vec![new])]);
+
+        // No route, no recipient.
+        let mut replay = waiting();
+        assert_eq!(recipients(&routes, &mut replay, "hue/other", true), None);
+        assert_eq!(recipients(&routes, &mut replay, "hue/other", false), None);
+        assert_eq!(replay.len(), 1);
+
+        // Without a change every message is for every route: a start, a reconnect.
+        let mut replay = HashMap::new();
+        for retained in [true, false] {
+            let to = recipients(&routes, &mut replay, topic, retained);
+            assert_eq!(to, Some(vec![old, new]));
+        }
+        assert!(replay.is_empty());
+
+        // The retained message a change asked for goes to the route the change added, once.
+        let mut replay = waiting();
+        assert_eq!(
+            recipients(&routes, &mut replay, topic, true),
+            Some(vec![new])
+        );
+        assert!(replay.is_empty());
+        assert_eq!(
+            recipients(&routes, &mut replay, topic, false),
+            Some(vec![old, new])
+        );
+
+        // A live message first: it is for everybody, and the retained one that follows is
+        // older than what everybody has.
+        let mut replay = waiting();
+        assert_eq!(
+            recipients(&routes, &mut replay, topic, false),
+            Some(vec![old, new])
+        );
+        assert_eq!(recipients(&routes, &mut replay, topic, true), Some(vec![]));
+        assert!(replay.is_empty());
     }
 
     #[test]

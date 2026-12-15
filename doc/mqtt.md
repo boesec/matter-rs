@@ -237,6 +237,51 @@ A command of a Matter controller becomes a publish to the item's `set` topic (se
 While the broker connection is down nothing can be published; a `set` that falls into that
 window is dropped with a log line, and the bridge keeps serving the target value.
 
+### 2.6 Devices that change while the instance runs
+
+When the service reloads its configuration (`SIGHUP`, or the management API) and only the
+devices of an instance differ, the instance keeps running and its broker connection stays. It
+applies the change itself, between two messages:
+
+- **A device that was added** is added to the node, unreachable and without values, exactly as
+  at a start. Its topics are subscribed; the broker answers with their retained messages, and
+  from there the [reachability](#24-reachability) rules decide as always. What the instance
+  knows already counts at once: a source whose `connected` item says `2`, an availability topic
+  another device reads too. The instance publishes the device's `reachable` item.
+- **A device that was removed** leaves the node. Topics no other device reads are unsubscribed,
+  and so are the source's `connected` item and the availability topics once their last device is
+  gone. A topic another device still reads stays subscribed. The device's retained `reachable`
+  item is deleted at the broker (an empty retained message).
+- **A device that was changed** (its label, its parts or its mapping) is replaced: it is removed
+  and added again with its new definition, and keeps its endpoint numbers. It starts over
+  without values and unreachable, and is reachable again as soon as its topics have spoken. The
+  topics only this device reads are unsubscribed and subscribed anew, so the broker sends their
+  retained messages again, also when the topics are the same as before.
+- **Every other device is not touched**: no endpoint change, no report to controllers, no new
+  subscription, and no message to it is lost or reaches another device because of the change.
+
+A topic that a new device shares with a device that stays (two devices that read one JSON topic,
+for example) is not unsubscribed, which could cost the other device a message. The instance
+subscribes it again instead; a broker answers that with the retained message, as MQTT 3.1.1
+requires (section 3.8.4), and the instance hands that message to the new device only. A broker
+that does not answer a repeated subscription leaves the new device without a value, and
+unreachable, until the next message on the topic.
+
+A device of a change that cannot be added (the engine has no endpoint left for it, or its
+mapping cannot be served) is logged at `warn` and named by the instance's health, `degraded:
+devices not added: <keys>`, as at a start; a device that was served until then leaves the node,
+because nothing would update it any more. The other devices of the change and of the instance
+are served. The device is tried again when its definition changes, and leaves the health when it
+leaves the configuration.
+
+A change that arrives while the broker connection is down is applied to the node at once; the
+reconnect then subscribes the topics of the devices there are. The `reachable` item of a device
+that was removed in that time cannot be deleted and stays retained at the broker.
+
+A change of the instance's own table (the broker URL, the credentials, TLS, the client id, the
+instance name, the payload forms) is not applied this way: the instance is stopped and started
+again with its new configuration, and its devices are unreachable until it has added them again.
+
 ## 3. Connection and recovery
 
 - MQTT 3.1.1 over TCP (`mqtt://host[:port]`, port 1883 by default), clean session, the client
@@ -293,7 +338,13 @@ payload map does not list.
 A device the engine refuses at start (no endpoint capacity left, a duplicate key) is logged at
 `warn` with its key and the reason, left out, and does not stop the others; the instance reports
 `degraded: devices not added: <keys>`. If none of the configured devices can be added, the
-instance fails with a configuration error and is not restarted.
+instance fails with a configuration error and is not restarted. A device that cannot be added
+when the devices [change while the instance runs](#26-devices-that-change-while-the-instance-runs)
+is reported the same way; the instance keeps running, also when it then serves no device.
+
+A change of the devices is logged at `info` with the number of added, changed and removed
+devices, followed by a line per device and by the number of topics that were subscribed;
+unsubscribed topics are logged at `debug`.
 
 ## 5. Importing the devices of Zigbee2MQTT
 
@@ -448,6 +499,6 @@ tables) is refused and left alone.
 | Section 9, CLI and environment conventions | none | matter-rs is configured by one file by design; the broker URL, credentials, instance name and payload form are keys of the adapter table, not command-line options or environment variables. |
 | Section 10, device discovery | none | The broker is named in the configuration; the sources are other adapters. |
 | Section 11, journald output format | the service's own | The service logs through its `[log]` section (text, JSON or the journal); the prefixes `mqtt >` and `mqtt <` are followed. |
-| Section 3.2, clearing items of a previous run | `reachable` items of devices removed from the configuration stay retained until the broker forgets them | Devices are static in this release (no hot reload); an improvement that removes devices at run time clears their items. |
+| Section 3.2, clearing items of a previous run | the `reachable` item of a device that is removed while the instance runs and is connected is deleted; one that is removed while the service is stopped, the instance is restarted or the broker is away stays retained until the broker forgets it | The instance keeps no record of the devices of an earlier run, so it does not know which items of the broker are its own leftovers. |
 | Section 5.2, `ts` and `lc` of the sources | ignored | The bridge keeps no timestamps for attribute values. |
 | Section 3.1, `<adapter>/connected` says whether a source is there | a device mapping may name an availability topic with a payload map instead (`source_availability`), and one per device (`availability`); `<adapter>/connected` is then not read for that device | Sources that are not mqtt-smarthome instances publish no `connected` item: Zigbee2MQTT reports `online`/`offline` on `<base>/bridge/state` and on `<base>/<friendly name>/availability`, and without reading them its devices could never be reachable. The default is unchanged: a mapping without these keys follows `connected` as the specification says. |

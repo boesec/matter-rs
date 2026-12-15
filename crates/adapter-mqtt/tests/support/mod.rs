@@ -12,7 +12,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use matter_rs_adapter_api::{
-    AdapterFactory, AdapterId, Health, Supervisor, SupervisorOptions, TokioTimer,
+    AdapterFactory, AdapterId, DeviceChange, DeviceUpdate, Health, Supervisor, SupervisorOptions,
+    TokioTimer,
 };
 use matter_rs_adapter_mqtt::{Config, DeviceDefinition, MqttAdapter};
 use matter_rs_bridge::{Bridge, DeviceKey, DeviceKind, Options};
@@ -171,6 +172,143 @@ impl Drop for Proxy {
     fn drop(&mut self) {
         self.cut();
         self.accept.abort();
+    }
+}
+
+/// What a client asked the broker for, as a [`Tap`] saw it on the wire.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Request {
+    /// A topic filter of a SUBSCRIBE packet.
+    Subscribe(String),
+    /// A topic filter of an UNSUBSCRIBE packet.
+    Unsubscribe(String),
+}
+
+/// A TCP proxy in front of the broker that reads along: it records every topic filter the
+/// adapter subscribes and unsubscribes, in the order of the wire. That is how a test sees that
+/// a topic was *not* subscribed again.
+pub struct Tap {
+    pub port: u16,
+    requests: Arc<Mutex<Vec<Request>>>,
+    accept: JoinHandle<()>,
+}
+
+impl Tap {
+    pub async fn start(target_port: u16) -> Self {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the tap");
+        let port = listener.local_addr().expect("tap address").port();
+        let requests: Arc<Mutex<Vec<Request>>> = Arc::new(Mutex::new(Vec::new()));
+        let accept = tokio::spawn({
+            let requests = Arc::clone(&requests);
+            async move {
+                loop {
+                    let Ok((client, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let Ok(upstream) = TokioTcpStream::connect(("127.0.0.1", target_port)).await
+                    else {
+                        continue;
+                    };
+                    let (mut from_client, mut to_client) = client.into_split();
+                    let (mut from_broker, mut to_broker) = upstream.into_split();
+                    tokio::spawn(async move {
+                        let _ = tokio::io::copy(&mut from_broker, &mut to_client).await;
+                    });
+                    let requests = Arc::clone(&requests);
+                    tokio::spawn(async move {
+                        let mut pending = Vec::new();
+                        let mut chunk = [0_u8; 4096];
+                        loop {
+                            let read = match from_client.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(read) => read,
+                            };
+                            pending.extend_from_slice(&chunk[..read]);
+                            // Recorded before it is forwarded: what the broker has answered
+                            // is in the list.
+                            requests.lock().unwrap().extend(take_requests(&mut pending));
+                            if to_broker.write_all(&chunk[..read]).await.is_err() {
+                                return;
+                            }
+                        }
+                    });
+                }
+            }
+        });
+        Self {
+            port,
+            requests,
+            accept,
+        }
+    }
+
+    /// Every request so far.
+    pub fn requests(&self) -> Vec<Request> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    /// The requests after the first `seen`, sorted: the order inside one change is not part of
+    /// what the tests pin.
+    pub fn requests_after(&self, seen: usize) -> Vec<Request> {
+        let mut requests = self.requests()[seen..].to_vec();
+        requests.sort();
+        requests
+    }
+}
+
+impl Drop for Tap {
+    fn drop(&mut self) {
+        self.accept.abort();
+    }
+}
+
+/// Takes the complete MQTT 3.1.1 packets off the front of `pending` and returns the topic
+/// filters of the SUBSCRIBE and UNSUBSCRIBE packets among them.
+fn take_requests(pending: &mut Vec<u8>) -> Vec<Request> {
+    let mut requests = Vec::new();
+    loop {
+        // The fixed header: the packet type and the remaining length, 1 to 4 bytes.
+        let Some(&first) = pending.first() else {
+            return requests;
+        };
+        let mut length = 0_usize;
+        let mut header = 1;
+        loop {
+            let Some(&byte) = pending.get(header) else {
+                return requests;
+            };
+            length |= usize::from(byte & 0x7f) << (7 * (header - 1));
+            header += 1;
+            if byte & 0x80 == 0 {
+                break;
+            }
+            assert!(header <= 4, "a remaining length of more than four bytes");
+        }
+        if pending.len() < header + length {
+            return requests;
+        }
+        let packet: Vec<u8> = pending.drain(..header + length).collect();
+        let kind = first >> 4;
+        if kind != 8 && kind != 10 {
+            continue;
+        }
+        // The packet identifier, then the filters; SUBSCRIBE has a QoS byte after each.
+        let mut body = &packet[header + 2..];
+        while body.len() >= 2 {
+            let size = usize::from(u16::from_be_bytes([body[0], body[1]]));
+            let filter = String::from_utf8_lossy(&body[2..2 + size]).into_owned();
+            if kind == 8 {
+                requests.push(Request::Subscribe(filter));
+                body = &body[2 + size + 1..];
+            } else {
+                requests.push(Request::Unsubscribe(filter));
+                body = &body[2 + size..];
+            }
+        }
     }
 }
 
@@ -425,6 +563,79 @@ impl Harness {
 
     pub fn health(&self) -> Health {
         self.supervisor.health()[0].1.clone()
+    }
+
+    /// Hands the adapter a change of its devices, as a reload of the configuration does:
+    /// `devices` is the instance's new list, of which `added` and `changed` name the new and
+    /// the different ones; `removed` are the keys that are gone. Returns how the supervisor
+    /// brought the change to the adapter.
+    pub async fn change_devices(
+        &self,
+        devices: &[DeviceDefinition],
+        added: &[&str],
+        changed: &[&str],
+        removed: &[&str],
+    ) -> DeviceUpdate {
+        let pick = |keys: &[&str]| {
+            keys.iter()
+                .map(|key| {
+                    devices
+                        .iter()
+                        .find(|device| device.key.as_str() == *key)
+                        .unwrap_or_else(|| panic!("device `{key}` is in the new list"))
+                        .clone()
+                        .into()
+                })
+                .collect()
+        };
+        let change = DeviceChange {
+            added: pick(added),
+            changed: pick(changed),
+            removed: removed
+                .iter()
+                .map(|key| DeviceKey::new(*key).expect("a valid key"))
+                .collect(),
+        };
+        let definitions = devices.iter().cloned().map(Into::into).collect();
+        self.supervisor
+            .update_devices(&AdapterId::new("mqtt", "test"), definitions, change)
+            .await
+            .expect("the supervisor takes the change")
+    }
+
+    /// What the engine holds for one endpoint: its description and every attribute change
+    /// and event it has seen for it. Two equal traces mean that nothing touched the endpoint
+    /// in between.
+    pub fn trace(&self, endpoint: u16) -> String {
+        let endpoint = EndpointId::new(endpoint);
+        let description: Vec<_> = self
+            .fake
+            .endpoints()
+            .into_iter()
+            .filter(|description| description.id == endpoint)
+            .collect();
+        assert_eq!(description.len(), 1, "endpoint {endpoint:?} exists");
+        let attributes: Vec<_> = self
+            .fake
+            .attribute_log()
+            .into_iter()
+            .filter(|change| change.endpoint == endpoint)
+            .collect();
+        let events: Vec<_> = self
+            .fake
+            .event_log()
+            .into_iter()
+            .filter(|event| event.endpoint == endpoint)
+            .collect();
+        format!("{description:?}\n{attributes:?}\n{events:?}")
+    }
+
+    /// Whether the engine has the endpoint.
+    pub fn has_endpoint(&self, endpoint: u16) -> bool {
+        self.fake
+            .endpoints()
+            .iter()
+            .any(|description| description.id == EndpointId::new(endpoint))
     }
 
     /// Waits until the adapter reports `health`.
