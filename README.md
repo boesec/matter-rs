@@ -85,7 +85,10 @@ matter-rs features                    # roles and adapters compiled into this bi
 matter-rs schema                      # JSON schema of the file
 matter-rs schema --markdown           # configuration reference
 matter-rs pairing-info config.toml    # manual pairing code, QR code text and discriminator
+matter-rs mqtt import-z2m            # devices of a Zigbee2MQTT instance into a devices file
 ```
+
+`mqtt import-z2m` is described in [`doc/mqtt.md`](doc/mqtt.md#5-importing-the-devices-of-zigbee2mqtt).
 
 `pairing-info` is the one place the pairing code is shown: it encodes the setup passcode, so
 neither `validate` nor the logs ever print it.
