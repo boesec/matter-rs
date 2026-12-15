@@ -698,6 +698,59 @@ fn sighup_reloads_the_configuration() {
     assert!(!output.contains(&PASSCODE.to_string()), "{output}");
 }
 
+/// A reload applies a new `log.level` at once: no debug line before it, debug lines after it, no
+/// restart asked for, and the level goes down again the same way.
+#[cfg(unix)]
+#[test]
+fn sighup_applies_a_new_log_level() {
+    let directory = scratch("log-level");
+    let config = write_config(&directory, "text", "info");
+    let service = Service::start(&config);
+    service.wait_for(READY, START_TIMEOUT);
+    let is_debug = |line: &String| line.contains(" DEBUG ");
+    assert!(
+        !service.output.snapshot().iter().any(is_debug),
+        "{}",
+        service.describe()
+    );
+
+    write_private(
+        &config,
+        &fs::read_to_string(&config)
+            .expect("read the configuration")
+            .replace("level = \"info\"", "level = \"debug\""),
+    );
+    service.signal("HUP");
+    let reloaded = service.wait_for("the configuration was reloaded:", START_TIMEOUT);
+    assert!(reloaded.contains("log level set to debug"), "{reloaded}");
+    let debug = service.wait_for("reload: the log level was changed", START_TIMEOUT);
+    assert!(debug.contains(" DEBUG "), "{debug}");
+
+    // Back to info: the debug lines stop, and no reload ever asks for a restart.
+    write_private(
+        &config,
+        &fs::read_to_string(&config)
+            .expect("read the configuration")
+            .replace("level = \"debug\"", "level = \"info\""),
+    );
+    service.signal("HUP");
+    service.wait_for("log level set to info", START_TIMEOUT);
+
+    service.signal("TERM");
+    let (status, lines, _) = service.wait_exit(STOP_TIMEOUT);
+    let output = lines.join("\n");
+    assert_eq!(status.code(), Some(0), "{output}");
+    assert!(!output.contains("restart required"), "{output}");
+    assert_eq!(
+        lines.iter().filter(|line| is_debug(line)).count(),
+        lines
+            .iter()
+            .filter(|line| line.contains("reload: the log level was changed"))
+            .count(),
+        "only the line of the change is logged at debug: {output}"
+    );
+}
+
 /// The management API of a running service, reached over its real socket.
 #[cfg(feature = "mgmt-api")]
 mod management {

@@ -37,9 +37,8 @@ them changed says that a restart is required and names it:
 
 `node.vendor_id`, `node.product_id`, `node.vendor_name`, `node.product_name`, `node.node_label`,
 `node.serial_number`, `node.passcode`, `node.discriminator`, `node.max_endpoints`,
-`network.interface`, `network.ipv4`, `network.ipv6`, `network.port`, `state.dir`, `log.level`,
-`log.format`, `log.journald`, `bridge.enabled`, `management.enabled`, `management.listen`,
-`management.token`.
+`network.interface`, `network.ipv4`, `network.ipv6`, `network.port`, `state.dir`, `log.format`,
+`log.journald`, `bridge.enabled`, `management.enabled`, `management.listen`, `management.token`.
 
 ## Top-level keys
 
