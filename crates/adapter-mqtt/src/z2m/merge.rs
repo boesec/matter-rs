@@ -3,15 +3,19 @@
 //!
 //! The file is the truth once it exists. An import adds the tables of devices that are not in
 //! it and changes nothing else: not a table, not a comment, not a blank line. Devices that have
-//! gone from `Zigbee2MQTT` and tables that no longer match what `Zigbee2MQTT` exposes are named in
-//! the report, for the owner of the file to act on.
+//! gone from `Zigbee2MQTT`, tables that no longer match what `Zigbee2MQTT` exposes and tables
+//! that name no availability topic are named in the report, for the owner of the file to act
+//! on.
 
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::map::{ID_PREFIX, ImportOptions, ImportedDevice, Mapped, map_device, printable, quoted};
+use super::map::{
+    ID_PREFIX, ImportOptions, ImportedDevice, Mapped, availability_lines, availability_topic,
+    bridge_state_topic, map_device, printable, quoted,
+};
 use super::parse::Device;
-use super::render::{FILE_HEADER, render_device};
+use super::render::{FILE_HEADER, availability_table, render_device};
 
 /// Why an import cannot work with the existing devices file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +67,8 @@ pub struct Entry {
 /// What an import run found and did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImportReport {
+    /// The base topic of the `Zigbee2MQTT` instance the run was for.
+    pub base_topic: String,
     /// The entries of the device list, the coordinator not counted.
     pub listed: usize,
     /// Devices whose tables are appended.
@@ -72,6 +78,11 @@ pub struct ImportReport {
     /// Devices that are in the file already, with a table that differs from what the import
     /// would write now. The file is not changed.
     pub differing: Vec<Entry>,
+    /// Devices that are in the file already with a table that names no availability topic
+    /// for the instance (`source_availability`), for the device (`availability`) or for both;
+    /// the detail says which. Such a device also counts as unchanged or differing. The file is
+    /// not changed.
+    pub without_availability: Vec<Entry>,
     /// Imported devices of the file that `Zigbee2MQTT` no longer lists. The file is not changed.
     pub gone: Vec<String>,
     /// Devices whose id is defined elsewhere in the configuration, not in the devices file.
@@ -112,7 +123,10 @@ pub fn plan_import(
         None => BTreeMap::new(),
     };
 
-    let mut report = ImportReport::default();
+    let mut report = ImportReport {
+        base_topic: options.base_topic.to_owned(),
+        ..ImportReport::default()
+    };
     let mut new_tables = String::new();
     let mut seen = BTreeSet::new();
     for device in devices {
@@ -164,6 +178,12 @@ pub fn plan_import(
             continue;
         }
         if let Some(table) = tables.get(&imported.id) {
+            let missing = missing_availability(table);
+            if !missing.is_empty() {
+                report
+                    .without_availability
+                    .push(entry(format!("no {}", missing.join(" and no "))));
+            }
             let differences = differences(table, &imported);
             if differences.is_empty() {
                 report.unchanged.push(entry(String::new()));
@@ -310,6 +330,19 @@ fn differences(table: &toml::Value, imported: &ImportedDevice) -> Vec<String> {
     differences
 }
 
+/// The availability keys the mapping of a table does not have.
+fn missing_availability(table: &toml::Value) -> Vec<&'static str> {
+    let mapping = table.get("mapping");
+    ["source_availability", "availability"]
+        .into_iter()
+        .filter(|key| mapping.and_then(|mapping| mapping.get(key)).is_none())
+        .map(|key| match key {
+            "source_availability" => "`source_availability`",
+            _ => "`availability`",
+        })
+        .collect()
+}
+
 /// The kinds of a device table: its `kind`, or the kinds of its `parts`.
 fn kinds_of(table: &toml::Value) -> Vec<String> {
     if let Some(kind) = table.get("kind").and_then(toml::Value::as_str) {
@@ -375,7 +408,10 @@ impl ImportReport {
     /// Whether the run found something the owner of the file should look at.
     #[must_use]
     pub fn needs_attention(&self) -> bool {
-        !(self.differing.is_empty() && self.gone.is_empty() && self.not_imported.is_empty())
+        !(self.differing.is_empty()
+            && self.without_availability.is_empty()
+            && self.gone.is_empty()
+            && self.not_imported.is_empty())
     }
 }
 
@@ -426,6 +462,26 @@ impl fmt::Display for ImportReport {
                 writeln!(f, "  {}: {}", named(entry), entry.detail)?;
             }
         }
+        if !self.without_availability.is_empty() {
+            writeln!(
+                f,
+                "\nIn the file without an availability topic, so not reachable as Zigbee2MQTT \
+                 reports it; the file is not changed ({}):",
+                self.without_availability.len()
+            )?;
+            for entry in &self.without_availability {
+                writeln!(f, "  {}: {}", named(entry), entry.detail)?;
+            }
+            // The lines as the import writes them now, with a placeholder for the name.
+            writeln!(
+                f,
+                "  To read the availability, add to the `mapping` table of such a device \
+                 (before its item tables):"
+            )?;
+            for (name, availability) in availability_lines(&self.base_topic) {
+                writeln!(f, "    {name} = {}", availability_table(&availability))?;
+            }
+        }
         if !self.gone.is_empty() {
             writeln!(
                 f,
@@ -441,6 +497,17 @@ impl fmt::Display for ImportReport {
             for entry in &self.not_imported {
                 writeln!(f, "  {}: {}", entry.name, entry.detail)?;
             }
+        }
+        if !self.added.is_empty() {
+            writeln!(
+                f,
+                "\nAn added device is reachable while Zigbee2MQTT says `online` on `{}` and on \
+                 the device's `{}`. Zigbee2MQTT publishes the latter only with its availability \
+                 feature switched on; without it, remove the `availability` line of the added \
+                 tables.",
+                bridge_state_topic(&self.base_topic),
+                availability_topic(&self.base_topic, "<friendly name>")
+            )?;
         }
         Ok(())
     }

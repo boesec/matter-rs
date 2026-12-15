@@ -20,6 +20,8 @@
 //! - [`mapping::resolve`] turns a device definition into topics and [`Transform`]s and reports
 //!   every problem with its key path; the configuration loader runs it for its diagnostics.
 //! - [`payload`] parses whatever a broker delivers without a panic; the `fuzz/` crate feeds it.
+//! - [`availability`] reads the availability topics of sources that are no mqtt-smarthome
+//!   instances (`mapping.source_availability`, `mapping.availability`) through a payload map.
 //!
 //! - With the feature `tls`, `mqtts://` connects over TLS (rustls with the `ring` provider),
 //!   trusting the CA file `tls_ca` or the system's root certificates; without it the
@@ -38,6 +40,7 @@
 mod adapter;
 #[cfg(feature = "role-bridge")]
 pub mod attributes;
+pub mod availability;
 mod config;
 mod error;
 pub mod instance;
@@ -52,6 +55,7 @@ pub mod z2m;
 
 #[cfg(feature = "role-bridge")]
 pub use adapter::{KIND, MqttAdapter, resolve_devices};
+pub use availability::Availability;
 pub use config::{
     BrokerUrl, Config, ConfigIssue, DEFAULT_KEEP_ALIVE, DEFAULT_NAME, DEFAULT_PORT,
     DEFAULT_RECONNECT_INITIAL, DEFAULT_RECONNECT_MAX, DEFAULT_TLS_PORT, Reconnect, SecretText,
@@ -60,6 +64,7 @@ pub use config::{
 pub use error::Error;
 #[cfg(feature = "role-bridge")]
 pub use mapping::{
-    DeviceDefinition, ItemMapping, Mapping, MappingError, PartDefinition, PartMapping,
+    AvailabilityMapping, DeviceDefinition, ItemMapping, Mapping, MappingError, PartDefinition,
+    PartMapping,
 };
 pub use transform::{Rejected, Transform, ValueType};

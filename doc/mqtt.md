@@ -61,7 +61,8 @@ the adapter that publishes the device and the device's name on it. With it the d
 
 - reads attribute `x` from `<adapter>/status/<device>/<item>`,
 - controls it through `<adapter>/set/<device>/<item>`,
-- is reachable while `<adapter>/connected` is `2`,
+- is reachable while `<adapter>/connected` is `2` (or while the availability topics the mapping
+  names say so, see [Reachability](#24-reachability)),
 
 where `<item>` is the attribute's snake_case name from the table below.
 
@@ -137,11 +138,75 @@ configuration error reported at its key by `matter-rs validate`.
 A device is reachable (`Reachable` true for controllers, `<name>/status/devices/<id>/reachable`
 true on the broker) while all of this holds:
 
-- `<adapter>/connected` of its source is `2` (section 3.1); `0`, `1` and "never published" are
-  unreachable;
+- the bridge is connected to the broker (this counts for devices with an availability topic;
+  see below for the others);
+- its **source is available**: `<adapter>/connected` of its source is `2` (section 3.1); `0`,
+  `1` and "never published" are unreachable. A mapping with `source_availability` reads the
+  topic named there instead and does not look at `<adapter>/connected`;
+- when the mapping names `availability`, **the device is available**: that topic says so;
 - when the mapping names an `online` item, `<adapter>/status/<device>/<online>` is true;
 - every attribute the device kind requires has received a value at least once (fixed values
   count). A device whose source has never published stays unreachable until the first value.
+
+In short: reachable = broker connection up ∧ source available ∧ (if named) device available,
+plus the two conditions on `online` and the required values. Without `source_availability` and
+`availability` a mapping behaves exactly as the mqtt-smarthome convention says.
+
+#### Availability topics
+
+Sources that are not mqtt-smarthome instances have no `connected` item. They say on a topic of
+their own whether they run, and often on one topic per device whether that device is there.
+Two keys of the mapping read such topics; both are tables with the same three keys:
+
+| Key of `mapping` | Says | Without it |
+|---|---|---|
+| `source_availability` | whether the source adapter of this device runs | `<adapter>/connected` must be `2` |
+| `availability` | whether this device is there | not checked |
+
+| Key | Required | Meaning |
+|---|---|---|
+| `topic` | yes | The full topic. No wildcards. |
+| `map` | yes | The payload map: payload text to `true` (available) or `false` (unavailable), for example `{ online = true, offline = false }`. Matched case-insensitively, surrounding whitespace ignored; numbers and booleans are matched by their text (`"2" = true`). At least one payload must map to `true`. |
+| `path` | no | A JSON pointer (RFC 6901, `/state`) to the value when the payload is a JSON object or array. A payload that is a plain value is still matched as it is, so one mapping reads a source that publishes `online` in one version and `{"state": "online"}` in another. Without `path` an object is read in the mqtt-smarthome form: its `val` is matched. |
+
+```toml
+[devices.plug]
+kind = "on-off-plug-in-unit"
+adapter = "home"
+
+[devices.plug.mapping]
+source = "zigbee2mqtt/plug"
+source_availability = { topic = "zigbee2mqtt/bridge/state", path = "/state", map = { online = true, offline = false } }
+availability = { topic = "zigbee2mqtt/plug/availability", path = "/state", map = { online = true, offline = false } }
+
+[devices.plug.mapping.items.on-off]
+status = "zigbee2mqtt/plug"
+set = "zigbee2mqtt/plug/set"
+path = "/state"
+map = { ON = true, OFF = false }
+```
+
+How the state of such a topic is kept:
+
+- **Before the first message it is unknown, and unknown is unreachable.** The topics should be
+  retained by their source, so that the state is there right after the bridge subscribes.
+- **A payload the map does not list changes nothing**: another word, an empty payload, a JSON
+  document without the value at `path`, an array or an object where a word is expected. The
+  state stays what it was and the payload is logged at debug level. No state is ever derived
+  from a payload the map does not name.
+- **When the broker connection is lost the state is unknown again**, so the devices that depend
+  on an availability topic are unreachable until the topic has been received anew after the
+  reconnect (a retained topic arrives with the subscription). Devices that only follow
+  `<adapter>/connected` keep their reachability while the broker is away, as they always did.
+- One unavailable device does not touch another: each device follows its own `availability`
+  topic, and all devices that name the same `source_availability` follow that one topic
+  together.
+
+`source_availability` belongs to the device's mapping, not to the adapter table: a
+configuration with many devices of one such source repeats the line in every device. The
+tables are independent, so devices of one source may name different topics, and a device
+without the key keeps following `<adapter>/connected`. The
+[Zigbee2MQTT import](#5-importing-the-devices-of-zigbee2mqtt) writes both keys for every device.
 
 The device exists on the bridge from the start, so controllers see it at once. Until the first
 value arrives, attributes that may be null are null and the others carry the cluster's "off"
@@ -181,7 +246,9 @@ window is dropped with a log line, and the bridge keeps serving the target value
   `{ file = ... }`), or from `user:password@` in the URL. The URL is logged without them; the
   password appears in no log line, error message or report.
 - When the connection is lost the adapter reports the health `degraded` to the service, keeps the
-  bridged devices as they are (their last values and reachability stand) and reconnects with
+  bridged devices as they are (their last values stand, and so does their reachability, except
+  for devices with an [availability topic](#availability-topics), which become unreachable
+  until the topic is received again) and reconnects with
   exponential backoff from `reconnect.initial` seconds (1) doubling up to `reconnect.max` (60).
   On reconnect it republishes `connected`, `info`, the commissioning items and every `reachable`,
   and subscribes to every mapped topic again; the retained status items of the sources then
@@ -221,7 +288,8 @@ reachable or unreachable, stopping) at `info`; a lost connection at `warn` once,
 before the next attempt, and the following attempts at `debug` (a TLS failure at `warn` at every
 attempt); raw traffic at `debug` with the
 prefixes `mqtt >` (published) and `mqtt <` (received); a value the bridge refuses at `warn`; a
-payload the mapping cannot read at `debug`.
+payload the mapping cannot read at `debug`, and so a payload on an availability topic that its
+payload map does not list.
 
 A device the engine refuses at start (no endpoint capacity left, a duplicate key) is logged at
 `warn` with its key and the reason, left out, and does not stop the others; the instance reports
@@ -241,7 +309,8 @@ matter-rs --config config.toml mqtt import-z2m [--base-topic zigbee2mqtt] [--out
 writes it for every device: it connects to the broker of the configured MQTT adapter (same URL,
 credentials and TLS settings; client id `<client_id>-import`, no last will), reads the device
 list Zigbee2MQTT retains on `<base>/bridge/devices`, and writes one `[devices.<id>]` table per
-device into a [devices file](config.md#the-devices-file). The command belongs to the Cargo
+device into a [devices file](config.md#the-devices-file), with the two topics on which
+Zigbee2MQTT reports availability. The command belongs to the Cargo
 feature `z2m-import` of the binary, which is on by default; a build without it answers the
 command with exit code 2 and the name of the feature. Reading a devices file needs no feature.
 
@@ -284,6 +353,17 @@ A colour light without a colour temperature becomes a `dimmable-light`, because 
 sensor for temperature and humidity, a double switch with `state_l1` and `state_l2`) becomes one
 device with `parts`, labelled by the endpoint where the exposes name one (`left`, `l1`).
 
+Every table also gets the two [availability topics](#availability-topics) of Zigbee2MQTT:
+
+| Key | Topic | Payloads |
+|---|---|---|
+| `source_availability` | `<base>/bridge/state` | `online` and `offline`, plain or as `{"state": "online"}` |
+| `availability` | `<base>/<friendly name>/availability` | the same |
+
+Zigbee2MQTT publishes the plain or the JSON form depending on its version and settings, and
+the device list does not say which; the written mapping (`path = "/state"` with
+`map = { offline = false, online = true }`) reads both.
+
 Not imported, each with its reason in the report:
 
 - exposes without a device kind yet: `cover`, `climate`, `lock`, `fan`;
@@ -313,21 +393,25 @@ The file is the owner's after the first import. A later import
 - only reports devices that are in the file but gone from Zigbee2MQTT, and tables that differ
   from what Zigbee2MQTT exposes now (another kind, other attributes, another topic after a
   rename). To take the new mapping, delete the table and import again; to follow a rename, edit
-  the topics.
+  the topics, the one in `availability` included;
+- only reports tables whose mapping has no `source_availability` or no `availability` (tables
+  of an import before these keys existed, or edited since), with the two lines to add. Such a
+  device keeps following `<base>/connected`, or is not checked per device.
 
 A file the import cannot append to safely (invalid TOML, `devices` that is not a table of
 tables) is refused and left alone.
 
 ### 5.3 What to know before bridging the imported devices
 
-- **Reachability.** A device is reachable while `<base>/connected` is `2`
-  ([Reachability](#24-reachability)).
-  Zigbee2MQTT publishes its state on `<base>/bridge/state` instead, and a mapping cannot name
-  another topic for it. Until it can, the imported devices show as unreachable unless something
-  on the broker publishes `<base>/connected` retained with the payload `2` while Zigbee2MQTT
-  runs (a small automation that mirrors `<base>/bridge/state` does). The per-device
-  `<base>/<friendly name>/availability` of Zigbee2MQTT is not mapped either. The import prints
-  this as a note.
+- **Reachability.** An imported device is reachable while Zigbee2MQTT says `online` on
+  `<base>/bridge/state` and on `<base>/<friendly name>/availability`
+  ([Reachability](#24-reachability)). **Zigbee2MQTT publishes the per-device topic only with
+  its availability feature switched on** (`availability` in its configuration). Without the
+  feature the topic never appears and the device stays unreachable: switch the feature on, or
+  remove the `availability` line from the tables, which leaves the device following
+  `<base>/bridge/state` alone. The import says so in its report and in the header of a file it
+  creates. A device Zigbee2MQTT has not judged yet has no retained availability and is
+  unreachable until it has.
 - **`set_json` stays off.** Zigbee2MQTT takes `{"state": "ON"}`; with `set_json = true` on the
   adapter the command would be wrapped in `{"val": …}` and ignored. The import warns when the
   adapter has it on.
@@ -349,3 +433,4 @@ tables) is refused and left alone.
 | Section 11, journald output format | the service's own | The service logs through its `[log]` section (text, JSON or the journal); the prefixes `mqtt >` and `mqtt <` are followed. |
 | Section 3.2, clearing items of a previous run | `reachable` items of devices removed from the configuration stay retained until the broker forgets them | Devices are static in this release (no hot reload); an improvement that removes devices at run time clears their items. |
 | Section 5.2, `ts` and `lc` of the sources | ignored | The bridge keeps no timestamps for attribute values. |
+| Section 3.1, `<adapter>/connected` says whether a source is there | a device mapping may name an availability topic with a payload map instead (`source_availability`), and one per device (`availability`); `<adapter>/connected` is then not read for that device | Sources that are not mqtt-smarthome instances publish no `connected` item: Zigbee2MQTT reports `online`/`offline` on `<base>/bridge/state` and on `<base>/<friendly name>/availability`, and without reading them its devices could never be reachable. The default is unchanged: a mapping without these keys follows `connected` as the specification says. |

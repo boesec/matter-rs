@@ -148,10 +148,32 @@ Where the device lives on the broker: its `source`, the two leading topic levels
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `source` | string, at least 3 characters | required | The source adapter instance and the device's name on it, `<adapter>/<device>`: the device reads `<adapter>/status/<device>/<item>` and writes `<adapter>/set/<device>/<item>`, and is reachable while `<adapter>/connected` is `2`. |
+| `source` | string, at least 3 characters | required | The source adapter instance and the device's name on it, `<adapter>/<device>`: the device reads `<adapter>/status/<device>/<item>` and writes `<adapter>/set/<device>/<item>`, and is reachable while `<adapter>/connected` is `2` (unless `source_availability` names another topic for that). |
+| `source_availability` | a table with `topic`, `map` | – | For a source adapter that is no mqtt-smarthome instance: the topic on which it says whether it runs, and the payloads that say so. It replaces the `<adapter>/connected` check for this device; the device is unreachable until the topic says "available". |
+| `availability` | a table with `topic`, `map` | – | The topic on which the source says whether this device is there, and the payloads that say so. The device is reachable only while its source is available and this topic says "available"; it is unreachable until the topic has said so. Not read when absent. |
 | `online` | string, not empty | – | The item that reports whether the device itself is reachable (`<adapter>/status/<device>/<online>`, a boolean); the device is unreachable while it is false. Not read when absent. |
 | `items` | a table | – | Deviations per attribute, by the attribute's name (`on-off`, `level`, `temperature`, ..., and `name` for the device label). For a composed device only `name` may appear here; its parts map their attributes in `parts`. |
 | `parts` | array | – | For a composed device: one entry per part, in the order of the device's `parts`. The default item of attribute `x` of part `i` is `<i>/<x>`, or `<prefix>/<x>`. |
+
+#### `mapping.source_availability`
+
+An availability topic: where a source adapter or a device says whether it is there, and which payloads mean what. A payload the `map` does not list changes nothing.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `topic` | string, not empty | required | The full topic the availability is published on. |
+| `path` | string | – | A JSON pointer (`/state`) to the value inside a payload that is a JSON object. A payload that is a plain value is still matched as it is, so one mapping reads both forms. Without it an object is read as the mqtt-smarthome form (its `val`). |
+| `map` | a table | required | Payload text to available (`true`) or unavailable (`false`), for example `{ online = true, offline = false }`; matched case-insensitively. At least one payload must map to `true`. |
+
+#### `mapping.availability`
+
+An availability topic: where a source adapter or a device says whether it is there, and which payloads mean what. A payload the `map` does not list changes nothing.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `topic` | string, not empty | required | The full topic the availability is published on. |
+| `path` | string | – | A JSON pointer (`/state`) to the value inside a payload that is a JSON object. A payload that is a plain value is still matched as it is, so one mapping reads both forms. Without it an object is read as the mqtt-smarthome form (its `val`). |
+| `map` | a table | required | Payload text to available (`true`) or unavailable (`false`), for example `{ online = true, offline = false }`; matched case-insensitively. At least one payload must map to `true`. |
 
 #### `mapping.items.<name>`
 

@@ -220,6 +220,51 @@ async fn reachable_follows_source_connected() {
     harness.shutdown().await;
 }
 
+/// The default, a mapping that names no availability topic: the source's mqtt-smarthome
+/// `connected` item decides, in either payload form, and only the level `2` counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_reachability_is_the_sources_connected_item() {
+    let port = start_broker();
+    let source = TestClient::connect(port, "hue").await;
+    source.publish("hue/status/plug/on_off", "on", true).await;
+    let plug = device(
+        "plug",
+        DeviceKind::OnOffPlugInUnit,
+        "source = \"hue/plug\"\n",
+    );
+    let harness = Harness::start(config(port, ""), vec![plug]).await;
+    harness.wait_health(&Health::Healthy).await;
+    harness
+        .wait_value(LAMP, ON_OFF, MEASURED, &Value::Bool(true))
+        .await;
+    // Valued, but the source never published `connected`: unreachable.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(harness.reachable(LAMP), Some(Value::Bool(false)));
+
+    // The object form counts like the plain one.
+    source.publish("hue/connected", r#"{"val": 2}"#, true).await;
+    harness
+        .wait_value(LAMP, BRIDGED_DEVICE, REACHABLE, &Value::Bool(true))
+        .await;
+    // A payload that is no level means "not connected": the device becomes unreachable.
+    source.publish("hue/connected", "online", true).await;
+    harness
+        .wait_value(LAMP, BRIDGED_DEVICE, REACHABLE, &Value::Bool(false))
+        .await;
+    source.publish("hue/connected", "2", true).await;
+    harness
+        .wait_value(LAMP, BRIDGED_DEVICE, REACHABLE, &Value::Bool(true))
+        .await;
+    // Topics a Zigbee2MQTT instance would use are not read without the keys that name them.
+    source.publish("hue/bridge/state", "offline", true).await;
+    source
+        .publish("hue/plug/availability", "offline", true)
+        .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(harness.reachable(LAMP), Some(Value::Bool(true)));
+    harness.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reachable_follows_online_item() {
     let port = start_broker();

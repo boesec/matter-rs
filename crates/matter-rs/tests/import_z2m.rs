@@ -228,7 +228,21 @@ fn import_writes_the_devices_file_the_configuration_includes() {
         !stdout.contains("does not include this file"),
         "the configuration includes the file: {stdout}"
     );
-    assert!(stdout.contains("zigbee2mqtt/connected"), "{stdout}");
+    // The devices read the availability topics of Zigbee2MQTT, so nothing asks the owner to
+    // publish an mqtt-smarthome `connected` item for it.
+    assert!(!stdout.contains("zigbee2mqtt/connected"), "{stdout}");
+    assert!(stdout.contains("zigbee2mqtt/bridge/state"), "{stdout}");
+    assert!(
+        written.contains(
+            "source_availability = { topic = \"zigbee2mqtt/bridge/state\", path = \"/state\", \
+             map = { offline = false, online = true } }"
+        ),
+        "{written}"
+    );
+    assert!(
+        written.contains("availability = { topic = \"zigbee2mqtt/"),
+        "{written}"
+    );
 
     // The configuration with the imported devices is valid.
     let validate = run(matter_rs().arg("validate").arg(&path));

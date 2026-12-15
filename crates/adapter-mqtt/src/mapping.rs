@@ -17,6 +17,7 @@ use serde::Deserialize;
 use serde_json::Value as Json;
 
 use crate::attributes::{self, MappableAttribute, NAME_ITEM};
+use crate::availability::Availability;
 use crate::config::check_topic_level;
 use crate::transform::{Scale, Transform};
 
@@ -31,9 +32,20 @@ use crate::transform::{Scale, Transform};
 pub struct Mapping {
     /// The source adapter instance and the device's name on it, `<adapter>/<device>`: the device
     /// reads `<adapter>/status/<device>/<item>` and writes `<adapter>/set/<device>/<item>`, and
-    /// is reachable while `<adapter>/connected` is `2`.
+    /// is reachable while `<adapter>/connected` is `2` (unless `source_availability` names
+    /// another topic for that).
     #[schemars(length(min = 3))]
     pub source: String,
+    /// For a source adapter that is no mqtt-smarthome instance: the topic on which it says
+    /// whether it runs, and the payloads that say so. It replaces the `<adapter>/connected`
+    /// check for this device; the device is unreachable until the topic says "available".
+    #[serde(default)]
+    pub source_availability: Option<AvailabilityMapping>,
+    /// The topic on which the source says whether this device is there, and the payloads that
+    /// say so. The device is reachable only while its source is available and this topic says
+    /// "available"; it is unreachable until the topic has said so. Not read when absent.
+    #[serde(default)]
+    pub availability: Option<AvailabilityMapping>,
     /// The item that reports whether the device itself is reachable
     /// (`<adapter>/status/<device>/<online>`, a boolean); the device is unreachable while it is
     /// false. Not read when absent.
@@ -49,6 +61,39 @@ pub struct Mapping {
     /// default item of attribute `x` of part `i` is `<i>/<x>`, or `<prefix>/<x>`.
     #[serde(default)]
     pub parts: Vec<PartMapping>,
+}
+
+/// An availability topic: where a source adapter or a device says whether it is there, and
+/// which payloads mean what. A payload the `map` does not list changes nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AvailabilityMapping {
+    /// The full topic the availability is published on.
+    #[schemars(length(min = 1))]
+    pub topic: String,
+    /// A JSON pointer (`/state`) to the value inside a payload that is a JSON object. A payload
+    /// that is a plain value is still matched as it is, so one mapping reads both forms.
+    /// Without it an object is read as the mqtt-smarthome form (its `val`).
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Payload text to available (`true`) or unavailable (`false`), for example
+    /// `{ online = true, offline = false }`; matched case-insensitively. At least one payload
+    /// must map to `true`.
+    pub map: BTreeMap<String, bool>,
+}
+
+impl AvailabilityMapping {
+    fn resolve(&self) -> Availability {
+        Availability {
+            topic: self.topic.clone(),
+            path: self.path.clone(),
+            map: self
+                .map
+                .iter()
+                .map(|(text, available)| (text.clone(), *available))
+                .collect(),
+        }
+    }
 }
 
 /// The mapping of one part of a composed device.
@@ -206,8 +251,14 @@ pub struct ResolvedDevice {
     pub spec: DeviceSpec,
     /// The source, `<adapter>/<device>`.
     pub source: String,
-    /// The `<adapter>/connected` topic of the source adapter.
+    /// The `<adapter>/connected` topic of the source adapter. Not read when
+    /// `source_availability` replaces it.
     pub connected_topic: String,
+    /// The availability topic of the source adapter, when the mapping names one; it replaces
+    /// the `connected` check.
+    pub source_availability: Option<Availability>,
+    /// The availability topic of the device itself, when the mapping names one.
+    pub availability: Option<Availability>,
     /// The topic of the device's own online flag, when configured.
     pub online_topic: Option<String>,
     /// The topic a controller's rename is published to, when configured.
@@ -289,6 +340,23 @@ pub fn resolve(definition: &DeviceDefinition) -> Result<ResolvedDevice, Vec<Mapp
             format!("the item name {reason}"),
         ));
     }
+
+    let mut availability = |key: &'static str, mapping: Option<&AvailabilityMapping>| {
+        let resolved = mapping?.resolve();
+        if let Err(reason) = check_topic(&resolved.topic) {
+            errors.push(MappingError::new(
+                &[key, "topic"],
+                format!("the topic {reason}"),
+            ));
+        }
+        for (part, message) in resolved.problems() {
+            errors.push(MappingError::new(&[key, part], message));
+        }
+        Some(resolved)
+    };
+    let source_availability =
+        availability("source_availability", mapping.source_availability.as_ref());
+    let device_availability = availability("availability", mapping.availability.as_ref());
 
     let mut items = Vec::new();
     let mut rename_topic = None;
@@ -523,6 +591,8 @@ pub fn resolve(definition: &DeviceDefinition) -> Result<ResolvedDevice, Vec<Mapp
         spec,
         source: mapping.source.clone(),
         connected_topic: format!("{source_adapter}/connected"),
+        source_availability,
+        availability: device_availability,
         online_topic: mapping
             .online
             .as_ref()
@@ -796,6 +866,77 @@ scale = [0, 1]
         ))
         .unwrap();
         assert_eq!(resolved.rename_topic.as_deref(), Some("x/y/label"));
+    }
+
+    const Z2M: &str = "
+source = \"zigbee2mqtt/0x00124b0000000001\"
+[source_availability]
+topic = \"zigbee2mqtt/bridge/state\"
+path = \"/state\"
+map = { online = true, offline = false }
+[availability]
+topic = \"zigbee2mqtt/Kitchen lamp/availability\"
+map = { online = true, offline = false }
+";
+
+    #[test]
+    fn availability_topics_resolve_with_their_payload_maps() {
+        let resolved = resolve(&definition(DeviceKind::OnOffLight, Z2M)).expect("resolves");
+        let source = resolved.source_availability.expect("the source's topic");
+        assert_eq!(source.topic, "zigbee2mqtt/bridge/state");
+        assert_eq!(source.path.as_deref(), Some("/state"));
+        assert_eq!(source.read(b"{\"state\":\"online\"}"), Some(true));
+        assert_eq!(source.read(b"offline"), Some(false));
+        let device = resolved.availability.expect("the device's topic");
+        assert_eq!(device.topic, "zigbee2mqtt/Kitchen lamp/availability");
+        assert_eq!(device.path, None);
+        assert_eq!(device.read(b"ONLINE"), Some(true));
+        // The default topic is still named, for whoever asks; the adapter does not read it.
+        assert_eq!(resolved.connected_topic, "zigbee2mqtt/connected");
+
+        let plain = resolve(&definition(DeviceKind::OnOffLight, "source = \"a/b\"")).unwrap();
+        assert_eq!(plain.source_availability, None);
+        assert_eq!(plain.availability, None);
+    }
+
+    #[test]
+    fn availability_errors_carry_their_key_path() {
+        let mapping = "
+source = \"a/b\"
+[source_availability]
+topic = \"a/+/state\"
+path = \"state\"
+map = { offline = false }
+[availability]
+topic = \"a//b\"
+map = {}
+";
+        let errors = resolve(&definition(DeviceKind::OnOffLight, mapping)).unwrap_err();
+        let paths: Vec<String> = errors.iter().map(|e| e.path.join(".")).collect();
+        assert_eq!(
+            paths,
+            [
+                "source_availability.topic",
+                "source_availability.path",
+                "source_availability.map",
+                "availability.topic",
+                "availability.map",
+            ]
+        );
+        assert!(errors[0].to_string().contains("wildcards"), "{}", errors[0]);
+        assert!(errors[2].to_string().contains("`true`"), "{}", errors[2]);
+    }
+
+    #[test]
+    fn availability_takes_only_its_keys_and_booleans() {
+        let parse = |table: &str| {
+            toml::from_str::<Mapping>(&format!("source = \"a/b\"\n[availability]\n{table}"))
+        };
+        assert!(parse("topic = \"a/b/c\"\nmap = { on = true }\n").is_ok());
+        assert!(parse("map = { on = true }\n").is_err(), "no topic");
+        assert!(parse("topic = \"a/b/c\"\n").is_err(), "no map");
+        assert!(parse("topic = \"a/b/c\"\nmap = { on = \"yes\" }\n").is_err());
+        assert!(parse("topic = \"a/b/c\"\nmap = { on = true }\nretain = true\n").is_err());
     }
 
     #[test]

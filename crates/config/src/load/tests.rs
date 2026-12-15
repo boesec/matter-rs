@@ -508,7 +508,110 @@ items.temperature.factor = 100
                 "config.toml:12:11: error: missing required key `source` in \
                  `[devices.lamp.mapping]`",
                 "config.toml:12:13: error: unknown key `topic` in `[devices.lamp.mapping]`; \
-                 expected one of `source`, `online`, `items`, `parts`",
+                 expected one of `source`, `source_availability`, `availability`, `online`, \
+                 `items`, `parts`",
+            ]
+        );
+    }
+
+    /// A plug of a source that is no mqtt-smarthome instance; the tests append the mapping.
+    const PLUG: &str = "[bridge]
+[adapters.home]
+kind = \"mqtt\"
+url = \"mqtt://b\"
+
+[devices.plug]
+kind = \"on-off-plug-in-unit\"
+adapter = \"home\"
+[devices.plug.mapping]
+source = \"zigbee2mqtt/plug\"
+";
+
+    #[test]
+    fn availability_topics_load_with_their_payload_maps() {
+        let text = format!(
+            "{MINIMAL}{PLUG}\
+             source_availability = {{ topic = \"zigbee2mqtt/bridge/state\", path = \"/state\", \
+             map = {{ online = true, offline = false }} }}\n\
+             [devices.plug.mapping.availability]\n\
+             topic = \"zigbee2mqtt/Plug one/availability\"\n\
+             map = {{ online = true, offline = false }}\n"
+        );
+        let loaded = loaded(&text);
+        assert!(warnings(&loaded).is_empty());
+        let DeviceMapping::Mqtt(mapping) = &loaded.config.devices["plug"].mapping;
+        let source = mapping.source_availability.as_ref().expect("the source");
+        assert_eq!(source.topic, "zigbee2mqtt/bridge/state");
+        assert_eq!(source.path.as_deref(), Some("/state"));
+        assert!(source.map["online"]);
+        assert!(!source.map["offline"]);
+        let device = mapping.availability.as_ref().expect("the device");
+        assert_eq!(device.topic, "zigbee2mqtt/Plug one/availability");
+        assert_eq!(device.path, None);
+
+        // Without the keys the mapping is what it always was.
+        let plain = loaded_plain();
+        let DeviceMapping::Mqtt(mapping) = &plain.config.devices["plug"].mapping;
+        assert_eq!(mapping.source_availability, None);
+        assert_eq!(mapping.availability, None);
+    }
+
+    fn loaded_plain() -> crate::load::Loaded {
+        loaded(&format!("{MINIMAL}{PLUG}"))
+    }
+
+    #[test]
+    fn availability_keys_are_checked_against_the_schema() {
+        let text = format!(
+            "{MINIMAL}{PLUG}\
+             [devices.plug.mapping.source_availability]\n\
+             topic = \"zigbee2mqtt/bridge/state\"\n\
+             payload = \"online\"\n\
+             [devices.plug.mapping.availability]\n\
+             topic = 5\n\
+             map = {{ online = \"yes\" }}\n"
+        );
+        let messages: Vec<String> = errors(&text).iter().map(ToString::to_string).collect();
+        assert_eq!(
+            messages,
+            [
+                "config.toml:14:1: error: missing required table `map` in \
+                 `[devices.plug.mapping.source_availability]`",
+                "config.toml:16:1: error: unknown key `payload` in \
+                 `[devices.plug.mapping.source_availability]`; expected one of `topic`, `path`, \
+                 `map`",
+                "config.toml:18:9: error: `devices.plug.mapping.availability.topic` must be a \
+                 string, found an integer",
+                "config.toml:19:18: error: `devices.plug.mapping.availability.map.online` must \
+                 be a boolean, found a string",
+            ]
+        );
+    }
+
+    #[test]
+    fn availability_rules_point_at_their_key() {
+        let text = format!(
+            "{MINIMAL}{PLUG}\
+             [devices.plug.mapping.source_availability]\n\
+             topic = \"zigbee2mqtt/#\"\n\
+             path = \"state\"\n\
+             map = {{ offline = false }}\n\
+             [devices.plug.mapping.availability]\n\
+             topic = \"zigbee2mqtt/plug/availability\"\n\
+             map = {{ online = true, ONLINE = false }}\n"
+        );
+        let messages: Vec<String> = errors(&text).iter().map(ToString::to_string).collect();
+        assert_eq!(
+            messages,
+            [
+                "config.toml:15:9: error: `mapping.source_availability.topic`: the topic must \
+                 not contain the wildcards `+` or `#`",
+                "config.toml:16:8: error: `mapping.source_availability.path`: must be a JSON \
+                 pointer starting with `/`, for example `/state`",
+                "config.toml:17:7: error: `mapping.source_availability.map`: maps no payload \
+                 to `true`, so the device could never be reachable",
+                "config.toml:20:7: error: `mapping.availability.map`: lists a payload twice; \
+                 payloads are matched case-insensitively",
             ]
         );
     }
