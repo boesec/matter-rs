@@ -156,11 +156,7 @@ async fn pairing_names_the_node_without_any_code() {
 async fn pairing_code_is_refused_without_a_configured_token() {
     let (app, _) = app("code-no-token", false);
     // On loopback, and whatever the request presents: there is no token to compare it with.
-    for request in [
-        get(PAIRING_CODE),
-        get(PAIRING_CODE).bearer(TOKEN),
-        get(PAIRING_CODE).peer(None),
-    ] {
+    for request in [get(PAIRING_CODE), get(PAIRING_CODE).bearer(TOKEN)] {
         let answer = request.send(&app).await;
         assert_eq!(answer.status, StatusCode::FORBIDDEN, "{}", answer.text);
         let body = answer.json();
@@ -300,7 +296,6 @@ async fn without_a_token_reads_are_open_to_local_clients_only() {
                     request().host("localhost:8080"),
                     request().host("127.0.0.1:8080"),
                     request().host("[::1]:8080").peer(Some("[::1]:40000")),
-                    request().peer(None),
                 ] {
                     let answer = local.send(&app).await;
                     assert_eq!(answer.status, StatusCode::OK, "{name}: {}", answer.text);
@@ -311,6 +306,10 @@ async fn without_a_token_reads_are_open_to_local_clients_only() {
                 assert_eq!(answer.status, StatusCode::FORBIDDEN, "{name}");
                 assert_eq!(answer.json()["error"], "host_not_allowed", "{name}");
                 let answer = request().peer(Some("192.168.1.20:40000")).send(&app).await;
+                assert_eq!(answer.status, StatusCode::FORBIDDEN, "{name}");
+                assert_eq!(answer.json()["error"], "not_local", "{name}");
+                // A request without connection information is not known to be local.
+                let answer = request().peer(None).send(&app).await;
                 assert_eq!(answer.status, StatusCode::FORBIDDEN, "{name}");
                 assert_eq!(answer.json()["error"], "not_local", "{name}");
             }
