@@ -19,6 +19,12 @@
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 
+#[cfg(not(feature = "role-bridge"))]
+compile_error!(
+    "matter-rs needs at least one role feature; enable `role-bridge` (it is on by default, \
+     so this build used `--no-default-features` without a role)"
+);
+
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};

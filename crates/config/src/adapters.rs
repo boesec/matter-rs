@@ -89,6 +89,7 @@ impl AdapterConfig {
 
 /// The JSON schema of the `mapping` table of a device on an adapter of `kind`, or `None` when
 /// the kind is not compiled in or takes no devices.
+#[cfg(any(feature = "role-bridge", feature = "schema"))]
 #[must_use]
 pub(crate) fn mapping_schema(kind: &str) -> Option<serde_json::Value> {
     match kind {
