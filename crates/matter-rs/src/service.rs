@@ -318,6 +318,32 @@ fn instance_kind(instance: &AdapterConfig) -> &'static str {
     instance.kind()
 }
 
+/// The engine the bridge owns, shared with the service just long enough to read the port the
+/// node bound.
+#[cfg(feature = "role-bridge")]
+struct SharedEngine(Arc<RsMatterEngine>);
+
+#[cfg(feature = "role-bridge")]
+impl matter_rs_engine::Engine for SharedEngine {
+    fn start(
+        &self,
+        identity: NodeIdentity,
+        network: NetworkConfig,
+        attestation: Attestation,
+        role: matter_rs_engine::NodeRole,
+        storage: Arc<dyn Storage>,
+    ) -> matter_rs_engine::BoxFuture<
+        '_,
+        Result<Box<dyn matter_rs_engine::Running>, matter_rs_engine::Error>,
+    > {
+        self.0.start(identity, network, attestation, role, storage)
+    }
+
+    fn capabilities(&self) -> matter_rs_engine::Capabilities {
+        matter_rs_engine::Engine::capabilities(&*self.0)
+    }
+}
+
 /// Starts the node and runs it until a stop signal. `path` is the configuration file the
 /// configuration was loaded from; the management API shows and writes it.
 #[cfg_attr(not(feature = "mgmt-api"), allow(unused_variables))]
@@ -366,9 +392,9 @@ async fn serve_bridge(
         })?);
     let identity = identity(&config, unique_id(&*storage)?);
     let network = network(&config);
-    let port = network.port;
+    let engine = Arc::new(RsMatterEngine::new());
     let bridge = Bridge::start_with(
-        Box::new(RsMatterEngine::new()),
+        Box::new(SharedEngine(Arc::clone(&engine))),
         identity,
         network,
         Attestation::Test,
@@ -380,6 +406,11 @@ async fn serve_bridge(
     )
     .await
     .map_err(|error| StartError::new("the node did not start", &error))?;
+    // The port the node bound: the configured one, or the one the system assigned for port 0.
+    // The handle is released at once, so that the bridge owns the engine alone again and its
+    // drop joins the engine thread where the shutdown expects it.
+    let port = engine.local_port();
+    drop(engine);
 
     let mut adapters = Adapters {
         supervisor: Supervisor::new(bridge, SupervisorOptions::default()),
