@@ -228,6 +228,115 @@ A device the engine refuses at start (no endpoint capacity left, a duplicate key
 `degraded: devices not added: <keys>`. If none of the configured devices can be added, the
 instance fails with a configuration error and is not restarted.
 
+## 5. Importing the devices of Zigbee2MQTT
+
+[Zigbee2MQTT](https://www.zigbee2mqtt.io/) does not follow mqtt-smarthome: it publishes one JSON
+object per device on `<base>/<friendly name>` and takes commands on `<base>/<friendly name>/set`.
+The mapping of section 2 can express that, and
+
+```sh
+matter-rs --config config.toml mqtt import-z2m [--base-topic zigbee2mqtt] [--output devices.toml]
+```
+
+writes it for every device: it connects to the broker of the configured MQTT adapter (same URL,
+credentials and TLS settings; client id `<client_id>-import`, no last will), reads the device
+list Zigbee2MQTT retains on `<base>/bridge/devices`, and writes one `[devices.<id>]` table per
+device into a [devices file](config.md#the-devices-file). The command belongs to the Cargo
+feature `z2m-import` of the binary, which is on by default; a build without it answers the
+command with exit code 2 and the name of the feature. Reading a devices file needs no feature.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--base-topic <topic>` | `zigbee2mqtt` | The base topic of Zigbee2MQTT. One topic level. |
+| `--output <path>` | the `devices_file` of the configuration, else `devices.toml` next to the configuration file | The file to write, or to append to. |
+| `--adapter <id>` | the only MQTT adapter | The adapter whose broker Zigbee2MQTT is on, when the configuration has several. |
+| `--timeout <seconds>` | `10` | How long to wait for the device list. |
+
+The report goes to standard output: the devices added, those left as they are, and those not
+imported with the reason. When the configuration does not include the written file yet, the
+report says which `devices_file` line to add. Exit code 0 means the import ran, also when some
+devices could not be mapped; 1 means it failed (invalid configuration, broker not reachable, no
+device list on the topic within the timeout, a file that cannot be read or appended to), and
+then nothing is written.
+
+### 5.1 What is mapped
+
+A device is mapped from the `exposes` of its definition, and only from what they state. Nothing
+is guessed: an expose that lacks a value the mapping needs (a range, the `ON` and `OFF` payloads,
+the access bits for state and set) is left out, and the comment above the table says so.
+
+| Expose in Zigbee2MQTT | Device kind | Mapping |
+|---|---|---|
+| `light` with `state` | `on-off-light` | `on-off` from `/state`, its on and off payloads mapped to `true` and `false` |
+| … and `brightness` | `dimmable-light` | `level` from `/brightness`; `scale` only when its range is not 0…254 |
+| … and `color_temp` | `color-temperature-light` | `color-temperature` from `/color_temp` (mireds), the range as the fixed minimum and maximum |
+| … and `color_xy`, `color_hs`, or both | `extended-color-light` | `color-x`, `color-y` from `/color/x`, `/color/y` (`factor = 65536`); `hue`, `saturation` from `/color/hue`, `/color/saturation` (`scale = [0, 360]`, `[0, 100]`) |
+| `switch` with `state` | `on-off-plug-in-unit` | `on-off` as for a light |
+| binary `contact` | `contact-sensor` | `state` from `/contact` (true is closed) |
+| binary `occupancy` or `presence` | `occupancy-sensor` | `occupancy` from the property |
+| numeric `temperature` in `°C` | `temperature-sensor` | `factor = 100` |
+| numeric `humidity` in `%` | `humidity-sensor` | `factor = 100` |
+| numeric `pressure` in `hPa` or `kPa` | `pressure-sensor` | as it is, or `factor = 10` |
+| numeric `illuminance_raw` | `light-sensor` | as it is: the value is already the logarithmic one Matter uses |
+
+A colour light without a colour temperature becomes a `dimmable-light`, because an
+`extended-color-light` requires the colour temperature. A device with several mapped exposes (a
+sensor for temperature and humidity, a double switch with `state_l1` and `state_l2`) becomes one
+device with `parts`, labelled by the endpoint where the exposes name one (`left`, `l1`).
+
+Not imported, each with its reason in the report:
+
+- exposes without a device kind yet: `cover`, `climate`, `lock`, `fan`;
+- `action` (buttons, remotes): actions are events, and the adapter has no `generic-switch` yet;
+- `illuminance` in lux: Matter wants the logarithmic value and no transform computes a
+  logarithm; `illuminance_raw` is mapped where the device exposes it;
+- numeric exposes in a unit the import does not convert (`°F`, for instance);
+- configuration and diagnostic exposes (`linkquality`, `battery`, `power_on_behavior`, …), which
+  are listed in the table's comment as not mapped;
+- the coordinator, disabled devices, devices without a definition (unsupported, or not
+  interviewed yet), and devices whose friendly name cannot be a topic (`+`, `#`, an empty
+  level).
+
+### 5.2 Ids, names and a later import
+
+The id of a table is `z2m-` followed by the IEEE address (`z2m-0x00124b0012345678`), and
+`mapping.source` is `<base>/<IEEE address>`. Both stay the same when the device is renamed in
+Zigbee2MQTT, so a rename never makes a second device for the controllers. The topics in the
+table do carry the friendly name, because that is where Zigbee2MQTT publishes; `name` is the
+friendly name, cut to the 32 bytes Matter allows.
+
+The file is the owner's after the first import. A later import
+
+- appends the tables of devices the file (and the main file) does not have yet;
+- never changes, reorders or removes anything that is there: comments, formatting, edited and
+  deleted keys stay byte for byte;
+- only reports devices that are in the file but gone from Zigbee2MQTT, and tables that differ
+  from what Zigbee2MQTT exposes now (another kind, other attributes, another topic after a
+  rename). To take the new mapping, delete the table and import again; to follow a rename, edit
+  the topics.
+
+A file the import cannot append to safely (invalid TOML, `devices` that is not a table of
+tables) is refused and left alone.
+
+### 5.3 What to know before bridging the imported devices
+
+- **Reachability.** A device is reachable while `<base>/connected` is `2`
+  ([Reachability](#24-reachability)).
+  Zigbee2MQTT publishes its state on `<base>/bridge/state` instead, and a mapping cannot name
+  another topic for it. Until it can, the imported devices show as unreachable unless something
+  on the broker publishes `<base>/connected` retained with the payload `2` while Zigbee2MQTT
+  runs (a small automation that mirrors `<base>/bridge/state` does). The per-device
+  `<base>/<friendly name>/availability` of Zigbee2MQTT is not mapped either. The import prints
+  this as a note.
+- **`set_json` stays off.** Zigbee2MQTT takes `{"state": "ON"}`; with `set_json = true` on the
+  adapter the command would be wrapped in `{"val": …}` and ignored. The import warns when the
+  adapter has it on.
+- **Colour commands.** A command that sets x and y arrives at Zigbee2MQTT as two messages
+  (`{"color": {"x": …}}`, then `{"color": {"y": …}}`), one per attribute. Devices that need both
+  in one message follow the hue and saturation or the colour temperature commands instead.
+- **Base topic.** The import expects the base topic to be one topic level, because the source of
+  a mapping is two levels.
+
 ## Deviations from the specification
 
 | Specification | matter-rs | Reason |
