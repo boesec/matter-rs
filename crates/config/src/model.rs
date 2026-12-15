@@ -176,9 +176,10 @@ pub struct NetworkSection {
     /// Use IPv6.
     #[serde(default = "default_true")]
     pub ipv6: bool,
-    /// UDP port of the Matter protocol.
+    /// UDP port of the Matter protocol. Port `0` takes a free port, which the log names and
+    /// the node announces over DNS-SD; it changes with every start, so commissioned
+    /// controllers have to find the node again by DNS-SD after a restart.
     #[serde(default = "default_port")]
-    #[schemars(range(min = 1))]
     pub port: u16,
 }
 

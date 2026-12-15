@@ -192,9 +192,9 @@
         "port": {
           "type": "integer",
           "format": "uint16",
-          "minimum": 1,
+          "minimum": 0,
           "maximum": 65535,
-          "description": "UDP port of the Matter protocol.",
+          "description": "UDP port of the Matter protocol. Port `0` takes a free port, which the log names and\nthe node announces over DNS-SD; it changes with every start, so commissioned\ncontrollers have to find the node again by DNS-SD after a restart.",
           "default": 5540
         }
       },

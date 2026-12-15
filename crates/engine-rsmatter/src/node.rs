@@ -82,7 +82,7 @@ pub(crate) struct NodeConfig {
 pub(crate) fn run_thread(
     config: NodeConfig,
     shared: Arc<Shared>,
-    started: Reply<Result<(), Error>>,
+    started: Reply<Result<u16, Error>>,
 ) {
     let mut started = Some(started);
     let mut stop_reply = None;
@@ -139,7 +139,7 @@ fn io_error(what: &str, error: &std::io::Error) -> Error {
 fn run_node(
     config: NodeConfig,
     shared: &Arc<Shared>,
-    started: &mut Option<Reply<Result<(), Error>>>,
+    started: &mut Option<Reply<Result<u16, Error>>>,
     stop_reply: &mut Option<Reply<Result<(), Error>>>,
 ) -> Result<(), Error> {
     let NodeConfig {
@@ -172,11 +172,20 @@ fn run_node(
         device_name: &identity.product_name,
         ..BasicInfoConfig::new()
     };
+    // The Matter socket is bound before the node exists: with port 0 the system picks the
+    // port, and rs-matter advertises whatever port it is given over DNS-SD, so it gets the
+    // port actually bound, never the configured 0.
+    let matter_socket = network::bind_matter_socket(&network)
+        .map_err(|e| io_error("binding the Matter socket", &e))?;
+    let port = matter_socket
+        .local_addr()
+        .map_err(|e| io_error("reading the Matter socket's address", &e))?
+        .port();
     let matter = Matter::new(
         &basic_info,
         DevCommData::Passcode(pairing::commissioning_data(&identity)),
         attestation.as_dyn(),
-        network.port,
+        port,
     );
 
     let index = Arc::new(KeyIndex::load(Arc::clone(&storage)).map_err(Error::Storage)?);
@@ -202,8 +211,6 @@ fn run_node(
     block_on(im.startup()).map_err(|e| facade_error(&e))?;
     let responder = DefaultResponder::new(&im);
 
-    let matter_socket = network::bind_matter_socket(&network)
-        .map_err(|e| io_error("binding the Matter socket", &e))?;
     let matter_socket: Async<UdpSocket> = Async::new_nonblocking(matter_socket)
         .map_err(|e| io_error("registering the Matter socket", &e))?;
     let (mdns_socket, ipv6_joined) = network::bind_mdns_socket(&network, &interface)
@@ -222,6 +229,7 @@ fn run_node(
         im.open_basic_comm_window(MAX_COMM_WINDOW_TIMEOUT_SECS)
             .map_err(|e| facade_error(&e))?;
     }
+    check_advertised_port(&matter, port)?;
     log::info!(
         "node started on interface {} (IPv4 {}, IPv6 {}), port {}, {} fabric(s)",
         interface.name,
@@ -233,11 +241,11 @@ fn run_node(
         } else {
             format!("{} address(es)", interface.ipv6.len())
         },
-        network.port,
+        port,
         matter.with_state(|state| state.fabrics.iter().count()),
     );
     if let Some(started) = started.take() {
-        started.complete(Ok(()));
+        started.complete(Ok(port));
     }
 
     let mut transport = pin!(matter.run(&crypto, &matter_socket, &matter_socket, &matter_socket));
@@ -266,6 +274,36 @@ fn run_node(
         Either::First(Ok(())) => Err(Error::Engine(String::from(
             "an rs-matter job ended unexpectedly",
         ))),
+    }
+}
+
+/// Checks that every service the node announces over DNS-SD names `port`, the port the Matter
+/// socket is bound to. rs-matter takes the advertised port from the `Matter` object, not from
+/// the socket; a mismatch would send commissioners to a port nobody listens on, so the start
+/// fails instead.
+fn check_advertised_port(matter: &Matter<'_>, port: u16) -> Result<(), Error> {
+    // The services are collected first: describing one reads the node's state, which
+    // `mdns_services` holds while it lists them.
+    let mut services = Vec::new();
+    matter
+        .mdns_services(|service| {
+            services.push(service);
+            Ok(())
+        })
+        .map_err(|e| facade_error(&e))?;
+    let mut advertised = Vec::with_capacity(services.len());
+    for service in services {
+        let mut buffer = [0_u8; 512];
+        let (description, _) = service
+            .service(matter, &mut buffer)
+            .map_err(|e| facade_error(&e))?;
+        advertised.push(description.port);
+    }
+    match advertised.iter().find(|&&announced| announced != port) {
+        Some(announced) => Err(Error::Engine(format!(
+            "the node would announce port {announced} over DNS-SD but listens on port {port}"
+        ))),
+        None => Ok(()),
     }
 }
 

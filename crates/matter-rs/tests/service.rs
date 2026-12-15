@@ -1,8 +1,10 @@
 //! Runs `matter-rs run` as a real process: start-up, the log it writes, start-up errors and the
 //! clean stop on a signal.
 //!
-//! Every test uses its own UDP port and its own state directory, so the tests run in parallel.
-//! The nodes listen on IPv4 only, which every CI runner has.
+//! Every test uses its own state directory, and every node listens on a UDP port the system
+//! assigns (`port = 0`), so the tests run in parallel, also next to another run of the suite.
+//! No test names a fixed port: a test that needs a port taken binds port 0 first and uses what
+//! the system gave it. The nodes listen on IPv4 only, which every CI runner has.
 
 use std::fs;
 use std::io::{BufRead as _, BufReader, Read};
@@ -34,9 +36,14 @@ fn scratch(name: &str) -> PathBuf {
     directory
 }
 
-/// Writes a configuration with the bridge role, a plain passcode and the state directory next
-/// to it, readable by its owner only.
-fn write_config(directory: &Path, port: u16, format: &str, level: &str) -> PathBuf {
+/// Writes a configuration with the bridge role, a plain passcode, a Matter port the system
+/// assigns and the state directory next to it, readable by its owner only.
+fn write_config(directory: &Path, format: &str, level: &str) -> PathBuf {
+    write_config_on_port(directory, 0, format, level)
+}
+
+/// [`write_config`] with the given Matter port.
+fn write_config_on_port(directory: &Path, port: u16, format: &str, level: &str) -> PathBuf {
     let path = directory.join("config.toml");
     let text = format!(
         "[node]\npasscode = {PASSCODE}\ndiscriminator = 2049\n\n\
@@ -255,7 +262,7 @@ fn stored_unique_id(state: &Path) -> Option<Vec<u8>> {
 #[test]
 fn run_starts_and_stops_on_signal() {
     let directory = scratch("signal");
-    let config = write_config(&directory, 45_611, "text", "info");
+    let config = write_config(&directory, "text", "info");
 
     for signal in ["TERM", "INT"] {
         let service = Service::start(&config);
@@ -279,10 +286,47 @@ fn run_starts_and_stops_on_signal() {
     }
 }
 
+/// The Matter port a running service logs in its ready line (text log format).
+fn logged_port(service: &Service) -> u16 {
+    let line = service.wait_for(READY, START_TIMEOUT);
+    line.split_whitespace()
+        .find_map(|word| word.strip_prefix("port="))
+        .and_then(|port| port.parse().ok())
+        .unwrap_or_else(|| panic!("no port in {line:?}"))
+}
+
+/// `port = 0` asks the system for a port: the service logs the port it got once, in its ready
+/// line, the engine names the same port, and the port is bound while the node runs.
+#[test]
+fn run_on_port_zero_logs_the_bound_port() {
+    let directory = scratch("port-zero");
+    let config = write_config(&directory, "text", "info");
+    let service = Service::start(&config);
+    let port = logged_port(&service);
+    assert_ne!(port, 0);
+    let taken = std::net::UdpSocket::bind(("0.0.0.0", port));
+    assert!(
+        taken.is_err(),
+        "the logged port {port} is not bound:\n{}",
+        service.output.snapshot().join("\n")
+    );
+    let output = service.kill();
+    let ready: Vec<&String> = output.iter().filter(|line| line.contains(READY)).collect();
+    assert_eq!(ready.len(), 1, "{output:#?}");
+    let engine_line = output
+        .iter()
+        .find(|line| line.contains("node started on interface"))
+        .unwrap_or_else(|| panic!("no engine start line:\n{output:#?}"));
+    assert!(
+        engine_line.contains(&format!("port {port},")),
+        "{engine_line}"
+    );
+}
+
 #[test]
 fn run_keeps_the_unique_id_across_restarts() {
     let directory = scratch("unique-id");
-    let config = write_config(&directory, 45_617, "text", "info");
+    let config = write_config(&directory, "text", "info");
     let state = directory.join("state");
     let mut ids = Vec::new();
     for _ in 0..2 {
@@ -299,7 +343,7 @@ fn run_keeps_the_unique_id_across_restarts() {
 #[test]
 fn run_exits_1_on_a_second_signal() {
     let directory = scratch("second-signal");
-    let config = write_config(&directory, 45_612, "text", "info");
+    let config = write_config(&directory, "text", "info");
     let service = Service::start(&config);
     service.wait_for(READY, START_TIMEOUT);
     service.signal("TERM");
@@ -353,7 +397,7 @@ fn run_reports_startup_errors() {
     assert!(text.contains("no role is enabled"), "{text}");
 
     // An invalid log filter in the environment.
-    let config = write_config(&directory, 45_613, "text", "info");
+    let config = write_config(&directory, "text", "info");
     let (code, text) = run_once(
         matter_rs()
             .arg("run")
@@ -367,8 +411,11 @@ fn run_reports_startup_errors() {
         "{text}"
     );
 
-    // The Matter port is taken: the engine cannot bind it.
-    let blocker = std::net::UdpSocket::bind(("0.0.0.0", 45_613)).expect("bind the port");
+    // The Matter port is taken: the engine cannot bind it. The port is one the system handed
+    // out to this test, held until the end.
+    let blocker = std::net::UdpSocket::bind(("0.0.0.0", 0)).expect("bind a port");
+    let taken = blocker.local_addr().expect("the bound address").port();
+    let config = write_config_on_port(&directory, taken, "text", "info");
     let started = Instant::now();
     let (code, text) = run_once(matter_rs().arg("run").arg("--config").arg(&config));
     assert_eq!(code, Some(1), "{text}");
@@ -385,7 +432,7 @@ fn run_reports_startup_errors() {
 #[test]
 fn run_refuses_an_unusable_device_mapping() {
     let directory = scratch("bad-mapping");
-    let config = write_config(&directory, 45_618, "text", "info");
+    let config = write_config(&directory, "text", "info");
     let mut text = fs::read_to_string(&config).expect("read the configuration");
     text.push_str(
         "\n[adapters.home]\nkind = \"mqtt\"\nurl = \"mqtt://127.0.0.1:1\"\n\n\
@@ -414,8 +461,7 @@ fn log_never_contains_secrets() {
     ];
     for format in formats {
         let directory = scratch(&format!("secrets-{format}"));
-        let port = if format == "text" { 45_614 } else { 45_615 };
-        let config = write_config(&directory, port, format, "debug");
+        let config = write_config(&directory, format, "debug");
         let (manual_code, qr_text) = pairing_codes(&config);
 
         let service = Service::start(&config);
@@ -446,7 +492,7 @@ fn log_never_contains_secrets() {
 #[test]
 fn engine_logs_flow_through_tracing() {
     let directory = scratch("engine-logs");
-    let config = write_config(&directory, 45_616, "json", "debug");
+    let config = write_config(&directory, "json", "debug");
     let service = Service::start(&config);
     service.wait_for(READY, START_TIMEOUT);
     // An info line of rs-matter at start and a debug line once the mDNS responder announces.
@@ -604,8 +650,8 @@ mod management {
     }
 
     /// A service configuration with a `[management]` section appended.
-    fn config_with(directory: &std::path::Path, port: u16, management: &str) -> std::path::PathBuf {
-        let config = write_config(directory, port, "text", "debug");
+    fn config_with(directory: &std::path::Path, management: &str) -> std::path::PathBuf {
+        let config = write_config(directory, "text", "debug");
         let mut text = fs::read_to_string(&config).expect("read the configuration");
         text.push_str(management);
         write_private(&config, &text);
@@ -617,7 +663,6 @@ mod management {
         let directory = scratch("management");
         let config = config_with(
             &directory,
-            45_619,
             "\n[management]\nenabled = true\nlisten = \"127.0.0.1:0\"\n",
         );
         let (manual_code, qr_text) = pairing_codes(&config);
@@ -675,7 +720,6 @@ mod management {
         let directory = scratch("management-token");
         let config = config_with(
             &directory,
-            45_620,
             &format!(
                 "\n[management]\nenabled = true\nlisten = \"127.0.0.1:0\"\ntoken = \"{TOKEN}\"\n"
             ),
@@ -760,7 +804,6 @@ mod management {
         let directory = scratch("management-stop");
         let config = config_with(
             &directory,
-            45_622,
             "\n[management]\nenabled = true\nlisten = \"127.0.0.1:0\"\n",
         );
         let service = Service::start(&config);
@@ -787,7 +830,6 @@ mod management {
         let taken = blocker.local_addr().expect("the bound address");
         let config = config_with(
             &directory,
-            45_621,
             &format!("\n[management]\nenabled = true\nlisten = \"{taken}\"\n"),
         );
         let started = Instant::now();
@@ -809,7 +851,6 @@ mod management {
         let directory = scratch("management-disabled");
         let config = config_with(
             &directory,
-            45_623,
             "\n[management]\nenabled = false\nlisten = \"127.0.0.1:0\"\n",
         );
         let service = Service::start(&config);

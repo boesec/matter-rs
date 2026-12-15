@@ -191,6 +191,16 @@ fn range_error_has_location() {
 }
 
 #[test]
+fn port_zero_asks_for_a_free_port() {
+    let loaded = loaded(&format!("{MINIMAL}[network]\nport = 0\n"));
+    assert_eq!(loaded.config.network.port, 0);
+    assert!(loaded.report.diagnostics().is_empty(), "{}", loaded.report);
+
+    let error = single_error(&format!("{MINIMAL}[network]\nport = 65536\n"));
+    assert!(error.message.contains("between 0 and 65535"), "{error}");
+}
+
+#[test]
 fn all_errors_reported() {
     let text = "[node]
 passcode = 11111111

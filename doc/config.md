@@ -49,7 +49,7 @@ This section is optional.
 | `interface` | string, not empty | – | Network interface to use, by name. All interfaces when absent. |
 | `ipv4` | boolean | `true` | Use IPv4. |
 | `ipv6` | boolean | `true` | Use IPv6. |
-| `port` | integer, 1 to 65535 | `5540` | UDP port of the Matter protocol. |
+| `port` | integer, 0 to 65535 | `5540` | UDP port of the Matter protocol. Port `0` takes a free port, which the log names and the node announces over DNS-SD; it changes with every start, so commissioned controllers have to find the node again by DNS-SD after a restart. |
 
 ## `[state]`
 
