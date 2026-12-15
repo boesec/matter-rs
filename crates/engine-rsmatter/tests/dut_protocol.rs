@@ -56,6 +56,11 @@ struct Dut {
 
 impl Dut {
     fn start(state_dir: &std::path::Path) -> Self {
+        Self::start_with(state_dir, &[])
+    }
+
+    /// Starts the example with further options behind the common ones.
+    fn start_with(state_dir: &std::path::Path, options: &[&str]) -> Self {
         let mut command = Command::new(example_binary());
         command
             .arg("--state-dir")
@@ -64,6 +69,7 @@ impl Dut {
             .args(["--discriminator", DISCRIMINATOR])
             .args(["--passcode", PASSCODE])
             .arg("--no-initial-device")
+            .args(options)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -257,5 +263,42 @@ fn dut_protocol_round_trip() {
     assert_eq!(answers, ["event Stopped Requested", "ok"]);
     let status = dut.child.wait().expect("the process ends");
     assert!(status.success(), "exit status {status}");
+    let _ = std::fs::remove_dir_all(&state_dir);
+}
+
+/// With `--endpoint-capacity` the node takes that many endpoints and refuses the next one with
+/// a capacity error; the refusal changes nothing, and a removal makes room again.
+#[test]
+fn dut_refuses_an_endpoint_beyond_its_capacity() {
+    let state_dir = std::env::temp_dir().join(format!(
+        "matter-rs-dut-protocol-capacity-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&state_dir);
+    let mut dut = Dut::start_with(&state_dir, &["--endpoint-capacity", "3"]);
+    dut.expect("ready line", READY_TIMEOUT, |l| {
+        l.starts_with("onoff_node: ready")
+    });
+
+    // A composed device (parent and part) and a single one fill the node.
+    assert_eq!(dut.command("add 2 bridged-node"), "ok");
+    assert_eq!(dut.command("add 3 on-off-light parent=2"), "ok");
+    assert_eq!(dut.command("add 4 contact-sensor"), "ok");
+
+    let refused = dut.command("add 5 on-off-light");
+    assert_eq!(
+        refused, "err capacity exceeded: no room for another of endpoints",
+        "the fourth endpoint"
+    );
+    // The endpoints that fit are served as before, and the refused one does not exist.
+    assert_eq!(dut.command("set 3 0x0006 0x0000 true"), "ok");
+    assert_eq!(dut.command("set 4 0x0045 0x0000 true"), "ok");
+    let missing = dut.command("set 5 0x0006 0x0000 true");
+    assert!(missing.starts_with("err "), "{missing}");
+
+    // A removal frees its place.
+    assert_eq!(dut.command("remove 4"), "ok");
+    assert_eq!(dut.command("add 5 on-off-light"), "ok");
+    assert_eq!(dut.command("set 5 0x0006 0x0000 true"), "ok");
     let _ = std::fs::remove_dir_all(&state_dir);
 }
