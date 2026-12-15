@@ -86,6 +86,31 @@ fn at(line: usize, column: usize) -> Location {
 }
 
 #[test]
+fn max_endpoints_is_checked_against_its_range() {
+    for (value, expected) in [
+        ("1", "must be between 2 and 65535"),
+        ("65536", "must be between 2 and 65535"),
+        ("\"many\"", "must be an integer"),
+    ] {
+        let error = single_error(&format!("{MINIMAL}max_endpoints = {value}\n"));
+        assert_eq!(error.location, at(4, 17), "{error}");
+        assert!(error.message.contains("`node.max_endpoints`"), "{error}");
+        assert!(error.message.contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn max_endpoints_without_devices_is_the_limit() {
+    let capacity = loaded(&format!("{MINIMAL}max_endpoints = 2\n"))
+        .config
+        .node
+        .endpoints;
+    assert_eq!((capacity.needed, capacity.limit), (2, 2));
+    assert!(capacity.configured);
+    assert_eq!(capacity.bridged(), 0);
+}
+
+#[test]
 fn minimal_file_loads_with_defaults() {
     let loaded = loaded(MINIMAL);
     let config = &loaded.config;
@@ -93,6 +118,10 @@ fn minimal_file_loads_with_defaults() {
     assert_eq!(config.node.product_id, 0x8001);
     assert_eq!(config.node.discriminator, 3840);
     assert_eq!(*config.node.passcode.expose(), 13_572_468);
+    assert_eq!(
+        config.node.endpoints,
+        crate::capacity::EndpointCapacity::empty()
+    );
     assert_eq!(config.network.port, 5540);
     assert!(config.network.ipv4 && config.network.ipv6);
     assert_eq!(config.log.level, crate::LogLevel::Info);
@@ -356,6 +385,7 @@ mod mqtt {
 
     use super::{MINIMAL, at, environment, errors, errors_with, loaded, single_error, warnings};
     use crate::adapters::AdapterConfig;
+    use crate::capacity::EndpointCapacity;
     use crate::load::{Build, DeviceMapping};
 
     /// The two-device configuration of the contract: a dimmable light and a temperature sensor.
@@ -528,6 +558,81 @@ items.temperature.factor = 100
         assert_eq!(strip.parts.len(), 2);
         assert_eq!(strip.parts[1].label.as_deref(), Some("Right"));
         assert_eq!(loaded.config.mqtt_devices("home")[0].parts.len(), 2);
+    }
+
+    /// A single device and a composed one with two parts: endpoint 0, the aggregator, one
+    /// endpoint for the lamp, and the strip's parent with its two sockets.
+    fn lamp_and_strip(node_keys: &str) -> String {
+        format!(
+            "{MINIMAL}{node_keys}[bridge]\n[adapters.home]\nkind = \"mqtt\"\nurl = \"mqtt://b\"\n\n\
+             [devices.lamp]\nkind = \"on-off-light\"\nadapter = \"home\"\n\
+             mapping = {{ source = \"x/lamp\" }}\n\n\
+             [devices.strip]\nadapter = \"home\"\n\
+             parts = [{{ kind = \"on-off-plug-in-unit\" }}, {{ kind = \"on-off-plug-in-unit\" }}]\n\
+             mapping = {{ source = \"x/strip\", parts = [{{ prefix = \"left\" }}, {{ prefix = \"right\" }}] }}\n"
+        )
+    }
+
+    #[test]
+    fn endpoint_capacity_counts_devices_and_parts() {
+        let capacity = loaded(&lamp_and_strip("")).config.node.endpoints;
+        assert_eq!(
+            capacity,
+            EndpointCapacity {
+                needed: 6,
+                limit: 22,
+                configured: false
+            }
+        );
+        assert_eq!(capacity.headroom(), 16);
+        assert_eq!(capacity.bridged(), 20);
+    }
+
+    #[test]
+    fn endpoint_capacity_grows_by_a_quarter_for_many_devices() {
+        use std::fmt::Write as _;
+
+        let mut text =
+            format!("{MINIMAL}[bridge]\n[adapters.home]\nkind = \"mqtt\"\nurl = \"mqtt://b\"\n");
+        for index in 0..250 {
+            let _ = write!(
+                text,
+                "\n[devices.d{index}]\nkind = \"on-off-light\"\nadapter = \"home\"\n\
+                 mapping = {{ source = \"x/d{index}\" }}\n"
+            );
+        }
+        let capacity = loaded(&text).config.node.endpoints;
+        assert_eq!((capacity.needed, capacity.limit), (252, 315));
+    }
+
+    #[test]
+    fn max_endpoints_at_or_above_the_need_is_the_limit() {
+        let exact = loaded(&lamp_and_strip("max_endpoints = 6\n"));
+        assert_eq!(
+            exact.config.node.endpoints,
+            EndpointCapacity {
+                needed: 6,
+                limit: 6,
+                configured: true
+            }
+        );
+        assert!(warnings(&exact).is_empty());
+        let roomy = loaded(&lamp_and_strip("max_endpoints = 500\n"))
+            .config
+            .node
+            .endpoints;
+        assert_eq!((roomy.limit, roomy.headroom()), (500, 494));
+    }
+
+    #[test]
+    fn max_endpoints_below_the_need_is_refused_with_need_and_limit() {
+        let error = single_error(&lamp_and_strip("max_endpoints = 5\n"));
+        assert_eq!(
+            error.to_string(),
+            "config.toml:4:17: error: the configuration needs 6 endpoints (endpoint 0, the \
+             aggregator and 4 for the devices and their parts), but `node.max_endpoints` is 5; \
+             raise it to at least 6, or remove it so that the limit follows the configured devices"
+        );
     }
 
     #[test]

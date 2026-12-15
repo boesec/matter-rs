@@ -12,6 +12,7 @@ use toml::Spanned;
 use toml::de::{DeTable, DeValue};
 
 use crate::adapters::{AdapterConfig, AdapterKind, adapter_kinds};
+use crate::capacity::{EndpointCapacity, endpoints_needed};
 use crate::diagnostic::{Collector, Report};
 use crate::environment::Environment;
 use crate::error::Error;
@@ -150,6 +151,9 @@ pub struct NodeConfig {
     pub passcode: Secret<u32>,
     /// Discriminator.
     pub discriminator: u16,
+    /// The endpoints the configured devices need and the limit the node runs with:
+    /// `max_endpoints` when it is set, otherwise derived from the need.
+    pub endpoints: EndpointCapacity,
 }
 
 /// The effective state directory.
@@ -265,6 +269,7 @@ pub(crate) fn load_with_build(
                 state: Some(state),
                 adapters: Some(adapters),
                 management: Some(management),
+                endpoints: Some(endpoints),
                 #[cfg(feature = "role-bridge")]
                     devices: Some(devices),
             },
@@ -272,6 +277,7 @@ pub(crate) fn load_with_build(
             config: build_config(
                 file,
                 passcode,
+                endpoints,
                 state,
                 adapters,
                 management,
@@ -462,6 +468,8 @@ struct Resolved {
     adapters: Option<BTreeMap<String, AdapterConfig>>,
     /// The management API; the inner `None` when the file has no `[management]` section.
     management: Option<Option<ManagementConfig>>,
+    /// The endpoint capacity; `None` when the devices need more endpoints than the limit.
+    endpoints: Option<EndpointCapacity>,
     #[cfg(feature = "role-bridge")]
     devices: Option<BTreeMap<String, DeviceConfig>>,
 }
@@ -527,8 +535,50 @@ fn check_rules(
         } else {
             Some(None)
         },
+        endpoints: file.and_then(|file| check_endpoint_capacity(file, document, out)),
         #[cfg(feature = "role-bridge")]
         devices: file.and_then(|file| devices::resolve_devices(file, document, out)),
+    }
+}
+
+/// How many endpoints a device of the file takes.
+#[cfg(feature = "role-bridge")]
+fn device_endpoints(device: &crate::model::DeviceSection) -> usize {
+    // A device with `kind` has no parts and is a single device.
+    matter_rs_bridge::endpoint_count(device.parts.len())
+}
+
+/// Without the bridge role the `[devices]` section is refused as a whole; the count only keeps
+/// the capacity defined.
+#[cfg(not(feature = "role-bridge"))]
+fn device_endpoints(_device: &crate::model::DeviceSection) -> usize {
+    1
+}
+
+/// The endpoint capacity of the file: what its devices need against `node.max_endpoints`, or
+/// against the limit derived from the need. A file that needs more than the limit is an error
+/// that names both.
+fn check_endpoint_capacity(
+    file: &ConfigFile,
+    document: &Spanned<DeTable<'_>>,
+    out: &mut Collector<'_>,
+) -> Option<EndpointCapacity> {
+    let needed = endpoints_needed(file.devices.values().map(device_endpoints));
+    let max_endpoints = file
+        .node
+        .max_endpoints
+        .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX));
+    match EndpointCapacity::new(needed, max_endpoints) {
+        Ok(capacity) => Some(capacity),
+        Err(error) => {
+            let span = if error.configured {
+                span_at(document, &["node", "max_endpoints"])
+            } else {
+                span_at(document, &["devices"])
+            };
+            out.error(&span, error.to_string());
+            None
+        }
     }
 }
 
@@ -633,6 +683,7 @@ fn resolve_state_dir(
 fn build_config(
     file: ConfigFile,
     passcode: Secret<u32>,
+    endpoints: EndpointCapacity,
     state: StateConfig,
     adapters: BTreeMap<String, AdapterConfig>,
     management: Option<ManagementConfig>,
@@ -649,6 +700,7 @@ fn build_config(
             serial_number: node.serial_number,
             passcode,
             discriminator: node.discriminator,
+            endpoints,
         },
         network: file.network,
         state,
