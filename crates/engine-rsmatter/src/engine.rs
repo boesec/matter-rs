@@ -43,6 +43,8 @@ pub struct RsMatterEngine {
 struct Inner {
     shared: Option<Arc<Shared>>,
     thread: Option<JoinHandle<()>>,
+    /// The UDP port the last node bound and announces.
+    port: Option<u16>,
 }
 
 impl Default for RsMatterEngine {
@@ -61,6 +63,7 @@ impl RsMatterEngine {
             inner: Mutex::new(Inner {
                 shared: None,
                 thread: None,
+                port: None,
             }),
         }
     }
@@ -102,6 +105,19 @@ impl RsMatterEngine {
         matter_rs_engine::testing::block_on(future)
             .and_then(Result::ok)
             .flatten()
+    }
+
+    /// The UDP port the running node listens on and announces over DNS-SD: the configured
+    /// port, or the one the system assigned when the configuration asked for port 0. `None`
+    /// when no node runs.
+    #[must_use]
+    pub fn local_port(&self) -> Option<u16> {
+        let inner = self.lock();
+        inner
+            .shared
+            .as_ref()
+            .filter(|shared| shared.is_running())
+            .and(inner.port)
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -182,10 +198,12 @@ impl Engine for RsMatterEngine {
                     })?;
                 inner.shared = Some(Arc::clone(&shared));
                 inner.thread = Some(thread);
+                inner.port = None;
                 (shared, started_future)
             };
             match started.await {
-                Some(Ok(())) => {
+                Some(Ok(port)) => {
+                    self.lock().port = Some(port);
                     let running: Box<dyn Running> = Box::new(RunningNode {
                         shared,
                         capabilities: self.capabilities(),
@@ -335,7 +353,15 @@ impl Running for RunningNode {
 
 #[cfg(test)]
 mod tests {
+    use std::net::{Ipv4Addr, UdpSocket};
+    use std::sync::Arc;
     use std::time::Duration;
+
+    use matter_rs_engine::testing::block_on;
+    use matter_rs_engine::{
+        Attestation, EndpointId, Engine, MemoryStorage, NetworkConfig, NodeIdentity, NodeRole,
+        ProductId, Secret, VendorId,
+    };
 
     use super::{DEFAULT_ENDPOINT_CAPACITY, DEFAULT_RESPONSE_TIMEOUT, RsMatterEngine};
 
@@ -354,6 +380,60 @@ mod tests {
             .with_response_timeout(Duration::from_millis(10));
         assert_eq!(engine.capabilities().max_endpoints, Some(3));
         assert_eq!(engine.response_timeout, Duration::from_millis(10));
+    }
+
+    /// With port 0 the node binds a port the system assigns, announces that port (the start
+    /// fails when an announced service names another one) and reports it; the port is free
+    /// again once the node stopped.
+    #[test]
+    fn port_zero_binds_announces_and_reports_the_assigned_port() {
+        let engine = RsMatterEngine::new();
+        assert_eq!(engine.local_port(), None, "no node runs yet");
+        let network = NetworkConfig {
+            interface: std::env::var("MATTER_RS_TEST_INTERFACE")
+                .ok()
+                .filter(|name| !name.is_empty()),
+            ipv4: true,
+            ipv6: false,
+            port: 0,
+        };
+        let identity = NodeIdentity {
+            vendor_id: VendorId::new(0xFFF1),
+            product_id: ProductId::new(0x8001),
+            vendor_name: "matter-rs".into(),
+            product_name: "Port test".into(),
+            node_label: "Port test".into(),
+            serial_number: None,
+            software_version: 1,
+            software_version_string: "0.0.0".into(),
+            unique_id: "port-zero-test".into(),
+            passcode: Secret::new(20_202_021),
+            discriminator: 3841,
+        };
+        let node = block_on(Engine::start(
+            &engine,
+            identity,
+            network,
+            Attestation::Test,
+            NodeRole::Bridge {
+                aggregator: EndpointId::new(1),
+            },
+            Arc::new(MemoryStorage::new()),
+        ))
+        .expect("the node starts on port 0");
+
+        let port = engine
+            .local_port()
+            .expect("a running node reports its port");
+        assert_ne!(port, 0);
+        let taken = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port));
+        assert!(
+            taken.is_err(),
+            "port {port} is reported but not bound by the node"
+        );
+
+        block_on(node.stop()).expect("the node stops");
+        assert_eq!(engine.local_port(), None, "a stopped node has no port");
     }
 
     #[test]
