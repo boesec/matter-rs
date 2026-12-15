@@ -6,8 +6,10 @@ all-features = true
 
 [advisories]
 # Every advisory (vulnerability, unmaintained, unsound, yanked) fails the check unless it is
-# listed in `ignore` with a reason.
+# listed in `ignore` with a reason. `unmaintained = "all"` extends the unmaintained check from
+# direct dependencies to the whole dependency graph.
 version = 2
+unmaintained = "all"
 yanked = "deny"
 ignore = [
     # `paste` is unmaintained (its author archived it). It is a proc-macro used at compile time
