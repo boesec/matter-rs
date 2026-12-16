@@ -208,18 +208,20 @@ def test_engine_removed_endpoint_is_unsupported(
     )
     try:
         session.start()
-        assert engine_chiptool.read_on_off(node, REMOVED_LIGHT) is False
+        assert session.read_on_off(node, REMOVED_LIGHT) is False
         since = session.subscribe_on_off(node, REMOVED_LIGHT)
         dut.remove(REMOVED_LIGHT)
 
-        failure = engine_chiptool.read_failure("onoff", "on-off", node, REMOVED_LIGHT)
-        assert UNSUPPORTED_ENDPOINT in failure, failure
-        assert REMOVED_LIGHT not in engine_chiptool.read_parts_list(node, AGGREGATOR)
         # The subscription learns about the removal: the next report carries the status, or
-        # the subscription ends; either shows in the session's output.
+        # the subscription ends; either shows in the session's output. Every read goes through
+        # this session: a one-shot chip-tool command leaves a dead session of the same node id
+        # behind, and the node would send the report there and stall the subscription.
         session.wait_for(
             rf"{UNSUPPORTED_ENDPOINT}|Subscription (?:terminated|ended|closed)|OnError|Error: ", REPORT_TIMEOUT, since
         )
+        failure = session.read_failure("onoff", "on-off", node, REMOVED_LIGHT)
+        assert UNSUPPORTED_ENDPOINT in failure, failure
+        assert REMOVED_LIGHT not in session.read_parts_list(node, AGGREGATOR)
     finally:
         session.close()
         if REMOVED_LIGHT in engine_chiptool.read_parts_list(node, AGGREGATOR):
