@@ -117,6 +117,7 @@ pub(crate) fn run(path: &Path) -> ExitCode {
     );
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_thread_count(std::thread::available_parallelism()))
         .enable_all()
         .thread_name("matter-rs")
         .build()
@@ -143,6 +144,16 @@ pub(crate) fn run(path: &Path) -> ExitCode {
 }
 
 /// An error before the log is installed: standard error only.
+/// The most tokio workers the service starts. The work is I/O bound and every worker costs heap,
+/// resident memory and a malloc arena of its own, so more than a few only waste memory.
+const MAX_WORKER_THREADS: usize = 4;
+
+/// Worker threads for the runtime: the available parallelism, capped, at least one. When the
+/// parallelism cannot be determined a single worker is used, the cheapest safe choice.
+fn worker_thread_count(parallelism: std::io::Result<std::num::NonZeroUsize>) -> usize {
+    parallelism.map_or(1, |cpus| cpus.get().min(MAX_WORKER_THREADS))
+}
+
 fn fail_early(message: &str) -> ExitCode {
     eprintln!("error: {message}");
     ExitCode::from(EXIT_FAILURE)
@@ -625,6 +636,20 @@ async fn pump_events(supervisor: Supervisor) -> StopReason {
 
 #[cfg(test)]
 mod tests {
+    use super::worker_thread_count;
+    use std::num::NonZeroUsize;
+
+    #[test]
+    fn worker_thread_count_is_capped_and_never_zero() {
+        let cpus = |n| Ok(NonZeroUsize::new(n).expect("non-zero"));
+        assert_eq!(worker_thread_count(cpus(1)), 1);
+        assert_eq!(worker_thread_count(cpus(2)), 2);
+        assert_eq!(worker_thread_count(cpus(4)), 4);
+        assert_eq!(worker_thread_count(cpus(24)), 4);
+        let failed = Err(std::io::Error::other("unknown"));
+        assert_eq!(worker_thread_count(failed), 1);
+    }
+
     use matter_rs_config::{ConfigSource, SystemEnvironment, load_source};
     use matter_rs_engine::{Engine, MemoryStorage, Storage};
 
