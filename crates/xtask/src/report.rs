@@ -136,6 +136,18 @@ pub(crate) fn compare(footprint: &Footprint, measurements: &[Measurement]) -> Ve
             ));
         }
     }
+    for (subject, budget, _) in footprint.scale_subjects() {
+        for metric in [Metric::Rss, Metric::HeapPeak] {
+            if let Some(value) = budget.get(metric) {
+                budgeted.push((
+                    subject.clone(),
+                    footprint.host_target.clone(),
+                    metric,
+                    value,
+                ));
+            }
+        }
+    }
     for (subject, target, metric, budget) in budgeted {
         let measured = rows
             .iter()
@@ -293,6 +305,21 @@ mod tests {
                     Verdict::MeasureOnly
                 ),
                 ("onoff_node", host, Metric::HeapPeak, Verdict::Within),
+                ("onoff_node-scale", host, Metric::Rss, Verdict::Within),
+                (
+                    "onoff_node-scale",
+                    host,
+                    Metric::RssHighWater,
+                    Verdict::MeasureOnly
+                ),
+                ("onoff_node-scale", host, Metric::HeapPeak, Verdict::Within),
+                ("full-bridge-scale", host, Metric::Rss, Verdict::Within),
+                (
+                    "full-bridge-scale",
+                    host,
+                    Metric::RssHighWater,
+                    Verdict::MeasureOnly
+                ),
                 ("minimal-bridge", arm64, Metric::BinarySize, Verdict::Within),
                 ("full-bridge", arm64, Metric::BinarySize, Verdict::Within),
                 ("minimal-bridge", arm32, Metric::BinarySize, Verdict::Within),
@@ -313,6 +340,43 @@ mod tests {
         assert!(!any_exceeded(&compare(&footprint, &measurements)));
         measurements[1].value = 5_000_001;
         assert!(any_exceeded(&compare(&footprint, &measurements)));
+
+        // The scale case fails the run like any other subject.
+        measurements[1].value = 5_000_000;
+        let scale_rss = measurements
+            .iter()
+            .position(|m| m.subject == "full-bridge-scale" && m.metric == Metric::Rss)
+            .expect("the service's scale row");
+        measurements[scale_rss].value = 14_000_001;
+        let rows = compare(&footprint, &measurements);
+        let exceeded: Vec<&str> = rows
+            .iter()
+            .filter(|row| row.verdict == Verdict::Exceeded)
+            .map(|row| row.subject.as_str())
+            .collect();
+        assert_eq!(exceeded, ["full-bridge-scale"]);
+
+        // A scale budget without a measurement is listed as not measured.
+        let without: Vec<_> = report
+            .measurements
+            .iter()
+            .filter(|m| m.subject != "onoff_node-scale")
+            .cloned()
+            .collect();
+        let rows = compare(&footprint, &without);
+        let missing: Vec<(&str, Metric)> = rows
+            .iter()
+            .filter(|row| row.verdict == Verdict::NotMeasured)
+            .map(|row| (row.subject.as_str(), row.metric))
+            .collect();
+        assert_eq!(
+            missing,
+            [
+                ("full-bridge", Metric::BinarySize),
+                ("onoff_node-scale", Metric::Rss),
+                ("onoff_node-scale", Metric::HeapPeak),
+            ]
+        );
     }
 
     #[test]
@@ -322,6 +386,7 @@ mod tests {
             profile.budget.clear();
         }
         footprint.example.budget = crate::config::Budget::default();
+        footprint.scale = None;
         let rows = compare(&footprint, &report.measurements);
         assert!(rows.iter().all(|row| row.verdict == Verdict::MeasureOnly));
         assert!(!any_exceeded(&rows));
@@ -355,6 +420,14 @@ mod tests {
                 verdict: Verdict::MeasureOnly,
             },
             Row {
+                subject: String::from("full-bridge-scale"),
+                target: String::from("x86_64-unknown-linux-gnu"),
+                metric: Metric::Rss,
+                value: Some(12_582_912),
+                budget: Some(13_656_064),
+                verdict: Verdict::Within,
+            },
+            Row {
                 subject: String::from("full-bridge"),
                 target: String::from("armv7-unknown-linux-musleabihf"),
                 metric: Metric::BinarySize,
@@ -363,17 +436,24 @@ mod tests {
                 verdict: Verdict::NotMeasured,
             },
         ];
-        let notes = vec![(String::from("onoff_node"), String::from("20 devices"))];
+        let notes = vec![
+            (String::from("onoff_node"), String::from("20 devices")),
+            (
+                String::from("full-bridge-scale"),
+                String::from("250 devices, 350 endpoints, no broker"),
+            ),
+        ];
         let expected = "\
 ## Footprint
 
-**Failed**: 1 within budget, 1 exceeded, 1 measured only, 1 not measured.
+**Failed**: 2 within budget, 1 exceeded, 1 measured only, 1 not measured.
 
 | Subject | Target | Measurement | Value | Budget | Result |
 |---|---|---|---|---|---|
 | minimal-bridge | x86_64-unknown-linux-gnu | stripped binary | 3.00 MiB (3_145_728) | 4.00 MiB (4_194_304) | ok (75 %) |
 | onoff_node | x86_64-unknown-linux-gnu | RSS (20 devices) | 17.00 MiB (17_825_792) | 16.00 MiB (16_777_216) | **exceeded** (106 %) |
 | onoff_node | x86_64-unknown-linux-gnu | peak RSS (VmHWM) (20 devices) | 17.17 MiB (18_000_000) | – | measured only |
+| full-bridge-scale | x86_64-unknown-linux-gnu | RSS (250 devices, 350 endpoints, no broker) | 12.00 MiB (12_582_912) | 13.02 MiB (13_656_064) | ok (92 %) |
 | full-bridge | armv7-unknown-linux-musleabihf | stripped binary | – | 5.72 MiB (6_000_000) | not measured |
 ";
         assert_eq!(render_markdown(&rows, &notes), expected);

@@ -10,6 +10,11 @@
     { "subject": "onoff_node", "target": "x86_64-unknown-linux-gnu", "metric": "rss", "value": 14000000 },
     { "subject": "onoff_node", "target": "x86_64-unknown-linux-gnu", "metric": "rss_high_water", "value": 14500000 },
     { "subject": "onoff_node", "target": "x86_64-unknown-linux-gnu", "metric": "heap_peak", "value": 1500000 },
+    { "subject": "onoff_node-scale", "target": "x86_64-unknown-linux-gnu", "metric": "rss", "value": 6000000 },
+    { "subject": "onoff_node-scale", "target": "x86_64-unknown-linux-gnu", "metric": "rss_high_water", "value": 6500000 },
+    { "subject": "onoff_node-scale", "target": "x86_64-unknown-linux-gnu", "metric": "heap_peak", "value": 1000000 },
+    { "subject": "full-bridge-scale", "target": "x86_64-unknown-linux-gnu", "metric": "rss", "value": 12000000 },
+    { "subject": "full-bridge-scale", "target": "x86_64-unknown-linux-gnu", "metric": "rss_high_water", "value": 12500000 },
     { "subject": "minimal-bridge", "target": "aarch64-unknown-linux-musl", "metric": "binary_size", "value": 3200000 },
     { "subject": "full-bridge", "target": "aarch64-unknown-linux-musl", "metric": "binary_size", "value": 4100000 },
     { "subject": "minimal-bridge", "target": "armv7-unknown-linux-musleabihf", "metric": "binary_size", "value": 2900000 }
