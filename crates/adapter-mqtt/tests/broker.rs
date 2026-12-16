@@ -539,9 +539,10 @@ async fn logs_never_contain_the_password() {
 
     // A second instance with the credentials in the URL and a broker that is not there, so the
     // failure path logs too.
+    let closed = support::ClosedPort::new();
     let mut failing: matter_rs_adapter_mqtt::Config = toml::from_str(&format!(
         "url = \"mqtt://other:url-secret-9@127.0.0.1:{}\"\nreconnect = {{ initial = 0.05, max = 0.1 }}\n",
-        support::free_port()
+        closed.port
     ))
     .unwrap();
     failing.name = String::from("second");
@@ -660,4 +661,22 @@ async fn all_devices_refused_fails_the_adapter() {
         "{health}"
     );
     harness.shutdown().await;
+}
+
+/// The harness never hands out a broker whose port another broker holds: tests running in
+/// parallel would share a broker and see each other's retained topics and client ids.
+#[test]
+fn the_harness_refuses_a_broker_that_lost_its_port() {
+    let taken = start_broker();
+    let deadline = std::time::Instant::now() + support::WAIT;
+    assert_eq!(support::try_start_broker(taken, 20_480, deadline), None);
+    assert_ne!(start_broker(), taken);
+}
+
+/// A closed port refuses connections for as long as the test holds it.
+#[test]
+fn a_closed_port_refuses_connections() {
+    let closed = support::ClosedPort::new();
+    let refused = std::net::TcpStream::connect(("127.0.0.1", closed.port));
+    assert!(refused.is_err(), "{refused:?}");
 }
