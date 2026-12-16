@@ -27,7 +27,7 @@ use crate::ids::{
 };
 use crate::model::{Attribute, DeviceEvent, DeviceKey, DeviceSpec, InitialValues, PartIndex};
 use crate::numbering::{AGGREGATOR, MAP_KEY, NEXT_KEY, Numbering, Slot};
-use crate::plan::{EndpointPlan, Numbers, PlannedEndpoint, canonical, plan_device};
+use crate::plan::{DevicePlan, EndpointPlan, Numbers, PlannedEndpoint, canonical, plan_device};
 use crate::semantics::{CommandOutcome, WriteOutcome, translate_command, translate_write};
 use crate::sync::Lock;
 use crate::timer::Timer;
@@ -322,23 +322,24 @@ impl Bridge {
             let (cluster, id) = attribute.path();
             persisted.get(&(slot, cluster, id)).cloned()
         };
-        let endpoints = plan_device(&spec, &initial, &numbers, &lookup)?;
+        let DevicePlan {
+            endpoints,
+            descriptions,
+        } = plan_device(&spec, &initial, &numbers, &lookup)?;
         let (start_up_changes, start_up_commands) = start_up(&key, &endpoints);
 
-        let mut added = Vec::new();
-        for endpoint in &endpoints {
-            if let Err(error) = inner
-                .node
-                .add_endpoint(endpoint.plan.description.clone())
-                .await
-            {
+        // The engine gets each description for good; the bridge keeps no copy of it.
+        let mut added = Vec::with_capacity(descriptions.len());
+        for description in descriptions {
+            let id = description.id;
+            if let Err(error) = inner.node.add_endpoint(description).await {
                 // Roll back: removing a parent removes its children; remove whatever is left.
                 for id in added.iter().rev() {
                     let _ = inner.node.remove_endpoint(*id).await;
                 }
                 return Err(error.into());
             }
-            added.push(endpoint.plan.endpoint);
+            added.push(id);
         }
         if !start_up_changes.is_empty() {
             inner.node.set_attributes(start_up_changes.clone()).await?;
@@ -1187,8 +1188,9 @@ impl DeviceHandle {
         })
     }
 
-    /// The endpoints of the device as the bridge describes them to the engine, the parent of
-    /// a composed device first.
+    /// The endpoints of the device, the parent of a composed device first: their numbers, the
+    /// parts they serve and their semantic tags. The descriptions themselves are with the
+    /// engine.
     ///
     /// # Errors
     ///

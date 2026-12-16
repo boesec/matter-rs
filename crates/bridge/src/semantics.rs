@@ -854,6 +854,7 @@ mod tests {
             &|_, _| None,
         )
         .unwrap()
+        .endpoints
         .remove(0)
     }
 
@@ -1704,6 +1705,7 @@ mod tests {
             &|_, _| None,
         )
         .unwrap()
+        .endpoints
         .remove(0);
         assert_eq!(
             translate_command(&ep, vendor, CommandId::new(1), &Value::Null),

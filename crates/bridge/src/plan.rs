@@ -39,11 +39,9 @@ pub struct EndpointPlan {
     pub part: Option<PartIndex>,
     /// The device kind of the part; `None` for the parent endpoint.
     pub kind: Option<DeviceKind>,
-    /// The semantic tags of the endpoint's Descriptor `TagList`; the description carries them
-    /// to the engine, which serves them.
+    /// The semantic tags of the endpoint's Descriptor `TagList`; the description the engine
+    /// receives carries them, and the engine serves them.
     pub tags: Vec<SemanticTag>,
-    /// The description the engine receives.
-    pub description: EndpointDescription,
 }
 
 /// An endpoint with the specifications the bridge keeps for it.
@@ -87,6 +85,16 @@ pub(crate) struct Numbers {
 /// A source of persisted attribute values: the slot part, the attribute, the value if any.
 pub(crate) type Persisted<'a> = &'a dyn Fn(u16, Attribute) -> Option<Value>;
 
+/// The endpoints of a device as [`plan_device`] plans them.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DevicePlan {
+    /// What the bridge keeps for each endpoint, the parent of a composed device first.
+    pub endpoints: Vec<PlannedEndpoint>,
+    /// The description the engine receives for each endpoint, in the same order. The bridge
+    /// hands them over and keeps no copy: the engine is the one place that holds them.
+    pub descriptions: Vec<EndpointDescription>,
+}
+
 /// Plans the endpoints of a device.
 ///
 /// # Errors
@@ -100,7 +108,7 @@ pub(crate) fn plan_device(
     initial: &InitialValues,
     numbers: &Numbers,
     persisted: Persisted<'_>,
-) -> Result<Vec<PlannedEndpoint>, Error> {
+) -> Result<DevicePlan, Error> {
     validate_spec(spec)?;
     debug_assert_eq!(numbers.parts.len(), spec.parts.len());
     for (part, attribute, _) in initial.iter() {
@@ -126,12 +134,17 @@ pub(crate) fn plan_device(
         }
     }
 
-    let mut endpoints = Vec::with_capacity(spec.parts.len() + 1);
+    // Exactly one endpoint per part, and the parent of a composed device.
+    let count = spec.parts.len() + usize::from(numbers.parent.is_some());
+    let mut plan = DevicePlan {
+        endpoints: Vec::with_capacity(count),
+        descriptions: Vec::with_capacity(count),
+    };
     let composed = spec.is_composed();
     if let Some(parent) = numbers.parent {
         let clusters = alloc::vec![bdbi_cluster(spec, initial)];
         let values = resolve_values(spec, None, Slot::PARENT, &clusters, initial, persisted)?;
-        endpoints.push(assemble(
+        plan.push(assemble(
             parent,
             None,
             None,
@@ -148,11 +161,12 @@ pub(crate) fn plan_device(
         let part_index = PartIndex::try_from(index).unwrap_or(PartIndex::MAX);
         let mut clusters = part.kind.clusters();
         clusters.extend(extra_cluster_specs(part));
-        let mut device_types = alloc::vec![part.kind.device_type()];
-        if !composed {
+        let device_types = if composed {
+            alloc::vec![part.kind.device_type()]
+        } else {
             clusters.push(bdbi_cluster(spec, initial));
-            device_types.push(bridged_node());
-        }
+            alloc::vec![part.kind.device_type(), bridged_node()]
+        };
         let values = resolve_values(
             spec,
             Some(part_index),
@@ -166,7 +180,7 @@ pub(crate) fn plan_device(
         } else {
             Vec::new()
         };
-        endpoints.push(assemble(
+        plan.push(assemble(
             numbers.parts[index],
             Some(part_index),
             Some(part.kind),
@@ -178,7 +192,14 @@ pub(crate) fn plan_device(
             values,
         ));
     }
-    Ok(endpoints)
+    Ok(plan)
+}
+
+impl DevicePlan {
+    fn push(&mut self, (endpoint, description): (PlannedEndpoint, EndpointDescription)) {
+        self.endpoints.push(endpoint);
+        self.descriptions.push(description);
+    }
 }
 
 fn validate_spec(spec: &DeviceSpec) -> Result<(), Error> {
@@ -433,7 +454,7 @@ fn assemble(
     tags: Vec<SemanticTag>,
     clusters: Vec<ClusterSpec>,
     values: BTreeMap<(ClusterId, AttributeId), Value>,
-) -> PlannedEndpoint {
+) -> (PlannedEndpoint, EndpointDescription) {
     let description = EndpointDescription {
         id: endpoint,
         device_types,
@@ -460,18 +481,18 @@ fn assemble(
             .collect(),
         tags: tags.iter().map(engine_tag).collect(),
     };
-    PlannedEndpoint {
+    let planned = PlannedEndpoint {
         plan: EndpointPlan {
             endpoint,
             part,
             kind,
             tags,
-            description,
         },
         slot_part,
         clusters,
         values,
-    }
+    };
+    (planned, description)
 }
 
 #[cfg(test)]
@@ -481,7 +502,7 @@ mod tests {
 
     use matter_rs_engine::{AttributeId, ClusterDescription, ClusterId, EndpointId, Value};
 
-    use super::{Numbers, PlannedEndpoint, plan_device, unique_id};
+    use super::{DevicePlan, Numbers, plan_device, unique_id};
     use crate::error::Error;
     use crate::ids::{bridged_device_basic_information as bdbi, color_control, device_type};
     use crate::kinds::DeviceKind;
@@ -495,7 +516,7 @@ mod tests {
         None
     }
 
-    fn single(kind: DeviceKind, initial: InitialValues) -> Result<Vec<PlannedEndpoint>, Error> {
+    fn single(kind: DeviceKind, initial: InitialValues) -> Result<DevicePlan, Error> {
         plan_device(
             &DeviceSpec::single(key("dev"), "Device", kind),
             &initial,
@@ -509,20 +530,23 @@ mod tests {
 
     #[test]
     fn single_part_device_is_one_endpoint_with_bridged_node() {
-        let endpoints = single(
+        let plan = single(
             DeviceKind::OnOffLight,
             InitialValues::new().value(Attribute::OnOff, true),
         )
         .unwrap();
-        assert_eq!(endpoints.len(), 1);
-        let light = &endpoints[0];
+        assert_eq!(plan.endpoints.len(), 1);
+        assert_eq!(plan.descriptions.len(), 1);
+        let light = &plan.endpoints[0];
+        let description = &plan.descriptions[0];
+        assert_eq!(description.id, light.plan.endpoint);
         assert_eq!(light.plan.endpoint, EndpointId::new(2));
         assert_eq!(light.plan.part, Some(0));
         assert_eq!(light.plan.kind, Some(DeviceKind::OnOffLight));
         assert!(light.plan.tags.is_empty());
-        assert_eq!(light.plan.description.parent, None);
+        assert_eq!(description.parent, None);
         assert_eq!(
-            light.plan.description.device_types,
+            description.device_types,
             vec![
                 DeviceKind::OnOffLight.device_type(),
                 matter_rs_engine::DeviceType {
@@ -545,7 +569,6 @@ mod tests {
             Some(&Value::Bool(true))
         );
         // Every listed attribute has a value and every value is listed.
-        let description = &light.plan.description;
         for cluster in &description.clusters {
             for attribute in &cluster.attributes {
                 assert!(
@@ -637,7 +660,8 @@ mod tests {
             DeviceKind::OnOffLight,
             InitialValues::new().value(Attribute::Raw(cluster, attribute), true),
         )
-        .unwrap();
+        .unwrap()
+        .endpoints;
         assert_eq!(
             endpoints[0].values.get(&(cluster, attribute)),
             Some(&Value::Bool(true))
@@ -668,7 +692,8 @@ mod tests {
             },
             &persisted,
         )
-        .unwrap();
+        .unwrap()
+        .endpoints;
         let values = &endpoints[0].values;
         assert_eq!(values.get(&Attribute::OnLevel.path()), Some(&Value::U8(77)));
         assert_eq!(
@@ -693,7 +718,8 @@ mod tests {
                 .value(Attribute::ColorTempPhysicalMinMireds, Value::U16(153))
                 .value(Attribute::ColorTempPhysicalMaxMireds, Value::U16(500)),
         )
-        .unwrap();
+        .unwrap()
+        .endpoints;
         assert_eq!(
             endpoints[0].values.get(&(
                 color_control::CLUSTER,
@@ -726,7 +752,10 @@ mod tests {
 
     #[test]
     fn composed_device_has_a_parent_and_one_child_per_part() {
-        let endpoints = plan_device(
+        let DevicePlan {
+            endpoints,
+            descriptions,
+        } = plan_device(
             &composed(),
             &composed_initial(),
             &Numbers {
@@ -746,29 +775,36 @@ mod tests {
         assert_eq!(parent.plan.endpoint, EndpointId::new(5));
         assert_eq!(parent.plan.part, None);
         assert_eq!(parent.plan.kind, None);
-        assert_eq!(parent.plan.description.parent, None);
-        assert_eq!(parent.plan.description.device_types.len(), 1);
+        assert_eq!(descriptions.len(), 5);
+        assert_eq!(descriptions[0].id, EndpointId::new(5));
+        assert_eq!(descriptions[0].parent, None);
+        assert_eq!(descriptions[0].device_types.len(), 1);
         assert_eq!(
-            parent.plan.description.device_types[0].id,
+            descriptions[0].device_types[0].id,
             device_type::BRIDGED_NODE.0
         );
-        assert_eq!(parent.plan.description.clusters.len(), 1);
-        assert_eq!(parent.plan.description.clusters[0].id, bdbi::CLUSTER);
+        assert_eq!(descriptions[0].clusters.len(), 1);
+        assert_eq!(descriptions[0].clusters[0].id, bdbi::CLUSTER);
         for (i, child) in endpoints[1..].iter().enumerate() {
+            let description = &descriptions[i + 1];
+            assert_eq!(description.id, child.plan.endpoint);
             assert_eq!(
                 child.plan.endpoint,
                 EndpointId::new(6 + u16::try_from(i).unwrap())
             );
             assert_eq!(child.plan.part, Some(u16::try_from(i).unwrap()));
-            assert_eq!(child.plan.description.parent, Some(EndpointId::new(5)));
-            assert_eq!(child.plan.description.device_types.len(), 1);
+            assert_eq!(description.parent, Some(EndpointId::new(5)));
+            assert_eq!(description.device_types.len(), 1);
             assert!(child.cluster(bdbi::CLUSTER).is_none());
         }
     }
 
     #[test]
     fn same_kind_siblings_and_labelled_parts_get_number_tags() {
-        let endpoints = plan_device(
+        let DevicePlan {
+            endpoints,
+            descriptions,
+        } = plan_device(
             &composed(),
             &composed_initial(),
             &Numbers {
@@ -793,16 +829,16 @@ mod tests {
         // Explicit tags are taken as given.
         assert_eq!(endpoints[4].plan.tags, vec![SemanticTag::standard(0x08, 1)]);
         // The description the engine receives carries the same tags.
-        for endpoint in &endpoints {
+        for (endpoint, description) in endpoints.iter().zip(&descriptions) {
             let expected: Vec<matter_rs_engine::SemanticTag> =
                 endpoint.plan.tags.iter().map(super::engine_tag).collect();
-            assert_eq!(endpoint.plan.description.tags, expected);
+            assert_eq!(description.tags, expected);
         }
         assert_eq!(
-            endpoints[2].plan.description.tags,
+            descriptions[2].tags,
             vec![matter_rs_engine::SemanticTag::standard(0x07, 2).with_label("Lamp")]
         );
-        assert!(endpoints[0].plan.description.tags.is_empty());
+        assert!(descriptions[0].tags.is_empty());
     }
 
     #[test]
@@ -882,7 +918,8 @@ mod tests {
             &numbers,
             &none,
         )
-        .unwrap();
+        .unwrap()
+        .endpoints;
         assert_eq!(
             endpoints[0].values.get(&(vendor, AttributeId::new(0))),
             Some(&Value::U32(9))
@@ -902,5 +939,47 @@ mod tests {
         let long = unique_id(&key(&"k".repeat(40)));
         assert_eq!(long.len(), 16);
         assert_ne!(long, spaced);
+    }
+
+    #[test]
+    fn a_plan_allocates_exactly_what_it_holds() {
+        let plan = single(
+            DeviceKind::OnOffLight,
+            InitialValues::new().value(Attribute::OnOff, true),
+        )
+        .unwrap();
+        assert_eq!(plan.endpoints.capacity(), 1);
+        assert_eq!(plan.descriptions.capacity(), 1);
+        let description = &plan.descriptions[0];
+        assert_eq!(description.device_types.capacity(), 2);
+        assert_eq!(description.clusters.capacity(), description.clusters.len());
+        assert_eq!(
+            description.initial_values.capacity(),
+            description.initial_values.len()
+        );
+
+        let plan = plan_device(
+            &composed(),
+            &composed_initial(),
+            &Numbers {
+                parent: Some(EndpointId::new(5)),
+                parts: vec![
+                    EndpointId::new(6),
+                    EndpointId::new(7),
+                    EndpointId::new(8),
+                    EndpointId::new(9),
+                ],
+            },
+            &none,
+        )
+        .unwrap();
+        assert_eq!(plan.endpoints.capacity(), 5);
+        assert_eq!(plan.descriptions.capacity(), 5);
+        for description in &plan.descriptions {
+            assert_eq!(
+                description.device_types.capacity(),
+                description.device_types.len()
+            );
+        }
     }
 }
