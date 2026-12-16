@@ -496,7 +496,7 @@ pub fn set_attributes_is_atomic(eut: &dyn EngineUnderTest) {
     stop(eut, &*node);
 }
 
-/// Rule: capacity is reported, not hidden. [`Engine::capabilities`] and
+/// Rule: capacity is reported, not hidden. [`Engine::capabilities`](crate::Engine::capabilities) and
 /// [`Running::capabilities`](crate::Running::capabilities) agree; an endpoint beyond
 /// `max_endpoints` is [`Error::CapacityExceeded`] and changes nothing; an enhanced window is
 /// [`Error::Unsupported`] exactly when `enhanced_window` is `false`.

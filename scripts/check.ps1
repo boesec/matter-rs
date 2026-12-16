@@ -29,6 +29,8 @@ if ($null -ne $cargo) {
 $steps = @(
     @{ Name = 'fmt';           Args = @('fmt', '--all', '--check') },
     @{ Name = 'clippy';        Args = @('clippy', '--workspace', '--all-targets', '--all-features', '--', '-D', 'warnings') },
+    # Rustdoc with warnings as errors: a broken intra-doc link or any other doc warning fails the gate.
+    @{ Name = 'doc';           Args = @('doc', '--workspace', '--no-deps', '--all-features'); RustdocFlags = '-D warnings' },
     @{ Name = 'test';          Args = @('test', '--workspace', '--all-features') },
     # The no_std tier must build without the standard library; the target comes from
     # rust-toolchain.toml and needs no linker for `cargo check`.
@@ -47,9 +49,13 @@ $failed = @()
 foreach ($step in $steps) {
     Write-Host ''
     Write-Host "==> cargo $($step.Args -join ' ')"
+    # RUSTDOCFLAGS applies to the doc step only and is removed again afterwards.
+    if ($step.ContainsKey('RustdocFlags')) { $env:RUSTDOCFLAGS = $step.RustdocFlags }
     & $cargo @($step.Args)
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "FAILED: $($step.Name) (exit code $LASTEXITCODE)"
+    $exitCode = $LASTEXITCODE
+    if ($step.ContainsKey('RustdocFlags')) { Remove-Item Env:RUSTDOCFLAGS -ErrorAction SilentlyContinue }
+    if ($exitCode -ne 0) {
+        Write-Host "FAILED: $($step.Name) (exit code $exitCode)"
         $failed += $step.Name
     }
 }
