@@ -318,6 +318,9 @@ mod bridge {
         /// A device of the same key that this adapter added in an earlier run is replaced; the
         /// bridge gives it its old endpoint numbers back.
         ///
+        /// The bridge keeps the specification. An adapter that keeps it as well passes an
+        /// `Arc<DeviceSpec>`, which the two then share; a plain `DeviceSpec` is taken as it is.
+        ///
         /// # Errors
         ///
         /// [`Error::ForeignDevice`] when another adapter owns the key; the bridge's errors,
@@ -325,9 +328,10 @@ mod bridge {
         /// claimed).
         pub async fn add(
             &self,
-            spec: DeviceSpec,
+            spec: impl Into<Arc<DeviceSpec>>,
             initial: InitialValues,
         ) -> Result<DeviceHandle, Error> {
+            let spec: Arc<DeviceSpec> = spec.into();
             let key = spec.key.clone();
             let newly_claimed = self.claim(&key)?;
             let result = self.replace(spec, initial).await;
@@ -339,7 +343,7 @@ mod bridge {
 
         async fn replace(
             &self,
-            spec: DeviceSpec,
+            spec: Arc<DeviceSpec>,
             initial: InitialValues,
         ) -> Result<DeviceHandle, Error> {
             let bridge = &self.devices.bridge;
@@ -945,6 +949,22 @@ mod tests {
                 DeviceSpec::single(key(name), name, DeviceKind::OnOffLight),
                 InitialValues::new().value(Attribute::OnOff, false),
             )
+        }
+
+        /// An adapter that keeps the specification of a device shares it with the bridge.
+        #[test]
+        fn registrar_hands_a_shared_specification_through() {
+            let run = RunState::new(4);
+            let ctx = context(&run);
+            let devices = ctx.devices();
+            let (spec, initial) = light("lamp");
+            let spec = Arc::new(spec);
+            let handle = block_on(devices.add(Arc::clone(&spec), initial)).expect("added");
+            assert!(Arc::ptr_eq(&handle.spec().unwrap(), &spec));
+            // Replacing the device swaps the bridge's reference, it does not add one.
+            let (_, initial) = light("lamp");
+            block_on(devices.add(Arc::clone(&spec), initial)).expect("replaced");
+            assert_eq!(Arc::strong_count(&spec), 2);
         }
 
         #[test]

@@ -27,7 +27,9 @@ use crate::ids::{
 };
 use crate::model::{Attribute, DeviceEvent, DeviceKey, DeviceSpec, InitialValues, PartIndex};
 use crate::numbering::{AGGREGATOR, MAP_KEY, NEXT_KEY, Numbering, Slot};
-use crate::plan::{EndpointPlan, Numbers, PlannedEndpoint, canonical, plan_device};
+use crate::plan::{
+    DevicePlan, EndpointPlan, Numbers, PlannedEndpoint, SharedSpecs, canonical, plan_device,
+};
 use crate::semantics::{CommandOutcome, WriteOutcome, translate_command, translate_write};
 use crate::sync::Lock;
 use crate::timer::Timer;
@@ -99,6 +101,9 @@ struct Inner {
     _engine: Box<dyn Engine>,
     storage: Arc<dyn Storage>,
     state: Lock<State>,
+    /// The cluster specifications the endpoints share. A lock of its own, so that planning a
+    /// device does not hold up the tasks that report values.
+    specs: Lock<SharedSpecs>,
     response_timeout: Duration,
     timer: Option<Arc<dyn Timer>>,
 }
@@ -116,7 +121,8 @@ struct State {
 }
 
 struct Device {
-    spec: DeviceSpec,
+    /// The specification, shared with the adapter that added the device.
+    spec: Arc<DeviceSpec>,
     endpoints: Vec<PlannedEndpoint>,
     /// The written values the device keeps across restarts, by slot part, cluster and attribute.
     persisted: BTreeMap<(u16, ClusterId, AttributeId), Value>,
@@ -267,6 +273,7 @@ impl Bridge {
                     queued: VecDeque::new(),
                     waker: None,
                 }),
+                specs: Lock::new(SharedSpecs::new()),
                 response_timeout: options.response_timeout,
                 timer: options.timer,
             }),
@@ -279,6 +286,10 @@ impl Bridge {
     /// The returned handle is how the adapter reports values and events for the device. A
     /// device whose key was numbered before gets its old endpoint numbers back.
     ///
+    /// The bridge keeps the specification for [`DeviceHandle::spec`]. An adapter that keeps it
+    /// as well passes an `Arc<DeviceSpec>` and shares it with the bridge instead of handing
+    /// over a copy; a plain [`DeviceSpec`] is taken as it is.
+    ///
     /// # Errors
     ///
     /// [`Error::DuplicateDevice`] when the key is added already, [`Error::InvalidSpec`] for an
@@ -289,9 +300,10 @@ impl Bridge {
     /// Nothing of the device is left on the node after an error.
     pub async fn add_device(
         &self,
-        spec: DeviceSpec,
+        spec: impl Into<Arc<DeviceSpec>>,
         initial: InitialValues,
     ) -> Result<DeviceHandle, Error> {
+        let spec: Arc<DeviceSpec> = spec.into();
         let inner = &self.inner;
         let key = spec.key.clone();
         let numbers = inner.state.with(|state| {
@@ -322,23 +334,26 @@ impl Bridge {
             let (cluster, id) = attribute.path();
             persisted.get(&(slot, cluster, id)).cloned()
         };
-        let endpoints = plan_device(&spec, &initial, &numbers, &lookup)?;
+        let DevicePlan {
+            endpoints,
+            descriptions,
+        } = inner
+            .specs
+            .with(|specs| plan_device(&spec, &initial, &numbers, &lookup, specs))?;
         let (start_up_changes, start_up_commands) = start_up(&key, &endpoints);
 
-        let mut added = Vec::new();
-        for endpoint in &endpoints {
-            if let Err(error) = inner
-                .node
-                .add_endpoint(endpoint.plan.description.clone())
-                .await
-            {
+        // The engine gets each description for good; the bridge keeps no copy of it.
+        let mut added = Vec::with_capacity(descriptions.len());
+        for description in descriptions {
+            let id = description.id;
+            if let Err(error) = inner.node.add_endpoint(description).await {
                 // Roll back: removing a parent removes its children; remove whatever is left.
                 for id in added.iter().rev() {
                     let _ = inner.node.remove_endpoint(*id).await;
                 }
                 return Err(error.into());
             }
-            added.push(endpoint.plan.endpoint);
+            added.push(id);
         }
         if !start_up_changes.is_empty() {
             inner.node.set_attributes(start_up_changes.clone()).await?;
@@ -1172,23 +1187,24 @@ impl DeviceHandle {
         &self.key
     }
 
-    /// The specification the device was added with.
+    /// The specification the device was added with; the bridge's own reference, not a copy.
     ///
     /// # Errors
     ///
     /// [`Error::UnknownDevice`] when the device was removed.
-    pub fn spec(&self) -> Result<DeviceSpec, Error> {
+    pub fn spec(&self) -> Result<Arc<DeviceSpec>, Error> {
         self.inner.state.with(|state| {
             state
                 .devices
                 .get(&self.key)
-                .map(|device| device.spec.clone())
+                .map(|device| Arc::clone(&device.spec))
                 .ok_or_else(|| Error::UnknownDevice(self.key.clone()))
         })
     }
 
-    /// The endpoints of the device as the bridge describes them to the engine, the parent of
-    /// a composed device first.
+    /// The endpoints of the device, the parent of a composed device first: their numbers, the
+    /// parts they serve and their semantic tags. The descriptions themselves are with the
+    /// engine.
     ///
     /// # Errors
     ///

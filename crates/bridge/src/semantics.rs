@@ -840,7 +840,7 @@ mod tests {
     };
     use crate::kinds::DeviceKind;
     use crate::model::{Attribute, DeviceKey, DeviceSpec, InitialValues};
-    use crate::plan::{Numbers, PlannedEndpoint, plan_device};
+    use crate::plan::{Numbers, PlannedEndpoint, SharedSpecs, plan_device};
 
     fn endpoint(kind: DeviceKind, initial: InitialValues) -> PlannedEndpoint {
         let spec = DeviceSpec::single(DeviceKey::new("dev").unwrap(), "Device", kind);
@@ -852,8 +852,10 @@ mod tests {
                 parts: vec![EndpointId::new(2)],
             },
             &|_, _| None,
+            &mut SharedSpecs::new(),
         )
         .unwrap()
+        .endpoints
         .remove(0)
     }
 
@@ -1702,8 +1704,10 @@ mod tests {
                 parts: vec![EndpointId::new(2)],
             },
             &|_, _| None,
+            &mut SharedSpecs::new(),
         )
         .unwrap()
+        .endpoints
         .remove(0);
         assert_eq!(
             translate_command(&ep, vendor, CommandId::new(1), &Value::Null),

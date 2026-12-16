@@ -267,9 +267,9 @@ fn resolve_mapping(
     match adapter {
         #[cfg(feature = "adapter-mqtt")]
         crate::adapters::AdapterConfig::Mqtt(_) => {
-            let mapping: matter_rs_adapter_mqtt::Mapping =
+            let mapping: std::sync::Arc<matter_rs_adapter_mqtt::Mapping> =
                 match serde_json::from_value(Value::Object(section.mapping.clone())) {
-                    Ok(mapping) => mapping,
+                    Ok(mapping) => std::sync::Arc::new(mapping),
                     Err(error) => {
                         out.error(&mapping_span, format!("`mapping`: {error}"));
                         return None;
@@ -295,7 +295,7 @@ fn resolve_mapping(
                         label: part.label.clone(),
                     })
                     .collect(),
-                mapping: mapping.clone(),
+                mapping: std::sync::Arc::clone(&mapping),
             };
             match matter_rs_adapter_mqtt::mapping::resolve(&definition) {
                 Ok(_) => Some(super::DeviceMapping::Mqtt(mapping)),

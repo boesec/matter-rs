@@ -9,6 +9,7 @@
 
 use core::fmt;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use matter_rs_bridge::{DeviceKey, DeviceKind, DeviceSpec, PartIndex, PartSpec};
 use matter_rs_engine::Value;
@@ -182,8 +183,9 @@ pub struct DeviceDefinition {
     pub name: String,
     /// The parts; one for a single device.
     pub parts: Vec<PartDefinition>,
-    /// The mapping.
-    pub mapping: Mapping,
+    /// The mapping. Shared: the configuration keeps it for the next reload, the supervisor for
+    /// the next start of the adapter, and all of them hold this one allocation.
+    pub mapping: Arc<Mapping>,
 }
 
 /// One part of a device.
@@ -225,6 +227,9 @@ impl fmt::Display for MappingError {
 }
 
 /// One attribute of one part, resolved to its topics and transform.
+///
+/// The topics are shared strings: the adapter routes a status topic under the very string the
+/// item holds, so that a topic is on the heap once however many places name it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedItem {
     /// The part.
@@ -232,38 +237,63 @@ pub struct ResolvedItem {
     /// The attribute.
     pub attribute: &'static MappableAttribute,
     /// The topic the value is read from; `None` for a fixed value.
-    pub status_topic: Option<String>,
+    pub status_topic: Option<Arc<str>>,
     /// The topic a `set` is published to; `None` for a fixed value.
-    pub set_topic: Option<String>,
+    pub set_topic: Option<Arc<str>>,
     /// The fixed value, when the item has one.
     pub constant: Option<Value>,
-    /// The transform between payload and attribute value.
-    pub transform: Transform,
+    /// The transform the mapping names; `None` for an item that names none, which is most of
+    /// them, so that such an item carries a pointer instead of an empty transform.
+    transform: Option<Box<Transform>>,
     /// Whether the bridge requires the attribute when the device is added.
     pub required: bool,
+}
+
+/// The transform of an item whose mapping names none.
+static IDENTITY: Transform = Transform {
+    path: None,
+    map: Vec::new(),
+    factor: None,
+    scale: None,
+    invert: false,
+};
+
+impl ResolvedItem {
+    /// The transform between payload and attribute value; the identity when the mapping names
+    /// none.
+    #[must_use]
+    pub fn transform(&self) -> &Transform {
+        self.transform.as_deref().unwrap_or(&IDENTITY)
+    }
+}
+
+/// A transform as an item keeps it: nothing for the identity.
+fn boxed(transform: Transform) -> Option<Box<Transform>> {
+    (transform != IDENTITY).then(|| Box::new(transform))
 }
 
 /// A device with its mapping resolved: everything the adapter needs to subscribe, translate
 /// and publish.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedDevice {
-    /// The specification the device is added with.
-    pub spec: DeviceSpec,
+    /// The specification the device is added with. Shared with the bridge, which keeps it for
+    /// as long as the device is added.
+    pub spec: Arc<DeviceSpec>,
     /// The source, `<adapter>/<device>`.
     pub source: String,
     /// The `<adapter>/connected` topic of the source adapter. Not read when
     /// `source_availability` replaces it.
-    pub connected_topic: String,
+    pub connected_topic: Arc<str>,
     /// The availability topic of the source adapter, when the mapping names one; it replaces
     /// the `connected` check.
     pub source_availability: Option<Availability>,
     /// The availability topic of the device itself, when the mapping names one.
     pub availability: Option<Availability>,
     /// The topic of the device's own online flag, when configured.
-    pub online_topic: Option<String>,
+    pub online_topic: Option<Arc<str>>,
     /// The topic a controller's rename is published to, when configured.
     pub rename_topic: Option<String>,
-    /// The attributes.
+    /// The attributes, in a vector that is exactly as long as it needs to be.
     pub items: Vec<ResolvedItem>,
 }
 
@@ -433,13 +463,16 @@ pub fn resolve(definition: &DeviceDefinition) -> Result<ResolvedDevice, Vec<Mapp
                     items.push(ResolvedItem {
                         part: part_index,
                         attribute,
-                        status_topic: Some(format!(
+                        status_topic: Some(Arc::from(format!(
                             "{status_prefix}/{item_prefix}{}",
                             attribute.item
-                        )),
-                        set_topic: Some(format!("{set_prefix}/{item_prefix}{}", attribute.item)),
+                        ))),
+                        set_topic: Some(Arc::from(format!(
+                            "{set_prefix}/{item_prefix}{}",
+                            attribute.item
+                        ))),
                         constant: None,
-                        transform: Transform::default(),
+                        transform: None,
                         required: is_required,
                     });
                 } else if is_required {
@@ -496,7 +529,7 @@ pub fn resolve(definition: &DeviceDefinition) -> Result<ResolvedDevice, Vec<Mapp
                         status_topic: None,
                         set_topic: None,
                         constant: Some(constant),
-                        transform: Transform::default(),
+                        transform: None,
                         required: is_required,
                     }),
                     Err(reason) => errors.push(MappingError {
@@ -520,18 +553,16 @@ pub fn resolve(definition: &DeviceDefinition) -> Result<ResolvedDevice, Vec<Mapp
             items.push(ResolvedItem {
                 part: part_index,
                 attribute,
-                status_topic: Some(
-                    item.status
-                        .clone()
-                        .unwrap_or_else(|| format!("{status_prefix}/{item_prefix}{item_name}")),
-                ),
-                set_topic: Some(
-                    item.set
-                        .clone()
-                        .unwrap_or_else(|| format!("{set_prefix}/{item_prefix}{item_name}")),
-                ),
+                status_topic: Some(match &item.status {
+                    Some(topic) => Arc::from(topic.as_str()),
+                    None => Arc::from(format!("{status_prefix}/{item_prefix}{item_name}")),
+                }),
+                set_topic: Some(match &item.set {
+                    Some(topic) => Arc::from(topic.as_str()),
+                    None => Arc::from(format!("{set_prefix}/{item_prefix}{item_name}")),
+                }),
                 constant: None,
-                transform,
+                transform: boxed(transform),
                 required: is_required,
             });
         }
@@ -572,6 +603,8 @@ pub fn resolve(definition: &DeviceDefinition) -> Result<ResolvedDevice, Vec<Mapp
     if !errors.is_empty() {
         return Err(errors);
     }
+    // The items live as long as the device: give back what growing the vector reserved.
+    items.shrink_to_fit();
     let spec = DeviceSpec {
         key: definition.key.clone(),
         name: definition.name.clone(),
@@ -588,15 +621,15 @@ pub fn resolve(definition: &DeviceDefinition) -> Result<ResolvedDevice, Vec<Mapp
             .collect(),
     };
     Ok(ResolvedDevice {
-        spec,
+        spec: Arc::new(spec),
         source: mapping.source.clone(),
-        connected_topic: format!("{source_adapter}/connected"),
+        connected_topic: Arc::from(format!("{source_adapter}/connected")),
         source_availability,
         availability: device_availability,
         online_topic: mapping
             .online
             .as_ref()
-            .map(|online| format!("{status_prefix}/{online}")),
+            .map(|online| Arc::from(format!("{status_prefix}/{online}"))),
         rename_topic,
         items,
     })
@@ -637,14 +670,21 @@ mod tests {
     use matter_rs_bridge::{DeviceKey, DeviceKind};
     use matter_rs_engine::Value;
 
+    use std::sync::Arc;
+
     use super::{DeviceDefinition, Mapping, MappingError, PartDefinition, resolve};
+    use crate::transform::Transform;
+
+    fn parsed(mapping: &str) -> Arc<Mapping> {
+        Arc::new(toml::from_str(mapping).expect("the mapping parses"))
+    }
 
     fn definition(kind: DeviceKind, mapping: &str) -> DeviceDefinition {
         DeviceDefinition {
             key: DeviceKey::new("lamp").unwrap(),
             name: String::from("Lamp"),
             parts: vec![PartDefinition { kind, label: None }],
-            mapping: toml::from_str(mapping).expect("the mapping parses"),
+            mapping: parsed(mapping),
         }
     }
 
@@ -659,7 +699,7 @@ mod tests {
             "source = \"hue/lamp\"",
         ))
         .expect("resolves");
-        assert_eq!(resolved.connected_topic, "hue/connected");
+        assert_eq!(&*resolved.connected_topic, "hue/connected");
         assert_eq!(resolved.online_topic, None);
         assert_eq!(resolved.rename_topic, None);
         let on_off = resolved.item(0, "on-off").unwrap();
@@ -703,14 +743,51 @@ scale = [0, 100]
             Some("tasmota/status/plug/power")
         );
         assert_eq!(on_off.set_topic.as_deref(), Some("tasmota/set/plug/power"));
-        assert_eq!(on_off.transform.map.len(), 2);
+        assert_eq!(on_off.transform().map.len(), 2);
         let level = resolved.item(0, "level").unwrap();
         assert_eq!(
             level.status_topic.as_deref(),
             Some("zigbee/lamp/brightness")
         );
         assert_eq!(level.set_topic.as_deref(), Some("tasmota/set/plug/level"));
-        assert!(level.transform.scale.is_some());
+        assert!(level.transform().scale.is_some());
+    }
+
+    /// What an item keeps is as small as its mapping: no room for attributes the device does
+    /// not have, and no transform where the mapping names none.
+    #[test]
+    fn items_hold_only_what_their_mapping_names() {
+        let resolved = resolve(&definition(
+            DeviceKind::DimmableLight,
+            "source = \"hue/lamp\"",
+        ))
+        .expect("resolves");
+        assert_eq!(resolved.items.capacity(), resolved.items.len());
+        for item in &resolved.items {
+            assert!(item.transform.is_none());
+            assert_eq!(item.transform(), &Transform::default());
+        }
+
+        let mapping = "
+source = \"tasmota/plug\"
+[items.on-off]
+map = { \"ON\" = true, \"OFF\" = false }
+[items.level]
+item = \"dimmer\"
+";
+        let resolved = resolve(&definition(DeviceKind::DimmableLight, mapping)).expect("resolves");
+        assert_eq!(resolved.items.capacity(), resolved.items.len());
+        let on_off = resolved.item(0, "on-off").unwrap();
+        assert!(on_off.transform.is_some());
+        assert_eq!(on_off.transform().map.len(), 2);
+        // An override without a transform is still the identity, kept as nothing.
+        let level = resolved.item(0, "level").unwrap();
+        assert!(level.transform.is_none());
+        assert_eq!(level.transform(), &Transform::default());
+        assert_eq!(
+            level.status_topic.as_deref(),
+            Some("tasmota/status/plug/dimmer")
+        );
     }
 
     #[test]
@@ -798,10 +875,9 @@ scale = [0, 1]
                     label: None,
                 },
             ],
-            mapping: toml::from_str(
+            mapping: parsed(
                 "source = \"strip/one\"\nparts = [{ prefix = \"left\" }, { items = { temperature = { factor = 100 } } }]\n[items.name]\n",
-            )
-            .unwrap(),
+            ),
         };
         let resolved = resolve(&strip).expect("resolves");
         assert_eq!(
@@ -817,22 +893,21 @@ scale = [0, 1]
             Some("strip/status/one/1/temperature")
         );
         assert_eq!(
-            resolved.item(1, "temperature").unwrap().transform.factor,
+            resolved.item(1, "temperature").unwrap().transform().factor,
             Some(100.0)
         );
         assert_eq!(resolved.rename_topic.as_deref(), Some("strip/set/one/name"));
         assert_eq!(resolved.spec.parts[0].label.as_deref(), Some("Left"));
 
         let wrong = DeviceDefinition {
-            mapping: toml::from_str("source = \"strip/one\"\n[items.on-off]\ninvert = true\n")
-                .unwrap(),
+            mapping: parsed("source = \"strip/one\"\n[items.on-off]\ninvert = true\n"),
             ..strip.clone()
         };
         let errors = resolve(&wrong).unwrap_err();
         assert!(errors[0].to_string().contains("composed"), "{}", errors[0]);
 
         let count = DeviceDefinition {
-            mapping: toml::from_str("source = \"strip/one\"\nparts = [{}]\n").unwrap(),
+            mapping: parsed("source = \"strip/one\"\nparts = [{}]\n"),
             ..strip
         };
         let errors = resolve(&count).unwrap_err();
@@ -892,7 +967,7 @@ map = { online = true, offline = false }
         assert_eq!(device.path, None);
         assert_eq!(device.read(b"ONLINE"), Some(true));
         // The default topic is still named, for whoever asks; the adapter does not read it.
-        assert_eq!(resolved.connected_topic, "zigbee2mqtt/connected");
+        assert_eq!(&*resolved.connected_topic, "zigbee2mqtt/connected");
 
         let plain = resolve(&definition(DeviceKind::OnOffLight, "source = \"a/b\"")).unwrap();
         assert_eq!(plain.source_availability, None);

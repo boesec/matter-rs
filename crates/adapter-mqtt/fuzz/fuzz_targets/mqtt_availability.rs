@@ -82,7 +82,7 @@ fuzz_target!(|data: &[u8]| {
                 kind: DeviceKind::OnOffLight,
                 label: None,
             }],
-            mapping,
+            mapping: std::sync::Arc::new(mapping),
         };
         if let Ok(resolved) = resolve(&definition) {
             for availability in resolved

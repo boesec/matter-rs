@@ -122,7 +122,10 @@ assert!(strip.is_composed());
 assert_eq!(lamp_values.get(0, Attribute::CurrentLevel), Some(&Value::U8(10)));
 ```
 
-`ctx.devices().add(spec, initial).await` returns a `DeviceHandle`:
+`ctx.devices().add(spec, initial).await` returns a `DeviceHandle`. The bridge keeps the
+specification for as long as the device is added. An adapter that keeps it as well passes an
+`Arc<DeviceSpec>` and shares it with the bridge instead of handing over a copy; `add` takes
+either. The handle:
 
 - `set(part, attribute, value)` reports a new value; the bridge checks type and range and
   notifies subscribed controllers.
@@ -224,6 +227,10 @@ adapter kind understands. The service hands these tables to the instance as a li
 `Option<&T>`; `require::<T>(&key)` turns a missing or wrongly typed value into
 `Error::Config` naming the device, so the supervisor marks the instance failed instead of
 restarting it. Every restart gets the same list, until the configuration is reloaded.
+The value lives in an `Arc` that the host, the supervisor and the adapter share:
+`get_shared::<T>()` and `require_shared::<T>(&key)` give that `Arc<T>` to an adapter that keeps
+the value while it runs, and a host that keeps the value itself builds the settings with
+`DeviceSettings::shared(arc)`, so that a device's settings are on the heap once.
 Definitions are only a description: the adapter still adds each device itself, so that it can
 report its initial values.
 

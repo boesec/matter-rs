@@ -105,9 +105,11 @@ pub struct PartConfig {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum DeviceMapping {
-    /// A device on an MQTT adapter.
+    /// A device on an MQTT adapter. The mapping is shared: the definitions the adapter and its
+    /// supervisor get ([`Config::mqtt_devices`]) point to this allocation, so that a running
+    /// service holds every mapping once.
     #[cfg(feature = "adapter-mqtt")]
-    Mqtt(matter_rs_adapter_mqtt::Mapping),
+    Mqtt(std::sync::Arc<matter_rs_adapter_mqtt::Mapping>),
 }
 
 #[cfg(all(feature = "role-bridge", feature = "adapter-mqtt"))]
@@ -131,7 +133,7 @@ impl Config {
                             label: part.label.clone(),
                         })
                         .collect(),
-                    mapping: mapping.clone(),
+                    mapping: std::sync::Arc::clone(mapping),
                 })
             })
             .collect()

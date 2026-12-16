@@ -123,7 +123,7 @@ impl ImportedDevice {
                     label: part.label.clone(),
                 })
                 .collect(),
-            mapping: self.mapping.clone(),
+            mapping: std::sync::Arc::new(self.mapping.clone()),
         }
     }
 

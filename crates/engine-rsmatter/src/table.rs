@@ -36,6 +36,8 @@ use rs_matter::dm::{
 };
 use rs_matter::error::ErrorCode;
 
+use crate::sorted::SortedMap;
+
 /// The Descriptor cluster every endpoint carries; the engine serves it.
 pub(crate) const DESCRIPTOR: ClusterId = ClusterId::new(0x001D);
 /// `Descriptor::DeviceTypeList`.
@@ -274,10 +276,14 @@ fn event_metadata(known: Option<&Cluster<'static>>, id: u32) -> Event {
 
 /// An endpoint the product added.
 pub(crate) struct ProductEndpoint {
+    /// The description as the product gave it, without its initial values: those live in
+    /// `values` and nowhere else.
     pub(crate) description: EndpointDescription,
-    pub(crate) values: BTreeMap<(ClusterId, AttributeId), Value>,
+    /// The value of every listed attribute. Their number is fixed by the description, so they
+    /// sit in one allocation of exactly that size.
+    pub(crate) values: SortedMap<(ClusterId, AttributeId), Value>,
     /// One data version per cluster, the Descriptor included.
-    datavers: BTreeMap<ClusterId, Dataver>,
+    datavers: SortedMap<ClusterId, Dataver>,
 }
 
 /// The endpoint table.
@@ -430,7 +436,7 @@ impl Table {
     /// # Errors
     ///
     /// As [`matter_rs_engine::Running::add_endpoint`].
-    pub(crate) fn add(&mut self, description: EndpointDescription) -> Result<Changed, Error> {
+    pub(crate) fn add(&mut self, mut description: EndpointDescription) -> Result<Changed, Error> {
         self.validate(&description)?;
         let shapes: Vec<ClusterShape> = description
             .clusters
@@ -486,17 +492,23 @@ impl Table {
             .unwrap_or(self.endpoints.len());
         self.endpoints.insert(position, endpoint);
 
-        let values = description
-            .initial_values
-            .iter()
-            .map(|(c, a, v)| ((*c, *a), v.clone()))
-            .collect();
-        let mut datavers: BTreeMap<ClusterId, Dataver> = description
-            .clusters
-            .iter()
-            .map(|cluster| (cluster.id, new_dataver()))
-            .collect();
-        datavers.insert(DESCRIPTOR, new_dataver());
+        // The initial values move into the value map; the kept description holds none.
+        let values = SortedMap::from_unique(
+            core::mem::take(&mut description.initial_values)
+                .into_iter()
+                .map(|(c, a, v)| ((c, a), v))
+                .collect(),
+        );
+        // The Descriptor is never listed (validated above), so every key is named once.
+        let mut datavers = Vec::with_capacity(description.clusters.len() + 1);
+        datavers.push((DESCRIPTOR, new_dataver()));
+        datavers.extend(
+            description
+                .clusters
+                .iter()
+                .map(|cluster| (cluster.id, new_dataver())),
+        );
+        let datavers = SortedMap::from_unique(datavers);
         let parent = description.parent;
         self.product.insert(
             id,
@@ -680,7 +692,7 @@ impl Table {
             self.aggregator_dataver.changed();
         }
         for (id, e) in &self.product {
-            for (cluster_id, dataver) in &e.datavers {
+            for (cluster_id, dataver) in e.datavers.iter() {
                 if matches(id.raw(), cluster_id.raw()) {
                     dataver.changed();
                 }
@@ -997,6 +1009,34 @@ mod tests {
             Err(PathError::Attribute)
         );
         assert!(table.check_write(2, VENDOR.raw(), 1).is_ok());
+    }
+
+    /// The table keeps the description it is given and moves the initial values out of it
+    /// into the value map, so that every value is held once.
+    #[test]
+    fn the_kept_description_holds_no_initial_values() {
+        let mut table = Table::new(AGGREGATOR, 4);
+        let given = light(LIGHT);
+        table.add(given.clone()).unwrap();
+        let kept = &table.product[&LIGHT];
+        assert!(kept.description.initial_values.is_empty());
+        assert_eq!(kept.description.initial_values.capacity(), 0);
+        assert_eq!(kept.description.clusters, given.clusters);
+        assert_eq!(kept.description.device_types, given.device_types);
+        assert_eq!(kept.description.parent, given.parent);
+        assert_eq!(kept.description.tags, given.tags);
+        // Every initial value is served from the value map, which is exactly as large as the
+        // values; the data versions likewise, one per cluster and one for the Descriptor.
+        assert_eq!(kept.values.len(), given.initial_values.len());
+        assert_eq!(kept.values.capacity(), kept.values.len());
+        assert_eq!(kept.datavers.len(), given.clusters.len() + 1);
+        assert_eq!(kept.datavers.capacity(), kept.datavers.len());
+        for (cluster, attribute, value) in &given.initial_values {
+            assert_eq!(
+                table.read(LIGHT.raw(), cluster.raw(), attribute.raw()),
+                Ok(value.clone())
+            );
+        }
     }
 
     /// An endpoint without semantic tags gets rs-matter's plain Descriptor: no `TagList`
