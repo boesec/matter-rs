@@ -403,6 +403,7 @@ mod handler;
 mod network;
 mod node;
 mod pairing;
+mod sorted;
 mod store;
 mod table;
 mod tlv;

@@ -30,6 +30,7 @@ use crate::model::{
     Attribute, DeviceKey, DeviceSpec, InitialValues, MAX_PARTS, PartIndex, SemanticTag,
 };
 use crate::numbering::Slot;
+use crate::values::Values;
 
 /// One endpoint of a bridged device, as the bridge describes it to the engine.
 #[derive(Debug, Clone, PartialEq)]
@@ -130,7 +131,7 @@ pub(crate) struct PlannedEndpoint {
     /// The clusters with their attribute specifications.
     pub clusters: Clusters,
     /// The current values.
-    pub values: BTreeMap<(ClusterId, AttributeId), Value>,
+    pub values: Values,
 }
 
 impl PlannedEndpoint {
@@ -456,8 +457,10 @@ fn resolve_values(
     clusters: &Clusters,
     initial: &InitialValues,
     persisted: Persisted<'_>,
-) -> Result<BTreeMap<(ClusterId, AttributeId), Value>, Error> {
-    let mut values = BTreeMap::new();
+) -> Result<Values, Error> {
+    // Every attribute gets exactly one value, so the vector never grows afterwards.
+    let count = clusters.iter().map(|c| c.attributes.len()).sum();
+    let mut values = Values::with_capacity(count);
     for cluster in clusters.iter() {
         for attribute in &cluster.attributes {
             let path = attribute.attribute.path();
@@ -559,7 +562,7 @@ fn assemble(
     parent: Option<EndpointId>,
     tags: Vec<SemanticTag>,
     clusters: Clusters,
-    values: BTreeMap<(ClusterId, AttributeId), Value>,
+    values: Values,
 ) -> (PlannedEndpoint, EndpointDescription) {
     let mut described = Vec::with_capacity(clusters.len());
     described.extend(clusters.iter().map(|cluster| {
@@ -1109,6 +1112,26 @@ mod tests {
         .unwrap();
         assert_eq!(plan.endpoints.capacity(), 5);
         assert_eq!(plan.descriptions.capacity(), 5);
+        // The values of an endpoint sit in one allocation of exactly their number: one per
+        // listed attribute.
+        for (endpoint, description) in plan.endpoints.iter().zip(&plan.descriptions) {
+            assert_eq!(endpoint.values.len(), description.initial_values.len());
+            assert_eq!(endpoint.values.capacity(), endpoint.values.len());
+        }
+        let light = single(
+            DeviceKind::ColorTemperatureLight,
+            InitialValues::new()
+                .value(Attribute::OnOff, true)
+                .value(Attribute::CurrentLevel, Value::U8(100))
+                .value(Attribute::ColorTemperatureMireds, Value::U16(300))
+                .value(Attribute::ColorTempPhysicalMinMireds, Value::U16(153))
+                .value(Attribute::ColorTempPhysicalMaxMireds, Value::U16(500)),
+        )
+        .unwrap();
+        assert_eq!(
+            light.endpoints[0].values.capacity(),
+            light.endpoints[0].values.len()
+        );
         for description in &plan.descriptions {
             assert_eq!(
                 description.device_types.capacity(),

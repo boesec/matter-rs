@@ -36,6 +36,8 @@ use rs_matter::dm::{
 };
 use rs_matter::error::ErrorCode;
 
+use crate::sorted::SortedMap;
+
 /// The Descriptor cluster every endpoint carries; the engine serves it.
 pub(crate) const DESCRIPTOR: ClusterId = ClusterId::new(0x001D);
 /// `Descriptor::DeviceTypeList`.
@@ -277,9 +279,11 @@ pub(crate) struct ProductEndpoint {
     /// The description as the product gave it, without its initial values: those live in
     /// `values` and nowhere else.
     pub(crate) description: EndpointDescription,
-    pub(crate) values: BTreeMap<(ClusterId, AttributeId), Value>,
+    /// The value of every listed attribute. Their number is fixed by the description, so they
+    /// sit in one allocation of exactly that size.
+    pub(crate) values: SortedMap<(ClusterId, AttributeId), Value>,
     /// One data version per cluster, the Descriptor included.
-    datavers: BTreeMap<ClusterId, Dataver>,
+    datavers: SortedMap<ClusterId, Dataver>,
 }
 
 /// The endpoint table.
@@ -489,16 +493,22 @@ impl Table {
         self.endpoints.insert(position, endpoint);
 
         // The initial values move into the value map; the kept description holds none.
-        let values = core::mem::take(&mut description.initial_values)
-            .into_iter()
-            .map(|(c, a, v)| ((c, a), v))
-            .collect();
-        let mut datavers: BTreeMap<ClusterId, Dataver> = description
-            .clusters
-            .iter()
-            .map(|cluster| (cluster.id, new_dataver()))
-            .collect();
-        datavers.insert(DESCRIPTOR, new_dataver());
+        let values = SortedMap::from_unique(
+            core::mem::take(&mut description.initial_values)
+                .into_iter()
+                .map(|(c, a, v)| ((c, a), v))
+                .collect(),
+        );
+        // The Descriptor is never listed (validated above), so every key is named once.
+        let mut datavers = Vec::with_capacity(description.clusters.len() + 1);
+        datavers.push((DESCRIPTOR, new_dataver()));
+        datavers.extend(
+            description
+                .clusters
+                .iter()
+                .map(|cluster| (cluster.id, new_dataver())),
+        );
+        let datavers = SortedMap::from_unique(datavers);
         let parent = description.parent;
         self.product.insert(
             id,
@@ -682,7 +692,7 @@ impl Table {
             self.aggregator_dataver.changed();
         }
         for (id, e) in &self.product {
-            for (cluster_id, dataver) in &e.datavers {
+            for (cluster_id, dataver) in e.datavers.iter() {
                 if matches(id.raw(), cluster_id.raw()) {
                     dataver.changed();
                 }
@@ -1015,8 +1025,12 @@ mod tests {
         assert_eq!(kept.description.device_types, given.device_types);
         assert_eq!(kept.description.parent, given.parent);
         assert_eq!(kept.description.tags, given.tags);
-        // Every initial value is served from the value map.
+        // Every initial value is served from the value map, which is exactly as large as the
+        // values; the data versions likewise, one per cluster and one for the Descriptor.
         assert_eq!(kept.values.len(), given.initial_values.len());
+        assert_eq!(kept.values.capacity(), kept.values.len());
+        assert_eq!(kept.datavers.len(), given.clusters.len() + 1);
+        assert_eq!(kept.datavers.capacity(), kept.datavers.len());
         for (cluster, attribute, value) in &given.initial_values {
             assert_eq!(
                 table.read(LIGHT.raw(), cluster.raw(), attribute.raw()),
