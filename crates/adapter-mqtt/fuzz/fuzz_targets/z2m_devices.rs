@@ -186,7 +186,7 @@ fn import(devices: &[Device]) {
                         .map(str::to_owned),
                 })
                 .collect(),
-            mapping,
+            mapping: std::sync::Arc::new(mapping),
         };
         if let Err(errors) = resolve(&definition) {
             panic!("the written mapping of {id} does not resolve: {errors:?}");

@@ -74,17 +74,18 @@ fuzz_target!(|data: &[u8]| {
     };
     let _ = BrokerUrl::parse(text);
     if let Ok(mapping) = toml::from_str::<Mapping>(text) {
+        let mapping = std::sync::Arc::new(mapping);
         for kind in DeviceKind::ALL {
             let definition = DeviceDefinition {
                 key: DeviceKey::new("fuzz").expect("a valid key"),
                 name: String::from("fuzz"),
                 parts: vec![PartDefinition { kind, label: None }],
-                mapping: mapping.clone(),
+                mapping: std::sync::Arc::clone(&mapping),
             };
             if let Ok(resolved) = resolve(&definition) {
                 for item in &resolved.items {
                     let _ = item
-                        .transform
+                        .transform()
                         .inbound(item.attribute.value_type, parsed.clone());
                 }
             }
