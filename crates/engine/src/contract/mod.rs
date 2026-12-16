@@ -24,7 +24,7 @@
 //!    implementation overrides where it must, for example to name the network interface.
 //!    [`EngineUnderTest::read_attribute`] has no useful default: the cases that look at served
 //!    values fail until the implementation provides it.
-//! 2. Expand [`contract_tests!`] with an expression that builds the implementation. The macro
+//! 2. Expand [`contract_tests!`](crate::contract_tests) with an expression that builds the implementation. The macro
 //!    expands to one `#[test]` per case, named like the case, so that a failing run names the
 //!    rule that was broken.
 //!
@@ -180,7 +180,7 @@ pub trait EngineUnderTest: Sync {
 /// One case of the suite: a function that panics when the engine breaks the rule it pins.
 pub type Case = fn(&dyn EngineUnderTest);
 
-/// Every case of the suite with its name, in the order the [`contract_tests!`] macro
+/// Every case of the suite with its name, in the order the [`contract_tests!`](crate::contract_tests) macro
 /// expands them.
 pub const CASES: &[(&str, Case)] = &[
     ("start_stop_restart", start_stop_restart),
