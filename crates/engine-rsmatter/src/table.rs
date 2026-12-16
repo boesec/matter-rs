@@ -274,6 +274,8 @@ fn event_metadata(known: Option<&Cluster<'static>>, id: u32) -> Event {
 
 /// An endpoint the product added.
 pub(crate) struct ProductEndpoint {
+    /// The description as the product gave it, without its initial values: those live in
+    /// `values` and nowhere else.
     pub(crate) description: EndpointDescription,
     pub(crate) values: BTreeMap<(ClusterId, AttributeId), Value>,
     /// One data version per cluster, the Descriptor included.
@@ -430,7 +432,7 @@ impl Table {
     /// # Errors
     ///
     /// As [`matter_rs_engine::Running::add_endpoint`].
-    pub(crate) fn add(&mut self, description: EndpointDescription) -> Result<Changed, Error> {
+    pub(crate) fn add(&mut self, mut description: EndpointDescription) -> Result<Changed, Error> {
         self.validate(&description)?;
         let shapes: Vec<ClusterShape> = description
             .clusters
@@ -486,10 +488,10 @@ impl Table {
             .unwrap_or(self.endpoints.len());
         self.endpoints.insert(position, endpoint);
 
-        let values = description
-            .initial_values
-            .iter()
-            .map(|(c, a, v)| ((*c, *a), v.clone()))
+        // The initial values move into the value map; the kept description holds none.
+        let values = core::mem::take(&mut description.initial_values)
+            .into_iter()
+            .map(|(c, a, v)| ((c, a), v))
             .collect();
         let mut datavers: BTreeMap<ClusterId, Dataver> = description
             .clusters
@@ -997,6 +999,30 @@ mod tests {
             Err(PathError::Attribute)
         );
         assert!(table.check_write(2, VENDOR.raw(), 1).is_ok());
+    }
+
+    /// The table keeps the description it is given and moves the initial values out of it
+    /// into the value map, so that every value is held once.
+    #[test]
+    fn the_kept_description_holds_no_initial_values() {
+        let mut table = Table::new(AGGREGATOR, 4);
+        let given = light(LIGHT);
+        table.add(given.clone()).unwrap();
+        let kept = &table.product[&LIGHT];
+        assert!(kept.description.initial_values.is_empty());
+        assert_eq!(kept.description.initial_values.capacity(), 0);
+        assert_eq!(kept.description.clusters, given.clusters);
+        assert_eq!(kept.description.device_types, given.device_types);
+        assert_eq!(kept.description.parent, given.parent);
+        assert_eq!(kept.description.tags, given.tags);
+        // Every initial value is served from the value map.
+        assert_eq!(kept.values.len(), given.initial_values.len());
+        for (cluster, attribute, value) in &given.initial_values {
+            assert_eq!(
+                table.read(LIGHT.raw(), cluster.raw(), attribute.raw()),
+                Ok(value.clone())
+            );
+        }
     }
 
     /// An endpoint without semantic tags gets rs-matter's plain Descriptor: no `TagList`
