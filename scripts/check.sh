@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Local quality gate. Runs the same checks as the CI workflow (.github/workflows/ci.yml):
-# format check, clippy with warnings as errors, tests, the no_std tier on a bare-metal target,
-# the two feature sets of the binary, and cargo-deny. The minimal feature set of the binary is
+# format check, clippy with warnings as errors, tests, a type check of the fuzz crates, the
+# no_std tier on a bare-metal target, the two feature sets of the binary, and cargo-deny. The minimal feature set of the binary is
 # also linted and tested here.
 #
 # Usage: ./scripts/check.sh
@@ -40,6 +40,11 @@ run clippy clippy --workspace --all-targets --all-features -- -D warnings
 # Rustdoc with warnings as errors: a broken intra-doc link or any other doc warning fails the gate.
 RUSTDOCFLAGS="-D warnings" run doc doc --workspace --no-deps --all-features
 run test test --workspace --all-features
+# The fuzz crates are workspaces of their own and need nightly to run, but a type check works on
+# the pinned toolchain: an API change that breaks a fuzz target fails here, not only in CI's
+# fuzz workflow.
+run fuzz-adapter-mqtt check --manifest-path crates/adapter-mqtt/fuzz/Cargo.toml --bins
+run fuzz-config check --manifest-path crates/config/fuzz/Cargo.toml --bins
 # The no_std tier must build without the standard library; the target comes from
 # rust-toolchain.toml and needs no linker for `cargo check`.
 run no_std check -p matter-rs-engine -p matter-rs-adapter-api -p matter-rs-bridge \
