@@ -1539,6 +1539,34 @@ mapping = { source = \"hue/strip\" }
     }
 
     #[test]
+    fn the_mapping_schema_is_built_once_per_kind_per_load() {
+        use crate::adapters::MAPPING_SCHEMA_BUILDS;
+
+        // Many devices of one kind, in the main file and in the devices file.
+        let mut main = main_file("");
+        let mut devices = String::from(DEVICES);
+        for index in 0..40 {
+            let table = format!(
+                "\n[devices.lamp-{index}]\nkind = \"on-off-light\"\nadapter = \"home\"\n\
+                 mapping = {{ source = \"hue/lamp-{index}\" }}\n"
+            );
+            if index % 2 == 0 {
+                main.push_str(&table);
+            } else {
+                devices.push_str(&table.replace("lamp-", "spot-"));
+            }
+        }
+        MAPPING_SCHEMA_BUILDS.with(|builds| builds.set(0));
+        let first = loaded(&main, &devices);
+        assert_eq!(first.config.devices.len(), 43);
+        assert_eq!(MAPPING_SCHEMA_BUILDS.with(std::cell::Cell::get), 1);
+
+        // A second load builds it again: the cache lives as long as one load.
+        let _ = loaded(&main, &devices);
+        assert_eq!(MAPPING_SCHEMA_BUILDS.with(std::cell::Cell::get), 2);
+    }
+
+    #[test]
     fn a_file_without_the_key_has_no_devices_file() {
         let text = main_file("").replace("devices_file = \"devices.toml\"\n", "");
         let loaded = loaded(&text, DEVICES);

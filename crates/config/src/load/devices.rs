@@ -9,7 +9,7 @@ use toml::Spanned;
 use toml::de::{DeTable, DeValue};
 
 use super::{is_valid_id, span_at, value_at};
-use crate::adapters::mapping_schema;
+use crate::adapters::MappingSchemas;
 use crate::diagnostic::Collector;
 use crate::validate::{KeyPath, Validator};
 
@@ -21,6 +21,7 @@ pub(super) fn check_devices(
     schema: &Value,
     document: &Spanned<DeTable<'_>>,
     value: &Spanned<DeValue<'_>>,
+    mapping_schemas: &mut MappingSchemas,
     out: &mut Collector<'_>,
 ) {
     let path = KeyPath::default().child("devices");
@@ -105,11 +106,11 @@ pub(super) fn check_devices(
         if !known.compiled_in {
             continue;
         }
-        match mapping_schema(kind) {
+        match mapping_schemas.get(known.kind) {
             Some(mapping_schema) => {
-                let mapping_validator = Validator::new(&mapping_schema);
+                let mapping_validator = Validator::new(mapping_schema);
                 mapping_validator.validate(
-                    &mapping_schema,
+                    mapping_schema,
                     mapping,
                     &device_path.child("mapping"),
                     out,

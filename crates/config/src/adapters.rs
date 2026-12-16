@@ -92,10 +92,45 @@ impl AdapterConfig {
 #[cfg(any(feature = "role-bridge", feature = "schema"))]
 #[must_use]
 pub(crate) fn mapping_schema(kind: &str) -> Option<serde_json::Value> {
+    #[cfg(test)]
+    MAPPING_SCHEMA_BUILDS.with(|builds| builds.set(builds.get() + 1));
     match kind {
         #[cfg(feature = "adapter-mqtt")]
         "mqtt" => Some(crate::schema::schema_of::<matter_rs_adapter_mqtt::Mapping>()),
         _ => None,
+    }
+}
+
+#[cfg(all(test, any(feature = "role-bridge", feature = "schema")))]
+thread_local! {
+    /// How often [`mapping_schema`] ran on this thread; tests run on their own threads.
+    pub(crate) static MAPPING_SCHEMA_BUILDS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// The mapping schemas of one configuration load, each built on first use and at most once per
+/// kind.
+///
+/// Generating a schema allocates tens of kilobytes; a file with hundreds of devices of one kind
+/// would otherwise build the same schema hundreds of times.
+#[cfg(feature = "role-bridge")]
+#[derive(Debug, Default)]
+pub(crate) struct MappingSchemas {
+    built: Vec<(&'static str, Option<serde_json::Value>)>,
+}
+
+#[cfg(feature = "role-bridge")]
+impl MappingSchemas {
+    /// The mapping schema of `kind`, see [`mapping_schema`].
+    pub(crate) fn get(&mut self, kind: &'static str) -> Option<&serde_json::Value> {
+        let index = match self.built.iter().position(|(built, _)| *built == kind) {
+            Some(index) => index,
+            None => {
+                self.built.push((kind, mapping_schema(kind)));
+                self.built.len() - 1
+            }
+        };
+        self.built[index].1.as_ref()
     }
 }
 
