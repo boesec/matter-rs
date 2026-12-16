@@ -235,7 +235,7 @@ fn resolve_device(config: &Config, generic: &Definition) -> Result<ResolvedDevic
                 label: part.label.clone(),
             })
             .collect(),
-        mapping: generic.settings.require::<Mapping>(&generic.key)?.clone(),
+        mapping: generic.settings.require_shared::<Mapping>(&generic.key)?,
     };
     let device = mapping::resolve(&definition).map_err(|errors| {
         let texts: Vec<String> = errors.iter().map(ToString::to_string).collect();
@@ -265,7 +265,7 @@ impl From<DeviceDefinition> for Definition {
                     label: part.label,
                 })
                 .collect(),
-            settings: DeviceSettings::new(definition.mapping),
+            settings: DeviceSettings::shared(definition.mapping),
         }
     }
 }
@@ -577,7 +577,9 @@ impl Runner {
             initial = initial.with(item.part, item.attribute.attribute, value);
             seen.push(item.constant.is_some());
         }
-        let handle = match self.ctx.devices().add(resolved.spec.clone(), initial).await {
+        // The bridge keeps the specification the adapter resolved, not a copy of it.
+        let spec = Arc::clone(&resolved.spec);
+        let handle = match self.ctx.devices().add(spec, initial).await {
             Ok(handle) => handle,
             Err(error) => {
                 log::warn!(
@@ -1804,7 +1806,7 @@ tls_ca = \"{}\"",
                 kind: DeviceKind::OnOffLight,
                 label: None,
             }],
-            mapping: toml::from_str(&format!("source = \"{source}\"")).unwrap(),
+            mapping: Arc::new(toml::from_str(&format!("source = \"{source}\"")).unwrap()),
         }
     }
 
@@ -1815,7 +1817,15 @@ tls_ca = \"{}\"",
         assert_eq!(generic.key, definition.key);
         assert_eq!(generic.name, "Lamp");
         assert_eq!(generic.parts[0].kind, DeviceKind::OnOffLight);
-        assert_eq!(generic.settings.get::<Mapping>(), Some(&definition.mapping));
+        assert_eq!(
+            generic.settings.get::<Mapping>(),
+            Some(&*definition.mapping)
+        );
+        // The settings carry the definition's mapping itself, not a copy.
+        assert!(Arc::ptr_eq(
+            &generic.settings.get_shared::<Mapping>().unwrap(),
+            &definition.mapping
+        ));
 
         let config = config("url = \"mqtt://broker\"");
         let resolved = resolve_devices(&config, &[generic]).expect("the mapping resolves");

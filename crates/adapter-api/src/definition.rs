@@ -67,6 +67,12 @@ pub struct PartDefinition {
 ///
 /// Cloning shares the value. The adapter reads it back with [`get`](Self::get), or with
 /// [`require`](Self::require) when a device without it cannot be served.
+///
+/// The value lives in an `Arc`. A host that keeps the value itself (the service keeps every
+/// device's settings in its configuration, to tell what a reload changes) builds the settings
+/// with [`shared`](Self::shared), so that host, supervisor and adapter hold one allocation
+/// instead of a copy each; an adapter that keeps the value takes it with
+/// [`get_shared`](Self::get_shared) or [`require_shared`](Self::require_shared).
 #[derive(Clone, Default)]
 pub struct DeviceSettings {
     value: Option<Arc<dyn Any + Send + Sync>>,
@@ -83,6 +89,15 @@ impl DeviceSettings {
         }
     }
 
+    /// Settings that carry a value the caller keeps as well: both hold the same allocation.
+    #[must_use]
+    pub fn shared<T: Any + Send + Sync>(value: Arc<T>) -> Self {
+        Self {
+            value: Some(value),
+            type_name: Some(core::any::type_name::<T>()),
+        }
+    }
+
     /// Settings without a value.
     #[must_use]
     pub fn none() -> Self {
@@ -93,6 +108,13 @@ impl DeviceSettings {
     #[must_use]
     pub fn get<T: Any>(&self) -> Option<&T> {
         self.value.as_deref()?.downcast_ref::<T>()
+    }
+
+    /// The value as a reference the caller may keep, if there is one and it is a `T`. Nothing
+    /// is copied: the result points to the value the settings carry.
+    #[must_use]
+    pub fn get_shared<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        Arc::clone(self.value.as_ref()?).downcast::<T>().ok()
     }
 
     /// Whether the settings carry no value.
@@ -114,16 +136,29 @@ impl DeviceSettings {
     /// [`Error::Config`] naming the device and both types when there is no value or it is of
     /// another type. The supervisor does not restart an adapter that returns it from its run.
     pub fn require<T: Any>(&self, key: &DeviceKey) -> Result<&T, Error> {
-        self.get::<T>().ok_or_else(|| {
-            let wanted = core::any::type_name::<T>();
-            Error::Config(match self.type_name {
-                None => {
-                    alloc::format!("device `{key}` has no settings; the adapter needs {wanted}")
-                }
-                Some(found) => alloc::format!(
-                    "device `{key}` carries settings of type {found}; the adapter needs {wanted}"
-                ),
-            })
+        self.get::<T>().ok_or_else(|| self.missing::<T>(key))
+    }
+
+    /// The value as a reference the caller may keep, for the device `key`; see
+    /// [`get_shared`](Self::get_shared).
+    ///
+    /// # Errors
+    ///
+    /// As [`require`](Self::require).
+    pub fn require_shared<T: Any + Send + Sync>(&self, key: &DeviceKey) -> Result<Arc<T>, Error> {
+        self.get_shared::<T>().ok_or_else(|| self.missing::<T>(key))
+    }
+
+    /// The error for settings that are no `T`.
+    fn missing<T: Any>(&self, key: &DeviceKey) -> Error {
+        let wanted = core::any::type_name::<T>();
+        Error::Config(match self.type_name {
+            None => {
+                alloc::format!("device `{key}` has no settings; the adapter needs {wanted}")
+            }
+            Some(found) => alloc::format!(
+                "device `{key}` carries settings of type {found}; the adapter needs {wanted}"
+            ),
         })
     }
 }
@@ -140,6 +175,7 @@ impl fmt::Debug for DeviceSettings {
 #[cfg(test)]
 mod tests {
     use alloc::string::{String, ToString};
+    use alloc::sync::Arc;
 
     use matter_rs_bridge::DeviceKey;
 
@@ -185,5 +221,41 @@ mod tests {
         let error = none.require::<Topic>(&key()).unwrap_err();
         assert!(error.to_string().contains("no settings"), "{error}");
         assert_eq!(alloc::format!("{none:?}"), "DeviceSettings(none)");
+    }
+
+    /// A host that keeps the settings value builds the settings around its own `Arc`, and an
+    /// adapter takes that very allocation back: nothing is copied on the way.
+    #[test]
+    fn shared_settings_are_one_allocation_for_host_and_adapter() {
+        let kept = Arc::new(Topic("hue/lamp".into()));
+        let settings = DeviceSettings::shared(Arc::clone(&kept));
+        assert!(!settings.is_empty());
+        assert!(settings.type_name().unwrap().ends_with("Topic"));
+        assert!(core::ptr::eq(settings.get::<Topic>().unwrap(), &*kept));
+
+        let taken = settings.get_shared::<Topic>().unwrap();
+        assert!(Arc::ptr_eq(&taken, &kept));
+        assert!(Arc::ptr_eq(
+            &settings.require_shared::<Topic>(&key()).unwrap(),
+            &kept
+        ));
+        // Settings built from a plain value share it just the same.
+        let own = DeviceSettings::new(7_u32);
+        assert!(core::ptr::eq(
+            &*own.get_shared::<u32>().unwrap(),
+            own.get::<u32>().unwrap()
+        ));
+
+        // Another type is refused like in `require`.
+        assert!(settings.get_shared::<String>().is_none());
+        let Err(Error::Config(message)) = settings.require_shared::<String>(&key()) else {
+            panic!("a wrong type is a configuration error");
+        };
+        assert!(message.contains("`lamp`"), "{message}");
+        assert!(message.contains("Topic"), "{message}");
+        let error = DeviceSettings::none()
+            .require_shared::<Topic>(&key())
+            .unwrap_err();
+        assert!(error.to_string().contains("no settings"), "{error}");
     }
 }

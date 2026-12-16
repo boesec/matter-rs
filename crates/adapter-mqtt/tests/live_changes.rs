@@ -8,6 +8,7 @@
 
 mod support;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use matter_rs_adapter_api::{DeviceUpdate, Health};
@@ -97,6 +98,37 @@ async fn lamp_and_thermometer() -> (u16, TestClient, Tap, Harness) {
     )
     .await;
     (port, source, tap, harness)
+}
+
+/// The adapter resolves a device's specification once and the bridge keeps that very one: a
+/// device is described once, not once per holder. That also holds for a device a change
+/// replaces while the adapter runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_adapter_shares_each_specification_with_the_bridge() {
+    let (_port, _source, _tap, harness) = lamp_and_thermometer().await;
+    // `None` for the moment in which a change has removed the device to add it again.
+    let try_spec = |key: &str| {
+        let key = DeviceKey::new(key).expect("a valid key");
+        harness.supervisor.bridge().device(&key)?.spec().ok()
+    };
+    let spec_of = |key: &str| try_spec(key).expect("the device is added");
+    // This reference, the bridge's and the adapter's.
+    let lamp = spec_of("lamp");
+    assert_eq!(Arc::strong_count(&lamp), 3);
+
+    let mut devices = two_devices();
+    devices[0].name = String::from("Desk lamp");
+    let update = harness.change_devices(&devices, &[], &["lamp"], &[]).await;
+    assert_eq!(update, DeviceUpdate::Live);
+    harness
+        .wait_for(|| try_spec("lamp").is_some_and(|spec| spec.name == "Desk lamp"))
+        .await;
+    let renamed = spec_of("lamp");
+    assert_eq!(renamed.name, "Desk lamp");
+    assert_eq!(Arc::strong_count(&renamed), 3);
+    // The replaced specification is held by nobody else any more.
+    assert_eq!(Arc::strong_count(&lamp), 1);
+    assert_eq!(Arc::strong_count(&spec_of("thermometer")), 3);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

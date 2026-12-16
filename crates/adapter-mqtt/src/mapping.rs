@@ -183,8 +183,9 @@ pub struct DeviceDefinition {
     pub name: String,
     /// The parts; one for a single device.
     pub parts: Vec<PartDefinition>,
-    /// The mapping.
-    pub mapping: Mapping,
+    /// The mapping. Shared: the configuration keeps it for the next reload, the supervisor for
+    /// the next start of the adapter, and all of them hold this one allocation.
+    pub mapping: Arc<Mapping>,
 }
 
 /// One part of a device.
@@ -275,8 +276,9 @@ fn boxed(transform: Transform) -> Option<Box<Transform>> {
 /// and publish.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedDevice {
-    /// The specification the device is added with.
-    pub spec: DeviceSpec,
+    /// The specification the device is added with. Shared with the bridge, which keeps it for
+    /// as long as the device is added.
+    pub spec: Arc<DeviceSpec>,
     /// The source, `<adapter>/<device>`.
     pub source: String,
     /// The `<adapter>/connected` topic of the source adapter. Not read when
@@ -619,7 +621,7 @@ pub fn resolve(definition: &DeviceDefinition) -> Result<ResolvedDevice, Vec<Mapp
             .collect(),
     };
     Ok(ResolvedDevice {
-        spec,
+        spec: Arc::new(spec),
         source: mapping.source.clone(),
         connected_topic: Arc::from(format!("{source_adapter}/connected")),
         source_availability,
@@ -668,15 +670,21 @@ mod tests {
     use matter_rs_bridge::{DeviceKey, DeviceKind};
     use matter_rs_engine::Value;
 
+    use std::sync::Arc;
+
     use super::{DeviceDefinition, Mapping, MappingError, PartDefinition, resolve};
     use crate::transform::Transform;
+
+    fn parsed(mapping: &str) -> Arc<Mapping> {
+        Arc::new(toml::from_str(mapping).expect("the mapping parses"))
+    }
 
     fn definition(kind: DeviceKind, mapping: &str) -> DeviceDefinition {
         DeviceDefinition {
             key: DeviceKey::new("lamp").unwrap(),
             name: String::from("Lamp"),
             parts: vec![PartDefinition { kind, label: None }],
-            mapping: toml::from_str(mapping).expect("the mapping parses"),
+            mapping: parsed(mapping),
         }
     }
 
@@ -867,10 +875,9 @@ scale = [0, 1]
                     label: None,
                 },
             ],
-            mapping: toml::from_str(
+            mapping: parsed(
                 "source = \"strip/one\"\nparts = [{ prefix = \"left\" }, { items = { temperature = { factor = 100 } } }]\n[items.name]\n",
-            )
-            .unwrap(),
+            ),
         };
         let resolved = resolve(&strip).expect("resolves");
         assert_eq!(
@@ -893,15 +900,14 @@ scale = [0, 1]
         assert_eq!(resolved.spec.parts[0].label.as_deref(), Some("Left"));
 
         let wrong = DeviceDefinition {
-            mapping: toml::from_str("source = \"strip/one\"\n[items.on-off]\ninvert = true\n")
-                .unwrap(),
+            mapping: parsed("source = \"strip/one\"\n[items.on-off]\ninvert = true\n"),
             ..strip.clone()
         };
         let errors = resolve(&wrong).unwrap_err();
         assert!(errors[0].to_string().contains("composed"), "{}", errors[0]);
 
         let count = DeviceDefinition {
-            mapping: toml::from_str("source = \"strip/one\"\nparts = [{}]\n").unwrap(),
+            mapping: parsed("source = \"strip/one\"\nparts = [{}]\n"),
             ..strip
         };
         let errors = resolve(&count).unwrap_err();

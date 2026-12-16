@@ -435,6 +435,16 @@ items.temperature.factor = 100
         let definitions = config.mqtt_devices("home");
         assert_eq!(definitions.len(), 2);
         assert_eq!(definitions[0].key.as_str(), "lamp");
+        // The definitions the adapter and its supervisor get point to the mapping the
+        // configuration keeps, also as the settings of the generic definition.
+        let DeviceMapping::Mqtt(kept) = &lamp.mapping;
+        assert!(std::sync::Arc::ptr_eq(&definitions[0].mapping, kept));
+        let generic = matter_rs_adapter_api::DeviceDefinition::from(definitions[0].clone());
+        let carried = generic
+            .settings
+            .get_shared::<matter_rs_adapter_mqtt::Mapping>()
+            .expect("the settings carry the mapping");
+        assert!(std::sync::Arc::ptr_eq(&carried, kept));
         assert_eq!(definitions[1].parts[0].kind, DeviceKind::TemperatureSensor);
         assert!(config.mqtt_devices("other").is_empty());
         assert_eq!(

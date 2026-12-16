@@ -796,6 +796,31 @@ fn composed_siblings_get_tags() {
     harness.stop();
 }
 
+/// The bridge keeps the specification it is given: an adapter that passes it as an `Arc`
+/// shares it with the bridge, and nothing of the device is copied.
+#[test]
+fn a_shared_specification_is_kept_not_copied() {
+    let harness = Harness::start();
+    let (spec, initial) = composed_strip();
+    let spec = Arc::new(spec);
+    let handle =
+        block_on(harness.bridge.add_device(Arc::clone(&spec), initial)).expect("the device adds");
+    assert!(Arc::ptr_eq(&handle.spec().unwrap(), &spec));
+    // The adapter's reference and the bridge's, and the one just taken and dropped.
+    assert_eq!(Arc::strong_count(&spec), 2);
+
+    // A plain specification is taken as it is.
+    let plain = DeviceSpec::single(key("lamp"), "Lamp", DeviceKind::OnOffLight);
+    let lamp = harness.add(plain.clone(), required_values(DeviceKind::OnOffLight));
+    assert_eq!(*lamp.spec().unwrap(), plain);
+
+    // Removing the device gives the bridge's reference back.
+    block_on(harness.bridge.remove_device(&spec.key)).unwrap();
+    assert_eq!(Arc::strong_count(&spec), 1);
+    assert!(matches!(handle.spec(), Err(Error::UnknownDevice(_))));
+    harness.stop();
+}
+
 #[test]
 fn remove_cascades() {
     let harness = Harness::start();

@@ -121,7 +121,8 @@ struct State {
 }
 
 struct Device {
-    spec: DeviceSpec,
+    /// The specification, shared with the adapter that added the device.
+    spec: Arc<DeviceSpec>,
     endpoints: Vec<PlannedEndpoint>,
     /// The written values the device keeps across restarts, by slot part, cluster and attribute.
     persisted: BTreeMap<(u16, ClusterId, AttributeId), Value>,
@@ -285,6 +286,10 @@ impl Bridge {
     /// The returned handle is how the adapter reports values and events for the device. A
     /// device whose key was numbered before gets its old endpoint numbers back.
     ///
+    /// The bridge keeps the specification for [`DeviceHandle::spec`]. An adapter that keeps it
+    /// as well passes an `Arc<DeviceSpec>` and shares it with the bridge instead of handing
+    /// over a copy; a plain [`DeviceSpec`] is taken as it is.
+    ///
     /// # Errors
     ///
     /// [`Error::DuplicateDevice`] when the key is added already, [`Error::InvalidSpec`] for an
@@ -295,9 +300,10 @@ impl Bridge {
     /// Nothing of the device is left on the node after an error.
     pub async fn add_device(
         &self,
-        spec: DeviceSpec,
+        spec: impl Into<Arc<DeviceSpec>>,
         initial: InitialValues,
     ) -> Result<DeviceHandle, Error> {
+        let spec: Arc<DeviceSpec> = spec.into();
         let inner = &self.inner;
         let key = spec.key.clone();
         let numbers = inner.state.with(|state| {
@@ -1181,17 +1187,17 @@ impl DeviceHandle {
         &self.key
     }
 
-    /// The specification the device was added with.
+    /// The specification the device was added with; the bridge's own reference, not a copy.
     ///
     /// # Errors
     ///
     /// [`Error::UnknownDevice`] when the device was removed.
-    pub fn spec(&self) -> Result<DeviceSpec, Error> {
+    pub fn spec(&self) -> Result<Arc<DeviceSpec>, Error> {
         self.inner.state.with(|state| {
             state
                 .devices
                 .get(&self.key)
-                .map(|device| device.spec.clone())
+                .map(|device| Arc::clone(&device.spec))
                 .ok_or_else(|| Error::UnknownDevice(self.key.clone()))
         })
     }

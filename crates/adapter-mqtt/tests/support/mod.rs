@@ -600,7 +600,7 @@ pub fn device(key: &str, kind: DeviceKind, mapping: &str) -> DeviceDefinition {
         key: DeviceKey::new(key).expect("a valid key"),
         name: key.to_owned(),
         parts: vec![matter_rs_adapter_mqtt::PartDefinition { kind, label: None }],
-        mapping: toml::from_str(mapping).expect("the mapping parses"),
+        mapping: std::sync::Arc::new(toml::from_str(mapping).expect("the mapping parses")),
     }
 }
 
