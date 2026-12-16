@@ -30,6 +30,10 @@ Group=matter-rs
 # The default state directory of a non-root user is $XDG_STATE_HOME/matter-rs; pointing it at
 # /var/lib makes the default /var/lib/matter-rs, the directory systemd creates below.
 Environment=XDG_STATE_HOME=/var/lib
+# glibc keeps per-thread malloc arenas with free memory after start-up, a few kB per bridged
+# endpoint. Two arenas (one for the Matter engine thread, one for the rest) return most of that
+# slack; musl ignores the variable.
+Environment=MALLOC_ARENA_MAX=2
 StateDirectory=matter-rs
 StateDirectoryMode=0700
 UMask=0077
