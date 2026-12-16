@@ -741,13 +741,15 @@ fn sighup_applies_a_new_log_level() {
     let output = lines.join("\n");
     assert_eq!(status.code(), Some(0), "{output}");
     assert!(!output.contains("restart required"), "{output}");
-    assert_eq!(
-        lines.iter().filter(|line| is_debug(line)).count(),
-        lines
-            .iter()
-            .filter(|line| line.contains("reload: the log level was changed"))
-            .count(),
-        "only the line of the change is logged at debug: {output}"
+    // Dependencies may log their own debug lines while the level is debug, so only the part after
+    // the level is back at info is checked: it must stay free of debug lines until exit.
+    let lowered = lines
+        .iter()
+        .position(|line| line.contains("log level set to info"))
+        .expect("the output has the line that lowers the level");
+    assert!(
+        !lines[lowered..].iter().any(is_debug),
+        "no debug line after the level is lowered again: {output}"
     );
 }
 
