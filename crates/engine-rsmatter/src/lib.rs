@@ -10,7 +10,7 @@
 //!
 //! # How it works
 //!
-//! [`RsMatterEngine::start`] spawns one OS thread per node. That thread owns everything
+//! [`Engine::start`](matter_rs_engine::Engine::start) spawns one OS thread per node. That thread owns everything
 //! rs-matter needs (the `Matter` object, the interaction model, the responders, the sockets, the
 //! endpoint table) and drives rs-matter's futures with a single-threaded executor, exactly as
 //! rs-matter's own examples do. rs-matter's futures are not `Send`, so nothing of them ever
