@@ -25,6 +25,8 @@ pub(crate) struct Footprint {
     pub(crate) profiles: Vec<Profile>,
     /// The engine example that stands in for a bridge with devices.
     pub(crate) example: Example,
+    /// The scale case: the example and a profile with many devices.
+    pub(crate) scale: Option<Scale>,
 }
 
 /// One build profile: a feature set of the service binary.
@@ -81,6 +83,43 @@ pub(crate) struct Example {
     pub(crate) budget: Budget,
 }
 
+/// The scale case: a bridge with many devices, measured on the engine example and on the
+/// service binary of one profile, on the host target. The binaries are those of the other cases,
+/// so only memory is measured.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Scale {
+    /// How many bridged devices are added or configured.
+    pub(crate) devices: u16,
+    /// Every this many devices one is composed of a parent and two parts.
+    pub(crate) composed_every: u16,
+    /// The device kinds the other devices take in turn, by the device's index.
+    pub(crate) single_kinds: Vec<String>,
+    /// The profile whose service binary runs with the devices configured.
+    pub(crate) profile: String,
+    /// The budgets of the example with the devices: resident set size and heap peak.
+    #[serde(default)]
+    pub(crate) example_budget: Budget,
+    /// The budgets of the profile with the devices: resident set size.
+    #[serde(default)]
+    pub(crate) profile_budget: Budget,
+}
+
+/// What the subject names of the scale case end with.
+const SCALE_SUFFIX: &str = "-scale";
+
+impl Scale {
+    /// The subject name of the example in the scale case.
+    pub(crate) fn example_subject(&self, example: &Example) -> String {
+        format!("{}{SCALE_SUFFIX}", example.name)
+    }
+
+    /// The subject name of the profile in the scale case.
+    pub(crate) fn profile_subject(&self) -> String {
+        format!("{}{SCALE_SUFFIX}", self.profile)
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -119,15 +158,46 @@ impl Footprint {
         self.profiles.iter().filter(|profile| !profile.planned)
     }
 
-    /// The budget of a subject (a profile name or the example's name) on a target.
+    /// The budget of a subject (a profile name, the example's name or a subject of the scale
+    /// case) on a target.
     pub(crate) fn budget(&self, subject: &str, target: &str) -> Option<&Budget> {
         if subject == self.example.name {
             return (target == self.host_target).then_some(&self.example.budget);
+        }
+        if let Some(budget) = self.scale_budget(subject) {
+            return (target == self.host_target).then_some(budget);
         }
         self.profiles
             .iter()
             .find(|profile| profile.name == subject)
             .and_then(|profile| profile.budget.get(target))
+    }
+
+    /// The budget of a subject of the scale case; `None` for any other subject.
+    fn scale_budget(&self, subject: &str) -> Option<&Budget> {
+        let scale = self.scale.as_ref()?;
+        if subject == scale.example_subject(&self.example) {
+            Some(&scale.example_budget)
+        } else if subject == scale.profile_subject() {
+            Some(&scale.profile_budget)
+        } else {
+            None
+        }
+    }
+
+    /// The subjects of the scale case with the budgets they may have: (subject, budget,
+    /// whether the subject has a heap peak).
+    pub(crate) fn scale_subjects(&self) -> Vec<(String, &Budget, bool)> {
+        self.scale.as_ref().map_or_else(Vec::new, |scale| {
+            vec![
+                (
+                    scale.example_subject(&self.example),
+                    &scale.example_budget,
+                    true,
+                ),
+                (scale.profile_subject(), &scale.profile_budget, false),
+            ]
+        })
     }
 
     fn check(&self) -> Result<(), String> {
@@ -188,6 +258,58 @@ impl Footprint {
         {
             return Err(String::from("example: the endpoints exceed 16 bits"));
         }
+        if let Some(scale) = &self.scale {
+            self.check_scale(scale, &names)?;
+        }
+        Ok(())
+    }
+
+    fn check_scale(&self, scale: &Scale, profiles: &[&str]) -> Result<(), String> {
+        if scale.devices == 0 {
+            return Err(String::from("scale: devices must be at least 1"));
+        }
+        for kind in &scale.single_kinds {
+            if kind.is_empty()
+                || !kind
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            {
+                return Err(format!("scale: device kind {kind:?} is not kebab-case"));
+            }
+        }
+        crate::scale::plan(scale, self.example.first_endpoint)?;
+        if !self
+            .active_profiles()
+            .any(|profile| profile.name == scale.profile)
+        {
+            return Err(format!(
+                "scale: profile {:?} is not a profile that is built",
+                scale.profile
+            ));
+        }
+        for subject in [
+            scale.example_subject(&self.example),
+            scale.profile_subject(),
+        ] {
+            if profiles.contains(&subject.as_str()) {
+                return Err(format!(
+                    "scale: the subject {subject} is also a profile name"
+                ));
+            }
+        }
+        if scale.example_budget.max_binary_bytes.is_some()
+            || scale.profile_budget.max_binary_bytes.is_some()
+        {
+            return Err(String::from(
+                "scale: the binaries are those of the other cases; only memory is budgeted",
+            ));
+        }
+        if scale.profile_budget.max_heap_peak_bytes.is_some() {
+            return Err(String::from(
+                "scale: the service binary's heap peak is not measured yet; only the example \
+                 has max_heap_peak_bytes",
+            ));
+        }
         Ok(())
     }
 
@@ -206,6 +328,30 @@ impl Footprint {
                     self.example.budget.set(row.metric, budget);
                 }
                 continue;
+            }
+            if let Some(scale) = &mut self.scale {
+                let example_subject = scale.example_subject(&self.example);
+                let profile_subject = scale.profile_subject();
+                // The scale case measures memory on the host only; its service has no heap
+                // peak.
+                let target = if row.subject == example_subject {
+                    Some((&mut scale.example_budget, true))
+                } else if row.subject == profile_subject {
+                    Some((&mut scale.profile_budget, false))
+                } else {
+                    None
+                };
+                if let Some((target, heap_peak)) = target {
+                    let applies = match row.metric {
+                        Metric::Rss => true,
+                        Metric::HeapPeak => heap_peak,
+                        Metric::BinarySize | Metric::RssHighWater => false,
+                    };
+                    if applies && row.target == self.host_target {
+                        target.set(row.metric, budget);
+                    }
+                    continue;
+                }
             }
             if let Some(profile) = self
                 .profiles
@@ -274,6 +420,36 @@ impl Footprint {
             "max_heap_peak_bytes",
             example.budget.max_heap_peak_bytes,
         );
+        if let Some(scale) = &self.scale {
+            out.push('\n');
+            out.push_str(SCALE_COMMENT);
+            out.push_str("[scale]\n");
+            let _ = writeln!(out, "devices = {}", scale.devices);
+            let _ = writeln!(out, "composed_every = {}", scale.composed_every);
+            let _ = writeln!(out, "single_kinds = {}", string_array(&scale.single_kinds));
+            let _ = writeln!(out, "profile = {}", quoted(&scale.profile));
+            out.push('\n');
+            out.push_str(SCALE_EXAMPLE_BUDGET_COMMENT);
+            out.push_str("[scale.example_budget]\n");
+            render_key(
+                &mut out,
+                "max_rss_bytes",
+                scale.example_budget.max_rss_bytes,
+            );
+            render_key(
+                &mut out,
+                "max_heap_peak_bytes",
+                scale.example_budget.max_heap_peak_bytes,
+            );
+            out.push('\n');
+            out.push_str(SCALE_PROFILE_BUDGET_COMMENT);
+            out.push_str("[scale.profile_budget]\n");
+            render_key(
+                &mut out,
+                "max_rss_bytes",
+                scale.profile_budget.max_rss_bytes,
+            );
+        }
         out
     }
 }
@@ -308,6 +484,26 @@ const EXAMPLE_COMMENT: &str = "\
 
 const EXAMPLE_BUDGET_COMMENT: &str = "\
 # Budgets on the host target.
+";
+
+const SCALE_COMMENT: &str = "\
+# The scale case: a bridge with many devices, in the device mix of the interop scale scenario.
+# Every `composed_every`-th device is composed of a parent and two parts; the others take the
+# `single_kinds` in turn. Measured on the host target, with the binaries of the cases above, so
+# memory only: `<example>-scale` is the engine example with the devices added through its line
+# protocol (a composed device as a `bridged-node` with two on/off lights as its parts) and an
+# endpoint capacity of exactly these devices; `<profile>-scale` is `matter-rs run` of `profile`
+# with the devices configured for an MQTT adapter whose broker address has no broker listening
+# (a composed device with two `on-off-plug-in-unit` parts), the endpoint limit derived from the
+# configuration. The configuration is generated for the run.
+";
+
+const SCALE_EXAMPLE_BUDGET_COMMENT: &str = "\
+# The example: the resident set size once the last device is served, and the heap peak.
+";
+
+const SCALE_PROFILE_BUDGET_COMMENT: &str = "\
+# The service: the resident set size a few seconds after the node is running.
 ";
 
 fn render_key(out: &mut String, key: &str, value: Option<u64>) {
@@ -392,7 +588,7 @@ mod tests {
 
     #[test]
     fn invalid_files_are_refused_with_a_reason() {
-        let cases: [(&str, &str, &str); 9] = [
+        let cases: [(&str, &str, &str); 17] = [
             (
                 "max_binary_bytes = 4_000_000",
                 "max_binarry_bytes = 4_000_000",
@@ -438,6 +634,42 @@ name = \"full-bridge\"",
 ",
                 "planned and cannot have budgets",
             ),
+            (
+                "devices = 250",
+                "devices = 0",
+                "scale: devices must be at least 1",
+            ),
+            ("composed_every = 5", "composed_every = 0", "composed_every"),
+            (
+                "single_kinds = [\"on-off-light\", \"dimmable-light\", \"contact-sensor\", \"temperature-sensor\"]",
+                "single_kinds = []",
+                "single_kinds must name at least one kind",
+            ),
+            (
+                "\"contact-sensor\", \"temperature",
+                "\"Contact Sensor\", \"temperature",
+                "is not kebab-case",
+            ),
+            (
+                "devices = 250",
+                "devices = 60000",
+                "the endpoints exceed 16 bits",
+            ),
+            (
+                "profile = \"full-bridge\"",
+                "profile = \"controller\"",
+                "not a profile that is built",
+            ),
+            (
+                "max_rss_bytes = 14_000_000",
+                "max_rss_bytes = 14_000_000\nmax_heap_peak_bytes = 1",
+                "scale: the service binary's heap peak",
+            ),
+            (
+                "[scale.example_budget]\n",
+                "[scale.example_budget]\nmax_binary_bytes = 1\n",
+                "only memory is budgeted",
+            ),
         ];
         for (from, to, expected) in cases {
             assert!(FIXTURE.contains(from), "the fixture contains {from:?}");
@@ -445,6 +677,63 @@ name = \"full-bridge\"",
             let error = Footprint::parse(&text).expect_err(expected);
             assert!(error.contains(expected), "{expected:?} not in: {error}");
         }
+    }
+
+    /// The scale case is optional, and its budget keys that are absent render as "measure
+    /// only" and read back as absent.
+    #[test]
+    fn scale_section_is_optional_and_measure_only_round_trips() {
+        let start = FIXTURE
+            .find("\n[scale]")
+            .expect("the fixture has a scale case");
+        let without = Footprint::parse(&FIXTURE[..=start]).expect("valid without a scale case");
+        assert_eq!(without.scale, None);
+        assert!(!without.render().contains("[scale]"));
+        assert!(without.scale_subjects().is_empty());
+
+        let mut footprint = Footprint::parse(FIXTURE).expect("the fixture is valid");
+        let scale = footprint.scale.as_mut().expect("the scale case");
+        scale.example_budget = super::Budget::default();
+        scale.profile_budget = super::Budget::default();
+        let text = footprint.render();
+        assert!(
+            text.contains(
+                "[scale.example_budget]\n# max_rss_bytes = (measure only)\n\
+                 # max_heap_peak_bytes = (measure only)\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("[scale.profile_budget]\n# max_rss_bytes = (measure only)\n"),
+            "{text}"
+        );
+        assert_eq!(Footprint::parse(&text), Ok(footprint));
+    }
+
+    #[test]
+    fn scale_subjects_have_their_budgets_on_the_host_only() {
+        let footprint = Footprint::parse(FIXTURE).expect("the fixture is valid");
+        let host = footprint.host_target.as_str();
+        let cross = footprint.cross_targets[0].as_str();
+        let example = footprint
+            .budget("onoff_node-scale", host)
+            .expect("the example's scale budget");
+        assert_eq!(example.max_rss_bytes, Some(8_000_000));
+        assert_eq!(example.max_heap_peak_bytes, Some(1_200_000));
+        let service = footprint
+            .budget("full-bridge-scale", host)
+            .expect("the service's scale budget");
+        assert_eq!(service.max_rss_bytes, Some(14_000_000));
+        assert_eq!(footprint.budget("full-bridge-scale", cross), None);
+        assert_eq!(footprint.budget("minimal-bridge-scale", host), None);
+        // A profile named like a scale subject is refused.
+        let clash = FIXTURE.replacen(
+            "name = \"minimal-bridge\"",
+            "name = \"full-bridge-scale\"",
+            1,
+        );
+        let error = Footprint::parse(&clash).expect_err("a subject twice");
+        assert!(error.contains("also a profile name"), "{error}");
     }
 
     #[test]
@@ -475,6 +764,12 @@ name = \"full-bridge\"",
                 row("full-bridge", &cross, Metric::BinarySize, None),
                 row("onoff_node", &host, Metric::HeapPeak, Some(3_000_000)),
                 row("controller", &host, Metric::BinarySize, Some(5)),
+                row("onoff_node-scale", &host, Metric::Rss, Some(1_000_000)),
+                row("onoff_node-scale", &host, Metric::RssHighWater, Some(9)),
+                row("full-bridge-scale", &host, Metric::Rss, Some(2_000_000)),
+                // Neither a heap peak of the service nor a cross target is budgeted.
+                row("full-bridge-scale", &host, Metric::HeapPeak, Some(7)),
+                row("full-bridge-scale", &cross, Metric::Rss, Some(7)),
             ],
             15,
         );
@@ -489,6 +784,17 @@ name = \"full-bridge\"",
         );
         assert!(footprint.profiles[2].planned);
         assert!(footprint.profiles[2].budget.is_empty());
+        let scale = footprint.scale.as_ref().expect("the scale case");
+        assert_eq!(scale.example_budget.max_rss_bytes, Some(1_150_976));
+        // Not measured in this run: kept.
+        assert_eq!(scale.example_budget.max_heap_peak_bytes, Some(1_200_000));
+        assert_eq!(scale.profile_budget.max_rss_bytes, Some(2_300_928));
+        assert_eq!(scale.profile_budget.max_heap_peak_bytes, None);
+        // The full bridge's own budgets are not touched by its scale case.
+        assert_eq!(
+            footprint.profiles[1].budget[&host].max_rss_bytes,
+            Some(13_000_000)
+        );
         // The result is a valid file again.
         assert_eq!(Footprint::parse(&footprint.render()), Ok(footprint));
     }
