@@ -1413,9 +1413,9 @@ async fn a_broker_without_the_list_times_out_naming_the_topic() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unreachable_broker_fails_at_once_without_the_credentials() {
-    let port = support::free_port();
+    let closed = support::ClosedPort::new();
     let config = config(
-        port,
+        closed.port,
         "username = \"bridge\"\npassword = \"hunter2-secret\"\n",
     );
     let started = std::time::Instant::now();
