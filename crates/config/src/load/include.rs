@@ -162,6 +162,7 @@ impl<'f> Included<'f> {
         main: &Spanned<DeTable<'_>>,
         main_source: &ConfigSource<'_>,
         schema: &serde_json::Value,
+        mapping_schemas: &mut crate::adapters::MappingSchemas,
         main_out: &mut Collector<'_>,
     ) -> Self {
         let mut out = Collector::new(&file.name, &file.text);
@@ -181,7 +182,14 @@ impl<'f> Included<'f> {
         check_top_level(&document, &mut out);
         if let Some(devices) = value_at(&document, &["devices"]) {
             let validator = crate::validate::Validator::new(schema);
-            super::devices::check_devices(&validator, schema, main, devices, &mut out);
+            super::devices::check_devices(
+                &validator,
+                schema,
+                main,
+                devices,
+                mapping_schemas,
+                &mut out,
+            );
         }
         check_duplicate_ids(main, main_source, main_out, &document, file, &mut out);
 

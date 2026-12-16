@@ -20,6 +20,11 @@
 //! [`Supervisor::update_devices`] changes the devices of one. None of them touches another
 //! instance or its devices.
 //!
+//! The devices of a run, and the added and changed devices of a change handed to a running
+//! adapter, are each one batch: the supervisor reserves their endpoint numbers on the bridge
+//! ([`Bridge::reserve_numbers`]) before the adapter sees them, so that the numbering is written
+//! once per batch instead of once per added device.
+//!
 //! This is the one library crate on the product side that spawns tasks; the contract itself
 //! stays runtime-neutral.
 
@@ -397,6 +402,7 @@ impl Supervisor {
         let live = match slot.running() {
             Some(run) => {
                 let forgotten = inner.forget(&slot, &removed).await;
+                inner.reserve_numbers(&slot, change.added.iter().chain(&change.changed));
                 match run.push_device_change(definitions, change) {
                     Ok(()) => Some(forgotten),
                     Err(_) => None,
@@ -645,6 +651,25 @@ impl Inner {
         first
     }
 
+    /// Numbers the endpoints of a batch of devices before the adapter adds them, so that the
+    /// bridge writes its numbering once for the batch instead of once per device. A failure
+    /// only costs that saving: each add then writes the numbers it needs before it serves them.
+    fn reserve_numbers<'d>(
+        &self,
+        slot: &Slot,
+        definitions: impl IntoIterator<Item = &'d DeviceDefinition>,
+    ) {
+        let batch = definitions
+            .into_iter()
+            .map(|definition| (&definition.key, definition.parts.len()));
+        if let Err(error) = self.bridge.reserve_numbers(batch) {
+            log::warn!(
+                "the endpoint numbers of adapter {}'s devices are not reserved ahead: {error}",
+                slot.id
+            );
+        }
+    }
+
     /// Hands a command to the adapter that owns the device, or answers it when it cannot.
     async fn route(&self, command: CommandEvent) {
         let owner = self.ownership.owner_of(&command.key);
@@ -848,6 +873,9 @@ async fn supervise(inner: Arc<Inner>, slot: Arc<Slot>) {
                 continue;
             }
         };
+        // The devices of a run are one batch: numbered and written once, before the adapter
+        // adds them.
+        inner.reserve_numbers(&slot, setup.definitions.iter());
         let run = RunState::new(options.command_capacity);
         let ctx = AdapterContext::new(
             slot.id.clone(),

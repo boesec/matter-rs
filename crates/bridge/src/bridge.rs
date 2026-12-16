@@ -107,6 +107,9 @@ struct State {
     devices: BTreeMap<DeviceKey, Device>,
     by_endpoint: BTreeMap<EndpointId, DeviceKey>,
     numbering: Numbering,
+    /// Whether `numbering` has slots the storage does not have yet. Every path that serves an
+    /// endpoint writes the numbering first when this is set.
+    numbering_unsaved: bool,
     pending: Vec<Pending>,
     queued: VecDeque<CommandEvent>,
     waker: Option<Waker>,
@@ -151,6 +154,17 @@ struct PendingShared {
 }
 
 impl State {
+    /// The number of a slot, see [`Numbering::assign`]; a new number marks the numbering as
+    /// unsaved.
+    fn assign(&mut self, slot: Slot) -> Result<EndpointId, Error> {
+        let known = self.numbering.is_assigned(&slot);
+        let number = self.numbering.assign(slot)?;
+        if !known {
+            self.numbering_unsaved = true;
+        }
+        Ok(number)
+    }
+
     fn wake(&mut self) {
         if let Some(waker) = self.waker.take() {
             waker.wake();
@@ -248,6 +262,7 @@ impl Bridge {
                     devices: BTreeMap::new(),
                     by_endpoint: BTreeMap::new(),
                     numbering,
+                    numbering_unsaved: false,
                     pending: Vec::new(),
                     queued: VecDeque::new(),
                     waker: None,
@@ -284,7 +299,7 @@ impl Bridge {
                 return Err(Error::DuplicateDevice(key.clone()));
             }
             let parent = if spec.is_composed() {
-                Some(state.numbering.assign(Slot::parent(&key))?)
+                Some(state.assign(Slot::parent(&key))?)
             } else {
                 None
             };
@@ -294,9 +309,11 @@ impl Bridge {
                     key: key.clone(),
                     reason: String::from("too many parts"),
                 })?;
-                parts.push(state.numbering.assign(Slot::part(&key, part))?);
+                parts.push(state.assign(Slot::part(&key, part))?);
             }
-            inner.persist_numbering(state)?;
+            // Before any endpoint is served: a number a controller has seen must survive a
+            // crash. Numbers reserved for a batch are written already.
+            inner.persist_unsaved_numbering(state)?;
             Ok(Numbers { parent, parts })
         })?;
 
@@ -355,6 +372,47 @@ impl Bridge {
         Ok(DeviceHandle {
             inner: Arc::clone(inner),
             key,
+        })
+    }
+
+    /// Numbers the endpoints of a batch of devices before they are added, and writes the
+    /// numbering once for the whole batch.
+    ///
+    /// Each item is a device key and the number of parts of its specification; a device with
+    /// more than one part gets a parent endpoint as well, as [`add_device`](Self::add_device)
+    /// gives it. A slot numbered before keeps its number. Nothing is added to the node: a later
+    /// `add_device` of these devices takes the reserved numbers without writing the numbering
+    /// again. Adding the devices one by one without this writes the whole numbering once per
+    /// device, which grows with the square of the number of devices.
+    ///
+    /// The numbers stay reserved like those of a removed device until the device is forgotten.
+    /// Items without parts are skipped; `add_device` refuses such a specification anyway.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::EndpointsExhausted`] when no number is free, [`Error::Storage`] when the
+    /// numbering cannot be written. The numbers assigned before the error stay reserved; the
+    /// next `add_device` writes them before it serves an endpoint.
+    pub fn reserve_numbers<'k>(
+        &self,
+        devices: impl IntoIterator<Item = (&'k DeviceKey, usize)>,
+    ) -> Result<(), Error> {
+        self.inner.state.with(|state| {
+            let assigned = devices.into_iter().try_for_each(|(key, parts)| {
+                if parts > 1 {
+                    state.assign(Slot::parent(key))?;
+                }
+                for index in 0..parts {
+                    let Ok(part) = PartIndex::try_from(index) else {
+                        break;
+                    };
+                    state.assign(Slot::part(key, part))?;
+                }
+                Ok::<_, Error>(())
+            });
+            // What was assigned is written even when the batch stopped early.
+            let persisted = self.inner.persist_unsaved_numbering(state);
+            assigned.and(persisted)
         })
     }
 
@@ -872,12 +930,24 @@ impl Inner {
     }
 
     /// Writes the numbering to the storage. Called with the state locked, so that two changes
-    /// cannot overwrite each other's entries.
-    fn persist_numbering(&self, state: &State) -> Result<(), Error> {
+    /// cannot overwrite each other's entries. Until the write succeeds the numbering counts as
+    /// unsaved, so that the next add writes it before it serves an endpoint.
+    fn persist_numbering(&self, state: &mut State) -> Result<(), Error> {
+        state.numbering_unsaved = true;
         self.storage.store(MAP_KEY, &state.numbering.encode_map())?;
         self.storage
             .store(NEXT_KEY, &state.numbering.encode_next())?;
+        state.numbering_unsaved = false;
         Ok(())
+    }
+
+    /// Writes the numbering when it has slots the storage does not have yet.
+    fn persist_unsaved_numbering(&self, state: &mut State) -> Result<(), Error> {
+        if state.numbering_unsaved {
+            self.persist_numbering(state)
+        } else {
+            Ok(())
+        }
     }
 
     /// Persists a written value in the device's entry.

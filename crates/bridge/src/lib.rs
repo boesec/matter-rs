@@ -19,7 +19,9 @@
 //! - Endpoint numbers are stable across restarts: a persisted map from device key and part to
 //!   endpoint number plus a counter, kept in the storage under `bridge/endpoints/` (see
 //!   [`numbering`]). The aggregator is endpoint 1, the first bridged endpoint 2. A removed device
-//!   keeps its numbers until it is forgotten.
+//!   keeps its numbers until it is forgotten. A number is written before its endpoint is served;
+//!   [`Bridge::reserve_numbers`] numbers a batch of devices with one write instead of one per
+//!   device.
 //! - Every bridged device carries the Bridged Device Basic Information cluster on its top
 //!   endpoint: `NodeLabel` (writable by controllers, persisted, reported as
 //!   [`DeviceCommand::Rename`]), `Reachable` (with `ReachableChanged`) and a stable `UniqueID`

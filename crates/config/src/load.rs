@@ -238,7 +238,17 @@ pub(crate) fn load_with_build(
     }
 
     let schema = config_schema();
-    check_structure(&document, &schema, build, &mut out);
+    // Shared by the devices of this file and of the devices file.
+    #[cfg(feature = "role-bridge")]
+    let mut mapping_schemas = crate::adapters::MappingSchemas::default();
+    check_structure(
+        &document,
+        &schema,
+        build,
+        #[cfg(feature = "role-bridge")]
+        &mut mapping_schemas,
+        &mut out,
+    );
 
     // The devices file, when the configuration names one: read and checked on its own, with its
     // own diagnostics, against the adapters and the device ids of this file.
@@ -249,9 +259,16 @@ pub(crate) fn load_with_build(
         None
     };
     #[cfg(feature = "role-bridge")]
-    let mut included = devices_file
-        .as_ref()
-        .map(|file| include::Included::check(file, &document, source, &schema, &mut out));
+    let mut included = devices_file.as_ref().map(|file| {
+        include::Included::check(
+            file,
+            &document,
+            source,
+            &schema,
+            &mut mapping_schemas,
+            &mut out,
+        )
+    });
     #[cfg(feature = "role-bridge")]
     let included_endpoints: Vec<usize> = included
         .as_ref()
@@ -353,6 +370,7 @@ fn check_structure(
     document: &Spanned<DeTable<'_>>,
     schema: &Value,
     build: &Build,
+    #[cfg(feature = "role-bridge")] mapping_schemas: &mut crate::adapters::MappingSchemas,
     out: &mut Collector<'_>,
 ) {
     let validator = Validator::new(schema);
@@ -382,7 +400,9 @@ fn check_structure(
                  compiled into this build",
             ),
             #[cfg(feature = "role-bridge")]
-            "devices" => devices::check_devices(&validator, schema, document, value, out),
+            "devices" => {
+                devices::check_devices(&validator, schema, document, value, mapping_schemas, out);
+            }
             #[cfg(not(feature = "role-bridge"))]
             "devices" => out.error(
                 &key.span(),
