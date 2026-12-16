@@ -103,7 +103,7 @@ pub enum DeviceUpdate {
     Restarted,
 }
 
-/// Runs adapters on a bridge; see the [module](self) documentation.
+/// Runs adapters on a bridge; see the module documentation.
 ///
 /// Cloning gives another handle on the same supervisor, so that one task can
 /// [`run`](Self::run) it while another asks for [`health`](Self::health) or calls

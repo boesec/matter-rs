@@ -37,6 +37,8 @@ run() {
 
 run fmt fmt --all --check
 run clippy clippy --workspace --all-targets --all-features -- -D warnings
+# Rustdoc with warnings as errors: a broken intra-doc link or any other doc warning fails the gate.
+RUSTDOCFLAGS="-D warnings" run doc doc --workspace --no-deps --all-features
 run test test --workspace --all-features
 # The no_std tier must build without the standard library; the target comes from
 # rust-toolchain.toml and needs no linker for `cargo check`.

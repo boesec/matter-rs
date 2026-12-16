@@ -35,7 +35,7 @@ pub(crate) use self::bridge::{Devices, Ownership, Placement, Push};
 /// The context of one run of an adapter.
 ///
 /// Created by the host for every run (a restarted adapter gets a fresh one), cloned freely by
-/// the adapter. See the [module](self) documentation.
+/// the adapter. See the module documentation.
 #[derive(Clone)]
 pub struct AdapterContext {
     inner: Arc<Inner>,
