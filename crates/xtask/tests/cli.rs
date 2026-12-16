@@ -50,11 +50,23 @@ fn exceeded_budget_exits_with_1() {
     ));
     assert_eq!(code, Some(1), "{stdout}\n{stderr}");
     assert!(
-        stdout.contains("**Failed**: 8 within budget, 1 exceeded"),
+        stdout.contains("**Failed**: 11 within budget, 1 exceeded"),
         "{stdout}"
     );
     assert!(
         stdout.contains("| full-bridge | x86_64-unknown-linux-gnu | stripped binary |"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "| onoff_node-scale | x86_64-unknown-linux-gnu | heap peak (250 devices, 350 endpoints) |"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "| full-bridge-scale | x86_64-unknown-linux-gnu | RSS (250 devices, 350 endpoints, no broker) |"
+        ),
         "{stdout}"
     );
     assert!(stderr.contains("a budget is exceeded"), "{stderr}");
@@ -90,7 +102,7 @@ fn budgets_that_hold_exit_with_0_and_write_both_reports() {
     ));
     assert_eq!(code, Some(0), "{stdout}\n{stderr}");
     assert!(
-        stdout.starts_with("## Footprint\n\nPassed: 9 within budget"),
+        stdout.starts_with("## Footprint\n\nPassed: 12 within budget"),
         "{stdout}"
     );
     assert!(stdout.contains("Measured in 412 s"), "{stdout}");
@@ -100,9 +112,37 @@ fn budgets_that_hold_exit_with_0_and_write_both_reports() {
     );
     let report: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&json).expect("json report")).expect("JSON");
-    assert_eq!(report["measurements"].as_array().map(Vec::len), Some(13));
-    assert_eq!(report["rows"].as_array().map(Vec::len), Some(14));
-    assert_eq!(report["rows"][13]["verdict"], "not_measured");
+    assert_eq!(report["measurements"].as_array().map(Vec::len), Some(18));
+    assert_eq!(report["rows"].as_array().map(Vec::len), Some(19));
+    assert_eq!(report["rows"][18]["verdict"], "not_measured");
+    // The rows of the scale case, in the JSON report too.
+    let scale_rows: Vec<(&str, &str, &str)> = report["rows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .filter(|row| {
+            row["subject"]
+                .as_str()
+                .is_some_and(|s| s.ends_with("-scale"))
+        })
+        .map(|row| {
+            (
+                row["subject"].as_str().unwrap_or_default(),
+                row["metric"].as_str().unwrap_or_default(),
+                row["verdict"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        scale_rows,
+        [
+            ("onoff_node-scale", "rss", "within"),
+            ("onoff_node-scale", "rss_high_water", "measure_only"),
+            ("onoff_node-scale", "heap_peak", "within"),
+            ("full-bridge-scale", "rss", "within"),
+            ("full-bridge-scale", "rss_high_water", "measure_only"),
+        ]
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -125,6 +165,16 @@ fn bless_writes_the_measured_values_with_the_margin() {
     // The example's binary had no budget and gets one; 2_500_000 + 15 % -> 2_875_392.
     assert!(
         written.contains("max_binary_bytes = 2_875_392"),
+        "{written}"
+    );
+    // The scale case gets its memory budgets: 12_000_000 + 15 % -> 13_800_448 for the
+    // service, 6_000_000 + 15 % -> 6_900_736 for the example.
+    assert!(
+        written.contains("[scale.profile_budget]\nmax_rss_bytes = 13_800_448\n"),
+        "{written}"
+    );
+    assert!(
+        written.contains("[scale.example_budget]\nmax_rss_bytes = 6_900_736\n"),
         "{written}"
     );
     // The full bridge's armv7 binary was not measured and keeps its budget.

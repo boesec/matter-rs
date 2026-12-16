@@ -72,3 +72,27 @@ device_kind = "dimmable-light"
 max_binary_bytes = 3_224_576
 max_rss_bytes = 5_487_616
 max_heap_peak_bytes = 161_792
+
+# The scale case: a bridge with many devices, in the device mix of the interop scale scenario.
+# Every `composed_every`-th device is composed of a parent and two parts; the others take the
+# `single_kinds` in turn. Measured on the host target, with the binaries of the cases above, so
+# memory only: `<example>-scale` is the engine example with the devices added through its line
+# protocol (a composed device as a `bridged-node` with two on/off lights as its parts) and an
+# endpoint capacity of exactly these devices; `<profile>-scale` is `matter-rs run` of `profile`
+# with the devices configured for an MQTT adapter whose broker address has no broker listening
+# (a composed device with two `on-off-plug-in-unit` parts), the endpoint limit derived from the
+# configuration. The configuration is generated for the run.
+[scale]
+devices = 250
+composed_every = 5
+single_kinds = ["on-off-light", "dimmable-light", "contact-sensor", "temperature-sensor"]
+profile = "full-bridge"
+
+# The example: the resident set size once the last device is served, and the heap peak.
+[scale.example_budget]
+max_rss_bytes = 6_389_760
+max_heap_peak_bytes = 1_130_496
+
+# The service: the resident set size a few seconds after the node is running.
+[scale.profile_budget]
+max_rss_bytes = 13_656_064

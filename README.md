@@ -214,7 +214,10 @@ the controller role. `cargo xtask footprint` builds them with the Cargo profile 
 (optimised for size, stripped, fat LTO, one codegen unit), measures the binary
 size, the idle memory of `matter-rs run`, and the memory and heap peak of the engine example
 with 20 bridged devices, and compares the numbers with the budgets in
-[`footprint.toml`](footprint.toml); `--cross` adds the binary sizes for
+[`footprint.toml`](footprint.toml). A scale case adds 250 bridged devices of mixed kinds (350
+endpoints): the memory and heap peak of the engine example with them, and the memory of
+`matter-rs run` (`full-bridge`) with them configured for an MQTT adapter whose broker is absent.
+`--cross` adds the binary sizes for
 `aarch64-unknown-linux-musl` and `armv7-unknown-linux-musleabihf`, cross-built with
 [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild). The measurement runs on Linux
 (memory from `/proc`); the footprint workflow runs it on every push and fails when a budget is

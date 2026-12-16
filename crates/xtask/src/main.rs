@@ -13,7 +13,11 @@
 //!   targets (built with `cargo zigbuild`);
 //! - the resident set size of `matter-rs run` with the starter configuration and no devices;
 //! - the engine example with bridged devices: its resident set size once the last device is
-//!   served, and the heap peak its counting allocator reports.
+//!   served, and the heap peak its counting allocator reports;
+//! - the scale case, a bridge with many devices of a mix of kinds: the engine example with
+//!   them (resident set size and heap peak, subject `<example>-scale`) and `matter-rs run` of
+//!   one profile with them configured for an MQTT adapter whose broker is absent (resident set
+//!   size, subject `<profile>-scale`). The configuration is generated for the run.
 //!
 //! The numbers are compared with the budgets in `footprint.toml` and printed as a Markdown table
 //! (also written to `--markdown <path>`, with the raw numbers in `--json <path>`). `--from-report
@@ -31,6 +35,7 @@ mod config;
 mod console;
 mod measure;
 mod report;
+mod scale;
 
 use std::ffi::OsStr;
 use std::fs;
@@ -144,12 +149,20 @@ fn notes(footprint: &Footprint) -> Vec<(String, String)> {
         footprint.example.name.clone(),
         format!("{} devices", footprint.example.devices),
     ));
+    if let Some(scale) = &footprint.scale {
+        let endpoints = scale::plan(scale, footprint.example.first_endpoint)
+            .map(|devices| scale::endpoint_count(&devices))
+            .unwrap_or_default();
+        let note = format!("{} devices, {endpoints} endpoints", scale.devices);
+        notes.push((scale.example_subject(&footprint.example), note.clone()));
+        notes.push((scale.profile_subject(), format!("{note}, no broker")));
+    }
     notes
 }
 
 /// Every measurement a run produces: binary sizes of the profiles on the host and (with
 /// `cross`) the cross targets, idle memory of the profiles, binary, memory and heap peak of
-/// the example.
+/// the example, and the memory of the scale case on the host (the heap peak of its example).
 fn plan(footprint: &Footprint, cross: bool) -> Vec<(String, String, Metric)> {
     let host = &footprint.host_target;
     let example = &footprint.example.name;
@@ -171,6 +184,13 @@ fn plan(footprint: &Footprint, cross: bool) -> Vec<(String, String, Metric)> {
         Metric::HeapPeak,
     ] {
         plan.push((example.clone(), host.clone(), metric));
+    }
+    for (subject, _, heap_peak) in footprint.scale_subjects() {
+        plan.push((subject.clone(), host.clone(), Metric::Rss));
+        plan.push((subject.clone(), host.clone(), Metric::RssHighWater));
+        if heap_peak {
+            plan.push((subject, host.clone(), Metric::HeapPeak));
+        }
     }
     plan.sort();
     plan
@@ -383,7 +403,25 @@ mod tests {
             )));
         }
         assert!(plan.iter().all(|(subject, ..)| subject != "controller"));
-        assert_eq!(plan.len(), 2 * 3 + 2 * 2 + 4);
-        assert_eq!(super::plan(&footprint, false).len(), 2 * 3 + 4);
+
+        // The scale case: memory of the example and of the full bridge, on the host only.
+        let host = &footprint.host_target;
+        let scale: Vec<(&str, &str, Metric)> = plan
+            .iter()
+            .filter(|(subject, ..)| subject.ends_with("-scale"))
+            .map(|(subject, target, metric)| (subject.as_str(), target.as_str(), *metric))
+            .collect();
+        assert_eq!(
+            scale,
+            [
+                ("full-bridge-scale", host.as_str(), Metric::Rss),
+                ("full-bridge-scale", host.as_str(), Metric::RssHighWater),
+                ("onoff_node-scale", host.as_str(), Metric::Rss),
+                ("onoff_node-scale", host.as_str(), Metric::RssHighWater),
+                ("onoff_node-scale", host.as_str(), Metric::HeapPeak),
+            ]
+        );
+        assert_eq!(plan.len(), 2 * 3 + 2 * 2 + 4 + 5);
+        assert_eq!(super::plan(&footprint, false).len(), 2 * 3 + 4 + 5);
     }
 }

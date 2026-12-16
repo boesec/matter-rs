@@ -86,23 +86,13 @@ impl Console {
     }
 }
 
-/// Adds `count` devices of `kind` through the example's protocol, at `first` and the endpoints
-/// after it, and waits for every `ok`. Returns once the last device is served.
-pub(crate) fn add_devices(
-    console: &mut Console,
-    first: u16,
-    count: u16,
-    kind: &str,
-) -> Result<u16, String> {
-    let mut added = 0;
-    for offset in 0..count {
-        let endpoint = first
-            .checked_add(offset)
-            .ok_or_else(|| String::from("endpoint exceeds 16 bits"))?;
-        console.command(&format!("add {endpoint} {kind}"))?;
-        added += 1;
+/// Sends the `add` commands of the example's protocol one at a time and waits for every `ok`.
+/// Returns how many were answered, once the last endpoint is served.
+pub(crate) fn add_all(console: &mut Console, commands: &[String]) -> Result<usize, String> {
+    for command in commands {
+        console.command(command)?;
     }
-    Ok(added)
+    Ok(commands.len())
 }
 
 /// Sends `quit` and reads the heap peak the example prints with `--heap-stats`.
@@ -210,7 +200,13 @@ mod tests {
     use std::sync::{Arc, Mutex, PoisonError};
     use std::time::Duration;
 
-    use super::{Console, add_devices, parse_heap_peak, quit_and_read_heap_peak};
+    use super::{Console, add_all, parse_heap_peak, quit_and_read_heap_peak};
+
+    fn adds(first: u16, count: u16, kind: &str) -> Vec<String> {
+        (first..first + count)
+            .map(|endpoint| format!("add {endpoint} {kind}"))
+            .collect()
+    }
 
     /// A writer whose bytes the test reads back.
     #[derive(Clone, Default)]
@@ -260,7 +256,7 @@ mod tests {
             "ok",
             "ok",
         ]);
-        assert_eq!(add_devices(&mut console, 2, 3, "dimmable-light"), Ok(3));
+        assert_eq!(add_all(&mut console, &adds(2, 3, "dimmable-light")), Ok(3));
         assert_eq!(
             input.text(),
             "add 2 dimmable-light\nadd 3 dimmable-light\nadd 4 dimmable-light\n"
@@ -270,7 +266,7 @@ mod tests {
     #[test]
     fn a_refused_device_stops_with_the_reason() {
         let (mut console, _) = console(&["ok", "err endpoint 3 exists"]);
-        let error = add_devices(&mut console, 2, 5, "on-off-light").expect_err("refused");
+        let error = add_all(&mut console, &adds(2, 5, "on-off-light")).expect_err("refused");
         assert!(error.contains("endpoint 3 exists"), "{error}");
         assert!(error.contains("add 3 on-off-light"), "{error}");
     }
@@ -278,7 +274,7 @@ mod tests {
     #[test]
     fn a_missing_answer_is_an_error_with_the_output_so_far() {
         let (mut console, _) = console(&["ok", "event late"]);
-        let error = add_devices(&mut console, 2, 2, "on-off-light").expect_err("no answer");
+        let error = add_all(&mut console, &adds(2, 2, "on-off-light")).expect_err("no answer");
         assert!(
             error.contains("answer to \"add 3 on-off-light\""),
             "{error}"
