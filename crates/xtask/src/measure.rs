@@ -248,6 +248,31 @@ pub(crate) fn with_state_dir(config: &str, state: &Path) -> String {
     out
 }
 
+/// Sets `port = 0` in the `[network]` table of a starter configuration, so the operating system
+/// assigns the Matter port and two footprint runs on one machine never collide on the default.
+pub(crate) fn with_free_port(config: &str) -> String {
+    let mut out = String::new();
+    let mut in_network = false;
+    let mut replaced = false;
+    for text in config.lines() {
+        let trimmed = text.trim();
+        if trimmed.starts_with('[') {
+            in_network = trimmed == "[network]";
+        }
+        if in_network && !replaced && trimmed.starts_with("port") && trimmed.contains('=') {
+            out.push_str("port = 0");
+            replaced = true;
+        } else {
+            out.push_str(text);
+        }
+        out.push('\n');
+    }
+    if !replaced {
+        out.push_str("\n[network]\nport = 0\n");
+    }
+    out
+}
+
 /// A broker URL on the loopback interface where no broker listens: a port the operating system
 /// handed out and that is free again. The MQTT adapter keeps trying to connect, as it does when
 /// a broker is down.
@@ -277,7 +302,7 @@ fn service_memory(binary: &Path, dir: &Path, extra: &str) -> Result<Memory, Stri
         return Err(format!("matter-rs init failed ({status})"));
     }
     let text = fs::read_to_string(&config).map_err(|e| format!("{}: {e}", config.display()))?;
-    let mut text = with_state_dir(&text, &dir.join("state"));
+    let mut text = with_free_port(&with_state_dir(&text, &dir.join("state")));
     text.push_str(extra);
     fs::write(&config, text).map_err(|e| format!("{}: {e}", config.display()))?;
 
@@ -541,7 +566,7 @@ mod tests {
 
     use super::{
         ExampleCase, ExampleRun, Memory, example_commands, feature_args, parse_proc_status,
-        run_example, with_state_dir,
+        run_example, with_free_port, with_state_dir,
     };
     use crate::config::{Footprint, Profile};
 
@@ -618,6 +643,22 @@ mod tests {
     }
 
     /// The output directory of this test binary's profile, `target/<profile>`.
+    /// The service runs of the footprint workflow (idle and scale) get the port 0, taken from the
+    /// real starter file, so concurrent runs do not collide on the default Matter port.
+    #[test]
+    fn the_service_configuration_uses_a_free_port() {
+        let starter = include_str!("../../config/src/starter.toml")
+            .replace("{{passcode}}", "20202021")
+            .replace("{{discriminator}}", "3840")
+            .replace("{{bridge}}", "");
+        let config = with_free_port(&with_state_dir(&starter, Path::new("/tmp/fp/state")));
+        let value: toml::Value = toml::from_str(&config).expect("valid toml");
+        assert_eq!(value["network"]["port"].as_integer(), Some(0));
+        assert_eq!(value["network"]["ipv4"].as_bool(), Some(true));
+        let appended = with_free_port("[node]\n");
+        assert!(appended.ends_with("[network]\nport = 0\n"));
+    }
+
     fn profile_dir() -> PathBuf {
         let mut dir = std::env::current_exe().expect("the test binary path");
         // target/<profile>/deps/<test> -> target/<profile>
@@ -769,10 +810,10 @@ mod tests {
             .output()
             .expect("matter-rs init runs");
         assert!(status.status.success(), "matter-rs init");
-        let mut text = with_state_dir(
+        let mut text = with_free_port(&with_state_dir(
             &std::fs::read_to_string(&config).expect("the starter file"),
             &dir.join("state"),
-        );
+        ));
         text.push_str(&crate::scale::service_tables(
             &devices,
             "mqtt://127.0.0.1:1",
