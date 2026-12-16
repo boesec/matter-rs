@@ -13,6 +13,7 @@
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use matter_rs_engine::{
@@ -44,6 +45,81 @@ pub struct EndpointPlan {
     pub tags: Vec<SemanticTag>,
 }
 
+/// The cluster specifications the bridge builds once and every endpoint shares: the clusters
+/// of each device kind, built when the first device of the kind is planned, and the Bridged
+/// Device Basic Information cluster of every device's top endpoint.
+///
+/// A specification says what a cluster looks like, not what a device reports, so it is the
+/// same for every endpoint of a kind. An endpoint holds a reference; only the extra clusters a
+/// device's configuration names are allocated for the endpoint itself.
+#[derive(Debug)]
+pub(crate) struct SharedSpecs {
+    kinds: BTreeMap<DeviceKind, Arc<[ClusterSpec]>>,
+    bridged_device: Arc<[ClusterSpec]>,
+}
+
+impl SharedSpecs {
+    pub(crate) fn new() -> Self {
+        Self {
+            kinds: BTreeMap::new(),
+            bridged_device: Arc::from(alloc::vec![bdbi_cluster()]),
+        }
+    }
+
+    /// The clusters of a kind, the Identify cluster first.
+    pub(crate) fn kind(&mut self, kind: DeviceKind) -> Arc<[ClusterSpec]> {
+        Arc::clone(
+            self.kinds
+                .entry(kind)
+                .or_insert_with(|| Arc::from(kind.clusters())),
+        )
+    }
+
+    /// The Bridged Device Basic Information cluster, as a list of one.
+    pub(crate) fn bridged_device(&self) -> Arc<[ClusterSpec]> {
+        Arc::clone(&self.bridged_device)
+    }
+}
+
+/// The clusters of one endpoint, in the order the engine lists them: those of the part's
+/// kind, the extra clusters of the part, the Bridged Device Basic Information cluster.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Clusters {
+    /// The clusters of the part's kind, shared with every endpoint of that kind; `None` for
+    /// the parent endpoint of a composed device.
+    kind: Option<Arc<[ClusterSpec]>>,
+    /// The extra clusters the device's specification names for the part; empty, and without
+    /// an allocation, for a part that names none.
+    extra: Vec<ClusterSpec>,
+    /// The Bridged Device Basic Information cluster on a device's top endpoint, shared with
+    /// every device.
+    device: Option<Arc<[ClusterSpec]>>,
+}
+
+impl Clusters {
+    /// The clusters in order.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &ClusterSpec> {
+        shared(&self.kind)
+            .iter()
+            .chain(&self.extra)
+            .chain(shared(&self.device))
+    }
+
+    /// The specification of a cluster.
+    pub(crate) fn get(&self, cluster: ClusterId) -> Option<&ClusterSpec> {
+        self.iter().find(|c| c.id == cluster)
+    }
+
+    fn len(&self) -> usize {
+        self.iter().count()
+    }
+}
+
+/// The clusters behind a shared reference; none when there is no reference.
+fn shared(clusters: &Option<Arc<[ClusterSpec]>>) -> &[ClusterSpec] {
+    clusters.as_deref().unwrap_or(&[])
+}
+
 /// An endpoint with the specifications the bridge keeps for it.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PlannedEndpoint {
@@ -52,7 +128,7 @@ pub(crate) struct PlannedEndpoint {
     /// The part value of the endpoint's slot, for storage keys.
     pub slot_part: u16,
     /// The clusters with their attribute specifications.
-    pub clusters: Vec<ClusterSpec>,
+    pub clusters: Clusters,
     /// The current values.
     pub values: BTreeMap<(ClusterId, AttributeId), Value>,
 }
@@ -62,14 +138,13 @@ impl PlannedEndpoint {
     pub(crate) fn attribute(&self, attribute: Attribute) -> Option<&AttributeSpec> {
         let (cluster, _) = attribute.path();
         self.clusters
-            .iter()
-            .find(|c| c.id == cluster)
+            .get(cluster)
             .and_then(|c| c.attribute(attribute))
     }
 
     /// The cluster specification of a cluster on this endpoint.
     pub(crate) fn cluster(&self, cluster: ClusterId) -> Option<&ClusterSpec> {
-        self.clusters.iter().find(|c| c.id == cluster)
+        self.clusters.get(cluster)
     }
 }
 
@@ -108,22 +183,30 @@ pub(crate) fn plan_device(
     initial: &InitialValues,
     numbers: &Numbers,
     persisted: Persisted<'_>,
+    specs: &mut SharedSpecs,
 ) -> Result<DevicePlan, Error> {
-    validate_spec(spec)?;
+    validate_spec(spec, specs)?;
     debug_assert_eq!(numbers.parts.len(), spec.parts.len());
+    let composed = spec.is_composed();
+    let mut parts: Vec<Clusters> = spec
+        .parts
+        .iter()
+        .map(|part| Clusters {
+            kind: Some(specs.kind(part.kind)),
+            extra: extra_cluster_specs(part),
+            device: (!composed).then(|| specs.bridged_device()),
+        })
+        .collect();
     for (part, attribute, _) in initial.iter() {
-        let part_spec = spec
-            .parts
-            .get(usize::from(part))
-            .ok_or(Error::UnknownPart {
-                key: spec.key.clone(),
-                part,
-            })?;
-        let known = part_spec
-            .kind
-            .clusters()
+        let clusters = parts.get(usize::from(part)).ok_or(Error::UnknownPart {
+            key: spec.key.clone(),
+            part,
+        })?;
+        // The Bridged Device Basic Information cluster is the bridge's: its values come from
+        // the device, not from the adapter's initial values.
+        let known = clusters
             .iter()
-            .chain(extra_cluster_specs(part_spec).iter())
+            .filter(|cluster| cluster.id != bdbi::CLUSTER)
             .any(|cluster| cluster.attribute(canonical(attribute)).is_some());
         if !known {
             return Err(Error::UnknownAttribute {
@@ -140,9 +223,12 @@ pub(crate) fn plan_device(
         endpoints: Vec::with_capacity(count),
         descriptions: Vec::with_capacity(count),
     };
-    let composed = spec.is_composed();
     if let Some(parent) = numbers.parent {
-        let clusters = alloc::vec![bdbi_cluster(spec, initial)];
+        let clusters = Clusters {
+            kind: None,
+            extra: Vec::new(),
+            device: Some(specs.bridged_device()),
+        };
         let values = resolve_values(spec, None, Slot::PARENT, &clusters, initial, persisted)?;
         plan.push(assemble(
             parent,
@@ -156,15 +242,12 @@ pub(crate) fn plan_device(
             values,
         ));
     }
-    for (index, part) in spec.parts.iter().enumerate() {
+    for (index, (part, clusters)) in spec.parts.iter().zip(parts.drain(..)).enumerate() {
         // Parts are bounded by `MAX_PARTS`, so the index fits.
         let part_index = PartIndex::try_from(index).unwrap_or(PartIndex::MAX);
-        let mut clusters = part.kind.clusters();
-        clusters.extend(extra_cluster_specs(part));
         let device_types = if composed {
             alloc::vec![part.kind.device_type()]
         } else {
-            clusters.push(bdbi_cluster(spec, initial));
             alloc::vec![part.kind.device_type(), bridged_node()]
         };
         let values = resolve_values(
@@ -202,7 +285,7 @@ impl DevicePlan {
     }
 }
 
-fn validate_spec(spec: &DeviceSpec) -> Result<(), Error> {
+fn validate_spec(spec: &DeviceSpec, specs: &mut SharedSpecs) -> Result<(), Error> {
     let invalid = |reason: &str| Error::InvalidSpec {
         key: spec.key.clone(),
         reason: String::from(reason),
@@ -227,11 +310,11 @@ fn validate_spec(spec: &DeviceSpec) -> Result<(), Error> {
                 reason: alloc::format!("the label of part {index} is longer than 32 characters"),
             });
         }
-        let own: Vec<ClusterId> = part.kind.clusters().iter().map(|c| c.id).collect();
+        let own = specs.kind(part.kind);
         for (i, extra) in part.extra_clusters.iter().enumerate() {
             let reserved = extra.id == descriptor::CLUSTER
                 || extra.id == bridged_device::CLUSTER
-                || own.contains(&extra.id);
+                || own.iter().any(|cluster| cluster.id == extra.id);
             if reserved {
                 return Err(Error::InvalidSpec {
                     key: spec.key.clone(),
@@ -284,8 +367,9 @@ fn bridged_node() -> DeviceType {
     DeviceType { id, revision }
 }
 
-/// The Bridged Device Basic Information cluster of a device's top endpoint.
-fn bdbi_cluster(spec: &DeviceSpec, initial: &InitialValues) -> ClusterSpec {
+/// The Bridged Device Basic Information cluster of a device's top endpoint. Its values follow
+/// from the device ([`device_value`]), so that one specification serves every device.
+fn bdbi_cluster() -> ClusterSpec {
     ClusterSpec {
         id: bdbi::CLUSTER,
         revision: bdbi::REVISION,
@@ -296,7 +380,7 @@ fn bdbi_cluster(spec: &DeviceSpec, initial: &InitialValues) -> ClusterSpec {
                 kind: Some(Kind::Utf8),
                 nullable: false,
                 range: None,
-                initial: Initial::Default(Value::from(spec.name.as_str())),
+                initial: Initial::Device,
                 access: Access::Persisted,
             },
             AttributeSpec {
@@ -304,7 +388,7 @@ fn bdbi_cluster(spec: &DeviceSpec, initial: &InitialValues) -> ClusterSpec {
                 kind: Some(Kind::Bool),
                 nullable: false,
                 range: None,
-                initial: Initial::Default(Value::Bool(initial.is_reachable())),
+                initial: Initial::Device,
                 access: Access::ReadOnly,
             },
             AttributeSpec {
@@ -312,12 +396,34 @@ fn bdbi_cluster(spec: &DeviceSpec, initial: &InitialValues) -> ClusterSpec {
                 kind: Some(Kind::Utf8),
                 nullable: false,
                 range: None,
-                initial: Initial::Default(Value::Utf8(unique_id(&spec.key))),
+                initial: Initial::Device,
                 access: Access::ReadOnly,
             },
         ],
         commands: Vec::new(),
         events: alloc::vec![bridged_device::REACHABLE_CHANGED],
+    }
+}
+
+/// The value of an attribute whose initial value follows from the device
+/// ([`Initial::Device`]): the name as `NodeLabel`, the reachability the adapter starts with as
+/// `Reachable`, the [`unique_id`] of the key as `UniqueID`.
+fn device_value(
+    spec: &DeviceSpec,
+    initial: &InitialValues,
+    (cluster, attribute): (ClusterId, AttributeId),
+) -> Option<Value> {
+    if cluster != bdbi::CLUSTER {
+        return None;
+    }
+    if attribute == bdbi::NODE_LABEL {
+        Some(Value::from(spec.name.as_str()))
+    } else if attribute == bdbi::REACHABLE {
+        Some(Value::Bool(initial.is_reachable()))
+    } else if attribute == bdbi::UNIQUE_ID {
+        Some(Value::Utf8(unique_id(&spec.key)))
+    } else {
+        None
     }
 }
 
@@ -347,12 +453,12 @@ fn resolve_values(
     spec: &DeviceSpec,
     part: Option<PartIndex>,
     slot_part: u16,
-    clusters: &[ClusterSpec],
+    clusters: &Clusters,
     initial: &InitialValues,
     persisted: Persisted<'_>,
 ) -> Result<BTreeMap<(ClusterId, AttributeId), Value>, Error> {
     let mut values = BTreeMap::new();
-    for cluster in clusters {
+    for cluster in clusters.iter() {
         for attribute in &cluster.attributes {
             let path = attribute.attribute.path();
             let supplied = part.and_then(|part| {
@@ -366,17 +472,17 @@ fn resolve_values(
             } else {
                 None
             };
-            let value = match (stored, supplied, &attribute.initial) {
-                (Some(stored), _, _) => stored,
-                (None, Some(supplied), _) => supplied,
-                (None, None, Initial::Default(default)) => default.clone(),
-                (None, None, Initial::Required) => {
-                    return Err(Error::MissingInitialValue {
-                        key: spec.key.clone(),
-                        part: part.unwrap_or(0),
-                        attribute: attribute.attribute,
-                    });
-                }
+            let fallback = match &attribute.initial {
+                Initial::Default(default) => Some(default.clone()),
+                Initial::Device => device_value(spec, initial, path),
+                Initial::Required => None,
+            };
+            let Some(value) = stored.or(supplied).or(fallback) else {
+                return Err(Error::MissingInitialValue {
+                    key: spec.key.clone(),
+                    part: part.unwrap_or(0),
+                    attribute: attribute.attribute,
+                });
             };
             let value = attribute
                 .check(&value)
@@ -452,28 +558,29 @@ fn assemble(
     device_types: Vec<DeviceType>,
     parent: Option<EndpointId>,
     tags: Vec<SemanticTag>,
-    clusters: Vec<ClusterSpec>,
+    clusters: Clusters,
     values: BTreeMap<(ClusterId, AttributeId), Value>,
 ) -> (PlannedEndpoint, EndpointDescription) {
+    let mut described = Vec::with_capacity(clusters.len());
+    described.extend(clusters.iter().map(|cluster| {
+        ClusterDescription {
+            id: cluster.id,
+            revision: cluster.revision,
+            feature_map: cluster.feature_map,
+            attributes: cluster
+                .attributes
+                .iter()
+                .map(|a| a.attribute.path().1)
+                .collect(),
+            accepted_commands: cluster.commands.clone(),
+            generated_commands: Vec::new(),
+            events: cluster.events.clone(),
+        }
+    }));
     let description = EndpointDescription {
         id: endpoint,
         device_types,
-        clusters: clusters
-            .iter()
-            .map(|cluster| ClusterDescription {
-                id: cluster.id,
-                revision: cluster.revision,
-                feature_map: cluster.feature_map,
-                attributes: cluster
-                    .attributes
-                    .iter()
-                    .map(|a| a.attribute.path().1)
-                    .collect(),
-                accepted_commands: cluster.commands.clone(),
-                generated_commands: Vec::new(),
-                events: cluster.events.clone(),
-            })
-            .collect(),
+        clusters: described,
         parent,
         initial_values: values
             .iter()
@@ -498,11 +605,13 @@ fn assemble(
 #[cfg(test)]
 mod tests {
     use alloc::string::String;
+    use alloc::sync::Arc;
     use alloc::vec;
+    use alloc::vec::Vec;
 
     use matter_rs_engine::{AttributeId, ClusterDescription, ClusterId, EndpointId, Value};
 
-    use super::{DevicePlan, Numbers, plan_device, unique_id};
+    use super::{DevicePlan, Numbers, SharedSpecs, plan_device, unique_id};
     use crate::error::Error;
     use crate::ids::{bridged_device_basic_information as bdbi, color_control, device_type};
     use crate::kinds::DeviceKind;
@@ -525,6 +634,7 @@ mod tests {
                 parts: vec![EndpointId::new(2)],
             },
             &none,
+            &mut SharedSpecs::new(),
         )
     }
 
@@ -691,6 +801,7 @@ mod tests {
                 parts: vec![EndpointId::new(2)],
             },
             &persisted,
+            &mut SharedSpecs::new(),
         )
         .unwrap()
         .endpoints;
@@ -768,6 +879,7 @@ mod tests {
                 ],
             },
             &none,
+            &mut SharedSpecs::new(),
         )
         .unwrap();
         assert_eq!(endpoints.len(), 5);
@@ -817,6 +929,7 @@ mod tests {
                 ],
             },
             &none,
+            &mut SharedSpecs::new(),
         )
         .unwrap();
         assert_eq!(endpoints[1].plan.tags, vec![SemanticTag::standard(0x07, 1)]);
@@ -850,13 +963,25 @@ mod tests {
         let mut spec = DeviceSpec::single(key("dev"), "Device", DeviceKind::OnOffLight);
         spec.parts.clear();
         assert!(matches!(
-            plan_device(&spec, &InitialValues::new(), &numbers, &none),
+            plan_device(
+                &spec,
+                &InitialValues::new(),
+                &numbers,
+                &none,
+                &mut SharedSpecs::new()
+            ),
             Err(Error::InvalidSpec { reason, .. }) if reason.contains("at least one part")
         ));
 
         let spec = DeviceSpec::single(key("dev"), "n".repeat(33), DeviceKind::OnOffLight);
         assert!(matches!(
-            plan_device(&spec, &InitialValues::new(), &numbers, &none),
+            plan_device(
+                &spec,
+                &InitialValues::new(),
+                &numbers,
+                &none,
+                &mut SharedSpecs::new()
+            ),
             Err(Error::InvalidSpec { reason, .. }) if reason.contains("32 characters")
         ));
 
@@ -872,7 +997,13 @@ mod tests {
         let mut spec = DeviceSpec::single(key("dev"), "Device", DeviceKind::OnOffLight);
         spec.parts[0].extra_clusters.push(on_off);
         assert!(matches!(
-            plan_device(&spec, &InitialValues::new(), &numbers, &none),
+            plan_device(
+                &spec,
+                &InitialValues::new(),
+                &numbers,
+                &none,
+                &mut SharedSpecs::new()
+            ),
             Err(Error::InvalidSpec { reason, .. }) if reason.contains("bridge serves it")
         ));
     }
@@ -900,6 +1031,7 @@ mod tests {
             &InitialValues::new().value(Attribute::OnOff, true),
             &numbers,
             &none,
+            &mut SharedSpecs::new(),
         )
         .unwrap_err();
         assert_eq!(
@@ -917,6 +1049,7 @@ mod tests {
                 .value(Attribute::Raw(vendor, AttributeId::new(0)), Value::U32(9)),
             &numbers,
             &none,
+            &mut SharedSpecs::new(),
         )
         .unwrap()
         .endpoints;
@@ -971,6 +1104,7 @@ mod tests {
                 ],
             },
             &none,
+            &mut SharedSpecs::new(),
         )
         .unwrap();
         assert_eq!(plan.endpoints.capacity(), 5);
@@ -981,5 +1115,151 @@ mod tests {
                 description.device_types.len()
             );
         }
+    }
+
+    #[test]
+    fn endpoints_of_a_kind_share_one_specification() {
+        let mut specs = SharedSpecs::new();
+        let numbers = |endpoint: u16| Numbers {
+            parent: None,
+            parts: vec![EndpointId::new(endpoint)],
+        };
+        let plan = |name: &str, endpoint: u16, specs: &mut SharedSpecs| {
+            plan_device(
+                &DeviceSpec::single(key(name), name, DeviceKind::OnOffLight),
+                &InitialValues::new().value(Attribute::OnOff, true),
+                &numbers(endpoint),
+                &none,
+                specs,
+            )
+            .unwrap()
+            .endpoints
+            .remove(0)
+        };
+        let first = plan("first", 2, &mut specs);
+        let second = plan("second", 3, &mut specs);
+        // One allocation per kind and one for the cluster every device carries, whatever the
+        // number of devices; nothing is allocated for the endpoint itself.
+        let kind = |endpoint: &super::PlannedEndpoint| endpoint.clusters.kind.clone().unwrap();
+        let device = |endpoint: &super::PlannedEndpoint| endpoint.clusters.device.clone().unwrap();
+        assert!(Arc::ptr_eq(&kind(&first), &kind(&second)));
+        assert!(Arc::ptr_eq(&device(&first), &device(&second)));
+        assert!(Arc::ptr_eq(
+            &kind(&first),
+            &specs.kind(DeviceKind::OnOffLight)
+        ));
+        assert_eq!(first.clusters.extra.capacity(), 0);
+        assert_eq!(*kind(&first), *DeviceKind::OnOffLight.clusters());
+        // The shared specification carries no value of a device: each has its own.
+        assert_eq!(
+            first.values.get(&(bdbi::CLUSTER, bdbi::NODE_LABEL)),
+            Some(&Value::from("first"))
+        );
+        assert_eq!(
+            second.values.get(&(bdbi::CLUSTER, bdbi::NODE_LABEL)),
+            Some(&Value::from("second"))
+        );
+        assert_eq!(
+            second.values.get(&(bdbi::CLUSTER, bdbi::UNIQUE_ID)),
+            Some(&Value::from("second"))
+        );
+        assert_eq!(
+            second.values.get(&(bdbi::CLUSTER, bdbi::REACHABLE)),
+            Some(&Value::Bool(true))
+        );
+        // Another kind gets its own.
+        let sensor = plan_device(
+            &DeviceSpec::single(key("sensor"), "Sensor", DeviceKind::ContactSensor),
+            &InitialValues::new()
+                .value(Attribute::StateValue, true)
+                .reachable(false),
+            &numbers(4),
+            &none,
+            &mut specs,
+        )
+        .unwrap()
+        .endpoints
+        .remove(0);
+        assert!(!Arc::ptr_eq(&kind(&first), &kind(&sensor)));
+        assert_eq!(
+            sensor.values.get(&(bdbi::CLUSTER, bdbi::REACHABLE)),
+            Some(&Value::Bool(false))
+        );
+    }
+
+    #[test]
+    fn only_extra_clusters_are_allocated_for_an_endpoint() {
+        let vendor = ClusterId::new(0xFFF1_FC01);
+        let mut spec = composed();
+        spec.parts[1].extra_clusters.push(ClusterDescription {
+            id: vendor,
+            revision: 1,
+            feature_map: 0,
+            attributes: vec![AttributeId::new(0)],
+            accepted_commands: vec![],
+            generated_commands: vec![],
+            events: vec![],
+        });
+        let DevicePlan {
+            endpoints,
+            descriptions,
+        } = plan_device(
+            &spec,
+            &composed_initial().with(1, Attribute::Raw(vendor, AttributeId::new(0)), Value::U8(1)),
+            &Numbers {
+                parent: Some(EndpointId::new(5)),
+                parts: vec![
+                    EndpointId::new(6),
+                    EndpointId::new(7),
+                    EndpointId::new(8),
+                    EndpointId::new(9),
+                ],
+            },
+            &none,
+            &mut SharedSpecs::new(),
+        )
+        .unwrap();
+        // The parent carries the shared device cluster only.
+        assert!(endpoints[0].clusters.kind.is_none());
+        assert!(endpoints[0].clusters.device.is_some());
+        for (index, child) in endpoints[1..].iter().enumerate() {
+            assert!(child.clusters.kind.is_some());
+            assert!(child.clusters.device.is_none());
+            assert_eq!(child.clusters.extra.len(), usize::from(index == 1));
+        }
+        // Both sockets share the kind's clusters; the extra cluster follows them in the
+        // description the engine gets.
+        assert!(Arc::ptr_eq(
+            endpoints[1].clusters.kind.as_ref().unwrap(),
+            endpoints[2].clusters.kind.as_ref().unwrap()
+        ));
+        let listed: Vec<ClusterId> = descriptions[2].clusters.iter().map(|c| c.id).collect();
+        let mut expected: Vec<ClusterId> = DeviceKind::OnOffPlugInUnit
+            .clusters()
+            .iter()
+            .map(|c| c.id)
+            .collect();
+        expected.push(vendor);
+        assert_eq!(listed, expected);
+        assert_eq!(descriptions[2].clusters.capacity(), listed.len());
+    }
+
+    #[test]
+    fn the_adapter_cannot_supply_the_bridges_own_cluster() {
+        let error = single(
+            DeviceKind::OnOffLight,
+            InitialValues::new()
+                .value(Attribute::OnOff, true)
+                .value(Attribute::Raw(bdbi::CLUSTER, bdbi::NODE_LABEL), "Other"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            Error::UnknownAttribute {
+                key: key("dev"),
+                part: 0,
+                attribute: Attribute::Raw(bdbi::CLUSTER, bdbi::NODE_LABEL),
+            }
+        );
     }
 }

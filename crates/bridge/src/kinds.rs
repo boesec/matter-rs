@@ -193,6 +193,9 @@ pub(crate) enum Initial {
     Default(Value),
     /// The adapter supplies it when the device is added.
     Required,
+    /// It follows from the device itself: its name, its key, whether it is reachable. The
+    /// specification is the same for every device, so that all of them share it.
+    Device,
 }
 
 /// Whether and how a controller may write the attribute.

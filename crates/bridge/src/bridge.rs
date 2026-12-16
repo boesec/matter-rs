@@ -27,7 +27,9 @@ use crate::ids::{
 };
 use crate::model::{Attribute, DeviceEvent, DeviceKey, DeviceSpec, InitialValues, PartIndex};
 use crate::numbering::{AGGREGATOR, MAP_KEY, NEXT_KEY, Numbering, Slot};
-use crate::plan::{DevicePlan, EndpointPlan, Numbers, PlannedEndpoint, canonical, plan_device};
+use crate::plan::{
+    DevicePlan, EndpointPlan, Numbers, PlannedEndpoint, SharedSpecs, canonical, plan_device,
+};
 use crate::semantics::{CommandOutcome, WriteOutcome, translate_command, translate_write};
 use crate::sync::Lock;
 use crate::timer::Timer;
@@ -99,6 +101,9 @@ struct Inner {
     _engine: Box<dyn Engine>,
     storage: Arc<dyn Storage>,
     state: Lock<State>,
+    /// The cluster specifications the endpoints share. A lock of its own, so that planning a
+    /// device does not hold up the tasks that report values.
+    specs: Lock<SharedSpecs>,
     response_timeout: Duration,
     timer: Option<Arc<dyn Timer>>,
 }
@@ -267,6 +272,7 @@ impl Bridge {
                     queued: VecDeque::new(),
                     waker: None,
                 }),
+                specs: Lock::new(SharedSpecs::new()),
                 response_timeout: options.response_timeout,
                 timer: options.timer,
             }),
@@ -325,7 +331,9 @@ impl Bridge {
         let DevicePlan {
             endpoints,
             descriptions,
-        } = plan_device(&spec, &initial, &numbers, &lookup)?;
+        } = inner
+            .specs
+            .with(|specs| plan_device(&spec, &initial, &numbers, &lookup, specs))?;
         let (start_up_changes, start_up_commands) = start_up(&key, &endpoints);
 
         // The engine gets each description for good; the bridge keeps no copy of it.
