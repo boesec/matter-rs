@@ -372,6 +372,50 @@ class ChipToolInteractive:
             f"any subscribe-by-id 0xFFFFFFFF 0xFFFFFFFF {min_interval} {max_interval} {node_id} 0xFFFF", timeout
         )
 
+    def read(self, cluster: str, attribute: str, node_id: int, endpoint: int, timeout: float = 60.0) -> int:
+        """Read one attribute through the session; returns the output mark before the command.
+
+        The read leaves no session of its own behind: a one-shot command would, and the node sends
+        subscription reports on the peer's most recently used session. The call returns once
+        chip-tool printed the attribute or its status; the output from the mark on holds it.
+        """
+        since = self.send(f"{cluster} read {attribute} {node_id} {endpoint}")
+        self.wait_for(rf"{REPORT_HEADER.pattern}|{RESPONSE_FAILURE}", timeout, since)
+        return since
+
+    def read_on_off(self, node_id: int, endpoint: int, timeout: float = 60.0) -> bool:
+        since = self.read("onoff", "on-off", node_id, endpoint, timeout)
+        return self.wait_for(r"OnOff:\s*(TRUE|FALSE)", timeout, since).group(1) == "TRUE"
+
+    def read_failure(self, cluster: str, attribute: str, node_id: int, endpoint: int, timeout: float = 60.0) -> str:
+        """Read one attribute that the device must refuse; returns chip-tool's failure text."""
+        since = self.send(f"{cluster} read {attribute} {node_id} {endpoint}")
+        return self.wait_for(RESPONSE_FAILURE, timeout, since).group(1)
+
+    def read_parts_list(self, node_id: int, endpoint: int, timeout: float = 60.0) -> list[int]:
+        """The ``PartsList`` of the Descriptor cluster on ``endpoint``, read through the session."""
+        since = self.send(f"descriptor read parts-list {node_id} {endpoint}")
+        count = int(self.wait_for(LIST_HEADER.format(name="PartsList"), timeout, since).group(1))
+        process = self._running()
+        deadline = time.monotonic() + timeout
+        while True:
+            lines = process.lines[since:]
+            start = next(i for i, line in enumerate(lines) if re.search(LIST_HEADER.format(name="PartsList"), line))
+            entries: list[int] = []
+            for line in lines[start + 1 :]:
+                match = LIST_ENTRY.search(line)
+                if not match or len(entries) == count:
+                    break
+                entries.append(int(match.group(1)))
+            if len(entries) == count:
+                return entries
+            if time.monotonic() >= deadline or process.returncode is not None:
+                raise HarnessTimeout(
+                    f"{process.name}: PartsList announces {count} entries, {len(entries)} were printed.\n"
+                    f"Last lines of {process.log_path.name}:\n{process.tail()}"
+                )
+            time.sleep(REPORT_POLL_SECONDS)
+
     def reported_endpoints(self, since: int = 0, until: int | None = None) -> set[int]:
         """Every endpoint the session printed an attribute report for between two output marks."""
         scanner = ReportScanner()

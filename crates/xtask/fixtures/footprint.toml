@@ -50,3 +50,16 @@ device_kind = "dimmable-light"
 [example.budget]
 max_rss_bytes = 16_000_000
 max_heap_peak_bytes = 2_000_000
+
+[scale]
+devices = 250
+composed_every = 5
+single_kinds = ["on-off-light", "dimmable-light", "contact-sensor", "temperature-sensor"]
+profile = "full-bridge"
+
+[scale.example_budget]
+max_rss_bytes = 8_000_000
+max_heap_peak_bytes = 1_200_000
+
+[scale.profile_budget]
+max_rss_bytes = 14_000_000
