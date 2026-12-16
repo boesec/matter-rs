@@ -75,7 +75,7 @@ impl Slot {
 }
 
 /// The slot map and the counter. Pure data: the caller persists [`Numbering::encode_map`] and
-/// [`Numbering::encode_next`] after every change.
+/// [`Numbering::encode_next`] after a change, at the latest before a new number is served.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Numbering {
     map: BTreeMap<Slot, u16>,
@@ -131,6 +131,11 @@ impl Numbering {
     #[cfg(test)]
     pub(crate) fn get(&self, slot: &Slot) -> Option<EndpointId> {
         self.map.get(slot).copied().map(EndpointId::new)
+    }
+
+    /// Whether a slot has a number.
+    pub(crate) fn is_assigned(&self, slot: &Slot) -> bool {
+        self.map.contains_key(slot)
     }
 
     /// The number of a slot: its old one when it has one, otherwise the next free number.
