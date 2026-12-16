@@ -191,8 +191,8 @@ docker run -d --name matter-rs --network host \
 
 ## Quality gate
 
-The same checks run locally and in CI: format check, clippy with warnings as errors, tests, the
-`no_std` check above, a build of the binary with its default features and with only the bridge
+The same checks run locally and in CI: format check, clippy with warnings as errors, tests, a type
+check of the fuzz crates, the `no_std` check above, a build of the binary with its default features and with only the bridge
 role, and a dependency check with [cargo-deny](https://github.com/EmbarkStudios/cargo-deny)
 (licences, advisories, duplicate crates, sources).
 The parsers we write have fuzz targets that run in a separate workflow, briefly on every push and
