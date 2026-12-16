@@ -87,7 +87,7 @@ fn inbound(device: &ImportedDevice, attribute: &str, state: &Json) -> Value {
         item.status_topic.as_deref(),
         Some(format!("zigbee2mqtt/{}", device.friendly_name).as_str())
     );
-    item.transform
+    item.transform()
         .inbound(item.attribute.value_type, Some(state.clone()))
         .unwrap_or_else(|rejected| panic!("{attribute} from {state}: {rejected}"))
 }
@@ -102,7 +102,7 @@ fn outbound(device: &ImportedDevice, attribute: &str, value: &Value) -> Json {
         item.set_topic.as_deref(),
         Some(format!("zigbee2mqtt/{}/set", device.friendly_name).as_str())
     );
-    item.transform
+    item.transform()
         .outbound(item.attribute.value_type, value)
         .expect("the value has a wire form")
 }
@@ -326,7 +326,7 @@ fn composed_climate_sensor_has_humidity_and_pressure() {
             item.status_topic.as_deref(),
             Some("zigbee2mqtt/Cellar climate")
         );
-        item.transform
+        item.transform()
             .inbound(item.attribute.value_type, Some(state.clone()))
             .expect("read")
     };
@@ -345,7 +345,7 @@ fn occupancy_and_light_sensor() {
     let occupancy = resolved.item(0, "occupancy").unwrap();
     assert_eq!(
         occupancy
-            .transform
+            .transform()
             .inbound(occupancy.attribute.value_type, Some(state.clone())),
         Ok(Value::U8(1))
     );
@@ -353,7 +353,7 @@ fn occupancy_and_light_sensor() {
     let illuminance = resolved.item(1, "illuminance").unwrap();
     assert_eq!(
         illuminance
-            .transform
+            .transform()
             .inbound(illuminance.attribute.value_type, Some(state)),
         Ok(Value::U16(20793))
     );
@@ -382,11 +382,13 @@ fn a_device_with_two_switches_is_composed_with_labels() {
     for (part, expected, key) in [(0, false, "state_left"), (1, true, "state_right")] {
         let item = resolved.item(part, "on-off").unwrap();
         assert_eq!(
-            item.transform.inbound(ValueType::Bool, Some(state.clone())),
+            item.transform()
+                .inbound(ValueType::Bool, Some(state.clone())),
             Ok(Value::Bool(expected))
         );
         assert_eq!(
-            item.transform.outbound(ValueType::Bool, &Value::Bool(true)),
+            item.transform()
+                .outbound(ValueType::Bool, &Value::Bool(true)),
             Some(json!({ key: "ON" }))
         );
         assert_eq!(

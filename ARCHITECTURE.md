@@ -154,6 +154,16 @@ runs anywhere the toolchain does.
   The binary and, later, an embedded target choose the allocator.
 - Packet and record buffers that rs-matter needs are rs-matter's own and stay inside the engine
   implementation; the facade exchanges owned values, not buffers.
+- What describes a device is kept once, because it is multiplied by the number of endpoints:
+  - The description of an endpoint (device types, cluster ids, tags) is with the engine. The
+    bridge plans it, hands it over and keeps no copy; the engine implementation moves the
+    initial values out of it into its value table.
+  - What a cluster looks like (attribute types, ranges, defaults, access) is the same for every
+    endpoint of a device kind. The bridge builds these specifications once per kind and the
+    endpoints share them; only the extra clusters a device names are allocated for the device.
+  - An adapter keeps a topic or address string once and shares it between the places that name
+    it (the MQTT adapter: the item of a device and the route of its topic).
+  - Vectors that live as long as a device are sized to what they hold.
 
 ## 7. Error model
 

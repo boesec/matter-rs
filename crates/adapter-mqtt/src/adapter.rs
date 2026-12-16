@@ -18,6 +18,7 @@
 //! commissioning state for `connected` and `status/commissioning/...`.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use matter_rs_adapter_api::{
@@ -323,6 +324,13 @@ impl<T> Slots<T> {
         }
     }
 
+    /// Slots with room for exactly `capacity` entries, for a number that is known up front.
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(capacity),
+        }
+    }
+
     fn insert(&mut self, entry: T) -> usize {
         if let Some(free) = self.entries.iter().position(Option::is_none) {
             self.entries[free] = Some(entry);
@@ -456,10 +464,11 @@ struct Runner {
     /// a change brought a mapping the adapter cannot serve); the adapter runs without them.
     refused: Vec<String>,
     /// Where the messages of every subscribed topic go. A topic is subscribed exactly as long
-    /// as it has an entry here.
-    routes: HashMap<String, Vec<Route>>,
-    /// The `connected` item of every source adapter, by its topic.
-    sources: HashMap<String, Source>,
+    /// as it has an entry here. The key is the string the device's item holds, not a copy.
+    routes: HashMap<Arc<str>, Vec<Route>>,
+    /// The `connected` item of every source adapter, by its topic; the devices of a source
+    /// hold the key's string.
+    sources: HashMap<Arc<str>, Source>,
     /// The availability topics the mappings name, each once.
     watches: Slots<Watch>,
     /// Per topic the routes that wait for the broker's retained message, after a device
@@ -516,7 +525,7 @@ impl Runner {
             events,
             stop_network,
             network: None,
-            devices: Slots::new(),
+            devices: Slots::with_capacity(configured),
             refused: Vec::new(),
             routes: HashMap::new(),
             sources: HashMap::new(),
@@ -557,7 +566,7 @@ impl Runner {
     /// Adds a device to the bridge, unreachable and with placeholders, and routes its topics
     /// to it. Returns its slot, or `None` when the engine refused it: that is logged, the key
     /// is kept for the health report, and nothing is routed.
-    async fn add_device(&mut self, resolved: ResolvedDevice) -> Option<usize> {
+    async fn add_device(&mut self, mut resolved: ResolvedDevice) -> Option<usize> {
         let mut initial = InitialValues::new().reachable(false);
         let mut seen = Vec::with_capacity(resolved.items.len());
         for item in &resolved.items {
@@ -585,18 +594,26 @@ impl Runner {
             Some(spec) => SourceCheck::Availability(self.watch(spec)),
             None => {
                 // The mqtt-smarthome default: the source's `connected` item.
-                let topic = &resolved.connected_topic;
-                if let Some(source) = self.sources.get_mut(topic) {
-                    source.users += 1;
+                let known = self
+                    .sources
+                    .get_key_value(&resolved.connected_topic)
+                    .map(|(topic, _)| Arc::clone(topic));
+                if let Some(topic) = known {
+                    // Every device of a source names the same topic: they share its string.
+                    resolved.connected_topic = topic;
+                    if let Some(source) = self.sources.get_mut(&resolved.connected_topic) {
+                        source.users += 1;
+                    }
                 } else {
+                    let topic = Arc::clone(&resolved.connected_topic);
                     self.sources.insert(
-                        topic.clone(),
+                        Arc::clone(&topic),
                         Source {
                             level: None,
                             users: 1,
                         },
                     );
-                    self.route(topic, Route::Connected);
+                    self.route(&topic, Route::Connected);
                 }
                 SourceCheck::Connected
             }
@@ -618,7 +635,7 @@ impl Runner {
             reachable: false,
         });
         let resolved = &self.devices[index].resolved;
-        let mut routes: Vec<(String, Route)> = resolved
+        let mut routes: Vec<(Arc<str>, Route)> = resolved
             .items
             .iter()
             .enumerate()
@@ -653,7 +670,7 @@ impl Runner {
             state: None,
             users: 1,
         });
-        self.route(&spec.topic, Route::Availability(added));
+        self.route(&Arc::from(spec.topic.as_str()), Route::Availability(added));
         added
     }
 
@@ -675,11 +692,15 @@ impl Runner {
     /// a device that is replaced) is still unsubscribed first, so that the subscription is a
     /// new one for every broker. Without a connection there is nothing to do: the next connect
     /// subscribes every topic.
-    fn route(&mut self, topic: &str, route: Route) {
-        self.routes.entry(topic.to_owned()).or_default().push(route);
+    ///
+    /// The route map shares the string of `topic` with whoever passes it, and most topics have
+    /// one route, so a new entry reserves room for one.
+    fn route(&mut self, topic: &Arc<str>, route: Route) {
+        add_route(&mut self.routes, topic, route);
         if !self.connected {
             return;
         }
+        let topic: &str = topic;
         self.replay.entry(topic.to_owned()).or_default().push(route);
         if !self.to_subscribe.iter().any(|pending| pending == topic) {
             self.to_subscribe.push(topic.to_owned());
@@ -728,7 +749,7 @@ impl Runner {
         match state.source {
             SourceCheck::Availability(watch) => self.release_watch(watch),
             SourceCheck::Connected => {
-                let topic = &state.resolved.connected_topic;
+                let topic: &str = &state.resolved.connected_topic;
                 if let Some(source) = self.sources.get_mut(topic) {
                     source.users -= 1;
                     if source.users == 0 {
@@ -1045,7 +1066,7 @@ impl Runner {
         // retained message it sends now is for every route of its topic.
         self.replay.clear();
         self.to_unsubscribe.clear();
-        self.to_subscribe = self.routes.keys().cloned().collect();
+        self.to_subscribe = self.routes.keys().map(|topic| topic.to_string()).collect();
         self.flush_subscriptions();
     }
 
@@ -1129,7 +1150,7 @@ impl Runner {
                         .iter()
                         .filter(|(_, device)| {
                             device.source == SourceCheck::Connected
-                                && device.resolved.connected_topic == topic
+                                && &*device.resolved.connected_topic == topic
                         })
                         .map(|(index, _)| index)
                         .collect();
@@ -1177,7 +1198,7 @@ impl Runner {
                     let state = &self.devices[device];
                     let item = &state.resolved.items[item_index];
                     let ty = item.attribute.value_type;
-                    match item.transform.inbound(ty, parsed.clone()) {
+                    match item.transform().inbound(ty, parsed.clone()) {
                         Ok(value) => {
                             let (part, attribute) = (item.part, item.attribute.attribute);
                             if let Err(error) = state.handle.set(part, attribute, value).await {
@@ -1215,7 +1236,7 @@ impl Runner {
         let source_available = match state.source {
             SourceCheck::Connected => self
                 .sources
-                .get(&state.resolved.connected_topic)
+                .get(&*state.resolved.connected_topic)
                 .and_then(|source| source.level)
                 .is_some_and(|level| level >= 2),
             SourceCheck::Availability(watch) => available(watch),
@@ -1360,7 +1381,7 @@ impl Runner {
             );
             return;
         };
-        let Some(wire) = item.transform.outbound(item.attribute.value_type, value) else {
+        let Some(wire) = item.transform().outbound(item.attribute.value_type, value) else {
             log::warn!(
                 "{}: {key}: `{}` has no representation for {value:?} under its mapping",
                 self.ctx.instance(),
@@ -1413,7 +1434,7 @@ impl Runner {
 /// and have its value, or a newer one. When a live message came first, the retained one is
 /// older than what everybody has and goes nowhere.
 fn recipients(
-    routes: &HashMap<String, Vec<Route>>,
+    routes: &HashMap<Arc<str>, Vec<Route>>,
     replay: &mut HashMap<String, Vec<Route>>,
     topic: &str,
     retained: bool,
@@ -1426,6 +1447,16 @@ fn recipients(
         waiting.clear();
     }
     Some(all.clone())
+}
+
+/// Adds `route` to the routes of `topic`. A new entry takes the caller's string as its key
+/// instead of a copy and reserves room for one route, which is what most topics have.
+fn add_route(routes: &mut HashMap<Arc<str>, Vec<Route>>, topic: &Arc<str>, route: Route) {
+    if let Some(known) = routes.get_mut(&**topic) {
+        known.push(route);
+    } else {
+        routes.insert(Arc::clone(topic), vec![route]);
+    }
 }
 
 /// Drives the MQTT event loop: every event goes to the adapter task; a failed or lost
@@ -1499,8 +1530,11 @@ mod tests {
     use matter_rs_bridge::{DeviceKey, DeviceKind};
 
     use std::collections::HashMap;
+    use std::sync::Arc;
 
-    use super::{Definition, MqttAdapter, Route, Slots, backoff, recipients, resolve_devices};
+    use super::{
+        Definition, MqttAdapter, Route, Slots, add_route, backoff, recipients, resolve_devices,
+    };
     use crate::config::{Config, Reconnect};
     use crate::mapping::{DeviceDefinition, Mapping, PartDefinition};
 
@@ -1532,10 +1566,47 @@ mod tests {
     }
 
     #[test]
+    fn slots_reserve_exactly_what_is_asked_for() {
+        let mut slots: Slots<u64> = Slots::with_capacity(3);
+        assert_eq!(slots.entries.capacity(), 3);
+        for value in 0..3 {
+            slots.insert(value);
+        }
+        assert_eq!(slots.entries.capacity(), 3);
+        assert_eq!(slots.len(), 3);
+    }
+
+    #[test]
+    fn a_route_shares_the_topic_string_of_its_item() {
+        let config = config("url = \"mqtt://broker\"");
+        let resolved = resolve_devices(&config, &[lamp("hue/lamp").into()]).unwrap();
+        let topic = resolved[0].items[0].status_topic.as_ref().unwrap();
+
+        let mut routes = HashMap::new();
+        add_route(&mut routes, topic, Route::Status(0, 0));
+        let (key, to) = routes.get_key_value("hue/status/lamp/on_off").unwrap();
+        // The key is the item's string, not a copy of it.
+        assert!(Arc::ptr_eq(key, topic));
+        assert_eq!(to, &vec![Route::Status(0, 0)]);
+        assert_eq!(to.capacity(), 1);
+
+        // A second route of the topic, under a string of its own, joins the entry.
+        add_route(
+            &mut routes,
+            &Arc::from("hue/status/lamp/on_off"),
+            Route::Status(1, 0),
+        );
+        assert_eq!(routes.len(), 1);
+        let (key, to) = routes.get_key_value("hue/status/lamp/on_off").unwrap();
+        assert!(Arc::ptr_eq(key, topic));
+        assert_eq!(to, &vec![Route::Status(0, 0), Route::Status(1, 0)]);
+    }
+
+    #[test]
     fn a_retained_message_after_a_change_is_for_the_new_routes_only() {
         let (old, new) = (Route::Status(0, 0), Route::Status(1, 0));
-        let routes: HashMap<String, Vec<Route>> =
-            HashMap::from([(String::from("hue/status/lamp/on_off"), vec![old, new])]);
+        let routes: HashMap<Arc<str>, Vec<Route>> =
+            HashMap::from([(Arc::from("hue/status/lamp/on_off"), vec![old, new])]);
         let topic = "hue/status/lamp/on_off";
         let waiting = || HashMap::from([(topic.to_owned(), vec![new])]);
 
@@ -1749,7 +1820,7 @@ tls_ca = \"{}\"",
         let config = config("url = \"mqtt://broker\"");
         let resolved = resolve_devices(&config, &[generic]).expect("the mapping resolves");
         assert_eq!(resolved[0].source, "hue/lamp");
-        assert_eq!(resolved[0].connected_topic, "hue/connected");
+        assert_eq!(&*resolved[0].connected_topic, "hue/connected");
     }
 
     #[test]
