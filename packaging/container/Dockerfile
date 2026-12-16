@@ -57,6 +57,9 @@ COPY --from=build /out/matter-rs /usr/bin/matter-rs
 # The configuration is read from /etc/matter-rs/config.toml (the Linux default); the state
 # directory of the non-root service user resolves to /var/lib/matter-rs through XDG_STATE_HOME.
 ENV XDG_STATE_HOME=/var/lib
+# glibc keeps per-thread malloc arenas with free memory after start-up, a few kB per bridged
+# endpoint; two arenas return most of that slack (musl ignores the variable).
+ENV MALLOC_ARENA_MAX=2
 VOLUME ["/var/lib/matter-rs"]
 USER matter-rs:matter-rs
 # Documentation only: with --network host the ports are the host's.

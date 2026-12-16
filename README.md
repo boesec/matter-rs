@@ -167,6 +167,9 @@ stop timeout, restart on failure, and hardening that keeps UDP 5540 (Matter) and
 DNS) working without any capability. The comment at the top of the unit lists the installation
 steps. Its log is in the journal: `journalctl -u matter-rs`.
 
+Both the unit and the image set `MALLOC_ARENA_MAX=2` to return the free memory that glibc keeps
+per thread (a few kB per bridged endpoint); musl builds are unaffected, as musl ignores the variable.
+
 **Container.** [`packaging/container/Dockerfile`](packaging/container/Dockerfile) builds the
 binary with the pinned toolchain and ships it on `debian:bookworm-slim`, running as an
 unprivileged user. The configuration is read from `/etc/matter-rs/config.toml`, the state lives
