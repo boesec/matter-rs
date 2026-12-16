@@ -244,7 +244,7 @@ pub(crate) fn init(log: &LogSection) -> Result<(Output, LogHandle), String> {
 #[cfg(test)]
 mod tests {
     use std::io;
-    use std::sync::{Arc, Mutex, Once, PoisonError};
+    use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
 
     use matter_rs_config::{LogFormat, LogLevel, LogSection};
 
@@ -292,10 +292,27 @@ mod tests {
         });
     }
 
+    /// Takes the process-wide log state for one test: every test that builds a subscriber holds
+    /// it while the subscriber lives.
+    ///
+    /// The state is global, not per subscriber: reloading a filter recomputes `tracing`'s
+    /// global level hint and, through `tracing-subscriber`, sets the `log` facade's maximum
+    /// level to it. A test that lowers its level to `error` therefore leaves `log::max_level()`
+    /// at `Error` for the whole test binary, and the `log` macros drop a `warn!` of a test
+    /// running next to it, or after it, before any subscriber sees the record. The guard keeps
+    /// such tests apart and gives each one the facade level the log tracer installs.
+    fn log_state() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        install_log_tracer();
+        log::set_max_level(log::LevelFilter::Trace);
+        guard
+    }
+
     /// Runs `body` with a subscriber of `output` and `level` that writes to a buffer, and
     /// returns what it wrote.
     fn capture(output: Output, directives: &str, body: impl FnOnce()) -> String {
-        install_log_tracer();
+        let _state = log_state();
         let buffer = Buffer::default();
         let writer = buffer.clone();
         let filter = filter(LogLevel::Info, Some(directives)).expect("a valid filter");
@@ -362,6 +379,7 @@ mod tests {
 
     #[test]
     fn the_level_changes_while_the_log_runs() {
+        let _state = log_state();
         let (dispatch, handle, buffer) = with_handle(false);
         tracing::dispatcher::with_default(&dispatch, || {
             tracing::debug!("before the change");
@@ -380,12 +398,48 @@ mod tests {
 
     #[test]
     fn rust_log_is_not_replaced_by_a_new_level() {
+        let _state = log_state();
         let (dispatch, handle, buffer) = with_handle(true);
         tracing::dispatcher::with_default(&dispatch, || {
             assert!(!handle.set_level(LogLevel::Trace));
             tracing::debug!("stays filtered");
         });
         assert!(!buffer.text().contains("stays filtered"));
+    }
+
+    /// The service's handle keeps the `log` facade in step, so that the `log` macros of the
+    /// engine and rs-matter neither drop records the new level wants nor build ones it drops.
+    #[test]
+    fn a_new_level_reaches_the_log_facade() {
+        let _state = log_state();
+        let (dispatch, mut handle, _buffer) = with_handle(false);
+        handle.adjust_log_facade = true;
+        tracing::dispatcher::with_default(&dispatch, || {
+            assert!(handle.set_level(LogLevel::Debug));
+            assert_eq!(log::max_level(), log::LevelFilter::Debug);
+            assert!(handle.set_level(LogLevel::Error));
+            assert_eq!(log::max_level(), log::LevelFilter::Error);
+        });
+    }
+
+    /// A lowered level is global to the process; the next subscriber of a test still gets the
+    /// `log` records its own filter accepts.
+    #[test]
+    fn a_lowered_level_does_not_reach_the_next_test() {
+        {
+            let _state = log_state();
+            let (dispatch, handle, _buffer) = with_handle(false);
+            tracing::dispatcher::with_default(&dispatch, || {
+                assert!(handle.set_level(LogLevel::Error));
+            });
+        }
+        let text = capture(Output::Text, "info", || {
+            log::warn!(target: "rs_matter::sc", "after a lowered level");
+        });
+        assert!(
+            text.contains("after a lowered level"),
+            "missing in {text:?}"
+        );
     }
 
     #[test]
