@@ -1584,3 +1584,116 @@ async fn device_change_starts_a_failed_adapter_again() {
 
     harness.shutdown().await.expect("orderly shutdown");
 }
+
+/// A storage that counts the writes of the bridge's endpoint numbering.
+#[derive(Default)]
+struct CountingStorage {
+    inner: MemoryStorage,
+    numbering_writes: std::sync::atomic::AtomicUsize,
+}
+
+impl CountingStorage {
+    fn numbering_writes(&self) -> usize {
+        self.numbering_writes
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl matter_rs_engine::Storage for CountingStorage {
+    fn load(&self, key: &str) -> Result<Option<Vec<u8>>, matter_rs_engine::StorageError> {
+        self.inner.load(key)
+    }
+
+    fn store(&self, key: &str, value: &[u8]) -> Result<(), matter_rs_engine::StorageError> {
+        if key == matter_rs_bridge::numbering::MAP_KEY {
+            self.numbering_writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.inner.store(key, value)
+    }
+
+    fn remove(&self, key: &str) -> Result<(), matter_rs_engine::StorageError> {
+        self.inner.remove(key)
+    }
+}
+
+/// The devices of a run and those of a live change are each one batch: the bridge writes its
+/// numbering once per batch, before the adapter adds the devices, not once per device.
+#[tokio::test(start_paused = true)]
+async fn each_batch_of_devices_writes_the_numbering_once() {
+    let names: Vec<String> = (0..12).map(|i| format!("lamp-{i:02}")).collect();
+    let definitions: Vec<DeviceDefinition> = names
+        .iter()
+        .map(|name| definition(name, lamp_settings(name)))
+        .collect();
+    let storage = std::sync::Arc::new(CountingStorage::default());
+    let fake = FakeEngine::new();
+    let bridge = Bridge::start_with(
+        Box::new(fake.clone()),
+        identity(),
+        NetworkConfig::default(),
+        Attestation::Test,
+        std::sync::Arc::clone(&storage) as std::sync::Arc<dyn matter_rs_engine::Storage>,
+        Options {
+            timer: Some(std::sync::Arc::new(TokioTimer)),
+            ..Options::default()
+        },
+    )
+    .await
+    .expect("the bridge starts");
+    let supervisor = Supervisor::new(bridge, SupervisorOptions::default());
+    let mock = MockControl::new();
+    mock.watch_definitions();
+    supervisor
+        .add_with_devices(id("lights"), definitions.clone(), mock.factory())
+        .unwrap();
+    let task = tokio::spawn({
+        let supervisor = supervisor.clone();
+        async move { supervisor.run().await }
+    });
+    mock.wait_until_running().await;
+
+    // The run's devices are numbered before the adapter adds any of them, with one write.
+    assert_eq!(storage.numbering_writes(), 1);
+    assert_eq!(supervisor.bridge().reserved_endpoints().len(), names.len());
+    for (index, name) in names.iter().enumerate() {
+        let lamp = add_light(&mock, name).await;
+        let expected = u16::try_from(index).unwrap() + 2;
+        assert_eq!(lamp.endpoints().unwrap()[0].endpoint, ep(expected));
+    }
+    assert_eq!(storage.numbering_writes(), 1);
+
+    // A live change with new devices: one more write for the batch.
+    let added: Vec<DeviceDefinition> = (0..5)
+        .map(|i| format!("spot-{i}"))
+        .map(|name| definition(&name, lamp_settings(&name)))
+        .collect();
+    let mut list = definitions;
+    list.extend(added.iter().cloned());
+    let change = DeviceChange {
+        added,
+        ..DeviceChange::default()
+    };
+    let update = supervisor
+        .update_devices(&id("lights"), list, change)
+        .await
+        .expect("the change is applied");
+    assert_eq!(update, DeviceUpdate::Live);
+    timeout(Duration::from_secs(60), mock.next_device_change())
+        .await
+        .expect("the change reaches the adapter")
+        .expect("a change");
+    assert_eq!(storage.numbering_writes(), 2);
+    for i in 0..5 {
+        add_light(&mock, &format!("spot-{i}")).await;
+    }
+    assert_eq!(storage.numbering_writes(), 2);
+
+    // A restart of the run reserves the same devices again, which writes nothing.
+    mock.fail(Error::Connection("lost".into()));
+    mock.wait_for_runs(2).await;
+    assert_eq!(storage.numbering_writes(), 2);
+
+    supervisor.shutdown();
+    task.await.unwrap().expect("orderly shutdown");
+}
