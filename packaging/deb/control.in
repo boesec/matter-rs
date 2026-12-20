@@ -1,0 +1,15 @@
+Package: matter-rs
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: matter-rs authors <noreply@users.noreply.github.com>
+Depends: procps
+Section: net
+Priority: optional
+Homepage: https://github.com/boesec/matter-rs
+Description: Matter bridge service
+ matter-rs bridges devices of other systems (MQTT first) into a Matter
+ fabric. The binary is statically linked and has no dependencies.
+ .
+ The package registers a systemd unit and generates a starter configuration
+ in /etc/matter-rs/config.toml on first install. The unit is enabled but not
+ started: edit the configuration, then run "systemctl start matter-rs".

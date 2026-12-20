@@ -1,0 +1,13 @@
+#!/bin/sh
+# Stops the service before its binary goes away (removal only; an upgrade restarts it in postinst).
+set -e
+
+case "$1" in
+    remove|deconfigure)
+        if [ -d /run/systemd/system ]; then
+            systemctl stop matter-rs.service || true
+        fi
+        ;;
+esac
+
+exit 0

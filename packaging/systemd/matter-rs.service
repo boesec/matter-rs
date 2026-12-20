@@ -1,4 +1,5 @@
 # systemd unit of the matter-rs service.
+# The .deb of a release does all of the following; the tarball needs the steps by hand.
 #
 # Install the binary as /usr/bin/matter-rs, create the system user and the configuration, then
 # enable the unit:

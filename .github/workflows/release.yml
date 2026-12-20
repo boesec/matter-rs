@@ -1,0 +1,214 @@
+# Release packages: builds the service binary for two static musl targets with cargo-zigbuild,
+# packs a tarball and a .deb per target, tests the amd64 .deb in a Debian container, and writes
+# SHA256SUMS over everything. A tag `v*` publishes the files as a GitHub Release (a pre-release
+# while the version is below 1.0) and fails when the tag is not `v` + the workspace version.
+# A manual run (workflow_dispatch) is a dry run: the files are workflow artefacts only, nothing
+# is published. Its optional `tag` input runs the tag check against a given name, to show that a
+# mismatch fails the job.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag name to run the tag/version check against (dry run only, nothing is tagged)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # Pinned tools of the cross builds, the same as in footprint.yml.
+  ZIGLANG_VERSION: 0.15.2
+  CARGO_ZIGBUILD_VERSION: 0.23.4
+
+jobs:
+  version:
+    name: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the workspace version and check the tag
+        id: version
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+        run: |
+          version="$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version *= *"\(.*\)"/\1/p}' Cargo.toml)"
+          if [ -z "$version" ]; then
+            echo "::error::no workspace version found in Cargo.toml"
+            exit 1
+          fi
+          echo "workspace version: $version"
+          if [ -n "$TAG" ] && [ "$TAG" != "v$version" ]; then
+            echo "::error::tag $TAG does not match the workspace version (expected v$version)"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build ${{ matrix.target }}
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            deb_arch: amd64
+            elf_machine: x86-64
+          - target: aarch64-unknown-linux-musl
+            deb_arch: arm64
+            elf_machine: ARM aarch64
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      TARGET: ${{ matrix.target }}
+      DEB_ARCH: ${{ matrix.deb_arch }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # rustup reads rust-toolchain.toml; the x86_64 musl target is not in it.
+      - name: Install toolchain
+        run: |
+          rustup toolchain install
+          rustup target add "$TARGET"
+
+      - name: Cache cargo registry and build output
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: release-${{ matrix.target }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: release-${{ matrix.target }}-
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install zig
+        run: |
+          python -m pip install "ziglang==${ZIGLANG_VERSION}"
+          python -m ziglang version
+
+      - name: Restore cargo-zigbuild
+        id: cargo-zigbuild-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cargo/bin/cargo-zigbuild
+          key: cargo-zigbuild-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_ZIGBUILD_VERSION }}
+
+      - name: Install cargo-zigbuild
+        if: steps.cargo-zigbuild-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked cargo-zigbuild --version "$CARGO_ZIGBUILD_VERSION"
+
+      - name: Save cargo-zigbuild
+        if: steps.cargo-zigbuild-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cargo/bin/cargo-zigbuild
+          key: ${{ steps.cargo-zigbuild-cache.outputs.cache-primary-key }}
+
+      - name: Build the binary
+        run: cargo zigbuild --release --locked -p matter-rs --target "$TARGET"
+
+      - name: Pack the tarball
+        run: |
+          name="matter-rs-${VERSION}-${TARGET}"
+          mkdir -p "dist/$name"
+          install -m 0755 "target/$TARGET/release/matter-rs" "dist/$name/"
+          install -m 0644 packaging/systemd/matter-rs.service LICENSE README.md "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          rm -rf "dist/$name"
+
+      - name: Build the .deb
+        run: packaging/deb/build-deb.sh "target/$TARGET/release/matter-rs" "$DEB_ARCH" "$VERSION" dist
+
+      - name: Check the .deb (architecture, contents, static ELF)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq file
+          for deb in dist/*.deb; do
+            packaging/deb/check-package.sh "$deb" "$DEB_ARCH" "target/$TARGET/release/matter-rs"
+          done
+
+      # Only the amd64 package runs on the runner; the arm64 one is checked statically above.
+      - name: Install test in a Debian container
+        if: matrix.deb_arch == 'amd64'
+        run: |
+          for deb in dist/*.deb; do
+            packaging/deb/test-install.sh "$deb" debian:stable
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  checksums:
+    name: checksums
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: packages-*
+          path: dist
+          merge-multiple: true
+
+      - name: Write SHA256SUMS
+        working-directory: dist
+        run: |
+          ls -l
+          test "$(ls *.tar.gz | wc -l)" = 2
+          test "$(ls *.deb | wc -l)" = 2
+          sha256sum *.tar.gz *.deb > SHA256SUMS
+          cat SHA256SUMS
+          sha256sum --check SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: release
+    # Only a pushed tag publishes; a manual run stops at the artefacts.
+    if: github.ref_type == 'tag'
+    needs: [version, checksums]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: dist
+
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          flags=()
+          # Versions below 1.0 are marked as pre-releases.
+          case "$VERSION" in 0.*) flags+=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "matter-rs $VERSION" \
+            --generate-notes \
+            "${flags[@]}"
