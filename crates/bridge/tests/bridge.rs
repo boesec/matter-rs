@@ -14,13 +14,13 @@ use std::time::Duration;
 use matter_rs_bridge::ids::{
     boolean_state, bridged_device_basic_information as bdbi, color_control as cc, identify,
     illuminance_measurement, level_control as lc, occupancy_sensing, on_off, pressure_measurement,
-    switch, temperature_measurement, window_covering as wc,
+    switch, temperature_measurement, thermostat as th, window_covering as wc,
 };
 use matter_rs_bridge::numbering::{AGGREGATOR, MAP_KEY, NEXT_KEY};
 use matter_rs_bridge::{
     Attribute, Bridge, CommandEvent, DeviceCommand, DeviceEvent, DeviceHandle, DeviceKey,
     DeviceKind, DeviceSpec, Error, InitialValues, Options, PartFeature, PartSpec, SemanticTag,
-    Timer,
+    SystemMode, Timer,
 };
 use matter_rs_engine::testing::{EmittedEvent, FakeEngine, block_on};
 use matter_rs_engine::{
@@ -655,6 +655,11 @@ fn kinds_set_their_feature_maps_and_defaults() {
 fn missing_initial_value_is_rejected() {
     let harness = Harness::start();
     for kind in DeviceKind::ALL {
+        // A thermostat without features is no device at all; see
+        // `a_thermostat_needs_its_features_and_their_values`.
+        if kind == DeviceKind::Thermostat {
+            continue;
+        }
         for missing in kind.required_attributes() {
             let full = required_values(kind);
             let mut initial = InitialValues::new();
@@ -2244,5 +2249,397 @@ fn a_window_covering_without_position_refuses_positions() {
             Some(Value::U8(0))
         );
     }
+    harness.stop();
+}
+
+// --- thermostats ------------------------------------------------------------------------------
+
+const THERMOSTAT_AUTO: &[PartFeature] = &[
+    PartFeature::Heating,
+    PartFeature::Cooling,
+    PartFeature::AutoMode,
+    PartFeature::RunningState,
+    PartFeature::SystemModeOff,
+    PartFeature::SystemModeHeat,
+    PartFeature::SystemModeCool,
+];
+
+/// The values a thermostat with these features needs: 21.5 °C in the room, heating 20 °C
+/// within 5 to 30 °C, cooling 26 °C within 16 to 32 °C, a dead band of 2 °C, idle and off.
+fn thermostat_values(features: &[PartFeature]) -> InitialValues {
+    let mut initial = InitialValues::new()
+        .value(Attribute::LocalTemperature, Value::I16(2150))
+        .value(Attribute::SystemMode, Value::U8(0));
+    if features.contains(&PartFeature::Heating) {
+        initial = initial
+            .value(Attribute::OccupiedHeatingSetpoint, Value::I16(2000))
+            .value(Attribute::AbsMinHeatSetpointLimit, Value::I16(500))
+            .value(Attribute::AbsMaxHeatSetpointLimit, Value::I16(3000));
+    }
+    if features.contains(&PartFeature::Cooling) {
+        initial = initial
+            .value(Attribute::OccupiedCoolingSetpoint, Value::I16(2600))
+            .value(Attribute::AbsMinCoolSetpointLimit, Value::I16(1600))
+            .value(Attribute::AbsMaxCoolSetpointLimit, Value::I16(3200));
+    }
+    if features.contains(&PartFeature::AutoMode) {
+        initial = initial.value(Attribute::MinSetpointDeadBand, Value::I8(20));
+    }
+    if features.contains(&PartFeature::RunningState) {
+        initial = initial.value(Attribute::ThermostatRunningState, Value::U16(0));
+    }
+    initial
+}
+
+fn thermostat_spec(features: &[PartFeature]) -> DeviceSpec {
+    let mut part = PartSpec::new(DeviceKind::Thermostat);
+    part.features = features.to_vec();
+    DeviceSpec {
+        key: key("thermostat"),
+        name: "Thermostat".into(),
+        parts: vec![part],
+    }
+}
+
+/// A thermostat with these features on endpoint 2.
+fn thermostat(harness: &Harness, features: &[PartFeature]) -> DeviceHandle {
+    harness.add(thermostat_spec(features), thermostat_values(features))
+}
+
+#[test]
+fn a_thermostat_serves_what_its_features_name() {
+    use PartFeature::{AutoMode, Cooling, Heating};
+    let raw = |id| Attribute::Raw(th::CLUSTER, id);
+    for (features, feature_map, sequence) in [
+        (&[Heating][..], 0x01, 2),
+        (&[Cooling][..], 0x02, 0),
+        (&[Heating, Cooling][..], 0x03, 4),
+        (&[Heating, Cooling, AutoMode][..], 0x23, 4),
+    ] {
+        let harness = Harness::start();
+        thermostat(&harness, features);
+        let description = harness.endpoint(2);
+        assert_eq!(description.device_types[0].id.raw(), 0x0301);
+        assert_eq!(
+            description.device_types[0],
+            DeviceKind::Thermostat.device_type()
+        );
+        let cluster = description.cluster(th::CLUSTER).unwrap();
+        assert_eq!(cluster.feature_map, feature_map, "{features:?}");
+        assert_eq!(cluster.revision, 11);
+        assert_eq!(cluster.accepted_commands, vec![th::SETPOINT_RAISE_LOWER]);
+        assert_eq!(
+            harness.read(2, raw(th::CONTROL_SEQUENCE_OF_OPERATION)),
+            Some(Value::U8(sequence)),
+            "{features:?}"
+        );
+        assert_eq!(
+            harness.read(2, Attribute::LocalTemperature),
+            Some(Value::I16(2150))
+        );
+        let heating = features.contains(&Heating);
+        let cooling = features.contains(&Cooling);
+        // A setpoint comes with its limits, absolute and current, and only where the
+        // thermostat has it.
+        for (has, attribute, value) in [
+            (heating, Attribute::OccupiedHeatingSetpoint, 2000),
+            (heating, Attribute::AbsMinHeatSetpointLimit, 500),
+            (heating, Attribute::AbsMaxHeatSetpointLimit, 3000),
+            (heating, raw(th::MIN_HEAT_SETPOINT_LIMIT), 500),
+            (heating, raw(th::MAX_HEAT_SETPOINT_LIMIT), 3000),
+            (cooling, Attribute::OccupiedCoolingSetpoint, 2600),
+            (cooling, Attribute::AbsMinCoolSetpointLimit, 1600),
+            (cooling, Attribute::AbsMaxCoolSetpointLimit, 3200),
+            (cooling, raw(th::MIN_COOL_SETPOINT_LIMIT), 1600),
+            (cooling, raw(th::MAX_COOL_SETPOINT_LIMIT), 3200),
+        ] {
+            assert_eq!(
+                harness.read(2, attribute),
+                has.then_some(Value::I16(value)),
+                "{features:?} {attribute:?}"
+            );
+        }
+        assert_eq!(
+            harness.read(2, Attribute::MinSetpointDeadBand),
+            features.contains(&AutoMode).then_some(Value::I8(20))
+        );
+        // Not reported by the adapter: not served, and not zero either.
+        assert_eq!(harness.read(2, Attribute::ThermostatRunningState), None);
+        harness.stop();
+    }
+}
+
+#[test]
+fn a_thermostat_needs_its_features_and_their_values() {
+    let harness = Harness::start();
+    // Neither heating nor cooling.
+    let error = block_on(harness.bridge.add_device(
+        DeviceSpec::single(key("thermostat"), "Thermostat", DeviceKind::Thermostat),
+        thermostat_values(THERMOSTAT_AUTO),
+    ))
+    .unwrap_err();
+    let Error::InvalidSpec { reason, .. } = &error else {
+        panic!("{error:?}");
+    };
+    assert!(reason.contains("neither heats nor cools"), "{reason}");
+    // The auto mode without a cooling setpoint.
+    let error = block_on(harness.bridge.add_device(
+        thermostat_spec(&[PartFeature::Heating, PartFeature::AutoMode]),
+        thermostat_values(THERMOSTAT_AUTO),
+    ))
+    .unwrap_err();
+    assert!(matches!(error, Error::InvalidSpec { .. }), "{error:?}");
+
+    // Every value the features serve is the adapter's to give: none is defaulted.
+    let full = thermostat_values(THERMOSTAT_AUTO);
+    let required = DeviceKind::Thermostat.required_attributes_with(THERMOSTAT_AUTO);
+    assert_eq!(required.len(), 10);
+    for missing in required {
+        let mut initial = InitialValues::new();
+        for (part, attribute, value) in full.iter() {
+            if attribute != missing {
+                initial = initial.with(part, attribute, value.clone());
+            }
+        }
+        let error = block_on(
+            harness
+                .bridge
+                .add_device(thermostat_spec(THERMOSTAT_AUTO), initial),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            Error::MissingInitialValue {
+                key: key("thermostat"),
+                part: 0,
+                attribute: missing,
+            }
+        );
+    }
+    // A value for a setpoint the thermostat does not have is refused.
+    let error = block_on(harness.bridge.add_device(
+        thermostat_spec(&[PartFeature::Heating]),
+        thermostat_values(&[PartFeature::Heating, PartFeature::Cooling]),
+    ))
+    .unwrap_err();
+    assert!(matches!(error, Error::UnknownAttribute { .. }), "{error:?}");
+    assert!(harness.bridge.devices().is_empty());
+    harness.stop();
+}
+
+#[test]
+fn thermostat_writes_reach_the_adapter_within_the_limits() {
+    let harness = Harness::start();
+    let device = thermostat(&harness, THERMOSTAT_AUTO);
+    let heating = Attribute::OccupiedHeatingSetpoint;
+    let cooling = Attribute::OccupiedCoolingSetpoint;
+    let write = |attribute: Attribute, value: Value| {
+        let (cluster, id) = attribute.path();
+        harness.write(2, cluster, id, value)
+    };
+    let command = || {
+        let event = harness.next_command();
+        assert_eq!((event.key, event.part), (key("thermostat"), Some(0)));
+        event.command
+    };
+
+    // A setpoint within its limits: served to controllers and passed on.
+    assert_eq!(write(heating, Value::I16(2250)), Status::Success);
+    assert_eq!(
+        command(),
+        DeviceCommand::SetHeatingSetpoint { temperature: 2250 }
+    );
+    assert_eq!(harness.read(2, heating), Some(Value::I16(2250)));
+    assert_eq!(device.value(0, heating), Some(Value::I16(2250)));
+    assert_eq!(harness.read(2, cooling), Some(Value::I16(2600)));
+
+    // Beyond a limit: the Matter status, nothing set, nothing for the adapter.
+    assert_eq!(write(heating, Value::I16(3050)), Status::ConstraintError);
+    assert_eq!(write(heating, Value::I16(450)), Status::ConstraintError);
+    assert_eq!(write(cooling, Value::I16(1550)), Status::ConstraintError);
+    harness.no_command();
+    assert_eq!(harness.read(2, heating), Some(Value::I16(2250)));
+
+    // Closer than the dead band: the other setpoint moves with it, in the engine, in the
+    // bridge and at the adapter.
+    assert_eq!(write(heating, Value::I16(2500)), Status::Success);
+    assert_eq!(
+        command(),
+        DeviceCommand::SetHeatingSetpoint { temperature: 2500 }
+    );
+    assert_eq!(
+        command(),
+        DeviceCommand::SetCoolingSetpoint { temperature: 2700 }
+    );
+    assert_eq!(harness.read(2, heating), Some(Value::I16(2500)));
+    assert_eq!(harness.read(2, cooling), Some(Value::I16(2700)));
+    assert_eq!(device.value(0, cooling), Some(Value::I16(2700)));
+    assert_eq!(write(cooling, Value::I16(2300)), Status::Success);
+    assert_eq!(
+        command(),
+        DeviceCommand::SetCoolingSetpoint { temperature: 2300 }
+    );
+    assert_eq!(
+        command(),
+        DeviceCommand::SetHeatingSetpoint { temperature: 2100 }
+    );
+    assert_eq!(harness.read(2, heating), Some(Value::I16(2100)));
+
+    // SetpointRaiseLower, in tenths of a degree.
+    assert_eq!(
+        harness.invoke(
+            2,
+            th::CLUSTER,
+            th::SETPOINT_RAISE_LOWER,
+            fields(&[(0, Value::U8(th::RAISE_LOWER_BOTH)), (1, Value::I8(-10))])
+        ),
+        Status::Success
+    );
+    assert_eq!(
+        command(),
+        DeviceCommand::SetHeatingSetpoint { temperature: 2000 }
+    );
+    assert_eq!(
+        command(),
+        DeviceCommand::SetCoolingSetpoint { temperature: 2200 }
+    );
+    assert_eq!(harness.read(2, heating), Some(Value::I16(2000)));
+    assert_eq!(harness.read(2, cooling), Some(Value::I16(2200)));
+    assert_eq!(
+        harness.invoke(
+            2,
+            th::CLUSTER,
+            th::SETPOINT_RAISE_LOWER,
+            fields(&[(0, Value::U8(7)), (1, Value::I8(1))])
+        ),
+        Status::InvalidCommand
+    );
+
+    // The system mode: every mode the part names, and no other.
+    for (value, mode) in [
+        (4, SystemMode::Heat),
+        (3, SystemMode::Cool),
+        (1, SystemMode::Auto),
+        (0, SystemMode::Off),
+    ] {
+        assert_eq!(
+            write(Attribute::SystemMode, Value::U8(value)),
+            Status::Success
+        );
+        assert_eq!(command(), DeviceCommand::SetSystemMode { mode });
+        assert_eq!(
+            harness.read(2, Attribute::SystemMode),
+            Some(Value::U8(value))
+        );
+        assert_eq!(mode.value(), value);
+        assert_eq!(SystemMode::from_value(value), Some(mode));
+    }
+    for value in [2, 5, 7, 8, 9, 10] {
+        assert_eq!(
+            write(Attribute::SystemMode, Value::U8(value)),
+            Status::ConstraintError,
+            "{value}"
+        );
+    }
+    assert_eq!(SystemMode::from_value(7), None);
+    harness.no_command();
+    assert_eq!(harness.read(2, Attribute::SystemMode), Some(Value::U8(0)));
+
+    // What the device says is the adapter's to report, and never a controller's to write.
+    for (attribute, value) in [
+        (Attribute::LocalTemperature, Value::I16(1900)),
+        (Attribute::AbsMaxHeatSetpointLimit, Value::I16(3500)),
+        (Attribute::MinSetpointDeadBand, Value::I8(5)),
+        (Attribute::ThermostatRunningState, Value::U16(1)),
+        (
+            Attribute::Raw(th::CLUSTER, th::CONTROL_SEQUENCE_OF_OPERATION),
+            Value::U8(2),
+        ),
+        (
+            Attribute::Raw(th::CLUSTER, th::MAX_HEAT_SETPOINT_LIMIT),
+            Value::I16(2500),
+        ),
+    ] {
+        assert_eq!(write(attribute, value), Status::UnsupportedWrite);
+    }
+    harness.no_command();
+    harness.stop();
+}
+
+#[test]
+fn thermostat_reports_are_served_and_checked() {
+    let harness = Harness::start();
+    let device = thermostat(&harness, THERMOSTAT_AUTO);
+    block_on(device.set(0, Attribute::LocalTemperature, Value::I16(1875))).unwrap();
+    assert_eq!(
+        harness.read(2, Attribute::LocalTemperature),
+        Some(Value::I16(1875))
+    );
+    // A temperature that is not known is null, never a number.
+    block_on(device.set(0, Attribute::LocalTemperature, Value::Null)).unwrap();
+    assert_eq!(
+        harness.read(2, Attribute::LocalTemperature),
+        Some(Value::Null)
+    );
+    block_on(device.set(0, Attribute::ThermostatRunningState, Value::U8(1))).unwrap();
+    assert_eq!(
+        harness.read(2, Attribute::ThermostatRunningState),
+        Some(Value::U16(1))
+    );
+    // The device takes a wider range now: both limits follow in one step, and the next
+    // write is measured against them.
+    block_on(device.set(0, Attribute::AbsMaxHeatSetpointLimit, Value::I16(2100))).unwrap();
+    assert_eq!(
+        harness.read(2, Attribute::Raw(th::CLUSTER, th::MAX_HEAT_SETPOINT_LIMIT)),
+        Some(Value::I16(2100))
+    );
+    let (cluster, id) = Attribute::OccupiedHeatingSetpoint.path();
+    assert_eq!(
+        harness.write(2, cluster, id, Value::I16(2150)),
+        Status::ConstraintError
+    );
+    // The setpoint the device reports is taken as it is, also beyond what a controller
+    // may write: the device is the truth.
+    block_on(device.set(0, Attribute::OccupiedHeatingSetpoint, Value::I16(2500))).unwrap();
+    assert_eq!(
+        harness.read(2, Attribute::OccupiedHeatingSetpoint),
+        Some(Value::I16(2500))
+    );
+    assert_eq!(
+        harness.read(2, Attribute::OccupiedCoolingSetpoint),
+        Some(Value::I16(2600))
+    );
+    block_on(device.set(0, Attribute::SystemMode, Value::U8(1))).unwrap();
+    assert_eq!(harness.read(2, Attribute::SystemMode), Some(Value::U8(1)));
+    for (attribute, value) in [
+        (Attribute::SystemMode, Value::U8(2)),
+        (Attribute::SystemMode, Value::U8(10)),
+        (Attribute::MinSetpointDeadBand, Value::I8(-1)),
+        (Attribute::OccupiedHeatingSetpoint, Value::Null),
+        (Attribute::ThermostatRunningState, Value::U16(0x80)),
+    ] {
+        assert!(
+            matches!(
+                block_on(device.set(0, attribute, value.clone())),
+                Err(Error::InvalidValue { .. })
+            ),
+            "{attribute:?} {value:?}"
+        );
+    }
+    harness.no_command();
+    harness.stop();
+
+    // A thermostat that only heats is never in a cooling or an automatic mode.
+    let harness = Harness::start();
+    let device = thermostat(&harness, &[PartFeature::Heating]);
+    for mode in [1, 3] {
+        let error = block_on(device.set(0, Attribute::SystemMode, Value::U8(mode))).unwrap_err();
+        let Error::InvalidValue { reason, .. } = &error else {
+            panic!("{error:?}");
+        };
+        assert!(reason.contains("needs the feature"), "{reason}");
+    }
+    block_on(device.set(0, Attribute::SystemMode, Value::U8(4))).unwrap();
+    assert_eq!(harness.read(2, Attribute::SystemMode), Some(Value::U8(4)));
     harness.stop();
 }

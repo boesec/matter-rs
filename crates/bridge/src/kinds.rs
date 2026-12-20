@@ -16,12 +16,12 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use matter_rs_engine::{ClusterId, CommandId, DeviceType, EventId, Kind, Value};
+use matter_rs_engine::{AttributeId, ClusterId, CommandId, DeviceType, EventId, Kind, Value};
 
 use crate::ids::{
     boolean_state, color_control, device_type, identify, illuminance_measurement, level_control,
     occupancy_sensing, on_off, pressure_measurement, relative_humidity_measurement, switch,
-    temperature_measurement, window_covering,
+    temperature_measurement, thermostat, window_covering,
 };
 use crate::model::{Attribute, Features, PartFeature};
 
@@ -52,6 +52,22 @@ use crate::model::{Attribute, Features, PartFeature};
 /// | [`LiftPosition`](PartFeature::LiftPosition) | and `PositionAwareLift` | and the current and the target lift position | and `GoToLiftPercentage` |
 /// | [`TiltPosition`](PartFeature::TiltPosition) | and Tilt, `PositionAwareTilt` | and the current and the target tilt position | and `GoToTiltPercentage` |
 /// | [`MovementReports`](PartFeature::MovementReports) | – | `OperationalStatus` comes from the adapter | – |
+/// | [`Thermostat`](Self::Thermostat) | Thermostat `0x0301` rev 6 | Thermostat (Heating, Cooling, `AutoMode` by the part's features) | `LocalTemperature`, `SystemMode`, and what the features add |
+///
+/// A thermostat heats, cools or both, as the [features](PartFeature) of its part say; at least
+/// one of the two is required:
+///
+/// | Part feature | Cluster features | Attributes | Required from the adapter |
+/// |---|---|---|---|
+/// | [`Heating`](PartFeature::Heating) | Heating | `OccupiedHeatingSetpoint`, the four heating limits | the setpoint, `AbsMinHeatSetpointLimit`, `AbsMaxHeatSetpointLimit` |
+/// | [`Cooling`](PartFeature::Cooling) | Cooling | `OccupiedCoolingSetpoint`, the four cooling limits | the setpoint, `AbsMinCoolSetpointLimit`, `AbsMaxCoolSetpointLimit` |
+/// | [`AutoMode`](PartFeature::AutoMode) | `AutoMode` | `MinSetpointDeadBand` | the dead band |
+/// | [`RunningState`](PartFeature::RunningState) | – | `ThermostatRunningState` | the running state |
+/// | [`SystemModeOff`](PartFeature::SystemModeOff), [`SystemModeHeat`](PartFeature::SystemModeHeat), [`SystemModeCool`](PartFeature::SystemModeCool) | – | – (a controller may write that `SystemMode`) | – |
+///
+/// `ControlSequenceOfOperation` says what the thermostat can do and follows from the features:
+/// heating only, cooling only, or cooling and heating. The command `SetpointRaiseLower` is
+/// always there.
 ///
 /// Every kind also serves the Identify cluster (`IdentifyTime` 0, `IdentifyType` none), and the
 /// top endpoint of every device carries the Bridged Node device type with the Bridged Device
@@ -89,11 +105,15 @@ pub enum DeviceKind {
     /// [features](PartFeature) of its part it reports and takes a lift and a tilt position.
     /// Positions are hundredths of a percent, `0` fully open and `10000` fully closed.
     WindowCovering,
+    /// A room thermostat, radiator valve or air conditioner: it measures a temperature and
+    /// heats, cools or both to a setpoint, as the [features](PartFeature) of its part say.
+    /// Temperatures are hundredths of a degree Celsius.
+    Thermostat,
 }
 
 impl DeviceKind {
     /// Every kind, in the order of the table.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::OnOffLight,
         Self::DimmableLight,
         Self::ColorTemperatureLight,
@@ -107,6 +127,7 @@ impl DeviceKind {
         Self::OccupancySensor,
         Self::GenericSwitch,
         Self::WindowCovering,
+        Self::Thermostat,
     ];
 
     /// The device type and revision of the kind.
@@ -126,6 +147,7 @@ impl DeviceKind {
             Self::OccupancySensor => device_type::OCCUPANCY_SENSOR,
             Self::GenericSwitch => device_type::GENERIC_SWITCH,
             Self::WindowCovering => device_type::WINDOW_COVERING,
+            Self::Thermostat => device_type::THERMOSTAT,
         };
         DeviceType { id, revision }
     }
@@ -147,6 +169,7 @@ impl DeviceKind {
             Self::OccupancySensor => "occupancy-sensor",
             Self::GenericSwitch => "generic-switch",
             Self::WindowCovering => "window-covering",
+            Self::Thermostat => "thermostat",
         }
     }
 
@@ -163,13 +186,71 @@ impl DeviceKind {
             PartFeature::LiftPosition
             | PartFeature::TiltPosition
             | PartFeature::MovementReports => matches!(self, Self::WindowCovering),
+            PartFeature::Heating
+            | PartFeature::Cooling
+            | PartFeature::AutoMode
+            | PartFeature::RunningState
+            | PartFeature::SystemModeOff
+            | PartFeature::SystemModeHeat
+            | PartFeature::SystemModeCool => matches!(self, Self::Thermostat),
         }
     }
 
-    /// The attributes an adapter must supply when it adds a device of this kind.
+    /// Checks that the features of a part of this kind fit each other.
+    ///
+    /// # Errors
+    ///
+    /// What is wrong, as a sentence fragment: a feature the kind does not have, a thermostat
+    /// that neither heats nor cools, a feature without the one it needs.
+    pub fn check_features(self, features: &[PartFeature]) -> Result<(), String> {
+        if let Some(feature) = features.iter().find(|feature| !self.has_feature(**feature)) {
+            return Err(alloc::format!(
+                "names the feature {feature:?}, which its kind `{}` does not have",
+                self.name()
+            ));
+        }
+        if self != Self::Thermostat {
+            return Ok(());
+        }
+        let set = Features::of(features);
+        let heating = set.has(PartFeature::Heating);
+        let cooling = set.has(PartFeature::Cooling);
+        if !heating && !cooling {
+            return Err(String::from(
+                "is a thermostat that neither heats nor cools: it needs the feature Heating, \
+                 Cooling or both",
+            ));
+        }
+        for (feature, needs, has) in [
+            (PartFeature::SystemModeHeat, "Heating", heating),
+            (PartFeature::SystemModeCool, "Cooling", cooling),
+            (
+                PartFeature::AutoMode,
+                "Heating and Cooling",
+                heating && cooling,
+            ),
+        ] {
+            if set.has(feature) && !has {
+                return Err(alloc::format!(
+                    "names the feature {feature:?}, which needs {needs}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The attributes an adapter must supply when it adds a device of this kind, whatever the
+    /// features of its part; see [`required_attributes_with`](Self::required_attributes_with).
     #[must_use]
     pub fn required_attributes(self) -> Vec<Attribute> {
-        self.clusters()
+        self.required_attributes_with(&[])
+    }
+
+    /// The attributes an adapter must supply when it adds a part of this kind with these
+    /// features.
+    #[must_use]
+    pub fn required_attributes_with(self, features: &[PartFeature]) -> Vec<Attribute> {
+        self.clusters_with(Features::of(features))
             .iter()
             .flat_map(|cluster| cluster.attributes.iter())
             .filter(|attribute| matches!(attribute.initial, Initial::Required))
@@ -178,6 +259,7 @@ impl DeviceKind {
     }
 
     /// The clusters of the kind without any part feature, the Identify cluster first.
+    #[cfg(test)]
     pub(crate) fn clusters(self) -> Vec<ClusterSpec> {
         self.clusters_with(Features::NONE)
     }
@@ -215,6 +297,7 @@ impl DeviceKind {
             Self::OccupancySensor => clusters.push(occupancy_cluster()),
             Self::GenericSwitch => clusters.push(switch_cluster()),
             Self::WindowCovering => clusters.push(window_covering_cluster(features)),
+            Self::Thermostat => clusters.push(thermostat_cluster(features)),
         }
         clusters
     }
@@ -987,6 +1070,133 @@ fn window_covering_cluster(features: Features) -> ClusterSpec {
     }
 }
 
+/// The Thermostat cluster of a part that heats, cools or both, as its features say.
+///
+/// The limits of a setpoint are the device's: the adapter supplies the absolute ones, and the
+/// bridge serves the same values as the limits a user could narrow (`MinHeatSetpointLimit` and
+/// its siblings), which it keeps read-only: it has no limits of its own to add. The same goes
+/// for `ControlSequenceOfOperation`, which follows from the features, and for the dead band.
+/// The setpoints are not persisted: the device behind the adapter owns them.
+fn thermostat_cluster(features: Features) -> ClusterSpec {
+    let heating = features.has(PartFeature::Heating);
+    let cooling = features.has(PartFeature::Cooling);
+    let auto = features.has(PartFeature::AutoMode);
+    let (lowest, highest) = (i64::from(thermostat::TEMPERATURE_MIN), i64::from(i16::MAX));
+    let temperature = |attribute: Attribute, initial: Initial, access: Access| {
+        AttributeSpec::new(attribute, Kind::I16, initial, access).range(lowest, highest)
+    };
+    let required =
+        |attribute: Attribute| temperature(attribute, Initial::Required, Access::ReadOnly);
+    // A limit a user could narrow: it starts as, and follows, the absolute limit.
+    let follower = |id| {
+        temperature(
+            Attribute::Raw(thermostat::CLUSTER, id),
+            Initial::Default(Value::I16(0)),
+            Access::ReadOnly,
+        )
+    };
+    let setpoint =
+        |attribute: Attribute| temperature(attribute, Initial::Required, Access::Writable);
+
+    let mut feature_map = 0;
+    if heating {
+        feature_map |= thermostat::FEATURE_HEATING;
+    }
+    if cooling {
+        feature_map |= thermostat::FEATURE_COOLING;
+    }
+    if auto {
+        feature_map |= thermostat::FEATURE_AUTO_MODE;
+    }
+    let sequence = match (heating, cooling) {
+        (true, true) => thermostat::SEQUENCE_COOLING_AND_HEATING,
+        (_, true) => thermostat::SEQUENCE_COOLING_ONLY,
+        _ => thermostat::SEQUENCE_HEATING_ONLY,
+    };
+
+    // In the order of the attribute ids.
+    let mut attributes = vec![required(Attribute::LocalTemperature).nullable()];
+    if heating {
+        attributes.push(required(Attribute::AbsMinHeatSetpointLimit));
+        attributes.push(required(Attribute::AbsMaxHeatSetpointLimit));
+    }
+    if cooling {
+        attributes.push(required(Attribute::AbsMinCoolSetpointLimit));
+        attributes.push(required(Attribute::AbsMaxCoolSetpointLimit));
+        attributes.push(setpoint(Attribute::OccupiedCoolingSetpoint));
+    }
+    if heating {
+        attributes.push(setpoint(Attribute::OccupiedHeatingSetpoint));
+        attributes.push(follower(thermostat::MIN_HEAT_SETPOINT_LIMIT));
+        attributes.push(follower(thermostat::MAX_HEAT_SETPOINT_LIMIT));
+    }
+    if cooling {
+        attributes.push(follower(thermostat::MIN_COOL_SETPOINT_LIMIT));
+        attributes.push(follower(thermostat::MAX_COOL_SETPOINT_LIMIT));
+    }
+    if auto {
+        attributes.push(
+            AttributeSpec::new(
+                Attribute::MinSetpointDeadBand,
+                Kind::I8,
+                Initial::Required,
+                Access::ReadOnly,
+            )
+            .range(0, i64::from(thermostat::DEAD_BAND_MAX)),
+        );
+    }
+    attributes.push(AttributeSpec::new(
+        Attribute::Raw(
+            thermostat::CLUSTER,
+            thermostat::CONTROL_SEQUENCE_OF_OPERATION,
+        ),
+        Kind::U8,
+        Initial::Default(Value::U8(sequence)),
+        Access::ReadOnly,
+    ));
+    attributes.push(
+        AttributeSpec::new(
+            Attribute::SystemMode,
+            Kind::U8,
+            Initial::Required,
+            Access::Writable,
+        )
+        .range(0, i64::from(thermostat::MODE_MAX)),
+    );
+    if features.has(PartFeature::RunningState) {
+        attributes.push(
+            AttributeSpec::new(
+                Attribute::ThermostatRunningState,
+                Kind::U16,
+                Initial::Required,
+                Access::ReadOnly,
+            )
+            .range(0, i64::from(thermostat::RUNNING_STATE_MAX)),
+        );
+    }
+    ClusterSpec {
+        id: thermostat::CLUSTER,
+        revision: thermostat::REVISION,
+        feature_map,
+        attributes,
+        commands: vec![thermostat::SETPOINT_RAISE_LOWER],
+        events: vec![],
+    }
+}
+
+/// The limit a user could narrow that follows an absolute setpoint limit of a thermostat:
+/// `MinHeatSetpointLimit` for `AbsMinHeatSetpointLimit`, and so on. `None` for every other
+/// attribute.
+pub(crate) fn following_limit(attribute: Attribute) -> Option<AttributeId> {
+    match attribute {
+        Attribute::AbsMinHeatSetpointLimit => Some(thermostat::MIN_HEAT_SETPOINT_LIMIT),
+        Attribute::AbsMaxHeatSetpointLimit => Some(thermostat::MAX_HEAT_SETPOINT_LIMIT),
+        Attribute::AbsMinCoolSetpointLimit => Some(thermostat::MIN_COOL_SETPOINT_LIMIT),
+        Attribute::AbsMaxCoolSetpointLimit => Some(thermostat::MAX_COOL_SETPOINT_LIMIT),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::vec;
@@ -994,7 +1204,7 @@ mod tests {
     use matter_rs_engine::{Kind, Value};
 
     use super::{Access, AttributeSpec, ClusterSpec, DeviceKind, Initial};
-    use crate::ids::{color_control, identify, window_covering as wc};
+    use crate::ids::{color_control, identify, thermostat as th, window_covering as wc};
     use crate::model::{Attribute, Features, PartFeature};
 
     #[test]
@@ -1222,16 +1432,242 @@ mod tests {
     }
 
     #[test]
-    fn features_belong_to_the_window_covering() {
+    fn every_feature_belongs_to_one_kind() {
         for feature in PartFeature::ALL {
+            let owner = match feature {
+                PartFeature::LiftPosition
+                | PartFeature::TiltPosition
+                | PartFeature::MovementReports => DeviceKind::WindowCovering,
+                _ => DeviceKind::Thermostat,
+            };
             for kind in DeviceKind::ALL {
                 assert_eq!(
                     kind.has_feature(feature),
-                    kind == DeviceKind::WindowCovering,
+                    kind == owner,
                     "{kind:?} {feature:?}"
                 );
             }
         }
+    }
+
+    fn thermostat(features: &[PartFeature]) -> ClusterSpec {
+        DeviceKind::Thermostat
+            .clusters_with(Features::of(features))
+            .into_iter()
+            .find(|cluster| cluster.id == th::CLUSTER)
+            .unwrap()
+    }
+
+    fn ids_of(cluster: &ClusterSpec) -> alloc::vec::Vec<u32> {
+        cluster
+            .attributes
+            .iter()
+            .map(|a| a.attribute.path().1.raw())
+            .collect()
+    }
+
+    #[test]
+    fn a_thermostat_states_what_it_heats_and_cools() {
+        use PartFeature::{AutoMode, Cooling, Heating};
+        // Features, feature map, ControlSequenceOfOperation, attribute ids.
+        let cases: [(&[PartFeature], u32, u8, &[u32]); 4] = [
+            (
+                &[Heating],
+                0b00_0001,
+                th::SEQUENCE_HEATING_ONLY,
+                &[0x00, 0x03, 0x04, 0x12, 0x15, 0x16, 0x1B, 0x1C],
+            ),
+            (
+                &[Cooling],
+                0b00_0010,
+                th::SEQUENCE_COOLING_ONLY,
+                &[0x00, 0x05, 0x06, 0x11, 0x17, 0x18, 0x1B, 0x1C],
+            ),
+            (
+                &[Heating, Cooling],
+                0b00_0011,
+                th::SEQUENCE_COOLING_AND_HEATING,
+                &[
+                    0x00, 0x03, 0x04, 0x05, 0x06, 0x11, 0x12, 0x15, 0x16, 0x17, 0x18, 0x1B, 0x1C,
+                ],
+            ),
+            (
+                &[Heating, Cooling, AutoMode],
+                0b10_0011,
+                th::SEQUENCE_COOLING_AND_HEATING,
+                &[
+                    0x00, 0x03, 0x04, 0x05, 0x06, 0x11, 0x12, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1B,
+                    0x1C,
+                ],
+            ),
+        ];
+        for (features, feature_map, sequence, ids) in cases {
+            let cluster = thermostat(features);
+            assert_eq!(cluster.revision, 11);
+            assert_eq!(cluster.feature_map, feature_map, "{features:?}");
+            assert_eq!(
+                default_of(&cluster, th::CONTROL_SEQUENCE_OF_OPERATION),
+                Value::U8(sequence),
+                "{features:?}"
+            );
+            assert_eq!(ids_of(&cluster), ids, "{features:?}");
+            assert_eq!(cluster.commands, vec![th::SETPOINT_RAISE_LOWER]);
+            assert!(cluster.events.is_empty());
+            assert_eq!(
+                cluster
+                    .attribute(Attribute::Raw(
+                        th::CLUSTER,
+                        th::CONTROL_SEQUENCE_OF_OPERATION
+                    ))
+                    .unwrap()
+                    .access,
+                Access::ReadOnly
+            );
+        }
+        assert_eq!(DeviceKind::Thermostat.device_type().id.raw(), 0x0301);
+    }
+
+    #[test]
+    fn a_thermostat_requires_what_its_features_serve() {
+        use PartFeature::{AutoMode, Cooling, Heating, RunningState};
+        assert_eq!(
+            DeviceKind::Thermostat.required_attributes(),
+            vec![Attribute::LocalTemperature, Attribute::SystemMode]
+        );
+        assert_eq!(
+            DeviceKind::Thermostat.required_attributes_with(&[Heating]),
+            vec![
+                Attribute::LocalTemperature,
+                Attribute::AbsMinHeatSetpointLimit,
+                Attribute::AbsMaxHeatSetpointLimit,
+                Attribute::OccupiedHeatingSetpoint,
+                Attribute::SystemMode,
+            ]
+        );
+        assert_eq!(
+            DeviceKind::Thermostat.required_attributes_with(&[
+                Heating,
+                Cooling,
+                AutoMode,
+                RunningState
+            ]),
+            vec![
+                Attribute::LocalTemperature,
+                Attribute::AbsMinHeatSetpointLimit,
+                Attribute::AbsMaxHeatSetpointLimit,
+                Attribute::AbsMinCoolSetpointLimit,
+                Attribute::AbsMaxCoolSetpointLimit,
+                Attribute::OccupiedCoolingSetpoint,
+                Attribute::OccupiedHeatingSetpoint,
+                Attribute::MinSetpointDeadBand,
+                Attribute::SystemMode,
+                Attribute::ThermostatRunningState,
+            ]
+        );
+        // The features of another kind change nothing.
+        assert_eq!(
+            DeviceKind::OnOffLight.required_attributes_with(&[Heating]),
+            DeviceKind::OnOffLight.required_attributes()
+        );
+
+        let cluster = thermostat(&[Heating, Cooling, AutoMode, RunningState]);
+        let local = cluster.attribute(Attribute::LocalTemperature).unwrap();
+        assert!(local.nullable);
+        assert_eq!(local.range, Some((-27315, 32767)));
+        assert_eq!(local.access, Access::ReadOnly);
+        for attribute in [
+            Attribute::OccupiedHeatingSetpoint,
+            Attribute::OccupiedCoolingSetpoint,
+            Attribute::SystemMode,
+        ] {
+            let spec = cluster.attribute(attribute).unwrap();
+            // Writable, and the device's to keep: not persisted by the bridge.
+            assert_eq!(spec.access, Access::Writable, "{attribute:?}");
+            assert!(!spec.nullable);
+        }
+        let dead_band = cluster.attribute(Attribute::MinSetpointDeadBand).unwrap();
+        assert_eq!(dead_band.kind, Some(Kind::I8));
+        assert_eq!(dead_band.range, Some((0, 127)));
+        assert_eq!(dead_band.access, Access::ReadOnly);
+        let running = cluster
+            .attribute(Attribute::ThermostatRunningState)
+            .unwrap();
+        assert_eq!(running.kind, Some(Kind::U16));
+        assert_eq!(running.range, Some((0, 0x7F)));
+        // The running state is served only when the adapter reports it, and the mode
+        // features change no cluster shape.
+        assert!(
+            thermostat(&[Heating])
+                .attribute(Attribute::ThermostatRunningState)
+                .is_none()
+        );
+        assert_eq!(
+            thermostat(&[
+                Heating,
+                PartFeature::SystemModeOff,
+                PartFeature::SystemModeHeat
+            ]),
+            thermostat(&[Heating])
+        );
+    }
+
+    #[test]
+    fn the_features_of_a_thermostat_must_fit_each_other() {
+        use PartFeature::{
+            AutoMode, Cooling, Heating, LiftPosition, RunningState, SystemModeCool, SystemModeHeat,
+            SystemModeOff,
+        };
+        let check = |features: &[PartFeature]| DeviceKind::Thermostat.check_features(features);
+        for features in [
+            &[Heating][..],
+            &[Cooling],
+            &[Heating, Cooling],
+            &[Heating, Cooling, AutoMode],
+            &[Heating, SystemModeOff, SystemModeHeat, RunningState],
+            &[Cooling, SystemModeCool],
+            &[Heating, Cooling, AutoMode, SystemModeHeat, SystemModeCool],
+        ] {
+            assert_eq!(check(features), Ok(()), "{features:?}");
+        }
+        for (features, text) in [
+            (&[][..], "neither heats nor cools"),
+            (&[SystemModeOff, RunningState], "neither heats nor cools"),
+            (
+                &[Heating, AutoMode],
+                "AutoMode, which needs Heating and Cooling",
+            ),
+            (
+                &[Cooling, AutoMode],
+                "AutoMode, which needs Heating and Cooling",
+            ),
+            (
+                &[Cooling, SystemModeHeat],
+                "SystemModeHeat, which needs Heating",
+            ),
+            (
+                &[Heating, SystemModeCool],
+                "SystemModeCool, which needs Cooling",
+            ),
+            (
+                &[Heating, LiftPosition],
+                "LiftPosition, which its kind `thermostat`",
+            ),
+        ] {
+            let reason = check(features).unwrap_err();
+            assert!(reason.contains(text), "{features:?}: {reason}");
+        }
+        // Other kinds take their own features, or none.
+        assert_eq!(DeviceKind::OnOffLight.check_features(&[]), Ok(()));
+        assert_eq!(
+            DeviceKind::WindowCovering.check_features(&[LiftPosition]),
+            Ok(())
+        );
+        assert!(
+            DeviceKind::WindowCovering
+                .check_features(&[Heating])
+                .unwrap_err()
+                .contains("Heating, which its kind `window-covering`")
+        );
     }
 
     #[test]

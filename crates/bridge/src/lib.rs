@@ -187,7 +187,7 @@ mod values;
 pub use bridge::{
     ATTRIBUTES_KEY_PREFIX, Bridge, DEFAULT_RESPONSE_TIMEOUT, DeviceHandle, Options, ResponseHandle,
 };
-pub use command::{BridgeEvent, CommandEvent, DeviceCommand};
+pub use command::{BridgeEvent, CommandEvent, DeviceCommand, SystemMode};
 pub use error::Error;
 pub use kinds::DeviceKind;
 pub use model::{

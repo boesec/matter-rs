@@ -31,7 +31,7 @@ use crate::plan::{
     DevicePlan, EndpointPlan, Numbers, PlannedEndpoint, SharedSpecs, canonical, plan_device,
 };
 use crate::semantics::{
-    CommandOutcome, WriteOutcome, follow_report, translate_command, translate_write,
+    CommandOutcome, WriteOutcome, check_report, follow_report, translate_command, translate_write,
 };
 use crate::sync::Lock;
 use crate::timer::Timer;
@@ -841,6 +841,7 @@ impl Inner {
             WriteOutcome::Accepted {
                 stored,
                 persist,
+                changes,
                 commands,
             } => {
                 let mut status = Status::Success;
@@ -859,6 +860,10 @@ impl Inner {
                 }
                 self.state
                     .with(|state| state.store_value(endpoint, cluster, attribute, stored));
+                // What changes with the written value. The write is answered already; a
+                // value the engine refuses now is the adapter's to correct with its next
+                // report.
+                let _ = self.apply(endpoint, changes, Status::Success).await;
                 // A rename belongs to the device, not to a part.
                 let part = if (cluster, attribute) == (bdbi::CLUSTER, bdbi::NODE_LABEL) {
                     None
@@ -1240,7 +1245,9 @@ impl DeviceHandle {
     /// The value is checked against the attribute's type and range. A change of a contact
     /// sensor's `StateValue` also emits the Boolean State `StateChange` event. A position a
     /// window covering reports ends the movement the bridge derived from the last command,
-    /// and the target position follows a covering that has stopped.
+    /// and the target position follows a covering that has stopped. A setpoint limit a
+    /// thermostat reports is served as the absolute and as the current limit, and a system
+    /// mode its features do not have is refused.
     ///
     /// # Errors
     ///
@@ -1274,6 +1281,12 @@ impl DeviceHandle {
                         attribute,
                     })?;
                 let value = spec.check(&value).map_err(|reason| Error::InvalidValue {
+                    key: self.key.clone(),
+                    part,
+                    attribute,
+                    reason,
+                })?;
+                check_report(planned, attribute, &value).map_err(|reason| Error::InvalidValue {
                     key: self.key.clone(),
                     part,
                     attribute,

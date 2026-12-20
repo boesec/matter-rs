@@ -18,6 +18,14 @@
 //! ([`PartFeature::MovementReports`]); [`follow_report`] is the half of this that runs when the
 //! adapter reports a value.
 //!
+//! A thermostat keeps its setpoints within the limits its device has, and a write beyond them
+//! is refused (`CONSTRAINT_ERROR`), never clamped: the controller learns that the device did
+//! not take the value. With the `AutoMode` feature the cooling setpoint stays at least the
+//! dead band above the heating setpoint; a write that comes closer moves the *other* setpoint
+//! along, as the cluster prescribes, and is refused when that one cannot follow. The command
+//! `SetpointRaiseLower` is the one place where a setpoint stops at its limit, because that is
+//! what the command means. A system mode is accepted only when the part names it.
+//!
 //! The functions in this module are pure: they read the endpoint's values and return what the
 //! bridge should set, answer and tell the adapter.
 
@@ -27,11 +35,12 @@ use core::time::Duration;
 use matter_rs_engine::{AttributeId, ClusterId, CommandId, Status, Value};
 
 use crate::command::DeviceCommand;
+use crate::command::SystemMode;
 use crate::ids::{
     bridged_device_basic_information as bdbi, color_control as cc, identify, level_control as lc,
-    on_off, window_covering as wc,
+    on_off, thermostat as th, window_covering as wc,
 };
-use crate::kinds::Access;
+use crate::kinds::{Access, following_limit};
 use crate::model::{Attribute, Features, PartFeature};
 use crate::plan::PlannedEndpoint;
 
@@ -84,13 +93,16 @@ pub(crate) enum CommandOutcome {
 #[derive(Debug, PartialEq)]
 pub(crate) enum WriteOutcome {
     /// The bridge accepts the write; the engine stores the value, the bridge keeps `stored` (in
-    /// the attribute's width), persists it when the attribute is persisted, and tells the
-    /// adapter with `commands`.
+    /// the attribute's width), persists it when the attribute is persisted, sets what else
+    /// changes with it (`changes`) and tells the adapter with `commands`.
     Accepted {
         /// The written value in the attribute's width.
         stored: Value,
         /// Whether the value survives a restart.
         persist: bool,
+        /// The other attribute values that change with the write: the setpoint of a
+        /// thermostat that keeps the dead band to the written one.
+        changes: Vec<(ClusterId, AttributeId, Value)>,
         /// The commands for the adapter.
         commands: Vec<DeviceCommand>,
     },
@@ -120,6 +132,7 @@ pub(crate) fn translate_command(
         cc::CLUSTER => color_command(&values, spec.feature_map, command, payload),
         identify::CLUSTER => identify_command(command, payload),
         wc::CLUSTER => covering_command(&values, endpoint.features, command, payload),
+        th::CLUSTER => thermostat_command(&values, endpoint.features, command, payload),
         _ => return CommandOutcome::Forward,
     };
     CommandOutcome::Handled(translation)
@@ -153,7 +166,37 @@ pub(crate) fn translate_write(
         Err(_) => return WriteOutcome::Rejected(Status::InvalidDataType),
     };
     let mut commands = Vec::new();
+    let mut changes = Vec::new();
     match typed {
+        Attribute::OccupiedHeatingSetpoint | Attribute::OccupiedCoolingSetpoint => {
+            let side = if typed == Attribute::OccupiedHeatingSetpoint {
+                Side::Heat
+            } else {
+                Side::Cool
+            };
+            let written = i16::try_from(stored.clone()).ok();
+            let setpoints = Setpoints::of(&Values(endpoint), endpoint.features);
+            let Some(moved) = written.and_then(|target| setpoints.write(side, target)) else {
+                return WriteOutcome::Rejected(Status::ConstraintError);
+            };
+            for (side, temperature) in moved {
+                if side.setpoint() != typed {
+                    let (cluster, id) = side.setpoint().path();
+                    changes.push((cluster, id, Value::I16(temperature)));
+                }
+                commands.push(side.command(temperature));
+            }
+        }
+        Attribute::SystemMode => {
+            let mode = u8::try_from(stored.clone())
+                .ok()
+                .and_then(SystemMode::from_value)
+                .filter(|mode| endpoint.features.has(mode_feature(*mode)));
+            let Some(mode) = mode else {
+                return WriteOutcome::Rejected(Status::ConstraintError);
+            };
+            commands.push(DeviceCommand::SetSystemMode { mode });
+        }
         Attribute::Raw(c, a) if (c, a) == (bdbi::CLUSTER, bdbi::NODE_LABEL) => {
             let Value::Utf8(label) = &stored else {
                 return WriteOutcome::Rejected(Status::InvalidDataType);
@@ -177,12 +220,44 @@ pub(crate) fn translate_write(
     WriteOutcome::Accepted {
         stored,
         persist: spec.access == Access::Persisted,
+        changes,
         commands,
     }
 }
 
+/// Whether the adapter may report `value` for `attribute` on this endpoint, beyond the type
+/// and range of the attribute: a thermostat is in a system mode only when its features have
+/// it (`Auto` needs the auto mode, `Heat` heating, `Cool` cooling).
+pub(crate) fn check_report(
+    endpoint: &PlannedEndpoint,
+    attribute: Attribute,
+    value: &Value,
+) -> Result<(), alloc::string::String> {
+    if attribute != Attribute::SystemMode {
+        return Ok(());
+    }
+    let Ok(mode) = u8::try_from(value.clone()) else {
+        return Ok(());
+    };
+    let (needs, has) = match mode {
+        th::MODE_AUTO => ("AutoMode", PartFeature::AutoMode),
+        th::MODE_HEAT | th::MODE_EMERGENCY_HEAT => ("Heating", PartFeature::Heating),
+        th::MODE_COOL | th::MODE_PRECOOLING => ("Cooling", PartFeature::Cooling),
+        2 => return Err(alloc::string::String::from("2 is not a system mode")),
+        _ => return Ok(()),
+    };
+    if endpoint.features.has(has) {
+        Ok(())
+    } else {
+        Err(alloc::format!(
+            "the system mode {mode} needs the feature {needs}, which the part does not have"
+        ))
+    }
+}
+
 /// What else changes on an endpoint when its adapter reports `value` for `attribute`: the
-/// movement and the targets of a window covering.
+/// movement and the targets of a window covering, and the setpoint limit of a thermostat that
+/// follows its absolute limit.
 ///
 /// - A reported position ends the movement the bridge derived for that axis, unless the
 ///   adapter reports the movement itself.
@@ -198,6 +273,13 @@ pub(crate) fn follow_report(
 ) -> Vec<(ClusterId, AttributeId, Value)> {
     let values = Values(endpoint);
     let mut changes = Vec::new();
+    if let Some(follower) = following_limit(attribute) {
+        let cluster = attribute.path().0;
+        if endpoint.values.get(&(cluster, follower)) != Some(value) {
+            changes.push((cluster, follower, value.clone()));
+        }
+        return changes;
+    }
     let Some(status) = values.u8(Attribute::CoveringOperationalStatus) else {
         return changes;
     };
@@ -274,6 +356,11 @@ impl Values<'_> {
             .and_then(|v| u16::try_from(v.clone()).ok())
     }
 
+    fn i16(&self, attribute: Attribute) -> Option<i16> {
+        self.get(attribute)
+            .and_then(|v| i16::try_from(v.clone()).ok())
+    }
+
     fn is_on(&self) -> bool {
         self.bool(Attribute::OnOff).unwrap_or(true)
     }
@@ -315,6 +402,10 @@ fn u8_field(payload: &Value, tag: u64) -> Option<u8> {
 
 fn u16_field(payload: &Value, tag: u64) -> Option<u16> {
     field(payload, tag).and_then(|v| u16::try_from(v.clone()).ok())
+}
+
+fn i8_field(payload: &Value, tag: u64) -> Option<i8> {
+    field(payload, tag).and_then(|v| i8::try_from(v.clone()).ok())
 }
 
 fn i16_field(payload: &Value, tag: u64) -> Option<i16> {
@@ -1044,6 +1135,229 @@ fn identify_command(command: CommandId, payload: &Value) -> Translation {
     }
 }
 
+/// The feature of a part that lets a controller switch its thermostat to a mode.
+const fn mode_feature(mode: SystemMode) -> PartFeature {
+    match mode {
+        SystemMode::Off => PartFeature::SystemModeOff,
+        SystemMode::Auto => PartFeature::AutoMode,
+        SystemMode::Cool => PartFeature::SystemModeCool,
+        SystemMode::Heat => PartFeature::SystemModeHeat,
+    }
+}
+
+/// One of the two setpoints of a thermostat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Heat,
+    Cool,
+}
+
+impl Side {
+    const fn setpoint(self) -> Attribute {
+        match self {
+            Self::Heat => Attribute::OccupiedHeatingSetpoint,
+            Self::Cool => Attribute::OccupiedCoolingSetpoint,
+        }
+    }
+
+    /// The limits that bound the setpoint: those a user could narrow, which the bridge keeps
+    /// equal to the absolute ones.
+    const fn limits(self) -> (Attribute, Attribute) {
+        let (min, max) = match self {
+            Self::Heat => (th::MIN_HEAT_SETPOINT_LIMIT, th::MAX_HEAT_SETPOINT_LIMIT),
+            Self::Cool => (th::MIN_COOL_SETPOINT_LIMIT, th::MAX_COOL_SETPOINT_LIMIT),
+        };
+        (
+            Attribute::Raw(th::CLUSTER, min),
+            Attribute::Raw(th::CLUSTER, max),
+        )
+    }
+
+    const fn command(self, temperature: i16) -> DeviceCommand {
+        match self {
+            Self::Heat => DeviceCommand::SetHeatingSetpoint { temperature },
+            Self::Cool => DeviceCommand::SetCoolingSetpoint { temperature },
+        }
+    }
+}
+
+/// A setpoint with its limits, in hundredths of a degree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Setpoint {
+    value: i32,
+    min: i32,
+    max: i32,
+}
+
+impl Setpoint {
+    const fn allows(self, value: i32) -> bool {
+        value >= self.min && value <= self.max
+    }
+}
+
+/// The setpoints of a thermostat and what keeps them apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Setpoints {
+    heat: Option<Setpoint>,
+    cool: Option<Setpoint>,
+    /// The dead band in hundredths of a degree; `None` without the auto mode.
+    dead_band: Option<i32>,
+}
+
+impl Setpoints {
+    fn of(values: &Values<'_>, features: Features) -> Self {
+        let side = |side: Side| {
+            let (min, max) = side.limits();
+            Some(Setpoint {
+                value: i32::from(values.i16(side.setpoint())?),
+                min: i32::from(values.i16(min)?),
+                max: i32::from(values.i16(max)?),
+            })
+        };
+        let dead_band = if features.has(PartFeature::AutoMode) {
+            values
+                .get(Attribute::MinSetpointDeadBand)
+                .and_then(|v| i8::try_from(v.clone()).ok())
+                .map(|tenths| i32::from(tenths) * 10)
+        } else {
+            None
+        };
+        Self {
+            heat: side(Side::Heat),
+            cool: side(Side::Cool),
+            dead_band,
+        }
+    }
+
+    const fn side(&self, side: Side) -> Option<Setpoint> {
+        match side {
+            Side::Heat => self.heat,
+            Side::Cool => self.cool,
+        }
+    }
+
+    /// The other setpoint as it has to be for `side` to stand at `target`: further away by
+    /// the dead band when `target` comes closer than that. `None` when nothing has to move.
+    fn pushed(&self, side: Side, target: i32) -> Option<(Side, i32)> {
+        let dead_band = self.dead_band?;
+        match side {
+            Side::Heat => {
+                let cool = self.cool?;
+                (target > cool.value - dead_band).then_some((Side::Cool, target + dead_band))
+            }
+            Side::Cool => {
+                let heat = self.heat?;
+                (target < heat.value + dead_band).then_some((Side::Heat, target - dead_band))
+            }
+        }
+    }
+
+    /// What a write of `target` to the setpoint of `side` sets: that setpoint, and the other
+    /// one where the dead band moves it. `None` when a limit forbids the write; nothing is
+    /// clamped.
+    fn write(&self, side: Side, target: i16) -> Option<Vec<(Side, i16)>> {
+        let target = i32::from(target);
+        if !self.side(side)?.allows(target) {
+            return None;
+        }
+        let mut moved = alloc::vec![(side, i16::try_from(target).ok()?)];
+        if let Some((other, pushed)) = self.pushed(side, target) {
+            if !self.side(other)?.allows(pushed) {
+                return None;
+            }
+            moved.push((other, i16::try_from(pushed).ok()?));
+        }
+        Some(moved)
+    }
+
+    /// What `SetpointRaiseLower` sets: the setpoints of `sides` moved by `delta` and stopped
+    /// at their limits, and the dead band kept by moving the other setpoint, or, where that
+    /// one is at its limit, by stopping short of it. `None` when the limits leave no room
+    /// for both.
+    fn raise(&self, sides: &[Side], delta: i32) -> Option<Vec<(Side, i16)>> {
+        let mut heat = self.heat;
+        let mut cool = self.cool;
+        for side in sides {
+            let setpoint = match side {
+                Side::Heat => heat.as_mut()?,
+                Side::Cool => cool.as_mut()?,
+            };
+            if setpoint.min > setpoint.max {
+                return None;
+            }
+            setpoint.value = (setpoint.value + delta).clamp(setpoint.min, setpoint.max);
+        }
+        if let (Some(dead_band), Some(heat), Some(cool)) = (self.dead_band, &mut heat, &mut cool)
+            && cool.value - heat.value < dead_band
+        {
+            if sides.contains(&Side::Heat) {
+                // The heating setpoint was asked for: the cooling setpoint makes room.
+                cool.value = (heat.value + dead_band).min(cool.max);
+                heat.value = heat.value.min(cool.value - dead_band);
+            } else {
+                heat.value = (cool.value - dead_band).max(heat.min);
+                cool.value = cool.value.max(heat.value + dead_band);
+            }
+            if !heat.allows(heat.value) || !cool.allows(cool.value) {
+                return None;
+            }
+        }
+        let mut moved = Vec::new();
+        for (side, before, after) in [(Side::Heat, self.heat, heat), (Side::Cool, self.cool, cool)]
+        {
+            if let (Some(before), Some(after)) = (before, after)
+                && (sides.contains(&side) || before.value != after.value)
+            {
+                moved.push((side, i16::try_from(after.value).ok()?));
+            }
+        }
+        Some(moved)
+    }
+}
+
+fn thermostat_command(
+    values: &Values<'_>,
+    features: Features,
+    command: CommandId,
+    payload: &Value,
+) -> Translation {
+    if command != th::SETPOINT_RAISE_LOWER {
+        return Translation::status(Status::UnsupportedCommand);
+    }
+    let (Some(mode), Some(amount)) = (u8_field(payload, 0), i8_field(payload, 1)) else {
+        return Translation::status(Status::InvalidCommand);
+    };
+    // `Both` means the setpoints the thermostat has; `Heat` and `Cool` name one it must
+    // have.
+    let wanted: &[Side] = match mode {
+        th::RAISE_LOWER_HEAT => &[Side::Heat],
+        th::RAISE_LOWER_COOL => &[Side::Cool],
+        th::RAISE_LOWER_BOTH => &[Side::Heat, Side::Cool],
+        _ => return Translation::status(Status::InvalidCommand),
+    };
+    let sides: Vec<Side> = wanted
+        .iter()
+        .copied()
+        .filter(|side| values.has(side.setpoint()))
+        .collect();
+    if sides.is_empty() {
+        return Translation::status(Status::InvalidCommand);
+    }
+    // The amount counts tenths of a degree.
+    let delta = i32::from(amount) * 10;
+    let Some(moved) = Setpoints::of(values, features).raise(&sides, delta) else {
+        return Translation::status(Status::ConstraintError);
+    };
+    let mut translation = Translation::success();
+    for (side, temperature) in moved {
+        if values.i16(side.setpoint()) != Some(temperature) {
+            translation = translation.change(side.setpoint(), Value::I16(temperature));
+        }
+        translation = translation.command(side.command(temperature));
+    }
+    translation
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::vec;
@@ -1061,7 +1375,7 @@ mod tests {
     use crate::command::DeviceCommand;
     use crate::ids::{
         bridged_device_basic_information as bdbi, color_control as cc, identify,
-        level_control as lc, on_off, window_covering as wc,
+        level_control as lc, on_off, thermostat as th, window_covering as wc,
     };
     use crate::kinds::DeviceKind;
     use crate::model::{Attribute, DeviceKey, DeviceSpec, InitialValues, PartFeature, PartSpec};
@@ -1957,6 +2271,7 @@ mod tests {
             WriteOutcome::Accepted {
                 stored: Value::U8(77),
                 persist: true,
+                changes: vec![],
                 commands: vec![DeviceCommand::Written {
                     attribute: Attribute::OnLevel,
                     value: Value::U8(77)
@@ -1968,6 +2283,7 @@ mod tests {
             WriteOutcome::Accepted {
                 stored: Value::Null,
                 persist: true,
+                changes: vec![],
                 commands: vec![DeviceCommand::Written {
                     attribute: Attribute::OnLevel,
                     value: Value::Null
@@ -2026,6 +2342,7 @@ mod tests {
             WriteOutcome::Accepted {
                 stored: Value::U16(3),
                 persist: false,
+                changes: vec![],
                 commands: vec![DeviceCommand::Identify {
                     duration: Duration::from_secs(3)
                 }],
@@ -2046,6 +2363,7 @@ mod tests {
             WriteOutcome::Accepted {
                 stored: Value::from("Kitchen"),
                 persist: true,
+                changes: vec![],
                 commands: vec![DeviceCommand::Rename(alloc::string::String::from(
                     "Kitchen"
                 ))],
@@ -2570,5 +2888,575 @@ mod tests {
                 }
             }
         }
+    }
+
+    // ---- Thermostat ----
+
+    const HEAT: &[PartFeature] = &[
+        PartFeature::Heating,
+        PartFeature::SystemModeOff,
+        PartFeature::SystemModeHeat,
+    ];
+    const COOL: &[PartFeature] = &[
+        PartFeature::Cooling,
+        PartFeature::SystemModeOff,
+        PartFeature::SystemModeCool,
+    ];
+    const HEAT_COOL: &[PartFeature] = &[
+        PartFeature::Heating,
+        PartFeature::Cooling,
+        PartFeature::SystemModeOff,
+        PartFeature::SystemModeHeat,
+        PartFeature::SystemModeCool,
+    ];
+    const AUTO: &[PartFeature] = &[
+        PartFeature::Heating,
+        PartFeature::Cooling,
+        PartFeature::AutoMode,
+        PartFeature::SystemModeOff,
+        PartFeature::SystemModeHeat,
+        PartFeature::SystemModeCool,
+    ];
+    const HEATING: Attribute = Attribute::OccupiedHeatingSetpoint;
+    const COOLING: Attribute = Attribute::OccupiedCoolingSetpoint;
+
+    /// A thermostat with these features: heating 20 °C within 5 to 30 °C, cooling 26 °C
+    /// within 16 to 32 °C, a dead band of 2.5 °C, each where the features have it.
+    fn thermostat(features: &[PartFeature]) -> PlannedEndpoint {
+        let mut part = PartSpec::new(DeviceKind::Thermostat);
+        part.features = features.to_vec();
+        let mut initial = InitialValues::new()
+            .value(Attribute::LocalTemperature, Value::I16(2150))
+            .value(Attribute::SystemMode, Value::U8(th::MODE_OFF));
+        if features.contains(&PartFeature::Heating) {
+            initial = initial
+                .value(HEATING, Value::I16(2000))
+                .value(Attribute::AbsMinHeatSetpointLimit, Value::I16(500))
+                .value(Attribute::AbsMaxHeatSetpointLimit, Value::I16(3000));
+        }
+        if features.contains(&PartFeature::Cooling) {
+            initial = initial
+                .value(COOLING, Value::I16(2600))
+                .value(Attribute::AbsMinCoolSetpointLimit, Value::I16(1600))
+                .value(Attribute::AbsMaxCoolSetpointLimit, Value::I16(3200));
+        }
+        if features.contains(&PartFeature::AutoMode) {
+            initial = initial.value(Attribute::MinSetpointDeadBand, Value::I8(25));
+        }
+        plan_device(
+            &DeviceSpec {
+                key: DeviceKey::new("thermostat").unwrap(),
+                name: "Thermostat".into(),
+                parts: vec![part],
+            },
+            &initial,
+            &Numbers {
+                parent: None,
+                parts: vec![EndpointId::new(2)],
+            },
+            &|_, _| None,
+            &mut SharedSpecs::new(),
+        )
+        .unwrap()
+        .endpoints
+        .remove(0)
+    }
+
+    /// Writes an attribute as a controller does and, when the write is accepted, sets what
+    /// it changes, as the bridge does. Returns the status and the commands for the adapter.
+    fn write(
+        ep: &mut PlannedEndpoint,
+        attribute: Attribute,
+        value: Value,
+    ) -> (Status, Vec<DeviceCommand>) {
+        let (cluster, id) = attribute.path();
+        match translate_write(ep, cluster, id, &value) {
+            WriteOutcome::Accepted {
+                stored,
+                persist,
+                changes,
+                commands,
+            } => {
+                assert!(!persist, "the device owns the values of a thermostat");
+                ep.values.insert((cluster, id), stored);
+                for (cluster, id, value) in changes {
+                    ep.values.insert((cluster, id), value);
+                }
+                (Status::Success, commands)
+            }
+            WriteOutcome::Rejected(status) => (status, vec![]),
+            WriteOutcome::Forward => panic!("forwarded"),
+        }
+    }
+
+    fn heat(temperature: i16) -> DeviceCommand {
+        DeviceCommand::SetHeatingSetpoint { temperature }
+    }
+
+    fn cool(temperature: i16) -> DeviceCommand {
+        DeviceCommand::SetCoolingSetpoint { temperature }
+    }
+
+    fn raise_lower(ep: &mut PlannedEndpoint, mode: u8, amount: i8) -> Translation {
+        let payload = fields(&[(0, Value::U8(mode)), (1, Value::I8(amount))]);
+        let translation = handled(translate_command(
+            ep,
+            th::CLUSTER,
+            th::SETPOINT_RAISE_LOWER,
+            &payload,
+        ));
+        if translation.status.is_success() {
+            for (cluster, attribute, value) in &translation.changes {
+                ep.values.insert((*cluster, *attribute), value.clone());
+            }
+        } else {
+            assert!(translation.changes.is_empty());
+            assert!(translation.commands.is_empty());
+        }
+        translation
+    }
+
+    #[test]
+    fn a_setpoint_within_its_limits_is_written_and_passed_on() {
+        let mut ep = thermostat(HEAT_COOL);
+        // The limits themselves are within the limits; a client may encode a small number
+        // in one byte.
+        for (attribute, value, expected) in [
+            (HEATING, Value::I16(2150), heat(2150)),
+            (HEATING, Value::I16(500), heat(500)),
+            (HEATING, Value::I16(3000), heat(3000)),
+            (COOLING, Value::I16(1600), cool(1600)),
+            (COOLING, Value::I16(3200), cool(3200)),
+            (COOLING, Value::I16(2450), cool(2450)),
+        ] {
+            let (status, commands) = write(&mut ep, attribute, value.clone());
+            assert_eq!(status, Status::Success, "{attribute:?} {value:?}");
+            assert_eq!(commands, vec![expected]);
+            assert_eq!(value_of(&ep, attribute), value);
+        }
+        // Without the auto mode the two setpoints do not bound each other.
+        assert_eq!(value_of(&ep, HEATING), Value::I16(3000));
+        assert_eq!(value_of(&ep, COOLING), Value::I16(2450));
+        let mut narrow = thermostat(HEAT);
+        let (status, commands) = write(&mut narrow, HEATING, Value::I8(100));
+        assert_eq!(status, Status::ConstraintError);
+        assert!(commands.is_empty());
+        let (status, commands) = write(&mut narrow, HEATING, Value::I16(600));
+        assert_eq!((status, commands), (Status::Success, vec![heat(600)]));
+    }
+
+    #[test]
+    fn a_setpoint_beyond_its_limits_is_a_constraint_error_and_never_clamped() {
+        let mut ep = thermostat(HEAT_COOL);
+        for (attribute, value) in [
+            (HEATING, Value::I16(499)),
+            (HEATING, Value::I16(3001)),
+            (HEATING, Value::I16(i16::MAX)),
+            (HEATING, Value::I16(-27315)),
+            (COOLING, Value::I16(1599)),
+            (COOLING, Value::I16(3201)),
+            // Below absolute zero: no temperature at all.
+            (COOLING, Value::I16(i16::MIN)),
+            (HEATING, Value::Null),
+        ] {
+            let (status, commands) = write(&mut ep, attribute, value.clone());
+            assert_eq!(status, Status::ConstraintError, "{attribute:?} {value:?}");
+            assert!(commands.is_empty());
+        }
+        assert_eq!(
+            write(&mut ep, HEATING, Value::from("warm")).0,
+            Status::InvalidDataType
+        );
+        // Nothing of it reached the endpoint.
+        assert_eq!(value_of(&ep, HEATING), Value::I16(2000));
+        assert_eq!(value_of(&ep, COOLING), Value::I16(2600));
+
+        // A setpoint the thermostat does not have, and the limits, which are the device's.
+        let mut heat_only = thermostat(HEAT);
+        assert_eq!(
+            write(&mut heat_only, COOLING, Value::I16(2400)).0,
+            Status::UnsupportedAttribute
+        );
+        for attribute in [
+            Attribute::AbsMinHeatSetpointLimit,
+            Attribute::AbsMaxHeatSetpointLimit,
+            Attribute::Raw(th::CLUSTER, th::MIN_HEAT_SETPOINT_LIMIT),
+            Attribute::Raw(th::CLUSTER, th::MAX_HEAT_SETPOINT_LIMIT),
+            Attribute::Raw(th::CLUSTER, th::CONTROL_SEQUENCE_OF_OPERATION),
+            Attribute::LocalTemperature,
+        ] {
+            assert_eq!(
+                write(&mut heat_only, attribute, Value::I16(1000)).0,
+                Status::UnsupportedWrite,
+                "{attribute:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_limits_the_adapter_reports_bound_the_next_write() {
+        let mut ep = thermostat(HEAT);
+        assert_eq!(
+            write(&mut ep, HEATING, Value::I16(3100)).0,
+            Status::ConstraintError
+        );
+        // The device takes more now: the limit a user could narrow follows the absolute one.
+        assert_eq!(
+            report(
+                &mut ep,
+                Attribute::AbsMaxHeatSetpointLimit,
+                Value::I16(3500)
+            ),
+            vec![(
+                Attribute::Raw(th::CLUSTER, th::MAX_HEAT_SETPOINT_LIMIT),
+                Value::I16(3500)
+            )]
+        );
+        assert!(
+            report(
+                &mut ep,
+                Attribute::AbsMaxHeatSetpointLimit,
+                Value::I16(3500)
+            )
+            .is_empty()
+        );
+        assert_eq!(write(&mut ep, HEATING, Value::I16(3100)).0, Status::Success);
+        assert_eq!(
+            report(
+                &mut ep,
+                Attribute::AbsMinHeatSetpointLimit,
+                Value::I16(1000)
+            ),
+            vec![(
+                Attribute::Raw(th::CLUSTER, th::MIN_HEAT_SETPOINT_LIMIT),
+                Value::I16(1000)
+            )]
+        );
+        assert_eq!(
+            write(&mut ep, HEATING, Value::I16(900)).0,
+            Status::ConstraintError
+        );
+        // A setpoint, a temperature or a mode the adapter reports moves nothing else.
+        for (attribute, value) in [
+            (HEATING, Value::I16(700)),
+            (Attribute::LocalTemperature, Value::Null),
+            (Attribute::SystemMode, Value::U8(th::MODE_HEAT)),
+        ] {
+            assert!(report(&mut ep, attribute, value).is_empty());
+        }
+    }
+
+    #[test]
+    fn the_dead_band_moves_the_cooling_setpoint_up_with_the_heating_setpoint() {
+        let mut ep = thermostat(AUTO);
+        // 2.5 degrees below the cooling setpoint is as close as heating gets on its own.
+        let (status, commands) = write(&mut ep, HEATING, Value::I16(2350));
+        assert_eq!((status, commands), (Status::Success, vec![heat(2350)]));
+        assert_eq!(value_of(&ep, COOLING), Value::I16(2600));
+
+        // One step closer: the cooling setpoint makes room, and the adapter hears both.
+        let (status, commands) = write(&mut ep, HEATING, Value::I16(2400));
+        assert_eq!(status, Status::Success);
+        assert_eq!(commands, vec![heat(2400), cool(2650)]);
+        assert_eq!(value_of(&ep, HEATING), Value::I16(2400));
+        assert_eq!(value_of(&ep, COOLING), Value::I16(2650));
+
+        // Up to where the cooling setpoint can still follow.
+        let (status, commands) = write(&mut ep, HEATING, Value::I16(2950));
+        assert_eq!(
+            (status, commands),
+            (Status::Success, vec![heat(2950), cool(3200)])
+        );
+        // Beyond that the cooling setpoint would leave its limit: refused, nothing moves.
+        let (status, commands) = write(&mut ep, HEATING, Value::I16(3000));
+        assert_eq!(status, Status::ConstraintError);
+        assert!(commands.is_empty());
+        assert_eq!(value_of(&ep, HEATING), Value::I16(2950));
+        assert_eq!(value_of(&ep, COOLING), Value::I16(3200));
+    }
+
+    #[test]
+    fn the_dead_band_moves_the_heating_setpoint_down_with_the_cooling_setpoint() {
+        let mut ep = thermostat(AUTO);
+        let (status, commands) = write(&mut ep, COOLING, Value::I16(2250));
+        assert_eq!((status, commands), (Status::Success, vec![cool(2250)]));
+        assert_eq!(value_of(&ep, HEATING), Value::I16(2000));
+
+        let (status, commands) = write(&mut ep, COOLING, Value::I16(2200));
+        assert_eq!(status, Status::Success);
+        assert_eq!(commands, vec![cool(2200), heat(1950)]);
+        assert_eq!(value_of(&ep, HEATING), Value::I16(1950));
+        assert_eq!(value_of(&ep, COOLING), Value::I16(2200));
+
+        // The lowest cooling setpoint leaves the heating setpoint room above its own limit.
+        let (status, commands) = write(&mut ep, COOLING, Value::I16(1600));
+        assert_eq!(
+            (status, commands),
+            (Status::Success, vec![cool(1600), heat(1350)])
+        );
+
+        // A heating limit that leaves no room refuses the write.
+        report(
+            &mut ep,
+            Attribute::AbsMinHeatSetpointLimit,
+            Value::I16(1400),
+        );
+        report(&mut ep, HEATING, Value::I16(1500));
+        report(&mut ep, COOLING, Value::I16(2000));
+        let (status, commands) = write(&mut ep, COOLING, Value::I16(1600));
+        assert_eq!(status, Status::ConstraintError);
+        assert!(commands.is_empty());
+        assert_eq!(value_of(&ep, HEATING), Value::I16(1500));
+        assert_eq!(value_of(&ep, COOLING), Value::I16(2000));
+
+        // The dead band is the adapter's to report, and a wider one counts at once.
+        report(&mut ep, Attribute::MinSetpointDeadBand, Value::I8(50));
+        let (status, commands) = write(&mut ep, COOLING, Value::I16(1950));
+        assert_eq!(
+            (status, commands),
+            (Status::Success, vec![cool(1950), heat(1450)])
+        );
+        assert_eq!(
+            write(&mut ep, Attribute::MinSetpointDeadBand, Value::I8(10)).0,
+            Status::UnsupportedWrite
+        );
+    }
+
+    #[test]
+    fn setpoint_raise_lower_moves_the_heating_setpoint_in_tenths() {
+        let mut ep = thermostat(HEAT);
+        let t = raise_lower(&mut ep, th::RAISE_LOWER_HEAT, 15);
+        assert_eq!(t.status, Status::Success);
+        assert_eq!(changes(&t), vec![(HEATING, Value::I16(2150))]);
+        assert_eq!(t.commands, vec![heat(2150)]);
+        let t = raise_lower(&mut ep, th::RAISE_LOWER_HEAT, -40);
+        assert_eq!(changes(&t), vec![(HEATING, Value::I16(1750))]);
+        assert_eq!(t.commands, vec![heat(1750)]);
+        // `Both` moves the setpoints the thermostat has.
+        let t = raise_lower(&mut ep, th::RAISE_LOWER_BOTH, 5);
+        assert_eq!(changes(&t), vec![(HEATING, Value::I16(1800))]);
+        assert_eq!(t.commands, vec![heat(1800)]);
+        // The command stops at the limit: that is what raising and lowering means.
+        let t = raise_lower(&mut ep, th::RAISE_LOWER_HEAT, 127);
+        assert_eq!(t.status, Status::Success);
+        assert_eq!(changes(&t), vec![(HEATING, Value::I16(3000))]);
+        assert_eq!(t.commands, vec![heat(3000)]);
+        // At the limit nothing changes; the adapter still hears where the setpoint is.
+        let t = raise_lower(&mut ep, th::RAISE_LOWER_HEAT, 1);
+        assert_eq!(t.status, Status::Success);
+        assert!(t.changes.is_empty());
+        assert_eq!(t.commands, vec![heat(3000)]);
+        let t = raise_lower(&mut ep, th::RAISE_LOWER_HEAT, -128);
+        assert_eq!(changes(&t), vec![(HEATING, Value::I16(1720))]);
+        let t = raise_lower(&mut ep, th::RAISE_LOWER_HEAT, -128);
+        assert_eq!(changes(&t), vec![(HEATING, Value::I16(500))]);
+        // A thermostat that only heats has no cooling setpoint to move.
+        let t = raise_lower(&mut ep, th::RAISE_LOWER_COOL, 10);
+        assert_eq!(t.status, Status::InvalidCommand);
+    }
+
+    #[test]
+    fn setpoint_raise_lower_moves_the_cooling_setpoint_in_tenths() {
+        let mut ep = thermostat(COOL);
+        let t = raise_lower(&mut ep, th::RAISE_LOWER_COOL, -20);
+        assert_eq!(t.status, Status::Success);
+        assert_eq!(changes(&t), vec![(COOLING, Value::I16(2400))]);
+        assert_eq!(t.commands, vec![cool(2400)]);
+        let t = raise_lower(&mut ep, th::RAISE_LOWER_BOTH, 30);
+        assert_eq!(changes(&t), vec![(COOLING, Value::I16(2700))]);
+        assert_eq!(t.commands, vec![cool(2700)]);
+        let t = raise_lower(&mut ep, th::RAISE_LOWER_COOL, -128);
+        assert_eq!(changes(&t), vec![(COOLING, Value::I16(1600))]);
+        let t = raise_lower(&mut ep, th::RAISE_LOWER_HEAT, 10);
+        assert_eq!(t.status, Status::InvalidCommand);
+    }
+
+    #[test]
+    fn setpoint_raise_lower_moves_both_setpoints() {
+        let mut ep = thermostat(HEAT_COOL);
+        let t = raise_lower(&mut ep, th::RAISE_LOWER_BOTH, 10);
+        assert_eq!(t.status, Status::Success);
+        assert_eq!(
+            changes(&t),
+            vec![(HEATING, Value::I16(2100)), (COOLING, Value::I16(2700))]
+        );
+        assert_eq!(t.commands, vec![heat(2100), cool(2700)]);
+        // Each stops at its own limit.
+        let t = raise_lower(&mut ep, th::RAISE_LOWER_BOTH, 80);
+        assert_eq!(
+            changes(&t),
+            vec![(HEATING, Value::I16(2900)), (COOLING, Value::I16(3200))]
+        );
+        // One of the two alone leaves the other.
+        let t = raise_lower(&mut ep, th::RAISE_LOWER_HEAT, -100);
+        assert_eq!(changes(&t), vec![(HEATING, Value::I16(1900))]);
+        assert_eq!(t.commands, vec![heat(1900)]);
+        let t = raise_lower(&mut ep, th::RAISE_LOWER_COOL, -100);
+        assert_eq!(changes(&t), vec![(COOLING, Value::I16(2200))]);
+        assert_eq!(t.commands, vec![cool(2200)]);
+    }
+
+    #[test]
+    fn setpoint_raise_lower_keeps_the_dead_band() {
+        let mut ep = thermostat(AUTO);
+        // Heating raised to within the dead band: cooling makes room.
+        let t = raise_lower(&mut ep, th::RAISE_LOWER_HEAT, 50);
+        assert_eq!(
+            changes(&t),
+            vec![(HEATING, Value::I16(2500)), (COOLING, Value::I16(2750))]
+        );
+        assert_eq!(t.commands, vec![heat(2500), cool(2750)]);
+        // Cooling lowered: heating gives way.
+        let t = raise_lower(&mut ep, th::RAISE_LOWER_COOL, -30);
+        assert_eq!(
+            changes(&t),
+            vec![(HEATING, Value::I16(2200)), (COOLING, Value::I16(2450))]
+        );
+        assert_eq!(t.commands, vec![heat(2200), cool(2450)]);
+        // Both together keep their distance.
+        let t = raise_lower(&mut ep, th::RAISE_LOWER_BOTH, -10);
+        assert_eq!(
+            changes(&t),
+            vec![(HEATING, Value::I16(2100)), (COOLING, Value::I16(2350))]
+        );
+        // Where the cooling setpoint is at its limit, heating stops short of it.
+        let t = raise_lower(&mut ep, th::RAISE_LOWER_HEAT, 127);
+        assert_eq!(t.status, Status::Success);
+        assert_eq!(
+            changes(&t),
+            vec![(HEATING, Value::I16(2950)), (COOLING, Value::I16(3200))]
+        );
+        // And the other way round: heating at its limit holds the cooling setpoint up.
+        report(
+            &mut ep,
+            Attribute::AbsMinHeatSetpointLimit,
+            Value::I16(1500),
+        );
+        let t = raise_lower(&mut ep, th::RAISE_LOWER_COOL, -128);
+        assert_eq!(t.status, Status::Success);
+        assert_eq!(
+            changes(&t),
+            vec![(HEATING, Value::I16(1670)), (COOLING, Value::I16(1920))]
+        );
+        let t = raise_lower(&mut ep, th::RAISE_LOWER_COOL, -128);
+        assert_eq!(
+            changes(&t),
+            vec![(HEATING, Value::I16(1500)), (COOLING, Value::I16(1750))]
+        );
+    }
+
+    #[test]
+    fn a_malformed_setpoint_raise_lower_is_an_invalid_command() {
+        let mut ep = thermostat(HEAT_COOL);
+        for payload in [
+            Value::Null,
+            fields(&[]),
+            fields(&[(0, Value::U8(0))]),
+            fields(&[(1, Value::I8(5))]),
+            fields(&[(0, Value::U8(3)), (1, Value::I8(5))]),
+            fields(&[(0, Value::U8(0)), (1, Value::I16(300))]),
+            fields(&[(0, Value::from("heat")), (1, Value::I8(5))]),
+            fields(&[(0, Value::U8(0)), (1, Value::Null)]),
+        ] {
+            let t = handled(translate_command(
+                &ep,
+                th::CLUSTER,
+                th::SETPOINT_RAISE_LOWER,
+                &payload,
+            ));
+            assert_eq!(t.status, Status::InvalidCommand, "{payload:?}");
+            assert!(t.changes.is_empty() && t.commands.is_empty());
+        }
+        // A command the cluster has and the bridge does not serve.
+        let t = handled(translate_command(
+            &ep,
+            th::CLUSTER,
+            CommandId::new(0x06),
+            &Value::Null,
+        ));
+        assert_eq!(t.status, Status::UnsupportedCommand);
+        // Limits that leave no room at all (the device has not said yet what it takes).
+        report(
+            &mut ep,
+            Attribute::AbsMinHeatSetpointLimit,
+            Value::I16(3100),
+        );
+        let t = raise_lower(&mut ep, th::RAISE_LOWER_HEAT, 5);
+        assert_eq!(t.status, Status::ConstraintError);
+    }
+
+    #[test]
+    fn a_system_mode_is_written_only_when_the_part_names_it() {
+        use crate::command::SystemMode;
+        let off = (th::MODE_OFF, SystemMode::Off);
+        let auto = (th::MODE_AUTO, SystemMode::Auto);
+        let cooling = (th::MODE_COOL, SystemMode::Cool);
+        let heating = (th::MODE_HEAT, SystemMode::Heat);
+        for (features, mapped) in [
+            (HEAT, vec![off, heating]),
+            (COOL, vec![off, cooling]),
+            (HEAT_COOL, vec![off, cooling, heating]),
+            (AUTO, vec![off, auto, cooling, heating]),
+            // A radiator valve that cannot be switched off, and one without any mode to set.
+            (
+                &[PartFeature::Heating, PartFeature::SystemModeHeat][..],
+                vec![heating],
+            ),
+            (&[PartFeature::Heating][..], vec![]),
+        ] {
+            let mut ep = thermostat(features);
+            for value in 0..=u8::MAX {
+                let (status, commands) = write(&mut ep, Attribute::SystemMode, Value::U8(value));
+                match mapped.iter().find(|(mode, _)| *mode == value) {
+                    Some((_, mode)) => {
+                        assert_eq!(status, Status::Success, "{features:?} {value}");
+                        assert_eq!(commands, vec![DeviceCommand::SetSystemMode { mode: *mode }]);
+                        assert_eq!(value_of(&ep, Attribute::SystemMode), Value::U8(value));
+                    }
+                    None => {
+                        assert_eq!(status, Status::ConstraintError, "{features:?} {value}");
+                        assert!(commands.is_empty());
+                    }
+                }
+            }
+            assert_eq!(
+                write(&mut ep, Attribute::SystemMode, Value::Null).0,
+                Status::ConstraintError
+            );
+            assert_eq!(
+                write(&mut ep, Attribute::SystemMode, Value::from("heat")).0,
+                Status::InvalidDataType
+            );
+        }
+    }
+
+    #[test]
+    fn the_adapter_reports_only_modes_the_features_have() {
+        use super::check_report;
+        let mode = |ep: &PlannedEndpoint, value: u8| {
+            check_report(ep, Attribute::SystemMode, &Value::U8(value))
+        };
+        let heat_only = thermostat(HEAT);
+        // Off, heating, and the modes that need neither setpoint (fan only, dry, sleep).
+        for value in [0, 4, 5, 7, 8, 9] {
+            assert_eq!(mode(&heat_only, value), Ok(()), "{value}");
+        }
+        for value in [1, 2, 3, 6] {
+            assert!(mode(&heat_only, value).is_err(), "{value}");
+        }
+        let cool_only = thermostat(COOL);
+        for value in [0, 3, 6, 7] {
+            assert_eq!(mode(&cool_only, value), Ok(()), "{value}");
+        }
+        for value in [1, 4, 5] {
+            assert!(mode(&cool_only, value).is_err(), "{value}");
+        }
+        assert!(mode(&thermostat(HEAT_COOL), 1).is_err());
+        assert_eq!(mode(&thermostat(AUTO), 1), Ok(()));
+        // Every other attribute is checked by its type and range alone.
+        assert_eq!(
+            check_report(&heat_only, HEATING, &Value::I16(-5000)),
+            Ok(())
+        );
     }
 }

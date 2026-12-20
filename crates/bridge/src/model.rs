@@ -16,7 +16,7 @@ use crate::error::Error;
 use crate::ids::{
     boolean_state, color_control, identify, illuminance_measurement, level_control,
     occupancy_sensing, on_off, pressure_measurement, relative_humidity_measurement, switch,
-    temperature_measurement, window_covering,
+    temperature_measurement, thermostat, window_covering,
 };
 use crate::kinds::DeviceKind;
 
@@ -158,6 +158,11 @@ impl DeviceSpec {
 /// has in [`PartSpec::features`]; the bridge then serves the attributes, commands and cluster
 /// features that go with it. A feature the kind of the part does not have is an error when
 /// the device is added (see [`DeviceKind::has_feature`]).
+///
+/// A thermostat is nothing without features: it heats, cools or both, and its part says which
+/// ([`Heating`](Self::Heating), [`Cooling`](Self::Cooling)). The part also names the system
+/// modes a controller may switch to, because devices differ in them: many radiator valves
+/// cannot be switched off, and a mode the device does not have must be refused, not passed on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum PartFeature {
@@ -174,28 +179,68 @@ pub enum PartFeature {
     /// [`Attribute::CoveringOperationalStatus`]. Without it the bridge derives the movement
     /// from the commands it passes on and the positions the adapter reports.
     MovementReports,
+    /// A thermostat that heats to a setpoint: the Thermostat feature `Heating` with
+    /// [`Attribute::OccupiedHeatingSetpoint`] and its limits,
+    /// [`Attribute::AbsMinHeatSetpointLimit`] and [`Attribute::AbsMaxHeatSetpointLimit`], all
+    /// of which the adapter supplies. A thermostat has this feature,
+    /// [`Cooling`](Self::Cooling) or both.
+    Heating,
+    /// A thermostat that cools to a setpoint: the Thermostat feature `Cooling` with
+    /// [`Attribute::OccupiedCoolingSetpoint`] and its limits,
+    /// [`Attribute::AbsMinCoolSetpointLimit`] and [`Attribute::AbsMaxCoolSetpointLimit`].
+    Cooling,
+    /// A thermostat that heats or cools as needed on its own: the Thermostat feature
+    /// `AutoMode` with the system mode `Auto` and [`Attribute::MinSetpointDeadBand`], which
+    /// the adapter supplies and the bridge keeps between the two setpoints. Needs
+    /// [`Heating`](Self::Heating) and [`Cooling`](Self::Cooling).
+    AutoMode,
+    /// A thermostat whose adapter reports whether it heats or cools right now, through
+    /// [`Attribute::ThermostatRunningState`]. Without it the attribute is not served.
+    RunningState,
+    /// A thermostat that a controller may switch off (system mode `Off`).
+    SystemModeOff,
+    /// A thermostat that a controller may switch to heating only (system mode `Heat`). Needs
+    /// [`Heating`](Self::Heating).
+    SystemModeHeat,
+    /// A thermostat that a controller may switch to cooling only (system mode `Cool`). Needs
+    /// [`Cooling`](Self::Cooling).
+    SystemModeCool,
 }
 
 impl PartFeature {
     /// Every feature.
-    pub const ALL: [Self; 3] = [
+    pub const ALL: [Self; 10] = [
         Self::LiftPosition,
         Self::TiltPosition,
         Self::MovementReports,
+        Self::Heating,
+        Self::Cooling,
+        Self::AutoMode,
+        Self::RunningState,
+        Self::SystemModeOff,
+        Self::SystemModeHeat,
+        Self::SystemModeCool,
     ];
 
-    const fn bit(self) -> u8 {
+    const fn bit(self) -> u16 {
         match self {
             Self::LiftPosition => 1 << 0,
             Self::TiltPosition => 1 << 1,
             Self::MovementReports => 1 << 2,
+            Self::Heating => 1 << 3,
+            Self::Cooling => 1 << 4,
+            Self::AutoMode => 1 << 5,
+            Self::RunningState => 1 << 6,
+            Self::SystemModeOff => 1 << 7,
+            Self::SystemModeHeat => 1 << 8,
+            Self::SystemModeCool => 1 << 9,
         }
     }
 }
 
 /// The features of a part as a set.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct Features(u8);
+pub(crate) struct Features(u16);
 
 impl Features {
     /// No feature.
@@ -344,7 +389,8 @@ impl SemanticTag {
 /// Measurement units are those of the Matter clusters: temperatures in hundredths of a degree
 /// Celsius, humidity in hundredths of a percent, pressure in tenths of a kilopascal, illuminance
 /// as `10000 * log10(lux) + 1`, colour temperature in mireds, the positions of a window covering
-/// in hundredths of a percent with `0` fully open and `10000` fully closed.
+/// in hundredths of a percent with `0` fully open and `10000` fully closed, the temperatures of
+/// a thermostat in hundredths of a degree Celsius and its dead band in tenths of a degree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum Attribute {
@@ -446,6 +492,38 @@ pub enum Attribute {
     /// `1` opening, `2` closing. The bridge derives it unless the part has
     /// [`PartFeature::MovementReports`], in which case the adapter reports it.
     CoveringOperationalStatus,
+    /// Thermostat `LocalTemperature` in hundredths of a degree Celsius, nullable: the
+    /// temperature the thermostat measures.
+    LocalTemperature,
+    /// Thermostat `OccupiedHeatingSetpoint` in hundredths of a degree Celsius. Served by a
+    /// part with [`PartFeature::Heating`]. A controller writes it within the heating limits.
+    OccupiedHeatingSetpoint,
+    /// Thermostat `OccupiedCoolingSetpoint` in hundredths of a degree Celsius. Served by a
+    /// part with [`PartFeature::Cooling`]. A controller writes it within the cooling limits.
+    OccupiedCoolingSetpoint,
+    /// Thermostat `AbsMinHeatSetpointLimit`: the lowest heating setpoint the device takes.
+    /// The bridge serves the same value as `MinHeatSetpointLimit`: it has no narrower limit
+    /// of its own.
+    AbsMinHeatSetpointLimit,
+    /// Thermostat `AbsMaxHeatSetpointLimit`: the highest heating setpoint the device takes;
+    /// also served as `MaxHeatSetpointLimit`.
+    AbsMaxHeatSetpointLimit,
+    /// Thermostat `AbsMinCoolSetpointLimit`: the lowest cooling setpoint the device takes;
+    /// also served as `MinCoolSetpointLimit`.
+    AbsMinCoolSetpointLimit,
+    /// Thermostat `AbsMaxCoolSetpointLimit`: the highest cooling setpoint the device takes;
+    /// also served as `MaxCoolSetpointLimit`.
+    AbsMaxCoolSetpointLimit,
+    /// Thermostat `MinSetpointDeadBand` in tenths of a degree, `0..=127`: how far the cooling
+    /// setpoint stays above the heating setpoint. Served by a part with
+    /// [`PartFeature::AutoMode`].
+    MinSetpointDeadBand,
+    /// Thermostat `SystemMode`: `0` off, `1` auto, `3` cool, `4` heat (and the cluster's other
+    /// modes up to `9`, which an adapter may report and no controller can set).
+    SystemMode,
+    /// Thermostat `ThermostatRunningState` bitmap: bit 0 heating, bit 1 cooling, bit 2 fan.
+    /// Served by a part with [`PartFeature::RunningState`].
+    ThermostatRunningState,
     /// Identify `IdentifyTime` in seconds.
     IdentifyTime,
     /// Identify `IdentifyType`: `0` none, `1` light output, `2` visible indicator, `3` audible
@@ -576,6 +654,30 @@ impl Attribute {
                 window_covering::CLUSTER,
                 window_covering::OPERATIONAL_STATUS,
             ),
+            Self::LocalTemperature => (thermostat::CLUSTER, thermostat::LOCAL_TEMPERATURE),
+            Self::OccupiedHeatingSetpoint => {
+                (thermostat::CLUSTER, thermostat::OCCUPIED_HEATING_SETPOINT)
+            }
+            Self::OccupiedCoolingSetpoint => {
+                (thermostat::CLUSTER, thermostat::OCCUPIED_COOLING_SETPOINT)
+            }
+            Self::AbsMinHeatSetpointLimit => {
+                (thermostat::CLUSTER, thermostat::ABS_MIN_HEAT_SETPOINT_LIMIT)
+            }
+            Self::AbsMaxHeatSetpointLimit => {
+                (thermostat::CLUSTER, thermostat::ABS_MAX_HEAT_SETPOINT_LIMIT)
+            }
+            Self::AbsMinCoolSetpointLimit => {
+                (thermostat::CLUSTER, thermostat::ABS_MIN_COOL_SETPOINT_LIMIT)
+            }
+            Self::AbsMaxCoolSetpointLimit => {
+                (thermostat::CLUSTER, thermostat::ABS_MAX_COOL_SETPOINT_LIMIT)
+            }
+            Self::MinSetpointDeadBand => (thermostat::CLUSTER, thermostat::MIN_SETPOINT_DEAD_BAND),
+            Self::SystemMode => (thermostat::CLUSTER, thermostat::SYSTEM_MODE),
+            Self::ThermostatRunningState => {
+                (thermostat::CLUSTER, thermostat::THERMOSTAT_RUNNING_STATE)
+            }
             Self::IdentifyTime => (identify::CLUSTER, identify::IDENTIFY_TIME),
             Self::IdentifyType => (identify::CLUSTER, identify::IDENTIFY_TYPE),
             Self::Raw(cluster, attribute) => (cluster, attribute),
@@ -583,7 +685,7 @@ impl Attribute {
     }
 
     /// Every typed attribute, for tables and tests.
-    pub const TYPED: [Self; 46] = [
+    pub const TYPED: [Self; 56] = [
         Self::OnOff,
         Self::OnTime,
         Self::OffWaitTime,
@@ -628,6 +730,16 @@ impl Attribute {
         Self::TargetLiftPosition,
         Self::TargetTiltPosition,
         Self::CoveringOperationalStatus,
+        Self::LocalTemperature,
+        Self::OccupiedHeatingSetpoint,
+        Self::OccupiedCoolingSetpoint,
+        Self::AbsMinHeatSetpointLimit,
+        Self::AbsMaxHeatSetpointLimit,
+        Self::AbsMinCoolSetpointLimit,
+        Self::AbsMaxCoolSetpointLimit,
+        Self::MinSetpointDeadBand,
+        Self::SystemMode,
+        Self::ThermostatRunningState,
         Self::IdentifyTime,
         Self::IdentifyType,
     ];
