@@ -20,16 +20,22 @@ import pytest
 
 from harness.chiptool import ChipTool, EventRecord
 from harness.config import HarnessConfig
+from harness.devices import BridgedDevices
 from harness.docker import remove_volume
 from harness.mqtt import (
     ADAPTER_CONNECTED,
     ADAPTER_LOST,
+    BLIND,
     BLIND_SOURCE,
+    BUTTON,
     INSTANCE,
-    LAMP_ENDPOINT,
+    LAMP,
+    REMOTE,
+    REMOTE_BUTTONS,
     REMOTE_TOPIC,
     SOURCE,
-    THERMOMETER_ENDPOINT,
+    THERMOMETER,
+    VALVE,
     VALVE_SETPOINT_MAX,
     VALVE_SETPOINT_MIN,
     VALVE_SOURCE,
@@ -50,7 +56,6 @@ from harness.servicedut import ServiceBuild, build_service_binary
 pytestmark = [pytest.mark.docker, pytest.mark.timeout(1800)]
 
 MQTT_CHIPTOOL_NODE_ID = 31
-AGGREGATOR = 1
 BUTTON_TOPIC = f"{SOURCE}/status/wall-button/action"
 SWITCH_CLUSTER = 0x003B
 # The events of the Switch cluster.
@@ -60,7 +65,6 @@ SHORT_RELEASE = 3
 LONG_RELEASE = 4
 MULTI_PRESS_ONGOING = 5
 MULTI_PRESS_COMPLETE = 6
-WINDOW_COVERING_CLUSTER = 0x0102
 BLIND_POSITION_TOPIC = f"{SOURCE}/status/window-blind/position"
 BLIND_SET = f"{SOURCE}/set/window-blind"
 # What chip-tool prints when the node answers a command with a status.
@@ -69,7 +73,6 @@ COMMAND_FAILURE = r"Run command failure: (.*)"
 BLIND_FEATURES = 0x05
 # `OperationalStatus` while the lift closes: the covering as a whole and its lift, both closing.
 LIFT_CLOSING = 0b1010
-THERMOSTAT_CLUSTER = 0x0201
 VALVE_STATUS = f"{SOURCE}/status/valve"
 VALVE_SET = f"{SOURCE}/set/valve"
 # Heating only.
@@ -172,6 +175,12 @@ def mqtt_commissioned(mqtt_service_dut: MqttServiceDut, mqtt_chiptool: ChipTool)
     return mqtt_chiptool
 
 
+@pytest.fixture(scope="module")
+def mqtt_devices(mqtt_commissioned: ChipTool) -> BridgedDevices:
+    """The endpoints of the bridged devices, looked up by device id once per commissioned node."""
+    return BridgedDevices(mqtt_commissioned, MQTT_CHIPTOOL_NODE_ID)
+
+
 def read_until(tool: ChipTool, cluster: str, attribute: str, label: str, endpoint: int, expected: str) -> str:
     """Reads an attribute up to three times until it shows ``expected``; returns the last value."""
     value = ""
@@ -205,39 +214,49 @@ def test_mqtt_bridge_publishes_its_state(mqtt_service_dut: MqttServiceDut, mqtt_
         assert "<redacted>" not in payload, f"{topic} carries a redacted secret"
 
 
-def test_mqtt_status_reaches_the_controller(mqtt_commissioned: ChipTool, mqtt_broker: MosquittoBroker) -> None:
+def test_mqtt_status_reaches_the_controller(
+    mqtt_commissioned: ChipTool, mqtt_devices: BridgedDevices, mqtt_broker: MosquittoBroker
+) -> None:
     """A status published by the source shows up as the attribute chip-tool reads."""
     assert mqtt_broker.read_retained_val(f"{INSTANCE}/status/commissioning/commissioned") is True
     assert mqtt_broker.read_retained_val(f"{INSTANCE}/status/commissioning/window_open") is False
     assert mqtt_broker.read_retained_val(f"{INSTANCE}/status/commissioning/fabric_count") == 1
 
     level = mqtt_commissioned.read_value(
-        "levelcontrol", "current-level", "CurrentLevel", MQTT_CHIPTOOL_NODE_ID, LAMP_ENDPOINT
+        "levelcontrol", "current-level", "CurrentLevel", MQTT_CHIPTOOL_NODE_ID, mqtt_devices.endpoint(LAMP)
     )
     assert level == str(percent_to_level(50)), f"CurrentLevel from the retained 50 %: {level}"
     mqtt_broker.publish(f"{SOURCE}/status/lamp/level", "75", retain=True)
     expected = str(percent_to_level(75))
-    level = read_until(mqtt_commissioned, "levelcontrol", "current-level", "CurrentLevel", LAMP_ENDPOINT, expected)
+    level = read_until(
+        mqtt_commissioned, "levelcontrol", "current-level", "CurrentLevel", mqtt_devices.endpoint(LAMP), expected
+    )
     assert level == str(percent_to_level(75)), f"CurrentLevel after 75 %: {level}"
 
     temperature = mqtt_commissioned.read_value(
-        "temperaturemeasurement", "measured-value", "MeasuredValue", MQTT_CHIPTOOL_NODE_ID, THERMOMETER_ENDPOINT
+        "temperaturemeasurement",
+        "measured-value",
+        "MeasuredValue",
+        MQTT_CHIPTOOL_NODE_ID,
+        mqtt_devices.endpoint(THERMOMETER),
     )
     assert temperature == "2150", f"MeasuredValue from 21.5 degrees: {temperature}"
     reachable = mqtt_commissioned.read_value(
-        "bridgeddevicebasicinformation", "reachable", "Reachable", MQTT_CHIPTOOL_NODE_ID, LAMP_ENDPOINT
+        "bridgeddevicebasicinformation", "reachable", "Reachable", MQTT_CHIPTOOL_NODE_ID, mqtt_devices.endpoint(LAMP)
     )
     assert reachable == "TRUE"
 
 
-def test_mqtt_command_becomes_a_set(mqtt_commissioned: ChipTool, mqtt_broker: MosquittoBroker) -> None:
+def test_mqtt_command_becomes_a_set(
+    mqtt_commissioned: ChipTool, mqtt_devices: BridgedDevices, mqtt_broker: MosquittoBroker
+) -> None:
     """chip-tool's `on` is published as `set/lamp/on_off true`, plain and without a status echo."""
     watcher = mqtt_broker.subscribe(f"{SOURCE}/#", "set-watch")
     try:
         # The retained status items arrive first; everything after the mark is new traffic.
         time.sleep(2.0)
         mark = watcher.mark()
-        mqtt_commissioned.run("on", ("onoff", "on", str(MQTT_CHIPTOOL_NODE_ID), str(LAMP_ENDPOINT)), 60.0)
+        mqtt_commissioned.run("on", ("onoff", "on", str(MQTT_CHIPTOOL_NODE_ID), str(mqtt_devices.endpoint(LAMP))), 60.0)
         watcher.wait_for(rf"^{SOURCE}/set/lamp/on_off true$", 30.0, since=mark)
         time.sleep(2.0)
         new_lines = watcher.lines[mark:]
@@ -246,61 +265,36 @@ def test_mqtt_command_becomes_a_set(mqtt_commissioned: ChipTool, mqtt_broker: Mo
     finally:
         watcher.stop()
     # The bridge serves the target value to the controller meanwhile.
-    on_off = mqtt_commissioned.read_on_off(MQTT_CHIPTOOL_NODE_ID, LAMP_ENDPOINT)
+    on_off = mqtt_commissioned.read_on_off(MQTT_CHIPTOOL_NODE_ID, mqtt_devices.endpoint(LAMP))
     assert on_off is True
 
 
-def test_mqtt_reachability_follows_the_source(mqtt_commissioned: ChipTool, mqtt_broker: MosquittoBroker) -> None:
+def test_mqtt_reachability_follows_the_source(
+    mqtt_commissioned: ChipTool, mqtt_devices: BridgedDevices, mqtt_broker: MosquittoBroker
+) -> None:
     """`source/connected` 0 makes the devices unreachable; 2 brings them back."""
     mqtt_broker.publish(f"{SOURCE}/connected", "0", retain=True)
     reachable = read_until(
-        mqtt_commissioned, "bridgeddevicebasicinformation", "reachable", "Reachable", LAMP_ENDPOINT, "FALSE"
+        mqtt_commissioned,
+        "bridgeddevicebasicinformation",
+        "reachable",
+        "Reachable",
+        mqtt_devices.endpoint(LAMP),
+        "FALSE",
     )
     assert reachable == "FALSE"
     assert mqtt_broker.read_retained_val(f"{INSTANCE}/status/devices/lamp/reachable") is False
     mqtt_broker.publish(f"{SOURCE}/connected", "2", retain=True)
     reachable = read_until(
-        mqtt_commissioned, "bridgeddevicebasicinformation", "reachable", "Reachable", THERMOMETER_ENDPOINT, "TRUE"
+        mqtt_commissioned,
+        "bridgeddevicebasicinformation",
+        "reachable",
+        "Reachable",
+        mqtt_devices.endpoint(THERMOMETER),
+        "TRUE",
     )
     assert reachable == "TRUE"
     assert mqtt_broker.read_retained_val(f"{INSTANCE}/status/devices/thermometer/reachable") is True
-
-
-def endpoint_serving(tool: ChipTool, cluster: int, what: str) -> int:
-    """The one endpoint below the aggregator, besides the lamp and the thermometer, that serves ``cluster``."""
-    known = {LAMP_ENDPOINT, THERMOMETER_ENDPOINT}
-    found = []
-    for endpoint in tool.read_parts_list(MQTT_CHIPTOOL_NODE_ID, AGGREGATOR):
-        if endpoint in known:
-            continue
-        servers = tool.read_list("descriptor", "server-list", "ServerList", MQTT_CHIPTOOL_NODE_ID, endpoint)
-        if str(cluster) in servers:
-            found.append(endpoint)
-    assert len(found) == 1, f"one {what} is expected below the aggregator: {found}"
-    return found[0]
-
-
-def covering_endpoint(tool: ChipTool) -> int:
-    """The endpoint of the blind: the one that serves the Window Covering cluster."""
-    return endpoint_serving(tool, WINDOW_COVERING_CLUSTER, "window covering")
-
-
-def thermostat_endpoint(tool: ChipTool) -> int:
-    """The endpoint of the radiator valve: the one that serves the Thermostat cluster."""
-    return endpoint_serving(tool, THERMOSTAT_CLUSTER, "thermostat")
-
-
-def switch_endpoints(tool: ChipTool) -> tuple[int, list[int]]:
-    """The endpoint of the single button and the endpoints of the remote's buttons, in order."""
-    known = {LAMP_ENDPOINT, THERMOMETER_ENDPOINT, covering_endpoint(tool), thermostat_endpoint(tool)}
-    candidates = [part for part in tool.read_parts_list(MQTT_CHIPTOOL_NODE_ID, AGGREGATOR) if part not in known]
-    parts = {endpoint: tool.read_parts_list(MQTT_CHIPTOOL_NODE_ID, endpoint) for endpoint in candidates}
-    parents = [endpoint for endpoint, below in parts.items() if below]
-    assert len(parents) == 1, f"one composed device is expected below the aggregator: {parts}"
-    buttons = sorted(parts[parents[0]])
-    singles = [endpoint for endpoint in candidates if endpoint != parents[0] and endpoint not in buttons]
-    assert len(singles) == 1 and len(buttons) == 2, f"a button and a remote with two buttons are expected: {parts}"
-    return singles[0], buttons
 
 
 def last_event_number(tool: ChipTool, endpoint: int) -> int:
@@ -328,10 +322,13 @@ def shape(events: list[EventRecord]) -> list[tuple[int, dict[str, int]]]:
     return [(record.event, dict(record.fields)) for record in events]
 
 
-def test_mqtt_action_becomes_switch_events(mqtt_commissioned: ChipTool, mqtt_broker: MosquittoBroker) -> None:
+def test_mqtt_action_becomes_switch_events(
+    mqtt_commissioned: ChipTool, mqtt_devices: BridgedDevices, mqtt_broker: MosquittoBroker
+) -> None:
     """A published action value reaches the controller as the Switch cluster events of its button."""
     tool = mqtt_commissioned
-    button, (first, second) = switch_endpoints(tool)
+    button = mqtt_devices.endpoint(BUTTON)
+    first, second = (mqtt_devices.endpoint(REMOTE, part) for part in REMOTE_BUTTONS)
     node = MQTT_CHIPTOOL_NODE_ID
     # Every button is a momentary switch with all four press features; the largest multi-press
     # of its table is its MultiPressMax.
@@ -402,11 +399,13 @@ def test_mqtt_action_becomes_switch_events(mqtt_commissioned: ChipTool, mqtt_bro
     assert len(events_after(tool, second, 0, 3)) == 3
 
 
-def test_mqtt_window_covering(mqtt_commissioned: ChipTool, mqtt_broker: MosquittoBroker) -> None:
+def test_mqtt_window_covering(
+    mqtt_commissioned: ChipTool, mqtt_devices: BridgedDevices, mqtt_broker: MosquittoBroker
+) -> None:
     """A position on MQTT is the covering's position, and the covering's commands become `set` messages."""
     tool = mqtt_commissioned
     node = str(MQTT_CHIPTOOL_NODE_ID)
-    blind = covering_endpoint(tool)
+    blind = mqtt_devices.endpoint(BLIND)
 
     def read(attribute: str, label: str, expected: str) -> str:
         return read_until(tool, "windowcovering", attribute, label, blind, expected)
@@ -475,10 +474,12 @@ def test_mqtt_window_covering(mqtt_commissioned: ChipTool, mqtt_broker: Mosquitt
         watcher.stop()
 
 
-def test_mqtt_thermostat(mqtt_commissioned: ChipTool, mqtt_broker: MosquittoBroker) -> None:
+def test_mqtt_thermostat(
+    mqtt_commissioned: ChipTool, mqtt_devices: BridgedDevices, mqtt_broker: MosquittoBroker
+) -> None:
     """A temperature on MQTT is the thermostat's local temperature, and a written setpoint becomes a `set`."""
     tool = mqtt_commissioned
-    valve = thermostat_endpoint(tool)
+    valve = mqtt_devices.endpoint(VALVE)
 
     def read(attribute: str, label: str, expected: str) -> str:
         return read_until(tool, "thermostat", attribute, label, valve, expected)
@@ -542,7 +543,10 @@ def test_mqtt_thermostat(mqtt_commissioned: ChipTool, mqtt_broker: MosquittoBrok
 
 
 def test_mqtt_broker_restart_recovers(
-    mqtt_commissioned: ChipTool, mqtt_broker: MosquittoBroker, mqtt_service_dut: MqttServiceDut
+    mqtt_commissioned: ChipTool,
+    mqtt_devices: BridgedDevices,
+    mqtt_broker: MosquittoBroker,
+    mqtt_service_dut: MqttServiceDut,
 ) -> None:
     """Devices are unreachable while the broker is stopped; after the restart the adapter recovers fully."""
     service = mqtt_service_dut.running()
@@ -551,7 +555,12 @@ def test_mqtt_broker_restart_recovers(
     service.wait_for(ADAPTER_LOST.format(port=mqtt_broker.port), 30.0, since=mark)
     # Every device is unreachable while the broker is away: the availability state is unknown again.
     reachable = read_until(
-        mqtt_commissioned, "bridgeddevicebasicinformation", "reachable", "Reachable", LAMP_ENDPOINT, "FALSE"
+        mqtt_commissioned,
+        "bridgeddevicebasicinformation",
+        "reachable",
+        "Reachable",
+        mqtt_devices.endpoint(LAMP),
+        "FALSE",
     )
     assert reachable == "FALSE"
 
@@ -569,11 +578,18 @@ def test_mqtt_broker_restart_recovers(
     mqtt_broker.publish(f"{SOURCE}/connected", "2", retain=True)
     mqtt_broker.publish(f"{SOURCE}/status/lamp/level", "10", retain=True)
     reachable = read_until(
-        mqtt_commissioned, "bridgeddevicebasicinformation", "reachable", "Reachable", LAMP_ENDPOINT, "TRUE"
+        mqtt_commissioned,
+        "bridgeddevicebasicinformation",
+        "reachable",
+        "Reachable",
+        mqtt_devices.endpoint(LAMP),
+        "TRUE",
     )
     assert reachable == "TRUE", f"Reachable after the restart: {reachable}"
     expected = str(percent_to_level(10))
-    level = read_until(mqtt_commissioned, "levelcontrol", "current-level", "CurrentLevel", LAMP_ENDPOINT, expected)
+    level = read_until(
+        mqtt_commissioned, "levelcontrol", "current-level", "CurrentLevel", mqtt_devices.endpoint(LAMP), expected
+    )
     assert level == str(percent_to_level(10)), f"CurrentLevel after the restart: {level}"
 
 

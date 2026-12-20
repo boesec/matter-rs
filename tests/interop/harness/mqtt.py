@@ -14,8 +14,8 @@ temporary directory; nothing of it is committed. The password file is written in
 PBKDF2 format by :func:`mosquitto_password_line`.
 
 :class:`MqttServiceDut` is the service DUT with an ``mqtt`` adapter and two devices appended to
-its configuration: a dimmable light ``lamp`` (endpoint 2) whose level is a percentage, and a
-temperature sensor ``thermometer`` (endpoint 3) whose source publishes degrees.
+its configuration: a dimmable light ``lamp`` whose level is a percentage, and a
+temperature sensor ``thermometer`` whose source publishes degrees.
 """
 
 from __future__ import annotations
@@ -51,8 +51,15 @@ DEFAULT_MQTT_SERVICE_DISCRIMINATOR = 3843
 # The source adapter the scenarios play, and the bridge's instance name on the broker.
 SOURCE = "source"
 INSTANCE = "matter"
-LAMP_ENDPOINT = 2
-THERMOMETER_ENDPOINT = 3
+# The ids of the devices in the configuration; the scenarios find their endpoints by these.
+LAMP = "lamp"
+THERMOMETER = "thermometer"
+BUTTON = "wall-button"
+REMOTE = "wall-remote"
+BLIND = "window-blind"
+VALVE = "valve"
+# The labels of the remote's two buttons.
+REMOTE_BUTTONS = ("1", "2")
 # The topic the two buttons of the remote read their action values from, as a JSON document.
 REMOTE_TOPIC = f"{SOURCE}/wall-remote"
 BLIND_SOURCE = f"{SOURCE}/window-blind"
@@ -314,8 +321,6 @@ def mqtt_sections(port: int, *, tls_ca: Path | None = None, login: BrokerLogin |
             "",
             # A radiator valve whose source speaks degrees Celsius. Listing `heating-setpoint`
             # with its limits is what makes the thermostat heat; the limits are fixed values.
-            # Devices get their endpoints in the order of their ids: this one sorts after the
-            # lamp and the thermometer, whose endpoints the scenarios know.
             "[devices.valve]",
             'kind = "thermostat"',
             'adapter = "home"',
