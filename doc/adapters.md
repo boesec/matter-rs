@@ -90,8 +90,10 @@ token or a passcode: keep them in `Secret<T>` from `matter-rs-engine`, whose `Di
 A device is a `DeviceSpec`: a stable `DeviceKey` (the id of its `[devices.<id>]` section, unique
 across the configuration), a name and one or more parts, each a `DeviceKind`. The kinds of the
 first release are lights (on/off, dimmable, colour temperature, extended colour), the on/off plug,
-contact, temperature, humidity, pressure, light and occupancy sensors, and the generic switch; the
-rustdoc of `DeviceKind` lists their clusters and the attributes you must supply.
+contact, temperature, humidity, pressure, light and occupancy sensors, the generic switch and the
+window covering; the rustdoc of `DeviceKind` lists their clusters and the attributes you must
+supply. A part may switch optional features of its kind on with `PartSpec::with_feature` (a window
+covering that knows its position, or has a tilt).
 
 ```rust
 use matter_rs_bridge::{Attribute, DeviceKey, DeviceKind, DeviceSpec, InitialValues, PartSpec};

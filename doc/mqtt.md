@@ -87,12 +87,17 @@ where `<item>` is the attribute's snake_case name from the table below.
 | `pressure` | `pressure` | Pressure Measurement `MeasuredValue` | integer -32768 to 32767 (tenths of a kilopascal), or null | `pressure-sensor` | yes |
 | `illuminance` | `illuminance` | Illuminance Measurement `MeasuredValue` | integer 0 to 65534 (`10000 * log10(lux) + 1`), or null | `light-sensor` | yes |
 | `occupancy` | `occupancy` | Occupancy Sensing `Occupancy` | boolean or `0`/`1` | `occupancy-sensor` | yes |
+| `command` | `command` | none: what the Window Covering commands `UpOrOpen`, `DownOrClose` and `StopMotion` tell the covering | one of `open`, `close`, `stop`; `set` only | `window-covering` | yes |
+| `position` | `position` | Window Covering `CurrentPositionLiftPercent100ths` | integer 0 to 10000 (hundredths of a percent, 0 is open, 10000 is closed), or null | `window-covering` | **no**: list `items.position`; that makes the covering position aware |
+| `tilt` | `tilt` | Window Covering `CurrentPositionTiltPercent100ths` | integer 0 to 10000 (as `position`), or null | `window-covering` | **no**: list `items.tilt`; that gives the covering a tilt |
+| `moving` | `moving` | Window Covering `OperationalStatus` | one of `stopped`, `opening`, `closing`; status only | `window-covering` | **no**: list `items.moving` when the source says whether the covering moves |
 | `name` | `name` | the device label (Bridged Device Basic Information `NodeLabel`) | string, `set` only | every kind | **no**: list `items.name` to publish renames |
 
 The ranges and units are those of the Matter clusters; a source that publishes other units uses
 a transform (section 2.3). The `generic-switch` kind has no attributes to map: its presses are
 events, not values, and its mapping names an `events` table instead
-([Buttons](#27-buttons-actions-become-switch-events)).
+([Buttons](#27-buttons-actions-become-switch-events)). What a `window-covering` can do follows
+from the items its mapping lists ([Window coverings](#28-window-coverings)).
 
 **Composed devices** (`parts` instead of `kind`) map every part under `mapping.parts`, one entry
 per part in the order of `parts`. The default item of attribute `x` of part `i` is `<i>/<x>`,
@@ -132,6 +137,10 @@ attribute's and back for a `set`:
 | `invert = true` | boolean, or number with `scale` | Negates a boolean; reverses the direction of a scale |
 
 `map` excludes `factor` and `scale`; `factor` excludes `scale`; a `value` takes no transform.
+An item whose value is one of a few words (`command` and `moving` of a window covering) takes
+`path` and `map` only; its `map` gives the source's words for ours
+(`map = { OPEN = "open", CLOSE = "close", STOP = "stop" }`), and a word the map leaves out is
+neither read nor published. Without a `map` the words are read and published as they are.
 The order inbound is `path` (or `val`), `map`, `factor` or `scale`, `invert`, then rounding and
 clamping. A transform that does not fit the attribute's type (a `scale` on `on-off`) is a
 configuration error reported at its key by `matter-rs validate`.
@@ -232,6 +241,8 @@ A command of a Matter controller becomes a publish to the item's `set` topic (se
 | MoveToColorTemperature | `color-temperature` |
 | MoveToHue, MoveToSaturation, MoveToHueAndSaturation | `hue`, `saturation` |
 | MoveToColor | `color-x`, `color-y` |
+| UpOrOpen, DownOrClose, StopMotion | `command` (`open`, `close`, `stop`) |
+| GoToLiftPercentage, GoToTiltPercentage | `position`, `tilt` |
 | A write of `NodeLabel` (a rename) | `name`, only when `items.name` is listed; otherwise logged at debug level |
 | A write of another writable attribute of the device (`StartUpOnOff`, `OnLevel`, ...) | nothing: the bridge keeps and serves the value itself (logged at debug level) |
 | Identify, TriggerEffect | nothing (logged at debug level) |
@@ -379,6 +390,71 @@ events = { status = "zigbee2mqtt/Hallway remote", path = "/action", map = { 1_si
 events = { status = "zigbee2mqtt/Hallway remote", path = "/action", map = { 2_single = "press", 2_double = "multi-press-2" } }
 ```
 
+### 2.8 Window coverings
+
+A part of kind `window-covering` is a Matter Window Covering with the lift feature. What else it
+has follows from the items its mapping lists, because a controller offers what the features
+promise:
+
+| Mapping lists | The covering has | A controller can |
+|---|---|---|
+| nothing (only the default `command`) | Lift | open, close, stop |
+| `position` | Lift, position aware | also go to a lift percentage and see where the covering is |
+| `tilt` | also Tilt, position aware | also go to a tilt percentage and see the tilt |
+| `moving` | the same features | see the movement as the source reports it |
+
+```toml
+[devices.blind]
+kind = "window-covering"
+adapter = "home"
+
+[devices.blind.mapping]
+source = "shades/blind"
+
+[devices.blind.mapping.items]
+position = { scale = [0, 100], invert = true }   # the source counts 100 as open
+tilt = { scale = [0, 100], invert = true }
+```
+
+An item that is listed with an empty table (`position = {}`) takes the convention's topics and
+the Matter range.
+
+**Positions.** Matter counts a position in hundredths of a percent **closed**: 0 is fully open,
+10000 is fully closed. A source with percentages uses `scale = [0, 100]`; one that counts 100 as
+open, as most do, adds `invert = true`. The same transform turns a GoToLiftPercentage back into
+the source's value: 25 % closed is published as `75` to such a source. A position that is not
+known is an empty payload or `null`; it is never replaced by a default. A position outside the
+scale is clamped.
+
+**Commands.** UpOrOpen, DownOrClose and StopMotion are published as `open`, `close` and `stop`
+to the `command` item (`<adapter>/set/<device>/command` unless the mapping says otherwise), or
+as the source's own words with a `map`. GoToLiftPercentage and GoToTiltPercentage publish the
+position to `position` and `tilt`. A percentage above 100 % is answered `CONSTRAINT_ERROR` and
+nothing is published; GoToLiftPercentage on a covering without `position` (and
+GoToTiltPercentage without `tilt`) is answered `UNSUPPORTED_COMMAND`, as are the commands of
+the absolute positioning features, which the bridge does not have. `command` has no status
+topic and no fixed `value`: naming one is a configuration error.
+
+**Targets and movement.** The bridge keeps the target a controller asked for
+(`TargetPositionLiftPercent100ths`, `TargetPositionTiltPercent100ths`) and says in
+`OperationalStatus` whether the covering opens or closes:
+
+- A command sets the target and the direction from the last reported position to it. Open and
+  close move every axis the covering has a position for; stop makes the current position the
+  target and ends the movement.
+- The next reported position ends the movement, and the target follows the position: the
+  covering is where it says it is, wherever a controller wanted it. A source that reports
+  positions on the way is therefore shown as stopped from its first report on, unless it also
+  reports its movement.
+- With `moving` in the mapping the source owns the status: commands no longer change it, a
+  position reported while the source says `opening` or `closing` leaves the target alone, and
+  the target follows the position once the source says `stopped`. In a JSON message that
+  carries both, the movement is read first.
+- A covering without `position` is never shown as moving: nothing would ever end the movement.
+
+There is no timeout: a covering whose source never reports a position after a command stays
+"moving" until it does.
+
 ## 3. Connection and recovery
 
 - MQTT 3.1.1 over TCP (`mqtt://host[:port]`, port 1883 by default), clean session, the client
@@ -498,6 +574,9 @@ the access bits for state and set) is left out, and the comment above the table 
 | numeric `pressure` in `hPa` or `kPa` | `pressure-sensor` | as it is, or `factor = 10` |
 | numeric `illuminance_raw` | `light-sensor` | as it is: the value is already the logarithmic one Matter uses |
 | enum `action` | one `generic-switch` per button | an `events` table per button that reads `/action`, see [Buttons and remotes](#buttons-and-remotes) |
+| `cover` with `state` | `window-covering` | `command` to `/state` with the values `OPEN`, `CLOSE` and `STOP`; see [Covers](#covers) |
+| … and `position` | the same, position aware | `position` from `/position`, `scale` from its range, `invert = true` unless `invert_cover` is set |
+| … and `tilt` | the same, with tilt | `tilt` from `/tilt`, as `position` |
 
 A colour light without a colour temperature becomes a `dimmable-light`, because an
 `extended-color-light` requires the colour temperature. A device with several mapped exposes (a
@@ -538,6 +617,34 @@ The grouping follows the names only. A command and a button of the same name sta
 (`on` and `on_hold`), and whether `arrow_left_click` and `arrow_left_hold` are one key is not
 derived; merge or rename parts in the file where the remote is known better.
 
+#### Covers
+
+A `cover` expose becomes a [`window-covering`](#28-window-coverings). Its `state` feature carries
+the commands: the mapping publishes `{"state": "OPEN"}`, `CLOSE` and `STOP` with the values the
+expose lists. `state` is not read, because it says open or closed, not where. A cover whose
+`state` cannot be set, or does not list `OPEN` and `CLOSE`, is not imported; one without `STOP`
+is, with a note that a stop from a controller is not sent on.
+
+`position` and `tilt` are mapped only where the cover exposes them, readable and settable and
+with a value range, so a cover without a position becomes a covering that opens, closes and
+stops. One that is left out is named in the comment with its reason.
+
+**Direction.** Zigbee2MQTT counts 100 as open and 0 as closed, the reverse of Matter, unless
+the device option `invert_cover` is set. The option is not part of the device list; it is in
+the retained `<base>/bridge/info`, under `config.devices.<IEEE address>`, with a default for
+all devices under `config.device_options`. Zigbee2MQTT writes only options that were set, so a
+device that is listed there without the option has the default.
+
+| `invert_cover` of the device | The import writes | The comment above the table says |
+|---|---|---|
+| not set, or `false` | `invert = true` on `position` and `tilt` | that the option is not set and 100 is open |
+| `true` | no `invert` | that the option is set and 0 is open |
+| not known: no bridge information, the device is not listed in it, or the option is no boolean | `invert = true`, the default of Zigbee2MQTT | that the option could not be read, the default is assumed, and what to change when the covering runs the wrong way |
+
+The direction is the one thing of this mapping that cannot be seen in the device list, so the
+comment always names what was assumed. A top-level `moving` expose, which a few covers have, is
+not imported; map it by hand as `moving` where a device has it.
+
 Every table also gets the [availability topics](#availability-topics) of Zigbee2MQTT:
 
 | Key | Topic | Payloads | Written |
@@ -551,7 +658,7 @@ the device list does not say which; the written mapping (`path = "/state"` with
 
 Not imported, each with its reason in the report:
 
-- exposes without a device kind yet: `cover`, `climate`, `lock`, `fan`;
+- exposes without a device kind yet: `climate`, `lock`, `fan`;
 - `illuminance` in lux: Matter wants the logarithmic value and no transform computes a
   logarithm; `illuminance_raw` is mapped where the device exposes it;
 - numeric exposes in a unit the import does not convert (`°F`, for instance);
@@ -619,6 +726,11 @@ tables) is refused and left alone.
   is one press, the cleared one is none. A device whose messages Zigbee2MQTT retains (`retain`
   in its device options) delivers its last action again with every subscription; the bridge
   ignores it.
+- **Covers.** Check the direction once after the import: open the covering from a controller
+  and see that it opens. The comment above the table says which direction the import assumed
+  and what to change ([Covers](#covers)). Zigbee2MQTT publishes the position when the device
+  reports it, which for many motors is only at the end of a movement; the bridge shows the
+  covering as moving until then ([Window coverings](#28-window-coverings)).
 - **`set_json` stays off.** Zigbee2MQTT takes `{"state": "ON"}`; with `set_json = true` on the
   adapter the command would be wrapped in `{"val": …}` and ignored. The import warns when the
   adapter has it on.
