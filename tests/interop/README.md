@@ -176,7 +176,7 @@ engine's dependencies, so only the binary's own crates are compiled.
 
 ### The service with the MQTT adapter
 
-`scenarios/test_mqtt.py` runs the service a second time with an `mqtt` adapter and two devices
+`scenarios/test_mqtt.py` runs the service a second time with an `mqtt` adapter and four devices
 (`harness/mqtt.py`): port `INTEROP_MQTT_SERVICE_DUT_PORT` (5543), discriminator
 `INTEROP_MQTT_DISCRIMINATOR` (3843), chip-tool node id 31, and an Eclipse Mosquitto broker in a
 container with host networking on port `INTEROP_MQTT_PORT` (1884, so it never clashes with a
@@ -188,8 +188,11 @@ needed. Before the service starts, the source's retained state is on the broker
 (`source/connected` `2`, the lamp's `on_off` and `level`, the thermometer's temperature), so both
 devices are reachable from the first moment. The devices: `lamp`, a dimmable light at endpoint 2
 whose level is a percentage (`scale = [0, 100]`), and `thermometer`, a temperature sensor at
-endpoint 3 whose source publishes degrees (`factor = 100`). The contract the scenarios check is
-[`doc/mqtt.md`](../../doc/mqtt.md).
+endpoint 3 whose source publishes degrees (`factor = 100`); `wall-button`, a generic switch whose
+action values arrive under the topic convention (`source/status/wall-button/action`), and
+`wall-remote`, a composed device with two generic switches that read the `action` of one JSON
+document on `source/wall-remote`. The scenario finds the endpoints of the switches through the
+`PartsList` attributes. The contract the scenarios check is [`doc/mqtt.md`](../../doc/mqtt.md).
 
 | Test | What it proves |
 |---|---|
@@ -197,8 +200,9 @@ endpoint 3 whose source publishes degrees (`factor = 100`). The contract the sce
 | `test_mqtt_status_reaches_the_controller` | after chip-tool commissioned the node (`commissioned` true, `window_open` false, `fabric_count` 1 on the broker), `CurrentLevel` shows the retained 50 % as 128 and a published 75 % as 191, `MeasuredValue` shows 21.5 degrees as 2150, `Reachable` is true |
 | `test_mqtt_command_becomes_a_set` | chip-tool's `on` is published as `source/set/lamp/on_off true`, plain; no `source/status/...` message follows from the adapter (no echo); the bridge serves `OnOff` true meanwhile |
 | `test_mqtt_reachability_follows_the_source` | `source/connected` `0` makes `Reachable` false and `matter/status/devices/lamp/reachable` false; `2` brings both devices back |
+| `test_mqtt_action_becomes_switch_events` | a button's action value published on MQTT reaches chip-tool as events of the Switch cluster, read with `switch read-event-by-id`: `single` as `InitialPress`, `ShortRelease`, `MultiPressComplete` with one press; `double` (as a `{val}` object) as the six events of a double press with the counts 2; `hold` as `InitialPress` and `LongPress` with `CurrentPosition` 1, `release` as `LongRelease` with `CurrentPosition` 0 again; every event carries position 1. The action retained before the service started, an empty value, a value outside the table and a release without a long press are no events. `FeatureMap` is 30, `MultiPressMax` follows the table (2 and 3). On the remote `2_single` is reported by the second button only, a document without `action` by none, and `1_triple` ends on the first button with `MultiPressComplete` and three presses |
 | `test_mqtt_broker_restart_recovers` | after `docker stop` the service logs the lost connection and keeps the devices reachable; after `docker start` it reconnects, `matter/connected` `2`, `matter/info` and the commissioning items are on the broker again (the broker lost its retained state with the restart), and a new level flows to `CurrentLevel` (the subscriptions were made anew) |
-| `test_mqtt_sections_are_complete` | the appended configuration names the adapter, the broker port and both devices; the percentage-to-level arithmetic the scenarios use (no Docker needed) |
+| `test_mqtt_sections_are_complete` | the appended configuration names the adapter, the broker port and the devices with the events tables of the switches; the percentage-to-level arithmetic the scenarios use (no Docker needed) |
 
 ### The MQTT adapter over TLS
 

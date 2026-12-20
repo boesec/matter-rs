@@ -53,6 +53,8 @@ SOURCE = "source"
 INSTANCE = "matter"
 LAMP_ENDPOINT = 2
 THERMOMETER_ENDPOINT = 3
+# The topic the two buttons of the remote read their action values from, as a JSON document.
+REMOTE_TOPIC = f"{SOURCE}/wall-remote"
 PULL_TIMEOUT = 600.0
 READY_TIMEOUT = 60.0
 # The adapter's ready line in the service log.
@@ -235,6 +237,15 @@ def ensure_image(image: str, logger: logging.Logger) -> None:
         raise HarnessError(f"docker pull {image} failed:\n{result.stdout}\n{result.stderr}")
 
 
+# The events table of the single button: one action value for every event kind.
+BUTTON_EVENTS = 'single = "press", double = "multi-press-2", hold = "long-press", release = "long-release"'
+
+
+def remote_events(button: int) -> str:
+    """The events table of one button of the remote, whose action values carry the button's number."""
+    return f'{button}_single = "press", {button}_triple = "multi-press-3"'
+
+
 def mqtt_sections(port: int, *, tls_ca: Path | None = None, login: BrokerLogin | None = None) -> str:
     """The adapter and device tables appended to the service configuration.
 
@@ -265,6 +276,26 @@ def mqtt_sections(port: int, *, tls_ca: Path | None = None, login: BrokerLogin |
             'kind = "temperature-sensor"',
             'adapter = "home"',
             f'mapping = {{ source = "{SOURCE}/thermometer", items = {{ temperature = {{ factor = 100 }} }} }}',
+            "",
+            # A button under the topic convention: its actions arrive on `source/status/wall-button/action`.
+            "[devices.wall-button]",
+            'kind = "generic-switch"',
+            'adapter = "home"',
+            f'mapping = {{ source = "{SOURCE}/wall-button", events = {{ map = {{ {BUTTON_EVENTS} }} }} }}',
+            "",
+            # A remote: one part per button, both reading the `action` of one JSON document.
+            "[devices.wall-remote]",
+            'parts = [{ kind = "generic-switch", label = "1" }, { kind = "generic-switch", label = "2" }]',
+            'adapter = "home"',
+            "",
+            "[devices.wall-remote.mapping]",
+            f'source = "{SOURCE}/wall-remote"',
+            "",
+            "[[devices.wall-remote.mapping.parts]]",
+            f'events = {{ status = "{REMOTE_TOPIC}", path = "/action", map = {{ {remote_events(1)} }} }}',
+            "",
+            "[[devices.wall-remote.mapping.parts]]",
+            f'events = {{ status = "{REMOTE_TOPIC}", path = "/action", map = {{ {remote_events(2)} }} }}',
             "",
         ]
     )
@@ -497,7 +528,7 @@ class MosquittoBroker:
 
 
 class MqttServiceDut(ServiceDut):
-    """The service DUT with an MQTT adapter and two devices on the harness broker."""
+    """The service DUT with an MQTT adapter and its devices on the harness broker."""
 
     def __init__(
         self,
