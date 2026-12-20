@@ -176,7 +176,7 @@ engine's dependencies, so only the binary's own crates are compiled.
 
 ### The service with the MQTT adapter
 
-`scenarios/test_mqtt.py` runs the service a second time with an `mqtt` adapter and four devices
+`scenarios/test_mqtt.py` runs the service a second time with an `mqtt` adapter and five devices
 (`harness/mqtt.py`): port `INTEROP_MQTT_SERVICE_DUT_PORT` (5543), discriminator
 `INTEROP_MQTT_DISCRIMINATOR` (3843), chip-tool node id 31, and an Eclipse Mosquitto broker in a
 container with host networking on port `INTEROP_MQTT_PORT` (1884, so it never clashes with a
@@ -191,8 +191,10 @@ whose level is a percentage (`scale = [0, 100]`), and `thermometer`, a temperatu
 endpoint 3 whose source publishes degrees (`factor = 100`); `wall-button`, a generic switch whose
 action values arrive under the topic convention (`source/status/wall-button/action`), and
 `wall-remote`, a composed device with two generic switches that read the `action` of one JSON
-document on `source/wall-remote`. The scenario finds the endpoints of the switches through the
-`PartsList` attributes. The contract the scenarios check is [`doc/mqtt.md`](../../doc/mqtt.md).
+document on `source/wall-remote`; `window-blind`, a window covering whose source counts its
+position in percent open (`scale = [0, 100]`, `invert = true`) and has no retained position when
+the service starts. The scenarios find the endpoints of the switches and of the blind through
+the `PartsList` and `ServerList` attributes. The contract the scenarios check is [`doc/mqtt.md`](../../doc/mqtt.md).
 
 | Test | What it proves |
 |---|---|
@@ -201,8 +203,9 @@ document on `source/wall-remote`. The scenario finds the endpoints of the switch
 | `test_mqtt_command_becomes_a_set` | chip-tool's `on` is published as `source/set/lamp/on_off true`, plain; no `source/status/...` message follows from the adapter (no echo); the bridge serves `OnOff` true meanwhile |
 | `test_mqtt_reachability_follows_the_source` | `source/connected` `0` makes `Reachable` false and `matter/status/devices/lamp/reachable` false; `2` brings both devices back |
 | `test_mqtt_action_becomes_switch_events` | a button's action value published on MQTT reaches chip-tool as events of the Switch cluster, read with `switch read-event-by-id`: `single` as `InitialPress`, `ShortRelease`, `MultiPressComplete` with one press; `double` (as a `{val}` object) as the six events of a double press with the counts 2; `hold` as `InitialPress` and `LongPress` with `CurrentPosition` 1, `release` as `LongRelease` with `CurrentPosition` 0 again; every event carries position 1. The action retained before the service started, an empty value, a value outside the table and a release without a long press are no events. `FeatureMap` is 30, `MultiPressMax` follows the table (2 and 3). On the remote `2_single` is reported by the second button only, a document without `action` by none, and `1_triple` ends on the first button with `MultiPressComplete` and three presses |
+| `test_mqtt_window_covering` | the blind has `FeatureMap` 5 (lift, position aware) and a null position until its source reports one; 75 % open published on MQTT is `CurrentPositionLiftPercent100ths` 2500 with the target following and `OperationalStatus` 0; chip-tool's `go-to-lift-percentage 6000` is published as `source/set/window-blind/position 40`, the bridge serves the target 6000 and `OperationalStatus` 10 (closing) while the position stays 2500, and the source's `40` makes the position 6000 and ends the movement; `up-or-open` and `stop-motion` are published as `open` and `stop` on `source/set/window-blind/command`, the stop leaving the target at the reported position; `go-to-lift-percentage 10001` is answered `CONSTRAINT_ERROR` and nothing is published |
 | `test_mqtt_broker_restart_recovers` | after `docker stop` the service logs the lost connection and keeps the devices reachable; after `docker start` it reconnects, `matter/connected` `2`, `matter/info` and the commissioning items are on the broker again (the broker lost its retained state with the restart), and a new level flows to `CurrentLevel` (the subscriptions were made anew) |
-| `test_mqtt_sections_are_complete` | the appended configuration names the adapter, the broker port and the devices with the events tables of the switches; the percentage-to-level arithmetic the scenarios use (no Docker needed) |
+| `test_mqtt_sections_are_complete` | the appended configuration names the adapter, the broker port and the devices with the events tables of the switches and the blind's position mapping; the percentage-to-level and percentage-to-position arithmetic the scenarios use (no Docker needed) |
 
 ### The MQTT adapter over TLS
 
