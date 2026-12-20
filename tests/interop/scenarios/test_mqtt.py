@@ -30,6 +30,9 @@ from harness.mqtt import (
     REMOTE_TOPIC,
     SOURCE,
     THERMOMETER_ENDPOINT,
+    VALVE_SETPOINT_MAX,
+    VALVE_SETPOINT_MIN,
+    VALVE_SOURCE,
     MosquittoBroker,
     MqttServiceDut,
     mqtt_port,
@@ -66,6 +69,14 @@ COMMAND_FAILURE = r"Run command failure: (.*)"
 BLIND_FEATURES = 0x05
 # `OperationalStatus` while the lift closes: the covering as a whole and its lift, both closing.
 LIFT_CLOSING = 0b1010
+THERMOSTAT_CLUSTER = 0x0201
+VALVE_STATUS = f"{SOURCE}/status/radiator-valve"
+VALVE_SET = f"{SOURCE}/set/radiator-valve"
+# Heating only.
+VALVE_FEATURES = 0x01
+# `ControlSequenceOfOperation` of a thermostat that only heats, and the system mode `Heat`.
+HEATING_ONLY = 2
+MODE_HEAT = 4
 # What a single press reports: the event ids with their fields.
 SINGLE_PRESS = [
     (INITIAL_PRESS, {"NewPosition": 1}),
@@ -255,23 +266,33 @@ def test_mqtt_reachability_follows_the_source(mqtt_commissioned: ChipTool, mqtt_
     assert mqtt_broker.read_retained_val(f"{INSTANCE}/status/devices/thermometer/reachable") is True
 
 
-def covering_endpoint(tool: ChipTool) -> int:
-    """The endpoint of the blind: the one below the aggregator that serves the Window Covering cluster."""
+def endpoint_serving(tool: ChipTool, cluster: int, what: str) -> int:
+    """The one endpoint below the aggregator, besides the lamp and the thermometer, that serves ``cluster``."""
     known = {LAMP_ENDPOINT, THERMOMETER_ENDPOINT}
     found = []
     for endpoint in tool.read_parts_list(MQTT_CHIPTOOL_NODE_ID, AGGREGATOR):
         if endpoint in known:
             continue
         servers = tool.read_list("descriptor", "server-list", "ServerList", MQTT_CHIPTOOL_NODE_ID, endpoint)
-        if str(WINDOW_COVERING_CLUSTER) in servers:
+        if str(cluster) in servers:
             found.append(endpoint)
-    assert len(found) == 1, f"one window covering is expected below the aggregator: {found}"
+    assert len(found) == 1, f"one {what} is expected below the aggregator: {found}"
     return found[0]
+
+
+def covering_endpoint(tool: ChipTool) -> int:
+    """The endpoint of the blind: the one that serves the Window Covering cluster."""
+    return endpoint_serving(tool, WINDOW_COVERING_CLUSTER, "window covering")
+
+
+def thermostat_endpoint(tool: ChipTool) -> int:
+    """The endpoint of the radiator valve: the one that serves the Thermostat cluster."""
+    return endpoint_serving(tool, THERMOSTAT_CLUSTER, "thermostat")
 
 
 def switch_endpoints(tool: ChipTool) -> tuple[int, list[int]]:
     """The endpoint of the single button and the endpoints of the remote's buttons, in order."""
-    known = {LAMP_ENDPOINT, THERMOMETER_ENDPOINT, covering_endpoint(tool)}
+    known = {LAMP_ENDPOINT, THERMOMETER_ENDPOINT, covering_endpoint(tool), thermostat_endpoint(tool)}
     candidates = [part for part in tool.read_parts_list(MQTT_CHIPTOOL_NODE_ID, AGGREGATOR) if part not in known]
     parts = {endpoint: tool.read_parts_list(MQTT_CHIPTOOL_NODE_ID, endpoint) for endpoint in candidates}
     parents = [endpoint for endpoint, below in parts.items() if below]
@@ -454,6 +475,72 @@ def test_mqtt_window_covering(mqtt_commissioned: ChipTool, mqtt_broker: Mosquitt
         watcher.stop()
 
 
+def test_mqtt_thermostat(mqtt_commissioned: ChipTool, mqtt_broker: MosquittoBroker) -> None:
+    """A temperature on MQTT is the thermostat's local temperature, and a written setpoint becomes a `set`."""
+    tool = mqtt_commissioned
+    valve = thermostat_endpoint(tool)
+
+    def read(attribute: str, label: str, expected: str) -> str:
+        return read_until(tool, "thermostat", attribute, label, valve, expected)
+
+    # The mapping lists a heating setpoint and no cooling setpoint: heating only.
+    assert read("feature-map", "FeatureMap", str(VALVE_FEATURES)) == str(VALVE_FEATURES)
+    sequence = read("control-sequence-of-operation", "ControlSequenceOfOperation", str(HEATING_ONLY))
+    assert sequence == str(HEATING_ONLY), f"ControlSequenceOfOperation of a heater: {sequence}"
+    # The limits are the fixed values of the mapping.
+    low, high = str(VALVE_SETPOINT_MIN), str(VALVE_SETPOINT_MAX)
+    assert read("abs-min-heat-setpoint-limit", "AbsMinHeatSetpointLimit", low) == low
+    assert read("abs-max-heat-setpoint-limit", "AbsMaxHeatSetpointLimit", high) == high
+    # The source has not said how warm it is, and no temperature is made up for it.
+    local = read("local-temperature", "LocalTemperature", "null")
+    assert local == "null", f"a local temperature before the source reported one: {local}"
+
+    # MQTT to Matter: the source speaks degrees, Matter hundredths of a degree.
+    mqtt_broker.publish(f"{VALVE_STATUS}/heating_setpoint", "20", retain=True)
+    mqtt_broker.publish(f"{VALVE_STATUS}/system_mode", "heat", retain=True)
+    mqtt_broker.publish(f"{VALVE_STATUS}/local_temperature", "21.5", retain=True)
+    local = read("local-temperature", "LocalTemperature", "2150")
+    assert local == "2150", f"LocalTemperature from 21.5 degrees: {local}"
+    assert read("occupied-heating-setpoint", "OccupiedHeatingSetpoint", "2000") == "2000"
+    assert read("system-mode", "SystemMode", str(MODE_HEAT)) == str(MODE_HEAT)
+    # With its setpoint and its mode known the valve is reachable.
+    reachable = read_until(tool, "bridgeddevicebasicinformation", "reachable", "Reachable", valve, "TRUE")
+    assert reachable == "TRUE"
+
+    watcher = mqtt_broker.subscribe(f"{SOURCE}/#", "valve-watch")
+    try:
+        # The retained status items arrive first; everything after the mark is new traffic.
+        time.sleep(2.0)
+        mark = watcher.mark()
+        # Matter to MQTT: the setpoint a controller writes is published in degrees.
+        tool.write("thermostat", "occupied-heating-setpoint", "2250", MQTT_CHIPTOOL_NODE_ID, valve)
+        watcher.wait_for(rf"^{VALVE_SET}/heating_setpoint 22\.5$", 30.0, since=mark)
+        assert read("occupied-heating-setpoint", "OccupiedHeatingSetpoint", "2250") == "2250"
+
+        # Above the limit: refused with the Matter status, never clamped, and nothing is published.
+        mark = watcher.mark()
+        beyond = str(VALVE_SETPOINT_MAX + 50)
+        refused = tool.write("thermostat", "occupied-heating-setpoint", beyond, MQTT_CHIPTOOL_NODE_ID, valve)
+        refused.expect_pattern(r"CONSTRAINT_ERROR")
+        time.sleep(2.0)
+        published = [line for line in watcher.lines[mark:] if line.startswith(f"{VALVE_SET}/")]
+        assert not published, f"a refused write was published: {published}"
+        assert read("occupied-heating-setpoint", "OccupiedHeatingSetpoint", "2250") == "2250"
+
+        # SetpointRaiseLower: the heating setpoint one degree down, in tenths.
+        mark = watcher.mark()
+        node = str(MQTT_CHIPTOOL_NODE_ID)
+        tool.run("valve-setpoint-lower", ("thermostat", "setpoint-raise-lower", "0", "-10", node, str(valve)), 60.0)
+        watcher.wait_for(rf"^{VALVE_SET}/heating_setpoint 21\.5$", 30.0, since=mark)
+        assert read("occupied-heating-setpoint", "OccupiedHeatingSetpoint", "2150") == "2150"
+    finally:
+        watcher.stop()
+
+    # The source has the last word: what it reports is what the controller reads.
+    mqtt_broker.publish(f"{VALVE_STATUS}/local_temperature", "19", retain=True)
+    assert read("local-temperature", "LocalTemperature", "1900") == "1900"
+
+
 def test_mqtt_broker_restart_recovers(
     mqtt_commissioned: ChipTool, mqtt_broker: MosquittoBroker, mqtt_service_dut: MqttServiceDut
 ) -> None:
@@ -519,6 +606,15 @@ def test_mqtt_sections_are_complete() -> None:
     assert blind["kind"] == "window-covering"
     assert blind["mapping"]["source"] == BLIND_SOURCE
     assert blind["mapping"]["items"] == {"position": {"scale": [0, 100], "invert": True}}
+    valve = parsed["devices"]["radiator-valve"]
+    assert valve["kind"] == "thermostat"
+    assert valve["mapping"]["source"] == VALVE_SOURCE
+    assert valve["mapping"]["items"] == {
+        "local-temperature": {"factor": 100},
+        "heating-setpoint": {"factor": 100},
+        "heating-setpoint-min": {"value": VALVE_SETPOINT_MIN},
+        "heating-setpoint-max": {"value": VALVE_SETPOINT_MAX},
+    }
     assert open_percent_to_position(100) == 0
     assert open_percent_to_position(75) == 2500
     assert open_percent_to_position(0) == 10000
