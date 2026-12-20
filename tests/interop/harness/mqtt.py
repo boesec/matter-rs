@@ -56,7 +56,7 @@ THERMOMETER_ENDPOINT = 3
 # The topic the two buttons of the remote read their action values from, as a JSON document.
 REMOTE_TOPIC = f"{SOURCE}/wall-remote"
 BLIND_SOURCE = f"{SOURCE}/window-blind"
-VALVE_SOURCE = f"{SOURCE}/radiator-valve"
+VALVE_SOURCE = f"{SOURCE}/valve"
 # The range of the valve's heating setpoint, in hundredths of a degree Celsius.
 VALVE_SETPOINT_MIN = 500
 VALVE_SETPOINT_MAX = 3000
@@ -314,14 +314,16 @@ def mqtt_sections(port: int, *, tls_ca: Path | None = None, login: BrokerLogin |
             "",
             # A radiator valve whose source speaks degrees Celsius. Listing `heating-setpoint`
             # with its limits is what makes the thermostat heat; the limits are fixed values.
-            "[devices.radiator-valve]",
+            # Devices get their endpoints in the order of their ids: this one sorts after the
+            # lamp and the thermometer, whose endpoints the scenarios know.
+            "[devices.valve]",
             'kind = "thermostat"',
             'adapter = "home"',
             "",
-            "[devices.radiator-valve.mapping]",
+            "[devices.valve.mapping]",
             f'source = "{VALVE_SOURCE}"',
             "",
-            "[devices.radiator-valve.mapping.items]",
+            "[devices.valve.mapping.items]",
             "local-temperature = { factor = 100 }",
             "heating-setpoint = { factor = 100 }",
             f"heating-setpoint-min = {{ value = {VALVE_SETPOINT_MIN} }}",

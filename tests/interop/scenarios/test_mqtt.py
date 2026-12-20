@@ -70,8 +70,8 @@ BLIND_FEATURES = 0x05
 # `OperationalStatus` while the lift closes: the covering as a whole and its lift, both closing.
 LIFT_CLOSING = 0b1010
 THERMOSTAT_CLUSTER = 0x0201
-VALVE_STATUS = f"{SOURCE}/status/radiator-valve"
-VALVE_SET = f"{SOURCE}/set/radiator-valve"
+VALVE_STATUS = f"{SOURCE}/status/valve"
+VALVE_SET = f"{SOURCE}/set/valve"
 # Heating only.
 VALVE_FEATURES = 0x01
 # `ControlSequenceOfOperation` of a thermostat that only heats, and the system mode `Heat`.
@@ -606,7 +606,7 @@ def test_mqtt_sections_are_complete() -> None:
     assert blind["kind"] == "window-covering"
     assert blind["mapping"]["source"] == BLIND_SOURCE
     assert blind["mapping"]["items"] == {"position": {"scale": [0, 100], "invert": True}}
-    valve = parsed["devices"]["radiator-valve"]
+    valve = parsed["devices"]["valve"]
     assert valve["kind"] == "thermostat"
     assert valve["mapping"]["source"] == VALVE_SOURCE
     assert valve["mapping"]["items"] == {
