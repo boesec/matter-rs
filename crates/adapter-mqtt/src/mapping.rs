@@ -20,7 +20,7 @@ use core::fmt;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use matter_rs_bridge::{DeviceKey, DeviceKind, DeviceSpec, PartIndex, PartSpec};
+use matter_rs_bridge::{DeviceKey, DeviceKind, DeviceSpec, PartFeature, PartIndex, PartSpec};
 use matter_rs_engine::Value;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -448,6 +448,7 @@ pub fn resolve(definition: &DeviceDefinition) -> Result<ResolvedDevice, Vec<Mapp
     }
 
     let mut items = Vec::new();
+    let mut part_features: Vec<Vec<PartFeature>> = Vec::with_capacity(definition.parts.len());
     let mut switches = Vec::new();
     let mut rename_topic = None;
     let empty = BTreeMap::new();
@@ -546,8 +547,27 @@ pub fn resolve(definition: &DeviceDefinition) -> Result<ResolvedDevice, Vec<Mapp
                 });
             }
         }
-        let required = part.kind.required_attributes();
+        // What the mapping names for the part is what the part can do, and with that what the
+        // bridge requires of it.
+        let features = features_of(part.kind, overrides);
+        if part.kind == DeviceKind::Thermostat {
+            for (keys, message) in thermostat_problems(overrides, &features) {
+                let mut path = path_prefix.clone();
+                path.extend(keys.iter().map(|key| (*key).to_owned()));
+                errors.push(MappingError { path, message });
+            }
+        }
+        let required = part.kind.required_attributes_with(&features);
+        part_features.push(features);
         for attribute in attributes::of_kind(part.kind) {
+            // An item that belongs to a feature exists only where the feature is on; one
+            // that is named without it is reported above.
+            if attribute
+                .needs
+                .is_some_and(|feature| !part_features[index].contains(&feature))
+            {
+                continue;
+            }
             let item = overrides.get(attribute.name);
             let item_path = |key: Option<&str>| path(attribute.name, key);
             let is_required = attribute
@@ -728,15 +748,10 @@ pub fn resolve(definition: &DeviceDefinition) -> Result<ResolvedDevice, Vec<Mapp
         parts: definition
             .parts
             .iter()
-            .enumerate()
-            .map(|(index, part)| {
-                // What the mapping names for the part is what the part can do.
+            .zip(part_features)
+            .map(|(part, features)| {
                 let mut spec = PartSpec::new(part.kind);
-                spec.features = items
-                    .iter()
-                    .filter(|item| usize::from(item.part) == index)
-                    .filter_map(|item| item.attribute.feature)
-                    .collect();
+                spec.features = features;
                 match &part.label {
                     Some(label) => spec.with_label(label.clone()),
                     None => spec,
@@ -758,6 +773,144 @@ pub fn resolve(definition: &DeviceDefinition) -> Result<ResolvedDevice, Vec<Mapp
         items,
         switches,
     })
+}
+
+/// What a part of this kind can do, from the items its mapping lists: the feature of every
+/// item that is there, and for a thermostat the system modes a controller may set.
+fn features_of(kind: DeviceKind, overrides: &BTreeMap<String, ItemMapping>) -> Vec<PartFeature> {
+    let mut features: Vec<PartFeature> = attributes::of_kind(kind)
+        .filter(|attribute| attribute.by_default || overrides.contains_key(attribute.name))
+        .filter_map(|attribute| attribute.feature)
+        .collect();
+    if kind == DeviceKind::Thermostat {
+        let heating = features.contains(&PartFeature::Heating);
+        let cooling = features.contains(&PartFeature::Cooling);
+        let settable = |word: &str| match mode_words(overrides.get(attributes::SYSTEM_MODE)) {
+            ModeWords::Fixed(_) => false,
+            ModeWords::Every => true,
+            ModeWords::Listed(words) => words.contains(&word),
+        };
+        for (word, feature, fits) in [
+            (attributes::MODE_OFF, PartFeature::SystemModeOff, true),
+            (attributes::MODE_HEAT, PartFeature::SystemModeHeat, heating),
+            (attributes::MODE_COOL, PartFeature::SystemModeCool, cooling),
+        ] {
+            if fits && settable(word) {
+                features.push(feature);
+            }
+        }
+    }
+    features
+}
+
+/// The system modes the `system-mode` item of a thermostat can carry.
+enum ModeWords {
+    /// The item has a fixed value: the thermostat is always in this mode, when the value is
+    /// a mode at all, and a controller cannot set one.
+    Fixed(Option<&'static str>),
+    /// No `map`: the source uses the bridge's own words, all of them.
+    Every,
+    /// The modes the `map` lists.
+    Listed(Vec<&'static str>),
+}
+
+fn mode_words(item: Option<&ItemMapping>) -> ModeWords {
+    let Some(mode) = attributes::by_name(attributes::SYSTEM_MODE) else {
+        return ModeWords::Every;
+    };
+    let word = |json: &Json| mode.value_type.word_in(json);
+    match item {
+        Some(ItemMapping {
+            value: Some(value), ..
+        }) => ModeWords::Fixed(word(value)),
+        // An empty `map` is no map: the words are read as they are.
+        Some(ItemMapping { map: Some(map), .. }) if !map.is_empty() => {
+            ModeWords::Listed(map.values().filter_map(word).collect())
+        }
+        _ => ModeWords::Every,
+    }
+}
+
+/// What is wrong with the items of a thermostat as a whole, each with the keys below `items`
+/// it concerns: a thermostat that neither heats nor cools, a limit or a dead band without its
+/// setpoints, and a system mode the setpoints do not allow. That a setpoint lacks a limit is
+/// reported with the other required attributes.
+fn thermostat_problems(
+    overrides: &BTreeMap<String, ItemMapping>,
+    features: &[PartFeature],
+) -> Vec<(Vec<&'static str>, String)> {
+    let has = |feature: PartFeature| features.contains(&feature);
+    let heating = has(PartFeature::Heating);
+    let cooling = has(PartFeature::Cooling);
+    let auto = has(PartFeature::AutoMode);
+    let mut problems = Vec::new();
+    if !heating && !cooling {
+        problems.push((
+            Vec::new(),
+            String::from(
+                "a thermostat heats, cools or both: list `heating-setpoint`, `cooling-setpoint` \
+                 or both, each with its limits (`heating-setpoint-min`, `heating-setpoint-max`)",
+            ),
+        ));
+    }
+    for attribute in attributes::of_kind(DeviceKind::Thermostat) {
+        if let Some(feature) = attribute.needs
+            && !has(feature)
+            && overrides.contains_key(attribute.name)
+        {
+            let owner = attributes::of_kind(DeviceKind::Thermostat)
+                .find(|other| other.feature == Some(feature))
+                .map_or("its setpoint", |other| other.name);
+            problems.push((
+                vec![attribute.name],
+                format!(
+                    "`{}` is a limit of `{owner}`, which the mapping does not list",
+                    attribute.name
+                ),
+            ));
+        }
+    }
+    if auto && !(heating && cooling) {
+        problems.push((
+            vec![attributes::DEAD_BAND],
+            String::from(
+                "`dead-band` is the least distance between the two setpoints of a thermostat \
+                 that heats and cools on its own (the mode `auto`); it needs \
+                 `heating-setpoint` and `cooling-setpoint`",
+            ),
+        ));
+    }
+    let words = mode_words(overrides.get(attributes::SYSTEM_MODE));
+    let (key, named): (&'static str, Vec<&'static str>) = match &words {
+        ModeWords::Every => return problems,
+        ModeWords::Fixed(word) => ("value", word.iter().copied().collect()),
+        ModeWords::Listed(listed) => ("map", listed.clone()),
+    };
+    for (word, fits, needs) in [
+        (attributes::MODE_HEAT, heating, "`heating-setpoint`"),
+        (attributes::MODE_COOL, cooling, "`cooling-setpoint`"),
+        (
+            attributes::MODE_AUTO,
+            auto,
+            "`dead-band`, the least distance the thermostat keeps between its two setpoints",
+        ),
+    ] {
+        if named.contains(&word) && !fits {
+            problems.push((
+                vec![attributes::SYSTEM_MODE, key],
+                format!("the mode `{word}` needs {needs}"),
+            ));
+        }
+    }
+    if auto && heating && cooling && !named.contains(&attributes::MODE_AUTO) {
+        problems.push((
+            vec![attributes::DEAD_BAND],
+            String::from(
+                "`dead-band` belongs to the mode `auto`, which `system-mode` does not list",
+            ),
+        ));
+    }
+    problems
 }
 
 /// Resolves the events table of a switch part. `convention` is the convention's status topic
@@ -1211,6 +1364,275 @@ value = 500
             Some("hm/status/blinds/left/position")
         );
         assert!(resolved.item(1, "position").is_none());
+    }
+
+    /// A thermostat of an mqtt-smarthome source in degrees, with the items the tests add.
+    fn thermostat(items: &str) -> Result<super::ResolvedDevice, Vec<MappingError>> {
+        resolve(&definition(
+            DeviceKind::Thermostat,
+            &format!(
+                "source = \"hm/valve\"\n[items]\nlocal-temperature = {{ factor = 100 }}\n{items}"
+            ),
+        ))
+    }
+
+    const HEATING: &str = "heating-setpoint = { factor = 100 }
+heating-setpoint-min = { value = 500 }
+heating-setpoint-max = { value = 3000 }
+";
+    const COOLING: &str = "cooling-setpoint = { factor = 100 }
+cooling-setpoint-min = { value = 1600 }
+cooling-setpoint-max = { value = 3200 }
+";
+
+    #[test]
+    fn a_thermostat_heats_and_cools_as_its_mapping_lists() {
+        use PartFeature::{
+            AutoMode, Cooling, Heating, RunningState, SystemModeCool, SystemModeHeat, SystemModeOff,
+        };
+        // Heating only: the setpoint, its limits, and the modes a heater has.
+        let heat = thermostat(HEATING).expect("resolves");
+        assert_eq!(
+            heat.spec.parts[0].features,
+            vec![Heating, SystemModeOff, SystemModeHeat]
+        );
+        assert_eq!(heat.spec.parts[0].kind, DeviceKind::Thermostat);
+        let names: Vec<&str> = heat.items.iter().map(|item| item.attribute.name).collect();
+        assert_eq!(
+            names,
+            [
+                "local-temperature",
+                "system-mode",
+                "heating-setpoint",
+                "heating-setpoint-min",
+                "heating-setpoint-max"
+            ]
+        );
+        // Everything the bridge requires of a heating thermostat waits for its value.
+        assert!(heat.items.iter().all(|item| item.required));
+        let setpoint = heat.item(0, "heating-setpoint").unwrap();
+        assert_eq!(
+            setpoint.status_topic.as_deref(),
+            Some("hm/status/valve/heating_setpoint")
+        );
+        assert_eq!(
+            setpoint.set_topic.as_deref(),
+            Some("hm/set/valve/heating_setpoint")
+        );
+        let ty = setpoint.attribute.value_type;
+        assert_eq!(
+            setpoint
+                .transform()
+                .inbound(ty, Some(serde_json::json!(21.5))),
+            Ok(Value::I16(2150))
+        );
+        assert_eq!(
+            setpoint.transform().outbound(ty, &Value::I16(1950)),
+            Some(serde_json::json!(19.5))
+        );
+        let min = heat.item(0, "heating-setpoint-min").unwrap();
+        assert_eq!(min.constant, Some(Value::I16(500)));
+        assert_eq!((&min.status_topic, &min.set_topic), (&None, &None));
+        let mode = heat.item(0, "system-mode").unwrap();
+        assert_eq!(
+            mode.status_topic.as_deref(),
+            Some("hm/status/valve/system_mode")
+        );
+        assert_eq!(
+            mode.transform()
+                .outbound(mode.attribute.value_type, &Value::U8(4)),
+            Some(serde_json::json!("heat"))
+        );
+
+        // Cooling only, heating and cooling, and the auto mode with its dead band.
+        let cool = thermostat(COOLING).expect("resolves");
+        assert_eq!(
+            cool.spec.parts[0].features,
+            vec![Cooling, SystemModeOff, SystemModeCool]
+        );
+        assert!(cool.item(0, "heating-setpoint").is_none());
+        let both = thermostat(&format!("{HEATING}{COOLING}")).expect("resolves");
+        assert_eq!(
+            both.spec.parts[0].features,
+            vec![
+                Heating,
+                Cooling,
+                SystemModeOff,
+                SystemModeHeat,
+                SystemModeCool
+            ]
+        );
+        let auto = thermostat(&format!(
+            "{HEATING}{COOLING}dead-band = {{ value = 20 }}\nrunning-state = {{}}\n"
+        ))
+        .expect("resolves");
+        assert_eq!(
+            auto.spec.parts[0].features,
+            vec![
+                RunningState,
+                Heating,
+                Cooling,
+                AutoMode,
+                SystemModeOff,
+                SystemModeHeat,
+                SystemModeCool
+            ]
+        );
+        assert_eq!(
+            auto.item(0, "dead-band").unwrap().constant,
+            Some(Value::I8(20))
+        );
+        assert!(auto.item(0, "dead-band").unwrap().required);
+        let running = auto.item(0, "running-state").unwrap();
+        assert!(running.required);
+        assert_eq!(
+            running.transform().inbound(
+                running.attribute.value_type,
+                Some(serde_json::json!("Heating"))
+            ),
+            Ok(Value::U8(1))
+        );
+        // The bridge takes every one of these specifications.
+        for resolved in [&heat, &cool, &both, &auto] {
+            let part = &resolved.spec.parts[0];
+            assert_eq!(part.kind.check_features(&part.features), Ok(()));
+        }
+    }
+
+    #[test]
+    fn the_modes_of_a_thermostat_are_the_words_its_mapping_lists() {
+        use PartFeature::{Cooling, Heating, SystemModeCool, SystemModeHeat, SystemModeOff};
+        let features = |items: &str| {
+            thermostat(items).expect("resolves").spec.parts[0]
+                .features
+                .clone()
+        };
+        // A valve that cannot be switched off: only what the map lists can be set.
+        assert_eq!(
+            features(&format!(
+                "{HEATING}system-mode = {{ path = \"/system_mode\", map = {{ heat = \"heat\" }} }}\n"
+            )),
+            vec![Heating, SystemModeHeat]
+        );
+        // The source's own words, in any case.
+        assert_eq!(
+            features(&format!(
+                "{HEATING}{COOLING}system-mode = {{ map = {{ STANDBY = \"Off\", KUEHLEN = \"COOL\" }} }}\n"
+            )),
+            vec![Heating, Cooling, SystemModeOff, SystemModeCool]
+        );
+        // A source without a mode: the thermostat always heats, and no mode can be set.
+        let fixed = thermostat(&format!("{HEATING}system-mode = {{ value = \"heat\" }}\n"))
+            .expect("resolves");
+        assert_eq!(fixed.spec.parts[0].features, vec![Heating]);
+        assert_eq!(
+            fixed.item(0, "system-mode").unwrap().constant,
+            Some(Value::U8(4))
+        );
+        // An empty map lists nothing: read as written, like no map at all.
+        assert_eq!(
+            features(&format!("{HEATING}system-mode = {{ path = \"/mode\" }}\n")),
+            vec![Heating, SystemModeOff, SystemModeHeat]
+        );
+    }
+
+    #[test]
+    fn a_thermostat_that_does_not_fit_is_an_error_at_its_key() {
+        // Each case: the items, the path below `items`, a part of the message.
+        let both = format!("{HEATING}{COOLING}");
+        let cases: [(String, &[&str], &str); 13] = [
+            (String::new(), &[], "a thermostat heats, cools or both"),
+            (
+                String::from("running-state = {}\n"),
+                &[],
+                "a thermostat heats, cools or both",
+            ),
+            (
+                String::from("heating-setpoint = {}\n"),
+                &[],
+                "the required attribute `heating-setpoint-min`",
+            ),
+            (
+                format!("{HEATING}cooling-setpoint-max = {{ value = 3000 }}\n"),
+                &["cooling-setpoint-max"],
+                "is a limit of `cooling-setpoint`, which the mapping does not list",
+            ),
+            (
+                format!("{HEATING}dead-band = {{ value = 20 }}\n"),
+                &["dead-band"],
+                "it needs `heating-setpoint` and `cooling-setpoint`",
+            ),
+            (
+                format!("{COOLING}system-mode = {{ map = {{ heat = \"heat\" }} }}\n"),
+                &["system-mode", "map"],
+                "the mode `heat` needs `heating-setpoint`",
+            ),
+            (
+                format!("{HEATING}system-mode = {{ map = {{ kalt = \"cool\" }} }}\n"),
+                &["system-mode", "map"],
+                "the mode `cool` needs `cooling-setpoint`",
+            ),
+            (
+                format!("{both}system-mode = {{ map = {{ auto = \"auto\" }} }}\n"),
+                &["system-mode", "map"],
+                "the mode `auto` needs `dead-band`",
+            ),
+            (
+                format!("{HEATING}system-mode = {{ value = \"cool\" }}\n"),
+                &["system-mode", "value"],
+                "the mode `cool` needs `cooling-setpoint`",
+            ),
+            (
+                format!(
+                    "{both}dead-band = {{ value = 20 }}\nsystem-mode = {{ map = {{ heat = \"heat\" }} }}\n"
+                ),
+                &["dead-band"],
+                "belongs to the mode `auto`, which `system-mode` does not list",
+            ),
+            (
+                format!("{HEATING}system-mode = {{ map = {{ boost = \"boost\" }} }}\n"),
+                &["system-mode", "map"],
+                "must be `off`, `auto`, `cool` or `heat`",
+            ),
+            (
+                format!("{HEATING}heating-setpoint-min = {{ value = 5.5 }}\n").replacen(
+                    "heating-setpoint-min = { value = 500 }\n",
+                    "",
+                    1,
+                ),
+                &["heating-setpoint-min", "value"],
+                "must be an integer from -27315 to 32767",
+            ),
+            (
+                format!("{both}dead-band = {{ value = 200 }}\n"),
+                &["dead-band", "value"],
+                "must be an integer from 0 to 127",
+            ),
+        ];
+        for (items, path, text) in cases {
+            let errors = thermostat(&items).unwrap_err();
+            let mut expected = vec![String::from("items")];
+            expected.extend(path.iter().map(|key| (*key).to_owned()));
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.path == expected && error.message.contains(text)),
+                "{items}\n{errors:#?}"
+            );
+        }
+        // One problem is reported once.
+        let errors = thermostat(&format!(
+            "{HEATING}cooling-setpoint-max = {{ value = 3000 }}\n"
+        ))
+        .unwrap_err();
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        // The items of a thermostat belong to a thermostat only.
+        let errors = resolve(&definition(
+            DeviceKind::TemperatureSensor,
+            "source = \"hm/sensor\"\n[items]\nheating-setpoint = {}",
+        ))
+        .unwrap_err();
+        assert!(messages(&errors)[0].contains("`heating-setpoint` is not an attribute of kind"));
     }
 
     #[test]

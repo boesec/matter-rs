@@ -12,6 +12,12 @@
 //! `moving` exist only when the mapping names them, and naming one switches the matching
 //! [feature](PartFeature) of the part on: a covering whose mapping has no `position` only
 //! opens, closes and stops.
+//!
+//! A thermostat goes one step further: it is nothing until its mapping names a setpoint.
+//! `heating-setpoint` and `cooling-setpoint` switch heating and cooling on, each brings its
+//! two limits (`-min`, `-max`) with it, which the mapping must then give, and `dead-band`
+//! switches the auto mode on. The words its `system-mode` can carry are the modes a
+//! controller may set (see [`crate::mapping`]).
 
 use matter_rs_bridge::{Attribute, DeviceKind, PartFeature};
 
@@ -36,6 +42,10 @@ pub struct MappableAttribute {
     pub by_default: bool,
     /// The feature of the part that mapping this attribute switches on.
     pub feature: Option<PartFeature>,
+    /// The feature the attribute belongs to: it exists only on a part where another item
+    /// switched that feature on (the limits of a thermostat's setpoint), and is required
+    /// there when the bridge says so.
+    pub needs: Option<PartFeature>,
 }
 
 impl MappableAttribute {
@@ -121,6 +131,64 @@ const COVERING_MOVEMENT: ValueType = ValueType::Choice(&[
     },
 ]);
 
+const THERMOSTAT: &[DeviceKind] = &[DeviceKind::Thermostat];
+
+/// A setpoint of a thermostat or one of its limits: hundredths of a degree Celsius.
+const SETPOINT: ValueType = integer(IntKind::I16, -27315, 32767, false);
+
+/// The name of the item that carries the system mode of a thermostat.
+pub const SYSTEM_MODE: &str = "system-mode";
+/// The name of the item that carries the dead band of a thermostat, and switches its auto
+/// mode on.
+pub const DEAD_BAND: &str = "dead-band";
+
+/// The word for the system mode in which a thermostat is off.
+pub const MODE_OFF: &str = "off";
+/// The word for the system mode in which a thermostat heats or cools as needed.
+pub const MODE_AUTO: &str = "auto";
+/// The word for the system mode in which a thermostat only cools.
+pub const MODE_COOL: &str = "cool";
+/// The word for the system mode in which a thermostat only heats.
+pub const MODE_HEAT: &str = "heat";
+
+/// The system mode of a thermostat, as the Thermostat cluster's `SystemMode` values. `off`
+/// is first: it is what a thermostat shows until its source has said its mode.
+const THERMOSTAT_MODE: ValueType = ValueType::Choice(&[
+    Choice {
+        name: MODE_OFF,
+        value: 0,
+    },
+    Choice {
+        name: MODE_AUTO,
+        value: 1,
+    },
+    Choice {
+        name: MODE_COOL,
+        value: 3,
+    },
+    Choice {
+        name: MODE_HEAT,
+        value: 4,
+    },
+]);
+
+/// What a thermostat does right now, as the Thermostat cluster's `ThermostatRunningState`:
+/// nothing, its heat stage on (bit 0) or its cool stage on (bit 1).
+const THERMOSTAT_RUNNING_STATE: ValueType = ValueType::Choice(&[
+    Choice {
+        name: "idle",
+        value: 0b00,
+    },
+    Choice {
+        name: "heating",
+        value: 0b01,
+    },
+    Choice {
+        name: "cooling",
+        value: 0b10,
+    },
+]);
+
 /// Mireds as the Color Control cluster bounds them.
 const MIREDS: ValueType = integer(IntKind::U16, 0, 0xFEFF, false);
 
@@ -134,6 +202,7 @@ pub const ALL: &[MappableAttribute] = &[
         kinds: LIGHTS,
         by_default: true,
         feature: None,
+        needs: None,
     },
     MappableAttribute {
         name: "level",
@@ -143,6 +212,7 @@ pub const ALL: &[MappableAttribute] = &[
         kinds: DIMMABLE,
         by_default: true,
         feature: None,
+        needs: None,
     },
     MappableAttribute {
         name: "color-temperature",
@@ -152,6 +222,7 @@ pub const ALL: &[MappableAttribute] = &[
         kinds: COLOR_TEMPERATURE,
         by_default: true,
         feature: None,
+        needs: None,
     },
     MappableAttribute {
         name: "color-temperature-min",
@@ -161,6 +232,7 @@ pub const ALL: &[MappableAttribute] = &[
         kinds: COLOR_TEMPERATURE,
         by_default: false,
         feature: None,
+        needs: None,
     },
     MappableAttribute {
         name: "color-temperature-max",
@@ -170,6 +242,7 @@ pub const ALL: &[MappableAttribute] = &[
         kinds: COLOR_TEMPERATURE,
         by_default: false,
         feature: None,
+        needs: None,
     },
     MappableAttribute {
         name: "hue",
@@ -179,6 +252,7 @@ pub const ALL: &[MappableAttribute] = &[
         kinds: COLOR,
         by_default: true,
         feature: None,
+        needs: None,
     },
     MappableAttribute {
         name: "saturation",
@@ -188,6 +262,7 @@ pub const ALL: &[MappableAttribute] = &[
         kinds: COLOR,
         by_default: true,
         feature: None,
+        needs: None,
     },
     MappableAttribute {
         name: "color-x",
@@ -197,6 +272,7 @@ pub const ALL: &[MappableAttribute] = &[
         kinds: COLOR,
         by_default: true,
         feature: None,
+        needs: None,
     },
     MappableAttribute {
         name: "color-y",
@@ -206,6 +282,7 @@ pub const ALL: &[MappableAttribute] = &[
         kinds: COLOR,
         by_default: true,
         feature: None,
+        needs: None,
     },
     MappableAttribute {
         name: "state",
@@ -215,6 +292,7 @@ pub const ALL: &[MappableAttribute] = &[
         kinds: &[DeviceKind::ContactSensor],
         by_default: true,
         feature: None,
+        needs: None,
     },
     MappableAttribute {
         name: "temperature",
@@ -224,6 +302,7 @@ pub const ALL: &[MappableAttribute] = &[
         kinds: &[DeviceKind::TemperatureSensor],
         by_default: true,
         feature: None,
+        needs: None,
     },
     MappableAttribute {
         name: "humidity",
@@ -233,6 +312,7 @@ pub const ALL: &[MappableAttribute] = &[
         kinds: &[DeviceKind::HumiditySensor],
         by_default: true,
         feature: None,
+        needs: None,
     },
     MappableAttribute {
         name: "pressure",
@@ -242,6 +322,7 @@ pub const ALL: &[MappableAttribute] = &[
         kinds: &[DeviceKind::PressureSensor],
         by_default: true,
         feature: None,
+        needs: None,
     },
     MappableAttribute {
         name: "illuminance",
@@ -251,6 +332,7 @@ pub const ALL: &[MappableAttribute] = &[
         kinds: &[DeviceKind::LightSensor],
         by_default: true,
         feature: None,
+        needs: None,
     },
     MappableAttribute {
         name: "occupancy",
@@ -260,6 +342,7 @@ pub const ALL: &[MappableAttribute] = &[
         kinds: &[DeviceKind::OccupancySensor],
         by_default: true,
         feature: None,
+        needs: None,
     },
     MappableAttribute {
         name: "command",
@@ -269,6 +352,7 @@ pub const ALL: &[MappableAttribute] = &[
         kinds: COVERING,
         by_default: true,
         feature: None,
+        needs: None,
     },
     // Before the positions: a source that publishes one object with its movement and its
     // position has the movement read first, so that a position on the way is not taken for
@@ -281,6 +365,7 @@ pub const ALL: &[MappableAttribute] = &[
         kinds: COVERING,
         by_default: false,
         feature: Some(PartFeature::MovementReports),
+        needs: None,
     },
     MappableAttribute {
         name: "position",
@@ -290,6 +375,7 @@ pub const ALL: &[MappableAttribute] = &[
         kinds: COVERING,
         by_default: false,
         feature: Some(PartFeature::LiftPosition),
+        needs: None,
     },
     MappableAttribute {
         name: "tilt",
@@ -299,6 +385,107 @@ pub const ALL: &[MappableAttribute] = &[
         kinds: COVERING,
         by_default: false,
         feature: Some(PartFeature::TiltPosition),
+        needs: None,
+    },
+    MappableAttribute {
+        name: "local-temperature",
+        item: "local_temperature",
+        attribute: Some(Attribute::LocalTemperature),
+        value_type: integer(IntKind::I16, -27315, 32767, true),
+        kinds: THERMOSTAT,
+        by_default: true,
+        feature: None,
+        needs: None,
+    },
+    MappableAttribute {
+        name: SYSTEM_MODE,
+        item: "system_mode",
+        attribute: Some(Attribute::SystemMode),
+        value_type: THERMOSTAT_MODE,
+        kinds: THERMOSTAT,
+        by_default: true,
+        feature: None,
+        needs: None,
+    },
+    MappableAttribute {
+        name: "running-state",
+        item: "running_state",
+        attribute: Some(Attribute::ThermostatRunningState),
+        value_type: THERMOSTAT_RUNNING_STATE,
+        kinds: THERMOSTAT,
+        by_default: false,
+        feature: Some(PartFeature::RunningState),
+        needs: None,
+    },
+    MappableAttribute {
+        name: "heating-setpoint",
+        item: "heating_setpoint",
+        attribute: Some(Attribute::OccupiedHeatingSetpoint),
+        value_type: SETPOINT,
+        kinds: THERMOSTAT,
+        by_default: false,
+        feature: Some(PartFeature::Heating),
+        needs: None,
+    },
+    MappableAttribute {
+        name: "heating-setpoint-min",
+        item: "heating_setpoint_min",
+        attribute: Some(Attribute::AbsMinHeatSetpointLimit),
+        value_type: SETPOINT,
+        kinds: THERMOSTAT,
+        by_default: false,
+        feature: None,
+        needs: Some(PartFeature::Heating),
+    },
+    MappableAttribute {
+        name: "heating-setpoint-max",
+        item: "heating_setpoint_max",
+        attribute: Some(Attribute::AbsMaxHeatSetpointLimit),
+        value_type: SETPOINT,
+        kinds: THERMOSTAT,
+        by_default: false,
+        feature: None,
+        needs: Some(PartFeature::Heating),
+    },
+    MappableAttribute {
+        name: "cooling-setpoint",
+        item: "cooling_setpoint",
+        attribute: Some(Attribute::OccupiedCoolingSetpoint),
+        value_type: SETPOINT,
+        kinds: THERMOSTAT,
+        by_default: false,
+        feature: Some(PartFeature::Cooling),
+        needs: None,
+    },
+    MappableAttribute {
+        name: "cooling-setpoint-min",
+        item: "cooling_setpoint_min",
+        attribute: Some(Attribute::AbsMinCoolSetpointLimit),
+        value_type: SETPOINT,
+        kinds: THERMOSTAT,
+        by_default: false,
+        feature: None,
+        needs: Some(PartFeature::Cooling),
+    },
+    MappableAttribute {
+        name: "cooling-setpoint-max",
+        item: "cooling_setpoint_max",
+        attribute: Some(Attribute::AbsMaxCoolSetpointLimit),
+        value_type: SETPOINT,
+        kinds: THERMOSTAT,
+        by_default: false,
+        feature: None,
+        needs: Some(PartFeature::Cooling),
+    },
+    MappableAttribute {
+        name: DEAD_BAND,
+        item: "dead_band",
+        attribute: Some(Attribute::MinSetpointDeadBand),
+        value_type: integer(IntKind::I8, 0, 127, false),
+        kinds: THERMOSTAT,
+        by_default: false,
+        feature: Some(PartFeature::AutoMode),
+        needs: None,
     },
 ];
 
@@ -373,7 +560,12 @@ mod tests {
                 continue;
             }
             let mappable: Vec<Attribute> = of_kind(kind).filter_map(|a| a.attribute).collect();
-            for required in kind.required_attributes() {
+            // Whatever the features of a part, what the bridge requires can be mapped.
+            let features: Vec<PartFeature> = PartFeature::ALL
+                .into_iter()
+                .filter(|feature| kind.has_feature(*feature))
+                .collect();
+            for required in kind.required_attributes_with(&features) {
                 assert!(
                     mappable.contains(&required),
                     "{kind:?} requires {required:?}, which the table does not map"
@@ -450,12 +642,149 @@ mod tests {
             words,
             [("stopped", 0), ("opening", 0b0101), ("closing", 0b1010)]
         );
-        // No other kind has a feature to switch on.
-        assert!(
-            ALL.iter()
-                .filter(|a| a.feature.is_some())
-                .all(|a| a.kinds == [DeviceKind::WindowCovering])
+        // A feature is switched on for the kind that has it, and by one item only.
+        for (index, attribute) in ALL.iter().enumerate() {
+            for feature in attribute.feature.iter().chain(&attribute.needs) {
+                assert!(
+                    attribute.kinds.iter().all(|k| k.has_feature(*feature)),
+                    "{}",
+                    attribute.name
+                );
+            }
+            if let Some(feature) = attribute.feature {
+                assert!(
+                    !ALL[..index].iter().any(|a| a.feature == Some(feature)),
+                    "{}",
+                    attribute.name
+                );
+            }
+            // What an item belongs to is switched on by another item of the same kinds.
+            if let Some(feature) = attribute.needs {
+                assert!(
+                    ALL.iter()
+                        .any(|a| a.feature == Some(feature) && a.kinds == attribute.kinds),
+                    "{}",
+                    attribute.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_thermostat_is_what_its_mapping_names() {
+        let names: Vec<&str> = of_kind(DeviceKind::Thermostat).map(|a| a.name).collect();
+        assert_eq!(
+            names,
+            [
+                "local-temperature",
+                "system-mode",
+                "running-state",
+                "heating-setpoint",
+                "heating-setpoint-min",
+                "heating-setpoint-max",
+                "cooling-setpoint",
+                "cooling-setpoint-min",
+                "cooling-setpoint-max",
+                "dead-band",
+            ]
         );
+        // The temperature and the mode are always there; everything else is named.
+        for attribute in of_kind(DeviceKind::Thermostat) {
+            assert_eq!(
+                attribute.by_default,
+                ["local-temperature", "system-mode"].contains(&attribute.name),
+                "{}",
+                attribute.name
+            );
+            assert!(!attribute.is_command());
+        }
+        for (name, attribute, feature, needs) in [
+            (
+                "heating-setpoint",
+                Attribute::OccupiedHeatingSetpoint,
+                Some(PartFeature::Heating),
+                None,
+            ),
+            (
+                "heating-setpoint-min",
+                Attribute::AbsMinHeatSetpointLimit,
+                None,
+                Some(PartFeature::Heating),
+            ),
+            (
+                "heating-setpoint-max",
+                Attribute::AbsMaxHeatSetpointLimit,
+                None,
+                Some(PartFeature::Heating),
+            ),
+            (
+                "cooling-setpoint",
+                Attribute::OccupiedCoolingSetpoint,
+                Some(PartFeature::Cooling),
+                None,
+            ),
+            (
+                "cooling-setpoint-min",
+                Attribute::AbsMinCoolSetpointLimit,
+                None,
+                Some(PartFeature::Cooling),
+            ),
+            (
+                "cooling-setpoint-max",
+                Attribute::AbsMaxCoolSetpointLimit,
+                None,
+                Some(PartFeature::Cooling),
+            ),
+            (
+                "dead-band",
+                Attribute::MinSetpointDeadBand,
+                Some(PartFeature::AutoMode),
+                None,
+            ),
+            (
+                "running-state",
+                Attribute::ThermostatRunningState,
+                Some(PartFeature::RunningState),
+                None,
+            ),
+        ] {
+            let mappable = by_name(name).unwrap();
+            assert_eq!(mappable.attribute, Some(attribute), "{name}");
+            assert_eq!(mappable.feature, feature, "{name}");
+            assert_eq!(mappable.needs, needs, "{name}");
+        }
+        // Temperatures are hundredths of a degree; only the measured one may be unknown.
+        assert_eq!(
+            placeholder(by_name("local-temperature").unwrap()),
+            Value::Null
+        );
+        for name in ["heating-setpoint", "cooling-setpoint-max"] {
+            let ty = by_name(name).unwrap().value_type;
+            assert_eq!(ty.range(), Some((-27315, 32767)), "{name}");
+            assert!(!ty.is_nullable());
+        }
+        // The dead band is tenths of a degree in the cluster's signed byte.
+        let dead_band = by_name("dead-band").unwrap();
+        assert_eq!(dead_band.value_type.range(), Some((0, 127)));
+        assert_eq!(dead_band.value_type.integer(25.0), Value::I8(25));
+        assert_eq!(dead_band.value_type.integer(300.0), Value::I8(127));
+
+        // The words are the cluster's values.
+        let mode = by_name("system-mode").unwrap();
+        assert_eq!(
+            mode.value_type.to_string(),
+            "one of `off`, `auto`, `cool` or `heat`"
+        );
+        for (value, word) in [(0, "off"), (1, "auto"), (3, "cool"), (4, "heat")] {
+            assert_eq!(mode.value_type.word_of(&Value::U8(value)), Some(word));
+        }
+        assert_eq!(mode.value_type.word_of(&Value::U8(2)), None);
+        assert_eq!(placeholder(mode), Value::U8(0));
+        let running = by_name("running-state").unwrap();
+        for (value, word) in [(0, "idle"), (1, "heating"), (2, "cooling")] {
+            assert_eq!(running.value_type.word_of(&Value::U8(value)), Some(word));
+        }
+        assert_eq!(placeholder(running), Value::U8(0));
     }
 
     #[test]

@@ -18,7 +18,7 @@
 //! fit the attribute's type is a configuration error, reported by [`Transform::validate`].
 //!
 //! Some values are one of a few words: what a window covering is told to do (`open`, `close`,
-//! `stop`), or whether it moves. Such a [choice](ValueType::Choice) takes `path` and `map` only;
+//! `stop`), whether it moves, or the mode of a thermostat. Such a [choice](ValueType::Choice) takes `path` and `map` only;
 //! the `map` names the source's own words (`{ OPEN = "open" }`), and without one the words are
 //! read and published as they are.
 
@@ -32,6 +32,8 @@ use crate::payload;
 /// The integer width of an attribute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IntKind {
+    /// A signed 8-bit attribute.
+    I8,
     /// An unsigned 8-bit attribute.
     U8,
     /// An unsigned 16-bit attribute.
@@ -106,6 +108,18 @@ impl ValueType {
     /// The attribute value of a choice's word in a JSON value; `None` for other types, for a
     /// value that is no text and for a word the choice does not have.
     fn choose(self, json: &Json) -> Option<Value> {
+        self.choice_in(json).map(|choice| Value::U8(choice.value))
+    }
+
+    /// The word of a choice that a JSON value names, in whatever case it is written: what a
+    /// `map` entry or a fixed `value` of the configuration stands for. `None` for other
+    /// types, for a value that is no text and for a word the choice does not have.
+    #[must_use]
+    pub fn word_in(self, json: &Json) -> Option<&'static str> {
+        self.choice_in(json).map(|choice| choice.name)
+    }
+
+    fn choice_in(self, json: &Json) -> Option<&'static Choice> {
         let Self::Choice(choices) = self else {
             return None;
         };
@@ -113,7 +127,6 @@ impl ValueType {
         choices
             .iter()
             .find(|choice| choice.name.eq_ignore_ascii_case(text.trim()))
-            .map(|choice| Value::U8(choice.value))
     }
 
     /// The words of a choice as a list for messages: `` `open`, `close` or `stop` ``.
@@ -153,6 +166,7 @@ impl ValueType {
         #[allow(clippy::cast_possible_truncation)]
         let n = rounded as i64;
         match kind {
+            IntKind::I8 => Value::I8(i8::try_from(n).unwrap_or(i8::MAX)),
             IntKind::U8 => Value::U8(u8::try_from(n).unwrap_or(u8::MAX)),
             IntKind::U16 => Value::U16(u16::try_from(n).unwrap_or(u16::MAX)),
             IntKind::I16 => Value::I16(i16::try_from(n).unwrap_or(i16::MAX)),

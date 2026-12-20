@@ -1445,6 +1445,20 @@ impl Runner {
             DeviceCommand::SetTiltPosition { percent100ths } => {
                 self.set_item(device, part, "tilt", Value::U16(percent100ths));
             }
+            DeviceCommand::SetHeatingSetpoint { temperature } => {
+                self.set_item(device, part, "heating-setpoint", Value::I16(temperature));
+            }
+            DeviceCommand::SetCoolingSetpoint { temperature } => {
+                self.set_item(device, part, "cooling-setpoint", Value::I16(temperature));
+            }
+            DeviceCommand::SetSystemMode { mode } => {
+                self.set_item(
+                    device,
+                    part,
+                    attributes::SYSTEM_MODE,
+                    Value::U8(mode.value()),
+                );
+            }
             DeviceCommand::Rename(label) => {
                 let state = &self.devices[device];
                 match state.resolved.rename_topic.clone() {
