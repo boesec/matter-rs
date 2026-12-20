@@ -10,6 +10,11 @@
 //! A `generic-switch` part has no attributes to map: its presses are events. It names an
 //! `events` table instead, the topic of the source's action value and what each value means
 //! (see [`crate::events`]).
+//!
+//! A `window-covering` part is told to open, close and stop through its `command` item, which
+//! is always there and has a `set` topic only. Its `position`, `tilt` and `moving` items exist
+//! only when `items` names them, and what is named decides what the covering can do: without a
+//! `position` it only opens, closes and stops (see [`crate::attributes`]).
 
 use core::fmt;
 use std::collections::BTreeMap;
@@ -60,7 +65,9 @@ pub struct Mapping {
     pub online: Option<String>,
     /// Deviations per attribute, by the attribute's name (`on-off`, `level`, `temperature`, ...,
     /// and `name` for the device label). For a composed device only `name` may appear here;
-    /// its parts map their attributes in `parts`.
+    /// its parts map their attributes in `parts`. A `window-covering` has `position`, `tilt`
+    /// and `moving` only when they are named here (an empty table `{}` takes the convention's
+    /// topics), and can do what is named.
     #[serde(default)]
     pub items: BTreeMap<String, ItemMapping>,
     /// For a single `generic-switch` device: where the source publishes the button's action
@@ -278,7 +285,8 @@ pub struct ResolvedItem {
     pub part: PartIndex,
     /// The attribute.
     pub attribute: &'static MappableAttribute,
-    /// The topic the value is read from; `None` for a fixed value.
+    /// The topic the value is read from; `None` for a fixed value and for an item that only
+    /// carries commands.
     pub status_topic: Option<Arc<str>>,
     /// The topic a `set` is published to; `None` for a fixed value.
     pub set_topic: Option<Arc<str>>,
@@ -542,16 +550,19 @@ pub fn resolve(definition: &DeviceDefinition) -> Result<ResolvedDevice, Vec<Mapp
         for attribute in attributes::of_kind(part.kind) {
             let item = overrides.get(attribute.name);
             let item_path = |key: Option<&str>| path(attribute.name, key);
-            let is_required = required.contains(&attribute.attribute);
+            let is_required = attribute
+                .attribute
+                .is_some_and(|bridge_attribute| required.contains(&bridge_attribute));
+            // An item that only carries commands has nothing to read.
+            let reads = !attribute.is_command();
             let Some(item) = item else {
                 if attribute.by_default {
                     items.push(ResolvedItem {
                         part: part_index,
                         attribute,
-                        status_topic: Some(Arc::from(format!(
-                            "{status_prefix}/{item_prefix}{}",
-                            attribute.item
-                        ))),
+                        status_topic: reads.then(|| {
+                            Arc::from(format!("{status_prefix}/{item_prefix}{}", attribute.item))
+                        }),
                         set_topic: Some(Arc::from(format!(
                             "{set_prefix}/{item_prefix}{}",
                             attribute.item
@@ -583,6 +594,26 @@ pub fn resolve(definition: &DeviceDefinition) -> Result<ResolvedDevice, Vec<Mapp
                     path: item_path(Some("item")),
                     message: format!("the item name {reason}"),
                 });
+            }
+            if !reads {
+                for (key, present) in [
+                    ("status", item.status.is_some()),
+                    ("value", item.value.is_some()),
+                ] {
+                    if present {
+                        errors.push(MappingError {
+                            path: item_path(Some(key)),
+                            message: format!(
+                                "`{}` carries what the device is told to do ({}); it has no \
+                                 value to read and takes only `item` or `set`, `path` and `map`",
+                                attribute.name, attribute.value_type
+                            ),
+                        });
+                    }
+                }
+                if item.value.is_some() {
+                    continue;
+                }
             }
             for (key, topic) in [("status", &item.status), ("set", &item.set)] {
                 if let Some(topic) = topic
@@ -638,7 +669,7 @@ pub fn resolve(definition: &DeviceDefinition) -> Result<ResolvedDevice, Vec<Mapp
             items.push(ResolvedItem {
                 part: part_index,
                 attribute,
-                status_topic: Some(match &item.status {
+                status_topic: reads.then(|| match &item.status {
                     Some(topic) => Arc::from(topic.as_str()),
                     None => Arc::from(format!("{status_prefix}/{item_prefix}{item_name}")),
                 }),
@@ -697,8 +728,15 @@ pub fn resolve(definition: &DeviceDefinition) -> Result<ResolvedDevice, Vec<Mapp
         parts: definition
             .parts
             .iter()
-            .map(|part| {
-                let spec = PartSpec::new(part.kind);
+            .enumerate()
+            .map(|(index, part)| {
+                // What the mapping names for the part is what the part can do.
+                let mut spec = PartSpec::new(part.kind);
+                spec.features = items
+                    .iter()
+                    .filter(|item| usize::from(item.part) == index)
+                    .filter_map(|item| item.attribute.feature)
+                    .collect();
                 match &part.label {
                     Some(label) => spec.with_label(label.clone()),
                     None => spec,
@@ -822,7 +860,7 @@ fn check_topic(topic: &str) -> Result<(), &'static str> {
 
 #[cfg(test)]
 mod tests {
-    use matter_rs_bridge::{DeviceKey, DeviceKind};
+    use matter_rs_bridge::{DeviceKey, DeviceKind, PartFeature};
     use matter_rs_engine::Value;
 
     use std::sync::Arc;
@@ -962,6 +1000,217 @@ value = 500
         assert_eq!(min.status_topic, None);
         assert!(min.required);
         assert_eq!(resolved.items.len(), 5);
+    }
+
+    #[test]
+    fn a_covering_without_items_only_takes_commands() {
+        let resolved = resolve(&definition(
+            DeviceKind::WindowCovering,
+            "source = \"hm/blind\"",
+        ))
+        .expect("resolves");
+        assert_eq!(resolved.items.len(), 1);
+        let command = resolved.item(0, "command").unwrap();
+        // Nothing to read, only to tell.
+        assert_eq!(command.status_topic, None);
+        assert_eq!(command.set_topic.as_deref(), Some("hm/set/blind/command"));
+        assert_eq!(command.constant, None);
+        assert!(!command.required);
+        assert_eq!(command.transform(), &Transform::default());
+        assert!(resolved.spec.parts[0].features.is_empty());
+        assert_eq!(resolved.spec.parts[0].kind, DeviceKind::WindowCovering);
+    }
+
+    #[test]
+    fn what_a_covering_maps_is_what_it_can_do() {
+        let resolved = resolve(&definition(
+            DeviceKind::WindowCovering,
+            r#"
+            source = "hm/blind"
+            [items]
+            position = { scale = [0, 100], invert = true }
+            "#,
+        ))
+        .expect("resolves");
+        assert_eq!(
+            resolved.spec.parts[0].features,
+            vec![PartFeature::LiftPosition]
+        );
+        let position = resolved.item(0, "position").unwrap();
+        assert_eq!(
+            position.status_topic.as_deref(),
+            Some("hm/status/blind/position")
+        );
+        assert_eq!(position.set_topic.as_deref(), Some("hm/set/blind/position"));
+        assert!(!position.required);
+        let ty = position.attribute.value_type;
+        // The source counts 100 as open; Matter counts 0 as open, in hundredths.
+        assert_eq!(
+            position
+                .transform()
+                .inbound(ty, Some(serde_json::json!(100))),
+            Ok(Value::U16(0))
+        );
+        assert_eq!(
+            position
+                .transform()
+                .inbound(ty, Some(serde_json::json!(25))),
+            Ok(Value::U16(7500))
+        );
+        assert_eq!(
+            position.transform().outbound(ty, &Value::U16(10000)),
+            Some(serde_json::json!(0))
+        );
+        assert!(resolved.item(0, "tilt").is_none());
+        assert!(resolved.item(0, "moving").is_none());
+
+        // An empty table takes the convention's topics and the Matter values as they are.
+        let all = resolve(&definition(
+            DeviceKind::WindowCovering,
+            r#"
+            source = "hm/blind"
+            [items]
+            position = {}
+            tilt = {}
+            moving = { map = { UP = "opening", DOWN = "closing", STOP = "stopped" } }
+            command = { item = "move", map = { up = "open", down = "close", halt = "stop" } }
+            "#,
+        ))
+        .expect("resolves");
+        assert_eq!(
+            all.spec.parts[0].features,
+            vec![
+                PartFeature::MovementReports,
+                PartFeature::LiftPosition,
+                PartFeature::TiltPosition
+            ]
+        );
+        assert_eq!(
+            all.item(0, "tilt").unwrap().status_topic.as_deref(),
+            Some("hm/status/blind/tilt")
+        );
+        let moving = all.item(0, "moving").unwrap();
+        assert_eq!(
+            moving
+                .transform()
+                .inbound(moving.attribute.value_type, Some(serde_json::json!("down"))),
+            Ok(Value::U8(0b1010))
+        );
+        let command = all.item(0, "command").unwrap();
+        assert_eq!(command.status_topic, None);
+        assert_eq!(command.set_topic.as_deref(), Some("hm/set/blind/move"));
+        assert_eq!(
+            command
+                .transform()
+                .outbound(command.attribute.value_type, &Value::U8(2)),
+            Some(serde_json::json!("halt"))
+        );
+    }
+
+    #[test]
+    fn a_covering_command_has_no_value_to_read() {
+        for (item, key) in [
+            (r#"{ status = "hm/blind/state" }"#, "status"),
+            (r#"{ value = "open" }"#, "value"),
+        ] {
+            let errors = resolve(&definition(
+                DeviceKind::WindowCovering,
+                &format!("source = \"hm/blind\"\n[items]\ncommand = {item}"),
+            ))
+            .unwrap_err();
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert_eq!(errors[0].path, ["items", "command", key]);
+            assert!(
+                errors[0].message.contains("`open`, `close` or `stop`"),
+                "{}",
+                errors[0].message
+            );
+        }
+        // Words the item does not have, and arithmetic on words.
+        for (item, key, text) in [
+            (r#"{ map = { UP = "up" } }"#, "map", "`UP`"),
+            ("{ scale = [0, 100] }", "scale", "numeric"),
+            ("{ invert = true }", "invert", "boolean"),
+        ] {
+            let errors = resolve(&definition(
+                DeviceKind::WindowCovering,
+                &format!("source = \"hm/blind\"\n[items]\ncommand = {item}"),
+            ))
+            .unwrap_err();
+            assert_eq!(errors[0].path, ["items", "command", key], "{errors:?}");
+            assert!(errors[0].message.contains(text), "{}", errors[0].message);
+        }
+        // The items of a covering belong to a covering only.
+        let errors = resolve(&definition(
+            DeviceKind::OnOffLight,
+            "source = \"hm/lamp\"\n[items]\nposition = {}",
+        ))
+        .unwrap_err();
+        assert!(messages(&errors)[0].contains("`position` is not an attribute of kind"));
+        let errors = resolve(&definition(
+            DeviceKind::WindowCovering,
+            "source = \"hm/blind\"\n[items]\nposition = { invert = true }",
+        ))
+        .unwrap_err();
+        // The direction of a position is reversed with its scale.
+        assert_eq!(errors[0].path[..2], ["items", "position"]);
+        assert!(errors[0].message.contains("`invert`"));
+    }
+
+    #[test]
+    fn coverings_of_a_composed_device_have_their_own_features() {
+        let resolved = resolve(&DeviceDefinition {
+            key: DeviceKey::new("blinds").unwrap(),
+            name: String::from("Blinds"),
+            parts: vec![
+                PartDefinition {
+                    kind: DeviceKind::WindowCovering,
+                    label: Some(String::from("Left")),
+                },
+                PartDefinition {
+                    kind: DeviceKind::WindowCovering,
+                    label: None,
+                },
+                PartDefinition {
+                    kind: DeviceKind::OnOffLight,
+                    label: None,
+                },
+            ],
+            mapping: parsed(
+                r#"
+                source = "hm/blinds"
+                [[parts]]
+                prefix = "left"
+                items = { position = {}, tilt = {} }
+                [[parts]]
+                [[parts]]
+                "#,
+            ),
+        })
+        .expect("resolves");
+        assert_eq!(
+            resolved.spec.parts[0].features,
+            vec![PartFeature::LiftPosition, PartFeature::TiltPosition]
+        );
+        assert!(resolved.spec.parts[1].features.is_empty());
+        assert!(resolved.spec.parts[2].features.is_empty());
+        assert_eq!(
+            resolved.item(0, "command").unwrap().set_topic.as_deref(),
+            Some("hm/set/blinds/left/command")
+        );
+        assert_eq!(
+            resolved.item(1, "command").unwrap().set_topic.as_deref(),
+            Some("hm/set/blinds/1/command")
+        );
+        assert_eq!(
+            resolved
+                .item(0, "position")
+                .unwrap()
+                .status_topic
+                .as_deref(),
+            Some("hm/status/blinds/left/position")
+        );
+        assert!(resolved.item(1, "position").is_none());
     }
 
     #[test]

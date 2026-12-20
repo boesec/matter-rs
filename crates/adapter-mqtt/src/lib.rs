@@ -71,4 +71,4 @@ pub use mapping::{
     AvailabilityMapping, DeviceDefinition, EventsMapping, ItemMapping, Mapping, MappingError,
     PartDefinition, PartMapping,
 };
-pub use transform::{Rejected, Transform, ValueType};
+pub use transform::{Choice, Rejected, Transform, ValueType};
