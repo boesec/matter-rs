@@ -1,0 +1,714 @@
+[
+  {
+    "ieee_address": "0x0000000000000c00",
+    "type": "Coordinator",
+    "network_address": 0,
+    "supported": true,
+    "friendly_name": "Coordinator",
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false
+  },
+  {
+    "ieee_address": "0x0000000000000c01",
+    "type": "EndDevice",
+    "network_address": 5001,
+    "supported": true,
+    "friendly_name": "Bathroom valve",
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "manufacturer": "Thermix",
+    "model_id": "TX-V5-Z",
+    "power_source": "Battery",
+    "definition": {
+      "model": "TX-V5",
+      "vendor": "Thermix",
+      "description": "Radiator valve",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "climate",
+          "features": [
+            {
+              "type": "numeric",
+              "name": "current_heating_setpoint",
+              "label": "Current heating setpoint",
+              "property": "current_heating_setpoint",
+              "access": 7,
+              "unit": "°C",
+              "value_min": 5,
+              "value_max": 35,
+              "value_step": 0.5
+            },
+            {
+              "type": "numeric",
+              "name": "local_temperature",
+              "label": "Local temperature",
+              "property": "local_temperature",
+              "access": 5,
+              "unit": "°C"
+            },
+            {
+              "type": "enum",
+              "name": "system_mode",
+              "label": "System mode",
+              "property": "system_mode",
+              "access": 7,
+              "values": [
+                "heat",
+                "off"
+              ]
+            },
+            {
+              "type": "enum",
+              "name": "running_state",
+              "label": "Running state",
+              "property": "running_state",
+              "access": 1,
+              "values": [
+                "idle",
+                "heat"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "numeric",
+          "name": "battery",
+          "label": "Battery",
+          "property": "battery",
+          "access": 1,
+          "unit": "%",
+          "value_min": 0,
+          "value_max": 100,
+          "category": "diagnostic"
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000c02",
+    "type": "Router",
+    "network_address": 5002,
+    "supported": true,
+    "friendly_name": "Living room climate",
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "manufacturer": "Climaro",
+    "model_id": "CR-2-Z",
+    "power_source": "Mains (single phase)",
+    "definition": {
+      "model": "CR-2",
+      "vendor": "Climaro",
+      "description": "Room thermostat for heating and cooling",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "climate",
+          "features": [
+            {
+              "type": "numeric",
+              "name": "occupied_heating_setpoint",
+              "label": "Occupied heating setpoint",
+              "property": "occupied_heating_setpoint",
+              "access": 7,
+              "unit": "°C",
+              "value_min": 7,
+              "value_max": 30,
+              "value_step": 0.5
+            },
+            {
+              "type": "numeric",
+              "name": "occupied_cooling_setpoint",
+              "label": "Occupied cooling setpoint",
+              "property": "occupied_cooling_setpoint",
+              "access": 7,
+              "unit": "°C",
+              "value_min": 16,
+              "value_max": 32,
+              "value_step": 0.5
+            },
+            {
+              "type": "numeric",
+              "name": "local_temperature",
+              "label": "Local temperature",
+              "property": "local_temperature",
+              "access": 5,
+              "unit": "°C"
+            },
+            {
+              "type": "enum",
+              "name": "system_mode",
+              "label": "System mode",
+              "property": "system_mode",
+              "access": 7,
+              "values": [
+                "off",
+                "heat",
+                "cool"
+              ]
+            },
+            {
+              "type": "enum",
+              "name": "running_state",
+              "label": "Running state",
+              "property": "running_state",
+              "access": 1,
+              "values": [
+                "idle",
+                "heat",
+                "cool"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000c03",
+    "type": "Router",
+    "network_address": 5003,
+    "supported": true,
+    "friendly_name": "Office climate",
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "manufacturer": "Climaro",
+    "model_id": "CR-4-Z",
+    "power_source": "Mains (single phase)",
+    "definition": {
+      "model": "CR-4",
+      "vendor": "Climaro",
+      "description": "Room thermostat with an auto mode",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "climate",
+          "features": [
+            {
+              "type": "numeric",
+              "name": "occupied_heating_setpoint",
+              "label": "Occupied heating setpoint",
+              "property": "occupied_heating_setpoint",
+              "access": 7,
+              "unit": "°C",
+              "value_min": 7,
+              "value_max": 30,
+              "value_step": 0.5
+            },
+            {
+              "type": "numeric",
+              "name": "occupied_cooling_setpoint",
+              "label": "Occupied cooling setpoint",
+              "property": "occupied_cooling_setpoint",
+              "access": 7,
+              "unit": "°C",
+              "value_min": 16,
+              "value_max": 32,
+              "value_step": 0.5
+            },
+            {
+              "type": "numeric",
+              "name": "local_temperature",
+              "label": "Local temperature",
+              "property": "local_temperature",
+              "access": 5,
+              "unit": "°C"
+            },
+            {
+              "type": "enum",
+              "name": "system_mode",
+              "label": "System mode",
+              "property": "system_mode",
+              "access": 7,
+              "values": [
+                "off",
+                "auto",
+                "heat",
+                "cool"
+              ]
+            },
+            {
+              "type": "enum",
+              "name": "running_state",
+              "label": "Running state",
+              "property": "running_state",
+              "access": 1,
+              "values": [
+                "idle",
+                "heat",
+                "cool",
+                "fan_only"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "numeric",
+          "name": "min_setpoint_deadband",
+          "label": "Min setpoint deadband",
+          "property": "min_setpoint_deadband",
+          "access": 7,
+          "unit": "°C",
+          "value_min": 0,
+          "value_max": 2.5,
+          "value_step": 0.1
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000c04",
+    "type": "Router",
+    "network_address": 5004,
+    "supported": true,
+    "friendly_name": "Attic climate",
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "manufacturer": "Aerolux",
+    "model_id": "AL-HP1-Z",
+    "power_source": "Mains (single phase)",
+    "definition": {
+      "model": "AL-HP1",
+      "vendor": "Aerolux",
+      "description": "Heat pump controller",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "climate",
+          "features": [
+            {
+              "type": "numeric",
+              "name": "occupied_heating_setpoint",
+              "label": "Occupied heating setpoint",
+              "property": "occupied_heating_setpoint",
+              "access": 7,
+              "unit": "°C",
+              "value_min": 7,
+              "value_max": 30,
+              "value_step": 0.5
+            },
+            {
+              "type": "numeric",
+              "name": "occupied_cooling_setpoint",
+              "label": "Occupied cooling setpoint",
+              "property": "occupied_cooling_setpoint",
+              "access": 7,
+              "unit": "°C",
+              "value_min": 16,
+              "value_max": 32,
+              "value_step": 0.5
+            },
+            {
+              "type": "numeric",
+              "name": "local_temperature",
+              "label": "Local temperature",
+              "property": "local_temperature",
+              "access": 5,
+              "unit": "°C"
+            },
+            {
+              "type": "enum",
+              "name": "system_mode",
+              "label": "System mode",
+              "property": "system_mode",
+              "access": 7,
+              "values": [
+                "off",
+                "auto",
+                "heat",
+                "cool",
+                "dry",
+                "fan_only"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000c05",
+    "type": "EndDevice",
+    "network_address": 5005,
+    "supported": true,
+    "friendly_name": "Cabin valve",
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "manufacturer": "Thermix",
+    "model_id": "TX-V1-Z",
+    "power_source": "Battery",
+    "definition": {
+      "model": "TX-V1",
+      "vendor": "Thermix",
+      "description": "Radiator valve without modes",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "climate",
+          "features": [
+            {
+              "type": "numeric",
+              "name": "occupied_heating_setpoint",
+              "label": "Occupied heating setpoint",
+              "property": "occupied_heating_setpoint",
+              "access": 7,
+              "unit": "°C",
+              "value_min": 5,
+              "value_max": 30,
+              "value_step": 0.5
+            },
+            {
+              "type": "numeric",
+              "name": "local_temperature",
+              "label": "Local temperature",
+              "property": "local_temperature",
+              "access": 5,
+              "unit": "°C"
+            }
+          ]
+        },
+        {
+          "type": "numeric",
+          "name": "battery",
+          "label": "Battery",
+          "property": "battery",
+          "access": 1,
+          "unit": "%",
+          "value_min": 0,
+          "value_max": 100,
+          "category": "diagnostic"
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000c06",
+    "type": "EndDevice",
+    "network_address": 5006,
+    "supported": true,
+    "friendly_name": "Hallway display",
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "manufacturer": "Climaro",
+    "model_id": "CR-D-Z",
+    "power_source": "Battery",
+    "definition": {
+      "model": "CR-D",
+      "vendor": "Climaro",
+      "description": "Temperature display",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "climate",
+          "features": [
+            {
+              "type": "numeric",
+              "name": "local_temperature",
+              "label": "Local temperature",
+              "property": "local_temperature",
+              "access": 5,
+              "unit": "°C"
+            },
+            {
+              "type": "enum",
+              "name": "system_mode",
+              "label": "System mode",
+              "property": "system_mode",
+              "access": 1,
+              "values": [
+                "off",
+                "heat"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "numeric",
+          "name": "battery",
+          "label": "Battery",
+          "property": "battery",
+          "access": 1,
+          "unit": "%",
+          "value_min": 0,
+          "value_max": 100,
+          "category": "diagnostic"
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000c07",
+    "type": "Router",
+    "network_address": 5007,
+    "supported": true,
+    "friendly_name": "Garage heater",
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "manufacturer": "Aerolux",
+    "model_id": "AL-G1-Z",
+    "power_source": "Mains (single phase)",
+    "definition": {
+      "model": "AL-G1",
+      "vendor": "Aerolux",
+      "description": "Heater controller",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "climate",
+          "features": [
+            {
+              "type": "numeric",
+              "name": "occupied_heating_setpoint",
+              "label": "Occupied heating setpoint",
+              "property": "occupied_heating_setpoint",
+              "access": 7,
+              "unit": "°C",
+              "value_min": 5,
+              "value_max": 25,
+              "value_step": 1
+            },
+            {
+              "type": "enum",
+              "name": "system_mode",
+              "label": "System mode",
+              "property": "system_mode",
+              "access": 7,
+              "values": [
+                "off",
+                "heat"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000c08",
+    "type": "EndDevice",
+    "network_address": 5008,
+    "supported": true,
+    "friendly_name": "Shed valve",
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "manufacturer": "Thermix",
+    "model_id": "TX-V0-Z",
+    "power_source": "Battery",
+    "definition": {
+      "model": "TX-V0",
+      "vendor": "Thermix",
+      "description": "Radiator valve that reports its setpoint only",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "climate",
+          "features": [
+            {
+              "type": "numeric",
+              "name": "occupied_heating_setpoint",
+              "label": "Occupied heating setpoint",
+              "property": "occupied_heating_setpoint",
+              "access": 1,
+              "unit": "°C",
+              "value_min": 5,
+              "value_max": 30,
+              "value_step": 0.5
+            },
+            {
+              "type": "numeric",
+              "name": "local_temperature",
+              "label": "Local temperature",
+              "property": "local_temperature",
+              "access": 5,
+              "unit": "°C"
+            }
+          ]
+        },
+        {
+          "type": "numeric",
+          "name": "battery",
+          "label": "Battery",
+          "property": "battery",
+          "access": 1,
+          "unit": "%",
+          "value_min": 0,
+          "value_max": 100,
+          "category": "diagnostic"
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000c09",
+    "type": "Router",
+    "network_address": 5009,
+    "supported": true,
+    "friendly_name": "Pool climate",
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "manufacturer": "Aerolux",
+    "model_id": "AL-P1-Z",
+    "power_source": "Mains (single phase)",
+    "definition": {
+      "model": "AL-P1",
+      "vendor": "Aerolux",
+      "description": "Thermostat for heating and cooling without modes",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "climate",
+          "features": [
+            {
+              "type": "numeric",
+              "name": "occupied_heating_setpoint",
+              "label": "Occupied heating setpoint",
+              "property": "occupied_heating_setpoint",
+              "access": 7,
+              "unit": "°C",
+              "value_min": 7,
+              "value_max": 30,
+              "value_step": 0.5
+            },
+            {
+              "type": "numeric",
+              "name": "occupied_cooling_setpoint",
+              "label": "Occupied cooling setpoint",
+              "property": "occupied_cooling_setpoint",
+              "access": 7,
+              "unit": "°C",
+              "value_min": 16,
+              "value_max": 32,
+              "value_step": 0.5
+            },
+            {
+              "type": "numeric",
+              "name": "local_temperature",
+              "label": "Local temperature",
+              "property": "local_temperature",
+              "access": 5,
+              "unit": "°C"
+            }
+          ]
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic"
+        }
+      ]
+    }
+  }
+]

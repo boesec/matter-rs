@@ -23,6 +23,15 @@
 //! | `cover` with `state` | `window-covering` | `command`: `map` from the `OPEN`, `CLOSE` and `STOP` values of the state |
 //! | ... and `position` | ... with a lift position | `position`: `scale` over the exposed range, `invert` unless `invert_cover` is set |
 //! | ... and `tilt` | ... with a tilt position | `tilt`: as the position |
+//! | `climate` with `local_temperature` and a setpoint | `thermostat` | `local-temperature` and the setpoints: `factor` 100; their limits as fixed values from the exposed ranges; `system-mode` and `running-state`: `map` from the values the exposes list |
+//!
+//! A `climate` heats when it exposes `occupied_heating_setpoint` (or `current_heating_setpoint`,
+//! as many radiator valves call it) and cools when it exposes `occupied_cooling_setpoint`
+//! ([`Walk::climate`]). Its system modes are mapped by name, `off`, `heat` and `cool`, as far
+//! as the setpoints allow them. `auto` is mapped only for a device that heats and cools and
+//! exposes its `min_setpoint_deadband`: on a radiator valve the word means "follow the
+//! schedule", which Matter has no mode for, and without the dead band the auto mode of Matter
+//! cannot be served truthfully. Every value that is not mapped is named in the comment.
 //!
 //! A cover of `Zigbee2MQTT` counts 100 as open and 0 as closed, the other way round than
 //! Matter, unless the device's `invert_cover` option is set. The option is not in the device
@@ -55,6 +64,7 @@ use serde_json::Value as Json;
 
 use super::info::AvailabilitySetting;
 use super::parse::{Device, Expose};
+use crate::attributes;
 use crate::config::check_topic_level;
 use crate::events::SwitchEvent;
 use crate::mapping::{
@@ -273,6 +283,12 @@ pub fn map_device(device: &Device, options: &ImportOptions<'_>) -> Mapped {
     };
 
     let mut walk = Walk::new(options.base_topic, &friendly_name, device.invert_cover);
+    // A thermostat's dead band is a setting of the device, exposed beside its `climate`.
+    walk.dead_band = definition
+        .exposes
+        .iter()
+        .find(|expose| is_dead_band(expose))
+        .cloned();
     for expose in &definition.exposes {
         walk.expose(expose);
     }
@@ -428,6 +444,10 @@ struct Walk {
     set_topic: String,
     /// The device's `invert_cover` option, as far as it is known.
     invert_cover: Option<bool>,
+    /// The device's `min_setpoint_deadband` expose, when it has one beside its `climate`.
+    dead_band: Option<Expose>,
+    /// Whether that expose became the `dead-band` item of a thermostat.
+    dead_band_mapped: bool,
     parts: Vec<PartDraft>,
     /// The exposes left out, each with the reason when there is one worth telling.
     not_mapped: Vec<(String, Option<String>)>,
@@ -440,6 +460,8 @@ impl Walk {
             status_topic: format!("{base_topic}/{friendly_name}"),
             set_topic: format!("{base_topic}/{friendly_name}/set"),
             invert_cover,
+            dead_band: None,
+            dead_band_mapped: false,
             parts: Vec::new(),
             not_mapped: Vec::new(),
             notes: Vec::new(),
@@ -472,6 +494,10 @@ impl Walk {
 
     fn expose(&mut self, expose: &Expose) {
         let name = expose_name(expose);
+        if self.dead_band_mapped && is_dead_band(expose) {
+            // Mapped with the thermostat it belongs to.
+            return;
+        }
         if expose.category.is_some() {
             // Settings and diagnostics of the device, not what it measures or switches.
             self.skip(name, None);
@@ -502,9 +528,8 @@ impl Walk {
             )),
             ("enum", "action") => self.action(expose),
             ("cover", _) => self.cover(expose),
-            ("climate" | "lock" | "fan", _) => {
-                Err(format!("there is no device kind for a {kind} yet"))
-            }
+            ("climate", _) => self.climate(expose),
+            ("lock" | "fan", _) => Err(format!("there is no device kind for a {kind} yet")),
             _ => {
                 self.skip(name, None);
                 return;
@@ -899,6 +924,343 @@ impl Walk {
         Ok(item)
     }
 
+    /// A `climate` expose: a thermostat that reports its `local_temperature` and heats, cools
+    /// or both to the setpoints it exposes.
+    ///
+    /// Without a local temperature or without any setpoint that can be mapped there is no
+    /// thermostat to bridge, and the expose is left out with the reason. Everything else that
+    /// is missing or unknown only narrows what the thermostat does, and is named in a note.
+    fn climate(&mut self, expose: &Expose) -> Result<(), String> {
+        let local = expose.feature("local_temperature").ok_or_else(|| {
+            String::from("it exposes no `local_temperature`, which a thermostat reports")
+        })?;
+        let local_item = self
+            .temperature(local)
+            .map_err(|reason| format!("its `local_temperature` cannot be read: {reason}"))?;
+
+        let mut notes = Vec::new();
+        let mut items = BTreeMap::from([(String::from("local-temperature"), local_item)]);
+        let mut mapped = vec![String::from("local_temperature")];
+        let mut used = vec!["local_temperature"];
+        let mut problems = Vec::new();
+
+        // The setpoints: a radiator valve of Tuya names its heating setpoint
+        // `current_heating_setpoint`.
+        let mut setpoint = |ours: &str, names: &[&'static str], items: &mut BTreeMap<_, _>| {
+            let Some((name, feature)) = names
+                .iter()
+                .find_map(|name| expose.feature(name).map(|feature| (*name, feature)))
+            else {
+                return false;
+            };
+            used.push(name);
+            match self.setpoint(feature) {
+                Ok((item, min, max)) => {
+                    items.insert(format!("{ours}-setpoint"), item);
+                    items.insert(format!("{ours}-setpoint-min"), fixed(min));
+                    items.insert(format!("{ours}-setpoint-max"), fixed(max));
+                    mapped.push(name.to_owned());
+                    true
+                }
+                Err(reason) => {
+                    problems.push(format!("`{name}`: {reason}"));
+                    false
+                }
+            }
+        };
+        let heating = setpoint(
+            "heating",
+            &["occupied_heating_setpoint", "current_heating_setpoint"],
+            &mut items,
+        );
+        let cooling = setpoint("cooling", &["occupied_cooling_setpoint"], &mut items);
+        if !heating && !cooling {
+            return Err(if problems.is_empty() {
+                String::from(
+                    "it exposes no setpoint (`occupied_heating_setpoint`, \
+                     `current_heating_setpoint` or `occupied_cooling_setpoint`), which a \
+                     thermostat is set through",
+                )
+            } else {
+                format!(
+                    "none of its setpoints can be mapped ({})",
+                    problems.join("; ")
+                )
+            });
+        }
+        for problem in problems {
+            notes.push(format!("Its setpoint {problem}; it is not mapped."));
+        }
+
+        // The dead band, which the auto mode needs.
+        let dead_band = match (&self.dead_band, heating && cooling) {
+            (Some(dead_band), true) => match self.dead_band_item(dead_band) {
+                Ok(item) => Some(item),
+                Err(reason) => {
+                    notes.push(format!(
+                        "Its `min_setpoint_deadband` is not mapped: {reason}."
+                    ));
+                    None
+                }
+            },
+            _ => None,
+        };
+
+        // The system mode: the values the exposes list, as far as they are modes of Matter
+        // that the setpoints allow.
+        let mut mode_item = None;
+        if let Some(feature) = expose.feature("system_mode") {
+            used.push("system_mode");
+            match self.system_mode(feature, heating, cooling, dead_band.is_some()) {
+                Ok((item, left_out)) => {
+                    mode_item = Some(item);
+                    mapped.push(String::from("system_mode"));
+                    notes.extend(left_out);
+                }
+                Err(reason) => notes.push(format!("Its `system_mode` is not mapped: {reason}.")),
+            }
+        }
+        let auto = mode_item.as_ref().is_some_and(|item| {
+            item.map
+                .as_ref()
+                .is_some_and(|map| map.values().any(|word| word == attributes::MODE_AUTO))
+        });
+        let mode_item = match (mode_item, heating, cooling) {
+            (Some(item), _, _) => item,
+            // A thermostat that only heats, or only cools, and has no mode to say so.
+            (None, true, false) | (None, false, true) => {
+                let word = if heating {
+                    attributes::MODE_HEAT
+                } else {
+                    attributes::MODE_COOL
+                };
+                notes.push(format!(
+                    "The device has no system mode that is mapped: the thermostat is always \
+                     shown in the mode `{word}`, the one thing it does, and a controller \
+                     cannot switch it."
+                ));
+                ItemMapping {
+                    value: Some(Json::from(word)),
+                    ..ItemMapping::default()
+                }
+            }
+            (None, _, _) => {
+                return Err(String::from(
+                    "it heats and cools and has no `system_mode` that can be mapped, which \
+                     says which of the two it does",
+                ));
+            }
+        };
+        items.insert(String::from(attributes::SYSTEM_MODE), mode_item);
+        if auto && let Some(item) = dead_band {
+            items.insert(String::from(attributes::DEAD_BAND), item);
+            mapped.push(String::from("min_setpoint_deadband"));
+            // Whichever of the two exposes the list names first.
+            self.dead_band_mapped = true;
+            self.not_mapped
+                .retain(|(name, _)| name != "min_setpoint_deadband");
+            notes.push(String::from(
+                "The auto mode keeps the cooling setpoint at least the device's \
+                 `min_setpoint_deadband` above the heating setpoint. The thermostat is \
+                 unreachable until Zigbee2MQTT has published that value.",
+            ));
+        }
+
+        // What the thermostat does right now.
+        if let Some(feature) = expose.feature("running_state") {
+            used.push("running_state");
+            match self.running_state(feature) {
+                Ok((item, left_out)) => {
+                    items.insert(String::from("running-state"), item);
+                    mapped.push(String::from("running_state"));
+                    notes.extend(left_out);
+                }
+                Err(reason) => {
+                    notes.push(format!("Its `running_state` is not mapped: {reason}."));
+                }
+            }
+        }
+
+        for feature in &expose.features {
+            let name = feature.name.as_deref().unwrap_or_default();
+            if !used.contains(&name) {
+                self.skip(expose_name(feature), None);
+            }
+        }
+        for note in notes {
+            if !self.notes.contains(&note) {
+                self.notes.push(note);
+            }
+        }
+        self.parts.push(PartDraft {
+            kind: DeviceKind::Thermostat,
+            label: label(expose),
+            items,
+            events: None,
+            from: format!("climate ({})", mapped.join(", ")),
+            actions: Vec::new(),
+        });
+        Ok(())
+    }
+
+    /// An item that reads a temperature in degrees Celsius as hundredths of a degree.
+    fn temperature(&self, feature: &Expose) -> Result<ItemMapping, String> {
+        let property = published_property(feature)?;
+        check_celsius(feature)?;
+        let mut item = self.read(property);
+        item.factor = Some(100.0);
+        Ok(item)
+    }
+
+    /// The item of a setpoint and its limits in hundredths of a degree, from the range the
+    /// expose gives. A setpoint that cannot be set, or whose range is not known, is no
+    /// setpoint a controller could use.
+    fn setpoint(&self, feature: &Expose) -> Result<(ItemMapping, f64, f64), String> {
+        let property = published_property(feature)?;
+        if !feature.is_settable() {
+            return Err(String::from("cannot be set"));
+        }
+        check_celsius(feature)?;
+        let (Some(min), Some(max)) = (feature.value_min, feature.value_max) else {
+            return Err(String::from(
+                "has no value range in the exposes, which its limits are taken from",
+            ));
+        };
+        let (min, max) = ((min * 100.0).round(), (max * 100.0).round());
+        let valid = |limit: f64| (-27315.0..=32767.0).contains(&limit);
+        if !(valid(min) && valid(max) && min < max) {
+            return Err(String::from(
+                "has a value range that is no range of temperatures",
+            ));
+        }
+        let mut item = self.read_write(feature, property);
+        item.factor = Some(100.0);
+        Ok((item, min, max))
+    }
+
+    /// The `dead-band` item: the device's `min_setpoint_deadband` in degrees as tenths.
+    fn dead_band_item(&self, feature: &Expose) -> Result<ItemMapping, String> {
+        let property = published_property(feature)?;
+        check_celsius(feature)?;
+        let mut item = self.read(property);
+        item.factor = Some(10.0);
+        Ok(item)
+    }
+
+    /// The `system-mode` item with the modes of the expose that are mapped, and a note for
+    /// those that are not.
+    fn system_mode(
+        &self,
+        feature: &Expose,
+        heating: bool,
+        cooling: bool,
+        dead_band: bool,
+    ) -> Result<(ItemMapping, Vec<String>), String> {
+        let property = published_property(feature)?;
+        if !feature.is_settable() {
+            return Err(String::from("it cannot be set"));
+        }
+        let mut words = BTreeMap::new();
+        let mut unknown = Vec::new();
+        let mut notes = Vec::new();
+        for value in distinct(&feature.values) {
+            let lower = value.to_ascii_lowercase();
+            let (word, fits, missing) = match lower.as_str() {
+                attributes::MODE_OFF => (attributes::MODE_OFF, true, ""),
+                attributes::MODE_HEAT => (
+                    attributes::MODE_HEAT,
+                    heating,
+                    "the device has no heating setpoint that is mapped",
+                ),
+                attributes::MODE_COOL => (
+                    attributes::MODE_COOL,
+                    cooling,
+                    "the device has no cooling setpoint that is mapped",
+                ),
+                attributes::MODE_AUTO if !(heating && cooling) => (
+                    attributes::MODE_AUTO,
+                    false,
+                    "the auto mode of Matter switches between heating and cooling, and the \
+                     device has one setpoint; on such a device the word usually means that it \
+                     follows its schedule, which Matter has no mode for",
+                ),
+                attributes::MODE_AUTO => (
+                    attributes::MODE_AUTO,
+                    dead_band,
+                    "the auto mode of Matter needs the least distance between the two \
+                     setpoints, and the device exposes no `min_setpoint_deadband` that can be \
+                     read; add `dead-band` and the mode by hand where the distance is known",
+                ),
+                _ => {
+                    unknown.push(format!("`{}`", printable(value, 40)));
+                    continue;
+                }
+            };
+            if fits {
+                words.insert(value.clone(), Json::from(word));
+            } else {
+                notes.push(format!(
+                    "Its system mode `{}` is not mapped: {missing}.",
+                    printable(value, 40)
+                ));
+            }
+        }
+        if !unknown.is_empty() {
+            notes.push(format!(
+                "System modes that are not mapped: {} (Matter modes the bridge does not \
+                 serve, or no modes of Matter at all). While the device is in one of them \
+                 the thermostat shows the last mode that is mapped.",
+                list(&unknown, 12)
+            ));
+        }
+        if words.is_empty() {
+            let mut reason = String::from("none of its values is a mode that can be mapped");
+            for note in &notes {
+                reason.push_str("; ");
+                reason.push_str(note.trim_end_matches('.'));
+            }
+            return Err(reason);
+        }
+        let mut item = self.read_write(feature, property);
+        item.map = Some(words);
+        Ok((item, notes))
+    }
+
+    /// The `running-state` item: `idle`, `heat` and `cool` as the expose lists them.
+    fn running_state(&self, feature: &Expose) -> Result<(ItemMapping, Vec<String>), String> {
+        let property = published_property(feature)?;
+        let mut words = BTreeMap::new();
+        let mut unknown = Vec::new();
+        for value in distinct(&feature.values) {
+            let word = match value.to_ascii_lowercase().as_str() {
+                "idle" => "idle",
+                "heat" => "heating",
+                "cool" => "cooling",
+                _ => {
+                    unknown.push(format!("`{}`", printable(value, 40)));
+                    continue;
+                }
+            };
+            words.insert(value.clone(), Json::from(word));
+        }
+        if words.is_empty() {
+            return Err(String::from(
+                "it lists none of the values `idle`, `heat` and `cool`",
+            ));
+        }
+        let mut notes = Vec::new();
+        if !unknown.is_empty() {
+            notes.push(format!(
+                "Running states that are not mapped: {}. While the device is in one of them \
+                 the thermostat shows the last state that is mapped.",
+                list(&unknown, 12)
+            ));
+        }
+        let mut item = self.read(property);
+        item.map = Some(words);
+        Ok((item, notes))
+    }
+
     /// The buttons of an `action` expose: one `generic-switch` part each, all reading the
     /// action value of the device's state message.
     fn action(&mut self, expose: &Expose) -> Result<(), String> {
@@ -1019,6 +1381,49 @@ impl Walk {
         }
         text
     }
+}
+
+/// An item with a fixed value.
+fn fixed(value: f64) -> ItemMapping {
+    ItemMapping {
+        value: Some(payload::number(value)),
+        ..ItemMapping::default()
+    }
+}
+
+/// Whether an expose is the dead band of a thermostat: the numeric `min_setpoint_deadband`.
+fn is_dead_band(expose: &Expose) -> bool {
+    expose.kind.as_deref() == Some("numeric")
+        && expose.name.as_deref() == Some("min_setpoint_deadband")
+}
+
+/// A temperature the import converts is in degrees Celsius, and says so.
+fn check_celsius(feature: &Expose) -> Result<(), String> {
+    match feature.unit.as_deref() {
+        Some("°C") => Ok(()),
+        Some(unit) => Err(format!(
+            "its unit `{}` is not one the import converts",
+            printable(unit, 16)
+        )),
+        None => Err(String::from("the exposes give no unit for it")),
+    }
+}
+
+/// The values of an enum that can be keys of a `map`: not empty, without control characters
+/// or surrounding whitespace, and each once (keys are matched case-insensitively).
+fn distinct(values: &[String]) -> Vec<&String> {
+    let mut seen: Vec<&String> = Vec::new();
+    for value in values {
+        if value.is_empty()
+            || value.trim() != value
+            || value.chars().any(char::is_control)
+            || seen.iter().any(|known| known.eq_ignore_ascii_case(value))
+        {
+            continue;
+        }
+        seen.push(value);
+    }
+    seen
 }
 
 /// One button of a device: its label and the action values that are its events.
