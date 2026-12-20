@@ -9,6 +9,15 @@
 //! transition hint computed from the rate; `Stop` targets the current value with a zero
 //! transition. Nothing is animated here; transitions are hints for the device behind the adapter.
 //!
+//! A window covering moves on its own time, and only the device knows where it is. A command
+//! sets the *target* position and tells the adapter; the *current* position is what the adapter
+//! reports. In between, the covering counts as opening or closing (`OperationalStatus`): from
+//! the command to the adapter's next position report, which ends the movement and takes the
+//! target along, so that a covering stopped at its wall switch is not "closing" for ever. An
+//! adapter whose source says itself whether the covering moves reports the status instead
+//! ([`PartFeature::MovementReports`]); [`follow_report`] is the half of this that runs when the
+//! adapter reports a value.
+//!
 //! The functions in this module are pure: they read the endpoint's values and return what the
 //! bridge should set, answer and tell the adapter.
 
@@ -20,10 +29,10 @@ use matter_rs_engine::{AttributeId, ClusterId, CommandId, Status, Value};
 use crate::command::DeviceCommand;
 use crate::ids::{
     bridged_device_basic_information as bdbi, color_control as cc, identify, level_control as lc,
-    on_off,
+    on_off, window_covering as wc,
 };
 use crate::kinds::Access;
-use crate::model::Attribute;
+use crate::model::{Attribute, Features, PartFeature};
 use crate::plan::PlannedEndpoint;
 
 /// What a Matter command amounts to.
@@ -110,6 +119,7 @@ pub(crate) fn translate_command(
         lc::CLUSTER => level_command(&values, command, payload),
         cc::CLUSTER => color_command(&values, spec.feature_map, command, payload),
         identify::CLUSTER => identify_command(command, payload),
+        wc::CLUSTER => covering_command(&values, endpoint.features, command, payload),
         _ => return CommandOutcome::Forward,
     };
     CommandOutcome::Handled(translation)
@@ -169,6 +179,72 @@ pub(crate) fn translate_write(
         persist: spec.access == Access::Persisted,
         commands,
     }
+}
+
+/// What else changes on an endpoint when its adapter reports `value` for `attribute`: the
+/// movement and the targets of a window covering.
+///
+/// - A reported position ends the movement the bridge derived for that axis, unless the
+///   adapter reports the movement itself.
+/// - While an axis does not move, its target is its position: whatever moved the covering,
+///   it is where it is meant to be. A position that is not known (null) leaves the target.
+/// - A status the adapter reports does the same for every axis it says has stopped.
+///
+/// Nothing for every other attribute and every other kind.
+pub(crate) fn follow_report(
+    endpoint: &PlannedEndpoint,
+    attribute: Attribute,
+    value: &Value,
+) -> Vec<(ClusterId, AttributeId, Value)> {
+    let values = Values(endpoint);
+    let mut changes = Vec::new();
+    let Some(status) = values.u8(Attribute::CoveringOperationalStatus) else {
+        return changes;
+    };
+    let reported = endpoint.features.has(PartFeature::MovementReports);
+    let mut change = |attribute: Attribute, value: Value| {
+        if values.get(attribute) != Some(&value) {
+            let (cluster, id) = attribute.path();
+            changes.push((cluster, id, value));
+        }
+    };
+    match attribute {
+        Attribute::LiftPosition | Attribute::TiltPosition => {
+            let axis = if attribute == Attribute::LiftPosition {
+                Axis::Lift
+            } else {
+                Axis::Tilt
+            };
+            let status = if reported {
+                status
+            } else {
+                let stopped = with_movement(status, axis, wc::STOPPED);
+                change(Attribute::CoveringOperationalStatus, Value::U8(stopped));
+                stopped
+            };
+            if movement(status, axis) == wc::STOPPED && !value.is_null() {
+                change(axis.target(), value.clone());
+            }
+        }
+        Attribute::CoveringOperationalStatus if reported => {
+            let Ok(status) = u8::try_from(value.clone()) else {
+                return changes;
+            };
+            for axis in [Axis::Lift, Axis::Tilt] {
+                if movement(status, axis) != wc::STOPPED {
+                    continue;
+                }
+                if let Some(position) = values.get(axis.position())
+                    && !position.is_null()
+                    && values.has(axis.target())
+                {
+                    change(axis.target(), position.clone());
+                }
+            }
+        }
+        _ => {}
+    }
+    changes
 }
 
 /// Read access to an endpoint's values.
@@ -268,6 +344,152 @@ fn travel(distance: u32, rate: Option<u32>) -> Option<Duration> {
         )),
         _ => None,
     }
+}
+
+/// One of the two movements of a window covering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Axis {
+    Lift,
+    Tilt,
+}
+
+impl Axis {
+    const fn position(self) -> Attribute {
+        match self {
+            Self::Lift => Attribute::LiftPosition,
+            Self::Tilt => Attribute::TiltPosition,
+        }
+    }
+
+    const fn target(self) -> Attribute {
+        match self {
+            Self::Lift => Attribute::TargetLiftPosition,
+            Self::Tilt => Attribute::TargetTiltPosition,
+        }
+    }
+
+    const fn shift(self) -> u8 {
+        match self {
+            Self::Lift => wc::STATUS_LIFT_SHIFT,
+            Self::Tilt => wc::STATUS_TILT_SHIFT,
+        }
+    }
+}
+
+/// The movement of an axis in an `OperationalStatus`.
+const fn movement(status: u8, axis: Axis) -> u8 {
+    (status >> axis.shift()) & wc::STATUS_FIELD_MASK
+}
+
+/// An `OperationalStatus` with the movement of an axis replaced. The field of the covering as
+/// a whole follows: the lift's movement, or the tilt's while the lift stands still.
+const fn with_movement(status: u8, axis: Axis, movement_of_axis: u8) -> u8 {
+    let cleared = status & !(wc::STATUS_FIELD_MASK << axis.shift()) & !wc::STATUS_FIELD_MASK;
+    let fields = cleared | ((movement_of_axis & wc::STATUS_FIELD_MASK) << axis.shift());
+    let lift = movement(fields, Axis::Lift);
+    let global = if lift == wc::STOPPED {
+        movement(fields, Axis::Tilt)
+    } else {
+        lift
+    };
+    fields | global
+}
+
+/// The direction from a position to a target; positions grow towards closed.
+fn direction(current: u16, target: u16) -> u8 {
+    match target.cmp(&current) {
+        core::cmp::Ordering::Less => wc::OPENING,
+        core::cmp::Ordering::Equal => wc::STOPPED,
+        core::cmp::Ordering::Greater => wc::CLOSING,
+    }
+}
+
+fn covering_command(
+    values: &Values<'_>,
+    features: Features,
+    command: CommandId,
+    payload: &Value,
+) -> Translation {
+    // The bridge derives the movement unless the adapter reports it.
+    let derived = !features.has(PartFeature::MovementReports);
+    let aware = |axis: Axis| values.has(axis.position());
+    let before = values
+        .u8(Attribute::CoveringOperationalStatus)
+        .unwrap_or(wc::STOPPED);
+    let mut status = before;
+    let mut translation = Translation::success();
+
+    // Sends an axis to a target. The movement is the direction from the position the adapter
+    // reported last; where none is known yet, `towards` is the direction the command itself
+    // names, and without one the status stays as it is.
+    let mut go = |translation: Translation, axis: Axis, target: u16, towards: Option<u8>| {
+        if derived {
+            let moves = match values.u16(axis.position()) {
+                Some(current) => Some(direction(current, target)),
+                None => towards,
+            };
+            if let Some(moves) = moves {
+                status = with_movement(status, axis, moves);
+            }
+        }
+        translation.change(axis.target(), target)
+    };
+
+    let device_command = match command {
+        wc::UP_OR_OPEN | wc::DOWN_OR_CLOSE => {
+            let (target, towards, device_command) = if command == wc::UP_OR_OPEN {
+                (wc::OPEN, wc::OPENING, DeviceCommand::OpenCovering)
+            } else {
+                (wc::CLOSED, wc::CLOSING, DeviceCommand::CloseCovering)
+            };
+            for axis in [Axis::Lift, Axis::Tilt] {
+                if aware(axis) {
+                    translation = go(translation, axis, target, Some(towards));
+                }
+            }
+            device_command
+        }
+        wc::STOP_MOTION => {
+            // The covering stays where it is: that is its target now, and no target while
+            // the position is not known.
+            for axis in [Axis::Lift, Axis::Tilt] {
+                if let Some(position) = values.get(axis.position()) {
+                    translation = translation.change(axis.target(), position.clone());
+                }
+            }
+            if derived {
+                status = wc::STOPPED;
+            }
+            DeviceCommand::StopCovering
+        }
+        wc::GO_TO_LIFT_PERCENTAGE | wc::GO_TO_TILT_PERCENTAGE => {
+            let Some(target) = u16_field(payload, 0) else {
+                return Translation::status(Status::InvalidCommand);
+            };
+            if target > wc::CLOSED {
+                return Translation::status(Status::ConstraintError);
+            }
+            let axis = if command == wc::GO_TO_LIFT_PERCENTAGE {
+                Axis::Lift
+            } else {
+                Axis::Tilt
+            };
+            translation = go(translation, axis, target, None);
+            match axis {
+                Axis::Lift => DeviceCommand::SetLiftPosition {
+                    percent100ths: target,
+                },
+                Axis::Tilt => DeviceCommand::SetTiltPosition {
+                    percent100ths: target,
+                },
+            }
+        }
+        _ => return Translation::status(Status::UnsupportedCommand),
+    };
+    if status != before {
+        translation = translation.change(Attribute::CoveringOperationalStatus, status);
+    }
+    translation.command(device_command)
 }
 
 fn on_off_command(values: &Values<'_>, command: CommandId, payload: &Value) -> Translation {
@@ -832,14 +1054,17 @@ mod tests {
         AttributeId, ClusterDescription, ClusterId, CommandId, EndpointId, Status, Value,
     };
 
-    use super::{CommandOutcome, Translation, WriteOutcome, translate_command, translate_write};
+    use super::{
+        CommandOutcome, Translation, WriteOutcome, follow_report, translate_command,
+        translate_write,
+    };
     use crate::command::DeviceCommand;
     use crate::ids::{
         bridged_device_basic_information as bdbi, color_control as cc, identify,
-        level_control as lc, on_off,
+        level_control as lc, on_off, window_covering as wc,
     };
     use crate::kinds::DeviceKind;
-    use crate::model::{Attribute, DeviceKey, DeviceSpec, InitialValues};
+    use crate::model::{Attribute, DeviceKey, DeviceSpec, InitialValues, PartFeature, PartSpec};
     use crate::plan::{Numbers, PlannedEndpoint, SharedSpecs, plan_device};
 
     fn endpoint(kind: DeviceKind, initial: InitialValues) -> PlannedEndpoint {
@@ -1843,5 +2068,507 @@ mod tests {
             translate_write(&ep, bdbi::CLUSTER, bdbi::REACHABLE, &Value::Bool(false)),
             WriteOutcome::Rejected(Status::UnsupportedWrite)
         );
+    }
+
+    const LIFT: &[PartFeature] = &[PartFeature::LiftPosition];
+    const LIFT_AND_TILT: &[PartFeature] = &[PartFeature::LiftPosition, PartFeature::TiltPosition];
+    const STATUS: Attribute = Attribute::CoveringOperationalStatus;
+    /// `OperationalStatus` of a covering whose lift opens, or closes.
+    const LIFT_OPENING: u8 = 0b00_01_01;
+    const LIFT_CLOSING: u8 = 0b00_10_10;
+
+    /// A window covering with these features and, where it has them, these positions.
+    fn covering(features: &[PartFeature], lift: Option<u16>, tilt: Option<u16>) -> PlannedEndpoint {
+        let mut part = PartSpec::new(DeviceKind::WindowCovering);
+        part.features = features.to_vec();
+        let mut initial = InitialValues::new();
+        if let Some(lift) = lift {
+            initial = initial.value(Attribute::LiftPosition, Value::U16(lift));
+        }
+        if let Some(tilt) = tilt {
+            initial = initial.value(Attribute::TiltPosition, Value::U16(tilt));
+        }
+        plan_device(
+            &DeviceSpec {
+                key: DeviceKey::new("blind").unwrap(),
+                name: "Blind".into(),
+                parts: vec![part],
+            },
+            &initial,
+            &Numbers {
+                parent: None,
+                parts: vec![EndpointId::new(2)],
+            },
+            &|_, _| None,
+            &mut SharedSpecs::new(),
+        )
+        .unwrap()
+        .endpoints
+        .remove(0)
+    }
+
+    /// Invokes a Window Covering command and sets what it changes, as the bridge does.
+    fn invoke(ep: &mut PlannedEndpoint, command: CommandId, payload: &Value) -> Translation {
+        let translation = handled(translate_command(ep, wc::CLUSTER, command, payload));
+        if translation.status.is_success() {
+            for (cluster, attribute, value) in &translation.changes {
+                ep.values.insert((*cluster, *attribute), value.clone());
+            }
+        }
+        translation
+    }
+
+    /// Reports a value as the adapter does, and returns what else changed.
+    fn report(
+        ep: &mut PlannedEndpoint,
+        attribute: Attribute,
+        value: Value,
+    ) -> Vec<(Attribute, Value)> {
+        let followers = follow_report(ep, attribute, &value);
+        ep.values.insert(attribute.path(), value);
+        for (cluster, id, value) in &followers {
+            ep.values.insert((*cluster, *id), value.clone());
+        }
+        followers
+            .into_iter()
+            .map(|(c, a, v)| (Attribute::from_path(c, a), v))
+            .collect()
+    }
+
+    fn value_of(ep: &PlannedEndpoint, attribute: Attribute) -> Value {
+        ep.values.get(&attribute.path()).cloned().unwrap()
+    }
+
+    fn go_to(percent100ths: u16) -> Value {
+        fields(&[(0, Value::U16(percent100ths))])
+    }
+
+    #[test]
+    fn a_covering_without_position_only_opens_closes_and_stops() {
+        let mut ep = covering(&[], None, None);
+        for (command, expected) in [
+            (wc::UP_OR_OPEN, DeviceCommand::OpenCovering),
+            (wc::DOWN_OR_CLOSE, DeviceCommand::CloseCovering),
+            (wc::STOP_MOTION, DeviceCommand::StopCovering),
+        ] {
+            let t = invoke(&mut ep, command, &Value::Null);
+            assert_eq!(t.status, Status::Success);
+            // Nothing says when such a covering arrives, so it is never shown as moving.
+            assert!(t.changes.is_empty(), "{:?}", t.changes);
+            assert_eq!(t.commands, vec![expected]);
+        }
+        for command in [wc::GO_TO_LIFT_PERCENTAGE, wc::GO_TO_TILT_PERCENTAGE] {
+            let t = invoke(&mut ep, command, &go_to(5000));
+            assert_eq!(t.status, Status::UnsupportedCommand);
+            assert!(t.commands.is_empty());
+        }
+        // A command the cluster does not have at all.
+        let t = invoke(&mut ep, CommandId::new(0x04), &go_to(1));
+        assert_eq!(t.status, Status::UnsupportedCommand);
+    }
+
+    #[test]
+    fn open_and_close_target_the_ends_and_move_towards_them() {
+        let mut ep = covering(LIFT, Some(5000), None);
+        let t = invoke(&mut ep, wc::UP_OR_OPEN, &Value::Null);
+        assert_eq!(t.status, Status::Success);
+        assert_eq!(
+            changes(&t),
+            vec![
+                (Attribute::TargetLiftPosition, Value::U16(0)),
+                (STATUS, Value::U8(LIFT_OPENING)),
+            ]
+        );
+        assert_eq!(t.commands, vec![DeviceCommand::OpenCovering]);
+
+        let t = invoke(&mut ep, wc::DOWN_OR_CLOSE, &Value::Null);
+        assert_eq!(
+            changes(&t),
+            vec![
+                (Attribute::TargetLiftPosition, Value::U16(10000)),
+                (STATUS, Value::U8(LIFT_CLOSING)),
+            ]
+        );
+        assert_eq!(t.commands, vec![DeviceCommand::CloseCovering]);
+        // The position is the adapter's to report: no command changes it.
+        assert_eq!(value_of(&ep, Attribute::LiftPosition), Value::U16(5000));
+    }
+
+    #[test]
+    fn a_covering_that_is_there_already_does_not_move() {
+        let mut ep = covering(LIFT, Some(0), None);
+        let t = invoke(&mut ep, wc::UP_OR_OPEN, &Value::Null);
+        assert_eq!(
+            changes(&t),
+            vec![(Attribute::TargetLiftPosition, Value::U16(0))]
+        );
+        // The command still goes out: the source may know better where the covering is.
+        assert_eq!(t.commands, vec![DeviceCommand::OpenCovering]);
+        assert_eq!(value_of(&ep, STATUS), Value::U8(0));
+    }
+
+    #[test]
+    fn go_to_lift_percentage_sets_the_target_and_the_direction() {
+        for (current, target, status) in [
+            (5000, 2500, LIFT_OPENING),
+            (5000, 7500, LIFT_CLOSING),
+            (5000, 5000, 0),
+            (10000, 0, LIFT_OPENING),
+            (0, 10000, LIFT_CLOSING),
+            (4999, 5000, LIFT_CLOSING),
+        ] {
+            let mut ep = covering(LIFT, Some(current), None);
+            let t = invoke(&mut ep, wc::GO_TO_LIFT_PERCENTAGE, &go_to(target));
+            assert_eq!(t.status, Status::Success);
+            assert_eq!(
+                t.commands,
+                vec![DeviceCommand::SetLiftPosition {
+                    percent100ths: target
+                }]
+            );
+            assert_eq!(
+                value_of(&ep, Attribute::TargetLiftPosition),
+                Value::U16(target)
+            );
+            assert_eq!(
+                value_of(&ep, STATUS),
+                Value::U8(status),
+                "{current} {target}"
+            );
+        }
+        // A client encodes a small number in one byte.
+        let mut ep = covering(LIFT, Some(5000), None);
+        let t = invoke(
+            &mut ep,
+            wc::GO_TO_LIFT_PERCENTAGE,
+            &fields(&[(0, Value::U8(50))]),
+        );
+        assert_eq!(
+            t.commands,
+            vec![DeviceCommand::SetLiftPosition { percent100ths: 50 }]
+        );
+        assert_eq!(value_of(&ep, Attribute::TargetLiftPosition), Value::U16(50));
+    }
+
+    #[test]
+    fn a_target_out_of_range_is_a_constraint_error() {
+        let mut ep = covering(LIFT_AND_TILT, Some(5000), Some(5000));
+        for command in [wc::GO_TO_LIFT_PERCENTAGE, wc::GO_TO_TILT_PERCENTAGE] {
+            for (payload, status) in [
+                (go_to(10001), Status::ConstraintError),
+                (go_to(u16::MAX), Status::ConstraintError),
+                (fields(&[(0, Value::U32(70000))]), Status::InvalidCommand),
+                (fields(&[(0, Value::I16(-1))]), Status::InvalidCommand),
+                (fields(&[(0, Value::from("half"))]), Status::InvalidCommand),
+                (fields(&[(0, Value::Null)]), Status::InvalidCommand),
+                (fields(&[(1, Value::U16(5000))]), Status::InvalidCommand),
+                (fields(&[]), Status::InvalidCommand),
+                (Value::Null, Status::InvalidCommand),
+                (Value::U16(5000), Status::InvalidCommand),
+            ] {
+                let t = invoke(&mut ep, command, &payload);
+                assert_eq!(t.status, status, "{payload:?}");
+                assert!(t.changes.is_empty());
+                assert!(t.commands.is_empty());
+            }
+        }
+        // Nothing of it reached the endpoint.
+        assert_eq!(value_of(&ep, Attribute::TargetLiftPosition), Value::Null);
+        assert_eq!(value_of(&ep, STATUS), Value::U8(0));
+        // The ends of the range are in it.
+        assert_eq!(
+            invoke(&mut ep, wc::GO_TO_LIFT_PERCENTAGE, &go_to(10000)).status,
+            Status::Success
+        );
+        assert_eq!(
+            invoke(&mut ep, wc::GO_TO_TILT_PERCENTAGE, &go_to(0)).status,
+            Status::Success
+        );
+    }
+
+    #[test]
+    fn a_stop_during_a_movement_ends_it_where_the_covering_is() {
+        let mut ep = covering(LIFT, Some(2000), None);
+        invoke(&mut ep, wc::GO_TO_LIFT_PERCENTAGE, &go_to(10000));
+        assert_eq!(value_of(&ep, STATUS), Value::U8(LIFT_CLOSING));
+
+        let t = invoke(&mut ep, wc::STOP_MOTION, &Value::Null);
+        assert_eq!(t.status, Status::Success);
+        assert_eq!(
+            changes(&t),
+            vec![
+                (Attribute::TargetLiftPosition, Value::U16(2000)),
+                (STATUS, Value::U8(0)),
+            ]
+        );
+        assert_eq!(t.commands, vec![DeviceCommand::StopCovering]);
+
+        // The source reports where the covering came to rest: the target follows.
+        assert_eq!(
+            report(&mut ep, Attribute::LiftPosition, Value::U16(3400)),
+            vec![(Attribute::TargetLiftPosition, Value::U16(3400))]
+        );
+        // A stop while nothing moves changes nothing, and still goes out.
+        let t = invoke(&mut ep, wc::STOP_MOTION, &Value::Null);
+        assert_eq!(
+            changes(&t),
+            vec![(Attribute::TargetLiftPosition, Value::U16(3400))]
+        );
+        assert_eq!(t.commands, vec![DeviceCommand::StopCovering]);
+    }
+
+    #[test]
+    fn a_position_report_ends_the_movement() {
+        // The target is reached.
+        let mut ep = covering(LIFT, Some(2000), None);
+        invoke(&mut ep, wc::GO_TO_LIFT_PERCENTAGE, &go_to(8000));
+        assert_eq!(
+            report(&mut ep, Attribute::LiftPosition, Value::U16(8000)),
+            vec![(STATUS, Value::U8(0))]
+        );
+        assert_eq!(
+            value_of(&ep, Attribute::TargetLiftPosition),
+            Value::U16(8000)
+        );
+
+        // The covering came to rest elsewhere (stopped at the wall switch): it is not moving
+        // for ever, and where it is counts as where it is meant to be.
+        invoke(&mut ep, wc::UP_OR_OPEN, &Value::Null);
+        assert_eq!(value_of(&ep, STATUS), Value::U8(LIFT_OPENING));
+        assert_eq!(
+            report(&mut ep, Attribute::LiftPosition, Value::U16(6000)),
+            vec![
+                (STATUS, Value::U8(0)),
+                (Attribute::TargetLiftPosition, Value::U16(6000)),
+            ]
+        );
+
+        // A position that is not known ends the movement and is no target.
+        invoke(&mut ep, wc::DOWN_OR_CLOSE, &Value::Null);
+        assert_eq!(
+            report(&mut ep, Attribute::LiftPosition, Value::Null),
+            vec![(STATUS, Value::U8(0))]
+        );
+        assert_eq!(
+            value_of(&ep, Attribute::TargetLiftPosition),
+            Value::U16(10000)
+        );
+
+        // Moved by hand while nothing was commanded: the target follows, nothing else.
+        assert_eq!(
+            report(&mut ep, Attribute::LiftPosition, Value::U16(1200)),
+            vec![(Attribute::TargetLiftPosition, Value::U16(1200))]
+        );
+        assert!(report(&mut ep, Attribute::LiftPosition, Value::U16(1200)).is_empty());
+    }
+
+    #[test]
+    fn a_position_that_is_not_known_yet_takes_the_direction_of_the_command() {
+        let mut ep = covering(LIFT, None, None);
+        // Where to is known, where from is not: no direction.
+        let t = invoke(&mut ep, wc::GO_TO_LIFT_PERCENTAGE, &go_to(4000));
+        assert_eq!(
+            changes(&t),
+            vec![(Attribute::TargetLiftPosition, Value::U16(4000))]
+        );
+        // Open and close name their direction themselves.
+        invoke(&mut ep, wc::DOWN_OR_CLOSE, &Value::Null);
+        assert_eq!(value_of(&ep, STATUS), Value::U8(LIFT_CLOSING));
+        invoke(&mut ep, wc::UP_OR_OPEN, &Value::Null);
+        assert_eq!(value_of(&ep, STATUS), Value::U8(LIFT_OPENING));
+        // A stop leaves no target where there is no position.
+        let t = invoke(&mut ep, wc::STOP_MOTION, &Value::Null);
+        assert_eq!(
+            changes(&t),
+            vec![
+                (Attribute::TargetLiftPosition, Value::Null),
+                (STATUS, Value::U8(0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn lift_and_tilt_move_on_their_own() {
+        let mut ep = covering(LIFT_AND_TILT, Some(5000), Some(5000));
+        // Open and close are for both.
+        let t = invoke(&mut ep, wc::DOWN_OR_CLOSE, &Value::Null);
+        assert_eq!(
+            changes(&t),
+            vec![
+                (Attribute::TargetLiftPosition, Value::U16(10000)),
+                (Attribute::TargetTiltPosition, Value::U16(10000)),
+                (STATUS, Value::U8(0b10_10_10)),
+            ]
+        );
+        assert_eq!(t.commands, vec![DeviceCommand::CloseCovering]);
+        // The lift arrives; the covering as a whole still closes its tilt.
+        assert_eq!(
+            report(&mut ep, Attribute::LiftPosition, Value::U16(10000)),
+            vec![(STATUS, Value::U8(0b10_00_10))]
+        );
+        assert_eq!(
+            report(&mut ep, Attribute::TiltPosition, Value::U16(10000)),
+            vec![(STATUS, Value::U8(0))]
+        );
+
+        // The tilt alone.
+        let t = invoke(&mut ep, wc::GO_TO_TILT_PERCENTAGE, &go_to(2500));
+        assert_eq!(
+            changes(&t),
+            vec![
+                (Attribute::TargetTiltPosition, Value::U16(2500)),
+                (STATUS, Value::U8(0b01_00_01)),
+            ]
+        );
+        assert_eq!(
+            t.commands,
+            vec![DeviceCommand::SetTiltPosition {
+                percent100ths: 2500
+            }]
+        );
+        // The lift the other way: the whole follows the lift.
+        invoke(&mut ep, wc::GO_TO_LIFT_PERCENTAGE, &go_to(10000));
+        assert_eq!(value_of(&ep, STATUS), Value::U8(0b01_00_01));
+        invoke(&mut ep, wc::GO_TO_LIFT_PERCENTAGE, &go_to(0));
+        assert_eq!(value_of(&ep, STATUS), Value::U8(0b01_01_01));
+        report(&mut ep, Attribute::TiltPosition, Value::U16(2500));
+        assert_eq!(value_of(&ep, STATUS), Value::U8(0b00_01_01));
+
+        // A stop is for both.
+        let t = invoke(&mut ep, wc::STOP_MOTION, &Value::Null);
+        assert_eq!(
+            changes(&t),
+            vec![
+                (Attribute::TargetLiftPosition, Value::U16(10000)),
+                (Attribute::TargetTiltPosition, Value::U16(2500)),
+                (STATUS, Value::U8(0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_adapter_that_reports_the_movement_owns_the_status() {
+        let mut ep = covering(
+            &[PartFeature::LiftPosition, PartFeature::MovementReports],
+            Some(2000),
+            None,
+        );
+        // A command sets the target and leaves the status to the source.
+        let t = invoke(&mut ep, wc::GO_TO_LIFT_PERCENTAGE, &go_to(8000));
+        assert_eq!(
+            changes(&t),
+            vec![(Attribute::TargetLiftPosition, Value::U16(8000))]
+        );
+        assert!(report(&mut ep, STATUS, Value::U8(LIFT_CLOSING)).is_empty());
+        // Positions on the way change neither the status nor the target.
+        assert!(report(&mut ep, Attribute::LiftPosition, Value::U16(5000)).is_empty());
+        assert_eq!(value_of(&ep, STATUS), Value::U8(LIFT_CLOSING));
+        // A stop sets the target and leaves the status to the source as well.
+        let t = invoke(&mut ep, wc::STOP_MOTION, &Value::Null);
+        assert_eq!(
+            changes(&t),
+            vec![(Attribute::TargetLiftPosition, Value::U16(5000))]
+        );
+        report(&mut ep, Attribute::LiftPosition, Value::U16(5600));
+        // The source says the covering has stopped: where it is, is its target.
+        assert_eq!(
+            report(&mut ep, STATUS, Value::U8(0)),
+            vec![(Attribute::TargetLiftPosition, Value::U16(5600))]
+        );
+        // And a position reported while it stands still takes the target along.
+        assert_eq!(
+            report(&mut ep, Attribute::LiftPosition, Value::U16(5700)),
+            vec![(Attribute::TargetLiftPosition, Value::U16(5700))]
+        );
+    }
+
+    #[test]
+    fn reports_of_other_kinds_have_no_followers() {
+        let ep = light(true, 10);
+        assert!(follow_report(&ep, Attribute::CurrentLevel, &Value::U8(20)).is_empty());
+        assert!(follow_report(&ep, Attribute::OnOff, &Value::Bool(false)).is_empty());
+        // A covering without positions has nothing that follows either.
+        let ep = covering(&[], None, None);
+        assert!(follow_report(&ep, STATUS, &Value::U8(LIFT_OPENING)).is_empty());
+    }
+
+    mod covering_properties {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn any_value() -> impl Strategy<Value = Value> {
+            prop_oneof![
+                Just(Value::Null),
+                any::<bool>().prop_map(Value::Bool),
+                any::<u8>().prop_map(Value::U8),
+                any::<u16>().prop_map(Value::U16),
+                any::<u32>().prop_map(Value::U32),
+                any::<u64>().prop_map(Value::U64),
+                any::<i16>().prop_map(Value::I16),
+                any::<i64>().prop_map(Value::I64),
+                ".{0,8}".prop_map(|text| Value::from(text.as_str())),
+            ]
+        }
+
+        fn any_payload() -> impl Strategy<Value = Value> {
+            prop_oneof![
+                any_value(),
+                proptest::collection::vec((0u64..3, any_value()), 0..4).prop_map(Value::Struct),
+            ]
+        }
+
+        proptest! {
+            /// Whatever a client sends and the adapter reports, in any order: nothing panics,
+            /// every position stays in range, and the status only ever holds the three
+            /// movements the cluster has.
+            #[test]
+            fn any_sequence_keeps_the_covering_consistent(
+                features in 0u8..8,
+                steps in proptest::collection::vec(
+                    (0u32..10, any_payload(), proptest::option::of(0u16..=10000), any::<bool>()),
+                    0..24,
+                ),
+            ) {
+                let all = [
+                    PartFeature::LiftPosition,
+                    PartFeature::TiltPosition,
+                    PartFeature::MovementReports,
+                ];
+                let features: Vec<PartFeature> = all
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(bit, _)| features & (1 << bit) != 0)
+                    .map(|(_, feature)| feature)
+                    .collect();
+                let mut ep = covering(&features, None, None);
+                for (command, payload, position, tilt) in steps {
+                    if command < 9 {
+                        let t = invoke(&mut ep, CommandId::new(command), &payload);
+                        prop_assert_eq!(t.commands.len(), usize::from(t.status.is_success()));
+                    } else {
+                        let attribute = if tilt {
+                            Attribute::TiltPosition
+                        } else {
+                            Attribute::LiftPosition
+                        };
+                        if ep.attribute(attribute).is_some() {
+                            let value = position.map_or(Value::Null, Value::U16);
+                            report(&mut ep, attribute, value);
+                        }
+                    }
+                    let status = u8::try_from(value_of(&ep, STATUS)).unwrap();
+                    for shift in [0, 2, 4] {
+                        prop_assert!((status >> shift) & 0b11 != 0b11, "{status:#b}");
+                    }
+                    prop_assert_eq!(status >> 6, 0);
+                    for attribute in [Attribute::TargetLiftPosition, Attribute::TargetTiltPosition] {
+                        if let Some(spec) = ep.attribute(attribute) {
+                            prop_assert!(spec.check(&value_of(&ep, attribute)).is_ok());
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -27,7 +27,8 @@ use crate::ids::{
 };
 use crate::kinds::{Access, AttributeSpec, ClusterSpec, DeviceKind, Initial};
 use crate::model::{
-    Attribute, DeviceKey, DeviceSpec, InitialValues, MAX_PARTS, PartIndex, SemanticTag,
+    Attribute, DeviceKey, DeviceSpec, Features, InitialValues, MAX_PARTS, PartIndex, PartSpec,
+    SemanticTag,
 };
 use crate::numbering::Slot;
 use crate::values::Values;
@@ -47,15 +48,16 @@ pub struct EndpointPlan {
 }
 
 /// The cluster specifications the bridge builds once and every endpoint shares: the clusters
-/// of each device kind, built when the first device of the kind is planned, and the Bridged
-/// Device Basic Information cluster of every device's top endpoint.
+/// of each device kind with each set of part features, built when the first such part is
+/// planned, and the Bridged Device Basic Information cluster of every device's top endpoint.
 ///
 /// A specification says what a cluster looks like, not what a device reports, so it is the
-/// same for every endpoint of a kind. An endpoint holds a reference; only the extra clusters a
-/// device's configuration names are allocated for the endpoint itself.
+/// same for every endpoint of a kind with the same features. An endpoint holds a reference;
+/// only the extra clusters a device's configuration names are allocated for the endpoint
+/// itself.
 #[derive(Debug)]
 pub(crate) struct SharedSpecs {
-    kinds: BTreeMap<DeviceKind, Arc<[ClusterSpec]>>,
+    kinds: BTreeMap<(DeviceKind, Features), Arc<[ClusterSpec]>>,
     bridged_device: Arc<[ClusterSpec]>,
 }
 
@@ -67,12 +69,14 @@ impl SharedSpecs {
         }
     }
 
-    /// The clusters of a kind, the Identify cluster first.
-    pub(crate) fn kind(&mut self, kind: DeviceKind) -> Arc<[ClusterSpec]> {
+    /// The clusters of a part: those of its kind with its features, the Identify cluster
+    /// first.
+    pub(crate) fn part(&mut self, part: &PartSpec) -> Arc<[ClusterSpec]> {
+        let features = Features::of(&part.features);
         Arc::clone(
             self.kinds
-                .entry(kind)
-                .or_insert_with(|| Arc::from(kind.clusters())),
+                .entry((part.kind, features))
+                .or_insert_with(|| Arc::from(part.kind.clusters_with(features))),
         )
     }
 
@@ -130,6 +134,8 @@ pub(crate) struct PlannedEndpoint {
     pub slot_part: u16,
     /// The clusters with their attribute specifications.
     pub clusters: Clusters,
+    /// The features of the part; none for the parent endpoint of a composed device.
+    pub features: Features,
     /// The current values.
     pub values: Values,
 }
@@ -193,7 +199,7 @@ pub(crate) fn plan_device(
         .parts
         .iter()
         .map(|part| Clusters {
-            kind: Some(specs.kind(part.kind)),
+            kind: Some(specs.part(part)),
             extra: extra_cluster_specs(part),
             device: (!composed).then(|| specs.bridged_device()),
         })
@@ -240,6 +246,7 @@ pub(crate) fn plan_device(
             None,
             Vec::new(),
             clusters,
+            Features::NONE,
             values,
         ));
     }
@@ -273,6 +280,7 @@ pub(crate) fn plan_device(
             numbers.parent,
             tags,
             clusters,
+            Features::of(&part.features),
             values,
         ));
     }
@@ -311,7 +319,20 @@ fn validate_spec(spec: &DeviceSpec, specs: &mut SharedSpecs) -> Result<(), Error
                 reason: alloc::format!("the label of part {index} is longer than 32 characters"),
             });
         }
-        let own = specs.kind(part.kind);
+        if let Some(feature) = part
+            .features
+            .iter()
+            .find(|feature| !part.kind.has_feature(**feature))
+        {
+            return Err(Error::InvalidSpec {
+                key: spec.key.clone(),
+                reason: alloc::format!(
+                    "part {index} names the feature {feature:?}, which its kind `{}` does not have",
+                    part.kind.name()
+                ),
+            });
+        }
+        let own = specs.part(part);
         for (i, extra) in part.extra_clusters.iter().enumerate() {
             let reserved = extra.id == descriptor::CLUSTER
                 || extra.id == bridged_device::CLUSTER
@@ -562,6 +583,7 @@ fn assemble(
     parent: Option<EndpointId>,
     tags: Vec<SemanticTag>,
     clusters: Clusters,
+    features: Features,
     values: Values,
 ) -> (PlannedEndpoint, EndpointDescription) {
     let mut described = Vec::with_capacity(clusters.len());
@@ -600,6 +622,7 @@ fn assemble(
         },
         slot_part,
         clusters,
+        features,
         values,
     };
     (planned, description)
@@ -616,9 +639,14 @@ mod tests {
 
     use super::{DevicePlan, Numbers, SharedSpecs, plan_device, unique_id};
     use crate::error::Error;
-    use crate::ids::{bridged_device_basic_information as bdbi, color_control, device_type};
+    use crate::ids::{
+        bridged_device_basic_information as bdbi, color_control, device_type, window_covering,
+    };
     use crate::kinds::DeviceKind;
-    use crate::model::{Attribute, DeviceKey, DeviceSpec, InitialValues, PartSpec, SemanticTag};
+    use crate::model::{
+        Attribute, DeviceKey, DeviceSpec, Features, InitialValues, PartFeature, PartSpec,
+        SemanticTag,
+    };
 
     fn key(name: &str) -> DeviceKey {
         DeviceKey::new(name).unwrap()
@@ -1140,6 +1168,175 @@ mod tests {
         }
     }
 
+    fn covering(features: &[PartFeature], specs: &mut SharedSpecs) -> DevicePlan {
+        let mut part = PartSpec::new(DeviceKind::WindowCovering);
+        part.features = features.to_vec();
+        plan_device(
+            &DeviceSpec {
+                key: key("blind"),
+                name: String::from("Blind"),
+                parts: vec![part],
+            },
+            &InitialValues::new(),
+            &Numbers {
+                parent: None,
+                parts: vec![EndpointId::new(2)],
+            },
+            &none,
+            specs,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn the_features_of_a_covering_select_its_feature_map() {
+        let described = |features: &[PartFeature]| {
+            let plan = covering(features, &mut SharedSpecs::new());
+            assert_eq!(
+                plan.descriptions[0].device_types[0],
+                DeviceKind::WindowCovering.device_type()
+            );
+            plan.descriptions[0]
+                .clusters
+                .iter()
+                .find(|cluster| cluster.id == window_covering::CLUSTER)
+                .cloned()
+                .unwrap()
+        };
+        let ids = |cluster: &ClusterDescription| -> Vec<u32> {
+            cluster.attributes.iter().map(|id| id.raw()).collect()
+        };
+        let commands = |cluster: &ClusterDescription| -> Vec<u32> {
+            cluster
+                .accepted_commands
+                .iter()
+                .map(|id| id.raw())
+                .collect()
+        };
+
+        // Lift only: open, close and stop.
+        let lift = described(&[]);
+        assert_eq!(lift.feature_map, 0x01);
+        assert_eq!(ids(&lift), [0x00, 0x07, 0x0A, 0x0D, 0x17]);
+        assert_eq!(commands(&lift), [0x00, 0x01, 0x02]);
+
+        // Lift with a position.
+        let aware = described(&[PartFeature::LiftPosition]);
+        assert_eq!(aware.feature_map, 0x05);
+        assert_eq!(ids(&aware), [0x00, 0x07, 0x0A, 0x0B, 0x0D, 0x0E, 0x17]);
+        assert_eq!(commands(&aware), [0x00, 0x01, 0x02, 0x05]);
+
+        // Lift and tilt, both with a position.
+        let tilt = described(&[PartFeature::LiftPosition, PartFeature::TiltPosition]);
+        assert_eq!(tilt.feature_map, 0x17);
+        assert_eq!(
+            ids(&tilt),
+            [0x00, 0x07, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x17]
+        );
+        assert_eq!(commands(&tilt), [0x00, 0x01, 0x02, 0x05, 0x08]);
+    }
+
+    #[test]
+    fn a_covering_starts_stopped_with_unknown_positions() {
+        let plan = covering(
+            &[PartFeature::LiftPosition, PartFeature::TiltPosition],
+            &mut SharedSpecs::new(),
+        );
+        let endpoint = &plan.endpoints[0];
+        for attribute in [
+            Attribute::LiftPosition,
+            Attribute::TiltPosition,
+            Attribute::TargetLiftPosition,
+            Attribute::TargetTiltPosition,
+        ] {
+            assert_eq!(endpoint.values.get(&attribute.path()), Some(&Value::Null));
+        }
+        assert_eq!(
+            endpoint
+                .values
+                .get(&Attribute::CoveringOperationalStatus.path()),
+            Some(&Value::U8(0))
+        );
+        // An adapter that knows the position supplies it; one without the feature cannot.
+        let supplied = |features: &[PartFeature]| {
+            let mut part = PartSpec::new(DeviceKind::WindowCovering);
+            part.features = features.to_vec();
+            plan_device(
+                &DeviceSpec {
+                    key: key("blind"),
+                    name: String::from("Blind"),
+                    parts: vec![part],
+                },
+                &InitialValues::new().value(Attribute::LiftPosition, Value::U16(2500)),
+                &Numbers {
+                    parent: None,
+                    parts: vec![EndpointId::new(2)],
+                },
+                &none,
+                &mut SharedSpecs::new(),
+            )
+        };
+        let plan = supplied(&[PartFeature::LiftPosition]).unwrap();
+        assert_eq!(
+            plan.endpoints[0]
+                .values
+                .get(&Attribute::LiftPosition.path()),
+            Some(&Value::U16(2500))
+        );
+        assert!(matches!(
+            supplied(&[]),
+            Err(Error::UnknownAttribute {
+                attribute: Attribute::LiftPosition,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn parts_share_a_specification_only_with_the_same_features() {
+        let mut specs = SharedSpecs::new();
+        let kind = |plan: &DevicePlan| plan.endpoints[0].clusters.kind.clone().unwrap();
+        let plain = covering(&[], &mut specs);
+        let aware = covering(&[PartFeature::LiftPosition], &mut specs);
+        let again = covering(
+            &[PartFeature::LiftPosition, PartFeature::LiftPosition],
+            &mut specs,
+        );
+        assert!(!Arc::ptr_eq(&kind(&plain), &kind(&aware)));
+        assert!(Arc::ptr_eq(&kind(&aware), &kind(&again)));
+        assert_eq!(plain.endpoints[0].features, Features::NONE);
+        assert_eq!(
+            aware.endpoints[0].features,
+            Features::of(&[PartFeature::LiftPosition])
+        );
+    }
+
+    #[test]
+    fn a_feature_of_another_kind_is_refused() {
+        let error = plan_device(
+            &DeviceSpec {
+                key: key("lamp"),
+                name: String::from("Lamp"),
+                parts: vec![
+                    PartSpec::new(DeviceKind::OnOffLight).with_feature(PartFeature::LiftPosition),
+                ],
+            },
+            &InitialValues::new().value(Attribute::OnOff, true),
+            &Numbers {
+                parent: None,
+                parts: vec![EndpointId::new(2)],
+            },
+            &none,
+            &mut SharedSpecs::new(),
+        )
+        .unwrap_err();
+        let Error::InvalidSpec { reason, .. } = error else {
+            panic!("{error:?}");
+        };
+        assert!(reason.contains("LiftPosition"), "{reason}");
+        assert!(reason.contains("on-off-light"), "{reason}");
+    }
+
     #[test]
     fn endpoints_of_a_kind_share_one_specification() {
         let mut specs = SharedSpecs::new();
@@ -1169,7 +1366,7 @@ mod tests {
         assert!(Arc::ptr_eq(&device(&first), &device(&second)));
         assert!(Arc::ptr_eq(
             &kind(&first),
-            &specs.kind(DeviceKind::OnOffLight)
+            &specs.part(&PartSpec::new(DeviceKind::OnOffLight))
         ));
         assert_eq!(first.clusters.extra.capacity(), 0);
         assert_eq!(*kind(&first), *DeviceKind::OnOffLight.clusters());

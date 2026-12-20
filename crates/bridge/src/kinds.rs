@@ -21,9 +21,9 @@ use matter_rs_engine::{ClusterId, CommandId, DeviceType, EventId, Kind, Value};
 use crate::ids::{
     boolean_state, color_control, device_type, identify, illuminance_measurement, level_control,
     occupancy_sensing, on_off, pressure_measurement, relative_humidity_measurement, switch,
-    temperature_measurement,
+    temperature_measurement, window_covering,
 };
-use crate::model::Attribute;
+use crate::model::{Attribute, Features, PartFeature};
 
 /// A kind of bridged device: a device type with its mandatory clusters.
 ///
@@ -41,6 +41,17 @@ use crate::model::Attribute;
 /// | [`LightSensor`](Self::LightSensor) | Light Sensor `0x0106` rev 4 | Illuminance Measurement | `Illuminance` |
 /// | [`OccupancySensor`](Self::OccupancySensor) | Occupancy Sensor `0x0107` rev 4 | Occupancy Sensing (Other) | `Occupancy` |
 /// | [`GenericSwitch`](Self::GenericSwitch) | Generic Switch `0x000F` rev 3 | Switch (momentary, release, long press, multi-press) | none |
+/// | [`WindowCovering`](Self::WindowCovering) | Window Covering `0x0202` rev 6 | Window Covering (Lift; more by the part's features) | none |
+///
+/// A window covering always opens, closes and stops. What else it serves follows from the
+/// [features](PartFeature) of its part:
+///
+/// | Part feature | Cluster features | Attributes | Commands |
+/// |---|---|---|---|
+/// | none | Lift | `OperationalStatus` | `UpOrOpen`, `DownOrClose`, `StopMotion` |
+/// | [`LiftPosition`](PartFeature::LiftPosition) | and `PositionAwareLift` | and the current and the target lift position | and `GoToLiftPercentage` |
+/// | [`TiltPosition`](PartFeature::TiltPosition) | and Tilt, `PositionAwareTilt` | and the current and the target tilt position | and `GoToTiltPercentage` |
+/// | [`MovementReports`](PartFeature::MovementReports) | – | `OperationalStatus` comes from the adapter | – |
 ///
 /// Every kind also serves the Identify cluster (`IdentifyTime` 0, `IdentifyType` none), and the
 /// top endpoint of every device carries the Bridged Node device type with the Bridged Device
@@ -74,11 +85,15 @@ pub enum DeviceKind {
     /// A momentary switch with two positions that reports presses, long presses and
     /// multi-presses as events (see [`DeviceEvent`](crate::DeviceEvent)).
     GenericSwitch,
+    /// A roller shutter, blind, curtain or awning: it opens, closes and stops, and with the
+    /// [features](PartFeature) of its part it reports and takes a lift and a tilt position.
+    /// Positions are hundredths of a percent, `0` fully open and `10000` fully closed.
+    WindowCovering,
 }
 
 impl DeviceKind {
     /// Every kind, in the order of the table.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::OnOffLight,
         Self::DimmableLight,
         Self::ColorTemperatureLight,
@@ -91,6 +106,7 @@ impl DeviceKind {
         Self::LightSensor,
         Self::OccupancySensor,
         Self::GenericSwitch,
+        Self::WindowCovering,
     ];
 
     /// The device type and revision of the kind.
@@ -109,6 +125,7 @@ impl DeviceKind {
             Self::LightSensor => device_type::LIGHT_SENSOR,
             Self::OccupancySensor => device_type::OCCUPANCY_SENSOR,
             Self::GenericSwitch => device_type::GENERIC_SWITCH,
+            Self::WindowCovering => device_type::WINDOW_COVERING,
         };
         DeviceType { id, revision }
     }
@@ -129,6 +146,7 @@ impl DeviceKind {
             Self::LightSensor => "light-sensor",
             Self::OccupancySensor => "occupancy-sensor",
             Self::GenericSwitch => "generic-switch",
+            Self::WindowCovering => "window-covering",
         }
     }
 
@@ -136,6 +154,16 @@ impl DeviceKind {
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|kind| kind.name() == name)
+    }
+
+    /// Whether a part of this kind can have the feature.
+    #[must_use]
+    pub const fn has_feature(self, feature: PartFeature) -> bool {
+        match feature {
+            PartFeature::LiftPosition
+            | PartFeature::TiltPosition
+            | PartFeature::MovementReports => matches!(self, Self::WindowCovering),
+        }
     }
 
     /// The attributes an adapter must supply when it adds a device of this kind.
@@ -149,8 +177,13 @@ impl DeviceKind {
             .collect()
     }
 
-    /// The clusters of the kind, the Identify cluster first.
+    /// The clusters of the kind without any part feature, the Identify cluster first.
     pub(crate) fn clusters(self) -> Vec<ClusterSpec> {
+        self.clusters_with(Features::NONE)
+    }
+
+    /// The clusters of a part of this kind with these features, the Identify cluster first.
+    pub(crate) fn clusters_with(self, features: Features) -> Vec<ClusterSpec> {
         let mut clusters = vec![identify_cluster()];
         match self {
             Self::OnOffLight | Self::OnOffPlugInUnit => clusters.push(on_off_cluster()),
@@ -181,6 +214,7 @@ impl DeviceKind {
             Self::LightSensor => clusters.push(illuminance_cluster()),
             Self::OccupancySensor => clusters.push(occupancy_cluster()),
             Self::GenericSwitch => clusters.push(switch_cluster()),
+            Self::WindowCovering => clusters.push(window_covering_cluster(features)),
         }
         clusters
     }
@@ -852,15 +886,116 @@ fn switch_cluster() -> ClusterSpec {
     }
 }
 
+/// The Window Covering cluster of a covering with lift, and with what the part's features add:
+/// the lift position, and the tilt with its position.
+///
+/// `Type` and `EndProductType` say what the covering is, which the bridge does not know. A
+/// covering with lift only keeps the cluster's defaults (a roller shade); one with tilt is the
+/// one type the cluster has for lift and tilt, of an unknown product. An adapter that knows
+/// better overrides both. `Mode` is read-only: it would reverse or calibrate the motor, which
+/// the bridge cannot do to a device behind an adapter.
+fn window_covering_cluster(features: Features) -> ClusterSpec {
+    let lift = features.has(PartFeature::LiftPosition);
+    let tilt = features.has(PartFeature::TiltPosition);
+    let closed = i64::from(window_covering::CLOSED);
+    let position = |attribute: Attribute| {
+        AttributeSpec::new(
+            attribute,
+            Kind::U16,
+            Initial::Default(Value::Null),
+            Access::ReadOnly,
+        )
+        .nullable()
+        .range(0, closed)
+    };
+    let fixed = |id, value: u8| {
+        AttributeSpec::new(
+            Attribute::Raw(window_covering::CLUSTER, id),
+            Kind::U8,
+            Initial::Default(Value::U8(value)),
+            Access::ReadOnly,
+        )
+    };
+
+    let mut feature_map = window_covering::FEATURE_LIFT;
+    let mut config = window_covering::CONFIG_OPERATIONAL | window_covering::CONFIG_ONLINE_RESERVED;
+    if lift {
+        feature_map |= window_covering::FEATURE_POSITION_AWARE_LIFT;
+        config |= window_covering::CONFIG_LIFT_POSITION_AWARE;
+    }
+    if tilt {
+        feature_map |= window_covering::FEATURE_TILT | window_covering::FEATURE_POSITION_AWARE_TILT;
+        config |= window_covering::CONFIG_TILT_POSITION_AWARE;
+    }
+    let (covering_type, product) = if tilt {
+        (
+            window_covering::TYPE_TILT_BLIND_LIFT_AND_TILT,
+            window_covering::END_PRODUCT_UNKNOWN,
+        )
+    } else {
+        (
+            window_covering::TYPE_ROLLER_SHADE,
+            window_covering::END_PRODUCT_ROLLER_SHADE,
+        )
+    };
+
+    // In the order of the attribute ids.
+    let mut attributes = vec![
+        fixed(window_covering::TYPE, covering_type),
+        fixed(window_covering::CONFIG_STATUS, config),
+        AttributeSpec::new(
+            Attribute::CoveringOperationalStatus,
+            Kind::U8,
+            Initial::Default(Value::U8(0)),
+            Access::ReadOnly,
+        )
+        .range(0, i64::from(window_covering::STATUS_MAX)),
+    ];
+    if lift {
+        attributes.push(position(Attribute::TargetLiftPosition));
+    }
+    if tilt {
+        attributes.push(position(Attribute::TargetTiltPosition));
+    }
+    attributes.push(fixed(window_covering::END_PRODUCT_TYPE, product));
+    if lift {
+        attributes.push(position(Attribute::LiftPosition));
+    }
+    if tilt {
+        attributes.push(position(Attribute::TiltPosition));
+    }
+    attributes.push(fixed(window_covering::MODE, 0));
+
+    let mut commands = vec![
+        window_covering::UP_OR_OPEN,
+        window_covering::DOWN_OR_CLOSE,
+        window_covering::STOP_MOTION,
+    ];
+    if lift {
+        commands.push(window_covering::GO_TO_LIFT_PERCENTAGE);
+    }
+    if tilt {
+        commands.push(window_covering::GO_TO_TILT_PERCENTAGE);
+    }
+    ClusterSpec {
+        id: window_covering::CLUSTER,
+        revision: window_covering::REVISION,
+        feature_map,
+        attributes,
+        commands,
+        events: vec![],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::vec;
 
     use matter_rs_engine::{Kind, Value};
 
-    use super::{Access, AttributeSpec, DeviceKind, Initial};
-    use crate::ids::{color_control, identify};
-    use crate::model::Attribute;
+    use super::{Access, AttributeSpec, ClusterSpec, DeviceKind, Initial};
+    use crate::ids::{color_control, identify, window_covering as wc};
+    use crate::model::{Attribute, Features, PartFeature};
 
     #[test]
     fn names_round_trip() {
@@ -964,6 +1099,139 @@ mod tests {
             vec![Attribute::Occupancy]
         );
         assert!(DeviceKind::GenericSwitch.required_attributes().is_empty());
+        assert!(DeviceKind::WindowCovering.required_attributes().is_empty());
+    }
+
+    fn covering(features: &[PartFeature]) -> ClusterSpec {
+        DeviceKind::WindowCovering
+            .clusters_with(Features::of(features))
+            .into_iter()
+            .find(|cluster| cluster.id == wc::CLUSTER)
+            .unwrap()
+    }
+
+    fn default_of(cluster: &ClusterSpec, id: matter_rs_engine::AttributeId) -> Value {
+        match &cluster
+            .attribute(Attribute::Raw(cluster.id, id))
+            .unwrap()
+            .initial
+        {
+            Initial::Default(value) => value.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_covering_without_features_has_lift_only() {
+        let cluster = covering(&[]);
+        assert_eq!(cluster, DeviceKind::WindowCovering.clusters()[1]);
+        assert_eq!(cluster.revision, 8);
+        assert_eq!(cluster.feature_map, 0b0_0001);
+        assert_eq!(
+            cluster.commands,
+            vec![wc::UP_OR_OPEN, wc::DOWN_OR_CLOSE, wc::STOP_MOTION]
+        );
+        let ids: alloc::vec::Vec<u32> = cluster
+            .attributes
+            .iter()
+            .map(|a| a.attribute.path().1.raw())
+            .collect();
+        assert_eq!(ids, vec![0x00, 0x07, 0x0A, 0x0D, 0x17]);
+        assert_eq!(default_of(&cluster, wc::TYPE), Value::U8(0));
+        assert_eq!(default_of(&cluster, wc::END_PRODUCT_TYPE), Value::U8(0));
+        // Operational and the reserved online bit, no position awareness.
+        assert_eq!(default_of(&cluster, wc::CONFIG_STATUS), Value::U8(0b0_0011));
+        assert_eq!(default_of(&cluster, wc::MODE), Value::U8(0));
+        assert!(cluster.events.is_empty());
+    }
+
+    #[test]
+    fn a_lift_position_makes_the_covering_position_aware() {
+        let cluster = covering(&[PartFeature::LiftPosition]);
+        assert_eq!(cluster.feature_map, 0b0_0101);
+        assert_eq!(
+            cluster.commands,
+            vec![
+                wc::UP_OR_OPEN,
+                wc::DOWN_OR_CLOSE,
+                wc::STOP_MOTION,
+                wc::GO_TO_LIFT_PERCENTAGE
+            ]
+        );
+        let ids: alloc::vec::Vec<u32> = cluster
+            .attributes
+            .iter()
+            .map(|a| a.attribute.path().1.raw())
+            .collect();
+        assert_eq!(ids, vec![0x00, 0x07, 0x0A, 0x0B, 0x0D, 0x0E, 0x17]);
+        assert_eq!(default_of(&cluster, wc::CONFIG_STATUS), Value::U8(0b0_1011));
+        assert_eq!(default_of(&cluster, wc::TYPE), Value::U8(0));
+        for attribute in [Attribute::LiftPosition, Attribute::TargetLiftPosition] {
+            let spec = cluster.attribute(attribute).unwrap();
+            assert_eq!(spec.initial, Initial::Default(Value::Null));
+            assert!(spec.nullable);
+            assert_eq!(spec.range, Some((0, 10000)));
+            assert_eq!(spec.access, Access::ReadOnly);
+        }
+        assert!(cluster.attribute(Attribute::TiltPosition).is_none());
+        assert!(cluster.attribute(Attribute::TargetTiltPosition).is_none());
+    }
+
+    #[test]
+    fn a_tilt_position_adds_tilt_to_lift() {
+        let cluster = covering(&[PartFeature::LiftPosition, PartFeature::TiltPosition]);
+        assert_eq!(cluster.feature_map, 0b1_0111);
+        assert_eq!(
+            cluster.commands,
+            vec![
+                wc::UP_OR_OPEN,
+                wc::DOWN_OR_CLOSE,
+                wc::STOP_MOTION,
+                wc::GO_TO_LIFT_PERCENTAGE,
+                wc::GO_TO_TILT_PERCENTAGE
+            ]
+        );
+        let ids: alloc::vec::Vec<u32> = cluster
+            .attributes
+            .iter()
+            .map(|a| a.attribute.path().1.raw())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![0x00, 0x07, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x17]
+        );
+        assert_eq!(default_of(&cluster, wc::CONFIG_STATUS), Value::U8(0b1_1011));
+        assert_eq!(default_of(&cluster, wc::TYPE), Value::U8(8));
+        assert_eq!(default_of(&cluster, wc::END_PRODUCT_TYPE), Value::U8(255));
+
+        // Tilt without a lift position: lift stays, without its position.
+        let tilt_only = covering(&[PartFeature::TiltPosition]);
+        assert_eq!(tilt_only.feature_map, 0b1_0011);
+        assert!(tilt_only.attribute(Attribute::LiftPosition).is_none());
+        assert!(tilt_only.attribute(Attribute::TiltPosition).is_some());
+        assert!(!tilt_only.commands.contains(&wc::GO_TO_LIFT_PERCENTAGE));
+        assert!(tilt_only.commands.contains(&wc::GO_TO_TILT_PERCENTAGE));
+    }
+
+    #[test]
+    fn movement_reports_change_no_cluster_shape() {
+        assert_eq!(
+            covering(&[PartFeature::LiftPosition, PartFeature::MovementReports]),
+            covering(&[PartFeature::LiftPosition])
+        );
+    }
+
+    #[test]
+    fn features_belong_to_the_window_covering() {
+        for feature in PartFeature::ALL {
+            for kind in DeviceKind::ALL {
+                assert_eq!(
+                    kind.has_feature(feature),
+                    kind == DeviceKind::WindowCovering,
+                    "{kind:?} {feature:?}"
+                );
+            }
+        }
     }
 
     #[test]

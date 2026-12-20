@@ -14,12 +14,13 @@ use std::time::Duration;
 use matter_rs_bridge::ids::{
     boolean_state, bridged_device_basic_information as bdbi, color_control as cc, identify,
     illuminance_measurement, level_control as lc, occupancy_sensing, on_off, pressure_measurement,
-    switch, temperature_measurement,
+    switch, temperature_measurement, window_covering as wc,
 };
 use matter_rs_bridge::numbering::{AGGREGATOR, MAP_KEY, NEXT_KEY};
 use matter_rs_bridge::{
     Attribute, Bridge, CommandEvent, DeviceCommand, DeviceEvent, DeviceHandle, DeviceKey,
-    DeviceKind, DeviceSpec, Error, InitialValues, Options, PartSpec, SemanticTag, Timer,
+    DeviceKind, DeviceSpec, Error, InitialValues, Options, PartFeature, PartSpec, SemanticTag,
+    Timer,
 };
 use matter_rs_engine::testing::{EmittedEvent, FakeEngine, block_on};
 use matter_rs_engine::{
@@ -2008,5 +2009,240 @@ fn generic_switch_events() {
             part: 0
         })
     );
+    harness.stop();
+}
+
+/// A window covering with these features on endpoint 2.
+fn covering(harness: &Harness, features: &[PartFeature]) -> DeviceHandle {
+    let mut part = PartSpec::new(DeviceKind::WindowCovering);
+    part.features = features.to_vec();
+    harness.add(
+        DeviceSpec {
+            key: key("blind"),
+            name: "Blind".into(),
+            parts: vec![part],
+        },
+        InitialValues::new(),
+    )
+}
+
+#[test]
+fn a_window_covering_serves_what_its_features_name() {
+    for (features, feature_map, commands) in [
+        (&[][..], 0x01, vec![0x00, 0x01, 0x02]),
+        (
+            &[PartFeature::LiftPosition][..],
+            0x05,
+            vec![0x00, 0x01, 0x02, 0x05],
+        ),
+        (
+            &[PartFeature::LiftPosition, PartFeature::TiltPosition][..],
+            0x17,
+            vec![0x00, 0x01, 0x02, 0x05, 0x08],
+        ),
+    ] {
+        let harness = Harness::start();
+        covering(&harness, features);
+        let description = harness.endpoint(2);
+        assert_eq!(
+            description.device_types[0],
+            DeviceKind::WindowCovering.device_type()
+        );
+        assert_eq!(description.device_types[0].id.raw(), 0x0202);
+        let cluster = description.cluster(wc::CLUSTER).unwrap();
+        assert_eq!(cluster.feature_map, feature_map);
+        let accepted: Vec<u32> = cluster.accepted_commands.iter().map(|c| c.raw()).collect();
+        assert_eq!(accepted, commands);
+        assert_eq!(
+            harness.read(2, Attribute::CoveringOperationalStatus),
+            Some(Value::U8(0))
+        );
+        let lift = features.contains(&PartFeature::LiftPosition);
+        for attribute in [Attribute::LiftPosition, Attribute::TargetLiftPosition] {
+            assert_eq!(harness.read(2, attribute), lift.then_some(Value::Null));
+        }
+        let tilt = features.contains(&PartFeature::TiltPosition);
+        for attribute in [Attribute::TiltPosition, Attribute::TargetTiltPosition] {
+            assert_eq!(harness.read(2, attribute), tilt.then_some(Value::Null));
+        }
+        harness.stop();
+    }
+}
+
+#[test]
+fn window_covering_commands_reach_the_adapter_and_reports_end_the_movement() {
+    let harness = Harness::start();
+    let blind = covering(
+        &harness,
+        &[PartFeature::LiftPosition, PartFeature::TiltPosition],
+    );
+    block_on(blind.set(0, Attribute::LiftPosition, Value::U16(2000))).unwrap();
+    block_on(blind.set(0, Attribute::TiltPosition, Value::U16(0))).unwrap();
+    // A covering that stands still is where it is meant to be.
+    assert_eq!(
+        harness.read(2, Attribute::TargetLiftPosition),
+        Some(Value::U16(2000))
+    );
+    let status = || harness.read(2, Attribute::CoveringOperationalStatus);
+    let command = || {
+        let event = harness.next_command();
+        assert_eq!((event.key, event.part), (key("blind"), Some(0)));
+        event.command
+    };
+
+    // GoToLiftPercentage: the target is set, the covering closes, the adapter is told.
+    assert_eq!(
+        harness.invoke(
+            2,
+            wc::CLUSTER,
+            wc::GO_TO_LIFT_PERCENTAGE,
+            fields(&[(0, Value::U16(7500))])
+        ),
+        Status::Success
+    );
+    assert_eq!(
+        command(),
+        DeviceCommand::SetLiftPosition {
+            percent100ths: 7500
+        }
+    );
+    assert_eq!(
+        harness.read(2, Attribute::TargetLiftPosition),
+        Some(Value::U16(7500))
+    );
+    assert_eq!(
+        harness.read(2, Attribute::LiftPosition),
+        Some(Value::U16(2000))
+    );
+    assert_eq!(status(), Some(Value::U8(0b00_10_10)));
+
+    // The adapter reports the new position: the movement is over.
+    block_on(blind.set(0, Attribute::LiftPosition, Value::U16(7500))).unwrap();
+    assert_eq!(
+        harness.read(2, Attribute::LiftPosition),
+        Some(Value::U16(7500))
+    );
+    assert_eq!(status(), Some(Value::U8(0)));
+    assert_eq!(
+        blind.value(0, Attribute::CoveringOperationalStatus),
+        Some(Value::U8(0))
+    );
+
+    // Open, and a stop on the way.
+    assert_eq!(
+        harness.invoke(2, wc::CLUSTER, wc::UP_OR_OPEN, Value::Null),
+        Status::Success
+    );
+    assert_eq!(command(), DeviceCommand::OpenCovering);
+    assert_eq!(status(), Some(Value::U8(0b00_01_01)));
+    assert_eq!(
+        harness.read(2, Attribute::TargetLiftPosition),
+        Some(Value::U16(0))
+    );
+    assert_eq!(
+        harness.invoke(2, wc::CLUSTER, wc::STOP_MOTION, Value::Null),
+        Status::Success
+    );
+    assert_eq!(command(), DeviceCommand::StopCovering);
+    assert_eq!(status(), Some(Value::U8(0)));
+    block_on(blind.set(0, Attribute::LiftPosition, Value::U16(4100))).unwrap();
+    assert_eq!(
+        harness.read(2, Attribute::TargetLiftPosition),
+        Some(Value::U16(4100))
+    );
+    assert_eq!(
+        blind.value(0, Attribute::TargetLiftPosition),
+        Some(Value::U16(4100))
+    );
+
+    // Close and the tilt.
+    assert_eq!(
+        harness.invoke(2, wc::CLUSTER, wc::DOWN_OR_CLOSE, Value::Null),
+        Status::Success
+    );
+    assert_eq!(command(), DeviceCommand::CloseCovering);
+    assert_eq!(status(), Some(Value::U8(0b10_10_10)));
+    assert_eq!(
+        harness.invoke(
+            2,
+            wc::CLUSTER,
+            wc::GO_TO_TILT_PERCENTAGE,
+            fields(&[(0, Value::U16(5000))])
+        ),
+        Status::Success
+    );
+    assert_eq!(
+        command(),
+        DeviceCommand::SetTiltPosition {
+            percent100ths: 5000
+        }
+    );
+
+    // Out of range: the Matter status, nothing set, nothing for the adapter.
+    assert_eq!(
+        harness.invoke(
+            2,
+            wc::CLUSTER,
+            wc::GO_TO_LIFT_PERCENTAGE,
+            fields(&[(0, Value::U16(10001))])
+        ),
+        Status::ConstraintError
+    );
+    assert_eq!(
+        harness.invoke(2, wc::CLUSTER, wc::GO_TO_LIFT_PERCENTAGE, Value::Null),
+        Status::InvalidCommand
+    );
+    harness.no_command();
+    assert_eq!(
+        harness.read(2, Attribute::TargetLiftPosition),
+        Some(Value::U16(10000))
+    );
+
+    // The attributes are the bridge's: a client cannot write them, and a position out of
+    // range from the adapter is refused.
+    assert_eq!(
+        harness.write(2, wc::CLUSTER, wc::MODE, Value::U8(1)),
+        Status::UnsupportedWrite
+    );
+    assert!(matches!(
+        block_on(blind.set(0, Attribute::LiftPosition, Value::U16(10001))),
+        Err(Error::InvalidValue { .. })
+    ));
+    harness.stop();
+}
+
+#[test]
+fn a_window_covering_without_position_refuses_positions() {
+    let harness = Harness::start();
+    let blind = covering(&harness, &[]);
+    assert_eq!(
+        harness.invoke(
+            2,
+            wc::CLUSTER,
+            wc::GO_TO_LIFT_PERCENTAGE,
+            fields(&[(0, Value::U16(5000))])
+        ),
+        Status::UnsupportedCommand
+    );
+    harness.no_command();
+    assert!(matches!(
+        block_on(blind.set(0, Attribute::LiftPosition, Value::U16(5000))),
+        Err(Error::UnknownAttribute { .. })
+    ));
+    for (command, expected) in [
+        (wc::UP_OR_OPEN, DeviceCommand::OpenCovering),
+        (wc::DOWN_OR_CLOSE, DeviceCommand::CloseCovering),
+        (wc::STOP_MOTION, DeviceCommand::StopCovering),
+    ] {
+        assert_eq!(
+            harness.invoke(2, wc::CLUSTER, command, Value::Null),
+            Status::Success
+        );
+        assert_eq!(harness.next_command().command, expected);
+        assert_eq!(
+            harness.read(2, Attribute::CoveringOperationalStatus),
+            Some(Value::U8(0))
+        );
+    }
     harness.stop();
 }

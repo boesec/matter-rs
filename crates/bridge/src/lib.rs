@@ -192,7 +192,7 @@ pub use error::Error;
 pub use kinds::DeviceKind;
 pub use model::{
     Attribute, DeviceEvent, DeviceKey, DeviceSpec, InitialValues, MAX_DEVICE_KEY_LENGTH, MAX_PARTS,
-    PartIndex, PartSpec, SemanticTag, endpoint_count,
+    PartFeature, PartIndex, PartSpec, SemanticTag, endpoint_count,
 };
 pub use plan::{EndpointPlan, unique_id};
 #[cfg(feature = "std")]

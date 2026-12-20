@@ -78,6 +78,22 @@ pub enum DeviceCommand {
         /// How long the change should take.
         transition: Option<Duration>,
     },
+    /// Open a window covering fully: its lift, and its tilt where it has one.
+    OpenCovering,
+    /// Close a window covering fully: its lift, and its tilt where it has one.
+    CloseCovering,
+    /// Stop a window covering where it is.
+    StopCovering,
+    /// Move the lift of a window covering to a position.
+    SetLiftPosition {
+        /// The target in hundredths of a percent: `0` fully open, `10000` fully closed.
+        percent100ths: u16,
+    },
+    /// Move the tilt of a window covering to a position.
+    SetTiltPosition {
+        /// The target in hundredths of a percent: `0` fully open, `10000` fully closed.
+        percent100ths: u16,
+    },
     /// Identify the device to the user for a time; zero stops identification.
     Identify {
         /// How long to identify.

@@ -30,7 +30,9 @@ use crate::numbering::{AGGREGATOR, MAP_KEY, NEXT_KEY, Numbering, Slot};
 use crate::plan::{
     DevicePlan, EndpointPlan, Numbers, PlannedEndpoint, SharedSpecs, canonical, plan_device,
 };
-use crate::semantics::{CommandOutcome, WriteOutcome, translate_command, translate_write};
+use crate::semantics::{
+    CommandOutcome, WriteOutcome, follow_report, translate_command, translate_write,
+};
 use crate::sync::Lock;
 use crate::timer::Timer;
 
@@ -1236,7 +1238,9 @@ impl DeviceHandle {
     /// Reports a new value of an attribute of a part; subscribers of the node are told.
     ///
     /// The value is checked against the attribute's type and range. A change of a contact
-    /// sensor's `StateValue` also emits the Boolean State `StateChange` event.
+    /// sensor's `StateValue` also emits the Boolean State `StateChange` event. A position a
+    /// window covering reports ends the movement the bridge derived from the last command,
+    /// and the target position follows a covering that has stopped.
     ///
     /// # Errors
     ///
@@ -1250,45 +1254,79 @@ impl DeviceHandle {
     ) -> Result<(), Error> {
         let value = value.into();
         let attribute = canonical(attribute);
-        let (endpoint, cluster, id, value, state_change) = self.inner.state.with(|state| {
-            let device = state
-                .devices
-                .get(&self.key)
-                .ok_or_else(|| Error::UnknownDevice(self.key.clone()))?;
-            let planned = device
-                .endpoint(Some(part))
-                .ok_or_else(|| Error::UnknownPart {
-                    key: self.key.clone(),
-                    part,
-                })?;
-            let spec = planned
-                .attribute(attribute)
-                .ok_or_else(|| Error::UnknownAttribute {
+        let (endpoint, cluster, id, value, state_change, followers) =
+            self.inner.state.with(|state| {
+                let device = state
+                    .devices
+                    .get(&self.key)
+                    .ok_or_else(|| Error::UnknownDevice(self.key.clone()))?;
+                let planned = device
+                    .endpoint(Some(part))
+                    .ok_or_else(|| Error::UnknownPart {
+                        key: self.key.clone(),
+                        part,
+                    })?;
+                let spec = planned
+                    .attribute(attribute)
+                    .ok_or_else(|| Error::UnknownAttribute {
+                        key: self.key.clone(),
+                        part,
+                        attribute,
+                    })?;
+                let value = spec.check(&value).map_err(|reason| Error::InvalidValue {
                     key: self.key.clone(),
                     part,
                     attribute,
+                    reason,
                 })?;
-            let value = spec.check(&value).map_err(|reason| Error::InvalidValue {
-                key: self.key.clone(),
-                part,
-                attribute,
-                reason,
+                let (cluster, id) = attribute.path();
+                let state_change = attribute == Attribute::StateValue
+                    && planned.values.get(&(cluster, id)) != Some(&value)
+                    && planned
+                        .cluster(cluster)
+                        .is_some_and(|c| c.events.contains(&boolean_state::STATE_CHANGE));
+                let followers = follow_report(planned, attribute, &value);
+                Ok::<_, Error>((
+                    planned.plan.endpoint,
+                    cluster,
+                    id,
+                    value,
+                    state_change,
+                    followers,
+                ))
             })?;
-            let (cluster, id) = attribute.path();
-            let state_change = attribute == Attribute::StateValue
-                && planned.values.get(&(cluster, id)) != Some(&value)
-                && planned
-                    .cluster(cluster)
-                    .is_some_and(|c| c.events.contains(&boolean_state::STATE_CHANGE));
-            Ok::<_, Error>((planned.plan.endpoint, cluster, id, value, state_change))
-        })?;
-        self.inner
-            .node
-            .set_attribute(endpoint, cluster, id, value.clone())
-            .await?;
-        self.inner
-            .state
-            .with(|state| state.store_value(endpoint, cluster, id, value.clone()));
+        if followers.is_empty() {
+            self.inner
+                .node
+                .set_attribute(endpoint, cluster, id, value.clone())
+                .await?;
+            self.inner
+                .state
+                .with(|state| state.store_value(endpoint, cluster, id, value.clone()));
+        } else {
+            // The reported value and what follows from it, in one step.
+            let mut values = Vec::with_capacity(followers.len() + 1);
+            values.push(AttributeValue {
+                endpoint,
+                cluster,
+                attribute: id,
+                value: value.clone(),
+            });
+            values.extend(followers.into_iter().map(|(cluster, attribute, value)| {
+                AttributeValue {
+                    endpoint,
+                    cluster,
+                    attribute,
+                    value,
+                }
+            }));
+            self.inner.node.set_attributes(values.clone()).await?;
+            self.inner.state.with(|state| {
+                for value in values {
+                    state.store_value(value.endpoint, value.cluster, value.attribute, value.value);
+                }
+            });
+        }
         if state_change {
             self.inner
                 .node
