@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from harness.chiptool import RESPONSE_FAILURE, ChipTool, EventRecord
+from harness.chiptool import ChipTool, EventRecord
 from harness.config import HarnessConfig
 from harness.docker import remove_volume
 from harness.mqtt import (
@@ -60,6 +60,8 @@ MULTI_PRESS_COMPLETE = 6
 WINDOW_COVERING_CLUSTER = 0x0102
 BLIND_POSITION_TOPIC = f"{SOURCE}/status/window-blind/position"
 BLIND_SET = f"{SOURCE}/set/window-blind"
+# What chip-tool prints when the node answers a command with a status.
+COMMAND_FAILURE = r"Run command failure: (.*)"
 # Lift and position aware lift.
 BLIND_FEATURES = 0x05
 # `OperationalStatus` while the lift closes: the covering as a whole and its lift, both closing.
@@ -443,7 +445,8 @@ def test_mqtt_window_covering(mqtt_commissioned: ChipTool, mqtt_broker: Mosquitt
             60.0,
             expect_success=False,
         )
-        assert "CONSTRAINT_ERROR" in refused.expect_pattern(RESPONSE_FAILURE).group(1)
+        # chip-tool reports the status of a refused command as the failure of its run.
+        assert "CONSTRAINT_ERROR" in refused.expect_pattern(COMMAND_FAILURE).group(1)
         time.sleep(2.0)
         published = [line for line in watcher.lines[mark:] if line.startswith(f"{BLIND_SET}/")]
         assert not published, f"a refused command was published: {published}"
