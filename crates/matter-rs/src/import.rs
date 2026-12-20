@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use matter_rs_adapter_mqtt::z2m::{
     AvailabilitySetting, ImportOptions, devices_topic, fetch_import_data, parse_bridge_info,
-    parse_device_list, plan_import,
+    parse_device_list, plan_import, read_device_options,
 };
 use matter_rs_config::{AdapterConfig, Environment, Error, Platform, SystemEnvironment, load};
 
@@ -151,7 +151,7 @@ pub(crate) fn run(config: Option<PathBuf>, args: &ImportArgs) -> ExitCode {
         .bridge_info
         .as_deref()
         .map_or(AvailabilitySetting::Unknown, parse_bridge_info);
-    let devices = match parse_device_list(&fetched.devices) {
+    let mut devices = match parse_device_list(&fetched.devices) {
         Ok(devices) => devices,
         Err(error) => {
             return fail(&format!(
@@ -160,6 +160,12 @@ pub(crate) fn run(config: Option<PathBuf>, args: &ImportArgs) -> ExitCode {
             ));
         }
     };
+    // The device list does not say which way a cover counts its position; the bridge
+    // information does. Without it the direction stays unknown, and the written table says
+    // that the default of Zigbee2MQTT was assumed.
+    if let Some(info) = fetched.bridge_info.as_deref() {
+        read_device_options(&mut devices, info);
+    }
 
     // Ids the configuration defines are never written a second time, wherever they are.
     let defined: BTreeSet<String> = config.devices.keys().cloned().collect();
