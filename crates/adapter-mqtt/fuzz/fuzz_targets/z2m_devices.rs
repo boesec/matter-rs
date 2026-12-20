@@ -1,7 +1,7 @@
 //! Feeds arbitrary input to the Zigbee2MQTT import: as the device list a broker delivers, as
-//! changes to a well-formed device list (lights, sensors, buttons, window coverings), and as
-//! the devices file an import appends to. None of it may panic, and whatever the import writes
-//! must be a valid devices file.
+//! changes to a well-formed device list (lights, sensors, buttons, window coverings,
+//! thermostats), and as the devices file an import appends to. None of it may panic, and
+//! whatever the import writes must be a valid devices file.
 //!
 //! Run with `cargo fuzz run z2m_devices` from `crates/adapter-mqtt` (nightly toolchain, Linux).
 //!
@@ -34,12 +34,16 @@ const OPTIONS: ImportOptions<'static> = ImportOptions {
 /// the options that decide which way a position counts.
 const COVERS: &str = include_str!("../../tests/fixtures/z2m/covers.json");
 
-/// Both lists as one.
+/// A well-formed list of thermostats: one that heats, some that heat and cool, with and
+/// without an auto mode and a dead band, and some no thermostat can be made from.
+const CLIMATES: &str = include_str!("../../tests/fixtures/z2m/climates.json");
+
+/// The lists as one.
 fn list() -> &'static Json {
     static PARSED: OnceLock<Json> = OnceLock::new();
     PARSED.get_or_init(|| {
         let mut entries = Vec::new();
-        for text in [LIST, COVERS] {
+        for text in [LIST, COVERS, CLIMATES] {
             let Json::Array(list) = serde_json::from_str(text).expect("the device list is JSON")
             else {
                 panic!("the device list is an array");
