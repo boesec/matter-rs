@@ -8,7 +8,9 @@
 name: Release
 
 on:
+  # TEMPORARY: dry run of the branch before the workflow exists on the default branch
   push:
+    branches: ["feat/IM-09-distribution-packages"]
     tags: ["v*"]
   workflow_dispatch:
     inputs:
