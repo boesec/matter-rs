@@ -585,11 +585,16 @@ impl Runner {
         let mut initial = InitialValues::new().reachable(false);
         let mut seen = Vec::with_capacity(resolved.items.len());
         for item in &resolved.items {
+            let Some(attribute) = item.attribute.attribute else {
+                // An item that carries commands has no value to wait for.
+                seen.push(true);
+                continue;
+            };
             let value = item
                 .constant
                 .clone()
                 .unwrap_or_else(|| attributes::placeholder(item.attribute));
-            initial = initial.with(item.part, item.attribute.attribute, value);
+            initial = initial.with(item.part, attribute, value);
             seen.push(item.constant.is_some());
         }
         for switch in &resolved.switches {
@@ -1237,9 +1242,13 @@ impl Runner {
                     let state = &self.devices[device];
                     let item = &state.resolved.items[item_index];
                     let ty = item.attribute.value_type;
+                    // Only an item with an attribute has a status topic to be routed from.
+                    let Some(attribute) = item.attribute.attribute else {
+                        continue;
+                    };
                     match item.transform().inbound(ty, parsed.clone()) {
                         Ok(value) => {
-                            let (part, attribute) = (item.part, item.attribute.attribute);
+                            let part = item.part;
                             if let Err(error) = state.handle.set(part, attribute, value).await {
                                 // A device the host has just removed is still routed until
                                 // its change is taken, a moment later: nothing to warn about.
@@ -1416,6 +1425,26 @@ impl Runner {
                 self.set_item(device, part, "color-x", Value::U16(x));
                 self.set_item(device, part, "color-y", Value::U16(y));
             }
+            DeviceCommand::OpenCovering => {
+                self.set_item(device, part, "command", Value::U8(attributes::COMMAND_OPEN));
+            }
+            DeviceCommand::CloseCovering => {
+                self.set_item(
+                    device,
+                    part,
+                    "command",
+                    Value::U8(attributes::COMMAND_CLOSE),
+                );
+            }
+            DeviceCommand::StopCovering => {
+                self.set_item(device, part, "command", Value::U8(attributes::COMMAND_STOP));
+            }
+            DeviceCommand::SetLiftPosition { percent100ths } => {
+                self.set_item(device, part, "position", Value::U16(percent100ths));
+            }
+            DeviceCommand::SetTiltPosition { percent100ths } => {
+                self.set_item(device, part, "tilt", Value::U16(percent100ths));
+            }
             DeviceCommand::Rename(label) => {
                 let state = &self.devices[device];
                 match state.resolved.rename_topic.clone() {
@@ -1475,7 +1504,7 @@ impl Runner {
             .resolved
             .items
             .iter()
-            .find(|item| item.part == part && item.attribute.attribute == attribute)
+            .find(|item| item.part == part && item.attribute.attribute == Some(attribute))
         {
             Some(item) => self.publish_set(device, item, &value),
             None => log::debug!(

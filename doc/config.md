@@ -156,7 +156,7 @@ This section is optional.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `kind` | string, not empty | – | The device kind: `on-off-light`, `dimmable-light`, `color-temperature-light`, `extended-color-light`, `on-off-plug-in-unit`, `contact-sensor`, `temperature-sensor`, `humidity-sensor`, `pressure-sensor`, `light-sensor`, `occupancy-sensor` or `generic-switch`. A composed device lists its kinds in `parts` instead. |
+| `kind` | string, not empty | – | The device kind: `on-off-light`, `dimmable-light`, `color-temperature-light`, `extended-color-light`, `on-off-plug-in-unit`, `contact-sensor`, `temperature-sensor`, `humidity-sensor`, `pressure-sensor`, `light-sensor`, `occupancy-sensor`, `generic-switch` or `window-covering`. A composed device lists its kinds in `parts` instead. |
 | `adapter` | string, not empty | required | The id of the `[adapters.<id>]` table that feeds the device. |
 | `name` | string, 1 to 32 characters | – | The label controllers show; the table's id when absent. |
 | `parts` | array | – | The parts of a composed device, in order, each a kind with an optional label (a power strip with two sockets and a sensor). Replaces `kind`. |
@@ -172,7 +172,7 @@ Where the device lives on the broker: its `source`, the two leading topic levels
 | `source_availability` | a table with `topic`, `map` | – | For a source adapter that is no mqtt-smarthome instance: the topic on which it says whether it runs, and the payloads that say so. It replaces the `<adapter>/connected` check for this device; the device is unreachable until the topic says "available". |
 | `availability` | a table with `topic`, `map` | – | The topic on which the source says whether this device is there, and the payloads that say so. The device is reachable only while its source is available and this topic says "available"; it is unreachable until the topic has said so. Not read when absent. |
 | `online` | string, not empty | – | The item that reports whether the device itself is reachable (`<adapter>/status/<device>/<online>`, a boolean); the device is unreachable while it is false. Not read when absent. |
-| `items` | a table | – | Deviations per attribute, by the attribute's name (`on-off`, `level`, `temperature`, ..., and `name` for the device label). For a composed device only `name` may appear here; its parts map their attributes in `parts`. |
+| `items` | a table | – | Deviations per attribute, by the attribute's name (`on-off`, `level`, `temperature`, ..., and `name` for the device label). For a composed device only `name` may appear here; its parts map their attributes in `parts`. A `window-covering` has `position`, `tilt` and `moving` only when they are named here (an empty table `{}` takes the convention's topics), and can do what is named. |
 | `events` | a table with `map` | – | For a single `generic-switch` device: where the source publishes the button's action value and which values are which presses. A composed device names the table of each switch part in `parts`. |
 | `parts` | array | – | For a composed device: one entry per part, in the order of the device's `parts`. The default item of attribute `x` of part `i` is `<i>/<x>`, or `<prefix>/<x>`. |
 

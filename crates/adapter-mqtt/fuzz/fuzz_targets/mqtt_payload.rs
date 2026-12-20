@@ -1,6 +1,8 @@
 //! Feeds arbitrary bytes to everything the MQTT adapter parses from outside: a broker payload
-//! through every transform and attribute type, a `mapping` table from the configuration, and a
-//! broker URL. None of it may panic.
+//! through every transform and attribute type (numbers, booleans and the words of a window
+//! covering), a `mapping` table from the configuration, and a broker URL. None of it may panic,
+//! a word that is read is one of the attribute's words, and what a mapping resolves to keeps
+//! the rules of its kind.
 //!
 //! Run with `cargo fuzz run mqtt_payload` from `crates/adapter-mqtt` (nightly toolchain, Linux).
 //!
@@ -13,6 +15,7 @@ use libfuzzer_sys::fuzz_target;
 use matter_rs_adapter_mqtt::mapping::{DeviceDefinition, PartDefinition, resolve};
 use matter_rs_adapter_mqtt::{BrokerUrl, Mapping, Transform, ValueType, attributes, payload};
 use matter_rs_bridge::{DeviceKey, DeviceKind};
+use matter_rs_engine::Value;
 
 /// The transforms the payload runs through, besides the identity.
 fn transforms() -> Vec<Transform> {
@@ -41,7 +44,36 @@ fn transforms() -> Vec<Transform> {
             ],
             ..Transform::default()
         },
+        // The source's own words for what a window covering does, in a JSON message.
+        Transform {
+            path: Some(String::from("/state")),
+            map: vec![
+                (String::from("OPEN"), serde_json::Value::from("open")),
+                (String::from("CLOSE"), serde_json::Value::from("close")),
+                (String::from("STOP"), serde_json::Value::from("stop")),
+                (String::from("opening"), serde_json::Value::from("opening")),
+            ],
+            ..Transform::default()
+        },
     ]
+}
+
+/// Reads a payload as one attribute and checks what comes out: a word is one of the
+/// attribute's words, and the way back to the broker does not panic either.
+fn read(transform: &Transform, ty: ValueType, payload: Option<serde_json::Value>) {
+    let Ok(value) = transform.inbound(ty, payload) else {
+        return;
+    };
+    if matches!(ty, ValueType::Choice(_)) {
+        assert!(
+            ty.word_of(&value).is_some(),
+            "a payload was read as a word the attribute does not have: {value:?}"
+        );
+        if transform.map.is_empty() {
+            assert!(transform.outbound(ty, &value).is_some());
+        }
+    }
+    let _ = transform.outbound(ty, &value);
 }
 
 fn serde_json_true() -> serde_json::Value {
@@ -57,9 +89,14 @@ fuzz_target!(|data: &[u8]| {
     let parsed = payload::parse(data);
     for transform in transforms() {
         for attribute in attributes::ALL {
-            let _ = transform.inbound(attribute.value_type, parsed.clone());
+            read(&transform, attribute.value_type, parsed.clone());
+            // Any value the bridge could hand over is published or dropped, never a panic.
+            if let Some(&byte) = data.first() {
+                let _ = transform.outbound(attribute.value_type, &Value::U8(byte));
+                let _ = attribute.value_type.word_of(&Value::U8(byte));
+            }
         }
-        let _ = transform.inbound(ValueType::Bool, parsed.clone());
+        read(&transform, ValueType::Bool, parsed.clone());
     }
     if let Some(value) = &parsed {
         let _ = payload::to_bool(value);
@@ -84,9 +121,22 @@ fuzz_target!(|data: &[u8]| {
             };
             if let Ok(resolved) = resolve(&definition) {
                 for item in &resolved.items {
-                    let _ = item
-                        .transform()
-                        .inbound(item.attribute.value_type, parsed.clone());
+                    read(item.transform(), item.attribute.value_type, parsed.clone());
+                    assert!(
+                        item.attribute.kinds.contains(&kind),
+                        "`{}` was resolved for a kind that does not serve it",
+                        item.attribute.name
+                    );
+                    // An item that only carries commands is never read from the broker.
+                    if item.attribute.is_command() {
+                        assert!(item.status_topic.is_none());
+                    }
+                }
+                // A feature is only ever switched on for a kind that has it.
+                for part in &resolved.spec.parts {
+                    for feature in &part.features {
+                        assert!(part.kind.has_feature(*feature));
+                    }
                 }
             }
         }

@@ -424,6 +424,87 @@ fn import_with_information_that_does_not_say_warns_and_writes_both_levels() {
     assert!(written.contains("\navailability = { topic = "), "{written}");
 }
 
+/// Imports the invented list of covers with the retained bridge information `info` (none when
+/// `None`) and returns the devices file the run wrote.
+fn import_covers(name: &str, info: Option<&str>) -> String {
+    let directory = scratch(name);
+    let port = start_broker();
+    let covers =
+        fs::read(workspace_root().join("crates/adapter-mqtt/tests/fixtures/z2m/covers.json"))
+            .expect("read the covers fixture");
+    retain(port, "zigbee2mqtt/bridge/devices", covers);
+    if let Some(info) = info {
+        retain(port, "zigbee2mqtt/bridge/info", bridge_info(info));
+    }
+    let path = config(&directory, port, "devices_file = \"devices.toml\"\n\n");
+    let output = import(&path).output().expect("run the import");
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let written = fs::read_to_string(directory.join("devices.toml")).expect("the file is written");
+    let _ = fs::remove_dir_all(&directory);
+    written
+}
+
+/// What the file says about the device with `address`: its comment, with the wrapped lines
+/// joined, and its table, up to the comment of the next device.
+fn section(written: &str, address: &str) -> String {
+    let start = written
+        .lines()
+        .position(|line| line.starts_with("# ") && line.contains(&format!("({address})")))
+        .unwrap_or_else(|| panic!("no device {address} in the file:\n{written}"));
+    let lines: Vec<&str> = written
+        .lines()
+        .skip(start)
+        .enumerate()
+        .take_while(|(index, line)| {
+            *index == 0 || !(line.starts_with("# ") && line.contains("(0x"))
+        })
+        .map(|(_, line)| line)
+        .collect();
+    lines.join("\n").replace("\n# ", " ")
+}
+
+const SHUTTER: &str = "0x0000000000000b01";
+const INVERTED_BLIND: &str = "0x0000000000000b04";
+
+#[test]
+fn import_reads_the_direction_of_a_cover_from_the_bridge_information() {
+    let written = import_covers("covers-info", Some("bridge-info-covers"));
+
+    // `invert_cover` is set for this blind: it counts 0 as open, as Matter does, so its
+    // positions are taken as they are.
+    let inverted = section(&written, INVERTED_BLIND);
+    assert!(
+        inverted.contains("`invert_cover` option is set in Zigbee2MQTT: 0 is open"),
+        "{inverted}"
+    );
+    assert!(inverted.contains("scale = [0, 100]"), "{inverted}");
+    assert!(!inverted.contains("invert = true\n"), "{inverted}");
+    assert!(!inverted.contains("invert = true }"), "{inverted}");
+
+    // The shutter is listed without the option, so it has the default: 100 is open, and the
+    // mapping reverses it.
+    let shutter = section(&written, SHUTTER);
+    assert!(
+        shutter.contains("`invert_cover` option is not set in Zigbee2MQTT: 100 is open"),
+        "{shutter}"
+    );
+    assert!(shutter.contains("invert = true"), "{shutter}");
+}
+
+#[test]
+fn import_without_bridge_information_assumes_the_default_direction_and_says_so() {
+    let written = import_covers("covers-no-info", None);
+    for address in [SHUTTER, INVERTED_BLIND] {
+        let cover = section(&written, address);
+        assert!(
+            cover.contains("could not read the cover's `invert_cover` option and assumes"),
+            "{cover}"
+        );
+        assert!(cover.contains("invert = true"), "{cover}");
+        assert!(!cover.contains("option is set in Zigbee2MQTT"), "{cover}");
+    }
+}
+
 #[test]
 fn reimport_appends_and_keeps_a_hand_edited_file_byte_for_byte() {
     let directory = scratch("reimport");

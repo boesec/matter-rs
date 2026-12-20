@@ -24,6 +24,7 @@ from harness.docker import remove_volume
 from harness.mqtt import (
     ADAPTER_CONNECTED,
     ADAPTER_LOST,
+    BLIND_SOURCE,
     INSTANCE,
     LAMP_ENDPOINT,
     REMOTE_TOPIC,
@@ -35,6 +36,7 @@ from harness.mqtt import (
     mqtt_sections,
     mqtt_service_discriminator,
     mqtt_service_port,
+    open_percent_to_position,
     percent_to_level,
 )
 from harness.process import HarnessError
@@ -55,6 +57,15 @@ SHORT_RELEASE = 3
 LONG_RELEASE = 4
 MULTI_PRESS_ONGOING = 5
 MULTI_PRESS_COMPLETE = 6
+WINDOW_COVERING_CLUSTER = 0x0102
+BLIND_POSITION_TOPIC = f"{SOURCE}/status/window-blind/position"
+BLIND_SET = f"{SOURCE}/set/window-blind"
+# What chip-tool prints when the node answers a command with a status.
+COMMAND_FAILURE = r"Run command failure: (.*)"
+# Lift and position aware lift.
+BLIND_FEATURES = 0x05
+# `OperationalStatus` while the lift closes: the covering as a whole and its lift, both closing.
+LIFT_CLOSING = 0b1010
 # What a single press reports: the event ids with their fields.
 SINGLE_PRESS = [
     (INITIAL_PRESS, {"NewPosition": 1}),
@@ -244,9 +255,23 @@ def test_mqtt_reachability_follows_the_source(mqtt_commissioned: ChipTool, mqtt_
     assert mqtt_broker.read_retained_val(f"{INSTANCE}/status/devices/thermometer/reachable") is True
 
 
+def covering_endpoint(tool: ChipTool) -> int:
+    """The endpoint of the blind: the one below the aggregator that serves the Window Covering cluster."""
+    known = {LAMP_ENDPOINT, THERMOMETER_ENDPOINT}
+    found = []
+    for endpoint in tool.read_parts_list(MQTT_CHIPTOOL_NODE_ID, AGGREGATOR):
+        if endpoint in known:
+            continue
+        servers = tool.read_list("descriptor", "server-list", "ServerList", MQTT_CHIPTOOL_NODE_ID, endpoint)
+        if str(WINDOW_COVERING_CLUSTER) in servers:
+            found.append(endpoint)
+    assert len(found) == 1, f"one window covering is expected below the aggregator: {found}"
+    return found[0]
+
+
 def switch_endpoints(tool: ChipTool) -> tuple[int, list[int]]:
     """The endpoint of the single button and the endpoints of the remote's buttons, in order."""
-    known = {LAMP_ENDPOINT, THERMOMETER_ENDPOINT}
+    known = {LAMP_ENDPOINT, THERMOMETER_ENDPOINT, covering_endpoint(tool)}
     candidates = [part for part in tool.read_parts_list(MQTT_CHIPTOOL_NODE_ID, AGGREGATOR) if part not in known]
     parts = {endpoint: tool.read_parts_list(MQTT_CHIPTOOL_NODE_ID, endpoint) for endpoint in candidates}
     parents = [endpoint for endpoint, below in parts.items() if below]
@@ -356,6 +381,79 @@ def test_mqtt_action_becomes_switch_events(mqtt_commissioned: ChipTool, mqtt_bro
     assert len(events_after(tool, second, 0, 3)) == 3
 
 
+def test_mqtt_window_covering(mqtt_commissioned: ChipTool, mqtt_broker: MosquittoBroker) -> None:
+    """A position on MQTT is the covering's position, and the covering's commands become `set` messages."""
+    tool = mqtt_commissioned
+    node = str(MQTT_CHIPTOOL_NODE_ID)
+    blind = covering_endpoint(tool)
+
+    def read(attribute: str, label: str, expected: str) -> str:
+        return read_until(tool, "windowcovering", attribute, label, blind, expected)
+
+    # The mapping lists a position and no tilt: lift, position aware.
+    assert read("feature-map", "FeatureMap", str(BLIND_FEATURES)) == str(BLIND_FEATURES)
+    # The source has not said where the blind is, and no position is made up for it.
+    current = read("current-position-lift-percent100ths", "CurrentPositionLiftPercent100ths", "null")
+    assert current == "null", f"a position before the source reported one: {current}"
+
+    # MQTT to Matter: 75 % open on the broker is 25 % closed for the controller.
+    mqtt_broker.publish(BLIND_POSITION_TOPIC, "75", retain=True)
+    expected = str(open_percent_to_position(75))
+    current = read("current-position-lift-percent100ths", "CurrentPositionLiftPercent100ths", expected)
+    assert current == expected, f"CurrentPositionLiftPercent100ths after 75 % open: {current}"
+    # The blind is where it says it is: that is its target, and it stands still.
+    assert read("target-position-lift-percent100ths", "TargetPositionLiftPercent100ths", expected) == expected
+    assert read("operational-status", "OperationalStatus", "0") == "0"
+
+    watcher = mqtt_broker.subscribe(f"{SOURCE}/#", "blind-watch")
+    try:
+        # The retained status items arrive first; everything after the mark is new traffic.
+        time.sleep(2.0)
+        mark = watcher.mark()
+        # Matter to MQTT: 60 % closed is published in the source's terms, 40 % open.
+        tool.run("blind-go-to-lift", ("windowcovering", "go-to-lift-percentage", "6000", node, str(blind)), 60.0)
+        watcher.wait_for(rf"^{BLIND_SET}/position 40$", 30.0, since=mark)
+        # The bridge serves the target and the direction until the source reports the position.
+        assert read("target-position-lift-percent100ths", "TargetPositionLiftPercent100ths", "6000") == "6000"
+        assert read("operational-status", "OperationalStatus", str(LIFT_CLOSING)) == str(LIFT_CLOSING)
+        current = read("current-position-lift-percent100ths", "CurrentPositionLiftPercent100ths", expected)
+        assert current == expected, f"the command changed the position the source reported: {current}"
+
+        # The source arrives: the position follows and the movement ends.
+        mqtt_broker.publish(BLIND_POSITION_TOPIC, "40", retain=True)
+        current = read("current-position-lift-percent100ths", "CurrentPositionLiftPercent100ths", "6000")
+        assert current == "6000", f"CurrentPositionLiftPercent100ths after 40 % open: {current}"
+        assert read("operational-status", "OperationalStatus", "0") == "0"
+
+        # Open and stop are words on the `command` item.
+        mark = watcher.mark()
+        tool.run("blind-up-or-open", ("windowcovering", "up-or-open", node, str(blind)), 60.0)
+        watcher.wait_for(rf"^{BLIND_SET}/command open$", 30.0, since=mark)
+        assert read("target-position-lift-percent100ths", "TargetPositionLiftPercent100ths", "0") == "0"
+        mark = watcher.mark()
+        tool.run("blind-stop-motion", ("windowcovering", "stop-motion", node, str(blind)), 60.0)
+        watcher.wait_for(rf"^{BLIND_SET}/command stop$", 30.0, since=mark)
+        # Stopped where the source saw it last.
+        assert read("target-position-lift-percent100ths", "TargetPositionLiftPercent100ths", "6000") == "6000"
+        assert read("operational-status", "OperationalStatus", "0") == "0"
+
+        # More than 100 % is refused with the Matter status, and nothing is published for it.
+        mark = watcher.mark()
+        refused = tool.run(
+            "blind-go-to-lift-out-of-range",
+            ("windowcovering", "go-to-lift-percentage", "10001", node, str(blind)),
+            60.0,
+            expect_success=False,
+        )
+        # chip-tool reports the status of a refused command as the failure of its run.
+        assert "CONSTRAINT_ERROR" in refused.expect_pattern(COMMAND_FAILURE).group(1)
+        time.sleep(2.0)
+        published = [line for line in watcher.lines[mark:] if line.startswith(f"{BLIND_SET}/")]
+        assert not published, f"a refused command was published: {published}"
+    finally:
+        watcher.stop()
+
+
 def test_mqtt_broker_restart_recovers(
     mqtt_commissioned: ChipTool, mqtt_broker: MosquittoBroker, mqtt_service_dut: MqttServiceDut
 ) -> None:
@@ -417,6 +515,13 @@ def test_mqtt_sections_are_complete() -> None:
     tables = [part["events"] for part in remote["mapping"]["parts"]]
     assert all(table["status"] == REMOTE_TOPIC and table["path"] == "/action" for table in tables)
     assert tables[1]["map"] == {"2_single": "press", "2_triple": "multi-press-3"}
+    blind = parsed["devices"]["window-blind"]
+    assert blind["kind"] == "window-covering"
+    assert blind["mapping"]["source"] == BLIND_SOURCE
+    assert blind["mapping"]["items"] == {"position": {"scale": [0, 100], "invert": True}}
+    assert open_percent_to_position(100) == 0
+    assert open_percent_to_position(75) == 2500
+    assert open_percent_to_position(0) == 10000
     assert percent_to_level(0) == 1
     assert percent_to_level(100) == 254
     assert percent_to_level(50) == 128

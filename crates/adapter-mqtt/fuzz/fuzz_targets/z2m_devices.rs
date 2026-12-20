@@ -1,6 +1,7 @@
 //! Feeds arbitrary input to the Zigbee2MQTT import: as the device list a broker delivers, as
-//! changes to a well-formed device list, and as the devices file an import appends to. None of
-//! it may panic, and whatever the import writes must be a valid devices file.
+//! changes to a well-formed device list (lights, sensors, buttons, window coverings), and as
+//! the devices file an import appends to. None of it may panic, and whatever the import writes
+//! must be a valid devices file.
 //!
 //! Run with `cargo fuzz run z2m_devices` from `crates/adapter-mqtt` (nightly toolchain, Linux).
 //!
@@ -29,9 +30,24 @@ const OPTIONS: ImportOptions<'static> = ImportOptions {
     availability: AvailabilitySetting::Unknown,
 };
 
+/// A well-formed list of window coverings: with and without a position, with a tilt, with
+/// the options that decide which way a position counts.
+const COVERS: &str = include_str!("../../tests/fixtures/z2m/covers.json");
+
+/// Both lists as one.
 fn list() -> &'static Json {
     static PARSED: OnceLock<Json> = OnceLock::new();
-    PARSED.get_or_init(|| serde_json::from_str(LIST).expect("the device list is JSON"))
+    PARSED.get_or_init(|| {
+        let mut entries = Vec::new();
+        for text in [LIST, COVERS] {
+            let Json::Array(list) = serde_json::from_str(text).expect("the device list is JSON")
+            else {
+                panic!("the device list is an array");
+            };
+            entries.extend(list);
+        }
+        Json::Array(entries)
+    })
 }
 
 /// The first devices of the list: a single one, a light with every feature, a composed one.
@@ -222,7 +238,18 @@ fuzz_target!(|data: &[u8]| {
     if let (Some((pick, changes)), Json::Array(entries)) = (data.split_first(), list()) {
         let mut entry = entries[usize::from(*pick) % entries.len()].clone();
         mutate(&mut entry, &mut Bytes(changes));
-        if let Ok(devices) = parse_device_list(Json::Array(vec![entry]).to_string().as_bytes()) {
+        if let Ok(mut devices) = parse_device_list(Json::Array(vec![entry]).to_string().as_bytes())
+        {
+            // What the bridge information said about the direction of a cover: nothing, not
+            // inverted, inverted.
+            let direction = match changes.first().map(|byte| byte % 3) {
+                Some(1) => Some(false),
+                Some(2) => Some(true),
+                _ => None,
+            };
+            for device in &mut devices {
+                device.invert_cover = direction;
+            }
             import(&devices);
         }
     }

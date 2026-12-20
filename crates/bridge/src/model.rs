@@ -16,7 +16,7 @@ use crate::error::Error;
 use crate::ids::{
     boolean_state, color_control, identify, illuminance_measurement, level_control,
     occupancy_sensing, on_off, pressure_measurement, relative_humidity_measurement, switch,
-    temperature_measurement,
+    temperature_measurement, window_covering,
 };
 use crate::kinds::DeviceKind;
 
@@ -150,11 +150,79 @@ impl DeviceSpec {
     }
 }
 
+/// What a part can do beyond the least its kind does.
+///
+/// A kind is a device type with the clusters and features every device of the type has. Some
+/// kinds have more to offer when the device behind them does: a window covering always opens,
+/// closes and stops, and only some report and take a position. A part names what its device
+/// has in [`PartSpec::features`]; the bridge then serves the attributes, commands and cluster
+/// features that go with it. A feature the kind of the part does not have is an error when
+/// the device is added (see [`DeviceKind::has_feature`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum PartFeature {
+    /// A window covering that reports its lift position and moves to one: the Window Covering
+    /// feature `PositionAwareLift` with [`Attribute::LiftPosition`],
+    /// [`Attribute::TargetLiftPosition`] and the `GoToLiftPercentage` command.
+    LiftPosition,
+    /// A window covering whose slats tilt, with a tilt position it reports and moves to: the
+    /// Window Covering features `Tilt` and `PositionAwareTilt` with
+    /// [`Attribute::TiltPosition`], [`Attribute::TargetTiltPosition`] and the
+    /// `GoToTiltPercentage` command.
+    TiltPosition,
+    /// A window covering whose adapter reports whether it moves, through
+    /// [`Attribute::CoveringOperationalStatus`]. Without it the bridge derives the movement
+    /// from the commands it passes on and the positions the adapter reports.
+    MovementReports,
+}
+
+impl PartFeature {
+    /// Every feature.
+    pub const ALL: [Self; 3] = [
+        Self::LiftPosition,
+        Self::TiltPosition,
+        Self::MovementReports,
+    ];
+
+    const fn bit(self) -> u8 {
+        match self {
+            Self::LiftPosition => 1 << 0,
+            Self::TiltPosition => 1 << 1,
+            Self::MovementReports => 1 << 2,
+        }
+    }
+}
+
+/// The features of a part as a set.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct Features(u8);
+
+impl Features {
+    /// No feature.
+    pub(crate) const NONE: Self = Self(0);
+
+    /// The set of the listed features; one that is listed twice counts once.
+    pub(crate) fn of(features: &[PartFeature]) -> Self {
+        Self(
+            features
+                .iter()
+                .fold(0, |bits, feature| bits | feature.bit()),
+        )
+    }
+
+    /// Whether the set has the feature.
+    pub(crate) const fn has(self, feature: PartFeature) -> bool {
+        self.0 & feature.bit() != 0
+    }
+}
+
 /// One part of a device: a device kind with an optional label and semantic tags.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartSpec {
     /// The device kind of the part.
     pub kind: DeviceKind,
+    /// What the part can do beyond the least its kind does; empty for most parts.
+    pub features: Vec<PartFeature>,
     /// A label for the part of a composed device, served as the label of its semantic tag.
     pub label: Option<String>,
     /// Semantic tags of the part of a composed device. When empty, the bridge adds a `Common
@@ -177,10 +245,18 @@ impl PartSpec {
     pub fn new(kind: DeviceKind) -> Self {
         Self {
             kind,
+            features: Vec::new(),
             label: None,
             tags: Vec::new(),
             extra_clusters: Vec::new(),
         }
+    }
+
+    /// Adds a feature.
+    #[must_use]
+    pub fn with_feature(mut self, feature: PartFeature) -> Self {
+        self.features.push(feature);
+        self
     }
 
     /// Sets the label.
@@ -267,7 +343,8 @@ impl SemanticTag {
 ///
 /// Measurement units are those of the Matter clusters: temperatures in hundredths of a degree
 /// Celsius, humidity in hundredths of a percent, pressure in tenths of a kilopascal, illuminance
-/// as `10000 * log10(lux) + 1`, colour temperature in mireds.
+/// as `10000 * log10(lux) + 1`, colour temperature in mireds, the positions of a window covering
+/// in hundredths of a percent with `0` fully open and `10000` fully closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum Attribute {
@@ -352,6 +429,23 @@ pub enum Attribute {
     CurrentPosition,
     /// Switch `MultiPressMax`, at least 2.
     MultiPressMax,
+    /// Window Covering `CurrentPositionLiftPercent100ths`, `0` (open) to `10000` (closed),
+    /// nullable. Served by a part with [`PartFeature::LiftPosition`].
+    LiftPosition,
+    /// Window Covering `CurrentPositionTiltPercent100ths`, `0` (open) to `10000` (closed),
+    /// nullable. Served by a part with [`PartFeature::TiltPosition`].
+    TiltPosition,
+    /// Window Covering `TargetPositionLiftPercent100ths`, nullable: where the last command
+    /// sends the lift. The bridge sets it; it follows the reported position once the covering
+    /// has stopped.
+    TargetLiftPosition,
+    /// Window Covering `TargetPositionTiltPercent100ths`, nullable; as the lift target.
+    TargetTiltPosition,
+    /// Window Covering `OperationalStatus` bitmap: two bits each for the covering as a whole
+    /// (bits 0 and 1), its lift (bits 2 and 3) and its tilt (bits 4 and 5), each `0` stopped,
+    /// `1` opening, `2` closing. The bridge derives it unless the part has
+    /// [`PartFeature::MovementReports`], in which case the adapter reports it.
+    CoveringOperationalStatus,
     /// Identify `IdentifyTime` in seconds.
     IdentifyTime,
     /// Identify `IdentifyType`: `0` none, `1` light output, `2` visible indicator, `3` audible
@@ -462,6 +556,26 @@ impl Attribute {
             Self::NumberOfPositions => (switch::CLUSTER, switch::NUMBER_OF_POSITIONS),
             Self::CurrentPosition => (switch::CLUSTER, switch::CURRENT_POSITION),
             Self::MultiPressMax => (switch::CLUSTER, switch::MULTI_PRESS_MAX),
+            Self::LiftPosition => (
+                window_covering::CLUSTER,
+                window_covering::CURRENT_POSITION_LIFT_PERCENT_100THS,
+            ),
+            Self::TiltPosition => (
+                window_covering::CLUSTER,
+                window_covering::CURRENT_POSITION_TILT_PERCENT_100THS,
+            ),
+            Self::TargetLiftPosition => (
+                window_covering::CLUSTER,
+                window_covering::TARGET_POSITION_LIFT_PERCENT_100THS,
+            ),
+            Self::TargetTiltPosition => (
+                window_covering::CLUSTER,
+                window_covering::TARGET_POSITION_TILT_PERCENT_100THS,
+            ),
+            Self::CoveringOperationalStatus => (
+                window_covering::CLUSTER,
+                window_covering::OPERATIONAL_STATUS,
+            ),
             Self::IdentifyTime => (identify::CLUSTER, identify::IDENTIFY_TIME),
             Self::IdentifyType => (identify::CLUSTER, identify::IDENTIFY_TYPE),
             Self::Raw(cluster, attribute) => (cluster, attribute),
@@ -469,7 +583,7 @@ impl Attribute {
     }
 
     /// Every typed attribute, for tables and tests.
-    pub const TYPED: [Self; 41] = [
+    pub const TYPED: [Self; 46] = [
         Self::OnOff,
         Self::OnTime,
         Self::OffWaitTime,
@@ -509,6 +623,11 @@ impl Attribute {
         Self::NumberOfPositions,
         Self::CurrentPosition,
         Self::MultiPressMax,
+        Self::LiftPosition,
+        Self::TiltPosition,
+        Self::TargetLiftPosition,
+        Self::TargetTiltPosition,
+        Self::CoveringOperationalStatus,
         Self::IdentifyTime,
         Self::IdentifyType,
     ];
@@ -655,8 +774,8 @@ mod tests {
     use matter_rs_engine::{AttributeId, ClusterId, Value, VendorId};
 
     use super::{
-        Attribute, DeviceKey, DeviceSpec, InitialValues, MAX_PARTS, PartSpec, SemanticTag,
-        endpoint_count,
+        Attribute, DeviceKey, DeviceSpec, Features, InitialValues, MAX_PARTS, PartFeature,
+        PartSpec, SemanticTag, endpoint_count,
     };
     use crate::error::Error;
     use crate::kinds::DeviceKind;
@@ -680,6 +799,28 @@ mod tests {
             ],
         };
         assert_eq!(composed.endpoint_count(), 3);
+    }
+
+    #[test]
+    fn features_are_a_set() {
+        assert_eq!(Features::of(&[]), Features::NONE);
+        let set = Features::of(&[PartFeature::TiltPosition, PartFeature::TiltPosition]);
+        assert_eq!(set, Features::of(&[PartFeature::TiltPosition]));
+        assert!(set.has(PartFeature::TiltPosition));
+        assert!(!set.has(PartFeature::LiftPosition));
+        for (i, feature) in PartFeature::ALL.iter().enumerate() {
+            for other in &PartFeature::ALL[i + 1..] {
+                assert_ne!(Features::of(&[*feature]), Features::of(&[*other]));
+            }
+        }
+        let part = PartSpec::new(DeviceKind::WindowCovering)
+            .with_feature(PartFeature::LiftPosition)
+            .with_feature(PartFeature::MovementReports);
+        assert_eq!(
+            part.features,
+            vec![PartFeature::LiftPosition, PartFeature::MovementReports]
+        );
+        assert!(PartSpec::new(DeviceKind::OnOffLight).features.is_empty());
     }
 
     #[test]

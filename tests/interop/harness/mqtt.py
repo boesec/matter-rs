@@ -55,6 +55,7 @@ LAMP_ENDPOINT = 2
 THERMOMETER_ENDPOINT = 3
 # The topic the two buttons of the remote read their action values from, as a JSON document.
 REMOTE_TOPIC = f"{SOURCE}/wall-remote"
+BLIND_SOURCE = f"{SOURCE}/window-blind"
 PULL_TIMEOUT = 600.0
 READY_TIMEOUT = 60.0
 # The adapter's ready line in the service log.
@@ -297,8 +298,23 @@ def mqtt_sections(port: int, *, tls_ca: Path | None = None, login: BrokerLogin |
             "[[devices.wall-remote.mapping.parts]]",
             f'events = {{ status = "{REMOTE_TOPIC}", path = "/action", map = {{ {remote_events(2)} }} }}',
             "",
+            # A blind whose source counts in percent open: 100 is open, the reverse of Matter.
+            # Listing `position` is what makes the covering position aware.
+            "[devices.window-blind]",
+            'kind = "window-covering"',
+            'adapter = "home"',
+            "",
+            "[devices.window-blind.mapping]",
+            f'source = "{BLIND_SOURCE}"',
+            "items = { position = { scale = [0, 100], invert = true } }",
+            "",
         ]
     )
+
+
+def open_percent_to_position(percent: int) -> int:
+    """The Matter position (hundredths of a percent closed) of a source's percentage open."""
+    return (100 - percent) * 100
 
 
 def percent_to_level(percent: int) -> int:

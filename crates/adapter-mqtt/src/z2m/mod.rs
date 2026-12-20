@@ -9,6 +9,8 @@
 //!    availability of its devices; the import writes the device-level availability topic only
 //!    unless that is off.
 //! 2. [`parse_device_list`] reads it tolerantly: only a payload that is no JSON array fails.
+//!    [`read_device_options`] adds what the bridge information says about each device: which
+//!    way its cover counts its position.
 //! 3. [`map_device`] maps the exposes of a device to a device kind (or the parts of a composed
 //!    device) and a [`Mapping`](crate::Mapping) with the transforms the adapter has. What does
 //!    not map is left out and named; nothing is guessed.
@@ -31,7 +33,7 @@ mod parse;
 mod render;
 
 pub use fetch::{FetchError, Fetched, devices_topic, fetch_device_list, fetch_import_data};
-pub use info::{AvailabilitySetting, bridge_info_topic, parse_bridge_info};
+pub use info::{AvailabilitySetting, bridge_info_topic, parse_bridge_info, read_device_options};
 pub use map::{
     ID_PREFIX, ImportOptions, ImportedDevice, ImportedPart, Mapped, NotImported, device_id,
     map_device,

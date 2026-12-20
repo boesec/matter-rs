@@ -16,6 +16,11 @@
 //!
 //! `map` excludes `factor` and `scale`; `factor` excludes `scale`. Everything else that does not
 //! fit the attribute's type is a configuration error, reported by [`Transform::validate`].
+//!
+//! Some values are one of a few words: what a window covering is told to do (`open`, `close`,
+//! `stop`), or whether it moves. Such a [choice](ValueType::Choice) takes `path` and `map` only;
+//! the `map` names the source's own words (`{ OPEN = "open" }`), and without one the words are
+//! read and published as they are.
 
 use core::fmt;
 
@@ -35,9 +40,21 @@ pub enum IntKind {
     I16,
 }
 
+/// One word of a [choice](ValueType::Choice) and the attribute value it stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Choice {
+    /// The word, lower case.
+    pub name: &'static str,
+    /// The attribute value.
+    pub value: u8,
+}
+
 /// The type of a mappable attribute: what a payload must become.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueType {
+    /// One of a few words, each standing for an 8-bit attribute value. Words are matched
+    /// case-insensitively.
+    Choice(&'static [Choice]),
     /// A boolean attribute.
     Bool,
     /// An integer attribute with its range; `nullable` attributes take null for "no value".
@@ -58,7 +75,7 @@ impl ValueType {
     #[must_use]
     pub const fn is_nullable(self) -> bool {
         match self {
-            Self::Bool => false,
+            Self::Bool | Self::Choice(_) => false,
             Self::Integer { nullable, .. } => nullable,
         }
     }
@@ -67,16 +84,69 @@ impl ValueType {
     #[must_use]
     pub const fn range(self) -> Option<(i64, i64)> {
         match self {
-            Self::Bool => None,
+            Self::Bool | Self::Choice(_) => None,
             Self::Integer { min, max, .. } => Some((min, max)),
         }
     }
 
+    /// The word of a choice that stands for `value`; `None` for other types and for a value
+    /// no word stands for.
+    #[must_use]
+    pub fn word_of(self, value: &Value) -> Option<&'static str> {
+        let Self::Choice(choices) = self else {
+            return None;
+        };
+        let value = u8::try_from(value.clone()).ok()?;
+        choices
+            .iter()
+            .find(|choice| choice.value == value)
+            .map(|choice| choice.name)
+    }
+
+    /// The attribute value of a choice's word in a JSON value; `None` for other types, for a
+    /// value that is no text and for a word the choice does not have.
+    fn choose(self, json: &Json) -> Option<Value> {
+        let Self::Choice(choices) = self else {
+            return None;
+        };
+        let text = json.as_str()?;
+        choices
+            .iter()
+            .find(|choice| choice.name.eq_ignore_ascii_case(text.trim()))
+            .map(|choice| Value::U8(choice.value))
+    }
+
+    /// The words of a choice as a list for messages: `` `open`, `close` or `stop` ``.
+    fn words(self) -> String {
+        let Self::Choice(choices) = self else {
+            return String::new();
+        };
+        let mut out = String::new();
+        for (index, choice) in choices.iter().enumerate() {
+            if index > 0 {
+                out.push_str(if index + 1 == choices.len() {
+                    " or "
+                } else {
+                    ", "
+                });
+            }
+            out.push('`');
+            out.push_str(choice.name);
+            out.push('`');
+        }
+        out
+    }
+
     /// An attribute value from a number: rounded half away from zero and clamped to the range.
+    /// A choice has no numbers: it gives the value of its first word.
     #[must_use]
     pub fn integer(self, number: f64) -> Value {
-        let Self::Integer { kind, min, max, .. } = self else {
-            return Value::Bool(number != 0.0);
+        let (kind, min, max) = match self {
+            Self::Bool => return Value::Bool(number != 0.0),
+            Self::Choice(choices) => {
+                return Value::U8(choices.first().map_or(0, |choice| choice.value));
+            }
+            Self::Integer { kind, min, max, .. } => (kind, min, max),
         };
         let rounded = number.round().clamp(min as f64, max as f64);
         // Within `min..=max`, which fits the attribute's width by construction.
@@ -114,6 +184,9 @@ impl ValueType {
             Self::Bool => payload::to_bool(json)
                 .map(Value::Bool)
                 .ok_or_else(|| String::from("must be a boolean")),
+            Self::Choice(_) => self
+                .choose(json)
+                .ok_or_else(|| format!("must be {}", self.words())),
             Self::Integer {
                 min, max, nullable, ..
             } => {
@@ -139,6 +212,7 @@ impl fmt::Display for ValueType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Bool => f.write_str("a boolean"),
+            Self::Choice(_) => write!(f, "one of {}", self.words()),
             Self::Integer {
                 min, max, nullable, ..
             } => {
@@ -193,6 +267,8 @@ pub enum Rejected {
     NotNumber,
     /// The value matches no key of the `map`.
     Unmapped,
+    /// The value is none of the words of the attribute.
+    NotAWord,
 }
 
 impl fmt::Display for Rejected {
@@ -204,6 +280,7 @@ impl fmt::Display for Rejected {
             Self::NotBoolean => "not a boolean",
             Self::NotNumber => "not a number",
             Self::Unmapped => "no entry of `map` matches",
+            Self::NotAWord => "not one of the attribute's words",
         })
     }
 }
@@ -238,12 +315,17 @@ impl Transform {
                 .map_err(|reason| format!("`map` value of `{key}` {reason}"))?;
         }
         match ty {
-            ValueType::Bool => {
+            ValueType::Bool | ValueType::Choice(_) => {
                 if self.factor.is_some() {
                     return Err(String::from("`factor` needs a numeric attribute"));
                 }
                 if self.scale.is_some() {
                     return Err(String::from("`scale` needs a numeric attribute"));
+                }
+                if self.invert && ty != ValueType::Bool {
+                    return Err(String::from(
+                        "`invert` needs a boolean attribute, or a numeric one whose scale it reverses",
+                    ));
                 }
             }
             ValueType::Integer { .. } => {
@@ -313,6 +395,7 @@ impl Transform {
                 let flag = payload::to_bool(&value).ok_or(Rejected::NotBoolean)?;
                 Ok(Value::Bool(flag ^ self.invert))
             }
+            ValueType::Choice(_) => ty.choose(&value).ok_or(Rejected::NotAWord),
             ValueType::Integer { min, max, .. } => {
                 let mut number = payload::to_f64(&value).ok_or(Rejected::NotNumber)?;
                 if let Some(factor) = self.factor {
@@ -341,6 +424,10 @@ impl Transform {
                 self.map_key(ty, &Value::Bool(flag))
                     .unwrap_or(Json::Bool(flag))
             }
+            // With a `map` the source has its own words, and only those: a value the map
+            // does not name has no representation.
+            ValueType::Choice(_) if !self.map.is_empty() => self.map_key(ty, value)?,
+            ValueType::Choice(_) => Json::String(String::from(ty.word_of(value)?)),
             ValueType::Integer { min, max, .. } => {
                 if let Some(key) = self.map_key(ty, value) {
                     key
@@ -386,7 +473,7 @@ mod tests {
     use proptest::prelude::*;
     use serde_json::json;
 
-    use super::{IntKind, Rejected, Scale, Transform, ValueType};
+    use super::{Choice, IntKind, Rejected, Scale, Transform, ValueType};
 
     const LEVEL: ValueType = ValueType::Integer {
         kind: IntKind::U8,
@@ -406,6 +493,27 @@ mod tests {
         max: 1,
         nullable: false,
     };
+    /// A position of a window covering: hundredths of a percent, 0 is open.
+    const POSITION: ValueType = ValueType::Integer {
+        kind: IntKind::U16,
+        min: 0,
+        max: 10000,
+        nullable: true,
+    };
+    const COMMAND: ValueType = ValueType::Choice(&[
+        Choice {
+            name: "open",
+            value: 0,
+        },
+        Choice {
+            name: "close",
+            value: 1,
+        },
+        Choice {
+            name: "stop",
+            value: 2,
+        },
+    ]);
 
     fn scale(min: f64, max: f64) -> Transform {
         Transform {
@@ -571,6 +679,205 @@ mod tests {
     }
 
     #[test]
+    fn percent_converts_to_a_covering_position_both_ways() {
+        // A source that counts like Matter: 0 % is open, 100 % closed.
+        let percent = scale(0.0, 100.0);
+        assert!(percent.validate(POSITION).is_ok());
+        for (wire, position) in [(0, 0), (50, 5000), (100, 10000), (1, 100), (99, 9900)] {
+            assert_eq!(
+                percent.inbound(POSITION, Some(json!(wire))),
+                Ok(Value::U16(position))
+            );
+            assert_eq!(
+                percent.outbound(POSITION, &Value::U16(position)),
+                Some(json!(wire))
+            );
+        }
+        // Fractions of a percent are kept inbound and rounded to whole percent outbound.
+        assert_eq!(
+            percent.inbound(POSITION, Some(json!(33.333))),
+            Ok(Value::U16(3333))
+        );
+        assert_eq!(
+            percent.inbound(POSITION, Some(json!(0.004))),
+            Ok(Value::U16(0))
+        );
+        assert_eq!(
+            percent.inbound(POSITION, Some(json!(0.005))),
+            Ok(Value::U16(1))
+        );
+        for (position, wire) in [
+            (3333, 33),
+            (3349, 33),
+            (3350, 34),
+            (49, 0),
+            (50, 1),
+            (9950, 100),
+        ] {
+            assert_eq!(
+                percent.outbound(POSITION, &Value::U16(position)),
+                Some(json!(wire)),
+                "{position}"
+            );
+        }
+        // Out of range is clamped, never wrapped; nothing is no position.
+        assert_eq!(
+            percent.inbound(POSITION, Some(json!(250))),
+            Ok(Value::U16(10000))
+        );
+        assert_eq!(
+            percent.inbound(POSITION, Some(json!(-3))),
+            Ok(Value::U16(0))
+        );
+        assert_eq!(percent.inbound(POSITION, None), Ok(Value::Null));
+        assert_eq!(
+            percent.inbound(POSITION, Some(json!(null))),
+            Ok(Value::Null)
+        );
+        assert_eq!(percent.outbound(POSITION, &Value::Null), None);
+
+        // A source where 100 % is open: `invert` reverses the direction.
+        let inverted = Transform {
+            invert: true,
+            ..scale(0.0, 100.0)
+        };
+        assert!(inverted.validate(POSITION).is_ok());
+        for (wire, position) in [(100, 0), (50, 5000), (0, 10000), (75, 2500), (1, 9900)] {
+            assert_eq!(
+                inverted.inbound(POSITION, Some(json!(wire))),
+                Ok(Value::U16(position))
+            );
+            assert_eq!(
+                inverted.outbound(POSITION, &Value::U16(position)),
+                Some(json!(wire))
+            );
+        }
+        assert_eq!(
+            inverted.outbound(POSITION, &Value::U16(3333)),
+            Some(json!(67))
+        );
+        assert_eq!(
+            inverted.inbound(POSITION, Some(json!({"val": 100, "ts": 1}))),
+            Ok(Value::U16(0))
+        );
+        // Without a scale the payload is the position itself.
+        let identity = Transform::default();
+        assert_eq!(
+            identity.inbound(POSITION, Some(json!(2500))),
+            Ok(Value::U16(2500))
+        );
+        assert_eq!(
+            identity.outbound(POSITION, &Value::U16(2500)),
+            Some(json!(2500))
+        );
+    }
+
+    #[test]
+    fn a_choice_is_read_and_published_as_its_words() {
+        let identity = Transform::default();
+        assert!(identity.validate(COMMAND).is_ok());
+        assert_eq!(
+            identity.outbound(COMMAND, &Value::U8(0)),
+            Some(json!("open"))
+        );
+        assert_eq!(
+            identity.outbound(COMMAND, &Value::U8(2)),
+            Some(json!("stop"))
+        );
+        assert_eq!(identity.outbound(COMMAND, &Value::U8(3)), None);
+        assert_eq!(identity.outbound(COMMAND, &Value::Null), None);
+        assert_eq!(
+            identity.inbound(COMMAND, Some(json!("Close"))),
+            Ok(Value::U8(1))
+        );
+        assert_eq!(
+            identity.inbound(COMMAND, Some(json!({"val": "stop"}))),
+            Ok(Value::U8(2))
+        );
+        assert_eq!(
+            identity.inbound(COMMAND, Some(json!("ajar"))),
+            Err(Rejected::NotAWord)
+        );
+        assert_eq!(
+            identity.inbound(COMMAND, Some(json!(1))),
+            Err(Rejected::NotAWord)
+        );
+        assert_eq!(identity.inbound(COMMAND, None), Err(Rejected::Empty));
+        assert_eq!(
+            identity.inbound(COMMAND, Some(json!(null))),
+            Err(Rejected::Null)
+        );
+
+        // The source's own words, inside its JSON object.
+        let z2m = Transform {
+            path: Some(String::from("/state")),
+            map: vec![
+                (String::from("OPEN"), json!("open")),
+                (String::from("CLOSE"), json!("close")),
+            ],
+            ..Transform::default()
+        };
+        assert!(z2m.validate(COMMAND).is_ok());
+        assert_eq!(
+            z2m.outbound(COMMAND, &Value::U8(0)),
+            Some(json!({"state": "OPEN"}))
+        );
+        assert_eq!(
+            z2m.outbound(COMMAND, &Value::U8(1)),
+            Some(json!({"state": "CLOSE"}))
+        );
+        // A word the source does not have is not sent in ours.
+        assert_eq!(z2m.outbound(COMMAND, &Value::U8(2)), None);
+        assert_eq!(
+            z2m.inbound(COMMAND, Some(json!({"state": "close"}))),
+            Ok(Value::U8(1))
+        );
+        assert_eq!(
+            z2m.inbound(COMMAND, Some(json!({"state": "stop"}))),
+            Err(Rejected::Unmapped)
+        );
+
+        assert_eq!(COMMAND.to_string(), "one of `open`, `close` or `stop`");
+        assert_eq!(COMMAND.constant(&json!("STOP")), Ok(Value::U8(2)));
+        assert_eq!(
+            COMMAND.constant(&json!("up")),
+            Err(String::from("must be `open`, `close` or `stop`"))
+        );
+        assert!(COMMAND.constant(&json!(0)).is_err());
+        assert_eq!(COMMAND.range(), None);
+        assert!(!COMMAND.is_nullable());
+        assert_eq!(COMMAND.word_of(&Value::U8(1)), Some("close"));
+        assert_eq!(POSITION.word_of(&Value::U8(1)), None);
+    }
+
+    #[test]
+    fn a_choice_takes_no_arithmetic() {
+        let bad_word = Transform {
+            map: vec![(String::from("UP"), json!("up"))],
+            ..Transform::default()
+        };
+        let message = bad_word.validate(COMMAND).unwrap_err();
+        assert!(message.contains("`UP`"), "{message}");
+        assert!(message.contains("`open`, `close` or `stop`"), "{message}");
+        assert!(
+            scale(0.0, 1.0)
+                .validate(COMMAND)
+                .unwrap_err()
+                .contains("scale")
+        );
+        let factor = Transform {
+            factor: Some(2.0),
+            ..Transform::default()
+        };
+        assert!(factor.validate(COMMAND).unwrap_err().contains("factor"));
+        let invert = Transform {
+            invert: true,
+            ..Transform::default()
+        };
+        assert!(invert.validate(COMMAND).unwrap_err().contains("invert"));
+    }
+
+    #[test]
     fn invert_negates_booleans() {
         let transform = Transform {
             invert: true,
@@ -690,7 +997,14 @@ mod tests {
             json!(f64::MAX),
         ];
         for transform in &transforms {
-            for ty in [ValueType::Bool, LEVEL, TEMPERATURE, OCCUPANCY] {
+            for ty in [
+                ValueType::Bool,
+                LEVEL,
+                TEMPERATURE,
+                OCCUPANCY,
+                POSITION,
+                COMMAND,
+            ] {
                 for payload in &payloads {
                     let _ = transform.inbound(ty, Some(payload.clone()));
                 }

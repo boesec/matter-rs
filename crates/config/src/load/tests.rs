@@ -621,6 +621,85 @@ path = \"/action\"
         );
     }
 
+    /// A blind of a source that publishes one JSON object per device and counts 100 as open;
+    /// the tests append to its `items`.
+    const BLIND: &str = "[bridge]
+[adapters.home]
+kind = \"mqtt\"
+url = \"mqtt://b\"
+
+[devices.blind]
+kind = \"window-covering\"
+adapter = \"home\"
+
+[devices.blind.mapping]
+source = \"zigbee2mqtt/0x01\"
+
+[devices.blind.mapping.items]
+command = { set = \"zigbee2mqtt/Blind/set\", path = \"/state\", map = { OPEN = \"open\", CLOSE = \"close\", STOP = \"stop\" } }
+";
+
+    #[test]
+    fn a_window_covering_loads_with_its_position_mapping() {
+        let text = format!(
+            "{MINIMAL}{BLIND}position = {{ status = \"zigbee2mqtt/Blind\", \
+             set = \"zigbee2mqtt/Blind/set\", path = \"/position\", scale = [0, 100], \
+             invert = true }}\n"
+        );
+        let loaded = loaded(&text);
+        let blind = &loaded.config.devices["blind"];
+        assert_eq!(blind.parts[0].kind, DeviceKind::WindowCovering);
+        let DeviceMapping::Mqtt(mapping) = &blind.mapping;
+        let position = &mapping.items["position"];
+        assert_eq!(position.scale, Some([0.0, 100.0]));
+        assert!(position.invert);
+        assert_eq!(
+            mapping.items["command"].map.as_ref().map(|map| map.len()),
+            Some(3)
+        );
+
+        // Without a position the covering still loads: it is opened, closed and stopped.
+        let loaded = self::loaded(&format!("{MINIMAL}{BLIND}"));
+        assert_eq!(
+            loaded.config.devices["blind"].parts[0].kind,
+            DeviceKind::WindowCovering
+        );
+    }
+
+    #[test]
+    fn invalid_covering_items_are_errors_at_their_key() {
+        // The appended line is line 18 of the file.
+        for (item, expected) in [
+            (
+                "position = { map = { up = \"open\" } }",
+                "`mapping.items.position.map`",
+            ),
+            ("moving = { factor = 2 }", "`mapping.items.moving.factor`"),
+            ("tilt = { scale = [5, 5] }", "`mapping.items.tilt.scale`"),
+        ] {
+            let error = single_error(&format!("{MINIMAL}{BLIND}{item}\n"));
+            assert_eq!(error.location.line, 18, "{error}");
+            assert!(error.message.starts_with(expected), "{error}");
+        }
+
+        // The commands are told, never read.
+        let text = format!("{MINIMAL}{BLIND}").replace(
+            "command = { set",
+            "command = { status = \"zigbee2mqtt/Blind\", set",
+        );
+        let error = single_error(&text);
+        assert!(
+            error.message.starts_with(
+                "`mapping.items.command.status`: `command` carries what the device is told to do"
+            ),
+            "{error}"
+        );
+
+        // An item of another kind is refused on a covering.
+        let error = single_error(&format!("{MINIMAL}{BLIND}level = {{ scale = [0, 254] }}\n"));
+        assert!(error.message.contains("`level`"), "{error}");
+    }
+
     /// A plug of a source that is no mqtt-smarthome instance; the tests append the mapping.
     const PLUG: &str = "[bridge]
 [adapters.home]
@@ -743,7 +822,7 @@ source = \"zigbee2mqtt/plug\"
                  `on-off-light`, `dimmable-light`, `color-temperature-light`, \
                  `extended-color-light`, `on-off-plug-in-unit`, `contact-sensor`, \
                  `temperature-sensor`, `humidity-sensor`, `pressure-sensor`, `light-sensor`, \
-                 `occupancy-sensor`, `generic-switch`",
+                 `occupancy-sensor`, `generic-switch`, `window-covering`",
                 "config.toml:15:11: error: `devices.b.adapter` names no `[adapters.<id>]` table; \
                  known adapters are `home`",
                 "config.toml:20:1: error: `kind` and `parts` exclude each other in \

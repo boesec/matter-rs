@@ -38,6 +38,8 @@ pub mod device_type {
     pub const OCCUPANCY_SENSOR: (DeviceTypeId, u16) = (DeviceTypeId::new(0x0107), 4);
     /// Generic Switch.
     pub const GENERIC_SWITCH: (DeviceTypeId, u16) = (DeviceTypeId::new(0x000F), 3);
+    /// Window Covering.
+    pub const WINDOW_COVERING: (DeviceTypeId, u16) = (DeviceTypeId::new(0x0202), 6);
 }
 
 /// Identify cluster (`clusters/Identify.xml`, revision 6).
@@ -396,6 +398,89 @@ pub mod switch {
     pub const MULTI_PRESS_COMPLETE: EventId = EventId::new(0x06);
     /// The idle position of a momentary switch.
     pub const IDLE_POSITION: u8 = 0;
+}
+
+/// Window Covering cluster (`clusters/WindowCovering.xml`, revision 8).
+///
+/// Positions are `percent100ths`: `0` is fully open, `10000` fully closed.
+pub mod window_covering {
+    use super::{AttributeId, ClusterId, CommandId};
+
+    /// The cluster id.
+    pub const CLUSTER: ClusterId = ClusterId::new(0x0102);
+    /// The cluster revision.
+    pub const REVISION: u16 = 8;
+    /// Feature `Lift` (bit 0).
+    pub const FEATURE_LIFT: u32 = 1 << 0;
+    /// Feature `Tilt` (bit 1).
+    pub const FEATURE_TILT: u32 = 1 << 1;
+    /// Feature `PositionAwareLift` (bit 2).
+    pub const FEATURE_POSITION_AWARE_LIFT: u32 = 1 << 2;
+    /// Feature `PositionAwareTilt` (bit 4).
+    pub const FEATURE_POSITION_AWARE_TILT: u32 = 1 << 4;
+    /// `Type`, what the covering is and with it what it can do.
+    pub const TYPE: AttributeId = AttributeId::new(0x0000);
+    /// `ConfigStatus` bitmap.
+    pub const CONFIG_STATUS: AttributeId = AttributeId::new(0x0007);
+    /// `OperationalStatus` bitmap: two bits each for the covering as a whole (bit 0), its
+    /// lift (bit 2) and its tilt (bit 4).
+    pub const OPERATIONAL_STATUS: AttributeId = AttributeId::new(0x000A);
+    /// `TargetPositionLiftPercent100ths`, nullable.
+    pub const TARGET_POSITION_LIFT_PERCENT_100THS: AttributeId = AttributeId::new(0x000B);
+    /// `TargetPositionTiltPercent100ths`, nullable.
+    pub const TARGET_POSITION_TILT_PERCENT_100THS: AttributeId = AttributeId::new(0x000C);
+    /// `EndProductType`, the product the covering is.
+    pub const END_PRODUCT_TYPE: AttributeId = AttributeId::new(0x000D);
+    /// `CurrentPositionLiftPercent100ths`, nullable.
+    pub const CURRENT_POSITION_LIFT_PERCENT_100THS: AttributeId = AttributeId::new(0x000E);
+    /// `CurrentPositionTiltPercent100ths`, nullable.
+    pub const CURRENT_POSITION_TILT_PERCENT_100THS: AttributeId = AttributeId::new(0x000F);
+    /// `Mode` bitmap.
+    pub const MODE: AttributeId = AttributeId::new(0x0017);
+    /// `UpOrOpen` command.
+    pub const UP_OR_OPEN: CommandId = CommandId::new(0x00);
+    /// `DownOrClose` command.
+    pub const DOWN_OR_CLOSE: CommandId = CommandId::new(0x01);
+    /// `StopMotion` command.
+    pub const STOP_MOTION: CommandId = CommandId::new(0x02);
+    /// `GoToLiftPercentage` command (`LiftPercent100thsValue`).
+    pub const GO_TO_LIFT_PERCENTAGE: CommandId = CommandId::new(0x05);
+    /// `GoToTiltPercentage` command (`TiltPercent100thsValue`).
+    pub const GO_TO_TILT_PERCENTAGE: CommandId = CommandId::new(0x08);
+    /// The position of a fully open covering.
+    pub const OPEN: u16 = 0;
+    /// The position of a fully closed covering, and the largest position.
+    pub const CLOSED: u16 = 10000;
+    /// `Type` value `RollerShade`: lift only. The cluster's default.
+    pub const TYPE_ROLLER_SHADE: u8 = 0;
+    /// `Type` value `TiltBlindLiftAndTilt`: the one type with lift and tilt.
+    pub const TYPE_TILT_BLIND_LIFT_AND_TILT: u8 = 8;
+    /// `EndProductType` value `RollerShade`, the cluster's default.
+    pub const END_PRODUCT_ROLLER_SHADE: u8 = 0;
+    /// `EndProductType` value `Unknown`.
+    pub const END_PRODUCT_UNKNOWN: u8 = 255;
+    /// `ConfigStatus` bit `Operational`.
+    pub const CONFIG_OPERATIONAL: u8 = 1 << 0;
+    /// `ConfigStatus` bit `OnlineReserved`, which the specification has set.
+    pub const CONFIG_ONLINE_RESERVED: u8 = 1 << 1;
+    /// `ConfigStatus` bit `LiftPositionAware`.
+    pub const CONFIG_LIFT_POSITION_AWARE: u8 = 1 << 3;
+    /// `ConfigStatus` bit `TiltPositionAware`.
+    pub const CONFIG_TILT_POSITION_AWARE: u8 = 1 << 4;
+    /// A field of `OperationalStatus`: not moving.
+    pub const STOPPED: u8 = 0b00;
+    /// A field of `OperationalStatus`: opening.
+    pub const OPENING: u8 = 0b01;
+    /// A field of `OperationalStatus`: closing.
+    pub const CLOSING: u8 = 0b10;
+    /// The mask of one field of `OperationalStatus`.
+    pub const STATUS_FIELD_MASK: u8 = 0b11;
+    /// The shift of the `Lift` field of `OperationalStatus`.
+    pub const STATUS_LIFT_SHIFT: u8 = 2;
+    /// The shift of the `Tilt` field of `OperationalStatus`.
+    pub const STATUS_TILT_SHIFT: u8 = 4;
+    /// The largest `OperationalStatus`: all three fields.
+    pub const STATUS_MAX: u8 = 0b11_1111;
 }
 
 /// Bridged Device Basic Information cluster (`clusters/BridgedDeviceBasicInformationCluster.xml`,
