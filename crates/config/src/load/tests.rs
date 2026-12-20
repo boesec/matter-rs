@@ -700,6 +700,100 @@ command = { set = \"zigbee2mqtt/Blind/set\", path = \"/state\", map = { OPEN = \
         assert!(error.message.contains("`level`"), "{error}");
     }
 
+    /// A radiator valve of a source that publishes one JSON object per device, in degrees; the
+    /// tests append to its `items`.
+    const VALVE: &str = "[bridge]
+[adapters.home]
+kind = \"mqtt\"
+url = \"mqtt://b\"
+
+[devices.valve]
+kind = \"thermostat\"
+adapter = \"home\"
+
+[devices.valve.mapping]
+source = \"zigbee2mqtt/0x02\"
+
+[devices.valve.mapping.items]
+local-temperature = { status = \"zigbee2mqtt/Valve\", path = \"/local_temperature\", factor = 100 }
+heating-setpoint = { status = \"zigbee2mqtt/Valve\", set = \"zigbee2mqtt/Valve/set\", path = \"/occupied_heating_setpoint\", factor = 100 }
+heating-setpoint-min = { value = 500 }
+heating-setpoint-max = { value = 3000 }
+";
+
+    #[test]
+    fn a_thermostat_loads_with_its_setpoints_and_modes() {
+        let text = format!(
+            "{MINIMAL}{VALVE}system-mode = {{ status = \"zigbee2mqtt/Valve\", \
+             set = \"zigbee2mqtt/Valve/set\", path = \"/system_mode\", \
+             map = {{ off = \"off\", heat = \"heat\" }} }}\n"
+        );
+        let loaded = loaded(&text);
+        let valve = &loaded.config.devices["valve"];
+        assert_eq!(valve.parts[0].kind, DeviceKind::Thermostat);
+        let DeviceMapping::Mqtt(mapping) = &valve.mapping;
+        assert_eq!(mapping.items["heating-setpoint"].factor, Some(100.0));
+        assert_eq!(
+            mapping.items["heating-setpoint-max"].value,
+            Some(serde_json::json!(3000))
+        );
+        assert_eq!(
+            mapping.items["system-mode"]
+                .map
+                .as_ref()
+                .map(|map| map.len()),
+            Some(2)
+        );
+
+        // Without a word for its modes the thermostat still loads.
+        let loaded = self::loaded(&format!("{MINIMAL}{VALVE}"));
+        assert_eq!(
+            loaded.config.devices["valve"].parts[0].kind,
+            DeviceKind::Thermostat
+        );
+    }
+
+    #[test]
+    fn invalid_thermostat_items_are_errors_at_their_key() {
+        // The appended line is line 21 of the file.
+        for (item, expected) in [
+            (
+                "system-mode = { map = { cool = \"cool\" } }",
+                "`mapping.items.system-mode.map`",
+            ),
+            (
+                "cooling-setpoint-max = { value = 3200 }",
+                "`mapping.items.cooling-setpoint-max`",
+            ),
+            ("dead-band = { value = 20 }", "`mapping.items.dead-band`"),
+            (
+                "system-mode = { map = { boost = \"boost\" } }",
+                "`mapping.items.system-mode.map`",
+            ),
+        ] {
+            let error = single_error(&format!("{MINIMAL}{VALVE}{item}\n"));
+            assert_eq!(error.location.line, 21, "{error}");
+            assert!(error.message.starts_with(expected), "{error}");
+        }
+
+        // A thermostat without a setpoint heats and cools nothing.
+        let text = format!("{MINIMAL}{VALVE}")
+            .lines()
+            .filter(|line| !line.starts_with("heating-setpoint"))
+            .fold(String::new(), |text, line| text + line + "\n");
+        let error = single_error(&text);
+        assert!(
+            error.message.contains("a thermostat heats, cools or both"),
+            "{error}"
+        );
+
+        // A limit is never assumed: a setpoint without one is an error.
+        let text =
+            format!("{MINIMAL}{VALVE}").replace("heating-setpoint-min = { value = 500 }\n", "");
+        let error = single_error(&text);
+        assert!(error.message.contains("`heating-setpoint-min`"), "{error}");
+    }
+
     /// A plug of a source that is no mqtt-smarthome instance; the tests append the mapping.
     const PLUG: &str = "[bridge]
 [adapters.home]
@@ -822,7 +916,8 @@ source = \"zigbee2mqtt/plug\"
                  `on-off-light`, `dimmable-light`, `color-temperature-light`, \
                  `extended-color-light`, `on-off-plug-in-unit`, `contact-sensor`, \
                  `temperature-sensor`, `humidity-sensor`, `pressure-sensor`, `light-sensor`, \
-                 `occupancy-sensor`, `generic-switch`, `window-covering`",
+                 `occupancy-sensor`, `generic-switch`, `window-covering`, \
+                 `thermostat`",
                 "config.toml:15:11: error: `devices.b.adapter` names no `[adapters.<id>]` table; \
                  known adapters are `home`",
                 "config.toml:20:1: error: `kind` and `parts` exclude each other in \

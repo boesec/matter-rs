@@ -67,7 +67,9 @@ pub struct Mapping {
     /// and `name` for the device label). For a composed device only `name` may appear here;
     /// its parts map their attributes in `parts`. A `window-covering` has `position`, `tilt`
     /// and `moving` only when they are named here (an empty table `{}` takes the convention's
-    /// topics), and can do what is named.
+    /// topics), and can do what is named. A `thermostat` heats with `heating-setpoint` and
+    /// cools with `cooling-setpoint`, each with its `-min` and `-max` limits, and has an auto
+    /// mode with `dead-band` and the word `auto` among those of `system-mode`.
     #[serde(default)]
     pub items: BTreeMap<String, ItemMapping>,
     /// For a single `generic-switch` device: where the source publishes the button's action
