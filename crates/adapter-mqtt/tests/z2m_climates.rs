@@ -102,18 +102,19 @@ fn fixed(value: &Json) -> ItemMapping {
     }
 }
 
-fn words(pairs: &[(&str, &str)]) -> Option<std::collections::BTreeMap<String, Json>> {
-    Some(
-        pairs
-            .iter()
-            .map(|(theirs, ours)| ((*theirs).to_owned(), json!(ours)))
-            .collect(),
-    )
+fn words(pairs: &[(&str, &str)]) -> std::collections::BTreeMap<String, Json> {
+    pairs
+        .iter()
+        .map(|(theirs, ours)| ((*theirs).to_owned(), json!(ours)))
+        .collect()
 }
 
 /// The `map` of an item of the imported device.
-fn map_of(device: &ImportedDevice, item: &str) -> Option<std::collections::BTreeMap<String, Json>> {
-    device.mapping.items[item].map.clone()
+fn map_of(device: &ImportedDevice, item: &str) -> std::collections::BTreeMap<String, Json> {
+    device.mapping.items[item]
+        .map
+        .clone()
+        .unwrap_or_else(|| panic!("`{item}` has no map"))
 }
 
 fn noted(device: &ImportedDevice, text: &str) -> bool {
