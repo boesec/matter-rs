@@ -39,7 +39,7 @@ const CLOSING: u8 = 0b00_10_10;
 const BLIND: u16 = 2;
 
 /// Starts the broker, a source `<name>` with `<name>/connected` = 2 retained, the adapter with
-/// one covering of this mapping, and a watcher on `filter`. Waits until the covering is
+/// one covering of this mapping, and a watcher on `filter`. Waits until the covering exists and is
 /// reachable, so that everything the source publishes afterwards is a live message.
 async fn start(name: &str, mapping: &str, filter: &str) -> (TestClient, TestClient, Harness) {
     let port = start_broker();
@@ -52,6 +52,18 @@ async fn start(name: &str, mapping: &str, filter: &str) -> (TestClient, TestClie
         vec![device("blind", DeviceKind::WindowCovering, mapping)],
     )
     .await;
+    // The adapter adds its devices once it runs: wait for the endpoint before anything reads
+    // its description. Reachability below only follows once the device is there, but that is
+    // a consequence, not the condition the tests rely on.
+    harness
+        .wait_for(|| {
+            harness
+                .fake
+                .endpoints()
+                .iter()
+                .any(|endpoint| endpoint.id == EndpointId::new(BLIND))
+        })
+        .await;
     harness
         .wait_value(BLIND, BRIDGED_DEVICE, REACHABLE, &Value::Bool(true))
         .await;
