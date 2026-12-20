@@ -433,7 +433,7 @@
       "properties": {
         "kind": {
           "type": "string",
-          "description": "The device kind: `on-off-light`, `dimmable-light`, `color-temperature-light`,\n`extended-color-light`, `on-off-plug-in-unit`, `contact-sensor`, `temperature-sensor`,\n`humidity-sensor`, `pressure-sensor`, `light-sensor`, `occupancy-sensor` or\n`generic-switch`. A composed device lists its kinds in `parts` instead.",
+          "description": "The device kind: `on-off-light`, `dimmable-light`, `color-temperature-light`,\n`extended-color-light`, `on-off-plug-in-unit`, `contact-sensor`, `temperature-sensor`,\n`humidity-sensor`, `pressure-sensor`, `light-sensor`, `occupancy-sensor`,\n`generic-switch` or `window-covering`. A composed device lists its kinds in `parts`\ninstead.",
           "minLength": 1
         },
         "adapter": {

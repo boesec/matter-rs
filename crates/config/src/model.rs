@@ -100,8 +100,9 @@ fn default_management_listen() -> String {
 pub struct DeviceSection {
     /// The device kind: `on-off-light`, `dimmable-light`, `color-temperature-light`,
     /// `extended-color-light`, `on-off-plug-in-unit`, `contact-sensor`, `temperature-sensor`,
-    /// `humidity-sensor`, `pressure-sensor`, `light-sensor`, `occupancy-sensor` or
-    /// `generic-switch`. A composed device lists its kinds in `parts` instead.
+    /// `humidity-sensor`, `pressure-sensor`, `light-sensor`, `occupancy-sensor`,
+    /// `generic-switch` or `window-covering`. A composed device lists its kinds in `parts`
+    /// instead.
     #[serde(default)]
     #[schemars(length(min = 1))]
     pub kind: Option<String>,
