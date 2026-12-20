@@ -519,8 +519,105 @@ items.temperature.factor = 100
                  `[devices.lamp.mapping]`",
                 "config.toml:12:13: error: unknown key `topic` in `[devices.lamp.mapping]`; \
                  expected one of `source`, `source_availability`, `availability`, `online`, \
-                 `items`, `parts`",
+                 `items`, `events`, `parts`",
             ]
+        );
+    }
+
+    /// A button of a source that publishes one JSON object per device; the tests append the
+    /// `map` of its events table.
+    const BUTTON: &str = "[bridge]
+[adapters.home]
+kind = \"mqtt\"
+url = \"mqtt://b\"
+
+[devices.button]
+kind = \"generic-switch\"
+adapter = \"home\"
+
+[devices.button.mapping]
+source = \"zigbee2mqtt/0x01\"
+
+[devices.button.mapping.events]
+status = \"zigbee2mqtt/Button\"
+path = \"/action\"
+";
+
+    #[test]
+    fn a_switch_loads_with_its_events_table() {
+        let text = format!(
+            "{MINIMAL}{BUTTON}map = {{ single = \"press\", double = \"multi-press-2\", \
+             hold = \"long-press\", release = \"long-release\" }}\n"
+        );
+        let loaded = loaded(&text);
+        let button = &loaded.config.devices["button"];
+        assert_eq!(button.parts[0].kind, DeviceKind::GenericSwitch);
+        let DeviceMapping::Mqtt(mapping) = &button.mapping;
+        let events = mapping.events.as_ref().expect("an events table");
+        assert_eq!(events.status.as_deref(), Some("zigbee2mqtt/Button"));
+        assert_eq!(events.map["double"], "multi-press-2");
+    }
+
+    #[test]
+    fn invalid_events_tables_are_errors_at_their_key() {
+        // The `map` line is line 19 of the file.
+        for (map, column, expected) in [
+            (
+                "map = { single = \"click\" }",
+                18,
+                "`mapping.events.map.single`: `click` is not an event; the events are `press`, \
+                 `multi-press-<n>` (n from 2 to 255), `long-press` and `long-release`",
+            ),
+            (
+                "map = {}",
+                7,
+                "`mapping.events.map`: must list at least one action value with its event, \
+                 for example `{ single = \"press\" }`",
+            ),
+            (
+                "map = { single = \"multi-press-1\" }",
+                18,
+                "`mapping.events.map.single`: `multi-press-1` is a single press, which is \
+                 `press`; a multi-press has 2 to 255 presses",
+            ),
+        ] {
+            let error = single_error(&format!("{MINIMAL}{BUTTON}{map}\n"));
+            assert_eq!(error.location, at(19, column), "{error}");
+            assert_eq!(error.message, expected, "{error}");
+        }
+
+        // A switch without the table, and the table on a device that is no switch.
+        let without = BUTTON
+            .split("[devices.button.mapping.events]")
+            .next()
+            .expect("the text before the events table");
+        let error = single_error(&format!("{MINIMAL}{without}"));
+        assert!(
+            error
+                .message
+                .starts_with("`mapping.events`: part 0 is a generic switch"),
+            "{error}"
+        );
+        let light = BUTTON.replace("generic-switch", "on-off-light");
+        let error = single_error(&format!("{MINIMAL}{light}map = {{ single = \"press\" }}\n"));
+        assert!(
+            error
+                .message
+                .contains("only a `generic-switch` has `events`"),
+            "{error}"
+        );
+
+        // A key the table does not have is refused by the schema.
+        let messages: Vec<String> = errors(&format!(
+            "{MINIMAL}{BUTTON}map = {{ single = \"press\" }}\nretain = true\n"
+        ))
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        assert_eq!(
+            messages,
+            ["config.toml:20:1: error: unknown key `retain` in \
+              `[devices.button.mapping.events]`; expected one of `item`, `status`, `path`, `map`"]
         );
     }
 

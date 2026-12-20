@@ -253,6 +253,7 @@ pub fn map_device(device: &Device, options: &ImportOptions<'_>) -> Mapped {
             part_mappings.push(PartMapping {
                 prefix: None,
                 items: draft.items,
+                events: None,
             });
         } else {
             items = draft.items;
@@ -266,6 +267,7 @@ pub fn map_device(device: &Device, options: &ImportOptions<'_>) -> Mapped {
             availability: (options.availability != AvailabilitySetting::Disabled)
                 .then(|| availability(availability_topic(options.base_topic, &friendly_name))),
             items,
+            events: None,
             parts: part_mappings,
         },
         id,

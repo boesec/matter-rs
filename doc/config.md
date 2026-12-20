@@ -173,6 +173,7 @@ Where the device lives on the broker: its `source`, the two leading topic levels
 | `availability` | a table with `topic`, `map` | – | The topic on which the source says whether this device is there, and the payloads that say so. The device is reachable only while its source is available and this topic says "available"; it is unreachable until the topic has said so. Not read when absent. |
 | `online` | string, not empty | – | The item that reports whether the device itself is reachable (`<adapter>/status/<device>/<online>`, a boolean); the device is unreachable while it is false. Not read when absent. |
 | `items` | a table | – | Deviations per attribute, by the attribute's name (`on-off`, `level`, `temperature`, ..., and `name` for the device label). For a composed device only `name` may appear here; its parts map their attributes in `parts`. |
+| `events` | a table with `map` | – | For a single `generic-switch` device: where the source publishes the button's action value and which values are which presses. A composed device names the table of each switch part in `parts`. |
 | `parts` | array | – | For a composed device: one entry per part, in the order of the device's `parts`. The default item of attribute `x` of part `i` is `<i>/<x>`, or `<prefix>/<x>`. |
 
 #### `mapping.source_availability`
@@ -211,6 +212,17 @@ How one attribute deviates from the convention: another item name or topic, a fi
 | `path` | string | – | A JSON pointer into the payload (`/state/on`), instead of the `val` unwrapping. |
 | `factor` | number | – | Attribute value = payload × factor (`100` turns degrees into hundredths). |
 
+#### `mapping.events`
+
+The events table of a `generic-switch` part: the topic on which the source publishes an action value when the button is used, and what each value means. A message is one event; a retained message, a message without an action value and a value the `map` does not list are none.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `item` | string, not empty | – | The item name of the action value under the convention (`<adapter>/status/<device>/<item>`, below the part's prefix for a composed device); `action` when absent. |
+| `status` | string, not empty | – | The full topic of the action value, replacing the convention's. |
+| `path` | string | – | A JSON pointer (`/action`) to the action value inside a payload that is a JSON document. Without it the payload is the value, plain or as the mqtt-smarthome object (its `val`). |
+| `map` | a table | required | Action value to event, for example `{ single = "press", double = "multi-press-2", hold = "long-press", release = "long-release" }`. The events are `press`, `multi-press-<n>` (n from 2 to 255), `long-press` and `long-release`; action values are matched case-insensitively. At least one entry. |
+
 #### `mapping.parts[]`
 
 The mapping of one part of a composed device.
@@ -219,6 +231,7 @@ The mapping of one part of a composed device.
 |---|---|---|---|
 | `prefix` | string, not empty | – | The item level of this part's attributes; the part's index when absent. |
 | `items` | a table | – | Deviations per attribute of this part, as in the device's `items`. |
+| `events` | a table with `map` | – | For a `generic-switch` part: its events table, as the `events` of a single device. |
 
 ### The devices file
 

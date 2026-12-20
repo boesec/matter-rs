@@ -20,6 +20,8 @@
 //! - [`mapping::resolve`] turns a device definition into topics and [`Transform`]s and reports
 //!   every problem with its key path; the configuration loader runs it for its diagnostics.
 //! - [`payload`] parses whatever a broker delivers without a panic; the `fuzz/` crate feeds it.
+//! - [`events`] turns the action values of buttons and remotes into the Switch cluster events
+//!   of a `generic-switch` part, through the `events` table of its mapping.
 //! - [`availability`] reads the availability topics of sources that are no mqtt-smarthome
 //!   instances (`mapping.source_availability`, `mapping.availability`) through a payload map.
 //!
@@ -43,6 +45,8 @@ pub mod attributes;
 pub mod availability;
 mod config;
 mod error;
+#[cfg(feature = "role-bridge")]
+pub mod events;
 pub mod instance;
 #[cfg(feature = "role-bridge")]
 pub mod mapping;
@@ -64,7 +68,7 @@ pub use config::{
 pub use error::Error;
 #[cfg(feature = "role-bridge")]
 pub use mapping::{
-    AvailabilityMapping, DeviceDefinition, ItemMapping, Mapping, MappingError, PartDefinition,
-    PartMapping,
+    AvailabilityMapping, DeviceDefinition, EventsMapping, ItemMapping, Mapping, MappingError,
+    PartDefinition, PartMapping,
 };
 pub use transform::{Rejected, Transform, ValueType};
