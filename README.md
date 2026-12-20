@@ -107,6 +107,43 @@ Every section and key is described in the [configuration reference](doc/config.m
 [JSON schema](doc/config.schema.json) lets editors check the file while it is written. Both are
 generated from the code, and a test fails when they are out of date.
 
+## Installing
+
+Every release tag `v*` publishes a GitHub Release with a `.deb` and a static tarball per
+architecture (`x86_64` and `aarch64`, musl, no dependencies on the system's libc) and a
+`SHA256SUMS` file. Replace `VERSION` by the release version.
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+**Debian and Ubuntu (`.deb`, `amd64` or `arm64`).**
+
+```sh
+sudo apt install ./matter-rs_VERSION_amd64.deb
+```
+
+The package installs `/usr/bin/matter-rs` and the systemd unit, creates the system user and group
+`matter-rs`, and on the first install writes a starter configuration to
+`/etc/matter-rs/config.toml` (mode 0640, group `matter-rs`; it holds the setup passcode and is
+generated on the machine, never shipped). The unit is enabled but not started: edit the
+configuration, check it with `matter-rs validate /etc/matter-rs/config.toml`, then
+`sudo systemctl start matter-rs`. An upgrade keeps the configuration. Removing or purging the
+package keeps `/etc/matter-rs` and the state in `/var/lib/matter-rs` (fabrics and keys); purge
+removes the service user only.
+
+**Tarball (any Linux).** It holds the binary, the systemd unit, the licence and this README.
+Unpack it and follow the steps in the header of `matter-rs.service` to create the user and the
+configuration:
+
+```sh
+tar -xzf matter-rs-VERSION-x86_64-unknown-linux-musl.tar.gz
+sudo install -m 0755 matter-rs-VERSION-x86_64-unknown-linux-musl/matter-rs /usr/bin/matter-rs
+```
+
+The packaging scripts are in `packaging/deb/`; `packaging/deb/test-install.sh DEB` runs the install
+test of the `.deb` in a Debian container (podman or docker).
+
 ## Running as a service
 
 `matter-rs run` starts the node from the configuration file: the Matter engine (rs-matter, on a

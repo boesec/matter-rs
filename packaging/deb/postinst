@@ -1,0 +1,40 @@
+#!/bin/sh
+# Creates the service user, the configuration directory and, only when it does not exist yet, a
+# starter configuration (it holds a fresh passcode, so it is generated here and never shipped).
+# Enables the unit on first install but does not start it: the configuration is to be edited first.
+set -e
+
+case "$1" in
+    configure)
+        if ! getent group matter-rs >/dev/null; then
+            groupadd --system matter-rs
+        fi
+        if ! getent passwd matter-rs >/dev/null; then
+            useradd --system --gid matter-rs --home-dir /var/lib/matter-rs --no-create-home \
+                --shell /usr/sbin/nologin --comment "matter-rs service" matter-rs
+        fi
+
+        install -d -m 0750 -o root -g matter-rs /etc/matter-rs
+
+        if [ ! -e /etc/matter-rs/config.toml ]; then
+            (umask 0027 && /usr/bin/matter-rs init --output /etc/matter-rs/config.toml)
+            chgrp matter-rs /etc/matter-rs/config.toml
+            chmod 0640 /etc/matter-rs/config.toml
+        fi
+
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+        fi
+        if command -v systemctl >/dev/null 2>&1; then
+            if [ -z "$2" ]; then
+                # First install: enable, never start.
+                systemctl enable matter-rs.service >/dev/null 2>&1 || true
+            elif [ -d /run/systemd/system ]; then
+                # Upgrade: the new binary takes over if the service was running.
+                systemctl try-restart matter-rs.service || true
+            fi
+        fi
+        ;;
+esac
+
+exit 0

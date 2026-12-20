@@ -1,0 +1,25 @@
+#!/bin/sh
+# Disables the unit on removal. Purge also removes the service user and group, but keeps
+# /var/lib/matter-rs (fabrics, keys) and /etc/matter-rs: a package manager must not throw those away.
+set -e
+
+case "$1" in
+    remove)
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl disable matter-rs.service >/dev/null 2>&1 || true
+        fi
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+        fi
+        ;;
+    purge)
+        if getent passwd matter-rs >/dev/null; then
+            userdel matter-rs >/dev/null 2>&1 || true
+        fi
+        if getent group matter-rs >/dev/null; then
+            groupdel matter-rs >/dev/null 2>&1 || true
+        fi
+        ;;
+esac
+
+exit 0

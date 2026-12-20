@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Builds the .deb of a statically linked matter-rs binary from a staged tree with dpkg-deb.
+#
+# Usage: packaging/deb/build-deb.sh BINARY DEB_ARCH VERSION OUT_DIR
+#   DEB_ARCH  amd64 or arm64
+#   VERSION   the workspace version; a pre-release suffix "-rc1" becomes "~rc1" so that it sorts
+#             before the release
+# Writes OUT_DIR/matter-rs_<version>_<arch>.deb. Needs dpkg-deb (Debian, Ubuntu, or a container).
+set -euo pipefail
+
+binary="${1:?usage: build-deb.sh BINARY DEB_ARCH VERSION OUT_DIR}"
+arch="${2:?}"
+version="${3:?}"
+out="${4:?}"
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+root="$(cd "$here/../.." && pwd)"
+deb_version="${version/-/~}"
+
+stage="$(mktemp -d)"
+trap 'rm -rf "$stage"' EXIT
+chmod 0755 "$stage"
+
+install -D -m 0755 "$binary" "$stage/usr/bin/matter-rs"
+install -D -m 0644 "$root/packaging/systemd/matter-rs.service" \
+    "$stage/lib/systemd/system/matter-rs.service"
+install -D -m 0644 "$root/LICENSE" "$stage/usr/share/doc/matter-rs/copyright"
+install -D -m 0644 "$root/README.md" "$stage/usr/share/doc/matter-rs/README.md"
+
+install -d -m 0755 "$stage/DEBIAN"
+sed -e "s/@VERSION@/$deb_version/" -e "s/@ARCH@/$arch/" "$here/control.in" >"$stage/DEBIAN/control"
+for script in postinst prerm postrm; do
+    install -m 0755 "$here/$script" "$stage/DEBIAN/$script"
+done
+# The configuration is generated on the target, so there is no conffile.
+
+mkdir -p "$out"
+dpkg-deb --root-owner-group --build "$stage" "$out/matter-rs_${deb_version}_${arch}.deb"
