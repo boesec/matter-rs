@@ -38,7 +38,8 @@ const SETPOINT_RAISE_LOWER: CommandId = CommandId::new(0x00);
 const VALVE: u16 = 2;
 
 /// Starts the broker, a source `<name>` with `<name>/connected` = 2 retained, the adapter with
-/// one thermostat of this mapping, and a watcher on `filter`.
+/// one thermostat of this mapping, and a watcher on `filter`. Returns once the thermostat is
+/// served.
 async fn start(name: &str, mapping: &str, filter: &str) -> (TestClient, TestClient, Harness) {
     let port = start_broker();
     let source = TestClient::connect(port, name).await;
@@ -50,6 +51,15 @@ async fn start(name: &str, mapping: &str, filter: &str) -> (TestClient, TestClie
         vec![device("valve", DeviceKind::Thermostat, mapping)],
     )
     .await;
+    // The adapter adds its devices once it runs: what a test reads first is there by then.
+    harness
+        .wait_for(|| {
+            harness
+                .fake
+                .read(EndpointId::new(VALVE), THERMOSTAT, CONTROL_SEQUENCE)
+                .is_some()
+        })
+        .await;
     let mut watcher = TestClient::connect(port, "watcher").await;
     watcher.subscribe(filter).await;
     (source, watcher, harness)
