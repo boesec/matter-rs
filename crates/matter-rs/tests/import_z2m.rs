@@ -298,6 +298,7 @@ fn import_writes_the_devices_file_the_configuration_includes() {
         "humidity-sensor",
         "pressure-sensor",
         "light-sensor",
+        "thermostat",
     ] {
         assert!(
             written.contains(&format!("kind = \"{kind}\"")),
@@ -314,7 +315,7 @@ fn import_writes_the_devices_file_the_configuration_includes() {
     // What cannot be mapped is not written, and listed with its reason.
     assert!(stdout.contains("Added ("), "{stdout}");
     assert!(stdout.contains("Not imported ("), "{stdout}");
-    for unsupported in ["cover", "climate", "lock"] {
+    for unsupported in ["cover", "lock"] {
         assert!(stdout.contains(unsupported), "{unsupported}: {stdout}");
         assert!(
             !written.contains(&format!("kind = \"{unsupported}\"")),
@@ -503,6 +504,55 @@ fn import_without_bridge_information_assumes_the_default_direction_and_says_so()
         assert!(cover.contains("invert = true"), "{cover}");
         assert!(!cover.contains("option is set in Zigbee2MQTT"), "{cover}");
     }
+}
+
+#[test]
+fn import_writes_thermostats_the_service_accepts() {
+    let directory = scratch("climates");
+    let port = start_broker();
+    let climates =
+        fs::read(workspace_root().join("crates/adapter-mqtt/tests/fixtures/z2m/climates.json"))
+            .expect("read the climates fixture");
+    retain(port, "zigbee2mqtt/bridge/devices", climates);
+    let path = config(&directory, port, "devices_file = \"devices.toml\"\n\n");
+
+    let output = import(&path).output().expect("run the import");
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let stdout = text(&output.stdout);
+    let written = fs::read_to_string(directory.join("devices.toml")).expect("the file is written");
+
+    // The radiator valve heats: its setpoint in hundredths of a degree, with the limits of
+    // the exposed range.
+    let valve = section(&written, "0x0000000000000c01");
+    for expected in [
+        "kind = \"thermostat\"",
+        "path = \"/current_heating_setpoint\"\nfactor = 100",
+        "mapping.items.heating-setpoint-min]\nvalue = 500",
+        "mapping.items.heating-setpoint-max]\nvalue = 3500",
+        "map = { \"heat\" = \"heat\", \"off\" = \"off\" }",
+    ] {
+        assert!(valve.contains(expected), "missing {expected:?} in\n{valve}");
+    }
+    assert!(!valve.contains("cooling-setpoint"), "{valve}");
+    // The thermostat with an auto mode reads its dead band from the device.
+    let office = section(&written, "0x0000000000000c03");
+    assert!(
+        office.contains("path = \"/min_setpoint_deadband\"\nfactor = 10"),
+        "{office}"
+    );
+    // What is no thermostat is reported with its reason and not written.
+    assert!(stdout.contains("Added (5):"), "{stdout}");
+    assert!(stdout.contains("Not imported (4):"), "{stdout}");
+    assert!(
+        stdout.contains("it exposes no setpoint") && stdout.contains("no `local_temperature`"),
+        "{stdout}"
+    );
+    assert!(!written.contains("0x0000000000000c06"), "{written}");
+
+    // The file is a configuration the service takes.
+    let validate = run(matter_rs().arg("validate").arg(&path));
+    assert_eq!(validate.status.code(), Some(0), "{}", describe(&validate));
+    let _ = fs::remove_dir_all(&directory);
 }
 
 #[test]
