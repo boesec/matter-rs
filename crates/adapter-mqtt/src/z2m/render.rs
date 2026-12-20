@@ -13,7 +13,7 @@ use serde_json::Value as Json;
 use super::info::AvailabilitySetting;
 use super::map::{ImportedDevice, list, printable};
 use crate::attributes;
-use crate::mapping::{AvailabilityMapping, ItemMapping};
+use crate::mapping::{AvailabilityMapping, EventsMapping, ItemMapping};
 
 /// The first lines of a devices file the import creates; the last ones depend on whether
 /// `Zigbee2MQTT` publishes the availability of its devices.
@@ -130,6 +130,9 @@ pub fn render_device(device: &ImportedDevice, adapter: &str) -> String {
         &format!("devices.{id}.mapping.items"),
         &device.mapping.items,
     );
+    if let Some(table) = &device.mapping.events {
+        events(&mut out, &format!("devices.{id}.mapping.events"), table);
+    }
     for part in &device.mapping.parts {
         let _ = writeln!(out, "\n[[devices.{id}.mapping.parts]]");
         items(
@@ -137,8 +140,36 @@ pub fn render_device(device: &ImportedDevice, adapter: &str) -> String {
             &format!("devices.{id}.mapping.parts.items"),
             &part.items,
         );
+        if let Some(table) = &part.events {
+            events(
+                &mut out,
+                &format!("devices.{id}.mapping.parts.events"),
+                table,
+            );
+        }
     }
     out
+}
+
+/// The events table of a button below `header`: where its action value is, and which values
+/// are which events.
+fn events(out: &mut String, header: &str, events: &EventsMapping) {
+    let _ = writeln!(out, "\n[{header}]");
+    if let Some(item) = &events.item {
+        let _ = writeln!(out, "item = {}", string(item));
+    }
+    if let Some(status) = &events.status {
+        let _ = writeln!(out, "status = {}", string(status));
+    }
+    if let Some(path) = &events.path {
+        let _ = writeln!(out, "path = {}", string(path));
+    }
+    let entries: Vec<String> = events
+        .map
+        .iter()
+        .map(|(action, event)| format!("{} = {}", key(action), string(event)))
+        .collect();
+    let _ = writeln!(out, "map = {{ {} }}", entries.join(", "));
 }
 
 /// The item tables below `header`, in the order of the contract's attribute table.

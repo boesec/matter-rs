@@ -6,6 +6,10 @@
 //! `<adapter>/set/<device>/<item>`, where `<item>` is the attribute's `snake_case` name. Only
 //! deviations are spelled out in `items`. Composed devices map every part under `parts`, with
 //! the part's index (or a `prefix`) as an item level.
+//!
+//! A `generic-switch` part has no attributes to map: its presses are events. It names an
+//! `events` table instead, the topic of the source's action value and what each value means
+//! (see [`crate::events`]).
 
 use core::fmt;
 use std::collections::BTreeMap;
@@ -20,6 +24,7 @@ use serde_json::Value as Json;
 use crate::attributes::{self, MappableAttribute, NAME_ITEM};
 use crate::availability::Availability;
 use crate::config::check_topic_level;
+use crate::events::{Switch, SwitchEvent};
 use crate::transform::{Scale, Transform};
 
 /// The `mapping` table of a device on an `mqtt` adapter.
@@ -58,10 +63,44 @@ pub struct Mapping {
     /// its parts map their attributes in `parts`.
     #[serde(default)]
     pub items: BTreeMap<String, ItemMapping>,
+    /// For a single `generic-switch` device: where the source publishes the button's action
+    /// value and which values are which presses. A composed device names the table of each
+    /// switch part in `parts`.
+    #[serde(default)]
+    pub events: Option<EventsMapping>,
     /// For a composed device: one entry per part, in the order of the device's `parts`. The
     /// default item of attribute `x` of part `i` is `<i>/<x>`, or `<prefix>/<x>`.
     #[serde(default)]
     pub parts: Vec<PartMapping>,
+}
+
+/// The events table of a `generic-switch` part: the topic on which the source publishes an
+/// action value when the button is used, and what each value means. A message is one event; a
+/// retained message, a message without an action value and a value the `map` does not list
+/// are none.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EventsMapping {
+    /// The item name of the action value under the convention
+    /// (`<adapter>/status/<device>/<item>`, below the part's prefix for a composed device);
+    /// `action` when absent.
+    #[serde(default)]
+    #[schemars(length(min = 1))]
+    pub item: Option<String>,
+    /// The full topic of the action value, replacing the convention's.
+    #[serde(default)]
+    #[schemars(length(min = 1))]
+    pub status: Option<String>,
+    /// A JSON pointer (`/action`) to the action value inside a payload that is a JSON
+    /// document. Without it the payload is the value, plain or as the mqtt-smarthome object
+    /// (its `val`).
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Action value to event, for example `{ single = "press", double = "multi-press-2",
+    /// hold = "long-press", release = "long-release" }`. The events are `press`,
+    /// `multi-press-<n>` (n from 2 to 255), `long-press` and `long-release`; action values
+    /// are matched case-insensitively. At least one entry.
+    pub map: BTreeMap<String, String>,
 }
 
 /// An availability topic: where a source adapter or a device says whether it is there, and
@@ -108,6 +147,9 @@ pub struct PartMapping {
     /// Deviations per attribute of this part, as in the device's `items`.
     #[serde(default)]
     pub items: BTreeMap<String, ItemMapping>,
+    /// For a `generic-switch` part: its events table, as the `events` of a single device.
+    #[serde(default)]
+    pub events: Option<EventsMapping>,
 }
 
 /// How one attribute deviates from the convention: another item name or topic, a fixed value,
@@ -295,6 +337,8 @@ pub struct ResolvedDevice {
     pub rename_topic: Option<String>,
     /// The attributes, in a vector that is exactly as long as it needs to be.
     pub items: Vec<ResolvedItem>,
+    /// The events tables of the `generic-switch` parts, in the order of the parts.
+    pub switches: Vec<Switch>,
 }
 
 impl ResolvedDevice {
@@ -388,13 +432,22 @@ pub fn resolve(definition: &DeviceDefinition) -> Result<ResolvedDevice, Vec<Mapp
         availability("source_availability", mapping.source_availability.as_ref());
     let device_availability = availability("availability", mapping.availability.as_ref());
 
+    if composed && mapping.events.is_some() {
+        errors.push(MappingError::new(
+            &["events"],
+            "a composed device names the events table of each switch part in `parts`",
+        ));
+    }
+
     let mut items = Vec::new();
+    let mut switches = Vec::new();
     let mut rename_topic = None;
     let empty = BTreeMap::new();
     for (index, part) in definition.parts.iter().enumerate() {
         let part_index = PartIndex::try_from(index).unwrap_or(PartIndex::MAX);
-        let (overrides, item_prefix, path_prefix): (
+        let (overrides, events, item_prefix, path_prefix): (
             &BTreeMap<String, ItemMapping>,
+            Option<&EventsMapping>,
             String,
             Vec<String>,
         ) = if composed {
@@ -410,15 +463,57 @@ pub fn resolve(definition: &DeviceDefinition) -> Result<ResolvedDevice, Vec<Mapp
             }
             (
                 part_mapping.map_or(&empty, |part| &part.items),
+                part_mapping.and_then(|part| part.events.as_ref()),
                 format!("{prefix}/"),
-                vec![
-                    String::from("parts"),
-                    index.to_string(),
-                    String::from("items"),
-                ],
+                vec![String::from("parts"), index.to_string()],
             )
         } else {
-            (&mapping.items, String::new(), vec![String::from("items")])
+            (
+                &mapping.items,
+                mapping.events.as_ref(),
+                String::new(),
+                Vec::new(),
+            )
+        };
+        let events_path = |keys: &[&str]| -> Vec<String> {
+            let mut path = path_prefix.clone();
+            path.push(String::from("events"));
+            path.extend(keys.iter().map(|key| (*key).to_owned()));
+            path
+        };
+        match (part.kind == DeviceKind::GenericSwitch, events) {
+            (true, Some(events)) => {
+                let topic = format!("{status_prefix}/{item_prefix}");
+                switches.push(resolve_events(
+                    events,
+                    part_index,
+                    &topic,
+                    &events_path,
+                    &mut errors,
+                ));
+            }
+            (true, None) => errors.push(MappingError {
+                path: events_path(&[]),
+                message: format!(
+                    "part {index} is a generic switch: its presses are events, so it needs an \
+                     `events` table with the action values of its button, for example \
+                     `events = {{ map = {{ single = \"press\" }} }}`"
+                ),
+            }),
+            (false, Some(_)) => errors.push(MappingError {
+                path: events_path(&[]),
+                message: format!(
+                    "part {index} is of kind `{}`, which reports values; only a \
+                     `generic-switch` has `events`",
+                    part.kind.name()
+                ),
+            }),
+            (false, None) => {}
+        }
+        let path_prefix = {
+            let mut path = path_prefix;
+            path.push(String::from("items"));
+            path
         };
         let path = |name: &str, key: Option<&str>| -> Vec<String> {
             let mut path = path_prefix.clone();
@@ -427,16 +522,6 @@ pub fn resolve(definition: &DeviceDefinition) -> Result<ResolvedDevice, Vec<Mapp
             path
         };
 
-        if part.kind == DeviceKind::GenericSwitch {
-            errors.push(MappingError::new(
-                &[],
-                format!(
-                    "part {index} is a generic switch, which the MQTT adapter does not support \
-                     yet (its presses are events, not values)"
-                ),
-            ));
-            continue;
-        }
         let mut known: Vec<&str> = attributes::of_kind(part.kind).map(|a| a.name).collect();
         if !composed {
             known.push(NAME_ITEM);
@@ -605,6 +690,7 @@ pub fn resolve(definition: &DeviceDefinition) -> Result<ResolvedDevice, Vec<Mapp
     }
     // The items live as long as the device: give back what growing the vector reserved.
     items.shrink_to_fit();
+    switches.shrink_to_fit();
     let spec = DeviceSpec {
         key: definition.key.clone(),
         name: definition.name.clone(),
@@ -632,8 +718,77 @@ pub fn resolve(definition: &DeviceDefinition) -> Result<ResolvedDevice, Vec<Mapp
             .map(|online| Arc::from(format!("{status_prefix}/{online}"))),
         rename_topic,
         items,
+        switches,
     })
 }
+
+/// Resolves the events table of a switch part. `convention` is the convention's status topic
+/// of the part up to the item name; every problem goes to `errors` with its key path.
+fn resolve_events(
+    events: &EventsMapping,
+    part: PartIndex,
+    convention: &str,
+    path: &dyn Fn(&[&str]) -> Vec<String>,
+    errors: &mut Vec<MappingError>,
+) -> Switch {
+    let mut error = |keys: &[&str], message: String| {
+        errors.push(MappingError {
+            path: path(keys),
+            message,
+        });
+    };
+    if let Some(item) = &events.item {
+        if let Err(reason) = check_topic_level(item) {
+            error(&["item"], format!("the item name {reason}"));
+        }
+        if events.status.is_some() {
+            error(
+                &["status"],
+                String::from("a full topic excludes `item`; name one of them"),
+            );
+        }
+    }
+    if let Some(topic) = &events.status
+        && let Err(reason) = check_topic(topic)
+    {
+        error(&["status"], format!("the topic {reason}"));
+    }
+    let mut table = Vec::with_capacity(events.map.len());
+    for (action, name) in &events.map {
+        match SwitchEvent::parse(name) {
+            Ok(event) => table.push((action.clone(), event)),
+            Err(reason) => error(&["map", action], format!("`{name}` {reason}")),
+        }
+    }
+    let unreadable = table.len() != events.map.len();
+    let switch = Switch {
+        part,
+        topic: match &events.status {
+            Some(topic) => Arc::from(topic.as_str()),
+            None => Arc::from(format!(
+                "{convention}{}",
+                events.item.as_deref().unwrap_or(ACTION_ITEM)
+            )),
+        },
+        path: events.path.clone(),
+        table,
+    };
+    for problem in switch.problems() {
+        // An entry with an unreadable event is reported already; what follows from its
+        // absence (an empty table, a release without its long press) would only mislead.
+        if unreadable && problem.whole_table {
+            continue;
+        }
+        match &problem.entry {
+            Some(entry) => error(&[problem.key, entry], problem.message),
+            None => error(&[problem.key], problem.message),
+        }
+    }
+    switch
+}
+
+/// The item name of a switch part's action value under the convention.
+const ACTION_ITEM: &str = "action";
 
 /// Splits `<adapter>/<device>` into its two levels.
 fn split_source(source: &str) -> Result<(&str, &str), String> {
@@ -673,6 +828,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::{DeviceDefinition, Mapping, MappingError, PartDefinition, resolve};
+    use crate::events::SwitchEvent;
     use crate::transform::Transform;
 
     fn parsed(mapping: &str) -> Arc<Mapping> {
@@ -915,16 +1071,267 @@ scale = [0, 1]
     }
 
     #[test]
-    fn single_devices_take_no_parts_and_no_switches() {
+    fn single_devices_take_no_parts() {
         let errors = resolve(&definition(
             DeviceKind::OnOffLight,
             "source = \"a/b\"\nparts = [{}]\n",
         ))
         .unwrap_err();
         assert_eq!(errors[0].path, ["parts"]);
+    }
+
+    fn paths(errors: &[MappingError]) -> Vec<String> {
+        errors.iter().map(|error| error.path.join(".")).collect()
+    }
+
+    #[test]
+    fn a_switch_resolves_its_events_table() {
+        let mapping = "
+source = \"zigbee2mqtt/0x00124b0000000002\"
+[events]
+status = \"zigbee2mqtt/Button\"
+path = \"/action\"
+map = { single = \"press\", double = \"multi-press-2\", triple = \"multi-press-3\", hold = \"long-press\", release = \"long-release\" }
+";
+        let resolved = resolve(&definition(DeviceKind::GenericSwitch, mapping)).expect("resolves");
+        assert!(resolved.items.is_empty());
+        assert_eq!(resolved.spec.parts[0].kind, DeviceKind::GenericSwitch);
+        let [switch] = resolved.switches.as_slice() else {
+            panic!("one switch: {:?}", resolved.switches);
+        };
+        assert_eq!(switch.part, 0);
+        assert_eq!(&*switch.topic, "zigbee2mqtt/Button");
+        assert_eq!(switch.path.as_deref(), Some("/action"));
+        assert_eq!(switch.multi_press_max(), 3);
+        // Each event kind, from the table.
+        for (action, event) in [
+            ("single", SwitchEvent::Press),
+            ("double", SwitchEvent::MultiPress(2)),
+            ("triple", SwitchEvent::MultiPress(3)),
+            ("hold", SwitchEvent::LongPress),
+            ("release", SwitchEvent::LongRelease),
+        ] {
+            let payload = format!("{{\"action\":\"{action}\",\"battery\":90}}");
+            let read = switch.action(payload.as_bytes()).expect("an action");
+            assert_eq!(switch.event(&read), Some(event), "{action}");
+        }
+        // A value the table does not list is no event; a message without a value has none.
+        let unknown = switch.action(br#"{"action":"shake"}"#).expect("an action");
+        assert_eq!(switch.event(&unknown), None);
+        assert_eq!(switch.action(br#"{"action":""}"#), None);
+        assert_eq!(switch.action(b""), None);
+    }
+
+    #[test]
+    fn a_switch_follows_the_convention_by_default() {
+        let resolved = resolve(&definition(
+            DeviceKind::GenericSwitch,
+            "source = \"knx/button\"\nevents = { map = { \"1\" = \"press\" } }\n",
+        ))
+        .expect("resolves");
+        let switch = &resolved.switches[0];
+        assert_eq!(&*switch.topic, "knx/status/button/action");
+        assert_eq!(switch.path, None);
+        assert_eq!(switch.multi_press_max(), 2);
+        assert_eq!(switch.event("1"), Some(SwitchEvent::Press));
+
+        let resolved = resolve(&definition(
+            DeviceKind::GenericSwitch,
+            "source = \"knx/button\"\nevents = { item = \"click\", map = { \"1\" = \"press\" } }\n",
+        ))
+        .expect("resolves");
+        assert_eq!(&*resolved.switches[0].topic, "knx/status/button/click");
+    }
+
+    #[test]
+    fn a_remote_maps_one_table_per_button() {
+        let remote = DeviceDefinition {
+            key: DeviceKey::new("remote").unwrap(),
+            name: String::from("Remote"),
+            parts: vec![
+                PartDefinition {
+                    kind: DeviceKind::GenericSwitch,
+                    label: Some(String::from("1")),
+                },
+                PartDefinition {
+                    kind: DeviceKind::TemperatureSensor,
+                    label: None,
+                },
+                PartDefinition {
+                    kind: DeviceKind::GenericSwitch,
+                    label: Some(String::from("2")),
+                },
+            ],
+            mapping: parsed(
+                "
+source = \"z/remote\"
+[[parts]]
+events = { status = \"z/Remote\", path = \"/action\", map = { \"1_single\" = \"press\" } }
+[[parts]]
+[[parts]]
+prefix = \"two\"
+events = { map = { \"2_single\" = \"press\", \"2_double\" = \"multi-press-2\" } }
+",
+            ),
+        };
+        let resolved = resolve(&remote).expect("resolves");
+        assert_eq!(resolved.items.len(), 1);
+        let parts: Vec<(u16, &str)> = resolved
+            .switches
+            .iter()
+            .map(|switch| (switch.part, &*switch.topic))
+            .collect();
+        assert_eq!(parts, [(0, "z/Remote"), (2, "z/status/remote/two/action")]);
+        assert_eq!(
+            resolved.switches[0].event("1_single"),
+            Some(SwitchEvent::Press)
+        );
+        assert_eq!(resolved.switches[0].event("2_single"), None);
+        assert_eq!(resolved.spec.parts[2].label.as_deref(), Some("2"));
+
+        // The device's own `events` is for a single switch.
+        let wrong = DeviceDefinition {
+            mapping: parsed("source = \"z/remote\"\nevents = { map = { single = \"press\" } }\n"),
+            ..remote
+        };
+        let errors = resolve(&wrong).unwrap_err();
+        assert_eq!(
+            paths(&errors),
+            ["events", "parts.0.events", "parts.2.events"]
+        );
+        assert!(errors[0].message.contains("composed"), "{}", errors[0]);
+    }
+
+    #[test]
+    fn a_switch_without_events_and_events_without_a_switch_are_errors() {
         let errors =
             resolve(&definition(DeviceKind::GenericSwitch, "source = \"a/b\"")).unwrap_err();
-        assert!(errors[0].message.contains("generic switch"));
+        assert_eq!(paths(&errors), ["events"]);
+        assert!(
+            errors[0].to_string().starts_with(
+                "`mapping.events`: part 0 is a generic switch: its presses are events, so it \
+                 needs an `events` table"
+            ),
+            "{}",
+            errors[0]
+        );
+
+        let errors = resolve(&definition(
+            DeviceKind::OnOffLight,
+            "source = \"a/b\"\nevents = { map = { single = \"press\" } }\n",
+        ))
+        .unwrap_err();
+        assert_eq!(paths(&errors), ["events"]);
+        assert!(
+            errors[0]
+                .message
+                .contains("only a `generic-switch` has `events`"),
+            "{}",
+            errors[0]
+        );
+
+        // A switch has no attributes to map.
+        let errors = resolve(&definition(
+            DeviceKind::GenericSwitch,
+            "source = \"a/b\"\nevents = { map = { single = \"press\" } }\n[items.on-off]\n",
+        ))
+        .unwrap_err();
+        assert_eq!(paths(&errors), ["items.on-off"]);
+    }
+
+    #[test]
+    fn invalid_events_tables_are_rejected_with_a_precise_error() {
+        let errors_of = |events: &str| {
+            let text = format!("source = \"a/b\"\n[events]\n{events}");
+            let errors = resolve(&definition(DeviceKind::GenericSwitch, &text)).unwrap_err();
+            messages(&errors)
+        };
+        // An unknown event name.
+        assert_eq!(
+            errors_of("map = { single = \"click\" }\n"),
+            [
+                "`mapping.events.map.single`: `click` is not an event; the events are `press`, \
+              `multi-press-<n>` (n from 2 to 255), `long-press` and `long-release`"
+            ]
+        );
+        // An empty table.
+        assert_eq!(
+            errors_of("map = {}\n"),
+            [
+                "`mapping.events.map`: must list at least one action value with its event, for \
+              example `{ single = \"press\" }`"
+            ]
+        );
+        // A multi-press of one press.
+        assert_eq!(
+            errors_of("map = { single = \"multi-press-1\" }\n"),
+            [
+                "`mapping.events.map.single`: `multi-press-1` is a single press, which is \
+              `press`; a multi-press has 2 to 255 presses"
+            ]
+        );
+        assert_eq!(
+            errors_of(
+                "map = { a = \"multi-press-0\", b = \"multi-press-256\", c = \"multi-press-x\" }\n"
+            ),
+            [
+                "`mapping.events.map.a`: `multi-press-0` counts no press; a multi-press has 2 \
+                 to 255 presses",
+                "`mapping.events.map.b`: `multi-press-256` counts too many presses; a \
+                 multi-press has 2 to 255 presses",
+                "`mapping.events.map.c`: `multi-press-x` has no press count; the events are \
+                 `press`, `multi-press-<n>` (n from 2 to 255), `long-press` and `long-release`",
+            ]
+        );
+        // A release that ends nothing, an empty and a repeated action value.
+        assert_eq!(
+            errors_of("map = { release = \"long-release\", single = \"press\" }\n"),
+            [
+                "`mapping.events.map.release`: `long-release` ends a `long-press`, which no \
+              action value of the table is"
+            ]
+        );
+        assert_eq!(
+            errors_of("map = { \"\" = \"press\", single = \"press\", \"SINGLE\" = \"press\" }\n"),
+            [
+                "`mapping.events.map.`: an empty action value is never an event and cannot \
+                 be a key",
+                "`mapping.events.map.single`: the action value is listed twice; action values \
+                 are matched case-insensitively",
+            ]
+        );
+        // The topic, the item name and the pointer.
+        assert_eq!(
+            errors_of("status = \"a/+/b\"\npath = \"action\"\nmap = { single = \"press\" }\n"),
+            [
+                "`mapping.events.status`: the topic must not contain the wildcards `+` or `#`",
+                "`mapping.events.path`: must be a JSON pointer starting with `/`, for example \
+                 `/action`",
+            ]
+        );
+        let both = errors_of("item = \"a/b\"\nstatus = \"x/y\"\nmap = { single = \"press\" }\n");
+        assert_eq!(both.len(), 2, "{both:?}");
+        assert!(
+            both[0].starts_with("`mapping.events.item`: the item name"),
+            "{both:?}"
+        );
+        assert!(both[1].contains("excludes `item`"), "{both:?}");
+        // An unreadable entry is reported alone, not as an empty table as well.
+        assert_eq!(errors_of("map = { single = \"tap\" }\n").len(), 1);
+    }
+
+    #[test]
+    fn events_take_only_their_keys() {
+        let parse = |events: &str| {
+            toml::from_str::<Mapping>(&format!("source = \"a/b\"\n[events]\n{events}"))
+        };
+        assert!(parse("map = { single = \"press\" }\n").is_ok());
+        assert!(parse("status = \"a/b\"\n").is_err(), "no map");
+        assert!(
+            parse("map = { single = 1 }\n").is_err(),
+            "an event is a name"
+        );
+        assert!(parse("map = { single = \"press\" }\nretain = true\n").is_err());
     }
 
     #[test]

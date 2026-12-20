@@ -1,0 +1,281 @@
+[
+  {
+    "ieee_address": "0x0000000000000b01",
+    "friendly_name": "Bedside button",
+    "type": "EndDevice",
+    "network_address": 4001,
+    "supported": true,
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "interview_state": "SUCCESSFUL",
+    "manufacturer": "Clickit",
+    "model_id": "CK-1B-Z",
+    "power_source": "Battery",
+    "definition": {
+      "model": "CK-1B",
+      "vendor": "Clickit",
+      "description": "Wireless button",
+      "source": "native",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "enum",
+          "name": "action",
+          "label": "Action",
+          "property": "action",
+          "access": 1,
+          "description": "Triggered action (e.g. a button click)",
+          "values": [
+            "single",
+            "double",
+            "hold",
+            "release"
+          ]
+        },
+        {
+          "type": "numeric",
+          "name": "battery",
+          "label": "Battery",
+          "property": "battery",
+          "access": 1,
+          "unit": "%",
+          "value_min": 0,
+          "value_max": 100,
+          "category": "diagnostic"
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000b02",
+    "friendly_name": "Hallway remote",
+    "type": "EndDevice",
+    "network_address": 4002,
+    "supported": true,
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "interview_state": "SUCCESSFUL",
+    "manufacturer": "Clickit",
+    "model_id": "CK-4S-Z",
+    "power_source": "Battery",
+    "definition": {
+      "model": "CK-4S",
+      "vendor": "Clickit",
+      "description": "Four-button scene remote",
+      "source": "native",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "enum",
+          "name": "action",
+          "label": "Action",
+          "property": "action",
+          "access": 1,
+          "description": "Triggered action (e.g. a button click)",
+          "values": [
+            "1_single",
+            "1_double",
+            "1_hold",
+            "1_release",
+            "2_single",
+            "2_double",
+            "2_hold",
+            "2_release",
+            "3_single",
+            "3_double",
+            "3_hold",
+            "3_release",
+            "4_single",
+            "4_double",
+            "4_hold",
+            "4_release"
+          ]
+        },
+        {
+          "type": "numeric",
+          "name": "battery",
+          "label": "Battery",
+          "property": "battery",
+          "access": 1,
+          "unit": "%",
+          "value_min": 0,
+          "value_max": 100,
+          "category": "diagnostic"
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000b03",
+    "friendly_name": "Sofa dimmer",
+    "type": "EndDevice",
+    "network_address": 4003,
+    "supported": true,
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "interview_state": "SUCCESSFUL",
+    "manufacturer": "Lumina",
+    "model_id": "DM-5-Z",
+    "power_source": "Battery",
+    "definition": {
+      "model": "DM-5",
+      "vendor": "Lumina",
+      "description": "Dimmer remote with five keys",
+      "source": "native",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "enum",
+          "name": "action",
+          "label": "Action",
+          "property": "action",
+          "access": 1,
+          "description": "Triggered action (e.g. a button click)",
+          "values": [
+            "on",
+            "off",
+            "brightness_move_up",
+            "brightness_move_down",
+            "brightness_stop",
+            "arrow_left_click",
+            "arrow_right_click"
+          ]
+        },
+        {
+          "type": "numeric",
+          "name": "battery",
+          "label": "Battery",
+          "property": "battery",
+          "access": 1,
+          "unit": "%",
+          "value_min": 0,
+          "value_max": 100,
+          "category": "diagnostic"
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000b04",
+    "friendly_name": "Kitchen wall switch",
+    "type": "Router",
+    "network_address": 4004,
+    "supported": true,
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "interview_state": "SUCCESSFUL",
+    "manufacturer": "Lumina",
+    "model_id": "WS-2R-Z",
+    "power_source": "Mains (single phase)",
+    "definition": {
+      "model": "WS-2R",
+      "vendor": "Lumina",
+      "description": "Double rocker with a relay and a thermometer",
+      "source": "native",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "switch",
+          "features": [
+            {
+              "type": "binary",
+              "name": "state",
+              "label": "State",
+              "property": "state",
+              "access": 7,
+              "value_on": "ON",
+              "value_off": "OFF",
+              "value_toggle": "TOGGLE"
+            }
+          ]
+        },
+        {
+          "type": "enum",
+          "name": "action",
+          "label": "Action",
+          "property": "action",
+          "access": 1,
+          "description": "Triggered action (e.g. a button click)",
+          "values": [
+            "single_left",
+            "double_left",
+            "release_left",
+            "single_right",
+            "hold_right",
+            "release_right",
+            "button_3_triple",
+            "long_release",
+            "toggle",
+            "Single_Left",
+            ""
+          ]
+        },
+        {
+          "type": "numeric",
+          "name": "temperature",
+          "label": "Temperature",
+          "property": "temperature",
+          "access": 1,
+          "unit": "°C",
+          "description": "Temperature of the device"
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)"
+        }
+      ]
+    }
+  }
+]

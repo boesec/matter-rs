@@ -16,6 +16,7 @@ import logging
 import re
 import time
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 
 from harness.config import HarnessConfig
@@ -38,6 +39,16 @@ UNSUPPORTED_ENDPOINT = r"UNSUPPORTED_ENDPOINT"
 REPORT_HEADER = re.compile(
     r"Endpoint: (\d+) Cluster: 0x([0-9A-Fa-f]{4})_([0-9A-Fa-f]{4}) Attribute 0x([0-9A-Fa-f]{4})_([0-9A-Fa-f]{4})"
 )
+# The header chip-tool prints for every event of a report. The event number and the fields of
+# the event's structure follow on the next lines, up to the header of the next event.
+EVENT_HEADER = re.compile(
+    r"Endpoint: (\d+) Cluster: 0x([0-9A-Fa-f]{4})_([0-9A-Fa-f]{4}) Event 0x([0-9A-Fa-f]{4})_([0-9A-Fa-f]{4})"
+)
+EVENT_NUMBER = re.compile(r"Event number: (\d+)")
+EVENT_STRUCT = re.compile(r"\w+: \{\s*$")
+EVENT_FIELD = re.compile(r"(\w+): (\d+)\s*$")
+# Every event of a cluster, for chip-tool's `read-event-by-id`.
+ALL_EVENTS = "0xFFFFFFFF"
 # How often a wait for report values looks at the output again.
 REPORT_POLL_SECONDS = 0.2
 
@@ -48,6 +59,66 @@ ReportPath = tuple[int, int, int]
 def attribute_report(endpoint: int, cluster: int) -> str:
     """The pattern of chip-tool's report header for an attribute of ``cluster`` on ``endpoint``."""
     return rf"Endpoint: {endpoint} Cluster: 0x{cluster >> 16:04X}_{cluster & 0xFFFF:04X} Attribute 0x"
+
+
+@dataclass(frozen=True)
+class EventRecord:
+    """One event as chip-tool printed it: where it came from, its number and its numeric fields."""
+
+    endpoint: int
+    cluster: int
+    event: int
+    number: int
+    fields: tuple[tuple[str, int], ...]
+
+    def field(self, name: str) -> int | None:
+        return dict(self.fields).get(name)
+
+
+def parse_events(lines: Iterable[str]) -> list[EventRecord]:
+    """The events in chip-tool's output, in the order they were printed.
+
+    Only the numeric fields inside the event's structure are kept; an event without a number
+    line (cut off output) is left out.
+    """
+    records: list[EventRecord] = []
+    header: tuple[int, int, int] | None = None
+    number: int | None = None
+    fields: list[tuple[str, int]] = []
+    inside = False
+
+    def close() -> None:
+        if header is not None and number is not None:
+            records.append(EventRecord(*header, number, tuple(fields)))
+
+    for line in lines:
+        found = EVENT_HEADER.search(line)
+        if found:
+            close()
+            header = (
+                int(found.group(1)),
+                int(found.group(2) + found.group(3), 16),
+                int(found.group(4) + found.group(5), 16),
+            )
+            number, fields, inside = None, [], False
+            continue
+        if header is None:
+            continue
+        if number is None:
+            found = EVENT_NUMBER.search(line)
+            if found:
+                number = int(found.group(1))
+            continue
+        if EVENT_STRUCT.search(line):
+            inside = True
+            continue
+        found = EVENT_FIELD.search(line) if inside else None
+        if found:
+            fields.append((found.group(1), int(found.group(2))))
+        elif inside and line.rstrip().endswith("}"):
+            inside = False
+    close()
+    return records
 
 
 class ReportScanner:
@@ -226,6 +297,15 @@ class ChipTool:
     def read_parts_list(self, node_id: int, endpoint: int) -> list[int]:
         """The ``PartsList`` of the Descriptor cluster on ``endpoint``."""
         return [int(entry) for entry in self.read_list("descriptor", "parts-list", "PartsList", node_id, endpoint)]
+
+    def read_events(self, cluster: str, node_id: int, endpoint: int, timeout: float = 60.0) -> list[EventRecord]:
+        """Every event of ``cluster`` (chip-tool's name) the node still holds for ``endpoint``, oldest first."""
+        process = self.run(
+            f"read-events-{cluster}",
+            (cluster, "read-event-by-id", ALL_EVENTS, str(node_id), str(endpoint)),
+            timeout,
+        )
+        return sorted(parse_events(process.lines), key=lambda record: record.number)
 
     def read_configuration_version(self, node_id: int) -> int:
         """The ``ConfigurationVersion`` of Basic Information on the root endpoint."""

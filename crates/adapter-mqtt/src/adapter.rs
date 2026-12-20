@@ -4,8 +4,8 @@
 //! The run has two tasks. The network task owns the rumqttc event loop: it connects, hands
 //! every event over a channel and, after a lost connection, waits with exponential backoff
 //! before the next attempt. The adapter task does everything else: it adds the devices to the
-//! bridge, routes incoming messages to attributes and reachability, turns device commands into
-//! `set` messages, publishes the bridge's own state and answers the host's shutdown.
+//! bridge, routes incoming messages to attributes, switch events and reachability, turns device
+//! commands into `set` messages, publishes the bridge's own state and answers the host's shutdown.
 //!
 //! The devices can change while the adapter runs: the host hands over what a reload of its
 //! configuration added, changed and removed, and the adapter task applies it between two
@@ -39,6 +39,7 @@ use tokio::time::sleep;
 use crate::attributes;
 use crate::availability::Availability;
 use crate::config::{BrokerUrl, Config, Reconnect, SecretText};
+use crate::events;
 use crate::instance;
 use crate::mapping::{self, DeviceDefinition, Mapping, ResolvedDevice};
 use crate::payload;
@@ -307,6 +308,8 @@ enum Route {
     Online(usize),
     /// An attribute of a device: the slot of the device and the index of its item.
     Status(usize, usize),
+    /// The action value of a switch part: the slot of the device and the index of its switch.
+    Action(usize, usize),
 }
 
 /// What routes point to: devices and availability watches. An entry keeps its index from
@@ -430,7 +433,16 @@ struct DeviceState {
     /// The online item's last value, when the mapping has one.
     online: Option<bool>,
     reachable: bool,
+    /// Per switch: whether its button is held (a long press without its release yet).
+    held: Vec<bool>,
+    /// The action values that were logged as not in any events table of the device, so that
+    /// each is logged once. Bounded: see [`MAX_UNKNOWN_ACTIONS`].
+    unknown_actions: Vec<String>,
 }
+
+/// How many unknown action values a device remembers as logged. Past that, further unknown
+/// values are not logged at all: what a source sends must not grow the adapter.
+const MAX_UNKNOWN_ACTIONS: usize = 32;
 
 impl DeviceState {
     /// Whether the device should be reachable: its source adapter is there (`source_available`),
@@ -506,7 +518,10 @@ impl Runner {
         let configured = devices.len();
         // Room in the request queue for a burst: every device's `set` messages and its
         // reachable item, and the topics it brings.
-        let topics: usize = devices.iter().map(|device| device.items.len() + 3).sum();
+        let topics: usize = devices
+            .iter()
+            .map(|device| device.items.len() + device.switches.len() + 3)
+            .sum();
         let capacity = 128 + 4 * configured + topics;
         let options = mqtt_options(&config, &instance, &url, tls);
         // Nothing connects before the network task polls the event loop.
@@ -577,6 +592,15 @@ impl Runner {
             initial = initial.with(item.part, item.attribute.attribute, value);
             seen.push(item.constant.is_some());
         }
+        for switch in &resolved.switches {
+            // The largest press count the events table names; the bridge's default is the
+            // cluster's minimum.
+            initial = initial.with(
+                switch.part,
+                Attribute::MultiPressMax,
+                Value::U8(switch.multi_press_max()),
+            );
+        }
         // The bridge keeps the specification the adapter resolved, not a copy of it.
         let spec = Arc::clone(&resolved.spec);
         let handle = match self.ctx.devices().add(spec, initial).await {
@@ -627,6 +651,7 @@ impl Runner {
             resolved.spec.parts.len(),
             resolved.source
         );
+        let held = vec![false; resolved.switches.len()];
         let index = self.devices.insert(DeviceState {
             resolved,
             handle,
@@ -635,6 +660,8 @@ impl Runner {
             seen,
             online: None,
             reachable: false,
+            held,
+            unknown_actions: Vec::new(),
         });
         let resolved = &self.devices[index].resolved;
         let mut routes: Vec<(Arc<str>, Route)> = resolved
@@ -646,6 +673,13 @@ impl Runner {
                 Some((topic, Route::Status(index, item)))
             })
             .collect();
+        routes.extend(
+            resolved
+                .switches
+                .iter()
+                .enumerate()
+                .map(|(switch, resolved)| (resolved.topic.clone(), Route::Action(index, switch))),
+        );
         if let Some(topic) = &resolved.online_topic {
             routes.push((topic.clone(), Route::Online(index)));
         }
@@ -741,6 +775,9 @@ impl Runner {
             if let Some(topic) = &resolved.status_topic {
                 self.unroute(topic, Route::Status(slot, item));
             }
+        }
+        for (switch, resolved) in state.resolved.switches.iter().enumerate() {
+            self.unroute(&resolved.topic, Route::Action(slot, switch));
         }
         if let Some(topic) = &state.resolved.online_topic {
             self.unroute(topic, Route::Online(slot));
@@ -1228,6 +1265,82 @@ impl Runner {
                         ),
                     }
                 }
+                Route::Action(device, switch) => {
+                    self.on_action(device, switch, topic, bytes, retained).await;
+                }
+            }
+        }
+    }
+
+    /// A message on the action topic of a switch part. Only a live message with an action
+    /// value the part's events table lists is an event:
+    ///
+    /// - the broker's retained message is a press from before the subscription and is not
+    ///   replayed;
+    /// - a message without an action value (the source cleared it, or reports something else
+    ///   on the same topic) says nothing;
+    /// - a value no events table of the device lists is logged once and ignored. The buttons
+    ///   of a remote share one topic, so a value of another button is not unknown.
+    async fn on_action(
+        &mut self,
+        device: usize,
+        index: usize,
+        topic: &str,
+        bytes: &[u8],
+        retained: bool,
+    ) {
+        let instance = self.ctx.instance();
+        let state = &mut self.devices[device];
+        let switch = &state.resolved.switches[index];
+        let Some(action) = switch.action(bytes) else {
+            return;
+        };
+        let Some(event) = switch.event(&action) else {
+            let elsewhere = state.resolved.switches.iter().any(|other| {
+                other.topic == switch.topic
+                    && other.path == switch.path
+                    && other.event(&action).is_some()
+            });
+            let logged = state
+                .unknown_actions
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(&action));
+            if !elsewhere && !logged && state.unknown_actions.len() < MAX_UNKNOWN_ACTIONS {
+                log::debug!(
+                    "{instance}: {}: action `{}` on {topic} is in no events table of the \
+                     device and is ignored",
+                    state.resolved.key(),
+                    events::loggable(&action)
+                );
+                state.unknown_actions.push(action);
+            }
+            return;
+        };
+        if retained {
+            log::debug!(
+                "{instance}: {}: retained action `{}` on {topic} happened before the \
+                 subscription and is no event",
+                state.resolved.key(),
+                events::loggable(&action)
+            );
+            return;
+        }
+        let part = switch.part;
+        for reported in events::sequence(event, &mut state.held[index]) {
+            if let Err(error) = state.handle.emit(part, reported).await {
+                // A device the host has just removed is still routed until its change is
+                // taken, a moment later: nothing to warn about.
+                let level = match error {
+                    matter_rs_bridge::Error::UnknownDevice(_) => log::Level::Debug,
+                    _ => log::Level::Warn,
+                };
+                log::log!(
+                    level,
+                    "{instance}: {}: event `{}` from {topic} refused by the bridge: {error}",
+                    state.resolved.key(),
+                    event.name()
+                );
+                return;
             }
         }
     }

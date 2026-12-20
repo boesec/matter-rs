@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from harness.chiptool import ChipTool
+from harness.chiptool import ChipTool, EventRecord
 from harness.config import HarnessConfig
 from harness.docker import remove_volume
 from harness.mqtt import (
@@ -26,6 +26,7 @@ from harness.mqtt import (
     ADAPTER_LOST,
     INSTANCE,
     LAMP_ENDPOINT,
+    REMOTE_TOPIC,
     SOURCE,
     THERMOMETER_ENDPOINT,
     MosquittoBroker,
@@ -44,6 +45,22 @@ from harness.servicedut import ServiceBuild, build_service_binary
 pytestmark = [pytest.mark.docker, pytest.mark.timeout(1800)]
 
 MQTT_CHIPTOOL_NODE_ID = 31
+AGGREGATOR = 1
+BUTTON_TOPIC = f"{SOURCE}/status/wall-button/action"
+SWITCH_CLUSTER = 0x003B
+# The events of the Switch cluster.
+INITIAL_PRESS = 1
+LONG_PRESS = 2
+SHORT_RELEASE = 3
+LONG_RELEASE = 4
+MULTI_PRESS_ONGOING = 5
+MULTI_PRESS_COMPLETE = 6
+# What a single press reports: the event ids with their fields.
+SINGLE_PRESS = [
+    (INITIAL_PRESS, {"NewPosition": 1}),
+    (SHORT_RELEASE, {"PreviousPosition": 1}),
+    (MULTI_PRESS_COMPLETE, {"PreviousPosition": 1, "TotalNumberOfPressesCounted": 1}),
+]
 
 
 @pytest.fixture(scope="module")
@@ -88,6 +105,9 @@ def mqtt_service_dut(
     mqtt_broker.publish(f"{SOURCE}/status/lamp/on_off", "false", retain=True)
     mqtt_broker.publish(f"{SOURCE}/status/lamp/level", "50", retain=True)
     mqtt_broker.publish(f"{SOURCE}/status/thermometer/temperature", '{"val": 21.5, "ts": 1, "lc": 1}', retain=True)
+    # A source that retains its action topic: the press happened before the service subscribed,
+    # so it must never show up as an event.
+    mqtt_broker.publish(BUTTON_TOPIC, "hold", retain=True)
     work_dir = Path(tempfile.mkdtemp(prefix="interop-mqtt-service-"))
     dut = MqttServiceDut(
         mqtt_service_build.binary,
@@ -224,6 +244,118 @@ def test_mqtt_reachability_follows_the_source(mqtt_commissioned: ChipTool, mqtt_
     assert mqtt_broker.read_retained_val(f"{INSTANCE}/status/devices/thermometer/reachable") is True
 
 
+def switch_endpoints(tool: ChipTool) -> tuple[int, list[int]]:
+    """The endpoint of the single button and the endpoints of the remote's buttons, in order."""
+    known = {LAMP_ENDPOINT, THERMOMETER_ENDPOINT}
+    candidates = [part for part in tool.read_parts_list(MQTT_CHIPTOOL_NODE_ID, AGGREGATOR) if part not in known]
+    parts = {endpoint: tool.read_parts_list(MQTT_CHIPTOOL_NODE_ID, endpoint) for endpoint in candidates}
+    parents = [endpoint for endpoint, below in parts.items() if below]
+    assert len(parents) == 1, f"one composed device is expected below the aggregator: {parts}"
+    buttons = sorted(parts[parents[0]])
+    singles = [endpoint for endpoint in candidates if endpoint != parents[0] and endpoint not in buttons]
+    assert len(singles) == 1 and len(buttons) == 2, f"a button and a remote with two buttons are expected: {parts}"
+    return singles[0], buttons
+
+
+def last_event_number(tool: ChipTool, endpoint: int) -> int:
+    """The number of the newest switch event the node holds for ``endpoint``; 0 without one."""
+    events = tool.read_events("switch", MQTT_CHIPTOOL_NODE_ID, endpoint)
+    return max((record.number for record in events), default=0)
+
+
+def events_after(tool: ChipTool, endpoint: int, after: int, count: int) -> list[EventRecord]:
+    """The switch events of ``endpoint`` newer than ``after``, read until there are ``count`` of them."""
+    events: list[EventRecord] = []
+    for _ in range(5):
+        events = [
+            record for record in tool.read_events("switch", MQTT_CHIPTOOL_NODE_ID, endpoint) if record.number > after
+        ]
+        if len(events) >= count:
+            break
+        time.sleep(1.0)
+    return events
+
+
+def shape(events: list[EventRecord]) -> list[tuple[int, dict[str, int]]]:
+    """Event id and fields of each event, for comparing with an expected sequence."""
+    assert all(record.cluster == SWITCH_CLUSTER for record in events), events
+    return [(record.event, dict(record.fields)) for record in events]
+
+
+def test_mqtt_action_becomes_switch_events(mqtt_commissioned: ChipTool, mqtt_broker: MosquittoBroker) -> None:
+    """A published action value reaches the controller as the Switch cluster events of its button."""
+    tool = mqtt_commissioned
+    button, (first, second) = switch_endpoints(tool)
+    node = MQTT_CHIPTOOL_NODE_ID
+    # Every button is a momentary switch with all four press features; the largest multi-press
+    # of its table is its MultiPressMax.
+    assert tool.read_value("switch", "feature-map", "FeatureMap", node, button) == "30"
+    assert tool.read_value("switch", "number-of-positions", "NumberOfPositions", node, button) == "2"
+    assert tool.read_value("switch", "multi-press-max", "MultiPressMax", node, button) == "2"
+    assert tool.read_value("switch", "multi-press-max", "MultiPressMax", node, first) == "3"
+    # The action the source retained before the service started is no event.
+    assert tool.read_events("switch", node, button) == []
+    assert tool.read_value("switch", "current-position", "CurrentPosition", node, button) == "0"
+
+    mqtt_broker.publish(BUTTON_TOPIC, "single")
+    events = events_after(tool, button, 0, 3)
+    assert shape(events) == SINGLE_PRESS
+    mark = events[-1].number
+
+    mqtt_broker.publish(BUTTON_TOPIC, '{"val": "double", "ts": 1}')
+    events = events_after(tool, button, mark, 6)
+    assert shape(events) == [
+        (INITIAL_PRESS, {"NewPosition": 1}),
+        (SHORT_RELEASE, {"PreviousPosition": 1}),
+        (INITIAL_PRESS, {"NewPosition": 1}),
+        (MULTI_PRESS_ONGOING, {"NewPosition": 1, "CurrentNumberOfPressesCounted": 2}),
+        (SHORT_RELEASE, {"PreviousPosition": 1}),
+        (MULTI_PRESS_COMPLETE, {"PreviousPosition": 1, "TotalNumberOfPressesCounted": 2}),
+    ]
+    mark = events[-1].number
+
+    # A long press holds the button until its release arrives.
+    mqtt_broker.publish(BUTTON_TOPIC, "hold")
+    events = events_after(tool, button, mark, 2)
+    assert shape(events) == [(INITIAL_PRESS, {"NewPosition": 1}), (LONG_PRESS, {"NewPosition": 1})]
+    assert tool.read_value("switch", "current-position", "CurrentPosition", node, button) == "1"
+    mark = events[-1].number
+    mqtt_broker.publish(BUTTON_TOPIC, "release")
+    events = events_after(tool, button, mark, 1)
+    assert shape(events) == [(LONG_RELEASE, {"PreviousPosition": 1})]
+    assert tool.read_value("switch", "current-position", "CurrentPosition", node, button) == "0"
+    mark = events[-1].number
+
+    # An empty value, a value the table does not list and a release without a long press are
+    # no events: the next press is followed by nothing but its own events.
+    mqtt_broker.publish(BUTTON_TOPIC, "")
+    mqtt_broker.publish(BUTTON_TOPIC, "shake")
+    mqtt_broker.publish(BUTTON_TOPIC, "release")
+    mqtt_broker.publish(BUTTON_TOPIC, "single")
+    events = events_after(tool, button, mark, 3)
+    assert shape(events) == SINGLE_PRESS
+
+    # The remote: an action value belongs to the button whose table lists it.
+    assert tool.read_events("switch", node, first) == []
+    mqtt_broker.publish(REMOTE_TOPIC, '{"action": "2_single", "battery": 90}')
+    events = events_after(tool, second, 0, 3)
+    assert shape(events) == SINGLE_PRESS
+    assert tool.read_events("switch", node, first) == []
+    # A document without an action (the device reported something else) is no event.
+    mqtt_broker.publish(REMOTE_TOPIC, '{"battery": 89}')
+    mqtt_broker.publish(REMOTE_TOPIC, '{"action": "1_triple", "battery": 89}')
+    # Nine events; the node may have dropped the oldest by now, the last one says what happened.
+    last = (MULTI_PRESS_COMPLETE, {"PreviousPosition": 1, "TotalNumberOfPressesCounted": 3})
+    events = []
+    for _ in range(5):
+        events = tool.read_events("switch", node, first)
+        if events and shape(events)[-1] == last:
+            break
+        time.sleep(1.0)
+    assert events and shape(events)[-1] == last, events
+    assert len(events_after(tool, second, 0, 3)) == 3
+
+
 def test_mqtt_broker_restart_recovers(
     mqtt_commissioned: ChipTool, mqtt_broker: MosquittoBroker, mqtt_service_dut: MqttServiceDut
 ) -> None:
@@ -261,7 +393,7 @@ def test_mqtt_broker_restart_recovers(
 
 
 def test_mqtt_sections_are_complete() -> None:
-    """The appended configuration names the adapter, the broker port and both devices (no Docker needed)."""
+    """The appended configuration names the adapter, the broker port and the devices (no Docker needed)."""
     import tomllib
 
     parsed = tomllib.loads(mqtt_sections(1884))
@@ -272,6 +404,19 @@ def test_mqtt_sections_are_complete() -> None:
     assert parsed["devices"]["lamp"]["mapping"]["source"] == f"{SOURCE}/lamp"
     assert parsed["devices"]["lamp"]["mapping"]["items"]["level"]["scale"] == [0, 100]
     assert parsed["devices"]["thermometer"]["mapping"]["items"]["temperature"]["factor"] == 100
+    button = parsed["devices"]["wall-button"]
+    assert button["kind"] == "generic-switch"
+    assert button["mapping"]["events"]["map"] == {
+        "single": "press",
+        "double": "multi-press-2",
+        "hold": "long-press",
+        "release": "long-release",
+    }
+    remote = parsed["devices"]["wall-remote"]
+    assert [part["kind"] for part in remote["parts"]] == ["generic-switch", "generic-switch"]
+    tables = [part["events"] for part in remote["mapping"]["parts"]]
+    assert all(table["status"] == REMOTE_TOPIC and table["path"] == "/action" for table in tables)
+    assert tables[1]["map"] == {"2_single": "press", "2_triple": "multi-press-3"}
     assert percent_to_level(0) == 1
     assert percent_to_level(100) == 254
     assert percent_to_level(50) == 128

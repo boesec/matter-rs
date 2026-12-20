@@ -13,6 +13,10 @@ use serde_json::Value as Json;
 /// with a colour composite); anything deeper is ignored.
 const MAX_FEATURE_DEPTH: usize = 4;
 
+/// How many values of an `enum` expose are read. Remotes list a few dozen actions; a list
+/// that is far longer is not one the import can turn into buttons.
+const MAX_ENUM_VALUES: usize = 256;
+
 /// Why a payload is no device list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -87,6 +91,9 @@ pub struct Expose {
     pub value_on: Option<Json>,
     /// The value of a binary expose that means "off".
     pub value_off: Option<Json>,
+    /// The values of an `enum` expose, as far as they are text: the actions of a button, for
+    /// one. At most 256 are kept.
+    pub values: Vec<String>,
     /// `config` or `diagnostic` for exposes that are settings or diagnostics.
     pub category: Option<String>,
     /// The features of a `light`, `switch`, `composite`, ...
@@ -181,6 +188,15 @@ fn expose(json: &Json, depth: usize) -> Expose {
             .get("value_off")
             .filter(|value| !value.is_null())
             .cloned(),
+        values: match json.get("values") {
+            Some(Json::Array(values)) => values
+                .iter()
+                .filter_map(Json::as_str)
+                .take(MAX_ENUM_VALUES)
+                .map(str::to_owned)
+                .collect(),
+            _ => Vec::new(),
+        },
         category: text(json, "category"),
         features: exposes(json.get("features"), depth + 1),
     }
@@ -204,7 +220,7 @@ fn number(json: &Json, key: &str) -> Option<f64> {
 mod tests {
     use serde_json::json;
 
-    use super::{Device, ListError, parse_device_list};
+    use super::{Device, ListError, MAX_ENUM_VALUES, parse_device_list};
 
     #[test]
     fn a_payload_that_is_no_array_is_an_error() {
@@ -240,6 +256,9 @@ mod tests {
                 }, {
                     "type": "numeric", "name": "linkquality", "property": "linkquality",
                     "access": 1, "unit": "lqi", "category": "diagnostic"
+                }, {
+                    "type": "enum", "name": "action", "property": "action", "access": 1,
+                    "values": ["single", 2, null, "double", ["hold"]]
                 }]
             }
         }]);
@@ -253,7 +272,10 @@ mod tests {
         assert_eq!(device.disabled, Some(false));
         let definition = device.definition.as_ref().unwrap();
         assert_eq!(definition.vendor.as_deref(), Some("Acme"));
-        assert_eq!(definition.exposes.len(), 2);
+        assert_eq!(definition.exposes.len(), 3);
+        // Only the values that are text are read.
+        assert_eq!(definition.exposes[2].values, ["single", "double"]);
+        assert!(definition.exposes[1].values.is_empty());
         let light = &definition.exposes[0];
         assert_eq!(light.kind.as_deref(), Some("light"));
         let state = light.feature("state").unwrap();
@@ -290,7 +312,7 @@ mod tests {
                     "exposes": [
                         3,
                         { "type": 1, "name": null, "access": -1, "value_min": "low",
-                          "value_on": null, "features": "none" },
+                          "value_on": null, "features": "none", "values": "single" },
                         { "access": 1.5, "features": [null, { "name": "x" }] }
                     ]
                 }
@@ -309,6 +331,7 @@ mod tests {
         assert_eq!(exposes[0].value_min, None);
         assert_eq!(exposes[0].value_on, None);
         assert!(exposes[0].features.is_empty());
+        assert!(exposes[0].values.is_empty());
         assert_eq!(exposes[1].features.len(), 1);
     }
 
@@ -327,5 +350,16 @@ mod tests {
             current = &first.features;
         }
         assert_eq!(depth, 4);
+    }
+
+    #[test]
+    fn long_value_lists_are_cut_off() {
+        let values: Vec<String> = (0..1000).map(|index| format!("action_{index}")).collect();
+        let payload = json!([{ "definition": { "exposes": [
+            { "type": "enum", "name": "action", "values": values }
+        ] } }]);
+        let devices = parse_device_list(payload.to_string().as_bytes()).unwrap();
+        let exposes = &devices[0].definition.as_ref().unwrap().exposes;
+        assert_eq!(exposes[0].values.len(), MAX_ENUM_VALUES);
     }
 }

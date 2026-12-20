@@ -61,6 +61,8 @@ the adapter that publishes the device and the device's name on it. With it the d
 
 - reads attribute `x` from `<adapter>/status/<device>/<item>`,
 - controls it through `<adapter>/set/<device>/<item>`,
+- reports the presses of a button from `<adapter>/status/<device>/action`
+  (see [Buttons](#27-buttons-actions-become-switch-events)),
 - is reachable while `<adapter>/connected` is `2` (or while the availability topics the mapping
   names say so, see [Reachability](#24-reachability)),
 
@@ -88,13 +90,14 @@ where `<item>` is the attribute's snake_case name from the table below.
 | `name` | `name` | the device label (Bridged Device Basic Information `NodeLabel`) | string, `set` only | every kind | **no**: list `items.name` to publish renames |
 
 The ranges and units are those of the Matter clusters; a source that publishes other units uses
-a transform (section 2.3). The `generic-switch` kind is not supported by the MQTT adapter in this
-release: its presses are events, not values.
+a transform (section 2.3). The `generic-switch` kind has no attributes to map: its presses are
+events, not values, and its mapping names an `events` table instead
+([Buttons](#27-buttons-actions-become-switch-events)).
 
 **Composed devices** (`parts` instead of `kind`) map every part under `mapping.parts`, one entry
 per part in the order of `parts`. The default item of attribute `x` of part `i` is `<i>/<x>`,
 or `<prefix>/<x>` when the entry names a `prefix`. Only `name` may appear in the device's own
-`items`.
+`items`. A `generic-switch` part names its `events` table in its entry.
 
 ### 2.2 What the adapter accepts
 
@@ -282,6 +285,100 @@ A change of the instance's own table (the broker URL, the credentials, TLS, the 
 instance name, the payload forms) is not applied this way: the instance is stopped and started
 again with its new configuration, and its devices are unreachable until it has added them again.
 
+### 2.7 Buttons: actions become switch events
+
+A button has no state to read. Its source publishes an *action value* when the button is used
+(`single`, `double`, `hold`), and the bridge reports that to controllers as events of the Matter
+Switch cluster. A part of kind `generic-switch` therefore has no `items` but an `events` table:
+where the action value is published, and what each value means.
+
+```toml
+[devices.button]
+kind = "generic-switch"
+adapter = "home"
+
+[devices.button.mapping]
+source = "zigbee2mqtt/0x00124b0000000001"
+
+[devices.button.mapping.events]
+status = "zigbee2mqtt/Bedside button"
+path = "/action"
+map = { single = "press", double = "multi-press-2", hold = "long-press", release = "long-release" }
+```
+
+| Key of `events` | Required | Meaning |
+|---|---|---|
+| `map` | yes | The table *action value → event*. At least one entry. Action values are matched case-insensitively, surrounding whitespace ignored; numbers and booleans are matched by their text (`"1" = "press"`). |
+| `status` | no | The full topic of the action value. No wildcards. Without it the topic is `<adapter>/status/<device>/<item>` of the source. |
+| `item` | no | The item name under the convention, `action` by default. For a part of a composed device the item is below the part's index or `prefix` (`<i>/action`). Excludes `status`. |
+| `path` | no | A JSON pointer (RFC 6901, `/action`) to the action value inside a payload that is a JSON object or array. With it, a payload that is no JSON document carries no action. Without it the payload is the value: plain, or the `val` of a status object. |
+
+The table is fixed: there is no expression language, and an action value means exactly one
+event. The events are:
+
+| Event | Meaning | Switch cluster events reported, in this order |
+|---|---|---|
+| `press` | one short press | `InitialPress`, `ShortRelease`, `MultiPressComplete` with a count of 1 |
+| `multi-press-<n>`, n from 2 to 255 | n short presses in a row (`multi-press-2` is a double press) | `InitialPress`, `ShortRelease`; then `InitialPress`, `MultiPressOngoing` (k), `ShortRelease` for every further press k = 2 … n; `MultiPressComplete` with a count of n |
+| `long-press` | the button is held | `InitialPress`, `LongPress` |
+| `long-release` | the button is released after it was held | `LongRelease` |
+
+Every button is a momentary switch with two positions: the events carry position `1`,
+`CurrentPosition` is `1` while the button is held and `0` otherwise, and `NumberOfPositions` is
+`2`. The Switch cluster of the part states the features momentary switch, release, long press
+and multi-press, whatever the table lists; that is why a single press ends with
+`MultiPressComplete` (1), as the cluster prescribes for a switch that counts presses.
+`MultiPressMax` is the largest `multi-press-<n>` of the table, and at least 2. The source says
+what happened only afterwards, so the events of one action follow each other at once.
+
+What is an event and what is not:
+
+- **Every live message with a listed action value is one event.** The adapter does not compare
+  it with the message before: two `single` in a row are two presses.
+- **A retained message is never an event.** It is a press that happened before the adapter
+  subscribed (at its start, after a reconnect, after a change of the devices) and is not
+  replayed. A source should not retain its action topic.
+- **A message without an action value is no event**: an empty payload, an empty string (some
+  sources clear the action that way), `null`, a JSON document without the value at `path`. The
+  topic may carry other values of the device as well.
+- **An action value the table does not list is ignored.** It is logged once per value at debug
+  level; a value that another button of the same device lists (the parts of a remote read one
+  topic) is not logged.
+- **`long-release` reports only what ends a long press.** A source that sends its release
+  after every press reports nothing for it while the button is not held. A press that arrives
+  while the button is held (the source lost the release) reports the missing `LongRelease`
+  first. Controllers therefore always see a valid sequence of the cluster.
+
+A switch has no value that must arrive, so it is [reachable](#24-reachability) as soon as its
+source is. An event is reported whether or not the device is reachable.
+
+The table is checked when the configuration is loaded; `matter-rs validate` reports each problem
+at its key: an event name that is not one of the four, `multi-press-1` (that is `press`) or a
+count above 255, an empty table, an empty or repeated action value, a `long-release` in a table
+without a `long-press`, a `generic-switch` without `events`, and `events` on a part of another
+kind.
+
+**A remote is a composed device with one part per button.** Each part has its own table, and
+all of them usually read the same topic:
+
+```toml
+[devices.remote]
+parts = [
+    { kind = "generic-switch", label = "1" },
+    { kind = "generic-switch", label = "2" },
+]
+adapter = "home"
+
+[devices.remote.mapping]
+source = "zigbee2mqtt/0x00124b0000000002"
+
+[[devices.remote.mapping.parts]]
+events = { status = "zigbee2mqtt/Hallway remote", path = "/action", map = { 1_single = "press", 1_double = "multi-press-2" } }
+
+[[devices.remote.mapping.parts]]
+events = { status = "zigbee2mqtt/Hallway remote", path = "/action", map = { 2_single = "press", 2_double = "multi-press-2" } }
+```
+
 ## 3. Connection and recovery
 
 - MQTT 3.1.1 over TCP (`mqtt://host[:port]`, port 1883 by default), clean session, the client
@@ -333,7 +430,8 @@ before the next attempt, and the following attempts at `debug` (a TLS failure at
 attempt); raw traffic at `debug` with the
 prefixes `mqtt >` (published) and `mqtt <` (received); a value the bridge refuses at `warn`; a
 payload the mapping cannot read at `debug`, and so a payload on an availability topic that its
-payload map does not list.
+payload map does not list, an action value that no events table of its device lists (once per
+value and device) and a retained action.
 
 A device the engine refuses at start (no endpoint capacity left, a duplicate key) is logged at
 `warn` with its key and the reason, left out, and does not stop the others; the instance reports
@@ -399,11 +497,46 @@ the access bits for state and set) is left out, and the comment above the table 
 | numeric `humidity` in `%` | `humidity-sensor` | `factor = 100` |
 | numeric `pressure` in `hPa` or `kPa` | `pressure-sensor` | as it is, or `factor = 10` |
 | numeric `illuminance_raw` | `light-sensor` | as it is: the value is already the logarithmic one Matter uses |
+| enum `action` | one `generic-switch` per button | an `events` table per button that reads `/action`, see [Buttons and remotes](#buttons-and-remotes) |
 
 A colour light without a colour temperature becomes a `dimmable-light`, because an
 `extended-color-light` requires the colour temperature. A device with several mapped exposes (a
 sensor for temperature and humidity, a double switch with `state_l1` and `state_l2`) becomes one
 device with `parts`, labelled by the endpoint where the exposes name one (`left`, `l1`).
+
+#### Buttons and remotes
+
+Zigbee2MQTT exposes everything a button or remote can report as the values of one enum,
+`action`, and publishes the value in the device's state message when it happens. The import
+makes **one `generic-switch` part per button** from the values the expose lists, each with the
+[events table](#27-buttons-actions-become-switch-events) of its button:
+
+| Action value | Becomes |
+|---|---|
+| a gesture, alone or with the button's name before or after it, joined by `_`: `single`, `1_single`, `left_hold`, `button_2_double`, `single_left` | an event of the button it names; all gestures of one button are one part, labelled with the button's name (`1`, `left`, `button_2`), or `button` when the values name none |
+| anything else, as remotes that send commands list it: `on`, `off`, `brightness_move_up`, `arrow_left_click` | a part of its own, labelled with the value, that reports a single `press` |
+
+| Gesture | Event |
+|---|---|
+| `single` | `press` |
+| `double`, `triple`, `quadruple` | `multi-press-2`, `multi-press-3`, `multi-press-4` |
+| `hold`, `long` | `long-press` |
+| `release`, `long_release`, `hold_release` | `long-release` |
+
+The parts are in the order in which the values name their buttons. The comment above the
+table and the report list the grouping, for example
+`generic-switch "1" (1_single, 1_double) + generic-switch "2" (2_single, 2_double)`.
+
+Left out, and named in the comment: a release of a button that lists no `hold` or `long` (it
+could never be reported), and a value with a control character or surrounding whitespace. A
+value that is listed twice (values are matched case-insensitively) is taken once. An `action`
+expose without values, or with more buttons than the 64 parts a device may have, is not
+imported, with the reason in the report. A label longer than 32 bytes is cut; the action value
+in the table stays whole.
+
+The grouping follows the names only. A command and a button of the same name stay two parts
+(`on` and `on_hold`), and whether `arrow_left_click` and `arrow_left_hold` are one key is not
+derived; merge or rename parts in the file where the remote is known better.
 
 Every table also gets the [availability topics](#availability-topics) of Zigbee2MQTT:
 
@@ -419,7 +552,6 @@ the device list does not say which; the written mapping (`path = "/state"` with
 Not imported, each with its reason in the report:
 
 - exposes without a device kind yet: `cover`, `climate`, `lock`, `fan`;
-- `action` (buttons, remotes): actions are events, and the adapter has no `generic-switch` yet;
 - `illuminance` in lux: Matter wants the logarithmic value and no transform computes a
   logarithm; `illuminance_raw` is mapped where the device exposes it;
 - numeric exposes in a unit the import does not convert (`°F`, for instance);
@@ -443,9 +575,9 @@ The file is the owner's after the first import. A later import
 - never changes, reorders or removes anything that is there: comments, formatting, edited and
   deleted keys stay byte for byte;
 - only reports devices that are in the file but gone from Zigbee2MQTT, and tables that differ
-  from what Zigbee2MQTT exposes now (another kind, other attributes, another topic after a
-  rename). To take the new mapping, delete the table and import again; to follow a rename, edit
-  the topics, the one in `availability` included;
+  from what Zigbee2MQTT exposes now (another kind, other attributes, other action values of a
+  button, another topic after a rename). To take the new mapping, delete the table and import
+  again; to follow a rename, edit the topics, the one in `availability` included;
 - only reports tables whose mapping has no `source_availability` or no `availability` (tables
   of an import before these keys existed, or edited since), with the lines to add. Such a
   device keeps following `<base>/connected`, or is not checked per device. When Zigbee2MQTT's
@@ -480,6 +612,13 @@ tables) is refused and left alone.
   The topics and settings are described in the Zigbee2MQTT documentation on
   [device availability](https://www.zigbee2mqtt.io/guide/configuration/device-availability.html)
   and [MQTT topics](https://www.zigbee2mqtt.io/guide/usage/mqtt_topics_and_messages.html).
+- **Buttons.** Zigbee2MQTT publishes an action in the state message of the moment and does not
+  keep `action` in the device state it publishes again with later values; some versions and
+  settings follow the action with a message that clears it to an empty string. Both fit the
+  [rules for events](#27-buttons-actions-become-switch-events): every message with an action
+  is one press, the cleared one is none. A device whose messages Zigbee2MQTT retains (`retain`
+  in its device options) delivers its last action again with every subscription; the bridge
+  ignores it.
 - **`set_json` stays off.** Zigbee2MQTT takes `{"state": "ON"}`; with `set_json = true` on the
   adapter the command would be wrapped in `{"val": …}` and ignored. The import warns when the
   adapter has it on.
@@ -501,4 +640,5 @@ tables) is refused and left alone.
 | Section 11, journald output format | the service's own | The service logs through its `[log]` section (text, JSON or the journal); the prefixes `mqtt >` and `mqtt <` are followed. |
 | Section 3.2, clearing items of a previous run | the `reachable` item of a device that is removed while the instance runs and is connected is deleted; one that is removed while the service is stopped, the instance is restarted or the broker is away stays retained until the broker forgets it | The instance keeps no record of the devices of an earlier run, so it does not know which items of the broker are its own leftovers. |
 | Section 5.2, `ts` and `lc` of the sources | ignored | The bridge keeps no timestamps for attribute values. |
+| Section 4, a status item says the current state and is retained | the action topic of a `generic-switch` part (`events` in its mapping) is read as a stream of events: every live message is one press, and the retained message is ignored | A press is something that happened, not a state. Replaying the retained message at every subscription would report a press that nobody made, and comparing a message with the one before would lose the second of two equal presses. |
 | Section 3.1, `<adapter>/connected` says whether a source is there | a device mapping may name an availability topic with a payload map instead (`source_availability`), and one per device (`availability`); `<adapter>/connected` is then not read for that device | Sources that are not mqtt-smarthome instances publish no `connected` item: Zigbee2MQTT reports `online`/`offline` on `<base>/bridge/state` and on `<base>/<friendly name>/availability`, and without reading them its devices could never be reachable. The default is unchanged: a mapping without these keys follows `connected` as the specification says. |
