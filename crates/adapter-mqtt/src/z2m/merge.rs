@@ -60,8 +60,9 @@ pub struct Entry {
     /// Its friendly name in `Zigbee2MQTT`. For a device that is not imported: how the report
     /// names it, the friendly name in quotes with the address as far as they are known.
     pub name: String,
-    /// What there is to say: the kinds of an added device, the differences of a changed one,
-    /// the reason of one that is left out.
+    /// What there is to say: the kinds of an added device (for its buttons also the action
+    /// values grouped into each), the differences of a changed one, the reason of one that is
+    /// left out.
     pub detail: String,
 }
 
@@ -199,7 +200,7 @@ pub fn plan_import(
         } else {
             new_tables.push('\n');
             new_tables.push_str(&render_device(&imported, options.adapter));
-            report.added.push(entry(imported.kinds().join(" + ")));
+            report.added.push(entry(imported.summary()));
         }
     }
     report.gone = tables
@@ -258,7 +259,7 @@ fn existing_tables(text: &str) -> Result<BTreeMap<String, toml::Value>, MergeErr
 }
 
 /// What of a table differs from what the import would write for the device now: the kinds, the
-/// mapped attributes, the topic the device publishes on. The label, the `set` topics and the
+/// mapped attributes, the action values of its buttons, the topic the device publishes on. The label, the `set` topics and the
 /// transforms are the owner's to change and are not compared.
 fn differences(table: &toml::Value, imported: &ImportedDevice) -> Vec<String> {
     let mut differences = Vec::new();
@@ -305,6 +306,26 @@ fn differences(table: &toml::Value, imported: &ImportedDevice) -> Vec<String> {
         ));
     }
 
+    let table_actions = actions_of(mapping);
+    let imported_actions: Vec<Vec<String>> = if imported.mapping.parts.is_empty() {
+        vec![action_values(imported.mapping.events.as_ref())]
+    } else {
+        imported
+            .mapping
+            .parts
+            .iter()
+            .map(|part| action_values(part.events.as_ref()))
+            .collect()
+    };
+    if table_kinds == imported_kinds && table_actions != imported_actions {
+        let flat = |actions: &[Vec<String>]| actions.concat();
+        differences.push(format!(
+            "the buttons of the table read the action values {}, the exposes now group {}",
+            code(&flat(&table_actions)),
+            code(&flat(&imported_actions))
+        ));
+    }
+
     // A device publishes its state on one topic, `<base>/<friendly name>`. A table that reads
     // other topics only still carries the name the device had when it was imported.
     let mut table_topics = BTreeSet::new();
@@ -321,6 +342,20 @@ fn differences(table: &toml::Value, imported: &ImportedDevice) -> Vec<String> {
                 .flat_map(|part| part.items.values()),
         )
         .filter_map(|item| item.status.clone())
+        .chain(
+            imported
+                .mapping
+                .events
+                .iter()
+                .chain(
+                    imported
+                        .mapping
+                        .parts
+                        .iter()
+                        .filter_map(|part| part.events.as_ref()),
+                )
+                .filter_map(|events| events.status.clone()),
+        )
         .collect();
     if !table_topics.is_empty() && table_topics.is_disjoint(&imported_topics) {
         let table_topics: Vec<String> = table_topics.into_iter().collect();
@@ -391,6 +426,37 @@ fn items_of(mapping: Option<&toml::Value>) -> Vec<Vec<String>> {
             parts.iter().map(|part| names(Some(part))).collect()
         }
         _ => vec![names(mapping)],
+    }
+}
+
+/// The action values an events table lists, in the order of a table read from a file.
+fn action_values(events: Option<&crate::mapping::EventsMapping>) -> Vec<String> {
+    events
+        .map(|events| events.map.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// The action values the events tables of a mapping list, per part (one list for a single
+/// device).
+fn actions_of(mapping: Option<&toml::Value>) -> Vec<Vec<String>> {
+    let values = |holder: Option<&toml::Value>| -> Vec<String> {
+        match holder
+            .and_then(|holder| holder.get("events"))
+            .and_then(|events| events.get("map"))
+        {
+            Some(toml::Value::Table(map)) => {
+                let mut values: Vec<String> = map.keys().cloned().collect();
+                values.sort();
+                values
+            }
+            _ => Vec::new(),
+        }
+    };
+    match mapping.and_then(|mapping| mapping.get("parts")) {
+        Some(toml::Value::Array(parts)) if !parts.is_empty() => {
+            parts.iter().map(|part| values(Some(part))).collect()
+        }
+        _ => vec![values(mapping)],
     }
 }
 

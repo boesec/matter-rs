@@ -19,6 +19,15 @@
 //! | numeric `humidity` in % | `humidity-sensor` | `humidity`: `factor` 100 |
 //! | numeric `pressure` in hPa or kPa | `pressure-sensor` | `pressure`: as it is for hPa, `factor` 10 for kPa |
 //! | numeric `illuminance_raw` | `light-sensor` | `illuminance`, the raw Zigbee value, which is the Matter value |
+//! | enum `action` | one `generic-switch` per button | an `events` table per button, see below |
+//!
+//! Buttons and remotes expose one enum, `action`, whose values name what was done to which
+//! button: `single`, `1_double`, `left_hold`, or, on remotes that send commands,
+//! `brightness_move_up`. The import makes one part per button ([`buttons`]): the values that
+//! are a gesture (`single`, `double`, `triple`, `quadruple`, `hold`, `long`, `release`,
+//! `long_release`, `hold_release`), alone or with the button's name before or after, are
+//! grouped by that name into one part with the matching events; every other value is a
+//! command and becomes a part of its own that reports a single press.
 //!
 //! Reachability comes from the two topics `Zigbee2MQTT` has for it: `<base>/bridge/state` for
 //! the instance (the mapping's `source_availability`) and `<base>/<friendly name>/availability`
@@ -32,14 +41,16 @@
 
 use std::collections::BTreeMap;
 
-use matter_rs_bridge::{DeviceKey, DeviceKind};
+use matter_rs_bridge::{DeviceKey, DeviceKind, MAX_PARTS};
 use serde_json::Value as Json;
 
 use super::info::AvailabilitySetting;
 use super::parse::{Device, Expose};
 use crate::config::check_topic_level;
+use crate::events::SwitchEvent;
 use crate::mapping::{
-    self, AvailabilityMapping, DeviceDefinition, ItemMapping, Mapping, PartDefinition, PartMapping,
+    self, AvailabilityMapping, DeviceDefinition, EventsMapping, ItemMapping, Mapping,
+    PartDefinition, PartMapping,
 };
 use crate::payload;
 
@@ -132,6 +143,32 @@ impl ImportedDevice {
     pub fn kinds(&self) -> Vec<&'static str> {
         self.parts.iter().map(|part| part.kind.name()).collect()
     }
+
+    /// The parts in one line, for the report: the kinds, and for every button its label and
+    /// the action values that are grouped into it.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        self.parts
+            .iter()
+            .map(|part| {
+                if part.actions.is_empty() {
+                    return part.kind.name().to_owned();
+                }
+                let actions: Vec<String> = part
+                    .actions
+                    .iter()
+                    .map(|action| printable(action, 40))
+                    .collect();
+                let label = part
+                    .label
+                    .as_deref()
+                    .map(|label| format!(" {}", quoted(label)))
+                    .unwrap_or_default();
+                format!("{}{label} ({})", part.kind.name(), list(&actions, 12))
+            })
+            .collect::<Vec<_>>()
+            .join(" + ")
+    }
 }
 
 /// One part of an imported device.
@@ -143,6 +180,8 @@ pub struct ImportedPart {
     pub label: Option<String>,
     /// Which expose it comes from and what of it is mapped, for the comment.
     pub from: String,
+    /// For a button: the action values it reports, in the order of the exposes.
+    pub actions: Vec<String>,
 }
 
 /// What the import makes of one entry of the device list.
@@ -231,6 +270,12 @@ pub fn map_device(device: &Device, options: &ImportOptions<'_>) -> Mapped {
     if walk.parts.is_empty() {
         return refuse(walk.nothing_mapped());
     }
+    if walk.parts.len() > MAX_PARTS {
+        return refuse(format!(
+            "its exposes map to {} parts, and a device has at most {MAX_PARTS}",
+            walk.parts.len()
+        ));
+    }
 
     let (name, shortened) = shorten(&friendly_name);
     if shortened {
@@ -243,20 +288,23 @@ pub fn map_device(device: &Device, options: &ImportOptions<'_>) -> Mapped {
     let mut parts = Vec::new();
     let mut part_mappings = Vec::new();
     let mut items = BTreeMap::new();
+    let mut events = None;
     for draft in walk.parts {
         parts.push(ImportedPart {
             kind: draft.kind,
             label: if composed { draft.label } else { None },
             from: draft.from,
+            actions: draft.actions,
         });
         if composed {
             part_mappings.push(PartMapping {
                 prefix: None,
                 items: draft.items,
-                events: None,
+                events: draft.events,
             });
         } else {
             items = draft.items;
+            events = draft.events;
         }
     }
     let imported = ImportedDevice {
@@ -267,7 +315,7 @@ pub fn map_device(device: &Device, options: &ImportOptions<'_>) -> Mapped {
             availability: (options.availability != AvailabilitySetting::Disabled)
                 .then(|| availability(availability_topic(options.base_topic, &friendly_name))),
             items,
-            events: None,
+            events,
             parts: part_mappings,
         },
         id,
@@ -358,7 +406,11 @@ struct PartDraft {
     kind: DeviceKind,
     label: Option<String>,
     items: BTreeMap<String, ItemMapping>,
+    /// The events table of a `generic-switch` part.
+    events: Option<EventsMapping>,
     from: String,
+    /// The action values of a `generic-switch` part.
+    actions: Vec<String>,
 }
 
 /// Collects the parts, the exposes left out and the notes of one device.
@@ -436,10 +488,7 @@ impl Walk {
                  transform has; switch on `illuminance_raw` for the device in Zigbee2MQTT to \
                  bridge it",
             )),
-            ("enum", "action") => Err(String::from(
-                "button actions are events, and the MQTT adapter does not support the \
-                 `generic-switch` kind yet",
-            )),
+            ("enum", "action") => self.action(expose),
             ("cover" | "climate" | "lock" | "fan", _) => {
                 Err(format!("there is no device kind for a {kind} yet"))
             }
@@ -567,7 +616,9 @@ impl Walk {
             kind,
             label: label(expose),
             items,
+            events: None,
             from: format!("light ({})", mapped.join(", ")),
+            actions: Vec::new(),
         });
         Ok(())
     }
@@ -665,7 +716,9 @@ impl Walk {
             kind: DeviceKind::OnOffPlugInUnit,
             label: label(expose),
             items: BTreeMap::from([(String::from("on-off"), item)]),
+            events: None,
             from: String::from("switch (state)"),
+            actions: Vec::new(),
         });
         Ok(())
     }
@@ -687,7 +740,9 @@ impl Walk {
             kind: DeviceKind::ContactSensor,
             label: label(expose),
             items: BTreeMap::from([(String::from("state"), self.read(property))]),
+            events: None,
             from: String::from("contact"),
+            actions: Vec::new(),
         });
         Ok(())
     }
@@ -700,8 +755,69 @@ impl Walk {
             kind: DeviceKind::OccupancySensor,
             label: label(expose),
             items: BTreeMap::from([(String::from("occupancy"), item)]),
+            events: None,
             from: expose.name.clone().unwrap_or_default(),
+            actions: Vec::new(),
         });
+        Ok(())
+    }
+
+    /// The buttons of an `action` expose: one `generic-switch` part each, all reading the
+    /// action value of the device's state message.
+    fn action(&mut self, expose: &Expose) -> Result<(), String> {
+        let property = published_property(expose)?;
+        if expose.values.is_empty() {
+            return Err(String::from(
+                "the exposes list no action values, which the buttons are made from",
+            ));
+        }
+        let (buttons, left_out) = buttons(&expose.values);
+        if buttons.is_empty() {
+            return Err(String::from(
+                "none of its action values can be the press of a button",
+            ));
+        }
+        if self.parts.len() + buttons.len() > MAX_PARTS {
+            return Err(format!(
+                "its action values make {} buttons, and a device has at most {MAX_PARTS} parts",
+                buttons.len()
+            ));
+        }
+        if !left_out.is_empty() {
+            let names: Vec<String> = left_out
+                .iter()
+                .map(|value| format!("`{}`", printable(value, 40)))
+                .collect();
+            self.notes.push(format!(
+                "Action values that are not mapped: {} (a release without a hold or long press \
+                 of its button, or a value that cannot be a label).",
+                list(&names, 12)
+            ));
+        }
+        for button in buttons {
+            let names: Vec<String> = button
+                .actions
+                .iter()
+                .map(|(value, _)| printable(value, 40))
+                .collect();
+            self.parts.push(PartDraft {
+                kind: DeviceKind::GenericSwitch,
+                label: Some(button.label),
+                items: BTreeMap::new(),
+                events: Some(EventsMapping {
+                    item: None,
+                    status: Some(self.status_topic.clone()),
+                    path: Some(pointer(&[property])),
+                    map: button
+                        .actions
+                        .iter()
+                        .map(|(value, event)| (value.clone(), event.name()))
+                        .collect(),
+                }),
+                from: format!("action ({})", list(&names, 12)),
+                actions: button.actions.into_iter().map(|(value, _)| value).collect(),
+            });
+        }
         Ok(())
     }
 
@@ -736,7 +852,9 @@ impl Walk {
             kind,
             label: label(expose),
             items: BTreeMap::from([(attribute.to_owned(), item)]),
+            events: None,
             from: expose.name.clone().unwrap_or_default(),
+            actions: Vec::new(),
         });
         Ok(())
     }
@@ -764,6 +882,136 @@ impl Walk {
         }
         text
     }
+}
+
+/// One button of a device: its label and the action values that are its events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Button {
+    /// The label of its part: the button's name in the action values, `button` for the one
+    /// button of a device whose values name none, or the command.
+    pub(super) label: String,
+    /// The action values of the button with their events, in the order of the exposes.
+    pub(super) actions: Vec<(String, SwitchEvent)>,
+}
+
+/// The label of a button whose action values carry no name (`single`, `hold`).
+const UNNAMED_BUTTON: &str = "button";
+
+/// The gestures an action value can name, with their events. A longer word comes before the
+/// words it ends or starts with, so that `long_release` is not read as a `release` of the
+/// button `long`.
+const GESTURES: [(&str, SwitchEvent); 9] = [
+    ("long_release", SwitchEvent::LongRelease),
+    ("hold_release", SwitchEvent::LongRelease),
+    ("quadruple", SwitchEvent::MultiPress(4)),
+    ("release", SwitchEvent::LongRelease),
+    ("single", SwitchEvent::Press),
+    ("double", SwitchEvent::MultiPress(2)),
+    ("triple", SwitchEvent::MultiPress(3)),
+    ("hold", SwitchEvent::LongPress),
+    ("long", SwitchEvent::LongPress),
+];
+
+/// What an action value is: a gesture on a button, with the button's name (empty when the
+/// value is the gesture alone), or `None` for a command.
+///
+/// The gesture is a word of its own, joined to the name with `_`: after it (`1_single`,
+/// `button_2_double`) or before it (`single_left`).
+fn gesture(value: &str) -> Option<(&str, SwitchEvent)> {
+    // ASCII lower case keeps every byte offset.
+    let lower = value.to_ascii_lowercase();
+    for (word, event) in GESTURES {
+        if lower == word {
+            return Some(("", event));
+        }
+    }
+    for (word, event) in GESTURES {
+        if let Some(name) = lower
+            .strip_suffix(word)
+            .and_then(|name| name.strip_suffix('_'))
+            && !name.is_empty()
+        {
+            return Some((&value[..name.len()], event));
+        }
+    }
+    for (word, event) in GESTURES {
+        if let Some(name) = lower
+            .strip_prefix(word)
+            .and_then(|name| name.strip_prefix('_'))
+            && !name.is_empty()
+        {
+            return Some((&value[value.len() - name.len()..], event));
+        }
+    }
+    None
+}
+
+/// Groups the action values of a device into buttons, in the order in which the values name
+/// them, and returns the values that are left out.
+///
+/// - A value that is a gesture belongs to the button it names; the gestures of one button
+///   make one part.
+/// - Every other value is a command (`on`, `brightness_move_up`, `arrow_left_click`) and is a
+///   button of its own with a single press.
+/// - A release is the end of a long press. A button whose values have a release but no hold
+///   or long press cannot report it, so the release is left out; so is a value that is empty,
+///   listed before (values are matched case-insensitively) or not printable.
+pub(super) fn buttons(values: &[String]) -> (Vec<Button>, Vec<String>) {
+    let mut buttons: Vec<(String, Button)> = Vec::new();
+    let mut left_out = Vec::new();
+    let mut seen: Vec<&str> = Vec::new();
+    for value in values {
+        let text = value.trim();
+        if text.is_empty() || seen.iter().any(|known| known.eq_ignore_ascii_case(text)) {
+            continue;
+        }
+        seen.push(text);
+        if value.chars().any(char::is_control) || text != value {
+            left_out.push(value.clone());
+            continue;
+        }
+        // The key keeps a command apart from a button that happens to have its name.
+        let (key, label, event) = match gesture(value) {
+            Some(("", event)) => (String::from("button:"), UNNAMED_BUTTON, event),
+            Some((name, event)) => (format!("button:{}", name.to_ascii_lowercase()), name, event),
+            None => (
+                format!("command:{}", value.to_ascii_lowercase()),
+                value.as_str(),
+                SwitchEvent::Press,
+            ),
+        };
+        let action = (value.clone(), event);
+        match buttons.iter_mut().find(|(known, _)| *known == key) {
+            Some((_, button)) => button.actions.push(action),
+            None => buttons.push((
+                key,
+                Button {
+                    label: shorten(label).0,
+                    actions: vec![action],
+                },
+            )),
+        }
+    }
+    let mut kept = Vec::new();
+    for (_, mut button) in buttons {
+        let held = button
+            .actions
+            .iter()
+            .any(|(_, event)| *event == SwitchEvent::LongPress);
+        if !held {
+            button.actions.retain(|(value, event)| {
+                let release = *event == SwitchEvent::LongRelease;
+                if release {
+                    left_out.push(value.clone());
+                }
+                !release
+            });
+        }
+        if !button.actions.is_empty() && !button.label.is_empty() {
+            kept.push(button);
+        }
+    }
+    (kept, left_out)
 }
 
 /// The key of a published value in the state message, or why the expose cannot be read.
