@@ -90,10 +90,13 @@ token or a passcode: keep them in `Secret<T>` from `matter-rs-engine`, whose `Di
 A device is a `DeviceSpec`: a stable `DeviceKey` (the id of its `[devices.<id>]` section, unique
 across the configuration), a name and one or more parts, each a `DeviceKind`. The kinds of the
 first release are lights (on/off, dimmable, colour temperature, extended colour), the on/off plug,
-contact, temperature, humidity, pressure, light and occupancy sensors, the generic switch and the
-window covering; the rustdoc of `DeviceKind` lists their clusters and the attributes you must
-supply. A part may switch optional features of its kind on with `PartSpec::with_feature` (a window
-covering that knows its position, or has a tilt).
+contact, temperature, humidity, pressure, light and occupancy sensors, the generic switch, the
+window covering and the thermostat; the rustdoc of `DeviceKind` lists their clusters and the
+attributes you must supply. A part may switch optional features of its kind on with
+`PartSpec::with_feature` (a window covering that knows its position, or has a tilt; a thermostat
+that heats, cools, has an auto mode, and the system modes a controller may write). A thermostat
+must name at least heating or cooling, and supplies the limits of each setpoint it has: the
+bridge refuses a write outside them and never invents them.
 
 ```rust
 use matter_rs_bridge::{Attribute, DeviceKey, DeviceKind, DeviceSpec, InitialValues, PartSpec};
@@ -140,7 +143,8 @@ Commands arrive on `ctx.commands()` as `CommandEvent { key, part, command }`. Th
 of `DeviceCommand` carry *target values*: the bridge has already set the attributes and answered
 the controller, and tells you what the device should do now: `SetOnOff { on }`, `SetLevel {
 level, transition, on_off }`, `SetColorTemperature { mireds, transition }`, `SetHue`,
-`SetSaturation`, `SetHueAndSaturation`, `SetColorXy`, `Identify { duration }`,
+`SetSaturation`, `SetHueAndSaturation`, `SetColorXy`, `SetHeatingSetpoint { temperature }`,
+`SetCoolingSetpoint { temperature }`, `SetSystemMode { mode }`, `Identify { duration }`,
 `TriggerEffect`, `Rename(label)`, `Written { attribute, value }`. Two variants still wait for an
 answer, because they concern clusters the bridge does not interpret (the `extra_clusters` of a
 part): `Raw { cluster, command, payload, response }` and `Write { attribute, value, response }`.
