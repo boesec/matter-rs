@@ -40,6 +40,8 @@ pub mod device_type {
     pub const GENERIC_SWITCH: (DeviceTypeId, u16) = (DeviceTypeId::new(0x000F), 3);
     /// Window Covering.
     pub const WINDOW_COVERING: (DeviceTypeId, u16) = (DeviceTypeId::new(0x0202), 6);
+    /// Thermostat.
+    pub const THERMOSTAT: (DeviceTypeId, u16) = (DeviceTypeId::new(0x0301), 6);
 }
 
 /// Identify cluster (`clusters/Identify.xml`, revision 6).
@@ -481,6 +483,88 @@ pub mod window_covering {
     pub const STATUS_TILT_SHIFT: u8 = 4;
     /// The largest `OperationalStatus`: all three fields.
     pub const STATUS_MAX: u8 = 0b11_1111;
+}
+
+/// Thermostat cluster (`clusters/Thermostat.xml`, revision 11).
+///
+/// Temperatures are hundredths of a degree Celsius; the dead band is tenths of a degree.
+pub mod thermostat {
+    use super::{AttributeId, ClusterId, CommandId};
+
+    /// The cluster id.
+    pub const CLUSTER: ClusterId = ClusterId::new(0x0201);
+    /// The cluster revision.
+    pub const REVISION: u16 = 11;
+    /// Feature `Heating` (bit 0).
+    pub const FEATURE_HEATING: u32 = 1 << 0;
+    /// Feature `Cooling` (bit 1).
+    pub const FEATURE_COOLING: u32 = 1 << 1;
+    /// Feature `AutoMode` (bit 5).
+    pub const FEATURE_AUTO_MODE: u32 = 1 << 5;
+    /// `LocalTemperature`, nullable.
+    pub const LOCAL_TEMPERATURE: AttributeId = AttributeId::new(0x0000);
+    /// `AbsMinHeatSetpointLimit`.
+    pub const ABS_MIN_HEAT_SETPOINT_LIMIT: AttributeId = AttributeId::new(0x0003);
+    /// `AbsMaxHeatSetpointLimit`.
+    pub const ABS_MAX_HEAT_SETPOINT_LIMIT: AttributeId = AttributeId::new(0x0004);
+    /// `AbsMinCoolSetpointLimit`.
+    pub const ABS_MIN_COOL_SETPOINT_LIMIT: AttributeId = AttributeId::new(0x0005);
+    /// `AbsMaxCoolSetpointLimit`.
+    pub const ABS_MAX_COOL_SETPOINT_LIMIT: AttributeId = AttributeId::new(0x0006);
+    /// `OccupiedCoolingSetpoint`.
+    pub const OCCUPIED_COOLING_SETPOINT: AttributeId = AttributeId::new(0x0011);
+    /// `OccupiedHeatingSetpoint`.
+    pub const OCCUPIED_HEATING_SETPOINT: AttributeId = AttributeId::new(0x0012);
+    /// `MinHeatSetpointLimit`.
+    pub const MIN_HEAT_SETPOINT_LIMIT: AttributeId = AttributeId::new(0x0015);
+    /// `MaxHeatSetpointLimit`.
+    pub const MAX_HEAT_SETPOINT_LIMIT: AttributeId = AttributeId::new(0x0016);
+    /// `MinCoolSetpointLimit`.
+    pub const MIN_COOL_SETPOINT_LIMIT: AttributeId = AttributeId::new(0x0017);
+    /// `MaxCoolSetpointLimit`.
+    pub const MAX_COOL_SETPOINT_LIMIT: AttributeId = AttributeId::new(0x0018);
+    /// `MinSetpointDeadBand`, in tenths of a degree.
+    pub const MIN_SETPOINT_DEAD_BAND: AttributeId = AttributeId::new(0x0019);
+    /// `ControlSequenceOfOperation`.
+    pub const CONTROL_SEQUENCE_OF_OPERATION: AttributeId = AttributeId::new(0x001B);
+    /// `SystemMode`.
+    pub const SYSTEM_MODE: AttributeId = AttributeId::new(0x001C);
+    /// `ThermostatRunningState` bitmap.
+    pub const THERMOSTAT_RUNNING_STATE: AttributeId = AttributeId::new(0x0029);
+    /// `SetpointRaiseLower` command (`Mode`, `Amount`).
+    pub const SETPOINT_RAISE_LOWER: CommandId = CommandId::new(0x00);
+    /// The lowest temperature there is, and the lowest value of a temperature attribute.
+    pub const TEMPERATURE_MIN: i16 = -27315;
+    /// The largest `MinSetpointDeadBand`: 12.7 degrees.
+    pub const DEAD_BAND_MAX: i8 = 127;
+    /// `ControlSequenceOfOperation` value `CoolingOnly`.
+    pub const SEQUENCE_COOLING_ONLY: u8 = 0;
+    /// `ControlSequenceOfOperation` value `HeatingOnly`.
+    pub const SEQUENCE_HEATING_ONLY: u8 = 2;
+    /// `ControlSequenceOfOperation` value `CoolingAndHeating`.
+    pub const SEQUENCE_COOLING_AND_HEATING: u8 = 4;
+    /// `SystemMode` value `Off`.
+    pub const MODE_OFF: u8 = 0;
+    /// `SystemMode` value `Auto`.
+    pub const MODE_AUTO: u8 = 1;
+    /// `SystemMode` value `Cool`.
+    pub const MODE_COOL: u8 = 3;
+    /// `SystemMode` value `Heat`.
+    pub const MODE_HEAT: u8 = 4;
+    /// `SystemMode` value `EmergencyHeat`.
+    pub const MODE_EMERGENCY_HEAT: u8 = 5;
+    /// `SystemMode` value `Precooling`.
+    pub const MODE_PRECOOLING: u8 = 6;
+    /// The largest `SystemMode` value (`Sleep`).
+    pub const MODE_MAX: u8 = 9;
+    /// The largest `ThermostatRunningState`: all seven stages.
+    pub const RUNNING_STATE_MAX: u16 = 0x7F;
+    /// `SetpointRaiseLower` mode `Heat`.
+    pub const RAISE_LOWER_HEAT: u8 = 0;
+    /// `SetpointRaiseLower` mode `Cool`.
+    pub const RAISE_LOWER_COOL: u8 = 1;
+    /// `SetpointRaiseLower` mode `Both`.
+    pub const RAISE_LOWER_BOTH: u8 = 2;
 }
 
 /// Bridged Device Basic Information cluster (`clusters/BridgedDeviceBasicInformationCluster.xml`,

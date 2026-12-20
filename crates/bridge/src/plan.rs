@@ -25,7 +25,7 @@ use crate::error::Error;
 use crate::ids::{
     bridged_device_basic_information as bdbi, color_control, descriptor, device_type,
 };
-use crate::kinds::{Access, AttributeSpec, ClusterSpec, DeviceKind, Initial};
+use crate::kinds::{Access, AttributeSpec, ClusterSpec, DeviceKind, Initial, following_limit};
 use crate::model::{
     Attribute, DeviceKey, DeviceSpec, Features, InitialValues, MAX_PARTS, PartIndex, PartSpec,
     SemanticTag,
@@ -319,17 +319,10 @@ fn validate_spec(spec: &DeviceSpec, specs: &mut SharedSpecs) -> Result<(), Error
                 reason: alloc::format!("the label of part {index} is longer than 32 characters"),
             });
         }
-        if let Some(feature) = part
-            .features
-            .iter()
-            .find(|feature| !part.kind.has_feature(**feature))
-        {
+        if let Err(reason) = part.kind.check_features(&part.features) {
             return Err(Error::InvalidSpec {
                 key: spec.key.clone(),
-                reason: alloc::format!(
-                    "part {index} names the feature {feature:?}, which its kind `{}` does not have",
-                    part.kind.name()
-                ),
+                reason: alloc::format!("part {index} {reason}"),
             });
         }
         let own = specs.part(part);
@@ -534,6 +527,19 @@ fn resolve_values(
             ),
             min,
         );
+    }
+    // The limits a user could narrow are the absolute limits of the thermostat.
+    for absolute in [
+        Attribute::AbsMinHeatSetpointLimit,
+        Attribute::AbsMaxHeatSetpointLimit,
+        Attribute::AbsMinCoolSetpointLimit,
+        Attribute::AbsMaxCoolSetpointLimit,
+    ] {
+        if let Some(limit) = values.get(&absolute.path()).cloned()
+            && let Some(follower) = following_limit(absolute)
+        {
+            values.insert((absolute.path().0, follower), limit);
+        }
     }
     Ok(values)
 }

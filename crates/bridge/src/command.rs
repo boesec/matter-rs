@@ -8,6 +8,7 @@ use matter_rs_engine::{
 };
 
 use crate::bridge::ResponseHandle;
+use crate::ids::thermostat;
 use crate::model::{Attribute, DeviceKey, PartIndex};
 
 /// A command for a device, translated from a Matter command or write.
@@ -94,6 +95,21 @@ pub enum DeviceCommand {
         /// The target in hundredths of a percent: `0` fully open, `10000` fully closed.
         percent100ths: u16,
     },
+    /// Heat to a temperature: the new heating setpoint of a thermostat.
+    SetHeatingSetpoint {
+        /// The setpoint in hundredths of a degree Celsius, within the heating limits.
+        temperature: i16,
+    },
+    /// Cool to a temperature: the new cooling setpoint of a thermostat.
+    SetCoolingSetpoint {
+        /// The setpoint in hundredths of a degree Celsius, within the cooling limits.
+        temperature: i16,
+    },
+    /// Switch a thermostat to a system mode; one of the modes its part names.
+    SetSystemMode {
+        /// The mode.
+        mode: SystemMode,
+    },
     /// Identify the device to the user for a time; zero stops identification.
     Identify {
         /// How long to identify.
@@ -137,6 +153,46 @@ pub enum DeviceCommand {
         /// Answer here.
         response: ResponseHandle,
     },
+}
+
+/// A system mode a controller can switch a thermostat to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SystemMode {
+    /// The thermostat asks for neither heating nor cooling.
+    Off,
+    /// The thermostat heats or cools as needed.
+    Auto,
+    /// The thermostat only cools.
+    Cool,
+    /// The thermostat only heats.
+    Heat,
+}
+
+impl SystemMode {
+    /// The value of the Thermostat cluster's `SystemMode` attribute.
+    #[must_use]
+    pub const fn value(self) -> u8 {
+        match self {
+            Self::Off => thermostat::MODE_OFF,
+            Self::Auto => thermostat::MODE_AUTO,
+            Self::Cool => thermostat::MODE_COOL,
+            Self::Heat => thermostat::MODE_HEAT,
+        }
+    }
+
+    /// The mode of a `SystemMode` value; `None` for the cluster's other modes, which no
+    /// controller can set.
+    #[must_use]
+    pub const fn from_value(value: u8) -> Option<Self> {
+        match value {
+            thermostat::MODE_OFF => Some(Self::Off),
+            thermostat::MODE_AUTO => Some(Self::Auto),
+            thermostat::MODE_COOL => Some(Self::Cool),
+            thermostat::MODE_HEAT => Some(Self::Heat),
+            _ => None,
+        }
+    }
 }
 
 /// A command with the device and part it is for.

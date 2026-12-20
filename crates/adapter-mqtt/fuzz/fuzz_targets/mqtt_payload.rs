@@ -1,8 +1,9 @@
 //! Feeds arbitrary bytes to everything the MQTT adapter parses from outside: a broker payload
 //! through every transform and attribute type (numbers, booleans and the words of a window
-//! covering), a `mapping` table from the configuration, and a broker URL. None of it may panic,
-//! a word that is read is one of the attribute's words, and what a mapping resolves to keeps
-//! the rules of its kind.
+//! covering and of a thermostat), a `mapping` table from the configuration, and a broker URL.
+//! None of it may panic, a word that is read is one of the attribute's words, and what a
+//! mapping resolves to keeps the rules of its kind: a thermostat that resolves heats or cools,
+//! and has only the modes its setpoints allow.
 //!
 //! Run with `cargo fuzz run mqtt_payload` from `crates/adapter-mqtt` (nightly toolchain, Linux).
 //!
@@ -55,6 +56,30 @@ fn transforms() -> Vec<Transform> {
             ],
             ..Transform::default()
         },
+        // The source's own words for the mode and the state of a thermostat, and its
+        // temperatures in degrees.
+        Transform {
+            path: Some(String::from("/system_mode")),
+            map: vec![
+                (String::from("off"), serde_json::Value::from("off")),
+                (String::from("heat"), serde_json::Value::from("heat")),
+                (String::from("cool"), serde_json::Value::from("cool")),
+                (String::from("auto"), serde_json::Value::from("auto")),
+                (String::from("idle"), serde_json::Value::from("idle")),
+                (String::from("heating"), serde_json::Value::from("heating")),
+            ],
+            ..Transform::default()
+        },
+        Transform {
+            path: Some(String::from("/occupied_heating_setpoint")),
+            factor: Some(100.0),
+            ..Transform::default()
+        },
+        Transform {
+            path: Some(String::from("/min_setpoint_deadband")),
+            factor: Some(10.0),
+            ..Transform::default()
+        },
     ]
 }
 
@@ -93,6 +118,10 @@ fuzz_target!(|data: &[u8]| {
             // Any value the bridge could hand over is published or dropped, never a panic.
             if let Some(&byte) = data.first() {
                 let _ = transform.outbound(attribute.value_type, &Value::U8(byte));
+                // A setpoint a controller wrote, and a dead band, on their way to the broker.
+                let wide = i16::from_le_bytes([byte, data.get(1).copied().unwrap_or(0)]);
+                let _ = transform.outbound(attribute.value_type, &Value::I16(wide));
+                let _ = transform.outbound(attribute.value_type, &Value::I8(byte.cast_signed()));
                 let _ = attribute.value_type.word_of(&Value::U8(byte));
             }
         }
@@ -137,6 +166,9 @@ fuzz_target!(|data: &[u8]| {
                     for feature in &part.features {
                         assert!(part.kind.has_feature(*feature));
                     }
+                    // What is switched on fits together: a thermostat heats or cools, and
+                    // has the auto mode only with both.
+                    assert_eq!(part.kind.check_features(&part.features), Ok(()));
                 }
             }
         }

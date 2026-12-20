@@ -91,13 +91,22 @@ where `<item>` is the attribute's snake_case name from the table below.
 | `position` | `position` | Window Covering `CurrentPositionLiftPercent100ths` | integer 0 to 10000 (hundredths of a percent, 0 is open, 10000 is closed), or null | `window-covering` | **no**: list `items.position`; that makes the covering position aware |
 | `tilt` | `tilt` | Window Covering `CurrentPositionTiltPercent100ths` | integer 0 to 10000 (as `position`), or null | `window-covering` | **no**: list `items.tilt`; that gives the covering a tilt |
 | `moving` | `moving` | Window Covering `OperationalStatus` | one of `stopped`, `opening`, `closing`; status only | `window-covering` | **no**: list `items.moving` when the source says whether the covering moves |
+| `local-temperature` | `local_temperature` | Thermostat `LocalTemperature` | integer -27315 to 32767 (hundredths of a degree Celsius), or null | `thermostat` | yes |
+| `system-mode` | `system_mode` | Thermostat `SystemMode` | one of `off`, `auto`, `cool`, `heat` | `thermostat` | yes |
+| `running-state` | `running_state` | Thermostat `ThermostatRunningState` | one of `idle`, `heating`, `cooling`; status only | `thermostat` | **no**: list `items.running-state` when the source says what the thermostat does |
+| `heating-setpoint` | `heating_setpoint` | Thermostat `OccupiedHeatingSetpoint` | integer -27315 to 32767 (hundredths of a degree Celsius) | `thermostat` | **no**: list `items.heating-setpoint`; that makes the thermostat heat |
+| `heating-setpoint-min`, `heating-setpoint-max` | `heating_setpoint_min`, `heating_setpoint_max` | Thermostat `AbsMinHeatSetpointLimit`, `AbsMaxHeatSetpointLimit` | integer -27315 to 32767 (hundredths of a degree Celsius) | `thermostat` with `heating-setpoint` | **no**: give a topic or a fixed `value` |
+| `cooling-setpoint` | `cooling_setpoint` | Thermostat `OccupiedCoolingSetpoint` | integer -27315 to 32767 (hundredths of a degree Celsius) | `thermostat` | **no**: list `items.cooling-setpoint`; that makes the thermostat cool |
+| `cooling-setpoint-min`, `cooling-setpoint-max` | `cooling_setpoint_min`, `cooling_setpoint_max` | Thermostat `AbsMinCoolSetpointLimit`, `AbsMaxCoolSetpointLimit` | integer -27315 to 32767 (hundredths of a degree Celsius) | `thermostat` with `cooling-setpoint` | **no**: give a topic or a fixed `value` |
+| `dead-band` | `dead_band` | Thermostat `MinSetpointDeadBand` | integer 0 to 127 (tenths of a degree Celsius) | `thermostat` with both setpoints | **no**: give a topic or a fixed `value`; that gives the thermostat its auto mode |
 | `name` | `name` | the device label (Bridged Device Basic Information `NodeLabel`) | string, `set` only | every kind | **no**: list `items.name` to publish renames |
 
 The ranges and units are those of the Matter clusters; a source that publishes other units uses
 a transform (section 2.3). The `generic-switch` kind has no attributes to map: its presses are
 events, not values, and its mapping names an `events` table instead
 ([Buttons](#27-buttons-actions-become-switch-events)). What a `window-covering` can do follows
-from the items its mapping lists ([Window coverings](#28-window-coverings)).
+from the items its mapping lists ([Window coverings](#28-window-coverings)), and so does what a
+`thermostat` heats and cools ([Thermostats](#29-thermostats)).
 
 **Composed devices** (`parts` instead of `kind`) map every part under `mapping.parts`, one entry
 per part in the order of `parts`. The default item of attribute `x` of part `i` is `<i>/<x>`,
@@ -137,8 +146,9 @@ attribute's and back for a `set`:
 | `invert = true` | boolean, or number with `scale` | Negates a boolean; reverses the direction of a scale |
 
 `map` excludes `factor` and `scale`; `factor` excludes `scale`; a `value` takes no transform.
-An item whose value is one of a few words (`command` and `moving` of a window covering) takes
-`path` and `map` only; its `map` gives the source's words for ours
+An item whose value is one of a few words (`command` and `moving` of a window covering,
+`system-mode` and `running-state` of a thermostat) takes `path` and `map` only, or a fixed
+`value`; its `map` gives the source's words for ours
 (`map = { OPEN = "open", CLOSE = "close", STOP = "stop" }`), and a word the map leaves out is
 neither read nor published. Without a `map` the words are read and published as they are.
 The order inbound is `path` (or `val`), `map`, `factor` or `scale`, `invert`, then rounding and
@@ -243,6 +253,8 @@ A command of a Matter controller becomes a publish to the item's `set` topic (se
 | MoveToColor | `color-x`, `color-y` |
 | UpOrOpen, DownOrClose, StopMotion | `command` (`open`, `close`, `stop`) |
 | GoToLiftPercentage, GoToTiltPercentage | `position`, `tilt` |
+| A write of `OccupiedHeatingSetpoint` or `OccupiedCoolingSetpoint`, SetpointRaiseLower | `heating-setpoint`, `cooling-setpoint`: every setpoint that changed |
+| A write of `SystemMode` | `system-mode` (`off`, `auto`, `cool`, `heat`) |
 | A write of `NodeLabel` (a rename) | `name`, only when `items.name` is listed; otherwise logged at debug level |
 | A write of another writable attribute of the device (`StartUpOnOff`, `OnLevel`, ...) | nothing: the bridge keeps and serves the value itself (logged at debug level) |
 | Identify, TriggerEffect | nothing (logged at debug level) |
@@ -455,6 +467,80 @@ topic and no fixed `value`: naming one is a configuration error.
 There is no timeout: a covering whose source never reports a position after a command stays
 "moving" until it does.
 
+### 2.9 Thermostats
+
+A part of kind `thermostat` is a Matter Thermostat that reports its local temperature and
+heats, cools or both. What it does follows from the items its mapping lists, because a
+controller offers what the features promise:
+
+| Mapping lists | The thermostat has | A controller can |
+|---|---|---|
+| `heating-setpoint` with `heating-setpoint-min` and `-max` | Heating | read and write the heating setpoint |
+| `cooling-setpoint` with `cooling-setpoint-min` and `-max` | Cooling | read and write the cooling setpoint |
+| both, `dead-band`, and `auto` among the words of `system-mode` | also the auto mode | switch to `auto`; the two setpoints keep their distance |
+| `running-state` | the same features | see whether the thermostat heats or cools right now |
+
+A thermostat that lists neither setpoint is a configuration error, as is a limit or a dead band
+whose setpoint is missing, and a `dead-band` without the mode `auto`.
+
+```toml
+[devices.valve]
+kind = "thermostat"
+adapter = "home"
+
+[devices.valve.mapping]
+source = "heating/valve"
+
+[devices.valve.mapping.items]
+local-temperature = { factor = 100 }             # the source speaks degrees Celsius
+heating-setpoint = { factor = 100 }
+heating-setpoint-min = { value = 500 }           # 5 °C
+heating-setpoint-max = { value = 3000 }          # 30 °C
+system-mode = { map = { off = "off", heat = "heat" } }
+```
+
+**Temperatures.** Matter counts temperatures in hundredths of a degree Celsius; a source in
+degrees uses `factor = 100`. A local temperature that is not known is an empty payload or
+`null`. Nothing is defaulted: the limits and the dead band have no default value, so the mapping
+gives each as a topic or as a fixed `value`, and a thermostat that reads one from a topic stays
+unreachable until the source has published it.
+
+**Limits.** `heating-setpoint-min` and `-max` (and the cooling pair) are the absolute limits of
+the device, `AbsMinHeatSetpointLimit` and `AbsMaxHeatSetpointLimit`. The limits a user could
+narrow, `MinHeatSetpointLimit` and `MaxHeatSetpointLimit`, are served with the same values and
+cannot be written. `ControlSequenceOfOperation` says heating only, cooling only, or both, as the
+setpoints do, and cannot be written either.
+
+**Writing a setpoint.** A write within the limits is published to the setpoint's `set` topic. A
+write outside the limits is answered `CONSTRAINT_ERROR` and nothing is published: the value is
+never clamped silently. With the auto mode the cooling setpoint stays at least the dead band
+above the heating setpoint: a heating setpoint written closer than that moves the cooling
+setpoint up with it, a cooling setpoint written closer moves the heating setpoint down, and
+both are published. If the setpoint that would have to move cannot, because it is at its limit,
+the write is answered `CONSTRAINT_ERROR` and nothing changes.
+
+**SetpointRaiseLower** moves the heating setpoint, the cooling setpoint or both by tenths of a
+degree. Unlike a write it stops at a limit instead of failing, as the Matter specification
+describes the command, and keeps the dead band the same way. A mode that names a setpoint the
+thermostat does not have is answered `INVALID_COMMAND`.
+
+**System mode.** `system-mode` is read and written as one of `off`, `auto`, `cool` and `heat`,
+or as the source's own words with a `map`. The modes a controller can write are those the
+mapping can carry:
+
+- with a `map`, the modes it lists; `heat` needs `heating-setpoint`, `cool` needs
+  `cooling-setpoint`, `auto` needs both and `dead-band`;
+- without a `map`, `off` and whichever of `heat` and `cool` the setpoints allow, and `auto`
+  when the mapping lists `dead-band`;
+- with a fixed `value` (`system-mode = { value = "heat" }`, for a valve that has no mode), none:
+  the thermostat is always shown in that mode.
+
+A write of any other mode is answered `CONSTRAINT_ERROR`. A word of the source that the `map`
+leaves out is not read; the thermostat shows the last mode that was.
+
+**Running state.** With `running-state` the source says `idle`, `heating` or `cooling` (or its
+own words with a `map`), served as the heat and cool bits of `ThermostatRunningState`.
+
 ## 3. Connection and recovery
 
 - MQTT 3.1.1 over TCP (`mqtt://host[:port]`, port 1883 by default), clean session, the client
@@ -577,6 +663,7 @@ the access bits for state and set) is left out, and the comment above the table 
 | `cover` with `state` | `window-covering` | `command` to `/state` with the values `OPEN`, `CLOSE` and `STOP`; see [Covers](#covers) |
 | … and `position` | the same, position aware | `position` from `/position`, `scale` from its range, `invert = true` unless `invert_cover` is set |
 | … and `tilt` | the same, with tilt | `tilt` from `/tilt`, as `position` |
+| `climate` with `local_temperature` and a setpoint | `thermostat` | `local-temperature` and the setpoints with `factor = 100`, the limits as fixed values from the exposed ranges, `system-mode` and `running-state` with a `map` of the values the exposes list; see [Climates](#climates) |
 
 A colour light without a colour temperature becomes a `dimmable-light`, because an
 `extended-color-light` requires the colour temperature. A device with several mapped exposes (a
@@ -645,6 +732,40 @@ The direction is the one thing of this mapping that cannot be seen in the device
 comment always names what was assumed. A top-level `moving` expose, which a few covers have, is
 not imported; map it by hand as `moving` where a device has it.
 
+#### Climates
+
+A `climate` expose becomes a `thermostat` ([Thermostats](#29-thermostats)) when it has a
+`local_temperature` that is published and at least one setpoint that can be mapped:
+
+| In the `climate` expose | Becomes |
+|---|---|
+| `occupied_heating_setpoint`, or `current_heating_setpoint` as many radiator valves name it | `heating-setpoint`, and its range as `heating-setpoint-min` and `-max` |
+| `occupied_cooling_setpoint` | `cooling-setpoint` with its limits |
+| `system_mode` with `off`, `heat`, `cool` | `system-mode` with a `map` of those the setpoints allow |
+| `system_mode` with `auto`, both setpoints, and a numeric `min_setpoint_deadband` among the device's exposes | the mode `auto`, and `dead-band` from `/min_setpoint_deadband` (`factor = 10`) |
+| `running_state` with `idle`, `heat`, `cool` | `running-state` |
+
+A setpoint is mapped when it is published, can be set, is in `°C` and has a range; the limits
+are that range and nothing else. What does not fit is left out and named in the comment above
+the table:
+
+- **`auto` on a device with one setpoint** is not Matter's auto mode, which switches between
+  heating and cooling; on a radiator valve the word usually means that the valve follows its
+  schedule. It is not mapped.
+- **`auto` without a `min_setpoint_deadband`** is not mapped either: the distance between the
+  setpoints would have to be invented. Add `dead-band` and the word by hand where it is known.
+- **Other system modes** (`dry`, `fan_only`, `emergency_heating`, …) and other running states
+  are not mapped. While the device is in one of them, the thermostat shows the last mode that
+  is mapped.
+- **No `system_mode` that can be mapped:** a device with one setpoint is imported with a fixed
+  mode (`system-mode = { value = "heat" }`), which a controller cannot switch; a device that
+  heats and cools is not imported, because nothing says which of the two it does.
+- Everything else of the expose (`pi_heating_demand`, `local_temperature_calibration`, presets,
+  schedules) is listed as not mapped.
+
+A `climate` without a `local_temperature` or without a setpoint that can be mapped is not
+imported, with that reason in the report.
+
 Every table also gets the [availability topics](#availability-topics) of Zigbee2MQTT:
 
 | Key | Topic | Payloads | Written |
@@ -658,7 +779,9 @@ the device list does not say which; the written mapping (`path = "/state"` with
 
 Not imported, each with its reason in the report:
 
-- exposes without a device kind yet: `climate`, `lock`, `fan`;
+- exposes without a device kind yet: `lock`, `fan`;
+- a `climate` that reports no local temperature or has no setpoint that can be mapped
+  ([Climates](#climates));
 - `illuminance` in lux: Matter wants the logarithmic value and no transform computes a
   logarithm; `illuminance_raw` is mapped where the device exposes it;
 - numeric exposes in a unit the import does not convert (`°F`, for instance);
@@ -731,6 +854,11 @@ tables) is refused and left alone.
   and what to change ([Covers](#covers)). Zigbee2MQTT publishes the position when the device
   reports it, which for many motors is only at the end of a movement; the bridge shows the
   covering as moving until then ([Window coverings](#28-window-coverings)).
+- **Thermostats.** Zigbee2MQTT takes and publishes temperatures in degrees; the bridge accepts
+  a setpoint in hundredths of a degree, so a controller may write a value the device rounds to
+  its own step. The device's next state message is what the bridge serves. A thermostat with
+  the auto mode is unreachable until Zigbee2MQTT has published its `min_setpoint_deadband`
+  ([Climates](#climates)).
 - **`set_json` stays off.** Zigbee2MQTT takes `{"state": "ON"}`; with `set_json = true` on the
   adapter the command would be wrapped in `{"val": …}` and ignored. The import warns when the
   adapter has it on.
