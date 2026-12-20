@@ -1,0 +1,576 @@
+[
+  {
+    "ieee_address": "0x0000000000000b00",
+    "type": "Coordinator",
+    "network_address": 0,
+    "supported": true,
+    "friendly_name": "Coordinator",
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false
+  },
+  {
+    "ieee_address": "0x0000000000000b01",
+    "type": "Router",
+    "network_address": 4001,
+    "supported": true,
+    "friendly_name": "Living room shutter",
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "manufacturer": "Shadeco",
+    "model_id": "SC-R1-Z",
+    "power_source": "Mains (single phase)",
+    "definition": {
+      "model": "SC-R1",
+      "vendor": "Shadeco",
+      "description": "Roller shutter motor",
+      "supports_ota": false,
+      "options": [
+        {
+          "type": "binary",
+          "name": "invert_cover",
+          "property": "invert_cover",
+          "access": 2,
+          "value_on": true,
+          "value_off": false
+        }
+      ],
+      "exposes": [
+        {
+          "type": "cover",
+          "features": [
+            {
+              "type": "enum",
+              "name": "state",
+              "label": "State",
+              "property": "state",
+              "access": 3,
+              "values": [
+                "OPEN",
+                "CLOSE",
+                "STOP"
+              ]
+            },
+            {
+              "type": "numeric",
+              "name": "position",
+              "label": "Position",
+              "property": "position",
+              "access": 7,
+              "unit": "%",
+              "value_min": 0,
+              "value_max": 100
+            }
+          ]
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000b02",
+    "type": "Router",
+    "network_address": 4002,
+    "supported": true,
+    "friendly_name": "Garage door",
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "manufacturer": "Shadeco",
+    "model_id": "SC-G1-Z",
+    "power_source": "Mains (single phase)",
+    "definition": {
+      "model": "SC-G1",
+      "vendor": "Shadeco",
+      "description": "Garage door opener",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "cover",
+          "features": [
+            {
+              "type": "enum",
+              "name": "state",
+              "label": "State",
+              "property": "state",
+              "access": 3,
+              "values": [
+                "OPEN",
+                "CLOSE",
+                "STOP"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000b03",
+    "type": "Router",
+    "network_address": 4003,
+    "supported": true,
+    "friendly_name": "Kitchen blind",
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "manufacturer": "Shadeco",
+    "model_id": "SC-V2-Z",
+    "power_source": "Mains (single phase)",
+    "definition": {
+      "model": "SC-V2",
+      "vendor": "Shadeco",
+      "description": "Venetian blind motor",
+      "supports_ota": false,
+      "options": [
+        {
+          "type": "binary",
+          "name": "invert_cover",
+          "property": "invert_cover",
+          "access": 2,
+          "value_on": true,
+          "value_off": false
+        }
+      ],
+      "exposes": [
+        {
+          "type": "cover",
+          "features": [
+            {
+              "type": "enum",
+              "name": "state",
+              "label": "State",
+              "property": "state",
+              "access": 3,
+              "values": [
+                "OPEN",
+                "CLOSE",
+                "STOP"
+              ]
+            },
+            {
+              "type": "numeric",
+              "name": "position",
+              "label": "Position",
+              "property": "position",
+              "access": 7,
+              "unit": "%",
+              "value_min": 0,
+              "value_max": 100
+            },
+            {
+              "type": "numeric",
+              "name": "tilt",
+              "label": "Tilt",
+              "property": "tilt",
+              "access": 7,
+              "unit": "%",
+              "value_min": 0,
+              "value_max": 100
+            }
+          ]
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000b04",
+    "type": "Router",
+    "network_address": 4004,
+    "supported": true,
+    "friendly_name": "Attic blind",
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "manufacturer": "Shadeco",
+    "model_id": "SC-R1-Z",
+    "power_source": "Mains (single phase)",
+    "definition": {
+      "model": "SC-R1",
+      "vendor": "Shadeco",
+      "description": "Roller shutter motor",
+      "supports_ota": false,
+      "options": [
+        {
+          "type": "binary",
+          "name": "invert_cover",
+          "property": "invert_cover",
+          "access": 2,
+          "value_on": true,
+          "value_off": false
+        }
+      ],
+      "exposes": [
+        {
+          "type": "cover",
+          "features": [
+            {
+              "type": "enum",
+              "name": "state",
+              "label": "State",
+              "property": "state",
+              "access": 3,
+              "values": [
+                "OPEN",
+                "CLOSE",
+                "STOP"
+              ]
+            },
+            {
+              "type": "numeric",
+              "name": "position",
+              "label": "Position",
+              "property": "position",
+              "access": 7,
+              "unit": "%",
+              "value_min": 0,
+              "value_max": 100
+            }
+          ]
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000b05",
+    "type": "Router",
+    "network_address": 4005,
+    "supported": true,
+    "friendly_name": "Patio awning",
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "manufacturer": "Shadeco",
+    "model_id": "SC-A1-Z",
+    "power_source": "Mains (single phase)",
+    "definition": {
+      "model": "SC-A1",
+      "vendor": "Shadeco",
+      "description": "Awning motor",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "cover",
+          "features": [
+            {
+              "type": "enum",
+              "name": "state",
+              "label": "State",
+              "property": "state",
+              "access": 3,
+              "values": [
+                "OPEN",
+                "CLOSE"
+              ]
+            },
+            {
+              "type": "numeric",
+              "name": "position",
+              "label": "Position",
+              "property": "position",
+              "access": 7,
+              "unit": "%"
+            },
+            {
+              "type": "numeric",
+              "name": "tilt",
+              "label": "Tilt",
+              "property": "tilt",
+              "access": 1,
+              "unit": "%",
+              "value_min": 0,
+              "value_max": 100
+            }
+          ]
+        },
+        {
+          "type": "enum",
+          "name": "moving",
+          "label": "Moving",
+          "property": "moving",
+          "access": 1,
+          "values": [
+            "UP",
+            "STOP",
+            "DOWN"
+          ]
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000b06",
+    "type": "Router",
+    "network_address": 4006,
+    "supported": true,
+    "friendly_name": "Twin shutter",
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "manufacturer": "Shadeco",
+    "model_id": "SC-R2-Z",
+    "power_source": "Mains (single phase)",
+    "definition": {
+      "model": "SC-R2",
+      "vendor": "Shadeco",
+      "description": "Two-channel shutter module",
+      "supports_ota": false,
+      "options": [
+        {
+          "type": "binary",
+          "name": "invert_cover",
+          "property": "invert_cover",
+          "access": 2,
+          "value_on": true,
+          "value_off": false
+        }
+      ],
+      "exposes": [
+        {
+          "type": "cover",
+          "features": [
+            {
+              "type": "enum",
+              "name": "state",
+              "label": "State",
+              "property": "state_left",
+              "access": 3,
+              "values": [
+                "OPEN",
+                "CLOSE",
+                "STOP"
+              ],
+              "endpoint": "left"
+            },
+            {
+              "type": "numeric",
+              "name": "position",
+              "label": "Position",
+              "property": "position_left",
+              "access": 7,
+              "unit": "%",
+              "value_min": 0,
+              "value_max": 100,
+              "endpoint": "left"
+            }
+          ],
+          "endpoint": "left"
+        },
+        {
+          "type": "cover",
+          "features": [
+            {
+              "type": "enum",
+              "name": "state",
+              "label": "State",
+              "property": "state_right",
+              "access": 3,
+              "values": [
+                "OPEN",
+                "CLOSE",
+                "STOP"
+              ],
+              "endpoint": "right"
+            },
+            {
+              "type": "numeric",
+              "name": "position",
+              "label": "Position",
+              "property": "position_right",
+              "access": 7,
+              "unit": "%",
+              "value_min": 0,
+              "value_max": 100,
+              "endpoint": "right"
+            }
+          ],
+          "endpoint": "right"
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000b07",
+    "type": "Router",
+    "network_address": 4007,
+    "supported": true,
+    "friendly_name": "Odd curtain",
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "manufacturer": "Shadeco",
+    "model_id": "SC-C0-Z",
+    "power_source": "Mains (single phase)",
+    "definition": {
+      "model": "SC-C0",
+      "vendor": "Shadeco",
+      "description": "Curtain rail",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "cover",
+          "features": [
+            {
+              "type": "numeric",
+              "name": "position",
+              "label": "Position",
+              "property": "position",
+              "access": 7,
+              "unit": "%",
+              "value_min": 0,
+              "value_max": 100
+            }
+          ]
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)"
+        }
+      ]
+    }
+  },
+  {
+    "ieee_address": "0x0000000000000b08",
+    "type": "Router",
+    "network_address": 4008,
+    "supported": true,
+    "friendly_name": "Read-only screen",
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "manufacturer": "Shadeco",
+    "model_id": "SC-S0-Z",
+    "power_source": "Mains (single phase)",
+    "definition": {
+      "model": "SC-S0",
+      "vendor": "Shadeco",
+      "description": "Projector screen",
+      "supports_ota": false,
+      "options": [],
+      "exposes": [
+        {
+          "type": "cover",
+          "features": [
+            {
+              "type": "enum",
+              "name": "state",
+              "label": "State",
+              "property": "state",
+              "access": 1,
+              "values": [
+                "OPEN",
+                "CLOSE",
+                "STOP"
+              ]
+            },
+            {
+              "type": "numeric",
+              "name": "position",
+              "label": "Position",
+              "property": "position",
+              "access": 7,
+              "unit": "%",
+              "value_min": 0,
+              "value_max": 100
+            }
+          ]
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)"
+        }
+      ]
+    }
+  }
+]

@@ -51,6 +51,11 @@ pub struct Device {
     pub supported: Option<bool>,
     /// Whether the device is disabled in `Zigbee2MQTT`.
     pub disabled: Option<bool>,
+    /// The device's `invert_cover` option in the configuration of `Zigbee2MQTT`: whether its
+    /// positions count 0 as open instead of 100. The device list does not carry it;
+    /// [`read_device_options`](super::read_device_options) fills it in from the bridge
+    /// information. `None` while it is not known.
+    pub invert_cover: Option<bool>,
     /// The definition: what the device is and what it exposes.
     pub definition: Option<Definition>,
 }
@@ -143,6 +148,7 @@ fn device(json: &Json) -> Device {
         device_type: text(json, "type"),
         supported: flag(json, "supported"),
         disabled: flag(json, "disabled"),
+        invert_cover: None,
         definition: json
             .get("definition")
             .filter(|value| value.is_object())

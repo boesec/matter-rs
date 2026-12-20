@@ -206,6 +206,9 @@ fn items(out: &mut String, header: &str, items: &BTreeMap<String, ItemMapping>) 
         if let Some([min, max]) = item.scale {
             let _ = writeln!(out, "scale = [{}, {}]", number(min), number(max));
         }
+        if item.invert {
+            out.push_str("invert = true\n");
+        }
         if let Some(value) = &item.value {
             let _ = writeln!(out, "value = {}", scalar(value));
         }
@@ -296,7 +299,8 @@ fn number(value: f64) -> String {
     }
 }
 
-/// A JSON scalar as a TOML value. The import only produces booleans and numbers here.
+/// A JSON scalar as a TOML value. The import only produces booleans, numbers and the words
+/// of a choice here.
 fn scalar(value: &Json) -> String {
     match value {
         Json::Bool(flag) => flag.to_string(),

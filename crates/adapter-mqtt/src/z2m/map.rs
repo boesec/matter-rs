@@ -20,6 +20,15 @@
 //! | numeric `pressure` in hPa or kPa | `pressure-sensor` | `pressure`: as it is for hPa, `factor` 10 for kPa |
 //! | numeric `illuminance_raw` | `light-sensor` | `illuminance`, the raw Zigbee value, which is the Matter value |
 //! | enum `action` | one `generic-switch` per button | an `events` table per button, see below |
+//! | `cover` with `state` | `window-covering` | `command`: `map` from the `OPEN`, `CLOSE` and `STOP` values of the state |
+//! | ... and `position` | ... with a lift position | `position`: `scale` over the exposed range, `invert` unless `invert_cover` is set |
+//! | ... and `tilt` | ... with a tilt position | `tilt`: as the position |
+//!
+//! A cover of `Zigbee2MQTT` counts 100 as open and 0 as closed, the other way round than
+//! Matter, unless the device's `invert_cover` option is set. The option is not in the device
+//! list; where the import knows it ([`Device::invert_cover`]) the direction follows it, and
+//! where it does not, the default is assumed. Either way the comment of the table says which
+//! direction was taken, and what to change if it is the wrong one.
 //!
 //! Buttons and remotes expose one enum, `action`, whose values name what was done to which
 //! button: `single`, `1_double`, `left_hold`, or, on remotes that send commands,
@@ -263,7 +272,7 @@ pub fn map_device(device: &Device, options: &ImportOptions<'_>) -> Mapped {
         ));
     };
 
-    let mut walk = Walk::new(options.base_topic, &friendly_name);
+    let mut walk = Walk::new(options.base_topic, &friendly_name, device.invert_cover);
     for expose in &definition.exposes {
         walk.expose(expose);
     }
@@ -417,6 +426,8 @@ struct PartDraft {
 struct Walk {
     status_topic: String,
     set_topic: String,
+    /// The device's `invert_cover` option, as far as it is known.
+    invert_cover: Option<bool>,
     parts: Vec<PartDraft>,
     /// The exposes left out, each with the reason when there is one worth telling.
     not_mapped: Vec<(String, Option<String>)>,
@@ -424,10 +435,11 @@ struct Walk {
 }
 
 impl Walk {
-    fn new(base_topic: &str, friendly_name: &str) -> Self {
+    fn new(base_topic: &str, friendly_name: &str, invert_cover: Option<bool>) -> Self {
         Self {
             status_topic: format!("{base_topic}/{friendly_name}"),
             set_topic: format!("{base_topic}/{friendly_name}/set"),
+            invert_cover,
             parts: Vec::new(),
             not_mapped: Vec::new(),
             notes: Vec::new(),
@@ -489,7 +501,8 @@ impl Walk {
                  bridge it",
             )),
             ("enum", "action") => self.action(expose),
-            ("cover" | "climate" | "lock" | "fan", _) => {
+            ("cover", _) => self.cover(expose),
+            ("climate" | "lock" | "fan", _) => {
                 Err(format!("there is no device kind for a {kind} yet"))
             }
             _ => {
@@ -760,6 +773,130 @@ impl Walk {
             actions: Vec::new(),
         });
         Ok(())
+    }
+
+    /// A cover: a `window-covering` that is told to open, close and stop through its `state`,
+    /// with a lift position where it exposes `position` and a tilt position where it exposes
+    /// `tilt`.
+    fn cover(&mut self, expose: &Expose) -> Result<(), String> {
+        const THROUGH: &str = "which open, close and stop are sent through";
+        let state = expose
+            .feature("state")
+            .ok_or_else(|| format!("it has no `state` feature, {THROUGH}"))?;
+        let property = state
+            .property
+            .as_deref()
+            .filter(|property| !property.is_empty())
+            .ok_or_else(|| String::from("its `state` names no property of the `set` message"))?;
+        if !state.is_settable() {
+            return Err(format!("its `state` cannot be set, {THROUGH}"));
+        }
+        // The words of the source, in its own spelling, for ours.
+        let word = |ours: &str| {
+            state
+                .values
+                .iter()
+                .find(|value| value.eq_ignore_ascii_case(ours))
+                .map(|value| (value.clone(), Json::from(ours)))
+        };
+        let (Some(open), Some(close)) = (word("open"), word("close")) else {
+            return Err(String::from(
+                "its `state` does not list the values `OPEN` and `CLOSE`",
+            ));
+        };
+        let mut notes = Vec::new();
+        let mut words = BTreeMap::from([open, close]);
+        match word("stop") {
+            Some(stop) => {
+                words.insert(stop.0, stop.1);
+            }
+            None => notes.push(String::from(
+                "Its `state` lists no `STOP` value: a stop from a controller is not sent on.",
+            )),
+        }
+        let mut items = BTreeMap::from([(
+            String::from("command"),
+            ItemMapping {
+                set: Some(self.set_topic.clone()),
+                path: Some(pointer(&[property])),
+                map: Some(words),
+                ..ItemMapping::default()
+            },
+        )]);
+        let mut mapped = vec!["state"];
+        for name in ["position", "tilt"] {
+            let Some(feature) = expose.feature(name) else {
+                continue;
+            };
+            match self.covering_position(feature) {
+                Ok(item) => {
+                    items.insert(name.to_owned(), item);
+                    mapped.push(name);
+                }
+                Err(reason) => notes.push(format!("Its {name} is not mapped: {reason}.")),
+            }
+        }
+        if mapped.len() > 1 {
+            notes.push(String::from(match self.invert_cover {
+                Some(true) => {
+                    "The cover's `invert_cover` option is set in Zigbee2MQTT: 0 is open, as in \
+                     Matter, and the mapping keeps the direction. If the option is taken away, \
+                     add `invert = true` to `position` and `tilt`."
+                }
+                Some(false) => {
+                    "The cover's `invert_cover` option is not set in Zigbee2MQTT: 100 is open, \
+                     and `invert = true` turns that into Matter's 0. If the option is set later, \
+                     remove `invert = true` from `position` and `tilt`."
+                }
+                None => {
+                    "The import could not read the cover's `invert_cover` option and assumes \
+                     the default of Zigbee2MQTT: 100 is open, and `invert = true` turns that \
+                     into Matter's 0. If the option is set for the device, remove \
+                     `invert = true` from `position` and `tilt`."
+                }
+            }));
+        }
+        for feature in &expose.features {
+            let name = feature.name.as_deref().unwrap_or_default();
+            if !["state", "position", "tilt"].contains(&name) {
+                self.skip(expose_name(feature), None);
+            }
+        }
+        for note in notes {
+            if !self.notes.contains(&note) {
+                self.notes.push(note);
+            }
+        }
+        self.parts.push(PartDraft {
+            kind: DeviceKind::WindowCovering,
+            label: label(expose),
+            items,
+            events: None,
+            from: format!("cover ({})", mapped.join(", ")),
+            actions: Vec::new(),
+        });
+        Ok(())
+    }
+
+    /// The `position` or `tilt` item of a cover: the exposed range scaled onto Matter's
+    /// hundredths of a percent, in the direction the device's `invert_cover` option gives.
+    fn covering_position(&self, feature: &Expose) -> Result<ItemMapping, String> {
+        let property = published_property(feature)?;
+        if !feature.is_settable() {
+            return Err(String::from("it cannot be set"));
+        }
+        let (Some(min), Some(max)) = (feature.value_min, feature.value_max) else {
+            return Err(String::from("the exposes give no value range for it"));
+        };
+        if min >= max {
+            return Err(String::from("its value range is empty"));
+        }
+        let mut item = self.read_write(feature, property);
+        item.scale = Some([min, max]);
+        // Zigbee2MQTT counts the largest value as open unless the option reverses it; Matter
+        // counts 0 as open.
+        item.invert = self.invert_cover != Some(true);
+        Ok(item)
     }
 
     /// The buttons of an `action` expose: one `generic-switch` part each, all reading the

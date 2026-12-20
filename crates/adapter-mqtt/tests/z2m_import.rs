@@ -427,7 +427,7 @@ fn every_imported_mapping_resolves_and_covers_every_supported_kind() {
             kinds.extend(device.parts.iter().map(|part| part.kind.name()));
         }
     }
-    assert_eq!(imported, 15);
+    assert_eq!(imported, 16);
     let supported: BTreeSet<&str> = DeviceKind::ALL.into_iter().map(DeviceKind::name).collect();
     assert_eq!(kinds, supported);
 }
@@ -445,9 +445,9 @@ fn the_coordinator_is_no_device() {
 #[test]
 fn unsupported_devices_are_refused_with_the_reason() {
     assert_eq!(
-        reason("Bedroom blind"),
-        "none of its exposes maps to a supported device kind (`cover`, `linkquality`); `cover`: \
-         there is no device kind for a cover yet"
+        reason("Front door lock"),
+        "none of its exposes maps to a supported device kind (`lock`, `battery`, \
+         `linkquality`); `lock`: there is no device kind for a lock yet"
     );
     assert!(
         reason("Radiator").contains("`climate`: there is no device kind for a climate yet"),
@@ -593,8 +593,8 @@ fn a_first_import_writes_every_mappable_device_with_a_comment() {
     let plan = plan(&fixture(), None);
     let report = &plan.report;
     assert_eq!(report.listed, 21);
-    assert_eq!(report.added.len(), 15);
-    assert_eq!(report.not_imported.len(), 6);
+    assert_eq!(report.added.len(), 16);
+    assert_eq!(report.not_imported.len(), 5);
     assert!(report.unchanged.is_empty() && report.differing.is_empty() && report.gone.is_empty());
 
     let text = &plan.append;
@@ -603,7 +603,7 @@ fn a_first_import_writes_every_mappable_device_with_a_comment() {
         "{text}"
     );
     let tables = tables(text);
-    assert_eq!(tables.len(), 15);
+    assert_eq!(tables.len(), 16);
 
     // What the file says is what the import mapped: every table reads back as the device.
     for device in &fixture() {
@@ -660,24 +660,25 @@ fn a_first_import_writes_every_mappable_device_with_a_comment() {
     let shown = report.to_string();
     for expected in [
         "Zigbee2MQTT lists 21 devices (the coordinator not counted).",
-        "Added (15):",
+        "Added (16):",
         "  z2m-0x0000000000000a04 \"Sofa strip\": extended-color-light",
         "  z2m-0x0000000000000a08 \"Cellar climate\": temperature-sensor + humidity-sensor + \
          pressure-sensor",
-        "Not imported (6):",
-        "  \"Bedroom blind\" (0x0000000000000a0c): none of its exposes maps",
+        "  z2m-0x0000000000000a0c \"Bedroom blind\": window-covering",
+        "Not imported (5):",
+        "  \"Radiator\" (0x0000000000000a0d): none of its exposes maps",
         "  \"0x0000000000000a10\": Zigbee2MQTT has no definition for it",
         "  \"Old plug\" (0x0000000000000a11): it is disabled in Zigbee2MQTT",
     ] {
         assert!(shown.contains(expected), "missing {expected:?} in\n{shown}");
     }
-    for id in ["0a0c", "0a0d", "0a0f", "0a10", "0a11", "0a15"] {
+    for id in ["0a0d", "0a0f", "0a10", "0a11", "0a15"] {
         assert!(!text.contains(id), "{id} is in the file");
     }
 
     // Every table names both topics, and the report says what they need from Zigbee2MQTT.
-    assert_eq!(text.matches("\nsource_availability = ").count(), 15);
-    assert_eq!(text.matches("\navailability = ").count(), 15);
+    assert_eq!(text.matches("\nsource_availability = ").count(), 16);
+    assert_eq!(text.matches("\navailability = ").count(), 16);
     assert!(report.without_availability.is_empty());
     assert!(
         shown.contains(
@@ -739,10 +740,10 @@ fn a_reimport_reports_tables_without_availability_and_leaves_them_alone() {
     // Nothing is written: the file stays byte for byte what it was.
     assert_eq!(second.append, "");
     assert!(second.report.added.is_empty());
-    assert_eq!(second.report.unchanged.len(), 15);
+    assert_eq!(second.report.unchanged.len(), 16);
     assert!(second.report.differing.is_empty(), "{}", second.report);
     // Every table is named, with what it lacks.
-    assert_eq!(second.report.without_availability.len(), 15);
+    assert_eq!(second.report.without_availability.len(), 16);
     let entry = &second.report.without_availability[0];
     assert_eq!(entry.id, "z2m-0x0000000000000a01");
     assert_eq!(
@@ -753,7 +754,7 @@ fn a_reimport_reports_tables_without_availability_and_leaves_them_alone() {
     let shown = second.report.to_string();
     for expected in [
         "In the file without an availability topic, so not reachable as Zigbee2MQTT reports \
-         it; the file is not changed (15):",
+         it; the file is not changed (16):",
         "  z2m-0x0000000000000a02 \"Desk lamp\": no `source_availability` and no `availability`",
         "    source_availability = { topic = \"zigbee2mqtt/bridge/state\", path = \"/state\", \
          map = { offline = false, online = true } }",
@@ -776,7 +777,7 @@ fn a_reimport_reports_tables_without_availability_and_leaves_them_alone() {
     assert_ne!(partly, old);
     let third = plan(&fixture(), Some(&partly));
     assert_eq!(third.append, "");
-    assert_eq!(third.report.without_availability.len(), 15);
+    assert_eq!(third.report.without_availability.len(), 16);
     let entry = third
         .report
         .without_availability
@@ -801,10 +802,10 @@ fn a_second_import_of_the_same_list_adds_nothing() {
     let first = plan(&fixture(), None);
     let second = plan(&fixture(), Some(&first.append));
     assert_eq!(second.append, "");
-    assert_eq!(second.report.unchanged.len(), 15);
+    assert_eq!(second.report.unchanged.len(), 16);
     assert!(second.report.added.is_empty());
     assert!(second.report.differing.is_empty() && second.report.gone.is_empty());
-    assert_eq!(second.report.not_imported.len(), 6);
+    assert_eq!(second.report.not_imported.len(), 5);
 }
 
 /// A devices file after its owner worked on it: comments added and removed, a device renamed
@@ -851,7 +852,7 @@ fn a_reimport_keeps_a_hand_edited_file_byte_for_byte_and_only_appends() {
     });
     assert_eq!(late.len(), 2);
     let first = plan(&early, None);
-    assert_eq!(first.report.added.len(), 13);
+    assert_eq!(first.report.added.len(), 14);
     let edited = hand_edited(&first.append);
     assert_ne!(edited, first.append);
 
@@ -888,13 +889,13 @@ fn a_reimport_keeps_a_hand_edited_file_byte_for_byte_and_only_appends() {
             .collect::<Vec<_>>(),
         ["z2m-0x0000000000000a07"]
     );
-    assert_eq!(second.report.unchanged.len(), 13);
+    assert_eq!(second.report.unchanged.len(), 14);
     assert!(second.report.differing.is_empty(), "{}", second.report);
     assert!(second.report.gone.is_empty(), "{}", second.report);
 
     // The result is one valid file with the old and the new tables.
     let tables = tables(&file);
-    assert_eq!(tables.len(), 16);
+    assert_eq!(tables.len(), 17);
     assert_eq!(
         tables["z2m-0x0000000000000a02"]["name"].as_str(),
         Some("Schreibtisch")
@@ -927,7 +928,7 @@ fn a_rename_in_zigbee2mqtt_keeps_the_id_and_is_only_reported() {
     let second = plan(&renamed, Some(&first.append));
     assert_eq!(second.append, "");
     assert!(second.report.added.is_empty());
-    assert_eq!(second.report.unchanged.len(), 14);
+    assert_eq!(second.report.unchanged.len(), 15);
     assert_eq!(second.report.differing.len(), 1);
     let entry = &second.report.differing[0];
     assert_eq!(entry.id, "z2m-0x0000000000000a02");
@@ -1034,7 +1035,7 @@ fn a_changed_set_of_mapped_attributes_is_reported() {
 fn ids_defined_elsewhere_in_the_configuration_are_not_written_again() {
     let elsewhere = BTreeSet::from([String::from("z2m-0x0000000000000a02")]);
     let plan = plan_import(&fixture(), None, &elsewhere, &OPTIONS).unwrap();
-    assert_eq!(plan.report.added.len(), 14);
+    assert_eq!(plan.report.added.len(), 15);
     assert_eq!(plan.report.elsewhere.len(), 1);
     assert!(!plan.append.contains("0a02"));
 }
@@ -1046,7 +1047,7 @@ fn a_duplicate_address_is_written_once() {
     copy["friendly_name"] = json!("Desk lamp twin");
     json.push(copy);
     let plan = plan(&devices_of(&json), None);
-    assert_eq!(plan.report.added.len(), 15);
+    assert_eq!(plan.report.added.len(), 16);
     assert_eq!(
         plan.append
             .matches("[devices.z2m-0x0000000000000a02]")
@@ -1094,7 +1095,7 @@ fn a_file_whose_devices_are_no_tables_is_not_appended_to() {
     // Dotted keys make ordinary tables, which take more tables.
     let existing = "devices.lamp.kind = \"on-off-light\"\n";
     let plan = plan(&fixture(), Some(existing));
-    assert_eq!(tables(&format!("{existing}{}", plan.append)).len(), 16);
+    assert_eq!(tables(&format!("{existing}{}", plan.append)).len(), 17);
 }
 
 #[test]
@@ -1102,7 +1103,7 @@ fn an_empty_existing_file_gets_the_tables_without_the_header() {
     for existing in ["", "# mine\n"] {
         let plan = plan(&fixture(), Some(existing));
         assert!(!plan.append.contains("Devices imported from"));
-        assert_eq!(tables(&format!("{existing}{}", plan.append)).len(), 15);
+        assert_eq!(tables(&format!("{existing}{}", plan.append)).len(), 16);
     }
 }
 
@@ -1116,7 +1117,7 @@ fn text_from_the_device_list_cannot_break_the_file() {
     let devices = devices_of(&json);
     let plan = plan(&devices, None);
     let tables = tables(&plan.append);
-    assert_eq!(tables.len(), 15);
+    assert_eq!(tables.len(), 16);
     assert!(!tables.contains_key("injected"));
     let lamp = &tables["z2m-0x0000000000000a01"];
     assert_eq!(lamp["name"].as_str(), Some("Lamp \"A\" \\ [x] = 'q'"));
@@ -1221,8 +1222,8 @@ fn enabled_writes_both_levels_and_says_so() {
     let setting = parse_bridge_info(INFO_ENABLED.as_bytes());
     let plan = plan_with(setting, None);
     let text = &plan.append;
-    assert_eq!(text.matches("\nsource_availability = ").count(), 15);
-    assert_eq!(text.matches("\navailability = ").count(), 15);
+    assert_eq!(text.matches("\nsource_availability = ").count(), 16);
+    assert_eq!(text.matches("\navailability = ").count(), 16);
     assert!(
         text.contains("because its availability feature was on"),
         "{text}"
@@ -1237,7 +1238,7 @@ fn disabled_writes_only_the_instance_level_and_says_so() {
     let setting = parse_bridge_info(INFO_DISABLED.as_bytes());
     let plan = plan_with(setting, None);
     let text = &plan.append;
-    assert_eq!(text.matches("\nsource_availability = ").count(), 15);
+    assert_eq!(text.matches("\nsource_availability = ").count(), 16);
     assert_eq!(text.matches("\navailability = ").count(), 0);
     assert!(
         text.contains("availability feature was off at the import"),
@@ -1268,7 +1269,7 @@ fn unknown_writes_both_levels_and_warns() {
         let setting = info.map_or(AvailabilitySetting::Unknown, parse_bridge_info);
         let plan = plan_with(setting, None);
         let text = &plan.append;
-        assert_eq!(text.matches("\navailability = ").count(), 15);
+        assert_eq!(text.matches("\navailability = ").count(), 16);
         assert!(text.contains("could not read that setting"), "{text}");
         let shown = plan.report.to_string();
         assert!(
@@ -1302,7 +1303,7 @@ fn a_reimport_keeps_existing_tables_byte_for_byte_whatever_the_setting() {
     assert!(again.report.differing.is_empty());
     // With it on or unknown, the same table is reported as lacking the topic.
     let on = plan_with(AvailabilitySetting::Enabled, Some(&off));
-    assert_eq!(on.report.without_availability.len(), 15);
+    assert_eq!(on.report.without_availability.len(), 16);
     assert!(on.append.is_empty());
 }
 

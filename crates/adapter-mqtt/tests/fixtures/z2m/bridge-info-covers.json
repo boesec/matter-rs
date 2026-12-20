@@ -1,0 +1,52 @@
+{
+  "version": "9.9.9-invented",
+  "commit": "0000000",
+  "coordinator": {
+    "type": "InventedCoordinator",
+    "meta": {
+      "revision": 1
+    }
+  },
+  "log_level": "info",
+  "permit_join": false,
+  "config": {
+    "homeassistant": {
+      "enabled": false
+    },
+    "mqtt": {
+      "base_topic": "zigbee2mqtt",
+      "server": "mqtt://broker.invalid"
+    },
+    "availability": {
+      "enabled": true
+    },
+    "device_options": {},
+    "devices": {
+      "0x0000000000000b01": {
+        "friendly_name": "Living room shutter"
+      },
+      "0x0000000000000b02": {
+        "friendly_name": "Garage door"
+      },
+      "0x0000000000000b03": {
+        "friendly_name": "Kitchen blind",
+        "invert_cover": false
+      },
+      "0x0000000000000b04": {
+        "friendly_name": "Attic blind",
+        "invert_cover": true
+      },
+      "0x0000000000000b06": {
+        "friendly_name": "Twin shutter",
+        "invert_cover": true
+      }
+    },
+    "some_future_section": {
+      "anything": [
+        1,
+        2,
+        3
+      ]
+    }
+  }
+}
