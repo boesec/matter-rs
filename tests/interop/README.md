@@ -32,7 +32,7 @@ uploads `logs/` as an artefact.
 | Path | Purpose |
 |---|---|
 | `conftest.py` | Fixtures: configuration, redactor, harness log, both DUTs, their chip-tools, the commissioned DUTs |
-| `harness/` | The harness: process control with log collection (`process.py`), redaction (`redact.py`), chip-tool with its interactive session (`chiptool.py`), the engine DUT driver (`enginedut.py`), the plan and the DUT of the scale scenario (`scale.py`), the service DUT (`servicedut.py`), the Mosquitto broker (plain, or with TLS and a password on a CA generated at test time) and the service with an MQTT adapter (`mqtt.py`), the shell (`shell.py`), the Python framework runner (`pythontc.py`), pins and configuration (`config.py`), manual pairing code (`pairing.py`) |
+| `harness/` | The harness: process control with log collection (`process.py`), redaction (`redact.py`), chip-tool with its interactive session (`chiptool.py`), the lookup of bridged devices by id (`devices.py`), the engine DUT driver (`enginedut.py`), the plan and the DUT of the scale scenario (`scale.py`), the service DUT (`servicedut.py`), the Mosquitto broker (plain, or with TLS and a password on a CA generated at test time) and the service with an MQTT adapter (`mqtt.py`), the shell (`shell.py`), the Python framework runner (`pythontc.py`), pins and configuration (`config.py`), manual pairing code (`pairing.py`) |
 | `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_scale.py` the scenarios with several hundred bridged devices, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios |
 | `selftest/test_*.py` | Tests of the harness itself; run without Docker |
 | `containers/images.toml` | Every image with tag and digest; the harness pulls by digest |
@@ -186,17 +186,23 @@ the source adapter `source` with the image's own `mosquitto_pub` and `mosquitto_
 `docker exec`, or a throw-away container for a long-lived subscriber); no Python MQTT client is
 needed. Before the service starts, the source's retained state is on the broker
 (`source/connected` `2`, the lamp's `on_off` and `level`, the thermometer's temperature), so both
-devices are reachable from the first moment. The devices: `lamp`, a dimmable light at endpoint 2
-whose level is a percentage (`scale = [0, 100]`), and `thermometer`, a temperature sensor at
-endpoint 3 whose source publishes degrees (`factor = 100`); `wall-button`, a generic switch whose
+devices are reachable from the first moment. The devices: `lamp`, a dimmable light
+whose level is a percentage (`scale = [0, 100]`), and `thermometer`, a temperature sensor
+whose source publishes degrees (`factor = 100`); `wall-button`, a generic switch whose
 action values arrive under the topic convention (`source/status/wall-button/action`), and
 `wall-remote`, a composed device with two generic switches that read the `action` of one JSON
 document on `source/wall-remote`; `window-blind`, a window covering whose source counts its
 position in percent open (`scale = [0, 100]`, `invert = true`) and has no retained position when
 the service starts; `valve`, a thermostat whose source speaks degrees (`factor = 100`)
 and whose heating setpoint has the fixed limits 5 and 30 degrees, with nothing retained when the
-service starts. The scenarios find the endpoints of the switches, of the blind and of the valve
-through the `PartsList` and `ServerList` attributes. The contract the scenarios check is [`doc/mqtt.md`](../../doc/mqtt.md).
+service starts. The scenarios never use an endpoint number for a
+bridged device: the bridge numbers the devices in the order of their ids, so a device added
+before another would shift it. `harness/devices.py` (`BridgedDevices`) finds a device by its
+configured id instead: it reads the aggregator's `PartsList` and the `UniqueID` of the Bridged
+Device Basic Information cluster of each part (the bridge serves the id itself there when it is
+at most 32 characters of letters, digits and `-_.:`), caches the result per commissioned node,
+and finds a part of a composed device (a button of the remote) by the label of its semantic tag
+(`endpoint("wall-remote", "2")`). The contract the scenarios check is [`doc/mqtt.md`](../../doc/mqtt.md).
 
 | Test | What it proves |
 |---|---|
