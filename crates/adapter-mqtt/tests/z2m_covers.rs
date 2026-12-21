@@ -527,6 +527,29 @@ fn the_written_file_reads_back_as_what_was_mapped() {
 }
 
 #[test]
+fn the_import_writes_no_travel_timeout() {
+    // The default applies; the timeout is the user's to set in the file.
+    let devices = fixture_with_options();
+    let plan = plan_import(&devices, None, &BTreeSet::new(), &OPTIONS).expect("a plan");
+    assert!(!plan.append.contains("travel_timeout"));
+    for device in &devices {
+        let Mapped::Imported(device) = map_device(device, &OPTIONS) else {
+            continue;
+        };
+        assert_eq!(device.mapping.travel_timeout, None, "{}", device.id);
+        assert!(
+            device
+                .mapping
+                .parts
+                .iter()
+                .all(|part| part.travel_timeout.is_none()),
+            "{}",
+            device.id
+        );
+    }
+}
+
+#[test]
 fn an_option_that_changed_since_the_import_is_only_reported() {
     // Written while the option was not known, read again once it is: the file stays.
     let first = plan_import(&fixture(), None, &BTreeSet::new(), &OPTIONS).expect("a plan");

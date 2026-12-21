@@ -519,7 +519,7 @@ items.temperature.factor = 100
                  `[devices.lamp.mapping]`",
                 "config.toml:12:13: error: unknown key `topic` in `[devices.lamp.mapping]`; \
                  expected one of `source`, `source_availability`, `availability`, `online`, \
-                 `items`, `events`, `parts`",
+                 `items`, `events`, `travel_timeout`, `parts`",
             ]
         );
     }

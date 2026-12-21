@@ -2643,3 +2643,227 @@ fn thermostat_reports_are_served_and_checked() {
     assert_eq!(harness.read(2, Attribute::SystemMode), Some(Value::U8(4)));
     harness.stop();
 }
+
+/// Whether a sleep ended, and who waits for it.
+type SleepState = Mutex<(bool, Option<Waker>)>;
+
+/// A sleep the clock was asked for, with its duration; gone once its future is dropped.
+type Sleep = (Duration, std::sync::Weak<SleepState>);
+
+/// A clock the test controls: every sleep is recorded with its duration and ends only when the
+/// test fires it. A sleep that is dropped counts as cancelled.
+#[derive(Clone, Default)]
+struct Clock {
+    sleeps: Arc<Mutex<Vec<Sleep>>>,
+}
+
+impl Clock {
+    /// The durations of the sleeps that neither ended nor were dropped, oldest first.
+    fn live(&self) -> Vec<Duration> {
+        self.sleeps
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(duration, shared)| {
+                let shared = shared.upgrade()?;
+                let fired = shared.lock().unwrap().0;
+                (!fired).then_some(*duration)
+            })
+            .collect()
+    }
+
+    /// Ends the live sleep with this duration.
+    fn fire(&self, duration: Duration) {
+        let waker = {
+            let sleeps = self.sleeps.lock().unwrap();
+            let shared = sleeps
+                .iter()
+                .filter(|(d, _)| *d == duration)
+                .filter_map(|(_, shared)| shared.upgrade())
+                .find(|shared| !shared.lock().unwrap().0)
+                .expect("a live sleep of this duration");
+            let mut state = shared.lock().unwrap();
+            state.0 = true;
+            state.1.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+impl Timer for Clock {
+    fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()> {
+        let shared = Arc::new(Mutex::new((false, None::<Waker>)));
+        self.sleeps
+            .lock()
+            .unwrap()
+            .push((duration, Arc::downgrade(&shared)));
+        Box::pin(core::future::poll_fn(move |cx| {
+            let mut state = shared.lock().unwrap();
+            if state.0 {
+                Poll::Ready(())
+            } else {
+                state.1 = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }))
+    }
+}
+
+/// Waits until the condition holds; the product thread works on its own.
+fn eventually(what: &str, condition: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !condition() {
+        assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// A covering on endpoint 2 with a lift position at 2000, on a clock the test controls. The
+/// long response timeout is a sleep of its own on the clock.
+fn timed_covering(
+    clock: &Clock,
+    features: &[PartFeature],
+    timeout: Option<Duration>,
+) -> (Harness, DeviceHandle) {
+    let harness = Harness::start_on(
+        Arc::new(MemoryStorage::new()),
+        Options {
+            response_timeout: Duration::from_secs(3600),
+            timer: Some(Arc::new(clock.clone())),
+        },
+    );
+    let mut part = PartSpec::new(DeviceKind::WindowCovering);
+    part.features = features.to_vec();
+    part.travel_timeout = timeout;
+    let blind = harness.add(
+        DeviceSpec {
+            key: key("blind"),
+            name: "Blind".into(),
+            parts: vec![part],
+        },
+        InitialValues::new(),
+    );
+    if features.contains(&PartFeature::LiftPosition) {
+        block_on(blind.set(0, Attribute::LiftPosition, Value::U16(2000))).unwrap();
+    }
+    (harness, blind)
+}
+
+fn go_to_lift(harness: &Harness, percent100ths: u16) {
+    assert_eq!(
+        harness.invoke(
+            2,
+            wc::CLUSTER,
+            wc::GO_TO_LIFT_PERCENTAGE,
+            fields(&[(0, Value::U16(percent100ths))])
+        ),
+        Status::Success
+    );
+}
+
+const CLOSING: u8 = 0b00_10_10;
+const LIFT_ONLY: &[PartFeature] = &[PartFeature::LiftPosition];
+
+#[test]
+fn a_movement_the_source_never_ends_is_ended_after_the_travel_timeout() {
+    let clock = Clock::default();
+    let timeout = Duration::from_secs(45);
+    let (harness, _blind) = timed_covering(&clock, LIFT_ONLY, Some(timeout));
+    go_to_lift(&harness, 7500);
+    let status = || harness.read(2, Attribute::CoveringOperationalStatus);
+    assert_eq!(status(), Some(Value::U8(CLOSING)));
+    eventually("the movement has a timeout", || clock.live() == [timeout]);
+
+    clock.fire(timeout);
+    eventually("the movement ended", || status() == Some(Value::U8(0)));
+    // The target stays as commanded; the position is what the source last said.
+    assert_eq!(
+        harness.read(2, Attribute::TargetLiftPosition),
+        Some(Value::U16(7500))
+    );
+    assert_eq!(
+        harness.read(2, Attribute::LiftPosition),
+        Some(Value::U16(2000))
+    );
+    harness.stop();
+}
+
+#[test]
+fn the_travel_timeout_is_two_minutes_when_the_part_names_none() {
+    let clock = Clock::default();
+    let (harness, _blind) = timed_covering(&clock, LIFT_ONLY, None);
+    go_to_lift(&harness, 7500);
+    let default = Duration::from_secs(120);
+    eventually("the default timeout runs", || clock.live() == [default]);
+    clock.fire(default);
+    eventually("the movement ended", || {
+        harness.read(2, Attribute::CoveringOperationalStatus) == Some(Value::U8(0))
+    });
+    harness.stop();
+}
+
+#[test]
+fn a_position_report_cancels_the_travel_timeout() {
+    let clock = Clock::default();
+    let (harness, blind) = timed_covering(&clock, LIFT_ONLY, Some(Duration::from_secs(45)));
+    go_to_lift(&harness, 7500);
+    eventually("the movement has a timeout", || clock.live().len() == 1);
+
+    block_on(blind.set(0, Attribute::LiftPosition, Value::U16(7500))).unwrap();
+    assert_eq!(
+        harness.read(2, Attribute::CoveringOperationalStatus),
+        Some(Value::U8(0))
+    );
+    assert!(clock.live().is_empty(), "the timer was cancelled");
+    harness.stop();
+}
+
+#[test]
+fn a_new_command_restarts_the_travel_timeout() {
+    let clock = Clock::default();
+    let (harness, _blind) = timed_covering(&clock, LIFT_ONLY, Some(Duration::from_secs(45)));
+    go_to_lift(&harness, 7500);
+    eventually("the first timeout runs", || clock.live().len() == 1);
+    go_to_lift(&harness, 9000);
+    // Only the timer of the second command is left; the first can no longer end the movement.
+    eventually("the first timeout was replaced", || {
+        clock.sleeps.lock().unwrap().len() == 2 && clock.live().len() == 1
+    });
+    harness.stop();
+}
+
+#[test]
+fn a_stop_command_cancels_the_travel_timeout() {
+    let clock = Clock::default();
+    let (harness, _blind) = timed_covering(&clock, LIFT_ONLY, Some(Duration::from_secs(45)));
+    go_to_lift(&harness, 7500);
+    eventually("the movement has a timeout", || clock.live().len() == 1);
+    assert_eq!(
+        harness.invoke(2, wc::CLUSTER, wc::STOP_MOTION, Value::Struct(vec![])),
+        Status::Success
+    );
+    eventually("the timer was cancelled", || clock.live().is_empty());
+    harness.stop();
+}
+
+#[test]
+fn a_covering_that_reports_its_movement_has_no_travel_timeout() {
+    let clock = Clock::default();
+    let (harness, _blind) = timed_covering(
+        &clock,
+        &[PartFeature::LiftPosition, PartFeature::MovementReports],
+        Some(Duration::from_secs(45)),
+    );
+    go_to_lift(&harness, 7500);
+    // The command is through; the product thread has seen it.
+    assert_eq!(
+        harness.next_command().command,
+        DeviceCommand::SetLiftPosition {
+            percent100ths: 7500
+        }
+    );
+    assert!(clock.live().is_empty(), "the source owns the status");
+    harness.stop();
+}
