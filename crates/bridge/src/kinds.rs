@@ -40,7 +40,7 @@ use crate::model::{Attribute, Features, PartFeature};
 /// | [`PressureSensor`](Self::PressureSensor) | Pressure Sensor `0x0305` rev 3 | Pressure Measurement | `Pressure` |
 /// | [`LightSensor`](Self::LightSensor) | Light Sensor `0x0106` rev 4 | Illuminance Measurement | `Illuminance` |
 /// | [`OccupancySensor`](Self::OccupancySensor) | Occupancy Sensor `0x0107` rev 4 | Occupancy Sensing (Other) | `Occupancy` |
-/// | [`GenericSwitch`](Self::GenericSwitch) | Generic Switch `0x000F` rev 3 | Switch (momentary, release, long press, multi-press) | none |
+/// | [`GenericSwitch`](Self::GenericSwitch) | Generic Switch `0x000F` rev 3 | Switch (momentary; more by the part's features) | none |
 /// | [`WindowCovering`](Self::WindowCovering) | Window Covering `0x0202` rev 6 | Window Covering (Lift; more by the part's features) | none |
 ///
 /// A window covering always opens, closes and stops. What else it serves follows from the
@@ -68,6 +68,17 @@ use crate::model::{Attribute, Features, PartFeature};
 /// `ControlSequenceOfOperation` says what the thermostat can do and follows from the features:
 /// heating only, cooling only, or cooling and heating. The command `SetpointRaiseLower` is
 /// always there.
+///
+/// A generic switch always reports the start of a press. What else it reports follows from
+/// the [features](PartFeature) of its part; a long press and a multi-press need the release,
+/// as the Switch cluster prescribes:
+///
+/// | Part feature | Cluster features | Attributes | Events |
+/// |---|---|---|---|
+/// | none | `MomentarySwitch` | `NumberOfPositions`, `CurrentPosition` | `InitialPress` |
+/// | [`SwitchRelease`](PartFeature::SwitchRelease) | and `MomentarySwitchRelease` | – | and `ShortRelease` |
+/// | [`SwitchLongPress`](PartFeature::SwitchLongPress) | and `MomentarySwitchLongPress` | – | and `LongPress`, `LongRelease` |
+/// | [`SwitchMultiPress`](PartFeature::SwitchMultiPress) | and `MomentarySwitchMultiPress` | and `MultiPressMax` | and `MultiPressOngoing`, `MultiPressComplete` |
 ///
 /// Every kind also serves the Identify cluster (`IdentifyTime` 0, `IdentifyType` none), and the
 /// top endpoint of every device carries the Bridged Node device type with the Bridged Device
@@ -98,8 +109,9 @@ pub enum DeviceKind {
     /// An occupancy sensor; its sensing modality is reported as "other" unless the adapter
     /// supplies the sensor type attributes.
     OccupancySensor,
-    /// A momentary switch with two positions that reports presses, long presses and
-    /// multi-presses as events (see [`DeviceEvent`](crate::DeviceEvent)).
+    /// A momentary switch with two positions that reports its presses as events (see
+    /// [`DeviceEvent`](crate::DeviceEvent)): the start of every press, and with the
+    /// [features](PartFeature) of its part its releases, long presses and multi-presses.
     GenericSwitch,
     /// A roller shutter, blind, curtain or awning: it opens, closes and stops, and with the
     /// [features](PartFeature) of its part it reports and takes a lift and a tilt position.
@@ -193,6 +205,9 @@ impl DeviceKind {
             | PartFeature::SystemModeOff
             | PartFeature::SystemModeHeat
             | PartFeature::SystemModeCool => matches!(self, Self::Thermostat),
+            PartFeature::SwitchRelease
+            | PartFeature::SwitchLongPress
+            | PartFeature::SwitchMultiPress => matches!(self, Self::GenericSwitch),
         }
     }
 
@@ -209,10 +224,23 @@ impl DeviceKind {
                 self.name()
             ));
         }
+        let set = Features::of(features);
+        if self == Self::GenericSwitch {
+            // The Switch cluster allows a long press and a multi-press only on a switch that
+            // reports its releases (the conformance of `MSL` and `MSM`).
+            let release = set.has(PartFeature::SwitchRelease);
+            for feature in [PartFeature::SwitchLongPress, PartFeature::SwitchMultiPress] {
+                if set.has(feature) && !release {
+                    return Err(alloc::format!(
+                        "names the feature {feature:?}, which needs SwitchRelease"
+                    ));
+                }
+            }
+            return Ok(());
+        }
         if self != Self::Thermostat {
             return Ok(());
         }
-        let set = Features::of(features);
         let heating = set.has(PartFeature::Heating);
         let cooling = set.has(PartFeature::Cooling);
         if !heating && !cooling {
@@ -295,7 +323,7 @@ impl DeviceKind {
             Self::PressureSensor => clusters.push(pressure_cluster()),
             Self::LightSensor => clusters.push(illuminance_cluster()),
             Self::OccupancySensor => clusters.push(occupancy_cluster()),
-            Self::GenericSwitch => clusters.push(switch_cluster()),
+            Self::GenericSwitch => clusters.push(switch_cluster(features)),
             Self::WindowCovering => clusters.push(window_covering_cluster(features)),
             Self::Thermostat => clusters.push(thermostat_cluster(features)),
         }
@@ -924,31 +952,46 @@ fn occupancy_cluster() -> ClusterSpec {
     }
 }
 
-/// The Switch cluster of a momentary switch that reports releases, long presses and
-/// multi-presses. Two positions and a multi-press maximum of two are the smallest values the
-/// cluster allows; an adapter with more overrides them.
-fn switch_cluster() -> ClusterSpec {
-    ClusterSpec {
-        id: switch::CLUSTER,
-        revision: switch::REVISION,
-        feature_map: switch::FEATURE_MOMENTARY
-            | switch::FEATURE_MOMENTARY_RELEASE
-            | switch::FEATURE_MOMENTARY_LONG_PRESS
-            | switch::FEATURE_MOMENTARY_MULTI_PRESS,
-        attributes: vec![
-            AttributeSpec::new(
-                Attribute::NumberOfPositions,
-                Kind::U8,
-                Initial::Default(Value::U8(2)),
-                Access::ReadOnly,
-            )
-            .range(2, 255),
-            AttributeSpec::new(
-                Attribute::CurrentPosition,
-                Kind::U8,
-                Initial::Default(Value::U8(switch::IDLE_POSITION)),
-                Access::ReadOnly,
-            ),
+/// The Switch cluster of a momentary switch, with what the part's features add: releases,
+/// long presses and multi-presses. Two positions and a multi-press maximum of two are the
+/// smallest values the cluster allows; an adapter with more overrides them.
+///
+/// An attribute or event is served only where its conformance in the cluster specification
+/// holds: `MultiPressMax` and the multi-press events with `MSM`, the long-press events with
+/// `MSL`, `ShortRelease` with `MSR`.
+fn switch_cluster(features: Features) -> ClusterSpec {
+    let release = features.has(PartFeature::SwitchRelease);
+    let long_press = features.has(PartFeature::SwitchLongPress);
+    let multi_press = features.has(PartFeature::SwitchMultiPress);
+
+    let mut feature_map = switch::FEATURE_MOMENTARY;
+    if release {
+        feature_map |= switch::FEATURE_MOMENTARY_RELEASE;
+    }
+    if long_press {
+        feature_map |= switch::FEATURE_MOMENTARY_LONG_PRESS;
+    }
+    if multi_press {
+        feature_map |= switch::FEATURE_MOMENTARY_MULTI_PRESS;
+    }
+
+    let mut attributes = vec![
+        AttributeSpec::new(
+            Attribute::NumberOfPositions,
+            Kind::U8,
+            Initial::Default(Value::U8(2)),
+            Access::ReadOnly,
+        )
+        .range(2, 255),
+        AttributeSpec::new(
+            Attribute::CurrentPosition,
+            Kind::U8,
+            Initial::Default(Value::U8(switch::IDLE_POSITION)),
+            Access::ReadOnly,
+        ),
+    ];
+    if multi_press {
+        attributes.push(
             AttributeSpec::new(
                 Attribute::MultiPressMax,
                 Kind::U8,
@@ -956,16 +999,31 @@ fn switch_cluster() -> ClusterSpec {
                 Access::ReadOnly,
             )
             .range(2, 255),
-        ],
+        );
+    }
+
+    // In the order of the event ids.
+    let mut events = vec![switch::INITIAL_PRESS];
+    if long_press {
+        events.push(switch::LONG_PRESS);
+    }
+    if release {
+        events.push(switch::SHORT_RELEASE);
+    }
+    if long_press {
+        events.push(switch::LONG_RELEASE);
+    }
+    if multi_press {
+        events.push(switch::MULTI_PRESS_ONGOING);
+        events.push(switch::MULTI_PRESS_COMPLETE);
+    }
+    ClusterSpec {
+        id: switch::CLUSTER,
+        revision: switch::REVISION,
+        feature_map,
+        attributes,
         commands: vec![],
-        events: vec![
-            switch::INITIAL_PRESS,
-            switch::LONG_PRESS,
-            switch::SHORT_RELEASE,
-            switch::LONG_RELEASE,
-            switch::MULTI_PRESS_ONGOING,
-            switch::MULTI_PRESS_COMPLETE,
-        ],
+        events,
     }
 }
 
@@ -1204,7 +1262,9 @@ mod tests {
     use matter_rs_engine::{Kind, Value};
 
     use super::{Access, AttributeSpec, ClusterSpec, DeviceKind, Initial};
-    use crate::ids::{color_control, identify, thermostat as th, window_covering as wc};
+    use crate::ids::{
+        color_control, identify, switch as sw, thermostat as th, window_covering as wc,
+    };
     use crate::model::{Attribute, Features, PartFeature};
 
     #[test]
@@ -1438,6 +1498,9 @@ mod tests {
                 PartFeature::LiftPosition
                 | PartFeature::TiltPosition
                 | PartFeature::MovementReports => DeviceKind::WindowCovering,
+                PartFeature::SwitchRelease
+                | PartFeature::SwitchLongPress
+                | PartFeature::SwitchMultiPress => DeviceKind::GenericSwitch,
                 _ => DeviceKind::Thermostat,
             };
             for kind in DeviceKind::ALL {
@@ -1667,6 +1730,128 @@ mod tests {
                 .check_features(&[Heating])
                 .unwrap_err()
                 .contains("Heating, which its kind `window-covering`")
+        );
+    }
+
+    fn switch(features: &[PartFeature]) -> ClusterSpec {
+        DeviceKind::GenericSwitch
+            .clusters_with(Features::of(features))
+            .into_iter()
+            .find(|c| c.id == sw::CLUSTER)
+            .unwrap()
+    }
+
+    #[test]
+    fn the_features_of_a_switch_select_its_feature_map_attributes_and_events() {
+        use PartFeature::{SwitchLongPress, SwitchMultiPress, SwitchRelease};
+        let attributes = |cluster: &ClusterSpec| -> vec::Vec<Attribute> {
+            cluster.attributes.iter().map(|a| a.attribute).collect()
+        };
+        let positions = [Attribute::NumberOfPositions, Attribute::CurrentPosition];
+        let with_max = [
+            Attribute::NumberOfPositions,
+            Attribute::CurrentPosition,
+            Attribute::MultiPressMax,
+        ];
+        for (features, feature_map, expected_attributes, events) in [
+            // Momentary only: the start of a press and nothing else.
+            (&[][..], 0x02, &positions[..], &[sw::INITIAL_PRESS][..]),
+            (
+                &[SwitchRelease],
+                0x06,
+                &positions,
+                &[sw::INITIAL_PRESS, sw::SHORT_RELEASE],
+            ),
+            (
+                &[SwitchRelease, SwitchLongPress],
+                0x0E,
+                &positions,
+                &[
+                    sw::INITIAL_PRESS,
+                    sw::LONG_PRESS,
+                    sw::SHORT_RELEASE,
+                    sw::LONG_RELEASE,
+                ],
+            ),
+            (
+                &[SwitchRelease, SwitchMultiPress],
+                0x16,
+                &with_max,
+                &[
+                    sw::INITIAL_PRESS,
+                    sw::SHORT_RELEASE,
+                    sw::MULTI_PRESS_ONGOING,
+                    sw::MULTI_PRESS_COMPLETE,
+                ],
+            ),
+            (
+                &[SwitchRelease, SwitchLongPress, SwitchMultiPress],
+                0x1E,
+                &with_max,
+                &[
+                    sw::INITIAL_PRESS,
+                    sw::LONG_PRESS,
+                    sw::SHORT_RELEASE,
+                    sw::LONG_RELEASE,
+                    sw::MULTI_PRESS_ONGOING,
+                    sw::MULTI_PRESS_COMPLETE,
+                ],
+            ),
+        ] {
+            assert_eq!(
+                DeviceKind::GenericSwitch.check_features(features),
+                Ok(()),
+                "{features:?}"
+            );
+            let cluster = switch(features);
+            assert_eq!(cluster.feature_map, feature_map, "{features:?}");
+            assert_eq!(attributes(&cluster), expected_attributes, "{features:?}");
+            assert_eq!(cluster.events, events, "{features:?}");
+            assert!(cluster.commands.is_empty());
+            // The adapter supplies nothing: every attribute has the cluster's default.
+            assert!(
+                DeviceKind::GenericSwitch
+                    .required_attributes_with(features)
+                    .is_empty()
+            );
+        }
+        let multi = switch(&[SwitchRelease, SwitchMultiPress]);
+        let max = multi.attribute(Attribute::MultiPressMax).unwrap();
+        assert_eq!(max.initial, Initial::Default(Value::U8(2)));
+        assert!(max.check(&Value::U8(1)).is_err());
+        assert_eq!(max.check(&Value::U8(3)), Ok(Value::U8(3)));
+    }
+
+    #[test]
+    fn a_switch_has_no_long_press_or_multi_press_without_its_release() {
+        use PartFeature::{Heating, SwitchLongPress, SwitchMultiPress, SwitchRelease};
+        let check = |features: &[PartFeature]| DeviceKind::GenericSwitch.check_features(features);
+        for (features, text) in [
+            (
+                &[SwitchLongPress][..],
+                "SwitchLongPress, which needs SwitchRelease",
+            ),
+            (
+                &[SwitchMultiPress],
+                "SwitchMultiPress, which needs SwitchRelease",
+            ),
+            (
+                &[SwitchLongPress, SwitchMultiPress],
+                "SwitchLongPress, which needs SwitchRelease",
+            ),
+            (
+                &[SwitchRelease, Heating],
+                "Heating, which its kind `generic-switch`",
+            ),
+        ] {
+            let reason = check(features).unwrap_err();
+            assert!(reason.contains(text), "{features:?}: {reason}");
+        }
+        assert!(
+            DeviceKind::OnOffLight
+                .check_features(&[SwitchRelease])
+                .unwrap_err()
+                .contains("SwitchRelease, which its kind `on-off-light`")
         );
     }
 

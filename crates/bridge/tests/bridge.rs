@@ -1909,7 +1909,16 @@ fn bridge_futures_are_send() {
 fn generic_switch_events() {
     let harness = Harness::start();
     let button = harness.add(
-        DeviceSpec::single(key("button"), "Button", DeviceKind::GenericSwitch),
+        DeviceSpec {
+            key: key("button"),
+            name: "Button".into(),
+            parts: vec![
+                PartSpec::new(DeviceKind::GenericSwitch)
+                    .with_feature(PartFeature::SwitchRelease)
+                    .with_feature(PartFeature::SwitchLongPress)
+                    .with_feature(PartFeature::SwitchMultiPress),
+            ],
+        },
         InitialValues::new(),
     );
     let description = harness.endpoint(2);
@@ -2013,6 +2022,102 @@ fn generic_switch_events() {
             key: key("button"),
             part: 0
         })
+    );
+    harness.stop();
+}
+
+#[test]
+fn a_generic_switch_serves_and_accepts_only_what_its_features_name() {
+    let harness = Harness::start();
+    // A button that only knows a single press: momentary with release, nothing else.
+    let button = harness.add(
+        DeviceSpec {
+            key: key("button"),
+            name: "Button".into(),
+            parts: vec![
+                PartSpec::new(DeviceKind::GenericSwitch).with_feature(PartFeature::SwitchRelease),
+            ],
+        },
+        InitialValues::new(),
+    );
+    let description = harness.endpoint(2);
+    let cluster = description.cluster(switch::CLUSTER).unwrap();
+    assert_eq!(cluster.feature_map, 0x06);
+    assert_eq!(
+        cluster.attributes,
+        vec![switch::NUMBER_OF_POSITIONS, switch::CURRENT_POSITION]
+    );
+    assert_eq!(
+        cluster.events,
+        vec![switch::INITIAL_PRESS, switch::SHORT_RELEASE]
+    );
+    assert_eq!(harness.read(2, Attribute::MultiPressMax), None);
+
+    // The press itself is taken.
+    block_on(button.emit(0, DeviceEvent::InitialPress { position: 1 })).unwrap();
+    block_on(button.emit(
+        0,
+        DeviceEvent::ShortRelease {
+            previous_position: 1,
+        },
+    ))
+    .unwrap();
+    // What the features exclude is refused, and never reaches the engine.
+    let unsupported = Err(Error::UnsupportedEvent {
+        key: key("button"),
+        part: 0,
+    });
+    for excluded in [
+        DeviceEvent::LongPress { position: 1 },
+        DeviceEvent::LongRelease {
+            previous_position: 1,
+        },
+        DeviceEvent::MultiPressOngoing {
+            position: 1,
+            count: 2,
+        },
+        DeviceEvent::MultiPressComplete {
+            previous_position: 1,
+            count: 1,
+        },
+    ] {
+        assert_eq!(
+            block_on(button.emit(0, excluded.clone())),
+            unsupported,
+            "{excluded:?}"
+        );
+    }
+    let emitted: Vec<matter_rs_engine::EventId> = harness
+        .fake
+        .event_log()
+        .into_iter()
+        .map(|e| e.event)
+        .collect();
+    assert_eq!(emitted, vec![switch::INITIAL_PRESS, switch::SHORT_RELEASE]);
+    assert_eq!(
+        block_on(button.set(0, Attribute::MultiPressMax, Value::U8(3))),
+        Err(Error::UnknownAttribute {
+            key: key("button"),
+            part: 0,
+            attribute: Attribute::MultiPressMax,
+        })
+    );
+
+    // A multi-press without the release is a combination the Switch cluster forbids.
+    let refused = block_on(harness.bridge.add_device(
+        DeviceSpec {
+            key: key("remote"),
+            name: "Remote".into(),
+            parts: vec![
+                    PartSpec::new(DeviceKind::GenericSwitch)
+                        .with_feature(PartFeature::SwitchMultiPress),
+                ],
+        },
+        InitialValues::new(),
+    ));
+    assert!(
+        matches!(&refused, Err(Error::InvalidSpec { reason, .. }) if reason.contains("SwitchMultiPress, which needs SwitchRelease")),
+        "{refused:?}"
     );
     harness.stop();
 }
