@@ -39,7 +39,7 @@ jobs:
     outputs:
       matrix: ${{ steps.list.outputs.matrix }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install the toolchains
         run: |
@@ -49,7 +49,7 @@ jobs:
 
       - name: Restore cargo-fuzz
         id: cargo-fuzz-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ~/.cargo/bin/cargo-fuzz
           key: cargo-fuzz-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_FUZZ_VERSION }}-${{ env.FUZZ_NIGHTLY }}
@@ -60,7 +60,7 @@ jobs:
 
       - name: Save cargo-fuzz
         if: steps.cargo-fuzz-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ~/.cargo/bin/cargo-fuzz
           key: ${{ steps.cargo-fuzz-cache.outputs.cache-primary-key }}
@@ -110,7 +110,7 @@ jobs:
       FUZZ_DIR: ${{ matrix.dir }}/fuzz
       FUZZ_TARGET: ${{ matrix.target }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Pick the run length
         run: |
@@ -128,7 +128,7 @@ jobs:
 
       - name: Restore cargo-fuzz
         id: cargo-fuzz-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ~/.cargo/bin/cargo-fuzz
           key: cargo-fuzz-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_FUZZ_VERSION }}-${{ env.FUZZ_NIGHTLY }}
@@ -142,7 +142,7 @@ jobs:
       # save are separate steps: a run that crashes still saves what it found before.
       - name: Restore the corpus
         id: corpus-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ env.FUZZ_DIR }}/corpus/${{ env.FUZZ_TARGET }}
           key: fuzz-corpus-${{ matrix.dir }}-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -168,7 +168,7 @@ jobs:
 
       - name: Save the corpus
         if: always() && steps.fuzz.conclusion != 'skipped'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ${{ env.FUZZ_DIR }}/corpus/${{ env.FUZZ_TARGET }}
           key: ${{ steps.corpus-cache.outputs.cache-primary-key }}
@@ -204,7 +204,7 @@ jobs:
       # The failing input is the reproducer; download it and run `cargo fuzz run <target> <file>`.
       - name: Upload the crash artefacts
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fuzz-artifacts-${{ strategy.job-index }}-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.FUZZ_DIR }}/artifacts/${{ env.FUZZ_TARGET }}

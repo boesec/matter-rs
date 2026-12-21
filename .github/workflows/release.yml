@@ -35,7 +35,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Read the workspace version and check the tag
         id: version
@@ -74,7 +74,7 @@ jobs:
       TARGET: ${{ matrix.target }}
       DEB_ARCH: ${{ matrix.deb_arch }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # rustup reads rust-toolchain.toml; the x86_64 musl target is not in it.
       - name: Install toolchain
@@ -83,7 +83,7 @@ jobs:
           rustup target add "$TARGET"
 
       - name: Cache cargo registry and build output
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -93,7 +93,7 @@ jobs:
           key: release-${{ matrix.target }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: release-${{ matrix.target }}-
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install zig
@@ -103,7 +103,7 @@ jobs:
 
       - name: Restore cargo-zigbuild
         id: cargo-zigbuild-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ~/.cargo/bin/cargo-zigbuild
           key: cargo-zigbuild-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_ZIGBUILD_VERSION }}
@@ -114,7 +114,7 @@ jobs:
 
       - name: Save cargo-zigbuild
         if: steps.cargo-zigbuild-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ~/.cargo/bin/cargo-zigbuild
           key: ${{ steps.cargo-zigbuild-cache.outputs.cache-primary-key }}
@@ -150,7 +150,7 @@ jobs:
             packaging/deb/test-install.sh "$deb" debian:stable
           done
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: packages-${{ matrix.target }}
           path: dist/*
@@ -162,7 +162,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: packages-*
           path: dist
@@ -178,7 +178,7 @@ jobs:
           cat SHA256SUMS
           sha256sum --check SHA256SUMS
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: packages
           path: dist/*
@@ -194,7 +194,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: packages
           path: dist

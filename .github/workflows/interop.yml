@@ -38,7 +38,7 @@ jobs:
       # The engine example is built below and started natively by the harness.
       INTEROP_ENGINE_DUT: ${{ github.workspace }}/target/release/examples/onoff_node
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Show the runner's network before any change
         run: |
@@ -101,7 +101,7 @@ jobs:
 
       - name: Restore the cargo registry, git sources and the release build
         id: cargo-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -126,7 +126,7 @@ jobs:
 
       - name: Save the cargo registry, git sources and the release build
         if: always() && steps.cargo-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -135,7 +135,7 @@ jobs:
             target/release
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -221,7 +221,7 @@ jobs:
 
       - name: Upload the collected logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: interop-logs-${{ github.run_id }}-${{ github.run_attempt }}
           path: tests/interop/logs
