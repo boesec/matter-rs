@@ -338,8 +338,13 @@
 //!   whose paths alone do not fit; by the sizes in rs-matter that is the case from roughly a
 //!   dozen concrete attribute paths on (computed, not measured). Wildcard subscriptions are not
 //!   affected.
-//! - **Events are kept in three ring buffers of 256 bytes**, one per priority; older events
-//!   are overwritten.
+//! - **Events are kept in three ring buffers of 1152 bytes**, one per priority; older events
+//!   are overwritten. The size is a compile-time constant of this crate, derived from the
+//!   encoded size of a Switch event: the debug and the info ring together hold the quadruple
+//!   presses of four switches pressed at the same time (48 events), so a client that reads
+//!   events without a subscription still finds the first of them. rs-matter's default is 256
+//!   bytes per ring. At an upgrade of the pin, check that the test of the event size still
+//!   measures 48 bytes.
 //!
 //! At an upgrade of the pin, check whether the first item is fixed upstream (the `end_container`
 //! calls in `report_attributes` and `report_events` of `rs-matter-im` against the `expand` in
@@ -399,6 +404,7 @@ mod channel;
 mod contract_on_rsmatter;
 mod engine;
 mod error;
+mod events;
 mod handler;
 mod network;
 mod node;
