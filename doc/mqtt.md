@@ -464,8 +464,23 @@ topic and no fixed `value`: naming one is a configuration error.
   carries both, the movement is read first.
 - A covering without `position` is never shown as moving: nothing would ever end the movement.
 
-There is no timeout: a covering whose source never reports a position after a command stays
-"moving" until it does.
+**Travel timeout.** A covering whose movement the bridge derives (no `moving` in the mapping)
+ends its movement on its own when the source stays silent: `OperationalStatus` goes back to
+stopped once `travel_timeout` seconds have passed after the last command without a position
+report. The targets stay as commanded, and a position the source reports later is taken as it
+is. A position report that ends the movement cancels the timer; a report that leaves an axis
+moving, or a new command, restarts it. `travel_timeout` is an integer from 1 to 3600 in the
+covering's mapping (in the entry of the part for a composed device) and is 120 when absent;
+anything else is a configuration error at the key, as is naming it for a covering that maps
+`moving`: the source owns the status there, and the bridge never ends it. The Zigbee2MQTT
+import writes none.
+
+```toml
+[devices.blind.mapping]
+source = "hm/blind"
+travel_timeout = 45
+items = { position = { scale = [0, 100], invert = true } }
+```
 
 ### 2.9 Thermostats
 
@@ -853,7 +868,8 @@ tables) is refused and left alone.
   and see that it opens. The comment above the table says which direction the import assumed
   and what to change ([Covers](#covers)). Zigbee2MQTT publishes the position when the device
   reports it, which for many motors is only at the end of a movement; the bridge shows the
-  covering as moving until then ([Window coverings](#28-window-coverings)).
+  covering as moving until then, or until its travel timeout of 120 s has passed
+  ([Window coverings](#28-window-coverings)).
 - **Thermostats.** Zigbee2MQTT takes and publishes temperatures in degrees; the bridge accepts
   a setpoint in hundredths of a degree, so a controller may write a value the device rounds to
   its own step. The device's next state message is what the bridge serves. A thermostat with

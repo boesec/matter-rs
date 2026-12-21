@@ -24,14 +24,18 @@ use crate::error::Error;
 use crate::events::translate_event;
 use crate::ids::{
     boolean_state, bridged_device_basic_information as bdbi, color_control, level_control, on_off,
+    window_covering,
 };
-use crate::model::{Attribute, DeviceEvent, DeviceKey, DeviceSpec, InitialValues, PartIndex};
+use crate::model::{
+    Attribute, DEFAULT_TRAVEL_TIMEOUT, DeviceEvent, DeviceKey, DeviceSpec, InitialValues, PartIndex,
+};
 use crate::numbering::{AGGREGATOR, MAP_KEY, NEXT_KEY, Numbering, Slot};
 use crate::plan::{
     DevicePlan, EndpointPlan, Numbers, PlannedEndpoint, SharedSpecs, canonical, plan_device,
 };
 use crate::semantics::{
-    CommandOutcome, WriteOutcome, check_report, follow_report, translate_command, translate_write,
+    CommandOutcome, WriteOutcome, check_report, derived_movement_runs, end_derived_movement,
+    follow_report, translate_command, translate_write,
 };
 use crate::sync::Lock;
 use crate::timer::Timer;
@@ -118,6 +122,9 @@ struct State {
     /// endpoint writes the numbering first when this is set.
     numbering_unsaved: bool,
     pending: Vec<Pending>,
+    /// The movements of window coverings that the bridge derived and that end when the source
+    /// stays silent, one per endpoint.
+    travel: Vec<Travel>,
     queued: VecDeque<CommandEvent>,
     waker: Option<Waker>,
 }
@@ -154,6 +161,13 @@ struct Pending {
     shared: Arc<PendingShared>,
     deadline: Option<BoxFuture<'static, ()>>,
     timed_out: bool,
+}
+
+/// The timeout of a movement the bridge derived for a window covering.
+struct Travel {
+    endpoint: EndpointId,
+    deadline: BoxFuture<'static, ()>,
+    expired: bool,
 }
 
 struct PendingShared {
@@ -272,6 +286,7 @@ impl Bridge {
                     numbering,
                     numbering_unsaved: false,
                     pending: Vec::new(),
+                    travel: Vec::new(),
                     queued: VecDeque::new(),
                     waker: None,
                 }),
@@ -538,6 +553,9 @@ impl Bridge {
                     .respond(correlation, Response::status(Status::Failure))
                     .await;
             }
+            for endpoint in self.inner.expired_travel() {
+                self.inner.end_movement(endpoint).await;
+            }
             let Some(event) = self.wait_engine().await? else {
                 continue;
             };
@@ -599,6 +617,12 @@ impl Bridge {
                     if pending.timed_out || pending.shared.dropped.load(Ordering::Acquire) {
                         own_work = true;
                     }
+                }
+                for travel in &mut state.travel {
+                    if !travel.expired && travel.deadline.as_mut().poll(cx).is_ready() {
+                        travel.expired = true;
+                    }
+                    own_work |= travel.expired;
                 }
                 own_work
             });
@@ -734,6 +758,63 @@ impl Inner {
         })
     }
 
+    /// Starts the timeout of the movement a covering has right now, or ends the timeout when it
+    /// does not move: a command restarts it, a position report that leaves the covering moving
+    /// restarts it, one that stops it cancels it. Nothing for coverings whose adapter reports
+    /// the movement, and without a timer the movement never times out.
+    fn track_travel(&self, endpoint: EndpointId) {
+        self.state.with(|state| {
+            state.travel.retain(|travel| travel.endpoint != endpoint);
+            let Some((_, device, planned)) = state.device_of(endpoint) else {
+                return;
+            };
+            if !derived_movement_runs(planned) {
+                return;
+            }
+            let timeout = planned
+                .plan
+                .part
+                .and_then(|part| device.spec.parts.get(usize::from(part)))
+                .and_then(|part| part.travel_timeout)
+                .unwrap_or(DEFAULT_TRAVEL_TIMEOUT);
+            if let Some(timer) = &self.timer {
+                let deadline = timer.sleep(timeout);
+                state.travel.push(Travel {
+                    endpoint,
+                    deadline,
+                    expired: false,
+                });
+            }
+        });
+    }
+
+    /// The endpoints whose movement timed out, removed from the list.
+    fn expired_travel(&self) -> Vec<EndpointId> {
+        self.state.with(|state| {
+            let mut expired = Vec::new();
+            state.travel.retain(|travel| {
+                if travel.expired {
+                    expired.push(travel.endpoint);
+                }
+                !travel.expired
+            });
+            expired
+        })
+    }
+
+    /// Ends the movement of a covering whose source stayed silent. The targets stay.
+    async fn end_movement(&self, endpoint: EndpointId) {
+        let change = self.state.with(|state| {
+            let (_, _, planned) = state.device_of(endpoint)?;
+            end_derived_movement(planned)
+        });
+        if let Some(change) = change {
+            let _ = self
+                .apply(endpoint, alloc::vec![change], Status::Success)
+                .await;
+        }
+    }
+
     fn register_pending(self: &Arc<Self>, correlation: Correlation) -> ResponseHandle {
         let shared = Arc::new(PendingShared {
             answered: AtomicBool::new(false),
@@ -791,6 +872,9 @@ impl Inner {
                     .node
                     .respond(correlation, Response::status(status))
                     .await;
+                if status.is_success() && cluster == window_covering::CLUSTER {
+                    self.track_travel(endpoint);
+                }
                 if status.is_success() {
                     self.queue(key, part, translation.commands)
                 } else {
@@ -1339,6 +1423,9 @@ impl DeviceHandle {
                     state.store_value(value.endpoint, value.cluster, value.attribute, value.value);
                 }
             });
+        }
+        if matches!(attribute, Attribute::LiftPosition | Attribute::TiltPosition) {
+            self.inner.track_travel(endpoint);
         }
         if state_change {
             self.inner

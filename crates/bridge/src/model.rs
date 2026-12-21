@@ -282,7 +282,15 @@ pub struct PartSpec {
     /// [`Attribute::Raw`]. Every listed attribute needs an initial value; the clusters of the kind,
     /// the Descriptor and the Bridged Device Basic Information clusters cannot be listed here.
     pub extra_clusters: Vec<ClusterDescription>,
+    /// How long a window covering whose movement the bridge derives may move without a position
+    /// report before the bridge ends the movement; `None` is [`DEFAULT_TRAVEL_TIMEOUT`].
+    /// Meaningless for other parts and for coverings with [`PartFeature::MovementReports`],
+    /// whose adapter says itself when they stop.
+    pub travel_timeout: Option<core::time::Duration>,
 }
+
+/// The time a covering whose movement the bridge derives may move without a position report.
+pub const DEFAULT_TRAVEL_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(120);
 
 impl PartSpec {
     /// A part of the given kind without label, tags or extra clusters.
@@ -294,7 +302,15 @@ impl PartSpec {
             label: None,
             tags: Vec::new(),
             extra_clusters: Vec::new(),
+            travel_timeout: None,
         }
+    }
+
+    /// Sets how long a derived movement may last without a position report.
+    #[must_use]
+    pub fn with_travel_timeout(mut self, timeout: core::time::Duration) -> Self {
+        self.travel_timeout = Some(timeout);
+        self
     }
 
     /// Adds a feature.

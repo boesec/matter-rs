@@ -312,3 +312,38 @@ async fn a_source_that_reports_its_movement_owns_the_status() {
     assert_eq!(read(&harness, OPERATIONAL_STATUS), Some(Value::U8(CLOSING)));
     harness.shutdown().await;
 }
+
+/// The covering of `PERCENT_MAPPING` with a travel timeout of one second, the least there is.
+const TIMEOUT_MAPPING: &str = "
+source = \"hm/blind\"
+travel_timeout = 1
+[items]
+position = { scale = [0, 100], invert = true }
+";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_covering_the_source_never_reports_stops_after_its_travel_timeout() {
+    let (source, mut watcher, harness) = start("hm", TIMEOUT_MAPPING, "hm/set/#").await;
+    source
+        .publish("hm/status/blind/position", "100", false)
+        .await;
+    wait(&harness, CURRENT_LIFT, Value::U16(0)).await;
+
+    assert_eq!(
+        invoke(&harness, GO_TO_LIFT_PERCENTAGE, go_to(5000)).await,
+        Status::Success
+    );
+    assert_eq!(watcher.expect("hm/set/blind/position").await.text(), "50");
+    assert_eq!(read(&harness, OPERATIONAL_STATUS), Some(Value::U8(CLOSING)));
+    // The source says nothing more: the movement ends on its own, the target stays.
+    wait(&harness, OPERATIONAL_STATUS, Value::U8(0)).await;
+    assert_eq!(read(&harness, TARGET_LIFT), Some(Value::U16(5000)));
+    assert_eq!(read(&harness, CURRENT_LIFT), Some(Value::U16(0)));
+
+    // A late report is taken as it is.
+    source
+        .publish("hm/status/blind/position", "50", false)
+        .await;
+    wait(&harness, CURRENT_LIFT, Value::U16(5000)).await;
+    assert_eq!(read(&harness, OPERATIONAL_STATUS), Some(Value::U8(0)));
+}

@@ -17,6 +17,7 @@
 //! `position` it only opens, closes and stops (see [`crate::attributes`]).
 
 use core::fmt;
+use core::time::Duration;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -77,6 +78,12 @@ pub struct Mapping {
     /// switch part in `parts`.
     #[serde(default)]
     pub events: Option<EventsMapping>,
+    /// For a `window-covering` part without a `moving` item: how many seconds, from 1 to 3600,
+    /// the covering may move after a command without a position report before it is shown as
+    /// stopped. 120 when absent. The commanded target stays.
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 3600))]
+    pub travel_timeout: Option<u32>,
     /// For a composed device: one entry per part, in the order of the device's `parts`. The
     /// default item of attribute `x` of part `i` is `<i>/<x>`, or `<prefix>/<x>`.
     #[serde(default)]
@@ -159,6 +166,12 @@ pub struct PartMapping {
     /// For a `generic-switch` part: its events table, as the `events` of a single device.
     #[serde(default)]
     pub events: Option<EventsMapping>,
+    /// For a `window-covering` part without a `moving` item: how many seconds, from 1 to 3600,
+    /// the covering may move after a command without a position report before it is shown as
+    /// stopped. 120 when absent. The commanded target stays.
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 3600))]
+    pub travel_timeout: Option<u32>,
 }
 
 /// How one attribute deviates from the convention: another item name or topic, a fixed value,
@@ -449,7 +462,15 @@ pub fn resolve(definition: &DeviceDefinition) -> Result<ResolvedDevice, Vec<Mapp
         ));
     }
 
+    if composed && mapping.travel_timeout.is_some() {
+        errors.push(MappingError::new(
+            &["travel_timeout"],
+            "a composed device names the travel timeout of each covering part in `parts`",
+        ));
+    }
+
     let mut items = Vec::new();
+    let mut travel_timeouts: Vec<Option<Duration>> = Vec::with_capacity(definition.parts.len());
     let mut part_features: Vec<Vec<PartFeature>> = Vec::with_capacity(definition.parts.len());
     let mut switches = Vec::new();
     let mut rename_topic = None;
@@ -521,6 +542,22 @@ pub fn resolve(definition: &DeviceDefinition) -> Result<ResolvedDevice, Vec<Mapp
             }),
             (false, None) => {}
         }
+        let travel_timeout = if composed {
+            mapping
+                .parts
+                .get(index)
+                .and_then(|part| part.travel_timeout)
+        } else {
+            mapping.travel_timeout
+        };
+        travel_timeouts.push(resolve_travel_timeout(
+            travel_timeout,
+            part,
+            index,
+            &path_prefix,
+            overrides,
+            &mut errors,
+        ));
         let path_prefix = {
             let mut path = path_prefix;
             path.push(String::from("items"));
@@ -751,9 +788,11 @@ pub fn resolve(definition: &DeviceDefinition) -> Result<ResolvedDevice, Vec<Mapp
             .parts
             .iter()
             .zip(part_features)
-            .map(|(part, features)| {
+            .zip(travel_timeouts)
+            .map(|((part, features), travel_timeout)| {
                 let mut spec = PartSpec::new(part.kind);
                 spec.features = features;
+                spec.travel_timeout = travel_timeout;
                 match &part.label {
                     Some(label) => spec.with_label(label.clone()),
                     None => spec,
@@ -775,6 +814,45 @@ pub fn resolve(definition: &DeviceDefinition) -> Result<ResolvedDevice, Vec<Mapp
         items,
         switches,
     })
+}
+
+/// The longest `travel_timeout` a mapping may name, in seconds.
+const MAX_TRAVEL_TIMEOUT: u32 = 3600;
+
+/// The travel timeout of a part: what the mapping names, checked. Only a window covering whose
+/// movement the bridge derives (no `moving` item) has one.
+fn resolve_travel_timeout(
+    seconds: Option<u32>,
+    part: &PartDefinition,
+    index: usize,
+    path_prefix: &[String],
+    overrides: &BTreeMap<String, ItemMapping>,
+    errors: &mut Vec<MappingError>,
+) -> Option<Duration> {
+    let seconds = seconds?;
+    let mut path = path_prefix.to_vec();
+    path.push(String::from("travel_timeout"));
+    let message = if part.kind != DeviceKind::WindowCovering {
+        Some(format!(
+            "part {index} is of kind `{}`; only a `window-covering` has a `travel_timeout`",
+            part.kind.name()
+        ))
+    } else if overrides.contains_key("moving") {
+        Some(String::from(
+            "the covering maps `moving`, so the source says when it stops; a `travel_timeout`              would never apply",
+        ))
+    } else if !(1..=MAX_TRAVEL_TIMEOUT).contains(&seconds) {
+        Some(format!(
+            "the travel timeout is {seconds} s; it must be from 1 to {MAX_TRAVEL_TIMEOUT} seconds"
+        ))
+    } else {
+        None
+    };
+    if let Some(message) = message {
+        errors.push(MappingError { path, message });
+        return None;
+    }
+    Some(Duration::from_secs(u64::from(seconds)))
 }
 
 /// What a part of this kind can do, from the items its mapping lists: the feature of every
@@ -1310,6 +1388,94 @@ value = 500
         // The direction of a position is reversed with its scale.
         assert_eq!(errors[0].path[..2], ["items", "position"]);
         assert!(errors[0].message.contains("`invert`"));
+    }
+
+    fn covering_timeout(extra: &str) -> Result<Option<core::time::Duration>, Vec<MappingError>> {
+        resolve(&definition(
+            DeviceKind::WindowCovering,
+            &format!("source = \"hm/blind\"\n{extra}"),
+        ))
+        .map(|resolved| resolved.spec.parts[0].travel_timeout)
+    }
+
+    #[test]
+    fn a_covering_names_its_travel_timeout_in_seconds() {
+        use core::time::Duration;
+        // Absent: the bridge's default applies, the mapping invents no value.
+        assert_eq!(covering_timeout(""), Ok(None));
+        assert_eq!(
+            covering_timeout("travel_timeout = 45"),
+            Ok(Some(Duration::from_secs(45)))
+        );
+        assert_eq!(
+            covering_timeout("travel_timeout = 1"),
+            Ok(Some(Duration::from_secs(1)))
+        );
+        assert_eq!(
+            covering_timeout("travel_timeout = 3600"),
+            Ok(Some(Duration::from_secs(3600)))
+        );
+        // Outside 1 ... 3600 is an error at the key.
+        for bad in ["0", "3601", "100000"] {
+            let errors = covering_timeout(&format!("travel_timeout = {bad}")).unwrap_err();
+            assert_eq!(errors[0].path, ["travel_timeout"], "{errors:?}");
+            assert!(errors[0].message.contains("from 1 to 3600"));
+        }
+        // Not an integer, or negative: refused when the table is read.
+        for bad in ["1.5", "\"60\"", "-5", "true"] {
+            let text = format!("source = \"hm/blind\"\ntravel_timeout = {bad}");
+            let error = toml::from_str::<Mapping>(&text).unwrap_err().to_string();
+            assert!(error.contains("travel_timeout"), "{bad}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_travel_timeout_needs_a_covering_whose_movement_is_derived() {
+        // The source owns the status of a covering that maps `moving`.
+        let errors = covering_timeout(
+            "travel_timeout = 30\n[items]\nmoving = { map = { UP = \"opening\" } }",
+        )
+        .unwrap_err();
+        assert_eq!(errors[0].path, ["travel_timeout"]);
+        assert!(errors[0].message.contains("`moving`"));
+        // Nothing else has a movement.
+        let errors = resolve(&definition(
+            DeviceKind::OnOffLight,
+            "source = \"hm/lamp\"\ntravel_timeout = 30",
+        ))
+        .unwrap_err();
+        assert_eq!(errors[0].path, ["travel_timeout"]);
+        assert!(errors[0].message.contains("window-covering"));
+    }
+
+    #[test]
+    fn the_covering_parts_of_a_composed_device_have_their_own_travel_timeout() {
+        use core::time::Duration;
+        let covering = |label: &str| PartDefinition {
+            kind: DeviceKind::WindowCovering,
+            label: Some(String::from(label)),
+        };
+        let composed = |mapping: &str| {
+            resolve(&DeviceDefinition {
+                key: DeviceKey::new("blinds").unwrap(),
+                name: String::from("Blinds"),
+                parts: vec![covering("Left"), covering("Right")],
+                mapping: parsed(mapping),
+            })
+        };
+        let resolved =
+            composed("source = \"hm/blinds\"\n[[parts]]\ntravel_timeout = 30\n[[parts]]")
+                .expect("resolves");
+        assert_eq!(
+            resolved.spec.parts[0].travel_timeout,
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(resolved.spec.parts[1].travel_timeout, None);
+        let errors = composed("source = \"hm/blinds\"\n[[parts]]\ntravel_timeout = 0\n[[parts]]")
+            .unwrap_err();
+        assert_eq!(errors[0].path, ["parts", "0", "travel_timeout"]);
+        let errors = composed("source = \"hm/blinds\"\ntravel_timeout = 30").unwrap_err();
+        assert_eq!(errors[0].path, ["travel_timeout"]);
     }
 
     #[test]

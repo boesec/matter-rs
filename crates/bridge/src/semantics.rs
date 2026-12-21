@@ -329,6 +329,29 @@ pub(crate) fn follow_report(
     changes
 }
 
+/// Whether the bridge derives the movement of this covering, and it moves right now: the
+/// `OperationalStatus` is not stopped and no adapter reports it. Only then does a movement
+/// have a timeout, because only then does nobody else say when it ends.
+pub(crate) fn derived_movement_runs(endpoint: &PlannedEndpoint) -> bool {
+    !endpoint.features.has(PartFeature::MovementReports)
+        && Values(endpoint)
+            .u8(Attribute::CoveringOperationalStatus)
+            .is_some_and(|status| status != wc::STOPPED)
+}
+
+/// The change that ends a movement the bridge derived and the source never ended: the status
+/// goes back to stopped, the targets stay as commanded. Nothing when the movement is over
+/// already or the adapter reports it.
+pub(crate) fn end_derived_movement(
+    endpoint: &PlannedEndpoint,
+) -> Option<(ClusterId, AttributeId, Value)> {
+    if !derived_movement_runs(endpoint) {
+        return None;
+    }
+    let (cluster, id) = Attribute::CoveringOperationalStatus.path();
+    Some((cluster, id, Value::U8(wc::STOPPED)))
+}
+
 /// Read access to an endpoint's values.
 struct Values<'a>(&'a PlannedEndpoint);
 

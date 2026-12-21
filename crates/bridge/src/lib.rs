@@ -191,8 +191,9 @@ pub use command::{BridgeEvent, CommandEvent, DeviceCommand, SystemMode};
 pub use error::Error;
 pub use kinds::DeviceKind;
 pub use model::{
-    Attribute, DeviceEvent, DeviceKey, DeviceSpec, InitialValues, MAX_DEVICE_KEY_LENGTH, MAX_PARTS,
-    PartFeature, PartIndex, PartSpec, SemanticTag, endpoint_count,
+    Attribute, DEFAULT_TRAVEL_TIMEOUT, DeviceEvent, DeviceKey, DeviceSpec, InitialValues,
+    MAX_DEVICE_KEY_LENGTH, MAX_PARTS, PartFeature, PartIndex, PartSpec, SemanticTag,
+    endpoint_count,
 };
 pub use plan::{EndpointPlan, unique_id};
 #[cfg(feature = "std")]

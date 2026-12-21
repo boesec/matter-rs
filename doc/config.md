@@ -174,6 +174,7 @@ Where the device lives on the broker: its `source`, the two leading topic levels
 | `online` | string, not empty | – | The item that reports whether the device itself is reachable (`<adapter>/status/<device>/<online>`, a boolean); the device is unreachable while it is false. Not read when absent. |
 | `items` | a table | – | Deviations per attribute, by the attribute's name (`on-off`, `level`, `temperature`, ..., and `name` for the device label). For a composed device only `name` may appear here; its parts map their attributes in `parts`. A `window-covering` has `position`, `tilt` and `moving` only when they are named here (an empty table `{}` takes the convention's topics), and can do what is named. A `thermostat` heats with `heating-setpoint` and cools with `cooling-setpoint`, each with its `-min` and `-max` limits, and has an auto mode with `dead-band` and the word `auto` among those of `system-mode`. |
 | `events` | a table with `map` | – | For a single `generic-switch` device: where the source publishes the button's action value and which values are which presses. A composed device names the table of each switch part in `parts`. |
+| `travel_timeout` | integer, 1 to 3600 | – | For a `window-covering` part without a `moving` item: how many seconds, from 1 to 3600, the covering may move after a command without a position report before it is shown as stopped. 120 when absent. The commanded target stays. |
 | `parts` | array | – | For a composed device: one entry per part, in the order of the device's `parts`. The default item of attribute `x` of part `i` is `<i>/<x>`, or `<prefix>/<x>`. |
 
 #### `mapping.source_availability`
@@ -232,6 +233,7 @@ The mapping of one part of a composed device.
 | `prefix` | string, not empty | – | The item level of this part's attributes; the part's index when absent. |
 | `items` | a table | – | Deviations per attribute of this part, as in the device's `items`. |
 | `events` | a table with `map` | – | For a `generic-switch` part: its events table, as the `events` of a single device. |
+| `travel_timeout` | integer, 1 to 3600 | – | For a `window-covering` part without a `moving` item: how many seconds, from 1 to 3600, the covering may move after a command without a position report before it is shown as stopped. 120 when absent. The commanded target stays. |
 
 ### The devices file
 

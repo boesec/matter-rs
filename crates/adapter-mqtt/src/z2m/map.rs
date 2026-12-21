@@ -326,6 +326,7 @@ pub fn map_device(device: &Device, options: &ImportOptions<'_>) -> Mapped {
                 prefix: None,
                 items: draft.items,
                 events: draft.events,
+                travel_timeout: None,
             });
         } else {
             items = draft.items;
@@ -341,6 +342,7 @@ pub fn map_device(device: &Device, options: &ImportOptions<'_>) -> Mapped {
                 .then(|| availability(availability_topic(options.base_topic, &friendly_name))),
             items,
             events,
+            travel_timeout: None,
             parts: part_mappings,
         },
         id,
