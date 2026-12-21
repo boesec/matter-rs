@@ -33,6 +33,7 @@ use rs_matter::dm::endpoints::{EthSysHandlerBuilder, ROOT_ENDPOINT_ID};
 use rs_matter::dm::networks::SysNetifs;
 use rs_matter::dm::{AttrChangeNotifier, DataModel, EVENT_DATA_TAG, EventEmitter, HandlerContext};
 use rs_matter::im::encoding::EventPriority;
+use rs_matter::im::subscriptions::DEFAULT_MAX_SUBSCRIPTIONS;
 use rs_matter::im::{InteractionModel, InteractionModelState};
 use rs_matter::pairing::DevCommData;
 use rs_matter::persist::KvBlobStoreAccess;
@@ -50,6 +51,7 @@ use crate::attestation::NodeAttestation;
 use crate::changes::{ChangeWatch, Snapshot};
 use crate::channel::{Reply, Request, Shared};
 use crate::error::facade_error;
+use crate::events::EVENT_BUFFER_SIZE;
 use crate::handler::{DynamicHandler, TableMetadata};
 use crate::network;
 use crate::pairing;
@@ -110,7 +112,7 @@ pub(crate) fn run_thread(
 }
 
 /// Runs a future to completion on this thread, parking it between polls.
-fn block_on<F: Future>(future: F) -> F::Output {
+pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
     struct ThreadWaker(Thread);
 
     impl Wake for ThreadWaker {
@@ -195,7 +197,8 @@ fn run_node(
 
     let crypto = default_crypto(rand::rng(), attestation.private_key());
     let buffers: MatterBuffers = MatterBuffers::new();
-    let im_state: InteractionModelState = InteractionModelState::new();
+    let im_state: InteractionModelState<DEFAULT_MAX_SUBSCRIPTIONS, EVENT_BUFFER_SIZE> =
+        InteractionModelState::new();
 
     let table = Rc::new(RefCell::new(Table::new(aggregator, endpoint_capacity)));
     let handler = DynamicHandler::new(Rc::clone(&table), Arc::clone(shared), response_timeout);
@@ -600,7 +603,7 @@ fn notify_values(notifier: &dyn AttrChangeNotifier, values: &[AttributeValue]) {
     }
 }
 
-fn emit<E: EventEmitter>(
+pub(crate) fn emit<E: EventEmitter>(
     emitter: &E,
     endpoint: EndpointId,
     cluster: matter_rs_engine::ClusterId,
