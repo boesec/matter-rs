@@ -163,6 +163,12 @@ impl DeviceSpec {
 /// ([`Heating`](Self::Heating), [`Cooling`](Self::Cooling)). The part also names the system
 /// modes a controller may switch to, because devices differ in them: many radiator valves
 /// cannot be switched off, and a mode the device does not have must be refused, not passed on.
+///
+/// A generic switch is a momentary switch that reports at least the start of a press
+/// (`InitialPress`). What else its button reports is a feature of the part
+/// ([`SwitchRelease`](Self::SwitchRelease), [`SwitchLongPress`](Self::SwitchLongPress),
+/// [`SwitchMultiPress`](Self::SwitchMultiPress)), so that a controller never offers an
+/// automation for a gesture the button cannot make.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum PartFeature {
@@ -205,11 +211,23 @@ pub enum PartFeature {
     /// A thermostat that a controller may switch to cooling only (system mode `Cool`). Needs
     /// [`Cooling`](Self::Cooling).
     SystemModeCool,
+    /// A generic switch that reports when it is released: the Switch feature
+    /// `MomentarySwitchRelease` with the `ShortRelease` event.
+    SwitchRelease,
+    /// A generic switch that reports a long press: the Switch feature
+    /// `MomentarySwitchLongPress` with the `LongPress` and `LongRelease` events. Needs
+    /// [`SwitchRelease`](Self::SwitchRelease), as the Switch cluster prescribes.
+    SwitchLongPress,
+    /// A generic switch that counts presses in a row: the Switch feature
+    /// `MomentarySwitchMultiPress` with [`Attribute::MultiPressMax`] and the
+    /// `MultiPressOngoing` and `MultiPressComplete` events. Needs
+    /// [`SwitchRelease`](Self::SwitchRelease), as the Switch cluster prescribes.
+    SwitchMultiPress,
 }
 
 impl PartFeature {
     /// Every feature.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 13] = [
         Self::LiftPosition,
         Self::TiltPosition,
         Self::MovementReports,
@@ -220,6 +238,9 @@ impl PartFeature {
         Self::SystemModeOff,
         Self::SystemModeHeat,
         Self::SystemModeCool,
+        Self::SwitchRelease,
+        Self::SwitchLongPress,
+        Self::SwitchMultiPress,
     ];
 
     const fn bit(self) -> u16 {
@@ -234,6 +255,9 @@ impl PartFeature {
             Self::SystemModeOff => 1 << 7,
             Self::SystemModeHeat => 1 << 8,
             Self::SystemModeCool => 1 << 9,
+            Self::SwitchRelease => 1 << 10,
+            Self::SwitchLongPress => 1 << 11,
+            Self::SwitchMultiPress => 1 << 12,
         }
     }
 }

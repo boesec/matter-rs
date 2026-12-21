@@ -588,7 +588,11 @@ pub fn resolve(definition: &DeviceDefinition) -> Result<ResolvedDevice, Vec<Mapp
         }
         // What the mapping names for the part is what the part can do, and with that what the
         // bridge requires of it.
-        let features = features_of(part.kind, overrides);
+        let mut features = features_of(part.kind, overrides);
+        // A button's features follow from its events table.
+        if let Some(switch) = switches.last().filter(|switch| switch.part == part_index) {
+            features.extend(switch.features());
+        }
         if part.kind == DeviceKind::Thermostat {
             for (keys, message) in thermostat_problems(overrides, &features) {
                 let mut path = path_prefix.clone();
@@ -1942,6 +1946,15 @@ map = { single = \"press\", double = \"multi-press-2\", triple = \"multi-press-3
         assert_eq!(&*switch.topic, "zigbee2mqtt/Button");
         assert_eq!(switch.path.as_deref(), Some("/action"));
         assert_eq!(switch.multi_press_max(), 3);
+        // Every gesture of the table is a feature of the part.
+        assert_eq!(
+            resolved.spec.parts[0].features,
+            [
+                PartFeature::SwitchRelease,
+                PartFeature::SwitchLongPress,
+                PartFeature::SwitchMultiPress
+            ]
+        );
         // Each event kind, from the table.
         for (action, event) in [
             ("single", SwitchEvent::Press),
@@ -1973,6 +1986,11 @@ map = { single = \"press\", double = \"multi-press-2\", triple = \"multi-press-3
         assert_eq!(switch.path, None);
         assert_eq!(switch.multi_press_max(), 2);
         assert_eq!(switch.event("1"), Some(SwitchEvent::Press));
+        // A press only: the release, and no long press or multi-press.
+        assert_eq!(
+            resolved.spec.parts[0].features,
+            [PartFeature::SwitchRelease]
+        );
 
         let resolved = resolve(&definition(
             DeviceKind::GenericSwitch,
@@ -2027,6 +2045,21 @@ events = { map = { \"2_single\" = \"press\", \"2_double\" = \"multi-press-2\" } 
         );
         assert_eq!(resolved.switches[0].event("2_single"), None);
         assert_eq!(resolved.spec.parts[2].label.as_deref(), Some("2"));
+        // Each button has the features of its own table; the thermometer has none.
+        let features: Vec<&[PartFeature]> = resolved
+            .spec
+            .parts
+            .iter()
+            .map(|part| part.features.as_slice())
+            .collect();
+        assert_eq!(
+            features,
+            [
+                &[PartFeature::SwitchRelease][..],
+                &[],
+                &[PartFeature::SwitchRelease, PartFeature::SwitchMultiPress],
+            ]
+        );
 
         // The device's own `events` is for a single switch.
         let wrong = DeviceDefinition {

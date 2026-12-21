@@ -341,18 +341,31 @@ event. The events are:
 
 | Event | Meaning | Switch cluster events reported, in this order |
 |---|---|---|
-| `press` | one short press | `InitialPress`, `ShortRelease`, `MultiPressComplete` with a count of 1 |
+| `press` | one short press | `InitialPress`, `ShortRelease`; with multi-press (below) also `MultiPressComplete` with a count of 1 |
 | `multi-press-<n>`, n from 2 to 255 | n short presses in a row (`multi-press-2` is a double press) | `InitialPress`, `ShortRelease`; then `InitialPress`, `MultiPressOngoing` (k), `ShortRelease` for every further press k = 2 … n; `MultiPressComplete` with a count of n |
 | `long-press` | the button is held | `InitialPress`, `LongPress` |
 | `long-release` | the button is released after it was held | `LongRelease` |
 
 Every button is a momentary switch with two positions: the events carry position `1`,
 `CurrentPosition` is `1` while the button is held and `0` otherwise, and `NumberOfPositions` is
-`2`. The Switch cluster of the part states the features momentary switch, release, long press
-and multi-press, whatever the table lists; that is why a single press ends with
-`MultiPressComplete` (1), as the cluster prescribes for a switch that counts presses.
-`MultiPressMax` is the largest `multi-press-<n>` of the table, and at least 2. The source says
-what happened only afterwards, so the events of one action follow each other at once.
+`2`. The source says what happened only afterwards, so the events of one action follow each
+other at once.
+
+**The features of the Switch cluster follow the table**, part by part, so that a controller
+offers only the gestures the button has:
+
+| Feature of the Switch cluster | Stated when the table names | Adds |
+|---|---|---|
+| `MomentarySwitch` | always | `InitialPress` |
+| `MomentarySwitchRelease` | always: `press`, `multi-press-<n>` and `long-release` need it, and the cluster allows a long press only with it | `ShortRelease` |
+| `MomentarySwitchLongPress` | a `long-press` | `LongPress`, `LongRelease` |
+| `MomentarySwitchMultiPress` | a `multi-press-<n>` | the attribute `MultiPressMax`, `MultiPressOngoing`, `MultiPressComplete` |
+
+A button with only `press` therefore has the feature map `0x06`, one with every event `0x1E`.
+With multi-press, a single press ends with `MultiPressComplete` (1), as the cluster prescribes
+for a switch that counts presses; without it a press is `InitialPress` and `ShortRelease`.
+`MultiPressMax` is the largest `multi-press-<n>` of the table, and at least 2; a part without
+multi-press does not serve it.
 
 What is an event and what is not:
 
@@ -703,6 +716,10 @@ makes **one `generic-switch` part per button** from the values the expose lists,
 | `double`, `triple`, `quadruple` | `multi-press-2`, `multi-press-3`, `multi-press-4` |
 | `hold`, `long` | `long-press` |
 | `release`, `long_release`, `hold_release` | `long-release` |
+
+Each part states the Switch features of its own gestures (see the table of features in
+[Buttons](#27-buttons-actions-become-switch-events)): a command reports a single press only,
+and a button without `double` does not count presses.
 
 The parts are in the order in which the values name their buttons. The comment above the
 table and the report list the grouping, for example
