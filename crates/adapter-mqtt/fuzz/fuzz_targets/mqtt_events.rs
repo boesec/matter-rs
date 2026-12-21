@@ -21,7 +21,7 @@ use matter_rs_adapter_mqtt::z2m::{
     AvailabilitySetting, ImportOptions, Mapped, map_device, parse_device_list,
 };
 use matter_rs_adapter_mqtt::Mapping;
-use matter_rs_bridge::{DeviceEvent, DeviceKey, DeviceKind};
+use matter_rs_bridge::{DeviceEvent, DeviceKey, DeviceKind, PartFeature};
 
 const OPTIONS: ImportOptions<'static> = ImportOptions {
     base_topic: "zigbee2mqtt",
@@ -61,11 +61,20 @@ fn fixed() -> Vec<Switch> {
     ]
 }
 
-/// Checks that `events` continue a valid sequence of a momentary switch with release, long
-/// press and multi-press: a press is released before the next one, a long press only follows
-/// a first press, a long release only a long press, and a multi-press counts up to the total
-/// it completes with.
-fn check_sequence(events: &[DeviceEvent], held_before: bool, held_after: bool) {
+/// Checks that `events` continue a valid sequence of a momentary switch with release and the
+/// table's features: a press is released before the next one, a long press only follows a
+/// first press, a long release only a long press, and a multi-press counts up to the total it
+/// completes with. Without multi-press a release ends the press, and no event of a feature
+/// the switch does not have is reported.
+fn check_sequence(
+    events: &[DeviceEvent],
+    features: &[PartFeature],
+    held_before: bool,
+    held_after: bool,
+) {
+    let long = features.contains(&PartFeature::SwitchLongPress);
+    let multi = features.contains(&PartFeature::SwitchMultiPress);
+    assert!(features.contains(&PartFeature::SwitchRelease));
     let mut pressed = false;
     let mut held = held_before;
     let mut counted = 0_u32;
@@ -76,23 +85,29 @@ fn check_sequence(events: &[DeviceEvent], held_before: bool, held_after: bool) {
                 pressed = true;
             }
             DeviceEvent::LongPress { position: 1 } => {
+                assert!(long, "a long press without the feature");
                 assert!(pressed && counted == 0, "a long press without its press");
                 pressed = false;
                 held = true;
             }
             DeviceEvent::LongRelease { previous_position: 1 } => {
+                assert!(long, "a long release without the feature");
                 assert!(held, "a long release without a long press");
                 held = false;
             }
             DeviceEvent::ShortRelease { previous_position: 1 } => {
                 assert!(pressed, "a release without a press");
                 pressed = false;
-                counted += 1;
+                if multi {
+                    counted += 1;
+                }
             }
             DeviceEvent::MultiPressOngoing { position: 1, count } => {
+                assert!(multi, "a multi-press without the feature");
                 assert!(pressed && u32::from(*count) == counted + 1 && counted >= 1);
             }
             DeviceEvent::MultiPressComplete { previous_position: 1, count } => {
+                assert!(multi, "a multi-press without the feature");
                 assert!(!pressed && u32::from(*count) == counted && counted >= 1);
                 counted = 0;
             }
@@ -107,6 +122,8 @@ fn check_sequence(events: &[DeviceEvent], held_before: bool, held_after: bool) {
 fn read(switch: &Switch, payload: &[u8]) {
     let _ = switch.problems();
     let _ = switch.multi_press_max();
+    let features = switch.features();
+    assert_eq!(DeviceKind::GenericSwitch.check_features(&features), Ok(()));
     let Some(action) = switch.action(payload) else {
         return;
     };
@@ -117,8 +134,8 @@ fn read(switch: &Switch, payload: &[u8]) {
     };
     for before in [false, true] {
         let mut held = before;
-        let events = sequence(event, &mut held);
-        check_sequence(&events, before, held);
+        let events = sequence(event, switch.counts_presses(), &mut held);
+        check_sequence(&events, &features, before, held);
     }
 }
 
@@ -183,6 +200,8 @@ fuzz_target!(|data: &[u8]| {
             if let Ok(resolved) = resolve(&definition(mapping.clone(), kinds)) {
                 for switch in &resolved.switches {
                     assert!(switch.problems().is_empty());
+                    let part = &resolved.spec.parts[usize::from(switch.part)];
+                    assert_eq!(part.features, switch.features());
                     assert!(switch.multi_press_max() >= 2);
                     read(switch, data);
                 }

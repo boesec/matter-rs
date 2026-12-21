@@ -63,6 +63,21 @@ fn emitted(endpoint: u16, (event, position, count): Seen) -> EmittedEvent {
     }
 }
 
+/// The Switch cluster of an endpoint: its feature map and the events it lists.
+fn switch_cluster(harness: &Harness, endpoint: u16) -> (u32, Vec<u32>) {
+    harness
+        .fake
+        .endpoints()
+        .into_iter()
+        .find(|description| description.id == EndpointId::new(endpoint))
+        .and_then(|description| {
+            description
+                .cluster(SWITCH)
+                .map(|c| (c.feature_map, c.events.iter().map(|e| e.raw()).collect()))
+        })
+        .expect("the endpoint has the Switch cluster")
+}
+
 /// The Switch cluster events the engine has seen for an endpoint, in order.
 fn switch_events(harness: &Harness, endpoint: u16) -> Vec<EmittedEvent> {
     harness
@@ -129,6 +144,21 @@ async fn every_event_kind_becomes_its_switch_cluster_sequence() {
             .fake
             .read(EndpointId::new(BUTTON), SWITCH, attribute)
     };
+    // Every gesture of the table: momentary with release, long press and multi-press.
+    assert_eq!(
+        switch_cluster(&harness, BUTTON),
+        (
+            0x1E,
+            vec![
+                INITIAL_PRESS,
+                LONG_PRESS,
+                SHORT_RELEASE,
+                LONG_RELEASE,
+                MULTI_PRESS_ONGOING,
+                MULTI_PRESS_COMPLETE
+            ]
+        )
+    );
     // The largest press count of the table; a switch with nothing but events is reachable as
     // soon as its source is.
     assert_eq!(read(MULTI_PRESS_MAX), Some(Value::U8(3)));
@@ -303,7 +333,28 @@ async fn every_button_of_a_remote_is_its_own_part() {
             .fake
             .read(EndpointId::new(endpoint), SWITCH, MULTI_PRESS_MAX)
     };
-    assert_eq!(multi_press_max(FIRST), Some(Value::U8(2)));
+    // Each button has the features of its own table: the first holds but counts no
+    // presses, the second counts presses but is never held.
+    assert_eq!(
+        switch_cluster(&harness, FIRST),
+        (
+            0x0E,
+            vec![INITIAL_PRESS, LONG_PRESS, SHORT_RELEASE, LONG_RELEASE]
+        )
+    );
+    assert_eq!(
+        switch_cluster(&harness, SECOND),
+        (
+            0x16,
+            vec![
+                INITIAL_PRESS,
+                SHORT_RELEASE,
+                MULTI_PRESS_ONGOING,
+                MULTI_PRESS_COMPLETE
+            ]
+        )
+    );
+    assert_eq!(multi_press_max(FIRST), None);
     assert_eq!(multi_press_max(SECOND), Some(Value::U8(2)));
 
     let publish = |value: &'static str| {
@@ -387,15 +438,17 @@ async fn a_button_under_the_convention_reads_plain_and_object_payloads() {
         "source = \"z2m/wall\"\nevents = { map = { \"1\" = \"press\", long = \"long-press\", up = \"long-release\" } }\n",
     );
     let (source, harness) = start(vec![button], BUTTON, &[]).await;
+    // No multi-press in the table: no `MultiPressMax`, and a press ends with its release.
+    assert_eq!(switch_cluster(&harness, BUTTON).0, 0x0E);
     assert_eq!(
         harness
             .fake
             .read(EndpointId::new(BUTTON), SWITCH, MULTI_PRESS_MAX),
-        Some(Value::U8(2))
+        None
     );
     // A number, as text.
     source.publish("z2m/status/wall/action", "1", false).await;
-    let mut expected = vec![initial(), short_release(), complete(1)];
+    let mut expected = vec![initial(), short_release()];
     wait_events(&harness, BUTTON, &expected).await;
     // The mqtt-smarthome object form.
     source
@@ -409,7 +462,40 @@ async fn a_button_under_the_convention_reads_plain_and_object_payloads() {
     wait_events(&harness, BUTTON, &expected).await;
     // A press while the button is held: the release the source left out comes first.
     source.publish("z2m/status/wall/action", "1", false).await;
-    expected.extend([long_release(), initial(), short_release(), complete(1)]);
+    expected.extend([long_release(), initial(), short_release()]);
+    wait_events(&harness, BUTTON, &expected).await;
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_button_that_only_presses_reports_press_and_release() {
+    let button = device(
+        "doorbell",
+        DeviceKind::GenericSwitch,
+        "source = \"z2m/0x03\"\nevents = { status = \"z2m/Doorbell\", path = \"/action\", map = { single = \"press\" } }\n",
+    );
+    let (source, harness) = start(vec![button], BUTTON, &[]).await;
+    // Momentary with release, nothing else.
+    assert_eq!(
+        switch_cluster(&harness, BUTTON),
+        (0x06, vec![INITIAL_PRESS, SHORT_RELEASE])
+    );
+    assert_eq!(
+        harness
+            .fake
+            .read(EndpointId::new(BUTTON), SWITCH, MULTI_PRESS_MAX),
+        None
+    );
+    source
+        .publish("z2m/Doorbell", &action("single"), false)
+        .await;
+    let mut expected = vec![initial(), short_release()];
+    wait_events(&harness, BUTTON, &expected).await;
+    // A second press is a press of its own, never counted.
+    source
+        .publish("z2m/Doorbell", &action("single"), false)
+        .await;
+    expected.extend([initial(), short_release()]);
     wait_events(&harness, BUTTON, &expected).await;
     harness.shutdown().await;
 }

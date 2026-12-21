@@ -597,9 +597,13 @@ impl Runner {
             initial = initial.with(item.part, attribute, value);
             seen.push(item.constant.is_some());
         }
-        for switch in &resolved.switches {
+        for switch in resolved
+            .switches
+            .iter()
+            .filter(|switch| switch.counts_presses())
+        {
             // The largest press count the events table names; the bridge's default is the
-            // cluster's minimum.
+            // cluster's minimum. A button that counts no presses has no `MultiPressMax`.
             initial = initial.with(
                 switch.part,
                 Attribute::MultiPressMax,
@@ -1335,7 +1339,8 @@ impl Runner {
             return;
         }
         let part = switch.part;
-        for reported in events::sequence(event, &mut state.held[index]) {
+        let counts_presses = switch.counts_presses();
+        for reported in events::sequence(event, counts_presses, &mut state.held[index]) {
             if let Err(error) = state.handle.emit(part, reported).await {
                 // A device the host has just removed is still routed until its change is
                 // taken, a moment later: nothing to warn about.

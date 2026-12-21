@@ -6,21 +6,27 @@
 //! fixed table from action values to what happened: `press`, `multi-press-<n>`, `long-press`
 //! or `long-release` ([`SwitchEvent`]).
 //!
-//! Each of them becomes the sequence of Switch cluster events a momentary switch with the
-//! release, long-press and multi-press features reports for it ([`sequence`]), with the
-//! pressed position 1:
+//! The table also says what the button can do, and with that the features of its Switch
+//! cluster ([`Switch::features`]): every button is a momentary switch that reports its
+//! releases (`MomentarySwitchRelease`); one with a `long-press` also reports long presses
+//! (`MomentarySwitchLongPress`), one with a `multi-press-<n>` counts presses
+//! (`MomentarySwitchMultiPress`). A controller then offers no automation for a gesture the
+//! button cannot make.
+//!
+//! Each event becomes the sequence of Switch cluster events a momentary switch with these
+//! features reports for it ([`sequence`]), with the pressed position 1:
 //!
 //! | Event | Switch cluster events |
 //! |---|---|
-//! | `press` | `InitialPress`, `ShortRelease`, `MultiPressComplete` (1) |
+//! | `press` | `InitialPress`, `ShortRelease`, and `MultiPressComplete` (1) when the table counts presses |
 //! | `multi-press-<n>` | `InitialPress`, `ShortRelease`, then `InitialPress`, `MultiPressOngoing` (k), `ShortRelease` for k = 2 to n, `MultiPressComplete` (n) |
 //! | `long-press` | `InitialPress`, `LongPress` |
 //! | `long-release` | `LongRelease`, only while the button is held |
 //!
 //! The sequences are those the Matter Application Cluster Specification prescribes for the
-//! Switch cluster (section "Switch", the sequence diagrams of the multi-press and long-press
-//! features); the source reports the outcome only, so the events of a sequence follow each
-//! other at once.
+//! Switch cluster (section "Switch", the sequence diagrams of the release, long-press and
+//! multi-press features); the source reports the outcome only, so the events of a sequence
+//! follow each other at once.
 //!
 //! A message is an event only when it is live: the broker's retained message is a press that
 //! happened before the subscription and is never replayed. A message without an action value
@@ -29,7 +35,7 @@
 
 use std::sync::Arc;
 
-use matter_rs_bridge::{DeviceEvent, PartIndex};
+use matter_rs_bridge::{DeviceEvent, PartFeature, PartIndex};
 use serde_json::Value as Json;
 
 use crate::payload;
@@ -202,6 +208,38 @@ impl Switch {
         problems
     }
 
+    /// The features of the part, from the events the table names: `SwitchRelease` always,
+    /// `SwitchLongPress` with a `long-press`, `SwitchMultiPress` with a `multi-press-<n>`.
+    ///
+    /// The release follows from `press`, `multi-press-<n>` and `long-release`, and also from a
+    /// `long-press` alone: the Switch cluster allows long presses and multi-presses only on a
+    /// switch that reports its releases. An empty table, which is a problem of its own, has
+    /// the release only.
+    #[must_use]
+    pub fn features(&self) -> Vec<PartFeature> {
+        let mut features = vec![PartFeature::SwitchRelease];
+        if self
+            .table
+            .iter()
+            .any(|(_, event)| *event == SwitchEvent::LongPress)
+        {
+            features.push(PartFeature::SwitchLongPress);
+        }
+        if self.counts_presses() {
+            features.push(PartFeature::SwitchMultiPress);
+        }
+        features
+    }
+
+    /// Whether the table names a `multi-press-<n>`, and the part therefore counts presses
+    /// (the Switch feature `MomentarySwitchMultiPress`).
+    #[must_use]
+    pub fn counts_presses(&self) -> bool {
+        self.table
+            .iter()
+            .any(|(_, event)| matches!(event, SwitchEvent::MultiPress(_)))
+    }
+
     /// The Switch cluster's `MultiPressMax` for this table: the largest press count it names,
     /// and at least 2, the smallest value the cluster allows.
     #[must_use]
@@ -247,7 +285,13 @@ impl Switch {
     }
 }
 
-/// The Switch cluster events of one [`SwitchEvent`], in order.
+/// The Switch cluster events of one [`SwitchEvent`], in order, for a button of the given
+/// table's [features](Switch::features).
+///
+/// `counts_presses` is [`Switch::counts_presses`]: without it the part has no multi-press, and
+/// a `press` ends with its `ShortRelease` instead of a `MultiPressComplete`. The other features
+/// follow from the event itself: a table that names a `long-press` has long presses, and every
+/// table has the release.
 ///
 /// `held` says whether the button is held (a `long-press` without its `long-release` yet) and
 /// is kept up to date. It keeps the sequence of a button valid whatever the source sends:
@@ -258,7 +302,7 @@ impl Switch {
 /// - a press, multi-press or long press while the button is held first reports the
 ///   `LongRelease` the source left out: a button that is pressed again was released.
 #[must_use]
-pub fn sequence(event: SwitchEvent, held: &mut bool) -> Vec<DeviceEvent> {
+pub fn sequence(event: SwitchEvent, counts_presses: bool, held: &mut bool) -> Vec<DeviceEvent> {
     const POSITION: u8 = PRESSED_POSITION;
     let initial = DeviceEvent::InitialPress { position: POSITION };
     let short_release = DeviceEvent::ShortRelease {
@@ -282,14 +326,13 @@ pub fn sequence(event: SwitchEvent, held: &mut bool) -> Vec<DeviceEvent> {
     }
     match event {
         SwitchEvent::Press => {
-            events.extend([
-                initial,
-                short_release,
-                DeviceEvent::MultiPressComplete {
+            events.extend([initial, short_release]);
+            if counts_presses {
+                events.push(DeviceEvent::MultiPressComplete {
                     previous_position: POSITION,
                     count: 1,
-                },
-            ]);
+                });
+            }
         }
         SwitchEvent::MultiPress(count) => {
             events.reserve(3 * usize::from(count));
@@ -336,7 +379,7 @@ pub fn loggable(action: &str) -> String {
 mod tests {
     use std::sync::Arc;
 
-    use matter_rs_bridge::DeviceEvent;
+    use matter_rs_bridge::{DeviceEvent, DeviceKind, PartFeature};
     use proptest::prelude::*;
 
     use super::{Switch, SwitchEvent, loggable, sequence};
@@ -537,7 +580,7 @@ mod tests {
     fn a_press_is_initial_press_short_release_and_one_counted_press() {
         let mut held = false;
         assert_eq!(
-            sequence(SwitchEvent::Press, &mut held),
+            sequence(SwitchEvent::Press, true, &mut held),
             [INITIAL, SHORT_RELEASE, complete(1)]
         );
         assert!(!held);
@@ -547,7 +590,7 @@ mod tests {
     fn a_multi_press_counts_every_press_and_completes_with_the_total() {
         let mut held = false;
         assert_eq!(
-            sequence(SwitchEvent::MultiPress(2), &mut held),
+            sequence(SwitchEvent::MultiPress(2), true, &mut held),
             [
                 INITIAL,
                 SHORT_RELEASE,
@@ -558,7 +601,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            sequence(SwitchEvent::MultiPress(3), &mut held),
+            sequence(SwitchEvent::MultiPress(3), true, &mut held),
             [
                 INITIAL,
                 SHORT_RELEASE,
@@ -571,7 +614,7 @@ mod tests {
                 complete(3)
             ]
         );
-        let most = sequence(SwitchEvent::MultiPress(255), &mut held);
+        let most = sequence(SwitchEvent::MultiPress(255), true, &mut held);
         assert_eq!(most.len(), 2 + 3 * 254 + 1);
         assert_eq!(most.last(), Some(&complete(255)));
         assert!(!held);
@@ -581,12 +624,12 @@ mod tests {
     fn a_long_press_is_held_until_its_release() {
         let mut held = false;
         assert_eq!(
-            sequence(SwitchEvent::LongPress, &mut held),
+            sequence(SwitchEvent::LongPress, true, &mut held),
             [INITIAL, LONG_PRESS]
         );
         assert!(held);
         assert_eq!(
-            sequence(SwitchEvent::LongRelease, &mut held),
+            sequence(SwitchEvent::LongRelease, true, &mut held),
             [LONG_RELEASE]
         );
         assert!(!held);
@@ -595,13 +638,13 @@ mod tests {
     #[test]
     fn a_release_without_a_long_press_reports_nothing() {
         let mut held = false;
-        assert_eq!(sequence(SwitchEvent::LongRelease, &mut held), []);
+        assert_eq!(sequence(SwitchEvent::LongRelease, true, &mut held), []);
         assert_eq!(
-            sequence(SwitchEvent::Press, &mut held),
+            sequence(SwitchEvent::Press, true, &mut held),
             [INITIAL, SHORT_RELEASE, complete(1)]
         );
         // The source's "release" after a short press ends nothing.
-        assert_eq!(sequence(SwitchEvent::LongRelease, &mut held), []);
+        assert_eq!(sequence(SwitchEvent::LongRelease, true, &mut held), []);
         assert!(!held);
     }
 
@@ -609,16 +652,96 @@ mod tests {
     fn a_press_while_held_releases_first() {
         let mut held = true;
         assert_eq!(
-            sequence(SwitchEvent::Press, &mut held),
+            sequence(SwitchEvent::Press, true, &mut held),
             [LONG_RELEASE, INITIAL, SHORT_RELEASE, complete(1)]
         );
         assert!(!held);
         held = true;
         assert_eq!(
-            sequence(SwitchEvent::LongPress, &mut held),
+            sequence(SwitchEvent::LongPress, true, &mut held),
             [LONG_RELEASE, INITIAL, LONG_PRESS]
         );
         assert!(held);
+    }
+
+    #[test]
+    fn the_features_follow_the_table() {
+        use PartFeature::{SwitchLongPress, SwitchMultiPress, SwitchRelease};
+        let features = |table: &[(&str, SwitchEvent)]| switch(None, table).features();
+        for (table, expected) in [
+            (&[("single", SwitchEvent::Press)][..], &[SwitchRelease][..]),
+            (
+                &[
+                    ("single", SwitchEvent::Press),
+                    ("double", SwitchEvent::MultiPress(2)),
+                ],
+                &[SwitchRelease, SwitchMultiPress],
+            ),
+            (
+                &[("triple", SwitchEvent::MultiPress(3))],
+                &[SwitchRelease, SwitchMultiPress],
+            ),
+            (
+                &[
+                    ("single", SwitchEvent::Press),
+                    ("hold", SwitchEvent::LongPress),
+                ],
+                &[SwitchRelease, SwitchLongPress],
+            ),
+            (
+                &[
+                    ("hold", SwitchEvent::LongPress),
+                    ("release", SwitchEvent::LongRelease),
+                ],
+                &[SwitchRelease, SwitchLongPress],
+            ),
+            // A long press alone still reports its release: the cluster has no long press
+            // without it.
+            (
+                &[("hold", SwitchEvent::LongPress)],
+                &[SwitchRelease, SwitchLongPress],
+            ),
+            (
+                &[
+                    ("single", SwitchEvent::Press),
+                    ("double", SwitchEvent::MultiPress(2)),
+                    ("hold", SwitchEvent::LongPress),
+                    ("release", SwitchEvent::LongRelease),
+                ],
+                &[SwitchRelease, SwitchLongPress, SwitchMultiPress],
+            ),
+        ] {
+            let derived = features(table);
+            assert_eq!(derived, expected, "{table:?}");
+            // Every combination is one the bridge serves.
+            assert_eq!(
+                DeviceKind::GenericSwitch.check_features(&derived),
+                Ok(()),
+                "{table:?}"
+            );
+            assert_eq!(
+                switch(None, table).counts_presses(),
+                derived.contains(&SwitchMultiPress)
+            );
+        }
+    }
+
+    #[test]
+    fn without_multi_press_a_press_is_initial_press_and_short_release() {
+        let mut held = false;
+        assert_eq!(
+            sequence(SwitchEvent::Press, false, &mut held),
+            [INITIAL, SHORT_RELEASE]
+        );
+        assert_eq!(
+            sequence(SwitchEvent::LongPress, false, &mut held),
+            [INITIAL, LONG_PRESS]
+        );
+        assert_eq!(
+            sequence(SwitchEvent::Press, false, &mut held),
+            [LONG_RELEASE, INITIAL, SHORT_RELEASE]
+        );
+        assert!(!held);
     }
 
     #[test]
@@ -630,8 +753,10 @@ mod tests {
     }
 
     /// Whether a list of events is a sequence the Switch cluster allows for a momentary switch
-    /// with release, long press and multi-press, starting and ending as `held` says.
-    fn valid(events: &[DeviceEvent], held: bool) -> Option<bool> {
+    /// with release and the given long-press and multi-press features, starting and ending as
+    /// `held` says. Without multi-press a release ends the press; an event of a feature the
+    /// switch does not have is never valid.
+    fn valid(events: &[DeviceEvent], long: bool, multi: bool, held: bool) -> Option<bool> {
         #[derive(PartialEq)]
         enum State {
             Idle,
@@ -643,7 +768,9 @@ mod tests {
         for event in events {
             state = match (state, event) {
                 (State::Idle, DeviceEvent::InitialPress { position: 1 }) => State::Pressed,
-                (State::Pressed, DeviceEvent::LongPress { position: 1 }) if counted == 0 => {
+                (State::Pressed, DeviceEvent::LongPress { position: 1 })
+                    if long && counted == 0 =>
+                {
                     State::Held
                 }
                 (
@@ -651,9 +778,9 @@ mod tests {
                     DeviceEvent::LongRelease {
                         previous_position: 1,
                     },
-                ) => State::Idle,
+                ) if long => State::Idle,
                 (State::Pressed, DeviceEvent::MultiPressOngoing { position: 1, count })
-                    if *count == counted + 1 && counted >= 1 =>
+                    if multi && *count == counted + 1 && counted >= 1 =>
                 {
                     State::Pressed
                 }
@@ -663,7 +790,9 @@ mod tests {
                         previous_position: 1,
                     },
                 ) => {
-                    counted += 1;
+                    if multi {
+                        counted += 1;
+                    }
                     State::Idle
                 }
                 (
@@ -672,7 +801,7 @@ mod tests {
                         previous_position: 1,
                         count,
                     },
-                ) if *count == counted && counted >= 1 => {
+                ) if multi && *count == counted && counted >= 1 => {
                     counted = 0;
                     State::Idle
                 }
@@ -698,13 +827,19 @@ mod tests {
         /// Whatever the source sends in whatever order, what is reported is a valid sequence.
         #[test]
         fn any_order_of_events_is_a_valid_sequence(
-            events in proptest::collection::vec(any_event(), 0..40)
+            events in proptest::collection::vec(any_event(), 1..40)
         ) {
+            // The table is what the source sends: its features follow from it.
+            let entries: Vec<(&str, SwitchEvent)> =
+                events.iter().map(|event| ("action", *event)).collect();
+            let table = switch(None, &entries);
+            let long = table.features().contains(&PartFeature::SwitchLongPress);
+            let multi = table.counts_presses();
             let mut held = false;
             for event in events {
                 let before = held;
-                let reported = sequence(event, &mut held);
-                prop_assert_eq!(valid(&reported, before), Some(held), "{:?}", event);
+                let reported = sequence(event, multi, &mut held);
+                prop_assert_eq!(valid(&reported, long, multi, before), Some(held), "{:?}", event);
             }
         }
 

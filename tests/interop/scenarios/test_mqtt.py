@@ -80,12 +80,21 @@ VALVE_FEATURES = 0x01
 # `ControlSequenceOfOperation` of a thermostat that only heats, and the system mode `Heat`.
 HEATING_ONLY = 2
 MODE_HEAT = 4
-# What a single press reports: the event ids with their fields.
+# What a single press reports on a button that counts presses: the event ids with their fields.
 SINGLE_PRESS = [
     (INITIAL_PRESS, {"NewPosition": 1}),
     (SHORT_RELEASE, {"PreviousPosition": 1}),
     (MULTI_PRESS_COMPLETE, {"PreviousPosition": 1, "TotalNumberOfPressesCounted": 1}),
 ]
+# What a press reports on a button that only presses: no count without multi-press.
+PRESS_ONLY = [
+    (INITIAL_PRESS, {"NewPosition": 1}),
+    (SHORT_RELEASE, {"PreviousPosition": 1}),
+]
+# Switch feature maps: momentary (bit 1), release (bit 2), long press (bit 3), multi-press (bit 4).
+EVERY_GESTURE = 0x1E
+MULTI_PRESS_ONLY = 0x16
+RELEASE_ONLY = 0x06
 
 
 @pytest.fixture(scope="module")
@@ -330,9 +339,12 @@ def test_mqtt_action_becomes_switch_events(
     button = mqtt_devices.endpoint(BUTTON)
     first, second = (mqtt_devices.endpoint(REMOTE, part) for part in REMOTE_BUTTONS)
     node = MQTT_CHIPTOOL_NODE_ID
-    # Every button is a momentary switch with all four press features; the largest multi-press
-    # of its table is its MultiPressMax.
-    assert tool.read_value("switch", "feature-map", "FeatureMap", node, button) == "30"
+    # The features of each button follow its table: the wall button has every gesture, the
+    # first button of the remote counts presses, the second only presses. The largest
+    # multi-press of a table is its MultiPressMax.
+    assert tool.read_value("switch", "feature-map", "FeatureMap", node, button) == str(EVERY_GESTURE)
+    assert tool.read_value("switch", "feature-map", "FeatureMap", node, first) == str(MULTI_PRESS_ONLY)
+    assert tool.read_value("switch", "feature-map", "FeatureMap", node, second) == str(RELEASE_ONLY)
     assert tool.read_value("switch", "number-of-positions", "NumberOfPositions", node, button) == "2"
     assert tool.read_value("switch", "multi-press-max", "MultiPressMax", node, button) == "2"
     assert tool.read_value("switch", "multi-press-max", "MultiPressMax", node, first) == "3"
@@ -381,8 +393,8 @@ def test_mqtt_action_becomes_switch_events(
     # The remote: an action value belongs to the button whose table lists it.
     assert tool.read_events("switch", node, first) == []
     mqtt_broker.publish(REMOTE_TOPIC, '{"action": "2_single", "battery": 90}')
-    events = events_after(tool, second, 0, 3)
-    assert shape(events) == SINGLE_PRESS
+    events = events_after(tool, second, 0, 2)
+    assert shape(events) == PRESS_ONLY
     assert tool.read_events("switch", node, first) == []
     # A document without an action (the device reported something else) is no event.
     mqtt_broker.publish(REMOTE_TOPIC, '{"battery": 89}')
@@ -396,7 +408,7 @@ def test_mqtt_action_becomes_switch_events(
             break
         time.sleep(1.0)
     assert events and shape(events)[-1] == last, events
-    assert len(events_after(tool, second, 0, 3)) == 3
+    assert shape(events_after(tool, second, 0, 2)) == PRESS_ONLY
 
 
 def test_mqtt_window_covering(
@@ -617,7 +629,8 @@ def test_mqtt_sections_are_complete() -> None:
     assert [part["kind"] for part in remote["parts"]] == ["generic-switch", "generic-switch"]
     tables = [part["events"] for part in remote["mapping"]["parts"]]
     assert all(table["status"] == REMOTE_TOPIC and table["path"] == "/action" for table in tables)
-    assert tables[1]["map"] == {"2_single": "press", "2_triple": "multi-press-3"}
+    assert tables[0]["map"] == {"1_single": "press", "1_triple": "multi-press-3"}
+    assert tables[1]["map"] == {"2_single": "press"}
     blind = parsed["devices"]["window-blind"]
     assert blind["kind"] == "window-covering"
     assert blind["mapping"]["source"] == BLIND_SOURCE

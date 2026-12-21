@@ -20,6 +20,7 @@ use matter_rs_adapter_mqtt::z2m::{
     parse_device_list, plan_import,
 };
 use matter_rs_adapter_mqtt::{EventsMapping, Mapping};
+use matter_rs_bridge::PartFeature::{self, SwitchLongPress, SwitchMultiPress, SwitchRelease};
 use matter_rs_engine::testing::EmittedEvent;
 use matter_rs_engine::{ClusterId, EndpointId, EventId, Value};
 use serde_json::{Value as Json, json};
@@ -141,6 +142,11 @@ fn a_single_button_is_one_switch_with_every_gesture() {
         panic!("one switch: {:?}", resolved.switches);
     };
     assert_eq!(switch.multi_press_max(), 2);
+    // Every gesture is a feature: release, long press and multi-press.
+    assert_eq!(
+        resolved.spec.parts[0].features,
+        [SwitchRelease, SwitchLongPress, SwitchMultiPress]
+    );
     for (value, event) in [
         ("single", SwitchEvent::Press),
         ("double", SwitchEvent::MultiPress(2)),
@@ -237,6 +243,11 @@ fn the_commands_of_a_dimmer_remote_are_buttons_with_a_single_press() {
     for (switch, command) in resolved.switches.iter().zip(commands) {
         assert_eq!(switch.event(command), Some(SwitchEvent::Press));
         assert_eq!(switch.multi_press_max(), 2);
+        // A command is a press: no long press, no counted presses.
+        assert_eq!(
+            resolved.spec.parts[usize::from(switch.part)].features,
+            [SwitchRelease]
+        );
     }
 }
 
@@ -293,6 +304,24 @@ fn a_mixed_device_keeps_its_other_parts_and_groups_what_it_can() {
         .map(|switch| (switch.part, switch.multi_press_max()))
         .collect();
     assert_eq!(maxima, [(1, 2), (2, 2), (3, 3), (4, 2)]);
+    // Each button has the features of its own gestures.
+    let features: Vec<&[PartFeature]> = resolved
+        .spec
+        .parts
+        .iter()
+        .map(|part| part.features.as_slice())
+        .collect();
+    assert_eq!(
+        features,
+        [
+            &[][..],
+            &[SwitchRelease, SwitchMultiPress],
+            &[SwitchRelease, SwitchLongPress],
+            &[SwitchRelease, SwitchMultiPress],
+            &[SwitchRelease],
+            &[],
+        ]
+    );
 }
 
 #[test]

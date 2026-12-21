@@ -254,8 +254,14 @@ BUTTON_EVENTS = 'single = "press", double = "multi-press-2", hold = "long-press"
 
 
 def remote_events(button: int) -> str:
-    """The events table of one button of the remote, whose action values carry the button's number."""
-    return f'{button}_single = "press", {button}_triple = "multi-press-3"'
+    """The events table of one button of the remote, whose action values carry the button's number.
+
+    The first button also counts presses, the second only presses: their Switch clusters state
+    different features.
+    """
+    if button == 1:
+        return f'{button}_single = "press", {button}_triple = "multi-press-3"'
+    return f'{button}_single = "press"'
 
 
 def mqtt_sections(port: int, *, tls_ca: Path | None = None, login: BrokerLogin | None = None) -> str:
