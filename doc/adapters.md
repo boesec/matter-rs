@@ -152,6 +152,12 @@ Answer them through the `ResponseHandle` (`succeed()`, `fail(status)`, `respond(
 an unanswered one is answered `Failure` by the bridge after its response timeout. The enum is
 `#[non_exhaustive]`: always keep a `_ => {}` arm.
 
+A controller needs the Operate privilege to write an attribute, or Manage where the Matter
+specification asks for it (`SystemMode`, `StartUpOnOff`, the setpoint limits, `NodeLabel`, ...);
+the node checks the privilege before a write reaches the bridge or your adapter. The bridge
+declares Manage for the clusters it serves. For an extra cluster, list the attributes whose
+writes need Manage in its `manage_writes`; the others are written with Operate.
+
 ## 4. The factory and the configuration
 
 Every adapter crate implements `AdapterFactory` once. The configuration crate composes one enum
