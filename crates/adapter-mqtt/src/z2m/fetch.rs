@@ -5,6 +5,15 @@
 //! TLS settings. It is a second client next to the running bridge, so it has a client id of its
 //! own and no Last Will: it must neither take the bridge's session over nor publish the
 //! bridge's `connected` state. It publishes nothing at all.
+//!
+//! The retained bridge information is subscribed to only once the device list has arrived, in
+//! a subscription of its own. Both are retained with quality of service 0, and a broker may
+//! drop such a message instead of queueing it behind others the client has not read yet.
+//! Mosquitto 2 was seen to do exactly that: subscribed right after the device list, the bridge
+//! information of a real installation (36 KB behind a list of 439 KB) was never delivered,
+//! although the subscription was granted; subscribed after the list had been read, or in the
+//! same `SUBSCRIBE` packet, it was. Waiting for the list first leaves the broker nothing
+//! unsent for this client when it sends the information.
 
 use core::fmt;
 use std::time::Duration;
@@ -107,10 +116,10 @@ pub async fn fetch_device_list(
         .map(|fetched| fetched.devices)
 }
 
-/// Like [`fetch_device_list`], and also reads the retained `<base_topic>/bridge/info`. The
-/// device list is required; once it is there, the information may still take until `wait` is
-/// over (at least a short grace time after the list), and its absence is no error. The wait
-/// ends as soon as both are there.
+/// Like [`fetch_device_list`], and also reads the retained `<base_topic>/bridge/info`, which it
+/// subscribes to once the device list is there. The device list is required; once it is there,
+/// the information may still take until `wait` is over (at least a short grace time after the
+/// list), and its absence is no error. The wait ends as soon as both are there.
 ///
 /// # Errors
 ///
@@ -169,15 +178,19 @@ async fn fetch(
                 client
                     .try_subscribe(topic.as_str(), QoS::AtMostOnce)
                     .map_err(|error| connection(error.to_string()))?;
+            }
+            Ok(Event::Incoming(Incoming::Publish(publish)))
+                if publish.topic == topic && devices.is_none() =>
+            {
+                devices = Some(publish.payload.to_vec());
+                info_deadline = Some(deadline.max(Instant::now() + INFO_GRACE));
+                // Only now, so that the broker has nothing left unsent for this client (see the
+                // module documentation).
                 if with_info {
                     client
                         .try_subscribe(info_topic.as_str(), QoS::AtMostOnce)
                         .map_err(|error| connection(error.to_string()))?;
                 }
-            }
-            Ok(Event::Incoming(Incoming::Publish(publish))) if publish.topic == topic => {
-                devices = Some(publish.payload.to_vec());
-                info_deadline = Some(deadline.max(Instant::now() + INFO_GRACE));
             }
             Ok(Event::Incoming(Incoming::Publish(publish)))
                 if with_info && publish.topic == info_topic =>
