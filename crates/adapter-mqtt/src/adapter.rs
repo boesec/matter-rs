@@ -1169,7 +1169,7 @@ impl Runner {
             "{}: mqtt < {topic}{} {}",
             self.ctx.instance(),
             if retained { " (retained)" } else { "" },
-            String::from_utf8_lossy(&bytes[..bytes.len().min(200)])
+            payload_excerpt(bytes)
         );
         let Some(routes) = recipients(&self.routes, &mut self.replay, topic, retained) else {
             log::debug!("{}: no route for topic {topic}", self.ctx.instance());
@@ -1253,6 +1253,13 @@ impl Runner {
                     match item.transform().inbound(ty, parsed.clone()) {
                         Ok(value) => {
                             let part = item.part;
+                            // What the mapping read, whatever the length of the payload.
+                            log::debug!(
+                                "{}: {}: part {part} {} = {value:?} from {topic}",
+                                self.ctx.instance(),
+                                state.resolved.key(),
+                                item.attribute.name
+                            );
                             if let Err(error) = state.handle.set(part, attribute, value).await {
                                 // A device the host has just removed is still routed until
                                 // its change is taken, a moment later: nothing to warn about.
@@ -1685,6 +1692,25 @@ fn backoff(attempt: u32, reconnect: &Reconnect) -> Duration {
     Duration::from_secs_f64(seconds.max(0.0))
 }
 
+/// The longest part of a payload the `debug` log shows, in bytes. A state message of
+/// `Zigbee2MQTT` carries every value of the device in one object and is often longer than a
+/// few hundred bytes; the values the mappings read are logged on their own besides.
+const MAX_LOGGED_PAYLOAD: usize = 2048;
+
+/// A payload as the `debug` log shows it: as text, cut after [`MAX_LOGGED_PAYLOAD`] bytes at
+/// a character boundary, with the full length named when it is cut.
+fn payload_excerpt(bytes: &[u8]) -> String {
+    if bytes.len() <= MAX_LOGGED_PAYLOAD {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let mut text = String::from_utf8_lossy(&bytes[..MAX_LOGGED_PAYLOAD]).into_owned();
+    // A character cut in half becomes the replacement character; drop it.
+    if text.ends_with(char::REPLACEMENT_CHARACTER) {
+        text.pop();
+    }
+    format!("{text}... ({} bytes)", bytes.len())
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -1696,13 +1722,40 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        Definition, MqttAdapter, Route, Slots, add_route, backoff, recipients, resolve_devices,
+        Definition, MAX_LOGGED_PAYLOAD, MqttAdapter, Route, Slots, add_route, backoff,
+        payload_excerpt, recipients, resolve_devices,
     };
     use crate::config::{Config, Reconnect};
     use crate::mapping::{DeviceDefinition, Mapping, PartDefinition};
 
     fn config(text: &str) -> Config {
         toml::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn a_payload_is_logged_whole_up_to_the_cap() {
+        let state = format!(
+            r#"{{"position":77,"motor_state":"closing","x":"{}"}}"#,
+            "y".repeat(300)
+        );
+        assert_eq!(payload_excerpt(state.as_bytes()), state);
+        let long = "a".repeat(MAX_LOGGED_PAYLOAD + 10);
+        assert_eq!(
+            payload_excerpt(long.as_bytes()),
+            format!("{}... ({} bytes)", &long[..MAX_LOGGED_PAYLOAD], long.len())
+        );
+        // Cut in the middle of a two-byte character: no half character is shown.
+        let umlauts = format!("{}{}", "a".repeat(MAX_LOGGED_PAYLOAD - 1), "ä".repeat(4));
+        let excerpt = payload_excerpt(umlauts.as_bytes());
+        assert_eq!(
+            excerpt,
+            format!(
+                "{}... ({} bytes)",
+                "a".repeat(MAX_LOGGED_PAYLOAD - 1),
+                umlauts.len()
+            )
+        );
+        assert_eq!(payload_excerpt(&[0xff, b'x']), "\u{fffd}x");
     }
 
     #[test]
