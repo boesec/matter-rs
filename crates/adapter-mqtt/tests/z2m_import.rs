@@ -1346,16 +1346,36 @@ async fn the_bridge_information_is_read_with_the_device_list() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn missing_bridge_information_does_not_fail_the_import() {
-    let (port, _zigbee) = broker_with_list("zigbee/bridge/devices").await;
+async fn bridge_information_that_arrives_after_the_grace_time_is_still_read() {
+    let (port, zigbee) = broker_with_list("zigbee/bridge/devices").await;
+    // The information shows up well after 1.5 s (a large payload behind the list on a slow
+    // link); the timeout is longer than that.
+    let late = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        zigbee
+            .publish("zigbee/bridge/info", INFO_DISABLED, true)
+            .await;
+        zigbee
+    });
     let started = std::time::Instant::now();
     let fetched = fetch_import_data(&config(port, ""), "home", "zigbee", Duration::from_secs(10))
+        .await
+        .expect("the data is read");
+    let info = fetched.bridge_info.expect("the late information is read");
+    assert_eq!(parse_bridge_info(&info), AvailabilitySetting::Disabled);
+    // The wait ends when the information is there, not when the timeout is over.
+    assert!(started.elapsed() < Duration::from_secs(8));
+    drop(late.await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_bridge_information_does_not_fail_the_import() {
+    let (port, _zigbee) = broker_with_list("zigbee/bridge/devices").await;
+    let fetched = fetch_import_data(&config(port, ""), "home", "zigbee", Duration::from_secs(2))
         .await
         .expect("the list is read without the information");
     assert_eq!(fetched.devices, FIXTURE.as_bytes());
     assert_eq!(fetched.bridge_info, None);
-    // Only the short grace time is spent on it, not the whole timeout.
-    assert!(started.elapsed() < Duration::from_secs(8));
     let setting = fetched
         .bridge_info
         .as_deref()
