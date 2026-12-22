@@ -28,7 +28,8 @@ use matter_rs_engine::{
 };
 use rs_matter::Matter;
 use rs_matter::crypto::{Crypto, default_crypto};
-use rs_matter::dm::clusters::basic_info::BasicInfoConfig;
+use rs_matter::dm::clusters::basic_info::{BasicInfoConfig, PairingHintFlags};
+use rs_matter::dm::devices::DEV_TYPE_AGGREGATOR;
 use rs_matter::dm::endpoints::{EthSysHandlerBuilder, ROOT_ENDPOINT_ID};
 use rs_matter::dm::networks::SysNetifs;
 use rs_matter::dm::{AttrChangeNotifier, DataModel, EVENT_DATA_TAG, EventEmitter, HandlerContext};
@@ -172,6 +173,13 @@ fn run_node(
         serial_no: &serial_number,
         unique_id: &identity.unique_id,
         device_name: &identity.product_name,
+        // The commissionable DNS-SD record carries these two. The device type of the root
+        // node's function lets a commissioner show what it found before it connects. The
+        // pairing hint must not be zero when the key is present, and rs-matter always
+        // writes the key: the node enters commissioning mode when it is started
+        // uncommissioned (power cycle), anything else is in the manual.
+        device_type: Some(DEV_TYPE_AGGREGATOR.dtype),
+        pairing_hint: PairingHintFlags::POWER_CYCLE | PairingHintFlags::DEVICE_MANUAL,
         ..BasicInfoConfig::new()
     };
     // The Matter socket is bound before the node exists: with port 0 the system picks the
