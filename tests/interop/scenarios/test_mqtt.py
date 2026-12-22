@@ -399,15 +399,18 @@ def test_mqtt_action_becomes_switch_events(
     # A document without an action (the device reported something else) is no event.
     mqtt_broker.publish(REMOTE_TOPIC, '{"battery": 89}')
     mqtt_broker.publish(REMOTE_TOPIC, '{"action": "1_triple", "battery": 89}')
-    # Nine events; the node may have dropped the oldest by now, the last one says what happened.
-    last = (MULTI_PRESS_COMPLETE, {"PreviousPosition": 1, "TotalNumberOfPressesCounted": 3})
-    events = []
-    for _ in range(5):
-        events = tool.read_events("switch", node, first)
-        if events and shape(events)[-1] == last:
-            break
-        time.sleep(1.0)
-    assert events and shape(events)[-1] == last, events
+    events = events_after(tool, first, 0, 9)
+    assert shape(events) == [
+        (INITIAL_PRESS, {"NewPosition": 1}),
+        (SHORT_RELEASE, {"PreviousPosition": 1}),
+        (INITIAL_PRESS, {"NewPosition": 1}),
+        (MULTI_PRESS_ONGOING, {"NewPosition": 1, "CurrentNumberOfPressesCounted": 2}),
+        (SHORT_RELEASE, {"PreviousPosition": 1}),
+        (INITIAL_PRESS, {"NewPosition": 1}),
+        (MULTI_PRESS_ONGOING, {"NewPosition": 1, "CurrentNumberOfPressesCounted": 3}),
+        (SHORT_RELEASE, {"PreviousPosition": 1}),
+        (MULTI_PRESS_COMPLETE, {"PreviousPosition": 1, "TotalNumberOfPressesCounted": 3}),
+    ]
     assert shape(events_after(tool, second, 0, 2)) == PRESS_ONLY
 
 
