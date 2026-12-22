@@ -56,6 +56,7 @@ fn on_off_cluster() -> ClusterDescription {
         accepted_commands: vec![ON, TOGGLE],
         generated_commands: vec![],
         events: vec![],
+        manage_writes: vec![],
     }
 }
 
@@ -68,6 +69,7 @@ fn level_cluster() -> ClusterDescription {
         accepted_commands: vec![],
         generated_commands: vec![],
         events: vec![],
+        manage_writes: vec![],
     }
 }
 
@@ -84,6 +86,7 @@ fn bridged_device_cluster(with_event: bool) -> ClusterDescription {
         } else {
             vec![]
         },
+        manage_writes: vec![],
     }
 }
 
@@ -290,6 +293,32 @@ pub fn global_attribute_in_list_rejected(eut: &dyn EngineUnderTest) {
         },
     );
     run(eut, node.add_endpoint(light(LIGHT))).expect("the id is still free");
+    stop(eut, &*node);
+}
+
+/// Rule: every attribute a cluster lists as needing Manage to write
+/// ([`ClusterDescription::manage_writes`]) must be listed in its attributes; a description that
+/// names another one is [`Error::InvalidDescription`] naming the attribute, and nothing is
+/// added. A description whose manage list names a listed attribute is accepted.
+pub fn manage_write_of_unlisted_attribute_rejected(eut: &dyn EngineUnderTest) {
+    let engine = eut.engine();
+    let node = start_on(eut, &*engine, eut.storage());
+    let unlisted = AttributeId::new(0x4003);
+    let mut with_unlisted = light(LIGHT);
+    with_unlisted.clusters[0].manage_writes = vec![unlisted];
+    assert_error(
+        &run(eut, node.add_endpoint(with_unlisted)),
+        "a manage list naming an attribute that is not listed",
+        |error| {
+            matches!(error, Error::InvalidDescription { endpoint, reason }
+                if *endpoint == LIGHT
+                    && reason.contains("not listed")
+                    && reason.contains(&unlisted.to_string()))
+        },
+    );
+    let mut with_listed = light(LIGHT);
+    with_listed.clusters[0].manage_writes = vec![ON_OFF_ATTRIBUTE];
+    run(eut, node.add_endpoint(with_listed)).expect("a manage list of listed attributes");
     stop(eut, &*node);
 }
 

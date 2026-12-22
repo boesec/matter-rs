@@ -66,6 +66,7 @@ fn on_off_cluster() -> ClusterDescription {
         accepted_commands: vec![ON, TOGGLE],
         generated_commands: vec![],
         events: vec![],
+        manage_writes: vec![],
     }
 }
 
@@ -78,6 +79,7 @@ fn level_cluster() -> ClusterDescription {
         accepted_commands: vec![],
         generated_commands: vec![],
         events: vec![],
+        manage_writes: vec![],
     }
 }
 
@@ -90,6 +92,7 @@ fn bridged_device_cluster() -> ClusterDescription {
         accepted_commands: vec![],
         generated_commands: vec![],
         events: vec![bridged_device::REACHABLE_CHANGED],
+        manage_writes: vec![],
     }
 }
 

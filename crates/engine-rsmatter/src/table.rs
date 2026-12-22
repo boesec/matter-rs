@@ -146,10 +146,20 @@ struct ClusterShape {
     id: u32,
     revision: u16,
     feature_map: u32,
-    /// Attribute ids with whether their value is a list.
-    attributes: Vec<(u32, bool)>,
+    /// The attributes in id order.
+    attributes: Vec<AttributeShape>,
     commands: Vec<u32>,
     events: Vec<u32>,
+}
+
+/// What decides the metadata of one attribute the product lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct AttributeShape {
+    id: u32,
+    /// Whether its value is a list.
+    is_list: bool,
+    /// Whether its writes need the Manage privilege.
+    manage_writes: bool,
 }
 
 /// The leaked, shape-keyed metadata.
@@ -170,7 +180,7 @@ impl ShapeCache {
         let mut attributes: Vec<Attribute> = shape
             .attributes
             .iter()
-            .map(|(id, is_list)| attribute_metadata(known, *id, *is_list))
+            .map(|attribute| attribute_metadata(known, *attribute))
             .collect();
         attributes.extend([
             GENERATED_COMMAND_LIST,
@@ -245,19 +255,39 @@ impl ShapeCache {
     }
 }
 
-/// The access of an attribute rs-matter has no metadata for: readable and writable by an
-/// operator; the product decides on every write.
+/// The access of an attribute rs-matter has no metadata for: readable with View, writable
+/// with Operate; the product decides on every write.
 const DEFAULT_ATTRIBUTE_ACCESS: Access = Access::READ
     .union(Access::WRITE)
     .union(Access::NEED_VIEW)
     .union(Access::NEED_OPERATE);
 
-fn attribute_metadata(known: Option<&Cluster<'static>>, id: u32, is_list: bool) -> Attribute {
-    if let Some(attribute) = known.and_then(|c| c.attributes.iter().find(|a| a.id == id)) {
-        return attribute.clone();
+/// The access of an attribute rs-matter has no metadata for and the product lists as needing
+/// Manage to write: readable with View, writable with Manage (or Administer, which includes
+/// it); the product decides on every write.
+const MANAGE_WRITE_ATTRIBUTE_ACCESS: Access = Access::READ
+    .union(Access::WRITE)
+    .union(Access::NEED_VIEW)
+    .union(Access::NEED_MANAGE);
+
+/// The metadata of an attribute: rs-matter's own when its cluster definition knows the
+/// attribute (its access rules come from the specification, the product's manage list does not
+/// change them), otherwise built from the description.
+fn attribute_metadata(known: Option<&Cluster<'static>>, attribute: AttributeShape) -> Attribute {
+    if let Some(known) = known.and_then(|c| c.attributes.iter().find(|a| a.id == attribute.id)) {
+        return known.clone();
     }
-    let quality = if is_list { Quality::A } else { Quality::NONE };
-    Attribute::new(id, DEFAULT_ATTRIBUTE_ACCESS, quality)
+    let quality = if attribute.is_list {
+        Quality::A
+    } else {
+        Quality::NONE
+    };
+    let access = if attribute.manage_writes {
+        MANAGE_WRITE_ATTRIBUTE_ACCESS
+    } else {
+        DEFAULT_ATTRIBUTE_ACCESS
+    };
+    Attribute::new(attribute.id, access, quality)
 }
 
 fn command_metadata(known: Option<&Cluster<'static>>, id: u32) -> Command {
@@ -385,6 +415,9 @@ impl Table {
                     )));
                 }
             }
+            if let Some(problem) = cluster.manage_write_problem() {
+                return Err(invalid(problem));
+            }
         }
         if let Some(parent) = description.parent
             && self.aggregator != parent
@@ -442,14 +475,18 @@ impl Table {
             .clusters
             .iter()
             .map(|cluster| {
-                let mut attributes: Vec<(u32, bool)> = cluster
+                let mut attributes: Vec<AttributeShape> = cluster
                     .attributes
                     .iter()
                     .map(|attribute| {
                         let is_list = description.initial_values.iter().any(|(c, a, v)| {
                             *c == cluster.id && a == attribute && matches!(v, Value::List(_))
                         });
-                        (attribute.raw(), is_list)
+                        AttributeShape {
+                            id: attribute.raw(),
+                            is_list,
+                            manage_writes: cluster.write_needs_manage(*attribute),
+                        }
                     })
                     .collect();
                 attributes.sort_unstable();
@@ -871,6 +908,7 @@ mod tests {
         EndpointDescription, EndpointId, Error, EventId, SemanticTag, Value, bridged_device,
     };
     use rs_matter::dm::Metadata as _;
+    use rs_matter::dm::{Access, Privilege};
 
     use super::{Changed, DESCRIPTOR, PathError, ROOT, Table, known_cluster};
 
@@ -898,6 +936,7 @@ mod tests {
                     accepted_commands: vec![CommandId::new(0), CommandId::new(1), TOGGLE],
                     generated_commands: vec![],
                     events: vec![],
+                    manage_writes: vec![],
                 },
                 ClusterDescription {
                     id: VENDOR,
@@ -907,6 +946,7 @@ mod tests {
                     accepted_commands: vec![CommandId::new(7)],
                     generated_commands: vec![],
                     events: vec![EventId::new(3)],
+                    manage_writes: vec![],
                 },
             ],
             parent: None,
@@ -1202,6 +1242,7 @@ mod tests {
             accepted_commands: vec![],
             generated_commands: vec![],
             events: vec![],
+            manage_writes: vec![],
         });
         assert!(matches!(
             table.add(with_descriptor),
@@ -1237,6 +1278,7 @@ mod tests {
                 accepted_commands: vec![],
                 generated_commands: vec![],
                 events: vec![],
+                manage_writes: vec![],
             }],
             parent: None,
             initial_values: vec![(
@@ -1343,6 +1385,182 @@ mod tests {
         let view = crate::handler::TableMetadata(std::rc::Rc::new(std::cell::RefCell::new(table)));
         let count = view.access(|node| node.endpoints.len());
         assert_eq!(count, 3);
+    }
+
+    /// The write access a node serves for `attribute` of `cluster` on endpoint `endpoint`.
+    fn write_access(
+        table: &Table,
+        endpoint: EndpointId,
+        cluster: ClusterId,
+        attribute: AttributeId,
+    ) -> Access {
+        table
+            .endpoints()
+            .iter()
+            .find(|e| e.id == endpoint.raw())
+            .and_then(|e| e.cluster(cluster.raw()))
+            .and_then(|c| c.attributes.iter().find(|a| a.id == attribute.raw()))
+            .map(|a| a.access)
+            .expect("the attribute is served")
+    }
+
+    /// Whether rs-matter lets a controller with `privilege` write an attribute with `access`.
+    fn writable_with(access: Access, privilege: Privilege) -> bool {
+        access.is_ok(Access::WRITE, privilege)
+    }
+
+    /// An attribute of a cluster rs-matter does not know gets its write privilege from the
+    /// description: Manage for the attributes in the manage list, Operate for every other one.
+    #[test]
+    fn manage_list_decides_the_write_privilege_of_unknown_attributes() {
+        let mut description = light(LIGHT);
+        description.clusters[1].manage_writes = vec![AttributeId::new(2)];
+        let mut table = Table::new(AGGREGATOR, 4);
+        table.add(description).unwrap();
+
+        let managed = write_access(&table, LIGHT, VENDOR, AttributeId::new(2));
+        assert!(!writable_with(managed, Privilege::VIEW));
+        assert!(!writable_with(managed, Privilege::OPERATE));
+        assert!(writable_with(managed, Privilege::MANAGE));
+        assert!(writable_with(managed, Privilege::ADMIN));
+        assert!(
+            managed.is_ok(Access::READ, Privilege::VIEW),
+            "still readable with View"
+        );
+
+        // Not in the list: Operate, as before.
+        let operated = write_access(&table, LIGHT, VENDOR, AttributeId::new(1));
+        assert!(!writable_with(operated, Privilege::VIEW));
+        assert!(writable_with(operated, Privilege::OPERATE));
+        assert!(writable_with(operated, Privilege::MANAGE));
+    }
+
+    /// The manage list is part of a cluster's shape: the same cluster with and without it gets
+    /// two sets of metadata, never the cached one of the other.
+    #[test]
+    fn manage_list_is_part_of_the_shape() {
+        let mut table = Table::new(AGGREGATOR, 4);
+        table.add(light(LIGHT)).unwrap();
+        let mut managed = light(EndpointId::new(3));
+        managed.clusters[1].manage_writes = vec![AttributeId::new(1)];
+        table.add(managed).unwrap();
+        table.add(light(EndpointId::new(4))).unwrap();
+
+        let attribute = AttributeId::new(1);
+        assert!(writable_with(
+            write_access(&table, LIGHT, VENDOR, attribute),
+            Privilege::OPERATE
+        ));
+        assert!(!writable_with(
+            write_access(&table, EndpointId::new(3), VENDOR, attribute),
+            Privilege::OPERATE
+        ));
+        assert!(writable_with(
+            write_access(&table, EndpointId::new(4), VENDOR, attribute),
+            Privilege::OPERATE
+        ));
+    }
+
+    /// An attribute rs-matter knows keeps rs-matter's metadata whatever the manage list says:
+    /// On/Off `OnTime` is written with Operate by the specification and stays so when listed.
+    #[test]
+    fn known_attributes_keep_rs_matters_access() {
+        let on_time = AttributeId::new(0x4001);
+        let start_up = AttributeId::new(0x4003);
+        let mut description = light(LIGHT);
+        description.clusters[0].attributes = vec![ON_OFF_ATTRIBUTE, on_time, start_up];
+        description.clusters[0].manage_writes = vec![on_time];
+        description
+            .initial_values
+            .push((ON_OFF, on_time, Value::U16(0)));
+        description
+            .initial_values
+            .push((ON_OFF, start_up, Value::Null));
+        let mut table = Table::new(AGGREGATOR, 4);
+        table.add(description).unwrap();
+
+        assert!(writable_with(
+            write_access(&table, LIGHT, ON_OFF, on_time),
+            Privilege::OPERATE
+        ));
+        // And `StartUpOnOff` needs Manage by rs-matter's metadata, listed or not.
+        assert!(!writable_with(
+            write_access(&table, LIGHT, ON_OFF, start_up),
+            Privilege::OPERATE
+        ));
+        assert!(writable_with(
+            write_access(&table, LIGHT, ON_OFF, start_up),
+            Privilege::MANAGE
+        ));
+    }
+
+    /// The writable attributes of the clusters the bridge serves, with the write privilege the
+    /// Matter 1.6 data model gives them (`writePrivilege` in `data_model/1.6/clusters/*.xml` of
+    /// <https://github.com/project-chip/connectedhomeip>), checked against the metadata
+    /// rs-matter ships for those clusters. rs-matter's metadata wins over a product's manage
+    /// list for the attributes it knows, so a disagreement here would let a product's list be
+    /// ignored; there is none.
+    #[test]
+    fn rs_matters_metadata_agrees_with_the_specification() {
+        const MANAGE: bool = true;
+        const OPERATE: bool = false;
+        let audited: &[(u32, u32, bool)] = &[
+            // Identify: IdentifyTime.
+            (0x0003, 0x0000, OPERATE),
+            // On/Off: OnTime, OffWaitTime, StartUpOnOff.
+            (0x0006, 0x4001, OPERATE),
+            (0x0006, 0x4002, OPERATE),
+            (0x0006, 0x4003, MANAGE),
+            // Level Control: Options, OnLevel, StartUpCurrentLevel.
+            (0x0008, 0x000F, OPERATE),
+            (0x0008, 0x0011, OPERATE),
+            (0x0008, 0x4000, MANAGE),
+            // Color Control: Options, StartUpColorTemperatureMireds.
+            (0x0300, 0x000F, OPERATE),
+            (0x0300, 0x4010, MANAGE),
+            // Window Covering: Mode.
+            (0x0102, 0x0017, MANAGE),
+            // Thermostat: the occupied setpoints, the setpoint limits, the dead band,
+            // ControlSequenceOfOperation, SystemMode.
+            (0x0201, 0x0011, OPERATE),
+            (0x0201, 0x0012, OPERATE),
+            (0x0201, 0x0015, MANAGE),
+            (0x0201, 0x0016, MANAGE),
+            (0x0201, 0x0017, MANAGE),
+            (0x0201, 0x0018, MANAGE),
+            (0x0201, 0x0019, MANAGE),
+            (0x0201, 0x001B, MANAGE),
+            (0x0201, 0x001C, MANAGE),
+            // Bridged Device Basic Information: NodeLabel.
+            (0x0039, 0x0005, MANAGE),
+        ];
+        for &(cluster, attribute, manage) in audited {
+            let access = known_cluster(ClusterId::new(cluster))
+                .and_then(|c| c.attributes.iter().find(|a| a.id == attribute))
+                .map(|a| a.access)
+                .unwrap_or_else(|| panic!("rs-matter knows {cluster:#06X}/{attribute:#06X}"));
+            assert_eq!(
+                writable_with(access, Privilege::OPERATE),
+                !manage,
+                "{cluster:#06X}/{attribute:#06X} with Operate"
+            );
+            assert!(
+                writable_with(access, Privilege::MANAGE),
+                "{cluster:#06X}/{attribute:#06X} with Manage"
+            );
+        }
+    }
+
+    #[test]
+    fn manage_list_must_name_listed_attributes() {
+        let mut description = light(LIGHT);
+        description.clusters[1].manage_writes = vec![AttributeId::new(9)];
+        let mut table = Table::new(AGGREGATOR, 4);
+        assert!(matches!(
+            table.add(description),
+            Err(Error::InvalidDescription { reason, .. }) if reason.contains("not listed")
+        ));
+        assert!(table.add(light(LIGHT)).is_ok(), "nothing was added");
     }
 
     #[test]

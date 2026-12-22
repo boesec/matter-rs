@@ -28,6 +28,21 @@ pub struct DeviceType {
 /// `GeneratedCommandList`, ...) are derived from this description by the engine and must not be
 /// listed; see [`AttributeId::is_global`]. Every listed attribute needs an initial value in
 /// [`EndpointDescription::initial_values`].
+///
+/// # Write privilege
+///
+/// A controller writes a listed attribute with the Operate privilege, unless the attribute is
+/// in `manage_writes`: those writes need the Manage privilege, which is what the Matter
+/// specification asks of configuration attributes such as the Thermostat `SystemMode` or the
+/// On/Off `StartUpOnOff` (`writePrivilege="manage"` in the cluster definitions of the data
+/// model). The engine checks the privilege before the write reaches the product; a controller
+/// without it gets `UNSUPPORTED_ACCESS`. Whether the attribute is writable at all stays the
+/// product's decision on every write.
+///
+/// An engine that carries its own definition of a cluster may serve the access rules of that
+/// definition for the attributes it knows; `manage_writes` decides the privilege of every
+/// other attribute. Every id in `manage_writes` must be listed in `attributes`, once; engines
+/// refuse a description that breaks this (see [`ClusterDescription::manage_write_problem`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterDescription {
     /// The cluster id.
@@ -44,6 +59,9 @@ pub struct ClusterDescription {
     pub generated_commands: Vec<CommandId>,
     /// The events the product may emit on this cluster.
     pub events: Vec<EventId>,
+    /// The listed attributes whose writes need the Manage privilege instead of Operate; empty
+    /// when every writable attribute is written with Operate.
+    pub manage_writes: Vec<AttributeId>,
 }
 
 impl ClusterDescription {
@@ -63,6 +81,37 @@ impl ClusterDescription {
     #[must_use]
     pub fn has_event(&self, event: EventId) -> bool {
         self.events.contains(&event)
+    }
+
+    /// Whether a write of `attribute` needs the Manage privilege (it is in `manage_writes`).
+    #[must_use]
+    pub fn write_needs_manage(&self, attribute: AttributeId) -> bool {
+        self.manage_writes.contains(&attribute)
+    }
+
+    /// Why `manage_writes` cannot be served, or `None` when it can: every id in it must be
+    /// listed in `attributes`, and only once. Engines refuse such a description with
+    /// [`Error::InvalidDescription`](crate::Error).
+    #[must_use]
+    pub fn manage_write_problem(&self) -> Option<String> {
+        self.manage_writes
+            .iter()
+            .enumerate()
+            .find_map(|(i, attribute)| {
+                if !self.has_attribute(*attribute) {
+                    Some(alloc::format!(
+                        "attribute {attribute} of cluster {} needs Manage to write but is not listed",
+                        self.id
+                    ))
+                } else if self.manage_writes[..i].contains(attribute) {
+                    Some(alloc::format!(
+                        "attribute {attribute} of cluster {} is listed twice as needing Manage to write",
+                        self.id
+                    ))
+                } else {
+                    None
+                }
+            })
     }
 }
 
@@ -244,6 +293,7 @@ mod tests {
             accepted_commands: vec![CommandId::new(0), CommandId::new(1)],
             generated_commands: vec![],
             events: vec![EventId::new(7)],
+            manage_writes: vec![],
         }
     }
 
@@ -256,6 +306,52 @@ mod tests {
         assert!(!cluster.accepts_command(CommandId::new(2)));
         assert!(cluster.has_event(EventId::new(7)));
         assert!(!cluster.has_event(EventId::new(8)));
+    }
+
+    /// `StartUpOnOff` (0x4003) needs Manage to write; `OnOff` (0) and `OnTime` (0x4001) keep
+    /// Operate.
+    fn on_off_with_start_up() -> ClusterDescription {
+        ClusterDescription {
+            attributes: vec![
+                AttributeId::new(0),
+                AttributeId::new(0x4001),
+                AttributeId::new(0x4003),
+            ],
+            manage_writes: vec![AttributeId::new(0x4003)],
+            ..on_off()
+        }
+    }
+
+    #[test]
+    fn manage_writes_name_the_attributes_that_need_manage() {
+        let cluster = on_off_with_start_up();
+        assert!(cluster.write_needs_manage(AttributeId::new(0x4003)));
+        assert!(!cluster.write_needs_manage(AttributeId::new(0)));
+        assert!(!cluster.write_needs_manage(AttributeId::new(0x4001)));
+        assert!(!on_off().write_needs_manage(AttributeId::new(0)));
+        assert_eq!(cluster.manage_write_problem(), None);
+        assert_eq!(on_off().manage_write_problem(), None);
+    }
+
+    #[test]
+    fn manage_write_problems_name_the_attribute() {
+        let unlisted = ClusterDescription {
+            manage_writes: vec![AttributeId::new(0x4002)],
+            ..on_off_with_start_up()
+        };
+        let problem = unlisted.manage_write_problem().unwrap();
+        assert!(problem.contains("not listed"), "{problem}");
+        assert!(
+            problem.contains(&AttributeId::new(0x4002).to_string()),
+            "{problem}"
+        );
+
+        let twice = ClusterDescription {
+            manage_writes: vec![AttributeId::new(0x4003), AttributeId::new(0x4003)],
+            ..on_off_with_start_up()
+        };
+        let problem = twice.manage_write_problem().unwrap();
+        assert!(problem.contains("twice"), "{problem}");
     }
 
     #[test]

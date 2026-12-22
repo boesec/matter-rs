@@ -173,6 +173,7 @@ fn on_off_cluster() -> ClusterDescription {
         accepted_commands: vec![ON, TOGGLE],
         generated_commands: vec![],
         events: vec![],
+        manage_writes: vec![],
     }
 }
 
@@ -185,6 +186,7 @@ fn level_cluster() -> ClusterDescription {
         accepted_commands: vec![],
         generated_commands: vec![],
         events: vec![],
+        manage_writes: vec![],
     }
 }
 

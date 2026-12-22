@@ -215,6 +215,7 @@ mod tests {
                 .into_iter()
                 .map(EventId::new)
                 .collect(),
+                manage_writes: vec![],
             }],
             parent: None,
             initial_values: vec![],

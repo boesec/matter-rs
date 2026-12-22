@@ -484,6 +484,7 @@ impl Device {
                     accepted_commands: cluster.accepted_commands.clone(),
                     generated_commands: vec![],
                     events: cluster.events.clone(),
+                    manage_writes: vec![],
                 })
                 .collect(),
             parent: self.parent,

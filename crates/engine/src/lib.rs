@@ -104,6 +104,7 @@
 //!         accepted_commands: vec![ON],
 //!         generated_commands: vec![],
 //!         events: vec![],
+//!         manage_writes: vec![],
 //!     }],
 //!     parent: None,
 //!     initial_values: vec![(ON_OFF, ON_OFF_ATTRIBUTE, Value::Bool(false))],
