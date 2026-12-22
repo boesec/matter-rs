@@ -259,8 +259,7 @@ empty one is valid.
 ### Size of the bridge and Amazon Alexa
 
 The devices of both files and their parts take endpoints: one for a single device, one per part
-and one for itself for a composed device. Most controllers take several hundred of them. Amazon
-Alexa does not: measured against an Echo Dot in December 2026, a bridge whose devices take 99
+and one for itself for a composed device. Amazon Alexa limits their number: measured against an Echo Dot in December 2026, a bridge whose devices take 99
 endpoints is commissioned, one with 107 is refused. The Echo gives up right after it has read the
 list of endpoints, and the Alexa app shows a setup error (`GS013`). A configuration whose devices
 take more than 99 endpoints is therefore valid but gets a warning from `matter-rs validate` and

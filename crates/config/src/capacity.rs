@@ -40,7 +40,7 @@ pub const MAX_ENDPOINTS: usize = 0xFFFF;
 /// Alexa (the [Matterbridge README](https://github.com/Luligu/matterbridge/blob/main/README.md),
 /// section Alexa; the
 /// [1Home documentation](https://docs.netlify.1home.io/docs/en/server/matter-bridge/apps/amazon-alexa)).
-/// chip-tool, matter.js and Home Assistant take several hundred endpoints.
+/// Whether other controllers have limits of their own is not measured here.
 pub const ALEXA_DEVICE_ENDPOINTS: usize = 99;
 
 /// The warning for a configuration whose devices take more endpoints than Alexa was seen to
@@ -55,7 +55,7 @@ pub fn alexa_size_warning(needed: usize) -> Option<String> {
             "the devices and their parts take {devices} endpoints; Amazon Alexa was seen to \
              commission a bridge with {ALEXA_DEVICE_ENDPOINTS} device endpoints and to refuse \
              one with 107 (setup error in the Alexa app), so a bridge of this size may not \
-             pair with Alexa. Other controllers are not affected. A composed device takes one \
+             pair with Alexa. A composed device takes one \
              endpoint per part and one for itself; its parts configured as devices of their \
              own take one each"
         )
