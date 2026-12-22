@@ -1260,6 +1260,34 @@ fn journald_outside_linux_warns() {
     assert!(loaded.report.diagnostics().is_empty());
 }
 
+/// The engine's own level is optional; a level that lifts the cap on the engine's secrets
+/// warns, one that keeps it does not.
+#[test]
+fn engine_level_below_info_warns() {
+    assert_eq!(loaded(MINIMAL).config.log.engine_level, None);
+    for (level, warns) in [
+        ("error", false),
+        ("warn", false),
+        ("info", false),
+        ("debug", true),
+        ("trace", true),
+    ] {
+        let text = format!("{MINIMAL}[log]\nengine_level = \"{level}\"\n");
+        let loaded = loaded(&text);
+        assert!(loaded.config.log.engine_level.is_some(), "{level}");
+        let warnings = warnings(&loaded);
+        if warns {
+            assert_eq!(warnings.len(), 1, "{level}: {warnings:?}");
+            assert!(
+                warnings[0].contains("log.engine_level") && warnings[0].contains("secrets"),
+                "{warnings:?}"
+            );
+        } else {
+            assert!(warnings.is_empty(), "{level}: {warnings:?}");
+        }
+    }
+}
+
 #[test]
 fn both_address_families_off_is_an_error() {
     let error = single_error(&format!("{MINIMAL}[network]\nipv4 = false\nipv6 = false\n"));

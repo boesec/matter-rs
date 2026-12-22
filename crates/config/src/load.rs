@@ -596,6 +596,17 @@ fn check_rules(
         );
     }
 
+    if let Some(level @ ("debug" | "trace")) = str_at(document, &["log", "engine_level"]) {
+        out.warning(
+            &span_of(&["log", "engine_level"]),
+            format!(
+                "`log.engine_level = \"{level}\"` logs secrets of the fabrics (the Identity \
+                 Protection Key, the commissioning verifier, group keys); use it for a short \
+                 diagnosis only, then remove it and delete the log lines"
+            ),
+        );
+    }
+
     // The placeholder of a redacted configuration is never a secret: a file that holds it was
     // copied from the management API's output without the secret being filled in.
     for (span, key) in crate::redact::placeholder_positions(document.get_ref()) {

@@ -22,7 +22,7 @@
     },
     "log": {
       "$ref": "#/$defs/LogSection",
-      "description": "Logging.",
+      "description": "Logging.\n\n`level` applies to the service itself and its adapters. At `debug` they add the details for\ntroubleshooting: MQTT topics and payloads, mapped values, read requests per endpoint,\nadapter health. The Matter engine (rs-matter, log targets `rs_matter` and `rs_matter_*`) is\ncapped at `info` whatever `level` says, because its `debug` and `trace` records contain the\narguments of every command and the decrypted messages, among them the secrets of the fabrics\n(the Identity Protection Key of `AddNOC`, the commissioning verifier, group keys).\n`engine_level` lifts the cap on purpose. A non-empty `RUST_LOG` replaces both keys with a full\nfilter (`RUST_LOG=debug`); the cap stays unless that filter names an engine target itself\n(`RUST_LOG=debug,rs_matter=debug`).",
       "default": {
         "level": "info",
         "format": "text",
@@ -230,6 +230,10 @@
           "$ref": "#/$defs/LogLevel",
           "description": "Lowest level that is logged.",
           "default": "info"
+        },
+        "engine_level": {
+          "description": "Lowest level of the Matter engine's own records, in place of `level` capped at `info`.\n**Warning:** at `debug` and `trace` the engine logs secrets of the fabrics (the Identity\nProtection Key, the commissioning verifier, group keys), and the log then holds key\nmaterial of every controller that commissions or configures the node. Set it for a short\ndiagnosis only, then remove it and delete the log lines. A loaded configuration with\n`debug` or `trace` here warns. Changing it takes a restart.",
+          "$ref": "#/$defs/LogLevel"
         },
         "format": {
           "$ref": "#/$defs/LogFormat",

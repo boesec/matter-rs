@@ -34,6 +34,7 @@ pub const RESTART_ONLY_KEYS: &[&str] = &[
     "network.ipv6",
     "network.port",
     "state.dir",
+    "log.engine_level",
     "log.format",
     "log.journald",
     "bridge.enabled",
@@ -140,7 +141,7 @@ fn restart_required(running: &Config, new: &Config) -> Vec<&'static str> {
     // have a value to compare only when both files have the section.
     let (management_a, management_b) = (running.management.as_ref(), new.management.as_ref());
     let both = management_a.zip(management_b);
-    let differs: [(&'static str, bool); 20] = [
+    let differs: [(&'static str, bool); 21] = [
         ("node.vendor_id", a.vendor_id != b.vendor_id),
         ("node.product_id", a.product_id != b.product_id),
         ("node.vendor_name", a.vendor_name != b.vendor_name),
@@ -158,6 +159,10 @@ fn restart_required(running: &Config, new: &Config) -> Vec<&'static str> {
         ("network.ipv6", net_a.ipv6 != net_b.ipv6),
         ("network.port", net_a.port != net_b.port),
         ("state.dir", running.state.dir != new.state.dir),
+        (
+            "log.engine_level",
+            running.log.engine_level != new.log.engine_level,
+        ),
         ("log.format", running.log.format != new.log.format),
         ("log.journald", running.log.journald != new.log.journald),
         ("bridge.enabled", enabled(running) != enabled(new)),
@@ -411,7 +416,8 @@ mod tests {
                    node_label = \"l\"\nserial_number = \"s\"\nmax_endpoints = 100\n\
                    [network]\ninterface = \"eth0\"\nipv4 = false\nipv6 = true\nport = 5541\n\
                    [state]\ndir = \"/var/lib/elsewhere\"\n\
-                   [log]\nlevel = \"debug\"\nformat = \"json\"\njournald = true\n\
+                   [log]\nlevel = \"debug\"\nengine_level = \"warn\"\nformat = \"json\"\n\
+                   journald = true\n\
                    [bridge]\nenabled = false\n\
                    [management]\nenabled = false\nlisten = \"127.0.0.1:8081\"\n\
                    token = \"another-token-of-some-length\"\n";
@@ -449,6 +455,10 @@ mod tests {
             (
                 format!("{base}[log]\nformat = \"json\"\n"),
                 vec!["log.format"],
+            ),
+            (
+                format!("{base}[log]\nengine_level = \"debug\"\n"),
+                vec!["log.engine_level"],
             ),
             (base.replace("[bridge]\n", ""), vec!["bridge.enabled"]),
             (
