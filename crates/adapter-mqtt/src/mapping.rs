@@ -79,8 +79,9 @@ pub struct Mapping {
     #[serde(default)]
     pub events: Option<EventsMapping>,
     /// For a `window-covering` part without a `moving` item: how many seconds, from 1 to 3600,
-    /// the covering may move after a command without a position report before it is shown as
-    /// stopped. 120 when absent. The commanded target stays.
+    /// the covering may move after a command or its last position report before it is shown
+    /// as stopped. 120 when absent. The target then follows the last reported position, or
+    /// stays as commanded when no position was reported.
     #[serde(default)]
     #[schemars(range(min = 1, max = 3600))]
     pub travel_timeout: Option<u32>,
@@ -167,8 +168,9 @@ pub struct PartMapping {
     #[serde(default)]
     pub events: Option<EventsMapping>,
     /// For a `window-covering` part without a `moving` item: how many seconds, from 1 to 3600,
-    /// the covering may move after a command without a position report before it is shown as
-    /// stopped. 120 when absent. The commanded target stays.
+    /// the covering may move after a command or its last position report before it is shown
+    /// as stopped. 120 when absent. The target then follows the last reported position, or
+    /// stays as commanded when no position was reported.
     #[serde(default)]
     #[schemars(range(min = 1, max = 3600))]
     pub travel_timeout: Option<u32>,
