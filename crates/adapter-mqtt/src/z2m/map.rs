@@ -500,7 +500,11 @@ impl Walk {
             // Mapped with the thermostat it belongs to.
             return;
         }
-        if expose.category.is_some() {
+        // Zigbee2MQTT marks the `action` expose of every button as a diagnostic, yet it is the
+        // very thing a button is made from.
+        let is_action =
+            expose.kind.as_deref() == Some("enum") && expose.name.as_deref() == Some("action");
+        if expose.category.is_some() && !is_action {
             // Settings and diagnostics of the device, not what it measures or switches.
             self.skip(name, None);
             return;
@@ -1715,4 +1719,59 @@ pub(super) fn list(items: &[String], max: usize) -> String {
         text.push_str(&format!(" and {} more", items.len() - max));
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::z2m::parse::parse_device_list;
+
+    /// A device with one `enum` expose of the given name and category.
+    fn device_with(name: &str, category: Option<&str>) -> Vec<Device> {
+        let mut expose = serde_json::json!({
+            "type": "enum",
+            "name": name,
+            "property": name,
+            "access": 1,
+            "values": ["single", "double"],
+        });
+        if let Some(category) = category {
+            expose["category"] = category.into();
+        }
+        let list = serde_json::json!([{
+            "ieee_address": "0x00000000000000a1",
+            "friendly_name": "device-1",
+            "type": "EndDevice",
+            "supported": true,
+            "interview_completed": true,
+            "definition": { "model": "X", "vendor": "Y", "exposes": [expose] },
+        }]);
+        parse_device_list(list.to_string().as_bytes()).expect("a device list")
+    }
+
+    const OPTIONS: ImportOptions<'static> = ImportOptions {
+        base_topic: "zigbee2mqtt",
+        adapter: "home",
+        availability: crate::z2m::AvailabilitySetting::Enabled,
+    };
+
+    #[test]
+    fn a_categorised_expose_other_than_the_action_stays_skipped() {
+        let devices = device_with("operation_mode", Some("config"));
+        assert!(
+            !matches!(map_device(&devices[0], &OPTIONS), Mapped::Imported(_)),
+            "a config expose must not be mapped"
+        );
+    }
+
+    #[test]
+    fn the_action_expose_maps_whatever_its_category() {
+        for category in [None, Some("diagnostic"), Some("config")] {
+            let devices = device_with("action", category);
+            assert!(
+                matches!(map_device(&devices[0], &OPTIONS), Mapped::Imported(_)),
+                "{category:?}"
+            );
+        }
+    }
 }
