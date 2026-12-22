@@ -397,6 +397,8 @@
 use embassy_time as _;
 use embassy_time_queue_utils as _;
 
+#[cfg(test)]
+mod access_on_rsmatter;
 mod attestation;
 mod changes;
 mod channel;
