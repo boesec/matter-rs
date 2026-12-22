@@ -2973,3 +2973,35 @@ fn a_covering_that_reports_its_movement_has_no_travel_timeout() {
     assert!(clock.live().is_empty(), "the source owns the status");
     harness.stop();
 }
+
+#[test]
+fn positions_on_the_way_keep_the_target_and_the_timeout_ends_where_the_covering_rests() {
+    let clock = Clock::default();
+    let timeout = Duration::from_secs(45);
+    let (harness, blind) = timed_covering(&clock, LIFT_ONLY, Some(timeout));
+    go_to_lift(&harness, 7500);
+    let status = || harness.read(2, Attribute::CoveringOperationalStatus);
+    let target = || harness.read(2, Attribute::TargetLiftPosition);
+    eventually("the movement has a timeout", || clock.live() == [timeout]);
+
+    // Reports on the way move the current position only, and restart the timeout.
+    for (n, position) in [2000u16, 3000, 4500, 6000].into_iter().enumerate() {
+        block_on(blind.set(0, Attribute::LiftPosition, Value::U16(position))).unwrap();
+        assert_eq!(
+            harness.read(2, Attribute::LiftPosition),
+            Some(Value::U16(position))
+        );
+        assert_eq!(target(), Some(Value::U16(7500)), "{position}");
+        assert_eq!(status(), Some(Value::U8(CLOSING)), "{position}");
+        assert_eq!(clock.live(), [timeout]);
+        // One sleep for the command and one per report.
+        assert_eq!(clock.sleeps.lock().unwrap().len(), n + 2);
+    }
+
+    // The covering was stopped on the way and says nothing more: the timeout ends the
+    // movement there.
+    clock.fire(timeout);
+    eventually("the movement ended", || status() == Some(Value::U8(0)));
+    assert_eq!(target(), Some(Value::U16(6000)));
+    harness.stop();
+}

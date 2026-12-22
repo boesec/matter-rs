@@ -12,8 +12,10 @@
 //! A window covering moves on its own time, and only the device knows where it is. A command
 //! sets the *target* position and tells the adapter; the *current* position is what the adapter
 //! reports. In between, the covering counts as opening or closing (`OperationalStatus`): from
-//! the command to the adapter's next position report, which ends the movement and takes the
-//! target along, so that a covering stopped at its wall switch is not "closing" for ever. An
+//! the command until a reported position arrives at the target (within a tolerance), passes
+//! it or turns away from it, which ends the movement and takes the target along. Positions on
+//! the way leave the target as commanded. A covering stopped on the way at its wall switch is
+//! ended by the travel timeout of the bridge, so that it is not "closing" for ever. An
 //! adapter whose source says itself whether the covering moves reports the status instead
 //! ([`PartFeature::MovementReports`]); [`follow_report`] is the half of this that runs when the
 //! adapter reports a value.
@@ -255,15 +257,28 @@ pub(crate) fn check_report(
     }
 }
 
+/// How close, in hundredths of a percent, a reported position has to come to the target of a
+/// movement the bridge derived for the movement to count as arrived: one percent, the step of
+/// a source that reports whole percents, so that a covering that comes to rest one step off
+/// its target is not taken for still moving.
+pub(crate) const ARRIVAL_TOLERANCE: u16 = 100;
+
 /// What else changes on an endpoint when its adapter reports `value` for `attribute`: the
 /// movement and the targets of a window covering, and the setpoint limit of a thermostat that
 /// follows its absolute limit.
 ///
-/// - A reported position ends the movement the bridge derived for that axis, unless the
-///   adapter reports the movement itself.
 /// - While an axis does not move, its target is its position: whatever moved the covering,
 ///   it is where it is meant to be. A position that is not known (null) leaves the target.
-/// - A status the adapter reports does the same for every axis it says has stopped.
+/// - While an axis moves in a movement the bridge derived from a command, a position on the
+///   way to the target is only the current position: the target stays as commanded and the
+///   axis keeps moving. The movement ends, and the target follows the position, when the
+///   position comes within [`ARRIVAL_TOLERANCE`] of the target, passes it, or moves away
+///   from it by more than the tolerance (the covering was turned round, at its wall switch
+///   for example). A position that is not known ends the movement and leaves the target. A
+///   covering that stops on the way without saying so is ended by the travel timeout
+///   ([`end_derived_movement`]).
+/// - A status the adapter reports does the same for every axis it says has stopped; with
+///   such reports, the movement is entirely the adapter's.
 ///
 /// Nothing for every other attribute and every other kind.
 pub(crate) fn follow_report(
@@ -297,14 +312,20 @@ pub(crate) fn follow_report(
             } else {
                 Axis::Tilt
             };
-            let status = if reported {
-                status
-            } else {
-                let stopped = with_movement(status, axis, wc::STOPPED);
-                change(Attribute::CoveringOperationalStatus, Value::U8(stopped));
-                stopped
-            };
-            if movement(status, axis) == wc::STOPPED && !value.is_null() {
+            let moves = movement(status, axis);
+            if !reported && moves != wc::STOPPED {
+                if on_the_way(&values, axis, moves, value) {
+                    return changes;
+                }
+                change(
+                    Attribute::CoveringOperationalStatus,
+                    Value::U8(with_movement(status, axis, wc::STOPPED)),
+                );
+            } else if moves != wc::STOPPED {
+                // The adapter says the axis still moves.
+                return changes;
+            }
+            if !value.is_null() {
                 change(axis.target(), value.clone());
             }
         }
@@ -329,6 +350,25 @@ pub(crate) fn follow_report(
     changes
 }
 
+/// Whether a reported position of an axis in a derived movement (`moves`, opening or closing)
+/// is still on the way to its target: not within [`ARRIVAL_TOLERANCE`] of it, not past it, and
+/// not further from it than the position before by more than the tolerance. A position or
+/// target that is not known is never on the way.
+fn on_the_way(values: &Values<'_>, axis: Axis, moves: u8, reported: &Value) -> bool {
+    let (Ok(position), Some(target)) = (u16::try_from(reported.clone()), values.u16(axis.target()))
+    else {
+        return false;
+    };
+    let distance = position.abs_diff(target);
+    if distance <= ARRIVAL_TOLERANCE || direction(position, target) != moves {
+        return false;
+    }
+    match values.u16(axis.position()) {
+        Some(before) => distance <= before.abs_diff(target).saturating_add(ARRIVAL_TOLERANCE),
+        None => true,
+    }
+}
+
 /// Whether the bridge derives the movement of this covering, and it moves right now: the
 /// `OperationalStatus` is not stopped and no adapter reports it. Only then does a movement
 /// have a timeout, because only then does nobody else say when it ends.
@@ -339,17 +379,41 @@ pub(crate) fn derived_movement_runs(endpoint: &PlannedEndpoint) -> bool {
             .is_some_and(|status| status != wc::STOPPED)
 }
 
-/// The change that ends a movement the bridge derived and the source never ended: the status
-/// goes back to stopped, the targets stay as commanded. Nothing when the movement is over
-/// already or the adapter reports it.
+/// The changes that end a movement the bridge derived and the source never ended: the status
+/// goes back to stopped. When the source reported positions during the movement
+/// (`positions_reported`), the covering came to rest at the last of them, and the target of
+/// every axis that moved follows its position; when it did not, nothing says the covering
+/// moved at all, and the targets stay as commanded. Nothing when the movement is over already
+/// or the adapter reports it.
 pub(crate) fn end_derived_movement(
     endpoint: &PlannedEndpoint,
-) -> Option<(ClusterId, AttributeId, Value)> {
+    positions_reported: bool,
+) -> Vec<(ClusterId, AttributeId, Value)> {
+    let mut changes = Vec::new();
     if !derived_movement_runs(endpoint) {
-        return None;
+        return changes;
+    }
+    let values = Values(endpoint);
+    if positions_reported {
+        let status = values
+            .u8(Attribute::CoveringOperationalStatus)
+            .unwrap_or(wc::STOPPED);
+        for axis in [Axis::Lift, Axis::Tilt] {
+            if movement(status, axis) == wc::STOPPED {
+                continue;
+            }
+            if let Some(position) = values.get(axis.position())
+                && !position.is_null()
+                && values.get(axis.target()) != Some(position)
+            {
+                let (cluster, id) = axis.target().path();
+                changes.push((cluster, id, position.clone()));
+            }
+        }
     }
     let (cluster, id) = Attribute::CoveringOperationalStatus.path();
-    Some((cluster, id, Value::U8(wc::STOPPED)))
+    changes.push((cluster, id, Value::U8(wc::STOPPED)));
+    changes
 }
 
 /// Read access to an endpoint's values.
@@ -1392,8 +1456,8 @@ mod tests {
     };
 
     use super::{
-        CommandOutcome, Translation, WriteOutcome, follow_report, translate_command,
-        translate_write,
+        ARRIVAL_TOLERANCE, CommandOutcome, Translation, WriteOutcome, end_derived_movement,
+        follow_report, translate_command, translate_write,
     };
     use crate::command::DeviceCommand;
     use crate::ids::{
@@ -2660,7 +2724,7 @@ mod tests {
     }
 
     #[test]
-    fn a_position_report_ends_the_movement() {
+    fn a_position_report_at_the_target_ends_the_movement() {
         // The target is reached.
         let mut ep = covering(LIFT, Some(2000), None);
         invoke(&mut ep, wc::GO_TO_LIFT_PERCENTAGE, &go_to(8000));
@@ -2673,15 +2737,18 @@ mod tests {
             Value::U16(8000)
         );
 
-        // The covering came to rest elsewhere (stopped at the wall switch): it is not moving
-        // for ever, and where it is counts as where it is meant to be.
-        invoke(&mut ep, wc::UP_OR_OPEN, &Value::Null);
+        // One percent short of the target is there: the target follows the position.
+        invoke(&mut ep, wc::GO_TO_LIFT_PERCENTAGE, &go_to(2300));
         assert_eq!(value_of(&ep, STATUS), Value::U8(LIFT_OPENING));
         assert_eq!(
-            report(&mut ep, Attribute::LiftPosition, Value::U16(6000)),
+            report(
+                &mut ep,
+                Attribute::LiftPosition,
+                Value::U16(2300 + ARRIVAL_TOLERANCE)
+            ),
             vec![
                 (STATUS, Value::U8(0)),
-                (Attribute::TargetLiftPosition, Value::U16(6000)),
+                (Attribute::TargetLiftPosition, Value::U16(2400)),
             ]
         );
 
@@ -2702,6 +2769,110 @@ mod tests {
             vec![(Attribute::TargetLiftPosition, Value::U16(1200))]
         );
         assert!(report(&mut ep, Attribute::LiftPosition, Value::U16(1200)).is_empty());
+    }
+
+    #[test]
+    fn positions_on_the_way_keep_the_commanded_target_and_the_movement() {
+        // A source that reports whole percents once a second while the covering travels from
+        // 100 % closed to 77 % closed: none of the positions on the way is the target.
+        let mut ep = covering(LIFT, Some(10000), None);
+        invoke(&mut ep, wc::GO_TO_LIFT_PERCENTAGE, &go_to(7700));
+        assert_eq!(value_of(&ep, STATUS), Value::U8(LIFT_OPENING));
+        for position in [10000, 9900, 9500, 9000, 8400, 7900] {
+            assert!(
+                report(&mut ep, Attribute::LiftPosition, Value::U16(position)).is_empty(),
+                "{position}"
+            );
+            assert_eq!(
+                value_of(&ep, Attribute::TargetLiftPosition),
+                Value::U16(7700)
+            );
+            assert_eq!(value_of(&ep, STATUS), Value::U8(LIFT_OPENING));
+            assert_eq!(value_of(&ep, Attribute::LiftPosition), Value::U16(position));
+        }
+        // It arrives.
+        assert_eq!(
+            report(&mut ep, Attribute::LiftPosition, Value::U16(7700)),
+            vec![(STATUS, Value::U8(0))]
+        );
+
+        // The other way, closing.
+        invoke(&mut ep, wc::DOWN_OR_CLOSE, &Value::Null);
+        assert_eq!(value_of(&ep, STATUS), Value::U8(LIFT_CLOSING));
+        assert!(report(&mut ep, Attribute::LiftPosition, Value::U16(8500)).is_empty());
+        assert_eq!(
+            value_of(&ep, Attribute::TargetLiftPosition),
+            Value::U16(10000)
+        );
+        // A stop from the controller ends it where the covering is.
+        let t = invoke(&mut ep, wc::STOP_MOTION, &Value::Null);
+        assert_eq!(
+            changes(&t),
+            vec![
+                (Attribute::TargetLiftPosition, Value::U16(8500)),
+                (STATUS, Value::U8(0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_position_past_the_target_or_turned_away_ends_the_movement() {
+        // Past the target: the covering is not going there any more.
+        let mut ep = covering(LIFT, Some(2000), None);
+        invoke(&mut ep, wc::GO_TO_LIFT_PERCENTAGE, &go_to(5000));
+        assert!(report(&mut ep, Attribute::LiftPosition, Value::U16(3000)).is_empty());
+        assert_eq!(
+            report(&mut ep, Attribute::LiftPosition, Value::U16(6000)),
+            vec![
+                (STATUS, Value::U8(0)),
+                (Attribute::TargetLiftPosition, Value::U16(6000)),
+            ]
+        );
+
+        // Turned round at the wall switch: further from the target than before.
+        invoke(&mut ep, wc::UP_OR_OPEN, &Value::Null);
+        assert!(report(&mut ep, Attribute::LiftPosition, Value::U16(4000)).is_empty());
+        // Within the tolerance, a step back is noise.
+        assert!(
+            report(
+                &mut ep,
+                Attribute::LiftPosition,
+                Value::U16(4000 + ARRIVAL_TOLERANCE)
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            report(&mut ep, Attribute::LiftPosition, Value::U16(4400)),
+            vec![
+                (STATUS, Value::U8(0)),
+                (Attribute::TargetLiftPosition, Value::U16(4400)),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_travel_timeout_ends_a_movement_where_the_source_last_was() {
+        let mut ep = covering(LIFT, Some(2000), None);
+        invoke(&mut ep, wc::GO_TO_LIFT_PERCENTAGE, &go_to(8000));
+        // Nothing reported since the command: the targets stay as commanded.
+        let status = Attribute::CoveringOperationalStatus.path();
+        assert_eq!(
+            end_derived_movement(&ep, false),
+            vec![(status.0, status.1, Value::U8(0))]
+        );
+        // Positions on the way, then silence: the covering rests at the last one.
+        report(&mut ep, Attribute::LiftPosition, Value::U16(5100));
+        let target = Attribute::TargetLiftPosition.path();
+        assert_eq!(
+            end_derived_movement(&ep, true),
+            vec![
+                (target.0, target.1, Value::U16(5100)),
+                (status.0, status.1, Value::U8(0)),
+            ]
+        );
+        // Nothing once the movement is over.
+        report(&mut ep, Attribute::LiftPosition, Value::U16(8000));
+        assert!(end_derived_movement(&ep, true).is_empty());
     }
 
     #[test]

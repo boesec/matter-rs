@@ -23,6 +23,7 @@
 //! | `cover` with `state` | `window-covering` | `command`: `map` from the `OPEN`, `CLOSE` and `STOP` values of the state |
 //! | ... and `position` | ... with a lift position | `position`: `scale` over the exposed range, `invert` unless `invert_cover` is set |
 //! | ... and `tilt` | ... with a tilt position | `tilt`: as the position |
+//! | ... and an enum `motor_state` or `moving` beside it | ... that reports its movement | `moving`: `map` from the words for opening, closing and stopped |
 //! | `climate` with `local_temperature` and a setpoint | `thermostat` | `local-temperature` and the setpoints: `factor` 100; their limits as fixed values from the exposed ranges; `system-mode` and `running-state`: `map` from the values the exposes list |
 //!
 //! A `climate` heats when it exposes `occupied_heating_setpoint` (or `current_heating_setpoint`,
@@ -32,6 +33,12 @@
 //! exposes its `min_setpoint_deadband`: on a radiator valve the word means "follow the
 //! schedule", which Matter has no mode for, and without the dead band the auto mode of Matter
 //! cannot be served truthfully. Every value that is not mapped is named in the comment.
+//!
+//! Whether a cover moves is not part of the `cover` expose: devices that report it expose an
+//! enum beside it, `motor_state` (`opening`, `closing`, `stopped`) or `moving` (`UP`, `DOWN`,
+//! `STOP`), on the cover's endpoint ([`Walk::movement`]). Where one is there, the covering
+//! reports its movement, and the bridge does not have to derive it from the positions; a
+//! value of the enum that is neither (`unknown`) is named in a note and not mapped.
 //!
 //! A cover of `Zigbee2MQTT` counts 100 as open and 0 as closed, the other way round than
 //! Matter, unless the device's `invert_cover` option is set. The option is not in the device
@@ -289,9 +296,17 @@ pub fn map_device(device: &Device, options: &ImportOptions<'_>) -> Mapped {
         .iter()
         .find(|expose| is_dead_band(expose))
         .cloned();
+    // Whether a cover moves is exposed beside it.
+    walk.movements = definition
+        .exposes
+        .iter()
+        .filter(|expose| is_movement(expose))
+        .cloned()
+        .collect();
     for expose in &definition.exposes {
         walk.expose(expose);
     }
+    walk.skip_unused_movements();
     if walk.parts.is_empty() {
         return refuse(walk.nothing_mapped());
     }
@@ -450,6 +465,10 @@ struct Walk {
     dead_band: Option<Expose>,
     /// Whether that expose became the `dead-band` item of a thermostat.
     dead_band_mapped: bool,
+    /// The device's `motor_state` and `moving` exposes beside its covers.
+    movements: Vec<Expose>,
+    /// The properties of those that became the `moving` item of a cover.
+    movements_mapped: Vec<String>,
     parts: Vec<PartDraft>,
     /// The exposes left out, each with the reason when there is one worth telling.
     not_mapped: Vec<(String, Option<String>)>,
@@ -464,6 +483,8 @@ impl Walk {
             invert_cover,
             dead_band: None,
             dead_band_mapped: false,
+            movements: Vec::new(),
+            movements_mapped: Vec::new(),
             parts: Vec::new(),
             not_mapped: Vec::new(),
             notes: Vec::new(),
@@ -498,6 +519,10 @@ impl Walk {
         let name = expose_name(expose);
         if self.dead_band_mapped && is_dead_band(expose) {
             // Mapped with the thermostat it belongs to.
+            return;
+        }
+        if is_movement(expose) {
+            // Mapped with the cover it belongs to, or left out once all covers are read.
             return;
         }
         // Zigbee2MQTT marks the `action` expose of every button as a diagnostic, yet it is the
@@ -854,7 +879,7 @@ impl Walk {
                 ..ItemMapping::default()
             },
         )]);
-        let mut mapped = vec!["state"];
+        let mut mapped = vec![String::from("state")];
         for name in ["position", "tilt"] {
             let Some(feature) = expose.feature(name) else {
                 continue;
@@ -862,12 +887,15 @@ impl Walk {
             match self.covering_position(feature) {
                 Ok(item) => {
                     items.insert(name.to_owned(), item);
-                    mapped.push(name);
+                    mapped.push(name.to_owned());
                 }
                 Err(reason) => notes.push(format!("Its {name} is not mapped: {reason}.")),
             }
         }
-        if mapped.len() > 1 {
+        if mapped
+            .iter()
+            .any(|name| name == "position" || name == "tilt")
+        {
             notes.push(String::from(match self.invert_cover {
                 Some(true) => {
                     "The cover's `invert_cover` option is set in Zigbee2MQTT: 0 is open, as in \
@@ -886,6 +914,14 @@ impl Walk {
                      `invert = true` from `position` and `tilt`."
                 }
             }));
+        }
+        match self.movement(expose) {
+            Some(Ok((name, item))) => {
+                items.insert(String::from("moving"), item);
+                mapped.push(name);
+            }
+            Some(Err(reason)) => notes.push(reason),
+            None => {}
         }
         for feature in &expose.features {
             let name = feature.name.as_deref().unwrap_or_default();
@@ -907,6 +943,75 @@ impl Walk {
             actions: Vec::new(),
         });
         Ok(())
+    }
+
+    /// The `moving` item of a cover, from the `motor_state` or `moving` enum exposed beside it
+    /// on the same endpoint, with the name of that expose; an error is the note that says why
+    /// it is not mapped. `None` when the device exposes none.
+    ///
+    /// The words are read without regard to case: `opening` and `up` open, `closing` and
+    /// `down` close, `stopped`, `stop` and `idle` stand still. All three movements must have a
+    /// word; other values are named in the note and not mapped, so that a report of one is
+    /// refused instead of guessed.
+    fn movement(&mut self, cover: &Expose) -> Option<Result<(String, ItemMapping), String>> {
+        let endpoint = cover.endpoint.as_deref().filter(|e| !e.is_empty());
+        let expose = self
+            .movements
+            .iter()
+            .find(|candidate| candidate.endpoint.as_deref().filter(|e| !e.is_empty()) == endpoint)?
+            .clone();
+        let name = expose_name(&expose);
+        let property = match published_property(&expose) {
+            Ok(property) => property.to_owned(),
+            Err(reason) => return Some(Err(format!("Its {name} is not mapped: {reason}."))),
+        };
+        let mut words = BTreeMap::new();
+        let mut unknown = Vec::new();
+        for value in &expose.values {
+            match movement_word(value) {
+                Some(ours) => {
+                    words.insert(value.clone(), Json::from(ours));
+                }
+                None => unknown.push(format!("`{value}`")),
+            }
+        }
+        let has = |ours: &str| words.values().any(|word| word == ours);
+        if !(has("opening") && has("closing") && has("stopped")) {
+            return Some(Err(format!(
+                "Its {name} is not mapped: its values do not name opening, closing and stopped."
+            )));
+        }
+        if !unknown.is_empty() {
+            self.notes.push(format!(
+                "The {name} value {} says nothing about the movement and is not mapped; a report \
+                 of it is refused.",
+                unknown.join(", ")
+            ));
+        }
+        self.movements_mapped.push(property.clone());
+        let item = ItemMapping {
+            map: Some(words),
+            ..self.read(&property)
+        };
+        Some(Ok((name, item)))
+    }
+
+    /// Names the `motor_state` and `moving` exposes no cover took as left out.
+    fn skip_unused_movements(&mut self) {
+        let unused: Vec<String> = self
+            .movements
+            .iter()
+            .filter(|expose| {
+                expose
+                    .property
+                    .as_ref()
+                    .is_none_or(|property| !self.movements_mapped.contains(property))
+            })
+            .map(expose_name)
+            .collect();
+        for name in unused {
+            self.skip(name, None);
+        }
     }
 
     /// The `position` or `tilt` item of a cover: the exposed range scaled onto Matter's
@@ -1394,6 +1499,26 @@ fn fixed(value: f64) -> ItemMapping {
     ItemMapping {
         value: Some(payload::number(value)),
         ..ItemMapping::default()
+    }
+}
+
+/// Whether an expose says whether a cover moves: an enum `motor_state` or `moving` that is no
+/// setting or diagnostic.
+fn is_movement(expose: &Expose) -> bool {
+    expose.kind.as_deref() == Some("enum")
+        && matches!(expose.name.as_deref(), Some("motor_state" | "moving"))
+        && expose.category.is_none()
+}
+
+/// The movement of a covering a word of `motor_state` or `moving` names, in the words of the
+/// `moving` item.
+fn movement_word(value: &str) -> Option<&'static str> {
+    let value = value.to_ascii_lowercase();
+    match value.as_str() {
+        "opening" | "up" => Some("opening"),
+        "closing" | "down" => Some("closing"),
+        "stopped" | "stop" | "idle" => Some("stopped"),
+        _ => None,
     }
 }
 
