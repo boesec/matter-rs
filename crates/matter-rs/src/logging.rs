@@ -11,6 +11,14 @@
 //!   error.
 //! - `level` is the lowest level that is logged. A non-empty `RUST_LOG` replaces it with a full
 //!   filter (`RUST_LOG=info,rs_matter=debug`), as `tracing-subscriber` documents.
+//! - rs-matter's own records are capped at `info` ([`EngineCap`]): at `debug` and `trace` it logs
+//!   the arguments of every command and the decrypted messages, among them the Identity
+//!   Protection Key of `AddNOC`, the commissioning verifier of `OpenCommissioningWindow` and the
+//!   epoch keys of `KeySetWrite`. `engine_level` lifts the cap and gives the engine its own
+//!   level; under `RUST_LOG` the cap stays unless the filter names an engine target itself.
+//!   The cap matches by target prefix: every crate of rs-matter is `rs-matter` or
+//!   `rs-matter-*`, and its records carry their module path as target, so a crate that a new
+//!   rs-matter version adds is capped as well.
 //!
 //! The filter sits in a reloadable layer in front of every output, so a configuration reload
 //! can change `level` while the service runs ([`LogHandle::set_level`]); `format` and
@@ -26,11 +34,11 @@
 use std::io::{self, IsTerminal as _};
 
 use matter_rs_config::{LogFormat, LogLevel, LogSection};
-use tracing::Dispatch;
 use tracing::level_filters::LevelFilter;
+use tracing::{Dispatch, Level, Metadata, Subscriber};
 use tracing_log::AsLog as _;
 use tracing_subscriber::fmt::MakeWriter;
-use tracing_subscriber::layer::{Layer, Layered, SubscriberExt as _};
+use tracing_subscriber::layer::{Context, Layer, Layered, SubscriberExt as _};
 use tracing_subscriber::reload;
 use tracing_subscriber::{EnvFilter, Registry};
 
@@ -83,18 +91,93 @@ pub(crate) fn select_output(
     })
 }
 
-/// The filter: `RUST_LOG` when it is set and not empty, `[log].level` otherwise.
+/// The prefix of every log target of rs-matter: its crates are `rs-matter` and `rs-matter-*`,
+/// and their records carry their module path (`rs_matter_im`, `rs_matter_dm_core::log_utils`)
+/// as target.
+pub(crate) const ENGINE_TARGET: &str = "rs_matter";
+
+/// The most detailed level of rs-matter's records that is logged unless the cap is lifted.
+const ENGINE_CAP: Level = Level::INFO;
+
+/// Drops rs-matter's records below `info`, whatever the filter in front of it lets through.
+///
+/// It is a global filter of its own rather than a directive of the [`EnvFilter`], so that it
+/// also holds under a `RUST_LOG` filter (`RUST_LOG=debug`) and only ever removes records: it
+/// never lets through what the filter drops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EngineCap {
+    capped: bool,
+}
+
+impl EngineCap {
+    /// The cap in force.
+    pub(crate) const ON: Self = Self { capped: true };
+    /// The cap lifted on purpose (`engine_level`, or `RUST_LOG` naming an engine target).
+    pub(crate) const LIFTED: Self = Self { capped: false };
+
+    /// Whether a record of `target` at `level` is dropped.
+    fn drops(self, target: &str, level: Level) -> bool {
+        self.capped && level > ENGINE_CAP && target.starts_with(ENGINE_TARGET)
+    }
+}
+
+impl<S: Subscriber> Layer<S> for EngineCap {
+    fn enabled(&self, metadata: &Metadata<'_>, _: Context<'_, S>) -> bool {
+        !self.drops(metadata.target(), *metadata.level())
+    }
+}
+
+/// The filter and the engine cap: `RUST_LOG` when it is set and not empty, `[log].level` and
+/// `[log].engine_level` otherwise.
 ///
 /// # Errors
 ///
 /// A message when `RUST_LOG` is not a valid filter.
-pub(crate) fn filter(level: LogLevel, rust_log: Option<&str>) -> Result<EnvFilter, String> {
+pub(crate) fn filter(
+    level: LogLevel,
+    engine_level: Option<LogLevel>,
+    rust_log: Option<&str>,
+) -> Result<(EnvFilter, EngineCap), String> {
     match rust_log.map(str::trim).filter(|value| !value.is_empty()) {
-        Some(directives) => EnvFilter::builder()
-            .parse(directives)
-            .map_err(|error| format!("{FILTER_ENV} is not a valid log filter: {error}")),
-        None => Ok(EnvFilter::new(level_directive(level))),
+        Some(directives) => {
+            let filter = EnvFilter::builder()
+                .parse(directives)
+                .map_err(|error| format!("{FILTER_ENV} is not a valid log filter: {error}"))?;
+            let cap = if names_engine_target(directives) {
+                EngineCap::LIFTED
+            } else {
+                EngineCap::ON
+            };
+            Ok((filter, cap))
+        }
+        None => Ok(configured_filter(level, engine_level)),
     }
+}
+
+/// The filter and the cap of `[log].level` and `[log].engine_level`.
+fn configured_filter(level: LogLevel, engine_level: Option<LogLevel>) -> (EnvFilter, EngineCap) {
+    match engine_level {
+        None => (EnvFilter::new(level_directive(level)), EngineCap::ON),
+        Some(engine) => (
+            EnvFilter::new(format!(
+                "{},{ENGINE_TARGET}={}",
+                level_directive(level),
+                level_directive(engine)
+            )),
+            EngineCap::LIFTED,
+        ),
+    }
+}
+
+/// Whether one of the `RUST_LOG` directives names a target of rs-matter, which asks for its
+/// records on purpose: `rs_matter=debug`, `rs_matter_im=trace`, `rs_matter_sc[span]=debug`.
+fn names_engine_target(directives: &str) -> bool {
+    directives.split(',').any(|directive| {
+        directive
+            .split(['=', '['])
+            .next()
+            .is_some_and(|target| target.trim().starts_with(ENGINE_TARGET))
+    })
 }
 
 /// The filter directive of a configured level.
@@ -108,7 +191,7 @@ fn level_directive(level: LogLevel) -> &'static str {
     }
 }
 
-type Filtered = Layered<reload::Layer<EnvFilter, Registry>, Registry>;
+type Filtered = Layered<EngineCap, Layered<reload::Layer<EnvFilter, Registry>, Registry>>;
 
 /// A handle on the filter of the installed log; cloning gives another handle on the same one.
 #[derive(Clone, Debug)]
@@ -116,6 +199,8 @@ pub(crate) struct LogHandle {
     filter: reload::Handle<EnvFilter, Registry>,
     /// Whether `RUST_LOG` decided the filter, which then stays as it is.
     from_environment: bool,
+    /// The engine's own level the service started with; a reload does not change it.
+    engine_level: Option<LogLevel>,
     /// Whether the `log` facade (engine and rs-matter) needs its level kept in step.
     adjust_log_facade: bool,
 }
@@ -128,7 +213,7 @@ impl LogHandle {
         if self.from_environment {
             return false;
         }
-        let filter = EnvFilter::new(level_directive(level));
+        let (filter, _) = configured_filter(level, self.engine_level);
         let max_level = filter.max_level_hint().unwrap_or(LevelFilter::TRACE);
         if self.filter.reload(filter).is_err() {
             return false;
@@ -141,15 +226,16 @@ impl LogHandle {
 }
 
 /// Builds the subscriber for `output`, writing text and JSON to `writer`, and the handle on
-/// its filter.
+/// its filter. `engine_level` is the one the filter was built with, for a reload of `level`.
 ///
 /// # Errors
 ///
 /// A message when the journal cannot be reached, or JSON is asked for in a build without it.
 pub(crate) fn dispatch<W>(
     output: Output,
-    filter: EnvFilter,
+    (filter, cap): (EnvFilter, EngineCap),
     from_environment: bool,
+    engine_level: Option<LogLevel>,
     writer: W,
     ansi: bool,
 ) -> Result<(Dispatch, LogHandle), String>
@@ -168,10 +254,16 @@ where
     let handle = LogHandle {
         filter: handle,
         from_environment,
+        engine_level,
         adjust_log_facade: false,
     };
     Ok((
-        Dispatch::new(tracing_subscriber::registry().with(filter).with(layer)),
+        Dispatch::new(
+            tracing_subscriber::registry()
+                .with(filter)
+                .with(cap)
+                .with(layer),
+        ),
         handle,
     ))
 }
@@ -225,12 +317,19 @@ pub(crate) fn init(log: &LogSection) -> Result<(Output, LogHandle), String> {
     let output = select_output(log, cfg!(target_os = "linux"), cfg!(feature = "journald"))?;
     let rust_log = std::env::var(FILTER_ENV).ok();
     let from_environment = rust_log.as_deref().is_some_and(|v| !v.trim().is_empty());
-    let filter = filter(log.level, rust_log.as_deref())?;
+    let filter = filter(log.level, log.engine_level, rust_log.as_deref())?;
     // The `log` macros of the engine and rs-matter test this level before they build a record,
     // so that records the filter would drop cost nothing.
-    let max_level = filter.max_level_hint().unwrap_or(LevelFilter::TRACE);
+    let max_level = filter.0.max_level_hint().unwrap_or(LevelFilter::TRACE);
     let ansi = output == Output::Text && io::stderr().is_terminal();
-    let (dispatch, mut handle) = dispatch(output, filter, from_environment, io::stderr, ansi)?;
+    let (dispatch, mut handle) = dispatch(
+        output,
+        filter,
+        from_environment,
+        log.engine_level,
+        io::stderr,
+        ansi,
+    )?;
     handle.adjust_log_facade = true;
     tracing::dispatcher::set_global_default(dispatch)
         .map_err(|error| format!("cannot install the log: {error}"))?;
@@ -248,7 +347,10 @@ mod tests {
 
     use matter_rs_config::{LogFormat, LogLevel, LogSection};
 
-    use super::{LogHandle, Output, dispatch, filter, select_output};
+    use super::{
+        ENGINE_TARGET, EngineCap, LogHandle, Output, dispatch, filter, names_engine_target,
+        select_output,
+    };
 
     /// A writer that collects everything in memory.
     #[derive(Clone, Default)]
@@ -278,6 +380,7 @@ mod tests {
     fn section(format: LogFormat, journald: bool) -> LogSection {
         LogSection {
             level: LogLevel::Info,
+            engine_level: None,
             format,
             journald,
         }
@@ -309,15 +412,39 @@ mod tests {
         guard
     }
 
+    /// Runs `body` with a text subscriber of the configured `level` and `engine_level` (no
+    /// `RUST_LOG`) that writes to a buffer, and returns what it wrote.
+    fn capture_configured(
+        level: LogLevel,
+        engine_level: Option<LogLevel>,
+        body: impl FnOnce(),
+    ) -> String {
+        let _state = log_state();
+        let buffer = Buffer::default();
+        let writer = buffer.clone();
+        let filter = filter(level, engine_level, None).expect("a valid filter");
+        let (dispatch, _) = dispatch(
+            Output::Text,
+            filter,
+            false,
+            engine_level,
+            move || writer.clone(),
+            false,
+        )
+        .expect("a subscriber");
+        tracing::dispatcher::with_default(&dispatch, body);
+        buffer.text()
+    }
+
     /// Runs `body` with a subscriber of `output` and `level` that writes to a buffer, and
     /// returns what it wrote.
     fn capture(output: Output, directives: &str, body: impl FnOnce()) -> String {
         let _state = log_state();
         let buffer = Buffer::default();
         let writer = buffer.clone();
-        let filter = filter(LogLevel::Info, Some(directives)).expect("a valid filter");
-        let (dispatch, _) =
-            dispatch(output, filter, true, move || writer.clone(), false).expect("a subscriber");
+        let filter = filter(LogLevel::Info, None, Some(directives)).expect("a valid filter");
+        let (dispatch, _) = dispatch(output, filter, true, None, move || writer.clone(), false)
+            .expect("a subscriber");
         tracing::dispatcher::with_default(&dispatch, body);
         buffer.text()
     }
@@ -357,19 +484,20 @@ mod tests {
         if !std::path::Path::new("/run/systemd/journal/socket").exists() {
             return;
         }
-        let filter = filter(LogLevel::Info, None).unwrap();
-        assert!(dispatch(Output::Journald, filter, false, io::sink, false).is_ok());
+        let filter = filter(LogLevel::Info, None, None).unwrap();
+        assert!(dispatch(Output::Journald, filter, false, None, io::sink, false).is_ok());
     }
 
     /// Builds a text subscriber that writes to a buffer, with the handle on its filter.
     fn with_handle(from_environment: bool) -> (tracing::Dispatch, LogHandle, Buffer) {
         let buffer = Buffer::default();
         let writer = buffer.clone();
-        let filter = filter(LogLevel::Info, None).expect("a valid filter");
+        let filter = filter(LogLevel::Info, None, None).expect("a valid filter");
         let (dispatch, handle) = dispatch(
             Output::Text,
             filter,
             from_environment,
+            None,
             move || writer.clone(),
             false,
         )
@@ -444,21 +572,22 @@ mod tests {
 
     #[test]
     fn rust_log_replaces_the_level() {
-        let filter_of = |level, rust_log| filter(level, rust_log).unwrap().to_string();
+        let filter_of = |level, rust_log| filter(level, None, rust_log).unwrap().0.to_string();
         assert_eq!(filter_of(LogLevel::Warn, None), "warn");
         assert_eq!(filter_of(LogLevel::Debug, Some("  ")), "debug");
         assert_eq!(
             filter_of(LogLevel::Warn, Some("info,rs_matter=trace")),
             "rs_matter=trace,info"
         );
-        let invalid = filter(LogLevel::Info, Some("rs_matter=loud")).expect_err("invalid");
+        let invalid = filter(LogLevel::Info, None, Some("rs_matter=loud")).expect_err("invalid");
         assert!(invalid.contains("RUST_LOG"), "{invalid}");
     }
 
     #[cfg(feature = "log-json")]
     #[test]
     fn log_records_keep_their_target_and_level() {
-        let text = capture(Output::Json, "debug", || {
+        // Naming the engine target lifts the cap on its debug records.
+        let text = capture(Output::Json, "debug,rs_matter=debug", || {
             log::info!(target: "rs_matter::transport", "transport running");
             log::debug!(target: "rs_matter::mdns", "query answered");
             log::trace!(target: "rs_matter::mdns", "filtered out");
@@ -487,9 +616,9 @@ mod tests {
     #[cfg(not(feature = "log-json"))]
     #[test]
     fn json_output_needs_the_feature() {
-        let filter = filter(LogLevel::Info, None).unwrap();
+        let filter = filter(LogLevel::Info, None, None).unwrap();
         let refused =
-            dispatch(Output::Json, filter, false, io::sink, false).expect_err("not built in");
+            dispatch(Output::Json, filter, false, None, io::sink, false).expect_err("not built in");
         assert_eq!(
             refused,
             "this build has no JSON logging (feature `log-json`)"
@@ -513,5 +642,190 @@ mod tests {
             !text.contains('\u{1b}'),
             "no colours without a terminal: {text:?}"
         );
+    }
+
+    /// The Identity Protection Key of a test fabric, as rs-matter's command logging prints the
+    /// `AddNOC` arguments: a byte list in hex.
+    const IPK_HEX: &str = "0x74, 0x65, 0x6d, 0x70, 0x6f, 0x72, 0x61, 0x72, 0x79, 0x20, 0x69";
+
+    /// Writes records the way rs-matter's secret-carrying log sites do, with their real
+    /// targets (module paths of the pinned rs-matter), and records of our own crates.
+    fn emit_engine_and_own_records() {
+        let add_noc = format!(
+            "Endpt(0x00)::Cluster::OperationalCredentials(0x003e)::Cmd::AddNOC(0x06)\
+             (AddNOCRequest {{ ipk_value: [{IPK_HEX}] }}) -> Ok"
+        );
+        // The command dispatch of the generated cluster handlers.
+        log::debug!(target: "rs_matter_dm_core::log_utils", "{add_noc}");
+        // The Interaction Model's dump of every invoke request.
+        log::debug!(target: "rs_matter_im", "IM: Invoke request: {add_noc}");
+        // The decrypted payload of every received message.
+        log::trace!(target: "rs_matter_transport", "[rx payload]: {add_noc}");
+        log::trace!(target: "rs_matter_transport::proto_hdr", "{add_noc}");
+        // A crate under the old path, and one a future rs-matter might add.
+        log::debug!(target: "rs_matter::dm", "{add_noc}");
+        log::debug!(target: "rs_matter_future_crate::module", "{add_noc}");
+        tracing::debug!(target: "rs_matter_im", "native {add_noc}");
+        // What stays: the engine's own lines at info and above, and our crates at any level.
+        log::info!(target: "rs_matter_dm::clusters::noc", "Got Add NOC Request");
+        log::debug!(
+            target: "matter_rs_engine_rsmatter::handler",
+            "read: endpoint 3 cluster 0x0006 attribute 0x0000"
+        );
+        log::debug!(target: "matter_rs_adapter_mqtt::adapter", "mqtt > lamp/set 1");
+        tracing::debug!("from the binary");
+    }
+
+    /// The key of a fabric never reaches the log at the most detailed configured levels, while
+    /// our own crates log at those levels and the engine at `info`.
+    #[test]
+    fn debug_and_trace_keep_the_engine_secrets_out() {
+        for level in [LogLevel::Debug, LogLevel::Trace] {
+            let text = capture_configured(level, None, emit_engine_and_own_records);
+            assert!(
+                !text.contains(IPK_HEX),
+                "{level:?}: the IPK is logged: {text}"
+            );
+            assert!(!text.contains("ipk_value"), "{level:?}: {text}");
+            for present in [
+                "Got Add NOC Request",
+                "read: endpoint 3",
+                "mqtt > lamp/set 1",
+                "from the binary",
+            ] {
+                assert!(
+                    text.contains(present),
+                    "{level:?}: {present} missing in {text}"
+                );
+            }
+        }
+    }
+
+    /// A reload to `trace` keeps the cap: it is fixed when the log starts.
+    #[test]
+    fn a_reloaded_level_keeps_the_engine_capped() {
+        let _state = log_state();
+        let (dispatch, handle, buffer) = with_handle(false);
+        tracing::dispatcher::with_default(&dispatch, || {
+            assert!(handle.set_level(LogLevel::Trace));
+            emit_engine_and_own_records();
+        });
+        let text = buffer.text();
+        assert!(!text.contains(IPK_HEX), "the IPK is logged: {text}");
+        assert!(text.contains("mqtt > lamp/set 1"), "{text}");
+    }
+
+    /// `engine_level` lifts the cap and is the engine's level on its own, above or below
+    /// `level`; a reload of `level` keeps it.
+    #[test]
+    fn engine_level_lifts_the_cap() {
+        let text = capture_configured(LogLevel::Info, Some(LogLevel::Debug), || {
+            log::debug!(target: "rs_matter_im", "engine detail");
+            log::debug!(target: "matter_rs_adapter_mqtt", "own detail");
+        });
+        assert!(text.contains("engine detail"), "{text}");
+        assert!(!text.contains("own detail"), "{text}");
+
+        let text = capture_configured(LogLevel::Debug, Some(LogLevel::Warn), || {
+            log::info!(target: "rs_matter_im", "engine info");
+            log::warn!(target: "rs_matter_im", "engine warning");
+            log::debug!(target: "matter_rs_adapter_mqtt", "own detail");
+        });
+        assert!(!text.contains("engine info"), "{text}");
+        assert!(text.contains("engine warning"), "{text}");
+        assert!(text.contains("own detail"), "{text}");
+
+        let _state = log_state();
+        let buffer = Buffer::default();
+        let writer = buffer.clone();
+        let filter = filter(LogLevel::Info, Some(LogLevel::Debug), None).unwrap();
+        let (dispatch, handle) = dispatch(
+            Output::Text,
+            filter,
+            false,
+            Some(LogLevel::Debug),
+            move || writer.clone(),
+            false,
+        )
+        .unwrap();
+        tracing::dispatcher::with_default(&dispatch, || {
+            assert!(handle.set_level(LogLevel::Warn));
+            log::debug!(target: "rs_matter_im", "engine after reload");
+        });
+        assert!(buffer.text().contains("engine after reload"));
+    }
+
+    /// `RUST_LOG` keeps the cap unless one of its directives names an engine target; the cap
+    /// only removes records and never lets through what `RUST_LOG` drops.
+    #[test]
+    fn rust_log_keeps_the_cap_unless_it_names_the_engine() {
+        let text = capture(Output::Text, "debug", emit_engine_and_own_records);
+        assert!(!text.contains(IPK_HEX), "the IPK is logged: {text}");
+        assert!(text.contains("mqtt > lamp/set 1"), "{text}");
+
+        let text = capture(Output::Text, "trace,rs_matter_im=debug", || {
+            log::debug!(target: "rs_matter_im", "engine detail");
+        });
+        assert!(text.contains("engine detail"), "{text}");
+
+        let text = capture(Output::Text, "warn", || {
+            log::info!(target: "rs_matter_im", "engine info");
+        });
+        assert!(!text.contains("engine info"), "{text}");
+
+        for (directives, names) in [
+            ("debug", false),
+            ("debug,matter_rs_engine_rsmatter=trace", false),
+            ("info,rs_matter=debug", true),
+            ("rs_matter_sc", true),
+            ("warn, rs_matter_im[invoke]=trace", true),
+        ] {
+            assert_eq!(names_engine_target(directives), names, "{directives}");
+        }
+    }
+
+    /// Every crate of rs-matter in the lockfile is capped, so an upgrade that adds a crate
+    /// cannot slip past the cap; our own crates are not.
+    #[test]
+    fn the_cap_covers_every_rs_matter_crate() {
+        let lockfile =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"))
+                .expect("the workspace lockfile");
+        let crates: Vec<String> = lockfile
+            .lines()
+            .filter_map(|line| line.strip_prefix("name = \""))
+            .filter_map(|rest| rest.strip_suffix('"'))
+            .map(|name| name.replace('-', "_"))
+            .collect();
+        let engine: Vec<&String> = crates
+            .iter()
+            .filter(|name| name.starts_with("rs_matter"))
+            .collect();
+        assert!(
+            engine.len() >= 10,
+            "rs-matter crates in the lockfile: {engine:?}"
+        );
+        for name in engine {
+            let target = format!("{name}::module");
+            assert!(
+                EngineCap::ON.drops(&target, tracing::Level::DEBUG),
+                "{target} is not capped"
+            );
+            assert!(
+                !EngineCap::ON.drops(&target, tracing::Level::INFO),
+                "{target}"
+            );
+            assert!(
+                !EngineCap::LIFTED.drops(&target, tracing::Level::TRACE),
+                "{target}"
+            );
+        }
+        for name in crates.iter().filter(|name| name.starts_with("matter_rs")) {
+            assert!(
+                !EngineCap::ON.drops(name, tracing::Level::TRACE),
+                "{name} is capped"
+            );
+        }
+        assert_eq!(ENGINE_TARGET, "rs_matter");
     }
 }
