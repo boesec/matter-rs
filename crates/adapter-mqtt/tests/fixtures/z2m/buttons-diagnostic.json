@@ -1,0 +1,508 @@
+[
+  {
+    "disabled": false,
+    "interview_completed": true,
+    "interview_state": "SUCCESSFUL",
+    "interviewing": false,
+    "manufacturer": "Signify Netherlands B.V.",
+    "model_id": "ROM001",
+    "power_source": "Battery",
+    "supported": true,
+    "type": "EndDevice",
+    "ieee_address": "0x00000000000000a1",
+    "friendly_name": "button-1",
+    "network_address": 40001,
+    "definition": {
+      "exposes": [
+        {
+          "access": 1,
+          "category": "diagnostic",
+          "description": "Remaining battery in %, can take up to 24 hours before reported",
+          "label": "Battery",
+          "name": "battery",
+          "property": "battery",
+          "type": "numeric",
+          "unit": "%",
+          "value_max": 100,
+          "value_min": 0
+        },
+        {
+          "access": 1,
+          "category": "diagnostic",
+          "description": "Triggered action (e.g. a button click)",
+          "label": "Action",
+          "name": "action",
+          "property": "action",
+          "type": "enum",
+          "values": [
+            "on",
+            "off",
+            "press",
+            "hold",
+            "release"
+          ]
+        },
+        {
+          "access": 1,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)",
+          "label": "Linkquality",
+          "name": "linkquality",
+          "property": "linkquality",
+          "type": "numeric",
+          "unit": "lqi",
+          "value_max": 255,
+          "value_min": 0
+        }
+      ],
+      "model": "8718699693985",
+      "options": [
+        {
+          "access": 2,
+          "description": "Simulate a brightness value. If this device provides a brightness_move_up or brightness_move_down action it is possible to specify the update interval and delta. The action_brightness_delta indicates the delta for each interval.",
+          "features": [
+            {
+              "access": 2,
+              "description": "Delta per interval, 20 by default",
+              "label": "Delta",
+              "name": "delta",
+              "property": "delta",
+              "type": "numeric",
+              "value_min": 0
+            },
+            {
+              "access": 2,
+              "description": "Interval duration",
+              "label": "Interval",
+              "name": "interval",
+              "property": "interval",
+              "type": "numeric",
+              "unit": "ms",
+              "value_min": 0
+            }
+          ],
+          "label": "Simulated brightness",
+          "name": "simulated_brightness",
+          "property": "simulated_brightness",
+          "type": "composite"
+        }
+      ],
+      "source": "native",
+      "supports_ota": true,
+      "vendor": "Philips",
+      "description": "Button or sensor with an action expose"
+    }
+  },
+  {
+    "disabled": false,
+    "interview_completed": true,
+    "interview_state": "SUCCESSFUL",
+    "interviewing": false,
+    "manufacturer": "BOSCH",
+    "model_id": "RBSH-SWD-ZB",
+    "power_source": "Battery",
+    "supported": true,
+    "type": "EndDevice",
+    "ieee_address": "0x00000000000000a2",
+    "friendly_name": "button-2",
+    "network_address": 40002,
+    "definition": {
+      "exposes": [
+        {
+          "access": 1,
+          "description": "Indicates whether the device is opened or closed",
+          "label": "Contact",
+          "name": "contact",
+          "property": "contact",
+          "type": "binary",
+          "value_off": true,
+          "value_on": false
+        },
+        {
+          "access": 7,
+          "category": "config",
+          "description": "Activate the break function by pressing the operating button on the door/window contact twice. This means that the device temporarily stops reading the sensors.",
+          "label": "Break function",
+          "name": "break_function_enabled",
+          "property": "break_function_enabled",
+          "type": "binary",
+          "value_off": "OFF",
+          "value_on": "ON"
+        },
+        {
+          "access": 7,
+          "category": "config",
+          "description": "Here you can define how long the break function is activated for the door/window contact. Once the time limit has expired, the break ends automatically. The LED on the device will flash orange as long as the break is activated when this setting is being used.",
+          "label": "Automatic time limit for breaks",
+          "name": "break_function_timeout",
+          "presets": [
+            {
+              "description": "Disable automatic time limit",
+              "name": "disable",
+              "value": null
+            }
+          ],
+          "property": "break_function_timeout",
+          "type": "numeric",
+          "unit": "minutes",
+          "value_max": 15,
+          "value_min": 1
+        },
+        {
+          "access": 5,
+          "description": "Indicates whether the device is in break mode or not",
+          "label": "Break function state",
+          "name": "break_function_state",
+          "property": "break_function_state",
+          "type": "enum",
+          "values": [
+            "break_active",
+            "idle"
+          ]
+        },
+        {
+          "access": 5,
+          "category": "diagnostic",
+          "description": "Remaining battery in %",
+          "label": "Battery",
+          "name": "battery",
+          "property": "battery",
+          "type": "numeric",
+          "unit": "%",
+          "value_max": 100,
+          "value_min": 0
+        },
+        {
+          "access": 1,
+          "category": "diagnostic",
+          "description": "Empty battery indicator",
+          "label": "Battery low",
+          "name": "battery_low",
+          "property": "battery_low",
+          "type": "binary",
+          "value_off": false,
+          "value_on": true
+        },
+        {
+          "access": 1,
+          "category": "diagnostic",
+          "description": "Triggered action (e.g. a button click)",
+          "label": "Action",
+          "name": "action",
+          "property": "action",
+          "type": "enum",
+          "values": [
+            "long_press",
+            "single_press",
+            "none"
+          ]
+        },
+        {
+          "access": 1,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)",
+          "label": "Linkquality",
+          "name": "linkquality",
+          "property": "linkquality",
+          "type": "numeric",
+          "unit": "lqi",
+          "value_max": 255,
+          "value_min": 0
+        }
+      ],
+      "model": "BSEN-C2",
+      "options": [],
+      "source": "native",
+      "supports_ota": true,
+      "vendor": "Bosch",
+      "description": "Button or sensor with an action expose"
+    }
+  },
+  {
+    "disabled": false,
+    "interview_completed": true,
+    "interview_state": "SUCCESSFUL",
+    "interviewing": false,
+    "manufacturer": "Bosch",
+    "model_id": "RBSH-US4BTN-ZB-EU",
+    "power_source": "Battery",
+    "supported": true,
+    "type": "EndDevice",
+    "ieee_address": "0x00000000000000a3",
+    "friendly_name": "button-3",
+    "network_address": 40003,
+    "definition": {
+      "exposes": [
+        {
+          "access": 1,
+          "category": "diagnostic",
+          "description": "Indicates if the battery of this device is almost empty",
+          "label": "Battery low",
+          "name": "battery_low",
+          "property": "battery_low",
+          "type": "binary",
+          "value_off": false,
+          "value_on": true
+        },
+        {
+          "access": 1,
+          "category": "diagnostic",
+          "description": "Voltage of the battery in millivolts",
+          "label": "Voltage",
+          "name": "voltage",
+          "property": "voltage",
+          "type": "numeric",
+          "unit": "mV"
+        },
+        {
+          "access": 7,
+          "category": "config",
+          "description": "Specifies LED color (rgb) and pattern on short press as hex string.\n0-2: RGB value (e.g. ffffff = white)\n3: Light position (01=top, 02=bottom, 00=full)\n4-7: Durations for sequence fade-in -> on -> fade-out -> off (e.g. 01020102)\n8: Number of Repetitions (01=1 to ff=255)\nExample: ff1493000104010001",
+          "label": "LED config (top left short press)",
+          "name": "config_led_top_left_press",
+          "property": "config_led_top_left_press",
+          "type": "text"
+        },
+        {
+          "access": 7,
+          "category": "config",
+          "description": "Specifies LED color (rgb) and pattern on short press as hex string.\n0-2: RGB value (e.g. ffffff = white)\n3: Light position (01=top, 02=bottom, 00=full)\n4-7: Durations for sequence fade-in -> on -> fade-out -> off (e.g. 01020102)\n8: Number of Repetitions (01=1 to ff=255)\nExample: ff1493000104010001",
+          "label": "LED config (top right short press)",
+          "name": "config_led_top_right_press",
+          "property": "config_led_top_right_press",
+          "type": "text"
+        },
+        {
+          "access": 7,
+          "category": "config",
+          "description": "Specifies LED color (rgb) and pattern on short press as hex string.\n0-2: RGB value (e.g. ffffff = white)\n3: Light position (01=top, 02=bottom, 00=full)\n4-7: Durations for sequence fade-in -> on -> fade-out -> off (e.g. 01020102)\n8: Number of Repetitions (01=1 to ff=255)\nExample: ff1493000104010001",
+          "label": "LED config (bottom left short press)",
+          "name": "config_led_bottom_left_press",
+          "property": "config_led_bottom_left_press",
+          "type": "text"
+        },
+        {
+          "access": 7,
+          "category": "config",
+          "description": "Specifies LED color (rgb) and pattern on short press as hex string.\n0-2: RGB value (e.g. ffffff = white)\n3: Light position (01=top, 02=bottom, 00=full)\n4-7: Durations for sequence fade-in -> on -> fade-out -> off (e.g. 01020102)\n8: Number of Repetitions (01=1 to ff=255)\nExample: ff1493000104010001",
+          "label": "LED config (bottom right short press)",
+          "name": "config_led_bottom_right_press",
+          "property": "config_led_bottom_right_press",
+          "type": "text"
+        },
+        {
+          "access": 7,
+          "category": "config",
+          "description": "Specifies LED color (rgb) and pattern on long press as hex string.\n0-2: RGB value (e.g. ffffff = white)\n3: Light position (01=top, 02=bottom, 00=full)\n4-7: Durations for sequence fade-in -> on -> fade-out -> off (e.g. 01020102)\n8: Number of Repetitions (01=1 to ff=255)\nExample: ff4200000502050001",
+          "label": "LED config (top left long press)",
+          "name": "config_led_top_left_longpress",
+          "property": "config_led_top_left_longpress",
+          "type": "text"
+        },
+        {
+          "access": 7,
+          "category": "config",
+          "description": "Specifies LED color (rgb) and pattern on long press as hex string.\n0-2: RGB value (e.g. ffffff = white)\n3: Light position (01=top, 02=bottom, 00=full)\n4-7: Durations for sequence fade-in -> on -> fade-out -> off (e.g. 01020102)\n8: Number of Repetitions (01=1 to ff=255)\nExample: ff4200000502050001",
+          "label": "LED config (top right long press)",
+          "name": "config_led_top_right_longpress",
+          "property": "config_led_top_right_longpress",
+          "type": "text"
+        },
+        {
+          "access": 7,
+          "category": "config",
+          "description": "Specifies LED color (rgb) and pattern on long press as hex string.\n0-2: RGB value (e.g. ffffff = white)\n3: Light position (01=top, 02=bottom, 00=full)\n4-7: Durations for sequence fade-in -> on -> fade-out -> off (e.g. 01020102)\n8: Number of Repetitions (01=1 to ff=255)\nExample: ff4200000502050001",
+          "label": "LED config (bottom left long press)",
+          "name": "config_led_bottom_left_longpress",
+          "property": "config_led_bottom_left_longpress",
+          "type": "text"
+        },
+        {
+          "access": 7,
+          "category": "config",
+          "description": "Specifies LED color (rgb) and pattern on long press as hex string.\n0-2: RGB value (e.g. ffffff = white)\n3: Light position (01=top, 02=bottom, 00=full)\n4-7: Durations for sequence fade-in -> on -> fade-out -> off (e.g. 01020102)\n8: Number of Repetitions (01=1 to ff=255)\nExample: ff4200000502050001",
+          "label": "LED config (bottom right long press)",
+          "name": "config_led_bottom_right_longpress",
+          "property": "config_led_bottom_right_longpress",
+          "type": "text"
+        },
+        {
+          "access": 1,
+          "category": "diagnostic",
+          "description": "Triggered action (e.g. a button click)",
+          "label": "Action",
+          "name": "action",
+          "property": "action",
+          "type": "enum",
+          "values": [
+            "button_top_left_release",
+            "button_top_right_release",
+            "button_bottom_left_release",
+            "button_bottom_right_release",
+            "button_top_left_longpress",
+            "button_top_right_longpress",
+            "button_bottom_left_longpress",
+            "button_bottom_right_longpress",
+            "button_top_left_longpress_release",
+            "button_top_right_longpress_release",
+            "button_bottom_left_longpress_release",
+            "button_bottom_right_longpress_release"
+          ]
+        },
+        {
+          "access": 1,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)",
+          "label": "Linkquality",
+          "name": "linkquality",
+          "property": "linkquality",
+          "type": "numeric",
+          "unit": "lqi",
+          "value_max": 255,
+          "value_min": 0
+        }
+      ],
+      "model": "BHI-US",
+      "options": [
+        {
+          "access": 7,
+          "description": "Specifies LED color (rgb) and pattern of the confirmation response as hex string.\n0-2: RGB value (e.g. ffffff = white)\n3: Light position (01=top, 02=bottom, 00=full)\n4-7: Durations for sequence fade-in -> on -> fade-out -> off (e.g. 01020102)\n8: Number of Repetitions (01=1 to ff=255)\nExample: 30ff00000102010001",
+          "label": "LED config (confirmation response)",
+          "name": "led_response",
+          "property": "led_response",
+          "type": "text"
+        }
+      ],
+      "source": "native",
+      "supports_ota": false,
+      "vendor": "Bosch",
+      "description": "Button or sensor with an action expose"
+    }
+  },
+  {
+    "disabled": false,
+    "interview_completed": true,
+    "interview_state": "SUCCESSFUL",
+    "interviewing": false,
+    "manufacturer": "IKEA of Sweden",
+    "model_id": "RODRET Dimmer",
+    "power_source": "Battery",
+    "supported": true,
+    "type": "EndDevice",
+    "ieee_address": "0x00000000000000a4",
+    "friendly_name": "button-4",
+    "network_address": 40004,
+    "definition": {
+      "exposes": [
+        {
+          "access": 2,
+          "category": "config",
+          "description": "Initiate device identification. This device is asleep by default.You may need to wake it up first before sending the identify command.",
+          "label": "Identify",
+          "name": "identify",
+          "property": "identify",
+          "type": "enum",
+          "values": [
+            "identify"
+          ]
+        },
+        {
+          "access": 5,
+          "category": "diagnostic",
+          "description": "Remaining battery in %",
+          "label": "Battery",
+          "name": "battery",
+          "property": "battery",
+          "type": "numeric",
+          "unit": "%",
+          "value_max": 100,
+          "value_min": 0
+        },
+        {
+          "access": 5,
+          "category": "diagnostic",
+          "description": "Reported battery voltage in millivolts",
+          "label": "Voltage",
+          "name": "voltage",
+          "property": "voltage",
+          "type": "numeric",
+          "unit": "mV"
+        },
+        {
+          "access": 1,
+          "category": "diagnostic",
+          "description": "Triggered action (e.g. a button click)",
+          "label": "Action",
+          "name": "action",
+          "property": "action",
+          "type": "enum",
+          "values": [
+            "on",
+            "off",
+            "brightness_move_up",
+            "brightness_move_down",
+            "brightness_stop"
+          ]
+        },
+        {
+          "access": 1,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)",
+          "label": "Linkquality",
+          "name": "linkquality",
+          "property": "linkquality",
+          "type": "numeric",
+          "unit": "lqi",
+          "value_max": 255,
+          "value_min": 0
+        }
+      ],
+      "model": "E2201",
+      "options": [
+        {
+          "access": 2,
+          "description": "Sets the duration of the identification procedure in seconds (i.e., how long the device would flash).The value ranges from 1 to 30 seconds (default: 3).",
+          "label": "Identify timeout",
+          "name": "identify_timeout",
+          "property": "identify_timeout",
+          "type": "numeric",
+          "value_max": 30,
+          "value_min": 1
+        },
+        {
+          "access": 2,
+          "description": "Simulate a brightness value. If this device provides a brightness_move_up or brightness_move_down action it is possible to specify the update interval and delta. The action_brightness_delta indicates the delta for each interval.",
+          "features": [
+            {
+              "access": 2,
+              "description": "Delta per interval, 20 by default",
+              "label": "Delta",
+              "name": "delta",
+              "property": "delta",
+              "type": "numeric",
+              "value_min": 0
+            },
+            {
+              "access": 2,
+              "description": "Interval duration",
+              "label": "Interval",
+              "name": "interval",
+              "property": "interval",
+              "type": "numeric",
+              "unit": "ms",
+              "value_min": 0
+            }
+          ],
+          "label": "Simulated brightness",
+          "name": "simulated_brightness",
+          "property": "simulated_brightness",
+          "type": "composite"
+        }
+      ],
+      "source": "native",
+      "supports_ota": true,
+      "vendor": "IKEA",
+      "description": "Button or sensor with an action expose"
+    }
+  }
+]
