@@ -467,22 +467,32 @@ topic and no fixed `value`: naming one is a configuration error.
 - A command sets the target and the direction from the last reported position to it. Open and
   close move every axis the covering has a position for; stop makes the current position the
   target and ends the movement.
-- The next reported position ends the movement, and the target follows the position: the
-  covering is where it says it is, wherever a controller wanted it. A source that reports
-  positions on the way is therefore shown as stopped from its first report on, unless it also
-  reports its movement.
+- A position reported on the way to the target is the current position and nothing more: the
+  target stays as commanded and the covering stays opening or closing. The movement ends, and
+  the target follows the position, when a reported position comes within 1 % (100 hundredths)
+  of the target, passes it, or is more than 1 % further from the target than the position
+  before (the covering was turned round, at its wall switch for example); a position that is
+  not known (null) ends the movement and leaves the target. One percent is the step of a
+  source that reports whole percents. A covering stopped on the way, which then reports
+  nothing more, is ended by the travel timeout below.
+- While nothing moves, a reported position becomes the target too: a covering moved at its
+  wall switch, without a command, is where it is meant to be, and is not shown as moving.
 - With `moving` in the mapping the source owns the status: commands no longer change it, a
   position reported while the source says `opening` or `closing` leaves the target alone, and
   the target follows the position once the source says `stopped`. In a JSON message that
-  carries both, the movement is read first.
+  carries both, the movement is read first. Where a source can say whether the covering moves,
+  mapping `moving` is the better choice: the bridge then shows a stop at the wall switch at
+  once instead of after the travel timeout.
 - A covering without `position` is never shown as moving: nothing would ever end the movement.
 
 **Travel timeout.** A covering whose movement the bridge derives (no `moving` in the mapping)
 ends its movement on its own when the source stays silent: `OperationalStatus` goes back to
-stopped once `travel_timeout` seconds have passed after the last command without a position
-report. The targets stay as commanded, and a position the source reports later is taken as it
-is. A position report that ends the movement cancels the timer; a report that leaves an axis
-moving, or a new command, restarts it. `travel_timeout` is an integer from 1 to 3600 in the
+stopped once `travel_timeout` seconds have passed after the last command or position report.
+When the source reported positions during the movement, the covering came to rest at the last
+of them, and the target of each moving axis follows its position; when it reported none, the
+targets stay as commanded, and a position the source reports later is taken as it is. A
+position report that ends the movement cancels the timer; a report that leaves an axis moving,
+or a new command, restarts it. `travel_timeout` is an integer from 1 to 3600 in the
 covering's mapping (in the entry of the part for a composed device) and is 120 when absent;
 anything else is a configuration error at the key, as is naming it for a covering that maps
 `moving`: the source owns the status there, and the bridge never ends it. The Zigbee2MQTT
@@ -618,7 +628,10 @@ Following section 11: the lifecycle (connecting, connected, subscribed, device a
 reachable or unreachable, stopping) at `info`; a lost connection at `warn` once, with the delay
 before the next attempt, and the following attempts at `debug` (a TLS failure at `warn` at every
 attempt); raw traffic at `debug` with the
-prefixes `mqtt >` (published) and `mqtt <` (received); a value the bridge refuses at `warn`; a
+prefixes `mqtt >` (published) and `mqtt <` (received), a received payload shown whole up to
+2048 bytes and cut after that with its length named; every value a mapping reads from a
+received payload at `debug`, as `<device>: part <n> <item> = <value> from <topic>`, so that the
+values stay visible in a long state message; a value the bridge refuses at `warn`; a
 payload the mapping cannot read at `debug`, and so a payload on an availability topic that its
 payload map does not list, an action value that no events table of its device lists (once per
 value and device) and a retained action.
@@ -691,6 +704,7 @@ the access bits for state and set) is left out, and the comment above the table 
 | `cover` with `state` | `window-covering` | `command` to `/state` with the values `OPEN`, `CLOSE` and `STOP`; see [Covers](#covers) |
 | … and `position` | the same, position aware | `position` from `/position`, `scale` from its range, `invert = true` unless `invert_cover` is set |
 | … and `tilt` | the same, with tilt | `tilt` from `/tilt`, as `position` |
+| … and an enum `motor_state` or `moving` beside it | the same, reporting its movement | `moving` from its property, with a `map` of its words; see [Covers](#covers) |
 | `climate` with `local_temperature` and a setpoint | `thermostat` | `local-temperature` and the setpoints with `factor = 100`, the limits as fixed values from the exposed ranges, `system-mode` and `running-state` with a `map` of the values the exposes list; see [Climates](#climates) |
 
 A colour light without a colour temperature becomes a `dimmable-light`, because an
@@ -761,8 +775,24 @@ device that is listed there without the option has the default.
 | not known: no bridge information, the device is not listed in it, or the option is no boolean | `invert = true`, the default of Zigbee2MQTT | that the option could not be read, the default is assumed, and what to change when the covering runs the wrong way |
 
 The direction is the one thing of this mapping that cannot be seen in the device list, so the
-comment always names what was assumed. A top-level `moving` expose, which a few covers have, is
-not imported; map it by hand as `moving` where a device has it.
+comment always names what was assumed.
+
+**Movement.** Whether a cover moves is not part of the `cover` expose. Devices that report it
+expose an enum beside it: `motor_state` (`stopped`, `opening`, `closing`, as the Bosch
+BMCT-SLZ in shutter mode) or `moving` (`UP`, `DOWN`, `STOP`). The import maps it as the
+covering's `moving` item when it is published and on the cover's endpoint, so that the source
+owns the movement ([Window coverings](#28-window-coverings)). Its words are read without
+regard to case: `opening` and `up` open, `closing` and `down` close, `stopped`, `stop` and
+`idle` stand still. All three movements need a word, or the enum is not mapped and the comment
+says why; a further word (`unknown`) is left out of the `map` and named in the comment, and a
+report of it is refused.
+
+```toml
+[devices.z2m-0x0000000000000b09.mapping.items.moving]
+status = "zigbee2mqtt/Study shutter"
+path = "/motor_state"
+map = { "closing" = "closing", "opening" = "opening", "stopped" = "stopped" }
+```
 
 #### Climates
 
@@ -884,8 +914,10 @@ tables) is refused and left alone.
 - **Covers.** Check the direction once after the import: open the covering from a controller
   and see that it opens. The comment above the table says which direction the import assumed
   and what to change ([Covers](#covers)). Zigbee2MQTT publishes the position when the device
-  reports it, which for many motors is only at the end of a movement; the bridge shows the
-  covering as moving until then, or until its travel timeout of 120 s has passed
+  reports it, which for many motors is only at the end of a movement and for others once a
+  second on the way. Without a `motor_state` or `moving` expose the bridge derives the
+  movement: it shows the covering as moving until a position arrives at the target, or until
+  its travel timeout of 120 s after the last report has passed
   ([Window coverings](#28-window-coverings)).
 - **Thermostats.** Zigbee2MQTT takes and publishes temperatures in degrees; the bridge accepts
   a setpoint in hundredths of a degree, so a controller may write a value the device rounds to
