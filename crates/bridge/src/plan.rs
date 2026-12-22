@@ -345,6 +345,12 @@ fn validate_spec(spec: &DeviceSpec, specs: &mut SharedSpecs) -> Result<(), Error
                     reason: alloc::format!("part {index} lists extra cluster {} twice", extra.id),
                 });
             }
+            if let Some(problem) = extra.manage_write_problem() {
+                return Err(Error::InvalidSpec {
+                    key: spec.key.clone(),
+                    reason: alloc::format!("part {index}: {problem}"),
+                });
+            }
         }
     }
     Ok(())
@@ -369,7 +375,12 @@ fn extra_cluster_specs(part: &crate::model::PartSpec) -> Vec<ClusterSpec> {
             attributes: cluster
                 .attributes
                 .iter()
-                .map(|attribute| AttributeSpec::raw(Attribute::Raw(cluster.id, *attribute)))
+                .map(|attribute| {
+                    AttributeSpec::raw(
+                        Attribute::Raw(cluster.id, *attribute),
+                        cluster.write_needs_manage(*attribute),
+                    )
+                })
                 .collect(),
             commands: cluster.accepted_commands.clone(),
             events: cluster.events.clone(),
@@ -397,6 +408,7 @@ fn bdbi_cluster() -> ClusterSpec {
                 range: None,
                 initial: Initial::Device,
                 access: Access::Persisted,
+                manage_writes: true,
             },
             AttributeSpec {
                 attribute: Attribute::Raw(bdbi::CLUSTER, bdbi::REACHABLE),
@@ -405,6 +417,7 @@ fn bdbi_cluster() -> ClusterSpec {
                 range: None,
                 initial: Initial::Device,
                 access: Access::ReadOnly,
+                manage_writes: false,
             },
             AttributeSpec {
                 attribute: Attribute::Raw(bdbi::CLUSTER, bdbi::UNIQUE_ID),
@@ -413,6 +426,7 @@ fn bdbi_cluster() -> ClusterSpec {
                 range: None,
                 initial: Initial::Device,
                 access: Access::ReadOnly,
+                manage_writes: false,
             },
         ],
         commands: Vec::new(),
@@ -606,7 +620,12 @@ fn assemble(
             accepted_commands: cluster.commands.clone(),
             generated_commands: Vec::new(),
             events: cluster.events.clone(),
-            manage_writes: vec![],
+            manage_writes: cluster
+                .attributes
+                .iter()
+                .filter(|a| a.manage_writes)
+                .map(|a| a.attribute.path().1)
+                .collect(),
         }
     }));
     let description = EndpointDescription {
@@ -647,7 +666,8 @@ mod tests {
     use super::{DevicePlan, Numbers, SharedSpecs, plan_device, unique_id};
     use crate::error::Error;
     use crate::ids::{
-        bridged_device_basic_information as bdbi, color_control, device_type, window_covering,
+        bridged_device_basic_information as bdbi, color_control, device_type, identify, on_off,
+        window_covering,
     };
     use crate::kinds::DeviceKind;
     use crate::model::{
@@ -1044,6 +1064,71 @@ mod tests {
                 &mut SharedSpecs::new()
             ),
             Err(Error::InvalidSpec { reason, .. }) if reason.contains("bridge serves it")
+        ));
+    }
+
+    /// Every cluster description of a device carries the attributes whose writes need Manage:
+    /// the bridge's own clusters from their specification, an extra cluster as the adapter
+    /// declared it.
+    #[test]
+    fn descriptions_carry_the_manage_writes() {
+        let vendor = ClusterId::new(0xFFF1_FC01);
+        let (managed, operated) = (AttributeId::new(1), AttributeId::new(2));
+        let mut spec = DeviceSpec::single(key("dev"), "Device", DeviceKind::OnOffLight);
+        spec.parts[0].extra_clusters.push(ClusterDescription {
+            id: vendor,
+            revision: 1,
+            feature_map: 0,
+            attributes: vec![managed, operated],
+            accepted_commands: vec![],
+            generated_commands: vec![],
+            events: vec![],
+            manage_writes: vec![managed],
+        });
+        let plan = plan_device(
+            &spec,
+            &InitialValues::new()
+                .value(Attribute::OnOff, true)
+                .value(Attribute::Raw(vendor, managed), Value::U8(1))
+                .value(Attribute::Raw(vendor, operated), Value::U8(2)),
+            &Numbers {
+                parent: None,
+                parts: vec![EndpointId::new(2)],
+            },
+            &none,
+            &mut SharedSpecs::new(),
+        )
+        .unwrap();
+        let description = &plan.descriptions[0];
+        let manage = |cluster: ClusterId| {
+            description
+                .cluster(cluster)
+                .expect("the cluster is described")
+                .manage_writes
+                .clone()
+        };
+        assert_eq!(manage(identify::CLUSTER), vec![]);
+        assert_eq!(manage(on_off::CLUSTER), vec![on_off::START_UP_ON_OFF]);
+        assert_eq!(manage(bdbi::CLUSTER), vec![bdbi::NODE_LABEL]);
+        assert_eq!(manage(vendor), vec![managed]);
+        for cluster in &description.clusters {
+            assert_eq!(cluster.manage_write_problem(), None, "{}", cluster.id);
+        }
+
+        // An extra cluster whose manage list names an attribute it does not list is refused.
+        spec.parts[0].extra_clusters[0].manage_writes = vec![AttributeId::new(9)];
+        assert!(matches!(
+            plan_device(
+                &spec,
+                &InitialValues::new(),
+                &Numbers {
+                    parent: None,
+                    parts: vec![EndpointId::new(2)],
+                },
+                &none,
+                &mut SharedSpecs::new()
+            ),
+            Err(Error::InvalidSpec { reason, .. }) if reason.contains("not listed")
         ));
     }
 

@@ -370,6 +370,11 @@ pub(crate) struct AttributeSpec {
     pub initial: Initial,
     /// The access controllers have.
     pub access: Access,
+    /// Whether a controller needs the Manage privilege to write it (`writePrivilege="manage"`
+    /// in the cluster's 1.6 data model definition) instead of Operate. Set for every such
+    /// attribute the bridge serves, read-only ones included: the privilege is checked before
+    /// the bridge decides whether a write is supported.
+    pub manage_writes: bool,
 }
 
 impl AttributeSpec {
@@ -381,7 +386,14 @@ impl AttributeSpec {
             range: None,
             initial,
             access,
+            manage_writes: false,
         }
+    }
+
+    /// Marks the attribute as written with the Manage privilege.
+    const fn manage_writes(mut self) -> Self {
+        self.manage_writes = true;
+        self
     }
 
     const fn nullable(mut self) -> Self {
@@ -395,8 +407,8 @@ impl AttributeSpec {
     }
 
     /// An attribute of an extra cluster: any kind, every value accepted, written values go to
-    /// the adapter.
-    pub(crate) const fn raw(attribute: Attribute) -> Self {
+    /// the adapter; written with Manage when the adapter says so.
+    pub(crate) const fn raw(attribute: Attribute, manage_writes: bool) -> Self {
         Self {
             attribute,
             kind: None,
@@ -404,6 +416,7 @@ impl AttributeSpec {
             range: None,
             initial: Initial::Required,
             access: Access::ReadOnly,
+            manage_writes,
         }
     }
 
@@ -564,7 +577,8 @@ fn on_off_cluster() -> ClusterSpec {
                 Access::Persisted,
             )
             .nullable()
-            .range(0, 2),
+            .range(0, 2)
+            .manage_writes(),
         ],
         commands: vec![
             on_off::OFF,
@@ -632,7 +646,8 @@ fn level_control_cluster() -> ClusterSpec {
                 Initial::Default(Value::Null),
                 Access::Persisted,
             )
-            .nullable(),
+            .nullable()
+            .manage_writes(),
         ],
         commands: vec![
             level_control::MOVE_TO_LEVEL,
@@ -801,7 +816,8 @@ fn color_control_cluster(features: u32) -> ClusterSpec {
                 Access::Persisted,
             )
             .nullable()
-            .range(i64::from(color_control::MIN_MIREDS), max_coordinate),
+            .range(i64::from(color_control::MIN_MIREDS), max_coordinate)
+            .manage_writes(),
         );
         commands.extend([
             color_control::MOVE_TO_COLOR_TEMPERATURE,
@@ -1105,7 +1121,8 @@ fn window_covering_cluster(features: Features) -> ClusterSpec {
     if tilt {
         attributes.push(position(Attribute::TiltPosition));
     }
-    attributes.push(fixed(window_covering::MODE, 0));
+    // Read-only here, but the specification guards its writes with Manage.
+    attributes.push(fixed(window_covering::MODE, 0).manage_writes());
 
     let mut commands = vec![
         window_covering::UP_OR_OPEN,
@@ -1145,13 +1162,15 @@ fn thermostat_cluster(features: Features) -> ClusterSpec {
     };
     let required =
         |attribute: Attribute| temperature(attribute, Initial::Required, Access::ReadOnly);
-    // A limit a user could narrow: it starts as, and follows, the absolute limit.
+    // A limit a user could narrow: it starts as, and follows, the absolute limit. Read-only
+    // here, but the specification guards its writes with Manage.
     let follower = |id| {
         temperature(
             Attribute::Raw(thermostat::CLUSTER, id),
             Initial::Default(Value::I16(0)),
             Access::ReadOnly,
         )
+        .manage_writes()
     };
     let setpoint =
         |attribute: Attribute| temperature(attribute, Initial::Required, Access::Writable);
@@ -1200,18 +1219,22 @@ fn thermostat_cluster(features: Features) -> ClusterSpec {
                 Initial::Required,
                 Access::ReadOnly,
             )
-            .range(0, i64::from(thermostat::DEAD_BAND_MAX)),
+            .range(0, i64::from(thermostat::DEAD_BAND_MAX))
+            .manage_writes(),
         );
     }
-    attributes.push(AttributeSpec::new(
-        Attribute::Raw(
-            thermostat::CLUSTER,
-            thermostat::CONTROL_SEQUENCE_OF_OPERATION,
-        ),
-        Kind::U8,
-        Initial::Default(Value::U8(sequence)),
-        Access::ReadOnly,
-    ));
+    attributes.push(
+        AttributeSpec::new(
+            Attribute::Raw(
+                thermostat::CLUSTER,
+                thermostat::CONTROL_SEQUENCE_OF_OPERATION,
+            ),
+            Kind::U8,
+            Initial::Default(Value::U8(sequence)),
+            Access::ReadOnly,
+        )
+        .manage_writes(),
+    );
     attributes.push(
         AttributeSpec::new(
             Attribute::SystemMode,
@@ -1219,7 +1242,8 @@ fn thermostat_cluster(features: Features) -> ClusterSpec {
             Initial::Required,
             Access::Writable,
         )
-        .range(0, i64::from(thermostat::MODE_MAX)),
+        .range(0, i64::from(thermostat::MODE_MAX))
+        .manage_writes(),
     );
     if features.has(PartFeature::RunningState) {
         attributes.push(
@@ -1511,6 +1535,84 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The attributes of every cluster the device kinds serve whose writes need Manage, with
+    /// every feature of each kind on (the most attributes a part can have). The 1.6 data model
+    /// (`data_model/1.6/clusters/*.xml` of <https://github.com/project-chip/connectedhomeip>)
+    /// marks each of them `writePrivilege="manage"`; every other writable attribute these
+    /// clusters serve is `writePrivilege="operate"`.
+    #[test]
+    fn manage_writes_per_cluster_follow_the_specification() {
+        use alloc::collections::BTreeMap;
+        use matter_rs_engine::{AttributeId, ClusterId};
+
+        use crate::ids::{
+            boolean_state, illuminance_measurement, level_control, occupancy_sensing, on_off,
+            pressure_measurement, relative_humidity_measurement, temperature_measurement,
+        };
+
+        let mut served: BTreeMap<ClusterId, Vec<AttributeId>> = BTreeMap::new();
+        for kind in DeviceKind::ALL {
+            let features: Vec<PartFeature> = PartFeature::ALL
+                .into_iter()
+                .filter(|feature| kind.has_feature(*feature))
+                .collect();
+            for cluster in kind.clusters_with(Features::of(&features)) {
+                let manage: Vec<AttributeId> = cluster
+                    .attributes
+                    .iter()
+                    .filter(|a| a.manage_writes)
+                    .map(|a| a.attribute.path().1)
+                    .collect();
+                let previous = served.insert(cluster.id, manage.clone());
+                if let Some(previous) = previous {
+                    assert_eq!(previous, manage, "{kind:?}: cluster {}", cluster.id);
+                }
+            }
+        }
+        let expected: BTreeMap<ClusterId, Vec<AttributeId>> = [
+            (identify::CLUSTER, vec![]),
+            // StartUpOnOff (OnOff.xml).
+            (on_off::CLUSTER, vec![on_off::START_UP_ON_OFF]),
+            // StartUpCurrentLevel (LevelControl.xml).
+            (
+                level_control::CLUSTER,
+                vec![level_control::START_UP_CURRENT_LEVEL],
+            ),
+            // StartUpColorTemperatureMireds (ColorControl.xml).
+            (
+                color_control::CLUSTER,
+                vec![color_control::START_UP_COLOR_TEMPERATURE_MIREDS],
+            ),
+            (boolean_state::CLUSTER, vec![]),
+            (temperature_measurement::CLUSTER, vec![]),
+            (relative_humidity_measurement::CLUSTER, vec![]),
+            (pressure_measurement::CLUSTER, vec![]),
+            (illuminance_measurement::CLUSTER, vec![]),
+            // HoldTime and the sensor delays are Manage too, but not served.
+            (occupancy_sensing::CLUSTER, vec![]),
+            (sw::CLUSTER, vec![]),
+            // Mode (WindowCovering.xml).
+            (wc::CLUSTER, vec![wc::MODE]),
+            // The setpoint limits, MinSetpointDeadBand, ControlSequenceOfOperation and
+            // SystemMode (Thermostat.xml); the occupied setpoints are Operate.
+            (
+                th::CLUSTER,
+                vec![
+                    th::MIN_HEAT_SETPOINT_LIMIT,
+                    th::MAX_HEAT_SETPOINT_LIMIT,
+                    th::MIN_COOL_SETPOINT_LIMIT,
+                    th::MAX_COOL_SETPOINT_LIMIT,
+                    th::MIN_SETPOINT_DEAD_BAND,
+                    th::CONTROL_SEQUENCE_OF_OPERATION,
+                    th::SYSTEM_MODE,
+                ],
+            ),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(served, expected);
     }
 
     fn thermostat(features: &[PartFeature]) -> ClusterSpec {
@@ -1920,10 +2022,10 @@ mod tests {
         assert!(on.check(&Value::Null).unwrap_err().contains("null"));
         assert_eq!(on.check(&Value::Bool(true)), Ok(Value::Bool(true)));
 
-        let raw = AttributeSpec::raw(Attribute::Raw(
-            color_control::CLUSTER,
-            identify::IDENTIFY_TIME,
-        ));
+        let raw = AttributeSpec::raw(
+            Attribute::Raw(color_control::CLUSTER, identify::IDENTIFY_TIME),
+            false,
+        );
         assert_eq!(raw.check(&Value::List(vec![])), Ok(Value::List(vec![])));
     }
 }
