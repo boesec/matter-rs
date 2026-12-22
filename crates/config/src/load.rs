@@ -12,7 +12,7 @@ use toml::Spanned;
 use toml::de::{DeTable, DeValue};
 
 use crate::adapters::{AdapterConfig, AdapterKind, adapter_kinds};
-use crate::capacity::{EndpointCapacity, endpoints_needed};
+use crate::capacity::{EndpointCapacity, alexa_size_warning, endpoints_needed};
 use crate::diagnostic::{Collector, Report};
 use crate::environment::Environment;
 use crate::error::Error;
@@ -645,7 +645,8 @@ fn device_endpoints(_device: &crate::model::DeviceSection) -> usize {
 /// The endpoint capacity of the configuration: what the devices of the file and of its devices
 /// file (`included_endpoints`, the endpoints of each of its devices) need against
 /// `node.max_endpoints`, or against the limit derived from the need. A configuration that needs
-/// more than the limit is an error that names both.
+/// more than the limit is an error that names both. One whose devices take more endpoints than
+/// Amazon Alexa was seen to commission gets a warning.
 fn check_endpoint_capacity(
     file: &ConfigFile,
     included_endpoints: &[usize],
@@ -662,16 +663,26 @@ fn check_endpoint_capacity(
         .node
         .max_endpoints
         .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX));
+    let devices_span = || {
+        if value_at(document, &["devices"]).is_some() {
+            span_at(document, &["devices"])
+        } else {
+            // Every device comes from the devices file.
+            span_at(document, &["devices_file"])
+        }
+    };
     match EndpointCapacity::new(needed, max_endpoints) {
-        Ok(capacity) => Some(capacity),
+        Ok(capacity) => {
+            if let Some(warning) = alexa_size_warning(needed) {
+                out.warning(&devices_span(), warning);
+            }
+            Some(capacity)
+        }
         Err(error) => {
             let span = if error.configured {
                 span_at(document, &["node", "max_endpoints"])
-            } else if value_at(document, &["devices"]).is_some() {
-                span_at(document, &["devices"])
             } else {
-                // Every device comes from the devices file.
-                span_at(document, &["devices_file"])
+                devices_span()
             };
             out.error(&span, error.to_string());
             None

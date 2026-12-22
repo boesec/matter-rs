@@ -29,6 +29,39 @@ pub const MIN_ENDPOINT_HEADROOM: usize = 16;
 /// reserved, which leaves `0` to `0xFFFE`.
 pub const MAX_ENDPOINTS: usize = 0xFFFF;
 
+/// The most device endpoints (endpoints of bridged devices and their parts, without endpoint 0
+/// and the aggregator) with which Amazon Alexa was seen to commission the bridge.
+///
+/// An Echo reads the `PartsList` of endpoint 0 right after it has opened its first operational
+/// session and, when the list is too long, gives up without a word: it disarms the fail-safe and
+/// the Alexa app reports a setup error. Measured against an Echo Dot in December 2026: 99 device
+/// endpoints (a list of 100) are commissioned, 107 (a list of 108) are not; where exactly the
+/// limit lies in between is not known. Other bridge projects report limits of their own for
+/// Alexa (the [Matterbridge README](https://github.com/Luligu/matterbridge/blob/main/README.md),
+/// section Alexa; the
+/// [1Home documentation](https://docs.netlify.1home.io/docs/en/server/matter-bridge/apps/amazon-alexa)).
+/// chip-tool, matter.js and Home Assistant take several hundred endpoints.
+pub const ALEXA_DEVICE_ENDPOINTS: usize = 99;
+
+/// The warning for a configuration whose devices take more endpoints than Alexa was seen to
+/// accept ([`ALEXA_DEVICE_ENDPOINTS`]); `None` for a configuration within that size.
+///
+/// `needed` counts endpoint 0 and the aggregator, as [`endpoints_needed`] does.
+#[must_use]
+pub fn alexa_size_warning(needed: usize) -> Option<String> {
+    let devices = needed.saturating_sub(FIXED_ENDPOINTS);
+    (devices > ALEXA_DEVICE_ENDPOINTS).then(|| {
+        format!(
+            "the devices and their parts take {devices} endpoints; Amazon Alexa was seen to \
+             commission a bridge with {ALEXA_DEVICE_ENDPOINTS} device endpoints and to refuse \
+             one with 107 (setup error in the Alexa app), so a bridge of this size may not \
+             pair with Alexa. Other controllers are not affected. A composed device takes one \
+             endpoint per part and one for itself; its parts configured as devices of their \
+             own take one each"
+        )
+    })
+}
+
 /// The endpoints the node needs and the limit it runs with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EndpointCapacity {

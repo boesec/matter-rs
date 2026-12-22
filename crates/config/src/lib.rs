@@ -57,8 +57,9 @@ use std::path::Path;
 
 pub use adapters::{AdapterConfig, AdapterKind, adapter_kinds};
 pub use capacity::{
-    CapacityError, ENDPOINT_HEADROOM_PERCENT, EndpointCapacity, FIXED_ENDPOINTS, MAX_ENDPOINTS,
-    MIN_ENDPOINT_HEADROOM, derived_limit, endpoints_needed,
+    ALEXA_DEVICE_ENDPOINTS, CapacityError, ENDPOINT_HEADROOM_PERCENT, EndpointCapacity,
+    FIXED_ENDPOINTS, MAX_ENDPOINTS, MIN_ENDPOINT_HEADROOM, alexa_size_warning, derived_limit,
+    endpoints_needed,
 };
 pub use diagnostic::{Diagnostic, Location, Report, Severity};
 pub use environment::{Environment, Platform, SystemEnvironment};

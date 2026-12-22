@@ -256,6 +256,25 @@ towards the endpoint limit (`node.max_endpoints`). A device id that both files d
 error that names both places. A devices file that is named but cannot be read is an error; an
 empty one is valid.
 
+### Size of the bridge and Amazon Alexa
+
+The devices of both files and their parts take endpoints: one for a single device, one per part
+and one for itself for a composed device. Most controllers take several hundred of them. Amazon
+Alexa does not: measured against an Echo Dot in December 2026, a bridge whose devices take 99
+endpoints is commissioned, one with 107 is refused. The Echo gives up right after it has read the
+list of endpoints, and the Alexa app shows a setup error (`GS013`). A configuration whose devices
+take more than 99 endpoints is therefore valid but gets a warning from `matter-rs validate` and
+in the log at every start.
+
+To pair a large installation with Alexa, keep to 99 endpoints or fewer. Leaving devices out is
+one way; the other is to configure the parts of a composed device as devices of their own (the
+same `mapping` source, one `kind` each), which saves the endpoint of the parent. Alexa shows
+only the name of a device, never a name for its parts: it lists them below the device with
+ordinal names such as *fourth plug* or *fifth thermostat*. Parts configured as devices of their
+own get their names there. Alexa keeps the entries of devices that have gone from the bridge
+(they stay in its list), so after such a change of layout remove the bridge from
+Alexa and pair it again for a clean list.
+
 `matter-rs mqtt import-z2m` writes such a file from the device list of Zigbee2MQTT and only ever
 appends to it, so the file can be edited by hand afterwards (see [the MQTT contract](mqtt.md)).
 
