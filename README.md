@@ -2,7 +2,7 @@
 
 A Matter bridge and controller written in Rust.
 
-> **Status: early development.** Nothing here is usable yet; interfaces and layout will change.
+> **Status: pre-release.** The bridge (release 1) is usable for testing and in pre-release; live acceptance with the smart-home ecosystems is still ongoing. Interfaces, including the config schema and the MQTT contract, may still change before the first release; the controller and the web UI are planned, not built yet.
 
 ## What it is
 
