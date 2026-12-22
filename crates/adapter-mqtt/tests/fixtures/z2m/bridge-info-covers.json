@@ -39,6 +39,10 @@
       "0x0000000000000b06": {
         "friendly_name": "Twin shutter",
         "invert_cover": true
+      },
+      "0x0000000000000b09": {
+        "friendly_name": "Study shutter",
+        "invert_cover": false
       }
     },
     "some_future_section": {

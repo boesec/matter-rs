@@ -572,5 +572,156 @@
         }
       ]
     }
+  },
+  {
+    "ieee_address": "0x0000000000000b09",
+    "type": "Router",
+    "network_address": 4009,
+    "supported": true,
+    "friendly_name": "Study shutter",
+    "disabled": false,
+    "interview_completed": true,
+    "interviewing": false,
+    "manufacturer": "BOSCH",
+    "model_id": "RBSH-MMS-ZB-EU",
+    "power_source": "Mains (single phase)",
+    "definition": {
+      "model": "BMCT-SLZ",
+      "vendor": "Bosch",
+      "description": "Light/shutter control unit II",
+      "supports_ota": true,
+      "options": [
+        {
+          "type": "binary",
+          "name": "invert_cover",
+          "property": "invert_cover",
+          "access": 2,
+          "value_on": true,
+          "value_off": false
+        }
+      ],
+      "exposes": [
+        {
+          "type": "enum",
+          "name": "device_mode",
+          "label": "Device mode",
+          "property": "device_mode",
+          "access": 7,
+          "values": [
+            "light",
+            "shutter",
+            "disabled"
+          ],
+          "category": "config"
+        },
+        {
+          "type": "enum",
+          "name": "switch_type",
+          "label": "Switch type",
+          "property": "switch_type",
+          "access": 7,
+          "values": [
+            "button",
+            "button_key_change",
+            "rocker_switch",
+            "rocker_switch_key_change",
+            "none"
+          ],
+          "category": "config"
+        },
+        {
+          "type": "cover",
+          "features": [
+            {
+              "type": "enum",
+              "name": "state",
+              "label": "State",
+              "property": "state",
+              "access": 3,
+              "values": [
+                "OPEN",
+                "CLOSE",
+                "STOP"
+              ]
+            },
+            {
+              "type": "numeric",
+              "name": "position",
+              "label": "Position",
+              "property": "position",
+              "access": 7,
+              "unit": "%",
+              "value_min": 0,
+              "value_max": 100
+            }
+          ]
+        },
+        {
+          "type": "enum",
+          "name": "motor_state",
+          "label": "Motor state",
+          "property": "motor_state",
+          "access": 1,
+          "values": [
+            "stopped",
+            "opening",
+            "closing"
+          ],
+          "description": "Current shutter motor state"
+        },
+        {
+          "type": "numeric",
+          "name": "calibration_closing_time",
+          "label": "Calibration closing time",
+          "property": "calibration_closing_time",
+          "access": 7,
+          "unit": "s",
+          "value_min": 1,
+          "value_max": 90,
+          "category": "config"
+        },
+        {
+          "type": "numeric",
+          "name": "calibration_opening_time",
+          "label": "Calibration opening time",
+          "property": "calibration_opening_time",
+          "access": 7,
+          "unit": "s",
+          "value_min": 1,
+          "value_max": 90,
+          "category": "config"
+        },
+        {
+          "type": "numeric",
+          "name": "power",
+          "label": "Power",
+          "property": "power",
+          "access": 5,
+          "unit": "W",
+          "description": "Instantaneous measured power"
+        },
+        {
+          "type": "numeric",
+          "name": "energy",
+          "label": "Energy",
+          "property": "energy",
+          "access": 5,
+          "unit": "kWh",
+          "description": "Sum of consumed energy"
+        },
+        {
+          "type": "numeric",
+          "name": "linkquality",
+          "label": "Linkquality",
+          "property": "linkquality",
+          "access": 1,
+          "unit": "lqi",
+          "value_min": 0,
+          "value_max": 255,
+          "category": "diagnostic",
+          "description": "Link quality (signal strength)"
+        }
+      ]
+    }
   }
 ]
