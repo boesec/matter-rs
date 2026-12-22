@@ -216,6 +216,14 @@ fn reply_with_value(
 impl AsyncHandler for DynamicHandler {
     async fn read(&self, ctx: impl ReadContext, reply: impl ReadReply) -> Result<(), Error> {
         let attr = ctx.attr();
+        // rs-matter's own trace of a read names the endpoint only for the ones it knows at
+        // compile time; this line is what tells which bridged endpoint a controller asked.
+        log::debug!(
+            "read: endpoint {} cluster {:#06X} attribute {:#06X}",
+            attr.endpoint_id,
+            attr.cluster_id,
+            attr.attr_id
+        );
         let (dataver, value) = {
             let table = self.table.borrow();
             let dataver = table.dataver(attr.endpoint_id, attr.cluster_id)?;

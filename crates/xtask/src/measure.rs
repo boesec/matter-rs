@@ -829,6 +829,9 @@ mod tests {
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(output.status.success(), "{stdout}\n{stderr}");
-        assert!(stdout.contains("valid, 0 warnings"), "{stdout}\n{stderr}");
+        // The one warning is about the size: the scale mix is far beyond what Amazon Alexa was
+        // seen to commission.
+        assert!(stdout.contains("valid, 1 warning"), "{stdout}\n{stderr}");
+        assert!(stderr.contains("Amazon Alexa"), "{stdout}\n{stderr}");
     }
 }

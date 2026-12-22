@@ -989,6 +989,68 @@ source = \"zigbee2mqtt/plug\"
         assert_eq!((capacity.needed, capacity.limit), (252, 315));
     }
 
+    /// A configuration with `count` single lights.
+    fn lights(count: usize) -> String {
+        use std::fmt::Write as _;
+
+        let mut text =
+            format!("{MINIMAL}[bridge]\n[adapters.home]\nkind = \"mqtt\"\nurl = \"mqtt://b\"\n");
+        for index in 0..count {
+            let _ = write!(
+                text,
+                "\n[devices.d{index}]\nkind = \"on-off-light\"\nadapter = \"home\"\n\
+                 mapping = {{ source = \"x/d{index}\" }}\n"
+            );
+        }
+        text
+    }
+
+    #[test]
+    fn the_size_alexa_was_seen_to_commission_has_no_warning() {
+        let loaded = loaded(&lights(crate::ALEXA_DEVICE_ENDPOINTS));
+        assert_eq!(loaded.config.node.endpoints.needed, 101);
+        assert!(warnings(&loaded).is_empty(), "{:?}", warnings(&loaded));
+    }
+
+    #[test]
+    fn more_endpoints_than_alexa_was_seen_to_commission_is_a_warning() {
+        let loaded = loaded(&lights(crate::ALEXA_DEVICE_ENDPOINTS + 1));
+        // Still a valid configuration: the node starts with all of its devices.
+        assert_eq!(loaded.config.node.endpoints.needed, 102);
+        let warnings = warnings(&loaded);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("warning: the devices and their parts take 100 endpoints"),
+            "{warnings:?}"
+        );
+        assert!(warnings[0].contains("Amazon Alexa"), "{warnings:?}");
+    }
+
+    #[test]
+    fn the_alexa_warning_counts_parts_and_their_parent() {
+        // 32 composed devices of two parts take 96 endpoints, a 33rd makes it 99, a 34th 102.
+        use std::fmt::Write as _;
+
+        let strips = |count: usize| {
+            let mut text = format!(
+                "{MINIMAL}[bridge]\n[adapters.home]\nkind = \"mqtt\"\nurl = \"mqtt://b\"\n"
+            );
+            for index in 0..count {
+                let _ = write!(
+                    text,
+                    "\n[devices.s{index}]\nadapter = \"home\"\n\
+                     parts = [{{ kind = \"on-off-plug-in-unit\" }}, {{ kind = \"on-off-plug-in-unit\" }}]\n\
+                     mapping = {{ source = \"x/s{index}\", parts = [{{ prefix = \"left\" }}, {{ prefix = \"right\" }}] }}\n"
+                );
+            }
+            text
+        };
+        assert!(warnings(&loaded(&strips(33))).is_empty());
+        let warnings = warnings(&loaded(&strips(34)));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("take 102 endpoints"), "{warnings:?}");
+    }
+
     #[test]
     fn max_endpoints_at_or_above_the_need_is_the_limit() {
         let exact = loaded(&lamp_and_strip("max_endpoints = 6\n"));
