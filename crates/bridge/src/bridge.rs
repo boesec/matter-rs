@@ -168,6 +168,8 @@ struct Travel {
     endpoint: EndpointId,
     deadline: BoxFuture<'static, ()>,
     expired: bool,
+    /// Whether the source reported a position since the command that started the movement.
+    positions_reported: bool,
 }
 
 struct PendingShared {
@@ -553,8 +555,8 @@ impl Bridge {
                     .respond(correlation, Response::status(Status::Failure))
                     .await;
             }
-            for endpoint in self.inner.expired_travel() {
-                self.inner.end_movement(endpoint).await;
+            for (endpoint, positions_reported) in self.inner.expired_travel() {
+                self.inner.end_movement(endpoint, positions_reported).await;
             }
             let Some(event) = self.wait_engine().await? else {
                 continue;
@@ -761,9 +763,14 @@ impl Inner {
     /// Starts the timeout of the movement a covering has right now, or ends the timeout when it
     /// does not move: a command restarts it, a position report that leaves the covering moving
     /// restarts it, one that stops it cancels it. Nothing for coverings whose adapter reports
-    /// the movement, and without a timer the movement never times out.
-    fn track_travel(&self, endpoint: EndpointId) {
+    /// the movement, and without a timer the movement never times out. `position_report` says
+    /// that a reported position, not a command, is the reason.
+    fn track_travel(&self, endpoint: EndpointId, position_report: bool) {
         self.state.with(|state| {
+            let reported_before = state
+                .travel
+                .iter()
+                .any(|travel| travel.endpoint == endpoint && travel.positions_reported);
             state.travel.retain(|travel| travel.endpoint != endpoint);
             let Some((_, device, planned)) = state.device_of(endpoint) else {
                 return;
@@ -783,18 +790,23 @@ impl Inner {
                     endpoint,
                     deadline,
                     expired: false,
+                    positions_reported: position_report || reported_before,
                 });
+                // The product loop polls the deadline; a report comes from another task, which
+                // must have it polled for the timeout to wake the loop at all.
+                state.wake();
             }
         });
     }
 
-    /// The endpoints whose movement timed out, removed from the list.
-    fn expired_travel(&self) -> Vec<EndpointId> {
+    /// The endpoints whose movement timed out, removed from the list, each with whether its
+    /// source reported a position during the movement.
+    fn expired_travel(&self) -> Vec<(EndpointId, bool)> {
         self.state.with(|state| {
             let mut expired = Vec::new();
             state.travel.retain(|travel| {
                 if travel.expired {
-                    expired.push(travel.endpoint);
+                    expired.push((travel.endpoint, travel.positions_reported));
                 }
                 !travel.expired
             });
@@ -802,16 +814,15 @@ impl Inner {
         })
     }
 
-    /// Ends the movement of a covering whose source stayed silent. The targets stay.
-    async fn end_movement(&self, endpoint: EndpointId) {
-        let change = self.state.with(|state| {
+    /// Ends the movement of a covering whose source stayed silent. The targets follow the
+    /// positions when the source reported any during the movement, and stay otherwise.
+    async fn end_movement(&self, endpoint: EndpointId, positions_reported: bool) {
+        let changes = self.state.with(|state| {
             let (_, _, planned) = state.device_of(endpoint)?;
-            end_derived_movement(planned)
+            Some(end_derived_movement(planned, positions_reported))
         });
-        if let Some(change) = change {
-            let _ = self
-                .apply(endpoint, alloc::vec![change], Status::Success)
-                .await;
+        if let Some(changes) = changes.filter(|changes| !changes.is_empty()) {
+            let _ = self.apply(endpoint, changes, Status::Success).await;
         }
     }
 
@@ -873,7 +884,7 @@ impl Inner {
                     .respond(correlation, Response::status(status))
                     .await;
                 if status.is_success() && cluster == window_covering::CLUSTER {
-                    self.track_travel(endpoint);
+                    self.track_travel(endpoint, false);
                 }
                 if status.is_success() {
                     self.queue(key, part, translation.commands)
@@ -1328,8 +1339,9 @@ impl DeviceHandle {
     ///
     /// The value is checked against the attribute's type and range. A change of a contact
     /// sensor's `StateValue` also emits the Boolean State `StateChange` event. A position a
-    /// window covering reports ends the movement the bridge derived from the last command,
-    /// and the target position follows a covering that has stopped. A setpoint limit a
+    /// window covering reports ends the movement the bridge derived from the last command when
+    /// it arrives at the target, passes it or turns away from it; a position on the way leaves
+    /// the commanded target. The target position follows a covering that has stopped. A setpoint limit a
     /// thermostat reports is served as the absolute and as the current limit, and a system
     /// mode its features do not have is refused.
     ///
@@ -1425,7 +1437,7 @@ impl DeviceHandle {
             });
         }
         if matches!(attribute, Attribute::LiftPosition | Attribute::TiltPosition) {
-            self.inner.track_travel(endpoint);
+            self.inner.track_travel(endpoint, true);
         }
         if state_change {
             self.inner
