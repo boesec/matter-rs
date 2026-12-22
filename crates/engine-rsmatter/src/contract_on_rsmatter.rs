@@ -558,8 +558,9 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|window| window == needle)
 }
 
-#[test]
-fn node_announces_on_mdns() {
+/// Starts a node with `discriminator` and returns its answer to a query for the
+/// commissionable service type, as received over multicast or by a legacy unicast querier.
+fn commissionable_answer(discriminator: u16, unique_id: &str) -> Option<Vec<u8>> {
     let config = network();
     let interface = network::select_interface(&config).expect("an interface");
     let Some(ipv4) = interface.ipv4 else {
@@ -597,37 +598,86 @@ fn node_announces_on_mdns() {
         .unwrap();
 
     let mut identity = identity();
-    identity.discriminator = 2345;
-    identity.unique_id = "mdns-test".into();
+    identity.discriminator = discriminator;
+    identity.unique_id = unique_id.into();
     let engine = engine();
     let node = start_with(&engine, identity, Arc::new(MemoryStorage::new()));
 
     let group = SocketAddr::V4(SocketAddrV4::new(MDNS_IPV4_BROADCAST_ADDR, MDNS_PORT));
     let direct = SocketAddr::V4(SocketAddrV4::new(ipv4, MDNS_PORT));
     // DNS wire format puts a length byte before every label, so the service name is matched
-    // by its first label and the node by the discriminator in its TXT record.
-    let is_announcement =
-        |packet: &[u8]| contains(packet, b"_matterc") && contains(packet, b"D=2345");
+    // by its first label and the node by the discriminator in its TXT record. The answer to
+    // the query carries the address records too, which the announcement of another service
+    // of the same node need not.
+    let key = format!("D={discriminator}");
+    let is_answer = |packet: &[u8]| {
+        contains(packet, b"_matterc") && contains(packet, key.as_bytes()) && packet[7] > 0
+    };
     // Other tests of this process run their own nodes, which answer the same queries; every
     // packet that is waiting is read, not just the first one, so that their announcements
     // cannot crowd this node's out.
     let deadline = Instant::now() + Duration::from_secs(15);
-    let mut seen = false;
+    let mut seen = None;
     let mut buffer = [0_u8; 2048];
-    while Instant::now() < deadline && !seen {
+    while Instant::now() < deadline && seen.is_none() {
         listener.send_to(&mdns_query(), group).unwrap();
         querier.send_to(&mdns_query(), direct).unwrap();
         for socket in [&listener, &querier] {
-            while !seen && let Ok((len, _)) = socket.recv_from(&mut buffer) {
-                seen = is_announcement(&buffer[..len]);
+            while seen.is_none()
+                && let Ok((len, _)) = socket.recv_from(&mut buffer)
+            {
+                if is_answer(&buffer[..len]) {
+                    seen = Some(buffer[..len].to_vec());
+                }
             }
         }
     }
     stop(&*node);
+    seen
+}
+
+#[test]
+fn node_announces_on_mdns() {
     assert!(
-        seen,
-        "no _matterc._udp announcement with D=2345 was received"
+        commissionable_answer(2345, "mdns-test").is_some(),
+        "no _matterc._udp answer with D=2345 was received"
     );
+}
+
+/// What a commissioner needs from the commissionable record before it connects: a pairing
+/// hint that is not zero (a zero one is invalid, and the key is always written), the device
+/// type, and the link-local IPv6 address next to the routable ones.
+#[test]
+fn commissionable_record_is_complete() {
+    let answer = commissionable_answer(2346, "mdns-record-test")
+        .expect("a _matterc._udp answer with D=2346");
+    // TXT strings are length-prefixed, so a key is matched with the length byte in front.
+    let txt = |entry: &str| {
+        let mut bytes = vec![u8::try_from(entry.len()).unwrap()];
+        bytes.extend_from_slice(entry.as_bytes());
+        contains(&answer, &bytes)
+    };
+    assert!(txt("PH=33"), "pairing hint: power cycle and device manual");
+    assert!(txt("DT=14"), "device type: aggregator");
+    assert!(contains(&answer, b"\x04_T14"), "device type subtype");
+
+    let interface = network::select_interface(&network()).expect("an interface");
+    for address in &interface.ipv6 {
+        assert!(
+            contains(&answer, &address.octets()),
+            "the answer has no AAAA record for an IPv6 address of the interface"
+        );
+    }
+    #[cfg(target_os = "linux")]
+    if !interface.ipv6.is_empty() {
+        assert!(
+            interface
+                .ipv6
+                .iter()
+                .any(|ip| ip.segments()[0] & 0xFFC0 == 0xFE80),
+            "an interface with IPv6 has a link-local address, and the node announces it"
+        );
+    }
 }
 
 #[cfg(unix)]

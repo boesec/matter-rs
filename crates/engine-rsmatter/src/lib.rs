@@ -126,7 +126,9 @@
 //!
 //! [`NodeIdentity`] becomes rs-matter's basic information (vendor and product ids and names,
 //! software version, serial number, unique id; the product name is also the mDNS device name)
-//! and its commissioning data. The passcode is exposed at exactly one place, when the
+//! and its commissioning data. The commissionable DNS-SD record also carries the device type
+//! of the bridge (`DT=14`, Aggregator) and the pairing hint `PH=33` (power cycle, device
+//! manual): rs-matter always writes the `PH` key, and a zero value is invalid. The passcode is exposed at exactly one place, when the
 //! commissioning data is built, and appears in no log line. The configured node label is put
 //! into Basic Information at start unless an administrator wrote one that rs-matter persisted.
 //!
@@ -140,8 +142,9 @@
 //! IPv4 socket for IPv4 only, an IPv6-only socket for IPv6 only, bound to every address on the
 //! configured port. The interface, named or chosen (first non-loopback interface with IPv4 and
 //! a link-local IPv6 address, then first with IPv4, then first with any address), decides what
-//! the built-in mDNS responder announces on port 5353: its IPv4 address and every IPv6 address,
-//! or IPv4 only when the interface has no IPv6, without warnings. The responder runs on every
+//! the built-in mDNS responder announces on port 5353: its IPv4 address and every IPv6 address
+//! (the link-local one first; a commissioner whose own host has no routable IPv6 address can
+//! reach the node over IPv6 only there), or IPv4 only when the interface has no IPv6, without warnings. The responder runs on every
 //! platform; Avahi or Bonjour are not used.
 //!
 //! # Storage

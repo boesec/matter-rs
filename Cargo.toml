@@ -64,14 +64,16 @@ rs-matter = { git = "https://github.com/project-chip/rs-matter", rev = "af3e49ac
 rs-matter-macros = { git = "https://github.com/project-chip/rs-matter", rev = "af3e49ac71c778f62a466c272535d2bbf4d301fb" }
 # What the rs-matter engine implementation needs around rs-matter: the embassy time driver and
 # timer queue that rs-matter's timers run on under std, the async-io reactor for its UDP
-# sockets, socket2 for the explicit dual-stack bind, if-addrs for interface selection, rand
+# sockets, socket2 for the explicit dual-stack bind, if-addrs for interface selection (with
+# `link-local`: without it the crate drops every fe80:: address, and a Matter node has to
+# announce its link-local address), rand
 # for the crypto back-end, log for the log facade rs-matter writes to, and env_logger for the
 # example binary.
 embassy-time = { version = "0.5", features = ["std"] }
 embassy-time-queue-utils = { version = "0.3", features = ["generic-queue-64"] }
 async-io = "2"
 socket2 = { version = "0.6", features = ["all"] }
-if-addrs = "0.15"
+if-addrs = { version = "0.15", features = ["link-local"] }
 rand = { version = "0.10", features = ["std", "std_rng", "thread_rng"] }
 log = "0.4"
 # The runtime of the product side. Library crates depend on it only where they do I/O or spawn

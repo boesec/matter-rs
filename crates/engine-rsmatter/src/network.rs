@@ -372,6 +372,35 @@ mod tests {
         assert!(bind_matter_socket(&config).is_err());
     }
 
+    /// The node has to announce its link-local address, so the interface listing must not
+    /// lose it. The kernel's own list is the reference.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn link_local_addresses_are_listed() {
+        // One line per address: 32 hex digits, interface index, prefix length, scope, flags,
+        // interface name. Scope 0x20 is link-local.
+        let Ok(kernel) = std::fs::read_to_string("/proc/net/if_inet6") else {
+            return; // No IPv6 on this host.
+        };
+        let listed = super::system_interfaces().unwrap();
+        for line in kernel.lines() {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let [address, _, _, scope, _, name] = fields[..] else {
+                panic!("unexpected line in /proc/net/if_inet6: {line:?}");
+            };
+            if scope != "20" {
+                continue;
+            }
+            let address = Ipv6Addr::from(u128::from_str_radix(address, 16).unwrap());
+            assert!(
+                listed
+                    .iter()
+                    .any(|i| i.name == name && i.ipv6.contains(&address)),
+                "the link-local address of {name} is missing from the interface listing"
+            );
+        }
+    }
+
     #[test]
     fn hostname_is_stable_hex() {
         let name = hostname("bridge-1");
