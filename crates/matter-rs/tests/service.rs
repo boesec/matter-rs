@@ -44,12 +44,21 @@ fn write_config(directory: &Path, format: &str, level: &str) -> PathBuf {
 
 /// [`write_config`] with the given Matter port.
 fn write_config_on_port(directory: &Path, port: u16, format: &str, level: &str) -> PathBuf {
+    write_config_with_log(
+        directory,
+        port,
+        &format!("level = \"{level}\"\nformat = \"{format}\"\n"),
+    )
+}
+
+/// A configuration with the given Matter port and the given lines of the `[log]` section.
+fn write_config_with_log(directory: &Path, port: u16, log: &str) -> PathBuf {
     let path = directory.join("config.toml");
     let text = format!(
         "[node]\npasscode = {PASSCODE}\ndiscriminator = 2049\n\n\
          [network]\nipv4 = true\nipv6 = false\nport = {port}\n\n\
          [state]\ndir = \"state\"\n\n\
-         [log]\nlevel = \"{level}\"\nformat = \"{format}\"\n\n\
+         [log]\n{log}\n\
          [bridge]\n"
     );
     write_private(&path, &text);
@@ -547,7 +556,12 @@ fn log_never_contains_secrets() {
 #[test]
 fn engine_logs_flow_through_tracing() {
     let directory = scratch("engine-logs");
-    let config = write_config(&directory, "json", "debug");
+    // The engine's debug lines need the opt-in; `level` alone caps them at `info`.
+    let config = write_config_with_log(
+        &directory,
+        0,
+        "level = \"debug\"\nengine_level = \"debug\"\nformat = \"json\"\n",
+    );
     let service = Service::start(&config);
     service.wait_for(READY, START_TIMEOUT);
     // An info line of rs-matter at start and a debug line once the mDNS responder announces.
@@ -590,8 +604,61 @@ fn engine_logs_flow_through_tracing() {
     );
     // And the service's own.
     assert_eq!(level_of("matter_rs", READY), "INFO");
-    // Debug lines of rs-matter pass the configured level.
+    // Debug lines of rs-matter pass the engine's own level.
     assert_eq!(level_of("rs_matter", "Broadcasting mDNS entry"), "DEBUG");
+}
+
+/// At `level = "debug"` rs-matter's own records stop at `info`: its debug and trace records
+/// carry the arguments of every command, among them the keys of the fabrics. The service's
+/// own debug records still flow.
+#[cfg(all(unix, feature = "log-json"))]
+#[test]
+fn engine_debug_lines_are_capped_at_debug_level() {
+    let directory = scratch("engine-capped");
+    let config = write_config(&directory, "json", "debug");
+    let service = Service::start(&config);
+    service.wait_for(READY, START_TIMEOUT);
+    // rs-matter writes `Responder: Handlers size` at debug between these two info lines of
+    // the same thread, so once the second one is there, the debug line was filtered out.
+    service.wait_for("Responder: Creating", START_TIMEOUT);
+    service.wait_for("Busy Responder: Creating", START_TIMEOUT);
+    service.signal("TERM");
+    let (status, lines, _) = service.wait_exit(STOP_TIMEOUT);
+    assert!(status.success(), "{}", lines.join("\n"));
+
+    let records: Vec<serde_json::Value> = lines
+        .iter()
+        .map(|line| {
+            serde_json::from_str(line)
+                .unwrap_or_else(|error| panic!("not a JSON line ({error}): {line}"))
+        })
+        .collect();
+    let target =
+        |record: &serde_json::Value| record["target"].as_str().unwrap_or_default().to_owned();
+    let level =
+        |record: &serde_json::Value| record["level"].as_str().unwrap_or_default().to_owned();
+    for record in &records {
+        if target(record).starts_with("rs_matter") {
+            assert!(
+                !matches!(level(record).as_str(), "DEBUG" | "TRACE"),
+                "an engine record below info passed the cap: {record}"
+            );
+        }
+    }
+    assert!(
+        records
+            .iter()
+            .any(|record| target(record).starts_with("rs_matter") && level(record) == "INFO"),
+        "the engine's info lines are kept:\n{}",
+        lines.join("\n")
+    );
+    assert!(
+        records
+            .iter()
+            .any(|record| target(record).starts_with("matter_rs") && level(record) == "DEBUG"),
+        "the service's own debug lines are kept:\n{}",
+        lines.join("\n")
+    );
 }
 
 #[test]
@@ -607,6 +674,7 @@ fn run_help_describes_signals_and_exit_codes() {
         "Exit codes: 0 after a clean stop",
         "1 when the node could not start",
         "RUST_LOG",
+        "engine_level",
         "matter-rs pairing-info",
     ] {
         assert!(text.contains(expected), "{expected:?} missing:\n{text}");

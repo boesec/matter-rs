@@ -39,8 +39,9 @@ them changed says that a restart is required and names it:
 
 `node.vendor_id`, `node.product_id`, `node.vendor_name`, `node.product_name`, `node.node_label`,
 `node.serial_number`, `node.passcode`, `node.discriminator`, `node.max_endpoints`,
-`network.interface`, `network.ipv4`, `network.ipv6`, `network.port`, `state.dir`, `log.format`,
-`log.journald`, `bridge.enabled`, `management.enabled`, `management.listen`, `management.token`.
+`network.interface`, `network.ipv4`, `network.ipv6`, `network.port`, `state.dir`,
+`log.engine_level`, `log.format`, `log.journald`, `bridge.enabled`, `management.enabled`,
+`management.listen`, `management.token`.
 
 ## Top-level keys
 
@@ -94,13 +95,14 @@ This section is optional.
 
 ## `[log]`
 
-Logging.
+Logging. `level` applies to the service itself and its adapters. At `debug` they add the details for troubleshooting: MQTT topics and payloads, mapped values, read requests per endpoint, adapter health. The Matter engine (rs-matter, log targets `rs_matter` and `rs_matter_*`) is capped at `info` whatever `level` says, because its `debug` and `trace` records contain the arguments of every command and the decrypted messages, among them the secrets of the fabrics (the Identity Protection Key of `AddNOC`, the commissioning verifier, group keys). `engine_level` lifts the cap on purpose. A non-empty `RUST_LOG` replaces both keys with a full filter (`RUST_LOG=debug`); the cap stays unless that filter names an engine target itself (`RUST_LOG=debug,rs_matter=debug`).
 
 This section is optional.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `level` | one of `"error"`, `"warn"`, `"info"`, `"debug"`, `"trace"` | `"info"` | Lowest level that is logged. |
+| `engine_level` | one of `"error"`, `"warn"`, `"info"`, `"debug"`, `"trace"` | – | Lowest level of the Matter engine's own records, in place of `level` capped at `info`. **Warning:** at `debug` and `trace` the engine logs secrets of the fabrics (the Identity Protection Key, the commissioning verifier, group keys), and the log then holds key material of every controller that commissions or configures the node. Set it for a short diagnosis only, then remove it and delete the log lines. A loaded configuration with `debug` or `trace` here warns. Changing it takes a restart. |
 | `format` | one of `"text"`, `"json"` | `"text"` | Format of log lines. |
 | `journald` | boolean | `false` | Log to the systemd journal. Linux only; ignored with a warning elsewhere. |
 

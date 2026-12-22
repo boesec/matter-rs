@@ -65,7 +65,7 @@ The node is the Matter engine with the bridge role. When it is not commissioned 
 
 Signals: SIGTERM and SIGINT (Unix), Ctrl-C, Ctrl-Break and closing the console (Windows) stop the node cleanly: the adapters stop, then the bridge, then the engine, which writes its state to the state directory before the process exits. A second stop signal during the shutdown exits at once with code 1. SIGHUP (Unix) reads the configuration file again and applies the adapters and devices that were added, removed or changed; an invalid file changes nothing, and settings that are fixed at start are named in the log as waiting for a restart. The management API offers the same reload on every platform.
 
-Log: standard error, as text or JSON lines (`[log] format`), or the systemd journal (`[log] journald = true`, Linux). `[log] level` sets the level; a non-empty RUST_LOG replaces it with a full filter such as `info,rs_matter=debug`.
+Log: standard error, as text or JSON lines (`[log] format`), or the systemd journal (`[log] journald = true`, Linux). `[log] level` sets the level; the Matter engine (rs-matter) stays at `info` at most, because its debug records contain the keys of the fabrics, unless `[log] engine_level` asks for more. A non-empty RUST_LOG replaces both with a full filter such as `info,rs_matter=debug`; the engine stays capped unless that filter names an `rs_matter` target.
 
 Exit codes: 0 after a clean stop; 1 when the node could not start (invalid configuration, port in use, engine failure) or did not stop cleanly (second signal, shutdown timeout); 2 on wrong usage.";
 
