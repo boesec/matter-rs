@@ -23,8 +23,10 @@ const MAX_LIST_BYTES: usize = 32 * 1024 * 1024;
 /// How long the clean disconnect may take once the list is there.
 const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// How long the retained bridge information may take after the device list. Both are
-/// delivered right after the subscription; the grace only covers a slow broker.
+/// The least the retained bridge information may take after the device list. The information
+/// of a large installation is tens of kilobytes behind a device list of hundreds; on a slow link
+/// it can arrive seconds later. The import waits for it until the configured timeout is over,
+/// but never shorter than this after the list.
 const INFO_GRACE: Duration = Duration::from_millis(1500);
 
 /// Why the device list could not be read. No message carries a credential.
@@ -79,8 +81,8 @@ pub fn devices_topic(base_topic: &str) -> String {
 pub struct Fetched {
     /// The payload of `<base>/bridge/devices`.
     pub devices: Vec<u8>,
-    /// The payload of `<base>/bridge/info`; `None` when the broker delivered none in the grace
-    /// time after the device list. The import does not fail for it.
+    /// The payload of `<base>/bridge/info`; `None` when the broker delivered none in time after
+    /// the device list. The import does not fail for it.
     pub bridge_info: Option<Vec<u8>>,
 }
 
@@ -106,9 +108,9 @@ pub async fn fetch_device_list(
 }
 
 /// Like [`fetch_device_list`], and also reads the retained `<base_topic>/bridge/info`. The
-/// device list is required; once it is there, the information gets a short grace time to
-/// arrive (the broker delivers both retained messages right after the subscription), and its
-/// absence is no error.
+/// device list is required; once it is there, the information may still take until `wait` is
+/// over (at least a short grace time after the list), and its absence is no error. The wait
+/// ends as soon as both are there.
 ///
 /// # Errors
 ///
@@ -175,7 +177,7 @@ async fn fetch(
             }
             Ok(Event::Incoming(Incoming::Publish(publish))) if publish.topic == topic => {
                 devices = Some(publish.payload.to_vec());
-                info_deadline = Some(Instant::now() + INFO_GRACE);
+                info_deadline = Some(deadline.max(Instant::now() + INFO_GRACE));
             }
             Ok(Event::Incoming(Incoming::Publish(publish)))
                 if with_info && publish.topic == info_topic =>

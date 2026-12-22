@@ -861,7 +861,7 @@ tables) is refused and left alone.
   |---|---|---|
   | availability **on** | both `source_availability` and `availability` | says that the feature is on |
   | availability **off** | `source_availability` only | says that the feature is off and why there is no `availability` line |
-  | **nothing usable**: no `bridge/info` within a short grace time after the device list, or no recognisable setting in it | both, as for on | a `warning:` that the devices stay unreachable if the feature is off, and what to do: switch it on or remove the `availability` lines |
+  | **nothing usable**: no `bridge/info` within the import timeout (`--timeout`, at least 1.5 s after the device list), or no recognisable setting in it | both, as for on | a `warning:` that the devices stay unreachable if the feature is off, and what to do: switch it on or remove the `availability` lines |
 
   The setting is never guessed, and a missing `bridge/info` does not fail the import. The
   information carries the Zigbee2MQTT configuration (without the network key) as `config`, and
