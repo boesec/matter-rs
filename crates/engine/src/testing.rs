@@ -533,6 +533,9 @@ impl State {
                     )));
                 }
             }
+            if let Some(problem) = cluster.manage_write_problem() {
+                return Err(invalid(problem));
+            }
         }
         if let Some(parent) = description.parent
             && self.aggregator() != Some(parent)

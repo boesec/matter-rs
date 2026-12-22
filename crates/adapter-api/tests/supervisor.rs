@@ -90,6 +90,7 @@ fn light_with_vendor_cluster(name: &str) -> (DeviceSpec, InitialValues) {
         accepted_commands: vec![VENDOR_COMMAND],
         generated_commands: vec![],
         events: vec![],
+        manage_writes: vec![],
     });
     (
         DeviceSpec {

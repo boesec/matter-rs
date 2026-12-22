@@ -701,6 +701,7 @@ mod tests {
                 accepted_commands: vec![CommandId::new(2)],
                 generated_commands: vec![],
                 events: vec![],
+                manage_writes: vec![],
             }],
             parent,
             initial_values: vec![(ON_OFF, AttributeId::new(0), Value::Bool(false))],

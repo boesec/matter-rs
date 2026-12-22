@@ -2255,6 +2255,7 @@ mod tests {
             accepted_commands: vec![CommandId::new(1)],
             generated_commands: vec![],
             events: vec![],
+            manage_writes: vec![],
         });
         let ep = plan_device(
             &spec,

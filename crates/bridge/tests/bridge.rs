@@ -1540,6 +1540,7 @@ fn vendor_cluster() -> ClusterDescription {
         accepted_commands: vec![CommandId::new(1)],
         generated_commands: vec![],
         events: vec![],
+        manage_writes: vec![],
     }
 }
 

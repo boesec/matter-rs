@@ -56,6 +56,7 @@ fn every_case_is_in_the_table() {
         "unknown_parent_rejected",
         "missing_initial_value_rejected",
         "global_attribute_in_list_rejected",
+        "manage_write_of_unlisted_attribute_rejected",
         "endpoint_can_be_re_added",
         "remove_cascades_to_composed_parts",
         "set_attribute_on_unknown_path_rejected",

@@ -72,11 +72,12 @@ pub use cases::{
     commissioning_state_readable, duplicate_endpoint_rejected, endpoint_can_be_re_added,
     engine_keys_are_namespaced, errors_never_contain_the_passcode,
     factory_reset_reopens_window_and_clears_engine_keys, global_attribute_in_list_rejected,
-    missing_initial_value_rejected, pairing_info_redacted_and_stable,
-    remove_cascades_to_composed_parts, respond_unknown_correlation_rejected,
-    second_start_is_already_running, set_attribute_on_unknown_path_rejected,
-    set_attributes_is_atomic, set_reachable_on_bridged_endpoint, start_stop_restart,
-    stop_ends_event_stream, tags_are_served_on_the_descriptor, unknown_parent_rejected,
+    manage_write_of_unlisted_attribute_rejected, missing_initial_value_rejected,
+    pairing_info_redacted_and_stable, remove_cascades_to_composed_parts,
+    respond_unknown_correlation_rejected, second_start_is_already_running,
+    set_attribute_on_unknown_path_rejected, set_attributes_is_atomic,
+    set_reachable_on_bridged_endpoint, start_stop_restart, stop_ends_event_stream,
+    tags_are_served_on_the_descriptor, unknown_parent_rejected,
 };
 
 use crate::engine::{Engine, Event, Running};
@@ -198,6 +199,10 @@ pub const CASES: &[(&str, Case)] = &[
         "global_attribute_in_list_rejected",
         global_attribute_in_list_rejected,
     ),
+    (
+        "manage_write_of_unlisted_attribute_rejected",
+        manage_write_of_unlisted_attribute_rejected,
+    ),
     ("endpoint_can_be_re_added", endpoint_can_be_re_added),
     (
         "remove_cascades_to_composed_parts",
@@ -265,6 +270,7 @@ macro_rules! contract_tests {
             unknown_parent_rejected,
             missing_initial_value_rejected,
             global_attribute_in_list_rejected,
+            manage_write_of_unlisted_attribute_rejected,
             endpoint_can_be_re_added,
             remove_cascades_to_composed_parts,
             set_attribute_on_unknown_path_rejected,
@@ -501,7 +507,7 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), CASES.len(), "every case is listed once");
-        assert_eq!(CASES.len(), 21);
+        assert_eq!(CASES.len(), 22);
     }
 
     #[test]

@@ -606,6 +606,7 @@ fn assemble(
             accepted_commands: cluster.commands.clone(),
             generated_commands: Vec::new(),
             events: cluster.events.clone(),
+            manage_writes: vec![],
         }
     }));
     let description = EndpointDescription {
@@ -1030,6 +1031,7 @@ mod tests {
             accepted_commands: vec![],
             generated_commands: vec![],
             events: vec![],
+            manage_writes: vec![],
         };
         let mut spec = DeviceSpec::single(key("dev"), "Device", DeviceKind::OnOffLight);
         spec.parts[0].extra_clusters.push(on_off);
@@ -1056,6 +1058,7 @@ mod tests {
             accepted_commands: vec![],
             generated_commands: vec![],
             events: vec![],
+            manage_writes: vec![],
         };
         let mut spec = DeviceSpec::single(key("dev"), "Device", DeviceKind::OnOffLight);
         spec.parts[0].extra_clusters.push(extra);
@@ -1425,6 +1428,7 @@ mod tests {
             accepted_commands: vec![],
             generated_commands: vec![],
             events: vec![],
+            manage_writes: vec![],
         });
         let DevicePlan {
             endpoints,
