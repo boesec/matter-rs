@@ -239,12 +239,12 @@ fn the_dimmer_values_of_a_remote_are_the_long_press_of_its_up_and_down_buttons()
             ),
             (
                 "generic-switch",
-                Some("arrow_left_click"),
+                Some("arrow_left"),
                 vec![("arrow_left_click", "press")],
             ),
             (
                 "generic-switch",
-                Some("arrow_right_click"),
+                Some("arrow_right"),
                 vec![("arrow_right_click", "press")],
             ),
         ]
@@ -336,7 +336,7 @@ fn a_movement_goes_to_the_button_that_shares_its_stem() {
     ]));
     assert_eq!(found.len(), 4, "{found:?}");
     assert_eq!(
-        events_of(&found, "brightness_up_click"),
+        events_of(&found, "brightness_up"),
         [
             ("brightness_move_up", "long-press"),
             ("brightness_stop", "long-release"),
@@ -378,7 +378,7 @@ fn a_movement_goes_to_a_button_named_with_an_up_or_down_word() {
     ]));
     assert_eq!(found.len(), 2, "{found:?}");
     assert_eq!(
-        events_of(&found, "arrow_down_click"),
+        events_of(&found, "arrow_down"),
         [
             ("arrow_down_click", "press"),
             ("brightness_move_down", "long-press"),

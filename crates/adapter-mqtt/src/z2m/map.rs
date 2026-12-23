@@ -50,12 +50,14 @@
 //! button: `single`, `1_double`, `left_hold`, or, on remotes that send commands,
 //! `on`. The import makes one part per button ([`buttons`]): the values that
 //! are a gesture (`single`, `double`, `triple`, `quadruple`, `hold`, `long`, `release`,
-//! `long_release`, `hold_release`, `longpress`, `longpress_release`), alone or with the button's name before or after, are
+//! `long_release`, `hold_release`, `hold_released`, `longpress`, `longpress_release`, `press`,
+//! `click`, `press_release`, `press_released`), alone or with the button's name before or after, are
 //! grouped by that name into one part with the matching events; every other value is a
 //! command and becomes a part of its own that reports a single press. The exception are the
 //! dimmer values of a remote (`brightness_move_up`, `brightness_move_down`, `brightness_stop`
 //! and the like): they are no buttons but the long press and the long release of the up or
-//! down button they belong to, and are left out, and named, where no button can be told.
+//! down button they belong to, and are left out, and named, where no button can be told. The
+//! value `none` is the source's "no action": it is no button and is named in the note.
 //!
 //! Reachability comes from the two topics `Zigbee2MQTT` has for it: `<base>/bridge/state` for
 //! the instance (the mapping's `source_availability`) and `<base>/<friendly name>/availability`
@@ -1459,6 +1461,9 @@ impl Walk {
             ));
         }
         let (buttons, left_out, dimmers) = buttons(&expose.values);
+        let (no_action, left_out): (Vec<String>, Vec<String>) = left_out
+            .into_iter()
+            .partition(|value| value.eq_ignore_ascii_case("none"));
         if buttons.is_empty() {
             return Err(String::from(
                 "none of its action values can be the press of a button",
@@ -1468,6 +1473,13 @@ impl Walk {
             return Err(format!(
                 "its action values make {} buttons, and a device has at most {MAX_PARTS} parts",
                 buttons.len()
+            ));
+        }
+        if !no_action.is_empty() {
+            let names: Vec<String> = no_action.iter().map(|value| format!("`{value}`")).collect();
+            self.notes.push(format!(
+                "Action values that are not mapped: {} (Zigbee2MQTT's \"no action\", no button).",
+                list(&names, 12)
             ));
         }
         if !left_out.is_empty() {
@@ -1661,10 +1673,13 @@ const UNNAMED_BUTTON: &str = "button";
 /// The gestures an action value can name, with their events. A longer word comes before the
 /// words it ends or starts with, so that `long_release` is not read as a `release` of the
 /// button `long`.
-const GESTURES: [(&str, SwitchEvent); 11] = [
+const GESTURES: [(&str, SwitchEvent); 16] = [
     ("longpress_release", SwitchEvent::LongRelease),
     ("long_release", SwitchEvent::LongRelease),
+    ("hold_released", SwitchEvent::LongRelease),
     ("hold_release", SwitchEvent::LongRelease),
+    ("press_released", SwitchEvent::Press),
+    ("press_release", SwitchEvent::Press),
     ("quadruple", SwitchEvent::MultiPress(4)),
     ("release", SwitchEvent::LongRelease),
     ("single", SwitchEvent::Press),
@@ -1673,6 +1688,8 @@ const GESTURES: [(&str, SwitchEvent); 11] = [
     ("hold", SwitchEvent::LongPress),
     ("longpress", SwitchEvent::LongPress),
     ("long", SwitchEvent::LongPress),
+    ("press", SwitchEvent::Press),
+    ("click", SwitchEvent::Press),
 ];
 
 /// What an action value is: a gesture on a button, with the button's name (empty when the
@@ -1693,6 +1710,8 @@ fn gesture(value: &str) -> Option<(&str, SwitchEvent, &'static str)> {
             .strip_suffix(word)
             .and_then(|name| name.strip_suffix('_'))
             && !name.is_empty()
+            // `long_press` is the button `press` held, not the button `long` pressed.
+            && !GESTURES.iter().any(|(known, _)| *known == name)
         {
             return Some((&value[..name.len()], event, word));
         }
@@ -1713,7 +1732,12 @@ fn gesture(value: &str) -> Option<(&str, SwitchEvent, &'static str)> {
 const PLAIN_RELEASE: &str = "release";
 
 /// The words of the gestures that end a long press for certain.
-const LONG_RELEASES: [&str; 3] = ["longpress_release", "long_release", "hold_release"];
+const LONG_RELEASES: [&str; 4] = [
+    "longpress_release",
+    "long_release",
+    "hold_release",
+    "hold_released",
+];
 
 /// What a dimmer value of a remote does to the button it belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1887,6 +1911,11 @@ pub(super) fn buttons(values: &[String]) -> (Vec<Button>, Vec<String>, Vec<Strin
         }
         seen.push(text);
         if value.chars().any(char::is_control) || text != value {
+            left_out.push(value.clone());
+            continue;
+        }
+        // Zigbee2MQTT's "no action": no button.
+        if text.eq_ignore_ascii_case("none") {
             left_out.push(value.clone());
             continue;
         }
