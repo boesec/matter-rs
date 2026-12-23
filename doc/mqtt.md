@@ -40,8 +40,46 @@ is lost.
 pairing code and the onboarding payload are secrets; `matter-rs pairing-info` is the one place
 they are shown. The instance publishes the commissioning *state* only.
 
-**No `set` topics.** The instance accepts no commands in this release; opening the commissioning
-window from the broker is a security surface and is left to a later, opt-in improvement.
+### 1.1 Opening the commissioning window: the one `set` item
+
+A node that is commissioned keeps its commissioning window closed; a further controller (a
+second ecosystem) can only join while one is open. With `commissioning_set = true` in the
+adapter table the instance takes requests for that from the broker:
+
+| Topic | Retained | Payload | Meaning |
+|---|---|---|---|
+| `<name>/set/commissioning/window_open` | never | `true` or `1` | Open a commissioning window for 900 seconds |
+| | | an integer from `180` to `900` | Open a commissioning window for that many seconds |
+| | | `false` or `0` | Close the commissioning window |
+
+- **Off by default.** Without `commissioning_set = true` the instance has no `set` item and
+  does not subscribe to the topic. The key is per adapter table, so with several brokers each
+  one is switched on by itself. The window can also be opened without MQTT, with
+  `matter-rs commissioning open` and by signal; see `matter-rs commissioning --help`.
+- **Security.** Everybody who may publish on the broker can make the node commissionable with
+  this item, as often and for as long as they like. To join, a controller still needs the
+  setup code, which is never published. Switch the item on only on a broker that requires
+  authentication, and where the broker has access control, give write access on this topic to
+  the clients that are meant to use it.
+- The payload is accepted plain and as `{ "val": ... }` (section 5.3), numbers also as text;
+  a boolean may be any of the words of section 5.3 (`on`/`off`, `yes`/`no`, in any case).
+- The window is a **basic** one: it uses the bridge's own setup passcode and discriminator, the
+  codes `matter-rs pairing-info` prints. No new code comes into being, and none is published
+  or logged.
+- **A window that is open already is replaced**: it is closed and opened again, so that the
+  duration counts from the request. `window_open` goes `false` and `true` again within a
+  moment. That also replaces a window a controller opened (an ecosystem's "share with another
+  assistant"), together with the temporary code of that window. Closing when no window is
+  open does nothing.
+- The window closes by itself when its time is over and when a commissioning completes.
+- The request is not echoed: `<name>/status/commissioning/window_open` shows what the node
+  did, as for every other change of the window.
+- A payload that is none of the above, a duration outside 180 to 900 and a request the node
+  refuses are logged at `warn` with topic and payload, and change nothing. A **retained**
+  message on the topic is ignored with a warning; a `set` message must not be retained
+  (section 3.3).
+
+The instance has no other `set` item.
 
 ## 2. Devices read from the broker
 
@@ -939,7 +977,8 @@ tables) is refused and left alone.
 |---|---|---|
 | Section 7, maintenance topics (`maintenance/set/loglevel`, `maintenance/set/restart`, `maintenance/stats`) | not provided; `info.maintenance` is `false` | They let anyone on the broker restart the service or change its log level; the service is managed by systemd or a container and its log level by the configuration. A later improvement may add them behind an option that is off by default. |
 | Section 8, the interface description (Home Assistant MQTT discovery) for the instance's own items | not published | The bridge's items (commissioning state, device reachability) are operational state of the bridge, not devices to control; a Home Assistant user controls the bridged devices through Matter itself. A later improvement may announce the instance. |
-| Section 3.3, `set` topics on the instance | none | Opening the commissioning window over MQTT is a security surface on a bus that may not be authenticated; it waits for an opt-in improvement. |
+| Section 3.3, `set` topics on the instance | one, `<name>/set/commissioning/window_open`, and only with `commissioning_set = true` in the adapter table; the status items have no `set` otherwise | Opening the commissioning window over MQTT is a security surface on a bus that may not be authenticated, so it is the operator's decision per broker. The other items are state of the node that nothing can set. |
+| Sections 3.3 and 5.3, a `set` carries a value of the item's type, and a number out of range is clamped | `<name>/set/commissioning/window_open` is a boolean item that also takes a number of seconds (180 to 900) as "open for this long"; a number outside that range (other than `0` and `1`) is refused, not clamped | The duration is a parameter of the request, and a parameter level below the item would make `window_open/duration` look like an item with a status of its own. Clamping would open a window for longer than asked for, or turn a typing mistake into an open window. |
 | Section 9, CLI and environment conventions | none | matter-rs is configured by one file by design; the broker URL, credentials, instance name and payload form are keys of the adapter table, not command-line options or environment variables. |
 | Section 10, device discovery | none | The broker is named in the configuration; the sources are other adapters. |
 | Section 11, journald output format | the service's own | The service logs through its `[log]` section (text, JSON or the journal); the prefixes `mqtt >` and `mqtt <` are followed. |

@@ -1,6 +1,6 @@
 [package]
 name = "matter-rs-adapter-mqtt-fuzz"
-description = "Fuzz targets of the MQTT adapter's parsers (payloads, availability payloads, action payloads and events tables, mappings, broker URLs, the Zigbee2MQTT device list and bridge information), run with cargo-fuzz."
+description = "Fuzz targets of the MQTT adapter's parsers (payloads, availability payloads, the commissioning `set` payload, action payloads and events tables, mappings, broker URLs, the Zigbee2MQTT device list and bridge information), run with cargo-fuzz."
 version = "0.0.0"
 edition = "2024"
 license = "Apache-2.0"
@@ -39,6 +39,13 @@ bench = false
 [[bin]]
 name = "mqtt_availability"
 path = "fuzz_targets/mqtt_availability.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mqtt_commissioning"
+path = "fuzz_targets/mqtt_commissioning.rs"
 test = false
 doc = false
 bench = false

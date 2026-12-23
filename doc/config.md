@@ -137,6 +137,7 @@ An MQTT broker; see the MQTT contract in `doc/mqtt.md`.
 | `tls_ca` | string | – | CA certificate file for `mqtts://`: an absolute path to a PEM file with one or more `CERTIFICATE` blocks and nothing else. `mqtts://` then trusts these certificates only; without the key it trusts the system's root certificates. Read when the adapter starts, so a renewed CA takes effect at the next start. |
 | `json_payloads` | boolean | `true` | Publish the bridge's status items as `{ "val": ..., "ts": ..., "lc": ... }` objects (the mqtt-smarthome default). `false` publishes plain values. |
 | `set_json` | boolean | `false` | Publish `set` messages for the devices as `{ "val": ... }` objects instead of plain values. |
+| `commissioning_set` | boolean | `false` | Let MQTT clients open and close the commissioning window of the node: with `true` the bridge subscribes to `<name>/set/commissioning/window_open` and takes `true` or `1` (open for 900 seconds), a number of seconds from 180 to 900 (open for that long) and `false` or `0` (close). Off by default: everybody who may publish on the broker can then make the node commissionable. A controller still needs the setup code to join, which is never published. |
 | `keep_alive` | integer, 0 to 65535 | `30` | Seconds between keep-alive pings when nothing else is sent; `0` switches them off. |
 | `reconnect` | a table | – | How the adapter reconnects after the broker connection was lost. |
 

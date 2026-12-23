@@ -5,7 +5,8 @@
 //! MQTT source with configurable topics) become bridged devices: their status items feed the
 //! typed attributes of the bridge, device commands of Matter controllers leave as `set`
 //! messages, and the bridge itself appears on the broker as an mqtt-smarthome 2.0 instance
-//! (`<name>/connected`, `<name>/info`, `<name>/status/...`). The public contract is
+//! (`<name>/connected`, `<name>/info`, `<name>/status/...`, and on request one `set` item for
+//! the commissioning window). The public contract is
 //! `doc/mqtt.md` in the repository.
 //!
 //! - [`Config`] is the `[adapters.<id>]` section of kind `mqtt`; [`Mapping`] the `mapping` of a
@@ -22,6 +23,9 @@
 //! - [`payload`] parses whatever a broker delivers without a panic; the `fuzz/` crate feeds it.
 //! - [`events`] turns the action values of buttons and remotes into the Switch cluster events
 //!   of a `generic-switch` part, through the `events` table of its mapping.
+//! - [`commissioning`] reads the instance's one `set` item, `<name>/set/commissioning/window_open`,
+//!   which opens and closes the node's commissioning window when the configuration switches it
+//!   on (`commissioning_set`).
 //! - [`availability`] reads the availability topics of sources that are no mqtt-smarthome
 //!   instances (`mapping.source_availability`, `mapping.availability`) through a payload map.
 //!
@@ -43,6 +47,8 @@ mod adapter;
 #[cfg(feature = "role-bridge")]
 pub mod attributes;
 pub mod availability;
+#[cfg(feature = "role-bridge")]
+pub mod commissioning;
 mod config;
 mod error;
 #[cfg(feature = "role-bridge")]

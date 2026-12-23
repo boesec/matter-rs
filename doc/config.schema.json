@@ -354,6 +354,11 @@
               "description": "Publish `set` messages for the devices as `{ \"val\": ... }` objects instead of plain\nvalues.",
               "default": false
             },
+            "commissioning_set": {
+              "type": "boolean",
+              "description": "Let MQTT clients open and close the commissioning window of the node: with `true` the\nbridge subscribes to `<name>/set/commissioning/window_open` and takes `true` or `1`\n(open for 900 seconds), a number of seconds from 180 to 900 (open for that long) and\n`false` or `0` (close). Off by default: everybody who may publish on the broker can\nthen make the node commissionable. A controller still needs the setup code to join,\nwhich is never published.",
+              "default": false
+            },
             "keep_alive": {
               "type": "integer",
               "format": "uint16",
