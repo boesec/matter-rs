@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use matter_rs_config::{Error, SystemEnvironment, load};
-use rustix::process::{Pid, Signal, kill_process};
+use rustix::process::Signal;
 
 use super::files::{self, NotRunning};
 use super::{Action, Outcome};
@@ -86,6 +86,10 @@ pub(crate) fn request(
             NotRunning::Unreadable(why) => {
                 format!("{} in {directory} cannot be used: {why}", files::PID_FILE)
             }
+            NotRunning::Refused(why) => format!(
+                "{} in {directory} is not trusted: {why}. No signal was sent",
+                files::PID_FILE
+            ),
             NotRunning::Stale(pid) => format!(
                 "no matter-rs service runs on the state directory {directory}: its {} is \
                  stale, process {pid} is not the service any more",
@@ -93,10 +97,6 @@ pub(crate) fn request(
             ),
         }
     })?;
-    let pid = i32::try_from(service.pid)
-        .ok()
-        .and_then(Pid::from_raw)
-        .ok_or_else(|| format!("{} is not a process id", service.pid))?;
 
     // An answer of an earlier request must not be taken for this one's.
     files::remove_result(state_dir).map_err(|error| {
@@ -121,7 +121,7 @@ pub(crate) fn request(
         }
         Action::Close => (Signal::USR2, "SIGUSR2"),
     };
-    if let Err(error) = kill_process(pid, signal) {
+    if let Err(error) = service.signal(signal) {
         files::remove_request(state_dir);
         return Err(format!(
             "cannot send {name} to the service (process {}): {error}; run the command as root \
@@ -187,6 +187,23 @@ mod tests {
         assert!(error.contains("process 2147483647"), "{error}");
         assert!(!directory.join(REQUEST_FILE).exists());
         assert!(!directory.join(RESULT_FILE).exists());
+
+        // A forged one: a live process of another user, with its real start time. It is
+        // refused before anything is written or sent.
+        if let Some(forged) = super::super::files::tests::forged_pid_file() {
+            fs::write(directory.join(PID_FILE), forged).unwrap();
+            for action in [Action::Open(WindowDuration::DEFAULT), Action::Close] {
+                let error = request(&directory, action, Duration::ZERO).unwrap_err();
+                assert!(error.contains("matter-rs.pid in"), "{error}");
+                assert!(
+                    error.contains("is not trusted: it names process 1"),
+                    "{error}"
+                );
+                assert!(error.contains("No signal was sent"), "{error}");
+                assert!(!directory.join(REQUEST_FILE).exists());
+                assert!(!directory.join(RESULT_FILE).exists());
+            }
+        }
 
         fs::write(directory.join(PID_FILE), "not a number\n").unwrap();
         let error = request(&directory, Action::Close, Duration::ZERO).unwrap_err();
