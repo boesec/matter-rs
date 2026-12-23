@@ -2155,3 +2155,61 @@ items.level.factor = 2
         }
     }
 }
+
+#[cfg(feature = "mgmt-api")]
+mod devices_file_path {
+    use std::path::Path;
+    #[cfg(feature = "role-bridge")]
+    use std::path::PathBuf;
+
+    use super::super::{ConfigSource, devices_file_path};
+
+    fn path_of(text: &str, directory: Option<&Path>) -> Option<std::path::PathBuf> {
+        devices_file_path(&ConfigSource {
+            name: "config.toml",
+            text,
+            directory,
+            mode: None,
+        })
+    }
+
+    #[cfg(feature = "role-bridge")]
+    #[test]
+    fn the_path_is_found_without_loading_the_file() {
+        let directory = Path::new("/etc/matter-rs");
+        // The rest of the file need not be valid.
+        let text = "devices_file = \"devices.toml\"\n[node]\nunknown = 1\n";
+        assert_eq!(
+            path_of(text, Some(directory)),
+            Some(directory.join("devices.toml"))
+        );
+        assert_eq!(path_of(text, None), Some(PathBuf::from("devices.toml")));
+        assert_eq!(
+            path_of("devices_file = \"/srv/devices.toml\"\n", Some(directory)),
+            Some(PathBuf::from("/srv/devices.toml"))
+        );
+    }
+
+    #[test]
+    fn no_path_without_the_key_or_without_toml() {
+        for text in [
+            "",
+            "[node]\n",
+            "devices_file = \"\"\n",
+            "devices_file = 5\n",
+            "devices_file = \"devices.toml\"\n[node\n",
+        ] {
+            assert_eq!(path_of(text, None), None, "{text:?}");
+        }
+    }
+}
+
+#[cfg(all(feature = "adapter-mqtt", feature = "mgmt-api"))]
+#[test]
+fn every_kind_with_devices_has_a_mapping_schema() {
+    let schemas = crate::adapters::mapping_schemas();
+    let kinds: Vec<&&str> = schemas.keys().collect();
+    assert_eq!(kinds, [&"mqtt"]);
+    assert_eq!(schemas["mqtt"]["type"], "object");
+    assert!(schemas["mqtt"]["properties"]["source"].is_object());
+}

@@ -911,3 +911,28 @@ fn sections(document: &Spanned<DeTable<'_>>) -> Vec<String> {
 
 #[cfg(test)]
 mod tests;
+
+/// The devices file a configuration names with `devices_file`, with a relative path resolved
+/// against the directory of the configuration file. The configuration is not loaded or checked
+/// for this: the answer is there for a file that is otherwise not valid, too. The management
+/// API finds the devices file with it.
+///
+/// `None` when the text is not TOML, when it names no devices file, or in a build without the
+/// bridge role, which reads none.
+#[cfg(feature = "mgmt-api")]
+#[must_use]
+pub fn devices_file_path(source: &ConfigSource<'_>) -> Option<PathBuf> {
+    #[cfg(feature = "role-bridge")]
+    {
+        let (document, errors) = DeTable::parse_recoverable(source.text);
+        if !errors.is_empty() {
+            return None;
+        }
+        include::devices_file_path(&document, source)
+    }
+    #[cfg(not(feature = "role-bridge"))]
+    {
+        let _ = source;
+        None
+    }
+}

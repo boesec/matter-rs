@@ -131,3 +131,10 @@ fn file_mode(path: &Path) -> Option<u32> {
 fn file_mode(_path: &Path) -> Option<u32> {
     None
 }
+
+// What only the management API needs: where the devices file is, and the schemas of the
+// `mapping` tables next to the schema of the file.
+#[cfg(feature = "mgmt-api")]
+pub use adapters::mapping_schemas;
+#[cfg(feature = "mgmt-api")]
+pub use load::devices_file_path;
