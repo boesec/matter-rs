@@ -58,6 +58,10 @@ exceptions = [
     { crate = "nom-supreme", allow = ["MPL-2.0"] },
     { crate = "brownstone", allow = ["MPL-2.0"] },
     { crate = "indent_write", allow = ["MPL-2.0"] },
+    # BSL-1.0 (Boost, permissive) for a hash helper that Leptos pulls in unconditionally through
+    # server_fn. It is only in the dependency graph of the browser client, never in the service
+    # binary. Revisited at every Leptos upgrade.
+    { crate = "xxhash-rust", allow = ["BSL-1.0"] },
 ]
 
 [licenses.private]
