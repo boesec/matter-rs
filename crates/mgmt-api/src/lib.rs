@@ -10,6 +10,9 @@
 //!   never an engine.
 //! - [`router`] builds the `axum` router over a source; [`routes`] lists what it serves.
 //! - [`Server`] binds the listener and serves the router until it is told to stop.
+//! - With the Cargo feature `site`, the server also serves a static site next to the API
+//!   (`Site`, `Server::with_site`): that is how the web UI is delivered. Without the feature
+//!   nothing of it is compiled.
 //!
 //! The crate starts no runtime and keeps no global state: the service runs [`Server::serve`] on
 //! its own tokio runtime, and everything the API knows lives in the router's state.
@@ -31,11 +34,17 @@ mod config_file;
 mod error;
 mod router;
 mod server;
+#[cfg(feature = "site")]
+mod site;
 mod source;
 
 pub use error::Error;
+#[cfg(feature = "site")]
+pub use router::router_with_site;
 pub use router::{API_PREFIX, Access, MAX_BODY_BYTES, Route, router, routes};
 pub use server::Server;
+#[cfg(feature = "site")]
+pub use site::{CONTENT_SECURITY_POLICY, Site, SiteFile};
 pub use source::{
     AdapterStatus, Device, DevicePart, ManagementSource, Pairing, PairingCode, ReloadFailure,
     ReloadReport, ReloadResult, Status, Unavailable,

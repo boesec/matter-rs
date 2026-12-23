@@ -52,9 +52,9 @@ pub struct Route {
 }
 
 /// What every handler shares.
-struct Shared {
+pub(crate) struct Shared {
     source: Arc<dyn ManagementSource>,
-    verifier: Option<TokenVerifier>,
+    pub(crate) verifier: Option<TokenVerifier>,
     /// The key of the entity tags. An entity tag is a hash of the configuration file including
     /// its secrets; hashed with a key that never leaves the process it tells a client whether
     /// the file changed and nothing about what is in it.
@@ -64,7 +64,7 @@ struct Shared {
     write: tokio::sync::Mutex<()>,
 }
 
-type AppState = Arc<Shared>;
+pub(crate) type AppState = Arc<Shared>;
 
 /// One row of the route table.
 struct Entry {
@@ -132,6 +132,29 @@ pub fn routes() -> Vec<Route> {
 /// as [`Server`](crate::Server) does: the peer address is checked when there is no token and
 /// named in the log.
 pub fn router(source: Arc<dyn ManagementSource>, token: Option<Secret<String>>) -> Router {
+    build(source, token, |router, _| router)
+}
+
+/// The router of the management API over `source` that also serves the static `site` next to
+/// the API; see [`router`] for the API and [`Site`](crate::Site) for who may fetch the site.
+#[cfg(feature = "site")]
+pub fn router_with_site(
+    source: Arc<dyn ManagementSource>,
+    token: Option<Secret<String>>,
+    site: crate::site::Site,
+) -> Router {
+    build(source, token, |router, state| {
+        crate::site::mount(router, state, site)
+    })
+}
+
+/// Builds the router. `extend` adds routes that pass their own gate instead of the one for
+/// reading.
+fn build(
+    source: Arc<dyn ManagementSource>,
+    token: Option<Secret<String>>,
+    extend: impl FnOnce(Router<AppState>, &AppState) -> Router<AppState>,
+) -> Router {
     let state: AppState = Arc::new(Shared {
         source,
         verifier: token.map(TokenVerifier::new),
@@ -147,13 +170,14 @@ pub fn router(source: Arc<dyn ManagementSource>, token: Option<Secret<String>>) 
         // that share a path are merged by the router.
         api = api.route(entry.path, entry.handler.layer(gate(entry.access)));
     }
-    Router::new()
+    let router = Router::new()
         .nest(API_PREFIX, api)
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         // Everything else (unknown paths, wrong methods) is gated as reading, so that a server
         // with a token answers nothing at all without it.
-        .layer(gate(Access::Read))
+        .layer(gate(Access::Read));
+    extend(router, &state)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn(common_headers))
         .with_state(state)
@@ -173,7 +197,7 @@ async fn common_headers(request: Request, next: Next) -> Response {
 }
 
 /// The address of the client, when the router is served with connection information.
-fn peer_of(request: &Request) -> Option<SocketAddr> {
+pub(crate) fn peer_of(request: &Request) -> Option<SocketAddr> {
     request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -194,20 +218,23 @@ async fn authorize(
     let peer = peer_of(&request);
     match check(state.verifier.as_ref(), access, request.headers(), peer) {
         Ok(()) => next.run(request).await,
-        Err(refusal) => {
-            // The log names who asked for what, never what was presented: neither the
-            // `Authorization` header nor the query string, where a client may have put a token
-            // by mistake.
-            let path: String = request.uri().path().chars().take(120).collect();
-            log::warn!(
-                "management API: {} {path} from {} refused: {}",
-                request.method(),
-                peer_text(peer),
-                refusal_reason(refusal)
-            );
-            refuse(refusal).into_response()
-        }
+        Err(refusal) => refused(&request, refusal),
     }
+}
+
+/// Logs a refused request and answers it.
+pub(crate) fn refused(request: &Request, refusal: Refusal) -> Response {
+    // The log names who asked for what, never what was presented: neither the
+    // `Authorization` header nor the query string, where a client may have put a token by
+    // mistake.
+    let path: String = request.uri().path().chars().take(120).collect();
+    log::warn!(
+        "management API: {} {path} from {} refused: {}",
+        request.method(),
+        peer_text(peer_of(request)),
+        refusal_reason(refusal)
+    );
+    refuse(refusal).into_response()
 }
 
 fn refusal_reason(refusal: Refusal) -> &'static str {
@@ -250,7 +277,7 @@ fn refuse(refusal: Refusal) -> ApiError {
 
 /// An error answer: `{ "error": <code>, "message": <text> }`, with the diagnostics of the
 /// configuration where there are any. Boxed, so that the handlers' results stay small.
-struct ApiError(Box<Problem>);
+pub(crate) struct ApiError(Box<Problem>);
 
 struct Problem {
     status: StatusCode,
@@ -328,7 +355,7 @@ async fn not_found() -> ApiError {
     )
 }
 
-async fn method_not_allowed() -> ApiError {
+pub(crate) async fn method_not_allowed() -> ApiError {
     ApiError::new(
         StatusCode::METHOD_NOT_ALLOWED,
         "method_not_allowed",
