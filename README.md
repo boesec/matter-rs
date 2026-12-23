@@ -210,6 +210,9 @@ not available on Windows. With
 the broker, see [`doc/mqtt.md`](doc/mqtt.md#11-opening-the-commissioning-window-the-one-set-item);
 that is off by default.
 
+Which ecosystems were tried with the bridge, and what each one showed, is in
+[`doc/controllers.md`](doc/controllers.md).
+
 **Stopping.** SIGTERM and SIGINT (Unix), Ctrl-C, Ctrl-Break and closing the console (Windows)
 stop the node cleanly: the adapters stop, then the bridge, then the engine, which writes its
 remaining state before the process exits with code 0. A second signal during the shutdown, or a
