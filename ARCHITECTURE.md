@@ -40,9 +40,11 @@ lower layers (section 3).
 | `matter-rs-adapter-mqtt` | `crates/adapter-mqtt` | 4 adapter | no | MQTT adapter along mqtt-smarthome; public contract in `doc/mqtt.md` | adapter in place: declarative device mapping with the mqtt-smarthome convention as default and a fixed set of transforms, status to attributes and commands to `set` messages, reachability from the source's `connected`, the bridge as an mqtt-smarthome 2.0 instance, reconnect with backoff; TLS (`mqtts://`) with rustls and the ring provider behind the feature `tls`, trusting a CA file or the system roots, without client certificates or an insecure mode; fuzz target for the parsers |
 | `matter-rs-config` | `crates/config` | 5 config | no | TOML config model, validation, schema; generated reference in `doc/` | config model, validation, schema and reference in place; the `mqtt` adapter kind with its secrets and the `[devices]` section, whose mappings are checked against the rules of the adapter's kind with locations |
 | `matter-rs-mgmt-api` | `crates/mgmt-api` | 6 optional | no | Local management API over HTTP (`/api/v1`): status, devices, pairing, reading and writing the configuration file; contract in `doc/mgmt-api.md` and `doc/mgmt-api.openapi.yaml` | API in place: axum on the service's runtime, off by default, bearer token compared in constant time, read-only on loopback without a token, secrets redacted in the configuration it shows, atomic write of the file with a backup; starts no runtime and holds no global state |
-| `matter-rs-ui` | `crates/ui` | 6 optional | no | Web UI on top of the management API | planned |
+| `matter-rs-ui` | `crates/ui` | 6 optional | no | The web UI as the service serves it: the built browser application, embedded, handed to the management API as a static site; described in `doc/ui.md` | in place: served under `/` on the management API's address with a strict content security policy and behind the API's gate; the bundle is committed and CI rebuilds it from the sources and compares |
+| `matter-rs-ui-core` | `crates/ui-core` | 6 optional, browser side | no | The logic of the web UI in plain Rust, tested natively: the client side of the management API, the state of the configuration editor, the pairing QR code, the pages | in place for status, devices, pairing and the configuration editor |
+| `matter-rs-ui-app` | `crates/ui-app` | 6 optional, browser side | no | The web UI as a browser application: Leptos components (client-side rendering) over `matter-rs-ui-core`, compiled to WebAssembly by `cargo xtask ui`; never linked into the service | in place: status, devices, pairing with the QR code, configuration editor |
 | `matter-rs` | `crates/matter-rs` | 7 service binary | no | Wires everything by features, runs as a service | command line for the configuration in place; `run` starts the engine with the bridge role, logs through `tracing` (text, JSON or the journal), stops cleanly on a signal and reloads the configuration on `SIGHUP` and through the management API; opens and closes the node's commissioning window on `SIGUSR1` and `SIGUSR2`, which `matter-rs commissioning` sends, and on the request of an adapter; systemd unit and container image in `packaging/`; the adapter supervisor starts the configured adapters and feeds their devices to the bridge |
-| `matter-rs-xtask` | `crates/xtask` | tooling | no | Development tasks run as `cargo xtask <task>`: `footprint` builds the build profiles, measures binary size and memory and compares them with the budgets in `footprint.toml` | `footprint` in place |
+| `matter-rs-xtask` | `crates/xtask` | tooling | no | Development tasks run as `cargo xtask <task>`: `footprint` builds the build profiles, measures binary size and memory and compares them with the budgets in `footprint.toml`; `ui` rebuilds the web UI's bundle from the sources of the browser application, or checks the committed bundle against them | `footprint` and `ui` in place |
 
 A skeleton crate compiles, documents its responsibility and layer at the crate root, forbids
 unsafe code, inherits the workspace lints, is `publish = false`, and exports its `Error` type
@@ -65,7 +67,9 @@ layers never depend on higher ones.
 | `matter-rs-adapter-mqtt` | `matter-rs-adapter-api`, `matter-rs-engine`, `matter-rs-bridge`, `matter-rs-controller` |
 | `matter-rs-config` | `matter-rs-adapter-api`, `matter-rs-adapter-mqtt`, `matter-rs-engine`, `matter-rs-bridge`, `matter-rs-controller` |
 | `matter-rs-mgmt-api` | `matter-rs-config` and everything below it |
-| `matter-rs-ui` | `matter-rs-mgmt-api` and everything below it |
+| `matter-rs-ui` | `matter-rs-mgmt-api` and everything below it; `matter-rs-ui-core` for its tests |
+| `matter-rs-ui-core` | nothing in the workspace; it is compiled for the browser |
+| `matter-rs-ui-app` | `matter-rs-ui-core` |
 | `matter-rs` | everything |
 | `matter-rs-xtask` | nothing in the workspace; it builds and runs the binaries as processes |
 
@@ -225,7 +229,7 @@ Features of the binary package `matter-rs`:
 | `schema` | on | `matter-rs schema`: the JSON schema and the Markdown reference of the configuration file; without it the subcommand exits with code 2, naming the feature. Loading and validating a file work the same without it |
 | `role-controller` | off | `matter-rs-controller` and the controller parts above it (release 2). So far it only links the role crate: the service has no controller function yet, and a build without the feature is unchanged by it |
 | `mgmt-api` | off | `matter-rs-mgmt-api`, the local management API, and the `[management]` section of the config; without it the validation refuses the section, naming the feature, and no HTTP stack is built |
-| `ui` | off | `matter-rs-ui`, which implies `mgmt-api` (added with the crate) |
+| `ui` | off | `matter-rs-ui`, the web UI: the management API also serves a browser application under `/` on its address; implies `mgmt-api`. Without it nothing of the UI is compiled into the binary; with it the build gains that one crate, which embeds the committed bundle, so the feature needs no WebAssembly toolchain |
 | `clusters-<group>` | per group | A group of cluster implementations in the bridge role; the groups are defined with the bridge |
 
 Library crates carry only the features that the binary forwards to them, plus `std` on the

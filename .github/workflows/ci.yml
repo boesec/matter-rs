@@ -107,3 +107,34 @@ jobs:
         run: cargo install --locked cargo-deny
       - name: cargo deny
         run: cargo deny check
+
+  ui-bundle:
+    name: web UI bundle
+    runs-on: ubuntu-latest
+    # The bundle of the web UI is committed (crates/ui/assets), so that the service builds
+    # without the WebAssembly toolchain. This job rebuilds its generated files from the sources
+    # of the browser application and fails when they differ from the committed ones.
+    steps:
+      - uses: actions/checkout@v7
+      # rust-toolchain.toml lists wasm32-unknown-unknown, so rustup installs it with the toolchain.
+      - name: Install toolchain
+        run: rustup toolchain install
+      # The command that writes the bundle's JavaScript must have the version of the
+      # `wasm-bindgen` crate the application is compiled with: the one Cargo.lock pins.
+      - name: Read the pinned wasm-bindgen version
+        id: wasm-bindgen
+        run: |
+          version=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/version = |"/, ""); print; exit }' Cargo.lock)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Cache the wasm-bindgen command
+        id: cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/bin/wasm-bindgen
+          key: wasm-bindgen-${{ runner.os }}-${{ steps.wasm-bindgen.outputs.version }}
+      - name: Install wasm-bindgen
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: cargo install wasm-bindgen-cli --version "${{ steps.wasm-bindgen.outputs.version }}" --locked
+      - name: cargo xtask ui --check
+        run: cargo xtask ui --check

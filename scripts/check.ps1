@@ -50,6 +50,19 @@ $steps = @(
     @{ Name = 'deny';          Args = @('deny', 'check') }
 )
 
+# The committed bundle of the web UI must be what the sources of the browser application
+# build. Rebuilding it needs the `wasm-bindgen` command, which nothing else here needs: without
+# it the step is skipped and CI (job `ui-bundle`) is the check. The comparison is byte for
+# byte and the reference build is the one on Linux, so the step runs there only.
+$skippedUiBundle = $null
+if ($env:OS -eq 'Windows_NT') {
+    $skippedUiBundle = 'the bundle is compared on Linux'
+} elseif ($null -eq (Get-Command wasm-bindgen -ErrorAction SilentlyContinue)) {
+    $skippedUiBundle = 'the wasm-bindgen command is not installed'
+} else {
+    $steps += @{ Name = 'ui-bundle'; Args = @('xtask', 'ui', '--check') }
+}
+
 $failed = @()
 foreach ($step in $steps) {
     Write-Host ''
@@ -63,6 +76,11 @@ foreach ($step in $steps) {
         Write-Host "FAILED: $($step.Name) (exit code $exitCode)"
         $failed += $step.Name
     }
+}
+
+if ($null -ne $skippedUiBundle) {
+    Write-Host ''
+    Write-Host "==> cargo xtask ui --check: skipped, $skippedUiBundle (CI checks the bundle)"
 }
 
 Write-Host ''

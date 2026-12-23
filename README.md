@@ -169,6 +169,11 @@ commented example.
 status, devices, pairing and the configuration file (`[management] enabled = true`); it is off by
 default and described in [`doc/mgmt-api.md`](doc/mgmt-api.md).
 
+**Web UI.** A build with the Cargo feature `ui` (which implies `mgmt-api`) also serves a web UI
+on the management API's address: status, devices, the pairing QR code and an editor for the
+configuration file that validates, saves and reloads through the API. It is off by default,
+never required, and described in [`doc/ui.md`](doc/ui.md).
+
 **Reload.** A running service reads its configuration file again with `systemctl reload matter-rs`
 (`SIGHUP`), or with `POST /api/v1/config/reload` of the management API; the reload rules are in
 [`doc/config.md`](doc/config.md) and [`doc/mgmt-api.md`](doc/mgmt-api.md).

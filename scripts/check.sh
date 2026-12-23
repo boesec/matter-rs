@@ -59,6 +59,15 @@ run role-bridge-test test -p matter-rs -p matter-rs-config --no-default-features
     --features role-bridge
 run default-build check -p matter-rs
 run deny deny check
+# The committed bundle of the web UI must be what the sources of the browser application
+# build. Rebuilding it needs the `wasm-bindgen` command, which nothing else here needs: without
+# it the step is skipped and CI (job `ui-bundle`) is the check.
+if command -v wasm-bindgen >/dev/null 2>&1; then
+    run ui-bundle xtask ui --check
+else
+    echo
+    echo "==> cargo xtask ui --check: skipped, the wasm-bindgen command is not installed (CI checks the bundle)"
+fi
 
 echo
 if [ ${#failed[@]} -gt 0 ]; then

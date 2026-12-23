@@ -6,6 +6,9 @@ on the same machine talks to. It is optional twice: a build needs the Cargo feat
 (off by default), and the configuration has to enable it. Everything it does can also be done
 with the configuration file and the command line.
 
+A build with the Cargo feature `ui` serves the [web UI](ui.md) on the same address, under `/`;
+it uses this API and nothing else.
+
 The machine-readable contract is [`mgmt-api.openapi.yaml`](mgmt-api.openapi.yaml) (OpenAPI 3.1);
 a test keeps its paths and methods equal to the routes the service serves.
 
@@ -61,6 +64,12 @@ behind a reverse proxy that adds TLS. The token travels in clear text.
 - The pairing codes let anyone on the network commission the node, so they are never handed out
   without a token, not even locally; every time they are read the service logs who read them,
   without the codes. `matter-rs pairing-info` prints them on the machine itself.
+- With the web UI (Cargo feature `ui`), the files of the page itself are the one thing served
+  without the token when one is configured: a browser cannot present a token while it loads a
+  page, and the files are the same for everyone and hold no secret. Everything the page asks
+  for afterwards is a request to this API and follows the table above. Without a token the
+  page is served under the rule for reading: local clients that address the service as
+  `localhost` or by a loopback address.
 - Use a long random token (the loader warns below 16 characters), for example
   `openssl rand -hex 32`, and keep it in a file only the service user can read.
 
