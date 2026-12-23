@@ -14,6 +14,8 @@
 //! printing its schema and reference, printing the pairing information of the configured node,
 //! and listing the compiled-in features. `matter-rs mqtt import-z2m` (Cargo feature `z2m-import`)
 //! writes the devices of a `Zigbee2MQTT` instance into a devices file (see the `import` module).
+//! `matter-rs commissioning open|close` (Unix) asks the running service to open or close its
+//! commissioning window (see the `commissioning` module).
 //!
 //! Exit codes: 0 on success (a valid file, warnings allowed; a clean stop of `run`), 1 when the
 //! command failed (an invalid or unreadable file, a file that already exists, a node that could
@@ -33,6 +35,8 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+#[cfg(feature = "role-bridge")]
+mod commissioning;
 #[cfg(feature = "z2m-import")]
 mod import;
 mod logging;
@@ -54,8 +58,8 @@ use matter_rs_engine_rsmatter::pairing_info_for;
 /// Exit code of a command that failed.
 const EXIT_FAILURE: u8 = 1;
 
-/// Exit code of wrong usage, also of a command this build does not contain.
-#[cfg(not(all(feature = "schema", feature = "z2m-import")))]
+/// Exit code of wrong usage, also of a command this build or this platform does not have.
+#[cfg(not(all(feature = "schema", feature = "z2m-import", unix)))]
 const EXIT_USAGE: u8 = 2;
 
 /// The long help of `run`: what stops it, where its log goes and its exit codes.
@@ -63,7 +67,7 @@ const RUN_ABOUT: &str = "Run the node from the configuration file until it is st
 
 The node is the Matter engine with the bridge role. When it is not commissioned yet, the log says so; `matter-rs pairing-info` prints the pairing codes, the log never does.
 
-Signals: SIGTERM and SIGINT (Unix), Ctrl-C, Ctrl-Break and closing the console (Windows) stop the node cleanly: the adapters stop, then the bridge, then the engine, which writes its state to the state directory before the process exits. A second stop signal during the shutdown exits at once with code 1. SIGHUP (Unix) reads the configuration file again and applies the adapters and devices that were added, removed or changed; an invalid file changes nothing, and settings that are fixed at start are named in the log as waiting for a restart. The management API offers the same reload on every platform.
+Signals: SIGTERM and SIGINT (Unix), Ctrl-C, Ctrl-Break and closing the console (Windows) stop the node cleanly: the adapters stop, then the bridge, then the engine, which writes its state to the state directory before the process exits. A second stop signal during the shutdown exits at once with code 1. SIGUSR1 (Unix) opens a commissioning window for 900 seconds, so that a further controller can join a node that is commissioned already; SIGUSR2 closes it. `matter-rs commissioning open` and `close` send the two and report what the node did; see `matter-rs commissioning --help`. SIGHUP (Unix) reads the configuration file again and applies the adapters and devices that were added, removed or changed; an invalid file changes nothing, and settings that are fixed at start are named in the log as waiting for a restart. The management API offers the same reload on every platform.
 
 Log: standard error, as text or JSON lines (`[log] format`), or the systemd journal (`[log] journald = true`, Linux). `[log] level` sets the level; the Matter engine (rs-matter) stays at `info` at most, because its debug records contain the keys of the fabrics, unless `[log] engine_level` asks for more. A non-empty RUST_LOG replaces both with a full filter such as `info,rs_matter=debug`; the engine stays capped unless that filter names an `rs_matter` target.
 
@@ -130,7 +134,43 @@ enum Command {
         #[command(subcommand)]
         command: MqttCommand,
     },
+    /// Open or close the commissioning window of the running service (Unix); see --help.
+    #[command(long_about = COMMISSIONING_ABOUT)]
+    Commissioning {
+        /// The state directory of the running service. Without it, the state directory of
+        /// the configuration file is used.
+        #[arg(long, global = true, value_name = "PATH")]
+        state_dir: Option<PathBuf>,
+        #[command(subcommand)]
+        command: CommissioningCommand,
+    },
 }
+
+#[derive(Debug, Subcommand)]
+enum CommissioningCommand {
+    /// Open a commissioning window, so that a further controller can join the node. A window
+    /// that is open already is replaced.
+    Open {
+        /// How many seconds the window stays open, 180 to 900.
+        #[arg(long, value_name = "SECONDS", default_value_t = 900)]
+        duration: u64,
+    },
+    /// Close the commissioning window. Does nothing when none is open.
+    Close,
+}
+
+/// The long help of `commissioning`.
+const COMMISSIONING_ABOUT: &str = "Open or close the commissioning window of the running service.
+
+A node that is commissioned keeps its commissioning window closed. To add a further controller (a second ecosystem), open a window with `matter-rs commissioning open` and pair within its time. The window is a basic one: the controller joins with the setup code of the bridge, the one `matter-rs pairing-info` prints. No new code comes into being, and this command prints none. The window closes by itself when its time is over or a commissioning completes; `matter-rs commissioning close` closes it at once. Opening while a window is open replaces that window (also one a controller opened), so that the time counts from now.
+
+How it works: `matter-rs run` writes its process id to matter-rs.pid in its state directory. `open` leaves the duration in commissioning.request there and sends SIGUSR1 to the service, `close` sends SIGUSR2; the service writes what the node did to commissioning.result, which the command waits for (5 seconds) and prints. Run the command as root or as the user of the service: it has to read and write the state directory and signal the service. The state directory is taken from the configuration file; when the command's environment differs from the service's (another user, a password read from an environment variable), name it with --state-dir instead.
+
+The signals work without the command: `systemctl kill -s USR1 matter-rs` opens a window for 900 seconds, `systemctl kill -s USR2 matter-rs` closes it. The service logs every request with its route and duration, and the MQTT adapter shows the state on <name>/status/commissioning/window_open. With `commissioning_set = true` in an MQTT adapter table the window is also opened and closed from the broker.
+
+Not available on Windows, which has no such signals and no service.
+
+Exit codes: 0 when the service did it (also when there was no window to close); 1 when no service runs on the state directory, it could not be signalled, it did not answer, or the node refused; 2 on wrong usage and on Windows.";
 
 #[derive(Debug, Subcommand)]
 enum MqttCommand {
@@ -210,7 +250,48 @@ fn main() -> ExitCode {
         Command::Mqtt {
             command: MqttCommand::ImportZ2m(args),
         } => import_z2m(cli.config, &args),
+        Command::Commissioning { state_dir, command } => {
+            let action = match command {
+                CommissioningCommand::Open { duration } => {
+                    match commissioning::Action::open(duration) {
+                        Ok(action) => action,
+                        Err(message) => Cli::command()
+                            .error(ErrorKind::ValueValidation, format!("--duration: {message}"))
+                            .exit(),
+                    }
+                }
+                CommissioningCommand::Close => commissioning::Action::Close,
+            };
+            commissioning_window(cli.config, state_dir, action)
+        }
     }
+}
+
+/// Asks the running service to open or close its commissioning window.
+#[cfg(unix)]
+fn commissioning_window(
+    config: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
+    action: commissioning::Action,
+) -> ExitCode {
+    commissioning::cli::run(config, state_dir, action)
+}
+
+/// Windows has neither the signals nor a service to send them to; the subcommand is kept, so
+/// that it answers with the reason instead of as an unknown command.
+#[cfg(not(unix))]
+fn commissioning_window(
+    _config: Option<PathBuf>,
+    _state_dir: Option<PathBuf>,
+    _action: commissioning::Action,
+) -> ExitCode {
+    eprintln!(
+        "error: `matter-rs commissioning` is not supported on Windows: it signals the running \
+         service with SIGUSR1 and SIGUSR2, which only Unix has. With an MQTT adapter and \
+         `commissioning_set = true` the commissioning window is opened and closed from the \
+         broker instead"
+    );
+    ExitCode::from(EXIT_USAGE)
 }
 
 /// Imports the devices of `Zigbee2MQTT` into a devices file.

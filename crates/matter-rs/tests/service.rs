@@ -6,6 +6,8 @@
 //! No test names a fixed port: a test that needs a port taken binds port 0 first and uses what
 //! the system gave it. The nodes listen on IPv4 only, which every CI runner has.
 
+mod common;
+
 use std::fs;
 use std::io::{BufRead as _, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -172,6 +174,41 @@ impl Service {
             assert!(
                 guard.1 < 2 && now < deadline,
                 "{needle:?} did not appear; output:\n{}",
+                guard.0.join("\n")
+            );
+            guard = self
+                .output
+                .changed
+                .wait_timeout(guard, deadline - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    /// Waits until `count` lines contain every one of `needles` and returns the last of
+    /// them; panics with the output when that does not happen in time or the output ends
+    /// first.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn wait_for_lines(&self, needles: &[&str], count: usize, timeout: Duration) -> String {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self
+            .output
+            .lines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        loop {
+            let matching = guard
+                .0
+                .iter()
+                .filter(|line| needles.iter().all(|needle| line.contains(needle)))
+                .nth(count - 1);
+            if let Some(line) = matching {
+                return line.clone();
+            }
+            let now = Instant::now();
+            assert!(
+                guard.1 < 2 && now < deadline,
+                "{needles:?} did not appear {count} time(s); output:\n{}",
                 guard.0.join("\n")
             );
             guard = self
@@ -676,6 +713,9 @@ fn run_help_describes_signals_and_exit_codes() {
         "RUST_LOG",
         "engine_level",
         "matter-rs pairing-info",
+        "SIGUSR1 (Unix) opens a commissioning window for 900 seconds",
+        "SIGUSR2 closes it",
+        "matter-rs commissioning --help",
     ] {
         assert!(text.contains(expected), "{expected:?} missing:\n{text}");
     }
@@ -822,6 +862,383 @@ fn sighup_applies_a_new_log_level() {
 }
 
 /// The management API of a running service, reached over its real socket.
+/// The commissioning window of a running service: opened and closed by signal, by the
+/// `commissioning` subcommand and from the broker.
+mod commissioning {
+    // What a test uses depends on the platform and the features; a build that has neither
+    // Unix signals nor the MQTT adapter runs the help test only.
+    #[allow(unused_imports)]
+    use super::*;
+
+    /// Asserts that nothing of `output` is a secret of the configuration.
+    #[cfg_attr(not(any(unix, feature = "adapter-mqtt")), allow(dead_code))]
+    fn assert_no_secret(what: &str, output: &str, manual_code: &str, qr_text: &str) {
+        for (name, secret) in [
+            ("passcode", PASSCODE.to_string()),
+            ("manual pairing code", manual_code.to_owned()),
+            ("QR text", qr_text.to_owned()),
+            ("onboarding payload", String::from("MT:")),
+        ] {
+            assert!(
+                !output.contains(&secret),
+                "{what} contains the {name}:\n{output}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn commissioning(config: &Path, arguments: &[&str]) -> (Option<i32>, String) {
+        run_once(
+            matter_rs()
+                .arg("--config")
+                .arg(config)
+                .arg("commissioning")
+                .args(arguments),
+        )
+    }
+
+    /// `SIGUSR1` and `SIGUSR2` and the subcommand that sends them open and close the window
+    /// of the running node; every request is logged with its route and duration, an invalid
+    /// one changes nothing, and neither the log nor the command shows a secret.
+    #[cfg(unix)]
+    #[test]
+    fn window_opens_and_closes_by_signal_and_command() {
+        const OPENED: &str = "commissioning window opened";
+        const CLOSED: &str = "commissioning window closed";
+        const STATE: &str = "commissioning state changed";
+
+        let directory = scratch("commissioning");
+        // At debug level: whatever these routes log at any level is in the output.
+        let config = write_config(&directory, "text", "debug");
+        let state = directory.join("state");
+        let (manual_code, qr_text) = pairing_codes(&config);
+        let mut said = String::new();
+
+        // Without a service the command says so and exits 1.
+        let (code, text) = commissioning(&config, &["open"]);
+        assert_eq!(code, Some(1), "{text}");
+        assert!(text.contains("no matter-rs service runs"), "{text}");
+        said.push_str(&text);
+
+        let service = Service::start(&config);
+        let ready = service.wait_for(READY, START_TIMEOUT);
+        // A node without fabrics starts with its basic window open.
+        assert!(ready.contains("window=Some(Basic)"), "{ready}");
+        let pid = fs::read_to_string(state.join("matter-rs.pid")).expect("the PID file");
+        assert_eq!(
+            pid.lines().next(),
+            Some(service.child.id().to_string().as_str()),
+            "{pid}"
+        );
+
+        // The command closes the window, and says so when there is none to close.
+        let (code, text) = commissioning(&config, &["close"]);
+        assert_eq!(code, Some(0), "{text}");
+        assert_eq!(text, "commissioning window closed\n");
+        said.push_str(&text);
+        let line = service.wait_for_lines(&[CLOSED], 1, START_TIMEOUT);
+        assert!(line.contains("route=\"signal\""), "{line}");
+        service.wait_for_lines(&[STATE, "window=None"], 1, START_TIMEOUT);
+        let (code, text) = commissioning(&config, &["close"]);
+        assert_eq!(code, Some(0), "{text}");
+        assert_eq!(text, "no commissioning window was open\n");
+        service.wait_for(
+            "no commissioning window is open, nothing to close",
+            START_TIMEOUT,
+        );
+
+        // SIGUSR1 alone opens for the default duration.
+        service.signal("USR1");
+        let line = service.wait_for_lines(&[OPENED], 1, START_TIMEOUT);
+        assert!(line.contains("route=\"signal\""), "{line}");
+        assert!(line.contains("duration_s=900"), "{line}");
+        assert!(line.contains("replaced=false"), "{line}");
+        service.wait_for_lines(&[STATE, "window=Some(Basic)"], 1, START_TIMEOUT);
+
+        // The command with a duration: the open window is replaced, the duration is the
+        // one asked for.
+        let (code, text) = commissioning(&config, &["open", "--duration", "300"]);
+        assert_eq!(code, Some(0), "{text}");
+        assert!(
+            text.starts_with(
+                "commissioning window open for 300 seconds; the window that was open was \
+                 replaced\n"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("matter-rs pairing-info"), "{text}");
+        said.push_str(&text);
+        let line = service.wait_for_lines(&[OPENED], 2, START_TIMEOUT);
+        assert!(line.contains("duration_s=300"), "{line}");
+        assert!(line.contains("replaced=true"), "{line}");
+        // Closed and open again: the state changed twice more.
+        service.wait_for_lines(&[STATE, "window=None"], 2, START_TIMEOUT);
+        service.wait_for_lines(&[STATE, "window=Some(Basic)"], 2, START_TIMEOUT);
+
+        // SIGUSR2 alone closes.
+        service.signal("USR2");
+        service.wait_for_lines(&[CLOSED], 2, START_TIMEOUT);
+        service.wait_for_lines(&[STATE, "window=None"], 3, START_TIMEOUT);
+
+        // The command without a duration opens for 900 seconds; the state directory can be
+        // named instead of the configuration.
+        let (code, text) = run_once(
+            matter_rs()
+                .args(["commissioning", "open", "--state-dir"])
+                .arg(&state),
+        );
+        assert_eq!(code, Some(0), "{text}");
+        assert!(
+            text.starts_with("commissioning window open for 900 seconds\n"),
+            "{text}"
+        );
+        said.push_str(&text);
+        let line = service.wait_for_lines(&[OPENED], 3, START_TIMEOUT);
+        assert!(line.contains("duration_s=900"), "{line}");
+        assert!(line.contains("replaced=false"), "{line}");
+        service.wait_for_lines(&[STATE, "window=Some(Basic)"], 3, START_TIMEOUT);
+
+        // A duration a window cannot have is refused before anything is sent ...
+        for seconds in ["60", "179", "901", "86400"] {
+            let (code, text) = commissioning(&config, &["open", "--duration", seconds]);
+            assert_eq!(code, Some(2), "{text}");
+            assert!(
+                text.contains(&format!(
+                    "a commissioning window stays open for 180 to 900 seconds, not {seconds}"
+                )),
+                "{text}"
+            );
+            said.push_str(&text);
+        }
+        // ... and by the service, when a request file asks for one: the window stays as
+        // it is, and the request does not decide the next signal.
+        fs::write(state.join("commissioning.request"), "60\n").expect("write a request");
+        service.signal("USR1");
+        let line = service.wait_for("the commissioning window was not opened", START_TIMEOUT);
+        assert!(line.contains("180 to 900 seconds, not 60"), "{line}");
+        assert!(!state.join("commissioning.request").exists());
+        service.signal("USR1");
+        let line = service.wait_for_lines(&[OPENED], 4, START_TIMEOUT);
+        assert!(line.contains("duration_s=900"), "{line}");
+        assert!(line.contains("replaced=true"), "{line}");
+
+        // A clean stop removes the PID file and what the requests left.
+        service.signal("TERM");
+        let (status, lines, _) = service.wait_exit(STOP_TIMEOUT);
+        let output = lines.join("\n");
+        assert_eq!(status.code(), Some(0), "{output}");
+        for file in [
+            "matter-rs.pid",
+            "commissioning.request",
+            "commissioning.result",
+        ] {
+            assert!(!state.join(file).exists(), "{file} is left behind");
+        }
+        let (code, text) = commissioning(&config, &["close"]);
+        assert_eq!(code, Some(1), "{text}");
+        assert!(text.contains("no matter-rs service runs"), "{text}");
+        said.push_str(&text);
+
+        // Four windows were opened and two closed on request, no more.
+        assert_eq!(output.matches(OPENED).count(), 4, "{output}");
+        assert_eq!(output.matches(CLOSED).count(), 2, "{output}");
+        assert_no_secret("the log", &output, &manual_code, &qr_text);
+        assert_no_secret("the command's output", &said, &manual_code, &qr_text);
+    }
+
+    /// A PID file whose process is gone is stale: the command says so and signals nobody.
+    #[cfg(unix)]
+    #[test]
+    fn command_refuses_a_stale_pid_file() {
+        let directory = scratch("commissioning-stale");
+        let config = write_config(&directory, "text", "info");
+        let state = directory.join("state");
+        fs::create_dir_all(&state).expect("create the state directory");
+        fs::write(state.join("matter-rs.pid"), "2147483647\n").expect("write a PID file");
+        let (code, text) = commissioning(&config, &["open"]);
+        assert_eq!(code, Some(1), "{text}");
+        assert!(text.contains("matter-rs.pid is stale"), "{text}");
+        assert!(text.contains("process 2147483647"), "{text}");
+        assert!(!state.join("commissioning.request").exists());
+    }
+
+    /// Windows has no such signals: the subcommand says so and exits with the usage code.
+    #[cfg(not(unix))]
+    #[test]
+    fn command_is_refused_where_there_are_no_signals() {
+        for arguments in [&["open"][..], &["open", "--duration", "300"], &["close"]] {
+            let (code, text) = run_once(matter_rs().arg("commissioning").args(arguments));
+            assert_eq!(code, Some(2), "{text}");
+            assert!(
+                text.contains("`matter-rs commissioning` is not supported on Windows"),
+                "{text}"
+            );
+            assert!(text.contains("commissioning_set = true"), "{text}");
+        }
+    }
+
+    #[test]
+    fn commissioning_help_describes_the_command_and_the_signals() {
+        let (code, text) = run_once(matter_rs().args(["commissioning", "--help"]));
+        assert_eq!(code, Some(0), "{text}");
+        for expected in [
+            "matter-rs commissioning open",
+            "matter-rs pairing-info",
+            "matter-rs.pid",
+            "commissioning.request",
+            "commissioning.result",
+            "systemctl kill -s USR1 matter-rs",
+            "systemctl kill -s USR2 matter-rs",
+            "--state-dir",
+            "commissioning_set = true",
+            "Not available on Windows",
+            "Exit codes: 0 when the service did it",
+        ] {
+            assert!(text.contains(expected), "{expected:?} missing:\n{text}");
+        }
+        let (code, text) = run_once(matter_rs().args(["commissioning", "open", "--help"]));
+        assert_eq!(code, Some(0), "{text}");
+        assert!(text.contains("180 to 900"), "{text}");
+        assert!(text.contains("[default: 900]"), "{text}");
+    }
+
+    /// The window from the broker, with the real binary: with `commissioning_set = true` a
+    /// message on the instance's `set` item opens and closes the window, the retained status
+    /// item follows, and no message the instance publishes carries a secret.
+    #[cfg(feature = "adapter-mqtt")]
+    #[test]
+    fn window_opens_and_closes_from_the_broker() {
+        use std::sync::mpsc;
+
+        use rumqttc::{Client, Event, Incoming, MqttOptions, QoS};
+
+        const WINDOW: &str = "matter/status/commissioning/window_open";
+        const SET: &str = "matter/set/commissioning/window_open";
+        const WAIT: Duration = Duration::from_secs(60);
+
+        let directory = scratch("commissioning-mqtt");
+        let config = write_config(&directory, "text", "debug");
+        let port = common::broker::start_broker();
+        let base = fs::read_to_string(&config).expect("read the configuration");
+        write_private(
+            &config,
+            &format!(
+                "{base}\n[adapters.home]\nkind = \"mqtt\"\nurl = \"mqtt://127.0.0.1:{port}\"\n\
+                 commissioning_set = true\n{}",
+                device("lamp")
+            ),
+        );
+        let (manual_code, qr_text) = pairing_codes(&config);
+
+        // The test's client plays the source of the lamp and watches the bridge's instance.
+        let mut options = MqttOptions::new("commissioning-test", "127.0.0.1", port);
+        options.set_keep_alive(Duration::from_secs(5));
+        let (client, mut connection) = Client::new(options, 64);
+        let (messages_tx, messages) = mpsc::channel::<(String, String)>();
+        thread::spawn(move || {
+            for event in connection.iter() {
+                match event {
+                    Ok(Event::Incoming(Incoming::Publish(publish))) => {
+                        let payload = String::from_utf8_lossy(&publish.payload).into_owned();
+                        if messages_tx.send((publish.topic, payload)).is_err() {
+                            return;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => return,
+                }
+            }
+        });
+        let publish = |topic: &str, payload: &str, retain: bool| {
+            client
+                .publish(topic, QoS::AtMostOnce, retain, payload)
+                .expect("queue a message");
+        };
+        publish("lights/connected", "2", true);
+        publish("lights/status/lamp/on_off", "true", true);
+        client
+            .subscribe("matter/#", QoS::AtMostOnce)
+            .expect("subscribe to the instance");
+        let mut seen: Vec<(String, String)> = Vec::new();
+        // Waits for a message on `topic` whose `val` is `value`.
+        let mut expect = |topic: &str, value: bool| {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let (got, payload) = messages.recv_timeout(remaining).unwrap_or_else(|_| {
+                    panic!("no `{value}` on {topic}; seen: {seen:#?}");
+                });
+                seen.push((got.clone(), payload.clone()));
+                let val = serde_json::from_str::<serde_json::Value>(&payload)
+                    .ok()
+                    .and_then(|json| json.get("val").and_then(serde_json::Value::as_bool));
+                if got == topic && val == Some(value) {
+                    return;
+                }
+            }
+        };
+
+        let service = Service::start(&config);
+        service.wait_for(READY, START_TIMEOUT);
+        // A fresh node has its window open. The lamp is reachable once the instance has read
+        // its retained value, which the broker sends for the subscriptions of the instance:
+        // from then on the `set` item, subscribed in the same request, is live.
+        expect(WINDOW, true);
+        expect("matter/status/devices/lamp/reachable", true);
+
+        publish(SET, "false", false);
+        expect(WINDOW, false);
+        let line = service.wait_for_lines(&["commissioning window closed"], 1, START_TIMEOUT);
+        assert!(line.contains("route=\"mqtt\""), "{line}");
+        assert!(line.contains("adapter=\"home\""), "{line}");
+
+        publish(SET, "300", false);
+        expect(WINDOW, true);
+        let line = service.wait_for_lines(&["commissioning window opened"], 1, START_TIMEOUT);
+        assert!(line.contains("route=\"mqtt\""), "{line}");
+        assert!(line.contains("duration_s=300"), "{line}");
+        assert!(line.contains("replaced=false"), "{line}");
+
+        // A duration out of range is refused with topic and payload, and changes nothing;
+        // the request after it is the next one the node sees.
+        publish(SET, "60", false);
+        publish(SET, r#"{"val": false}"#, false);
+        expect(WINDOW, false);
+        let line = service.wait_for("refused (payload 60)", START_TIMEOUT);
+        assert!(line.contains(SET), "{line}");
+        assert!(line.contains("60 is not a duration"), "{line}");
+
+        publish(SET, "true", false);
+        expect(WINDOW, true);
+        let line = service.wait_for_lines(&["commissioning window opened"], 2, START_TIMEOUT);
+        assert!(line.contains("duration_s=900"), "{line}");
+
+        let output = service.kill().join("\n");
+        assert_eq!(
+            output.matches("commissioning window opened").count(),
+            2,
+            "{output}"
+        );
+        assert_eq!(
+            output.matches("commissioning window closed").count(),
+            2,
+            "{output}"
+        );
+        assert_no_secret("the log", &output, &manual_code, &qr_text);
+        let published: String = seen
+            .iter()
+            .map(|(topic, payload)| format!("{topic} {payload}\n"))
+            .collect();
+        assert!(published.contains("matter/info"), "{published}");
+        assert_no_secret(
+            "what the instance published",
+            &published,
+            &manual_code,
+            &qr_text,
+        );
+    }
+}
+
 #[cfg(feature = "mgmt-api")]
 mod management {
     use std::io::{Read as _, Write as _};
