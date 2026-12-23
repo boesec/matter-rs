@@ -15,8 +15,10 @@
 //!   [`Health`] it reports, the shutdown signal and, with the bridge role, the
 //!   [`DeviceRegistrar`] (add, remove and forget devices through the typed device API of
 //!   `matter-rs-bridge`, and the [`DeviceDefinition`]s the configuration gives the instance),
-//!   the [`CommandStream`] of the commands for its own devices, and the node ([`NodeInfo`]: its
-//!   [`NodeIdentity`] and a [`NodeStateWatch`] on its commissioning state).
+//!   the [`CommandStream`] of the commands for its own devices, the node ([`NodeInfo`]: its
+//!   [`NodeIdentity`] and a [`NodeStateWatch`] on its commissioning state), and the
+//!   [`CommissioningControl`], through which an adapter passes on a request to open or close
+//!   the node's commissioning window to the host ([`CommissioningHost`]).
 //! - The [`AdapterFactory`] (`std`) builds instances from a configuration section; it is the
 //!   piece the configuration crate composes its adapter kinds from.
 //! - The [`Supervisor`] (`std` and `role-bridge`) runs adapter instances on tokio in isolation:
@@ -287,6 +289,8 @@
 extern crate alloc;
 
 mod adapter;
+#[cfg(feature = "role-bridge")]
+mod commissioning;
 mod context;
 #[cfg(feature = "role-bridge")]
 mod definition;
@@ -304,6 +308,10 @@ mod sync;
 pub mod testing;
 
 pub use adapter::Adapter;
+#[cfg(feature = "role-bridge")]
+pub use commissioning::{
+    CommissioningControl, CommissioningHost, InvalidWindowDuration, WindowDuration,
+};
 pub use context::{AdapterContext, Shutdown};
 #[cfg(feature = "role-bridge")]
 pub use context::{CommandStream, DeviceChanges, DeviceRegistrar};

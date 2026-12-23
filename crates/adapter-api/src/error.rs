@@ -42,6 +42,10 @@ pub enum Error {
         /// The adapter that owns it.
         owner: crate::AdapterId,
     },
+    /// The host does not let adapters open or close the commissioning window.
+    #[cfg(feature = "role-bridge")]
+    #[error("the host offers no commissioning control")]
+    NoCommissioningControl,
 }
 
 #[cfg(test)]

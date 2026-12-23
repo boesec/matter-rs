@@ -10,6 +10,10 @@
 //! changes of its device definitions while it runs ([`MockControl::watch_definitions`]) and
 //! passes them on to the test ([`MockControl::next_device_change`]).
 //!
+//! [`RecordingCommissioning`] is a commissioning host that records what adapters ask of it
+//! and refuses on request, for tests of adapters that pass on requests to open or close the
+//! node's commissioning window.
+//!
 //! This is how the supervisor is tested, and how adapter wiring (a config kind, a service) can be
 //! tested before a real adapter exists.
 
@@ -27,10 +31,12 @@ use matter_rs_engine::{BoxFuture, Value};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::adapter::Adapter;
+use crate::commissioning::{CommissioningHost, WindowDuration};
 use crate::context::AdapterContext;
 use crate::definition::{DeviceChange, DeviceDefinition};
 use crate::error::Error;
 use crate::health::Health;
+use crate::id::AdapterId;
 use crate::node::NodeState;
 
 /// The test's handle on a mock adapter; see the [module](self) documentation.
@@ -457,5 +463,99 @@ impl Adapter for MockAdapter {
                 }
             }
         })
+    }
+}
+
+/// What an adapter asked of a [`RecordingCommissioning`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommissioningRequest {
+    /// Open the window.
+    Open {
+        /// The adapter that asked.
+        requester: AdapterId,
+        /// For how long.
+        duration: WindowDuration,
+    },
+    /// Close the window.
+    Close {
+        /// The adapter that asked.
+        requester: AdapterId,
+    },
+}
+
+/// A commissioning host that only records the requests of the adapters; give it to the
+/// supervisor with
+/// [`Supervisor::set_commissioning_host`](crate::Supervisor::set_commissioning_host). Cloning
+/// gives another handle on the same record.
+#[derive(Debug, Clone)]
+pub struct RecordingCommissioning {
+    requests: watch::Sender<Vec<CommissioningRequest>>,
+    refuse: Arc<AtomicBool>,
+}
+
+impl Default for RecordingCommissioning {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RecordingCommissioning {
+    /// A host without requests so far.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            requests: watch::Sender::new(Vec::new()),
+            refuse: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// The requests so far, in their order.
+    #[must_use]
+    pub fn requests(&self) -> Vec<CommissioningRequest> {
+        self.requests.borrow().clone()
+    }
+
+    /// Waits until `count` requests have arrived and returns them all.
+    pub async fn wait_for(&self, count: usize) -> Vec<CommissioningRequest> {
+        let mut receiver = self.requests.subscribe();
+        match receiver.wait_for(|requests| requests.len() >= count).await {
+            Ok(requests) => requests.clone(),
+            // This handle holds the sender, so the channel never closes.
+            Err(_) => self.requests(),
+        }
+    }
+
+    /// Makes every later request fail (it is still recorded), or succeed again.
+    pub fn refuse(&self, refuse: bool) {
+        self.refuse.store(refuse, Ordering::SeqCst);
+    }
+
+    fn record(&self, request: CommissioningRequest) -> Result<(), Error> {
+        self.requests.send_modify(|requests| requests.push(request));
+        if self.refuse.load(Ordering::SeqCst) {
+            return Err(Error::Internal(String::from("the test host refuses")));
+        }
+        Ok(())
+    }
+}
+
+impl CommissioningHost for RecordingCommissioning {
+    fn open<'a>(
+        &'a self,
+        requester: &AdapterId,
+        duration: WindowDuration,
+    ) -> BoxFuture<'a, Result<(), Error>> {
+        let result = self.record(CommissioningRequest::Open {
+            requester: requester.clone(),
+            duration,
+        });
+        Box::pin(async move { result })
+    }
+
+    fn close<'a>(&'a self, requester: &AdapterId) -> BoxFuture<'a, Result<(), Error>> {
+        let result = self.record(CommissioningRequest::Close {
+            requester: requester.clone(),
+        });
+        Box::pin(async move { result })
     }
 }
