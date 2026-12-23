@@ -210,9 +210,11 @@ pub use engine::{
 };
 pub use error::Error;
 pub use id::{
-    AttributeId, ClusterId, CommandId, DeviceTypeId, EndpointId, EventId, FabricIndex, NodeId,
-    ProductId, ROOT_ENDPOINT, SubscriptionId, VendorId,
+    AttributeId, ClusterId, CommandId, DeviceTypeId, EndpointId, EventId, FabricIndex, ProductId,
+    ROOT_ENDPOINT, VendorId,
 };
+#[cfg(feature = "controller")]
+pub use id::{NodeId, SubscriptionId};
 pub use identity::{
     Attestation, INVALID_PASSCODES, MATTER_PORT, MAX_DISCRIMINATOR, MAX_PASSCODE, NetworkConfig,
     NodeIdentity, NodeRole, is_valid_passcode,

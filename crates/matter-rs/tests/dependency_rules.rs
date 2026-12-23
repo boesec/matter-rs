@@ -6,7 +6,9 @@
 //! A second kind of rule is about what a build contains: the HTTP stack of the management API
 //! is resolved only with the feature `mgmt-api`, which is off by default
 //! (`no_http_stack_without_feature`), and the controller role only with the feature
-//! `role-controller`, which is off by default too (`controller_role_only_with_its_feature`).
+//! `role-controller`, which is off by default too (`controller_role_only_with_its_feature`);
+//! the controller contract of the facade comes with that role only
+//! (`controller_contract_only_with_the_controller_role`).
 //!
 //! The checker is pure (packages in, violations out) so that it can be tested with fabricated
 //! violations: a test that only ever sees the real, correct workspace would not prove that it
@@ -391,6 +393,51 @@ fn resolved_packages(feature_arguments: &[&str]) -> BTreeSet<String> {
         .collect()
 }
 
+/// The features of the engine facade that a build of the binary with `feature_arguments`
+/// turns on.
+fn facade_features(feature_arguments: &[&str]) -> BTreeSet<String> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let output = Command::new(cargo)
+        .current_dir(workspace_root())
+        .args([
+            "tree",
+            "--locked",
+            "--package",
+            "matter-rs",
+            "--edges",
+            "normal,build",
+            "--prefix",
+            "none",
+            "--format",
+            "{p}|{f}",
+        ])
+        .args(feature_arguments)
+        .output()
+        .expect("run cargo tree");
+    assert!(
+        output.status.success(),
+        "cargo tree {feature_arguments:?} failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    let features: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("matter-rs-engine "))
+        .filter_map(|line| line.split('|').nth(1))
+        .map(|features| features.trim_end_matches("(*)").trim())
+        .collect();
+    assert!(
+        !features.is_empty(),
+        "the build {feature_arguments:?} contains the engine facade"
+    );
+    features
+        .iter()
+        .flat_map(|features| features.split(','))
+        .filter(|feature| !feature.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 #[test]
 fn no_http_stack_without_feature() {
     let binary = workspace_packages()
@@ -473,5 +520,32 @@ fn controller_role_only_with_its_feature() {
         gained,
         [CONTROLLER],
         "`role-controller` adds the role crate and nothing else"
+    );
+}
+
+/// The controller contract of the facade is compiled only into a build with the controller
+/// role. Without the role the facade is built with the features it had before the contract
+/// existed, which is what keeps such a build unchanged byte for byte.
+#[test]
+fn controller_contract_only_with_the_controller_role() {
+    const CONTRACT: &str = "controller";
+    let minimal = &["--no-default-features", "--features", "role-bridge"][..];
+    for (profile, arguments) in [("minimal bridge", minimal), ("default", &[][..])] {
+        let features = facade_features(arguments);
+        assert_eq!(
+            features.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["std"],
+            "{profile}: the facade is built with `std` and nothing else"
+        );
+    }
+
+    let with = facade_features(&[
+        "--no-default-features",
+        "--features",
+        "role-bridge,role-controller",
+    ]);
+    assert!(
+        with.contains(CONTRACT),
+        "`role-controller` turns the controller contract of the facade on"
     );
 }
