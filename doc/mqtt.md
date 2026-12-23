@@ -67,8 +67,8 @@ adapter table the instance takes requests for that from the broker:
   codes `matter-rs pairing-info` prints. No new code comes into being, and none is published
   or logged.
 - **A window that is open already is replaced**: it is closed and opened again, so that the
-  duration counts from the request. `window_open` goes `false` and `true` again within a
-  moment. That also replaces a window a controller opened (an ecosystem's "share with another
+  duration counts from the request. `window_open` may show `false` for a moment in between.
+  That also replaces a window a controller opened (an ecosystem's "share with another
   assistant"), together with the temporary code of that window. Closing when no window is
   open does nothing.
 - The window closes by itself when its time is over and when a commissioning completes.
