@@ -31,8 +31,10 @@ use crate::model::{
 };
 use crate::numbering::{AGGREGATOR, MAP_KEY, NEXT_KEY, Numbering, Slot};
 use crate::plan::{
-    DevicePlan, EndpointPlan, Numbers, PlannedEndpoint, SharedSpecs, canonical, plan_device,
+    DevicePlan, EndpointPlan, Numbers, PlannedEndpoint, SharedSpecs, Stored, canonical,
+    plan_device_with,
 };
+use crate::remembered::{self, REMEMBER_INTERVAL, REMEMBERED_KEY, Remembered};
 use crate::semantics::{
     CommandOutcome, WriteOutcome, check_report, derived_movement_runs, end_derived_movement,
     follow_report, translate_command, translate_write,
@@ -127,6 +129,12 @@ struct State {
     travel: Vec<Travel>,
     queued: VecDeque<CommandEvent>,
     waker: Option<Waker>,
+    /// The values the adapters reported last for the attributes they add as unknown.
+    remembered: Remembered,
+    /// When the remembered values are written next: armed by the first change after a write.
+    remember_deadline: Option<BoxFuture<'static, ()>>,
+    /// Whether that time has come.
+    remember_due: bool,
 }
 
 struct Device {
@@ -135,6 +143,12 @@ struct Device {
     endpoints: Vec<PlannedEndpoint>,
     /// The written values the device keeps across restarts, by slot part, cluster and attribute.
     persisted: BTreeMap<(u16, ClusterId, AttributeId), Value>,
+    /// The attributes whose reports the bridge remembers, each with whether it has a value
+    /// yet (a remembered or a reported one) or still the adapter's stand-in. Empty for most
+    /// adapters' devices: only an adapter that adds values as unknown has any.
+    unknown: Vec<(PartIndex, Attribute, bool)>,
+    /// The layout the remembered values belong to; empty when nothing is remembered.
+    layout: Vec<u8>,
 }
 
 impl Device {
@@ -226,12 +240,14 @@ impl Bridge {
     ///
     /// The node has the root endpoint and the aggregator endpoint; devices are added afterwards.
     /// The engine's state and the bridge's own (endpoint numbers under `bridge/endpoints/`,
-    /// written attribute values under `bridge/attributes/`) live in `storage`.
+    /// written attribute values under `bridge/attributes/`, the values remembered from the
+    /// sources under [`REMEMBERED_KEY`]) live in `storage`.
     ///
     /// # Errors
     ///
     /// The errors of [`Engine::start`], wrapped; [`Error::CorruptState`] when the persisted
-    /// numbering cannot be read; [`Error::Storage`] when the storage fails.
+    /// numbering cannot be read; [`Error::Storage`] when the storage fails. Remembered values
+    /// that cannot be read are dropped, not an error: the devices wait for their sources.
     pub async fn start(
         engine: Box<dyn Engine>,
         identity: NodeIdentity,
@@ -266,6 +282,7 @@ impl Bridge {
         let map = storage.load(MAP_KEY)?;
         let next = storage.load(NEXT_KEY)?;
         let numbering = Numbering::decode(map.as_deref(), next.as_deref())?;
+        let remembered = Remembered::decode(storage.load(REMEMBERED_KEY)?.as_deref());
         let node = engine
             .start(
                 identity,
@@ -291,6 +308,9 @@ impl Bridge {
                     travel: Vec::new(),
                     queued: VecDeque::new(),
                     waker: None,
+                    remembered,
+                    remember_deadline: None,
+                    remember_due: false,
                 }),
                 specs: Lock::new(SharedSpecs::new()),
                 response_timeout: options.response_timeout,
@@ -353,12 +373,37 @@ impl Bridge {
             let (cluster, id) = attribute.path();
             persisted.get(&(slot, cluster, id)).cloned()
         };
+        // Only a device with unknown values has anything remembered, or to remember.
+        let layout = if initial.has_unknown() {
+            remembered::layout(&spec)
+        } else {
+            Vec::new()
+        };
+        let last_reported = if layout.is_empty() {
+            BTreeMap::new()
+        } else {
+            inner.state.with(|state| {
+                let values = state.remembered.of(&key, &layout);
+                // Values of another layout were dropped: that is to be written.
+                inner.arm_remember(state);
+                values
+            })
+        };
+        let last = |slot: u16, attribute: Attribute| {
+            let (cluster, id) = attribute.path();
+            last_reported.get(&(slot, cluster, id)).cloned()
+        };
         let DevicePlan {
             endpoints,
             descriptions,
-        } = inner
-            .specs
-            .with(|specs| plan_device(&spec, &initial, &numbers, &lookup, specs))?;
+            unknown,
+        } = inner.specs.with(|specs| {
+            let stored = Stored {
+                persisted: &lookup,
+                remembered: &last,
+            };
+            plan_device_with(&spec, &initial, &numbers, stored, specs)
+        })?;
         let (start_up_changes, start_up_commands) = start_up(&key, &endpoints);
 
         // The engine gets each description for good; the bridge keeps no copy of it.
@@ -383,6 +428,8 @@ impl Bridge {
                 spec,
                 endpoints,
                 persisted,
+                unknown,
+                layout,
             };
             for change in start_up_changes {
                 if let Some(planned) = device.endpoint_mut(change.endpoint) {
@@ -451,7 +498,8 @@ impl Bridge {
     }
 
     /// Removes a device from the node. Its endpoint numbers stay reserved, so that the same key
-    /// gets them back when it is added again; its persisted values stay as well.
+    /// gets them back when it is added again; its persisted and its remembered values stay as
+    /// well.
     ///
     /// # Errors
     ///
@@ -476,7 +524,8 @@ impl Bridge {
     }
 
     /// Forgets a device: removes it if it is added, releases its endpoint numbers and deletes
-    /// its persisted values. A device added later under the same key is a new device.
+    /// its persisted and its remembered values. A device added later under the same key is a
+    /// new device.
     ///
     /// # Errors
     ///
@@ -489,6 +538,10 @@ impl Bridge {
         }
         self.inner.state.with(|state| {
             state.numbering.forget(key);
+            state.remembered.forget(key);
+            // With the next write of the remembered values; until then a device of this key
+            // finds nothing, because the bridge reads the record only when it starts.
+            self.inner.arm_remember(state);
             self.inner.persist_numbering(state)?;
             self.inner.storage.remove(&attributes_key(key))?;
             Ok(())
@@ -558,6 +611,7 @@ impl Bridge {
             for (endpoint, positions_reported) in self.inner.expired_travel() {
                 self.inner.end_movement(endpoint, positions_reported).await;
             }
+            self.inner.save_remembered_when_due();
             let Some(event) = self.wait_engine().await? else {
                 continue;
             };
@@ -626,6 +680,13 @@ impl Bridge {
                     }
                     own_work |= travel.expired;
                 }
+                if let Some(deadline) = &mut state.remember_deadline
+                    && deadline.as_mut().poll(cx).is_ready()
+                {
+                    state.remember_deadline = None;
+                    state.remember_due = true;
+                }
+                own_work |= state.remember_due;
                 own_work
             });
             if own_work {
@@ -701,8 +762,9 @@ impl Bridge {
     }
 
     /// Resets the node to factory state: the engine forgets its fabrics, the bridge forgets the
-    /// endpoint numbers of every device that is not added right now and every persisted
-    /// attribute value. The added devices keep their endpoints and numbers.
+    /// endpoint numbers of every device that is not added right now, every persisted
+    /// attribute value and the remembered values of the devices that are not added. The added
+    /// devices keep their endpoints, their numbers and what their sources reported last.
     ///
     /// # Errors
     ///
@@ -712,6 +774,8 @@ impl Bridge {
         self.inner.state.with(|state| {
             let live: Vec<DeviceKey> = state.devices.keys().cloned().collect();
             let forgotten = state.numbering.retain(&live);
+            state.remembered.retain(&live);
+            self.inner.arm_remember(state);
             for device in state.devices.values_mut() {
                 device.persisted.clear();
             }
@@ -729,13 +793,20 @@ impl Bridge {
         self.inner.node.capabilities()
     }
 
-    /// Stops the node. The last event is [`BridgeEvent::Stopped`].
+    /// Stops the node. The last event is [`BridgeEvent::Stopped`]. The values remembered from
+    /// the sources are written first when they changed since the last write.
     ///
     /// # Errors
     ///
-    /// The engine's errors, wrapped.
+    /// The engine's errors, wrapped; [`Error::Storage`] when the remembered values cannot be
+    /// written (the node is stopped all the same).
     pub async fn stop(&self) -> Result<(), Error> {
-        Ok(self.inner.node.stop().await?)
+        let saved = self
+            .inner
+            .state
+            .with(|state| self.inner.save_remembered(state));
+        self.inner.node.stop().await?;
+        saved
     }
 }
 
@@ -1067,6 +1138,67 @@ impl Inner {
         }
     }
 
+    /// Starts the wait for the next write of the remembered values, when they changed and no
+    /// wait runs. Without a timer they are written when the bridge stops, and only then.
+    fn arm_remember(&self, state: &mut State) {
+        if !state.remembered.is_unsaved() || state.remember_due || state.remember_deadline.is_some()
+        {
+            return;
+        }
+        if let Some(timer) = &self.timer {
+            state.remember_deadline = Some(timer.sleep(REMEMBER_INTERVAL));
+            // The product loop polls the deadline; it must see it to be woken by it.
+            state.wake();
+        }
+    }
+
+    /// Writes the remembered values when they changed since the last write.
+    fn save_remembered(&self, state: &mut State) -> Result<(), Error> {
+        state.remember_due = false;
+        state.remember_deadline = None;
+        if !state.remembered.is_unsaved() {
+            return Ok(());
+        }
+        self.storage
+            .store(REMEMBERED_KEY, &state.remembered.encode())?;
+        state.remembered.saved();
+        Ok(())
+    }
+
+    /// Writes the remembered values when their interval has passed. A write that fails is
+    /// tried again after the next interval: the values are a cache, and the sources stand in
+    /// for what is lost.
+    fn save_remembered_when_due(&self) {
+        self.state.with(|state| {
+            if state.remember_due && self.save_remembered(state).is_err() {
+                self.arm_remember(state);
+            }
+        });
+    }
+
+    /// Takes a value the adapter reported for an attribute it added as unknown: the attribute
+    /// has a value from now on, and the value is remembered for the next start.
+    fn remember(&self, key: &DeviceKey, part: PartIndex, attribute: Attribute, value: &Value) {
+        self.state.with(|state| {
+            let Some(device) = state.devices.get_mut(key) else {
+                return;
+            };
+            let Some(entry) = device
+                .unknown
+                .iter_mut()
+                .find(|(p, a, _)| *p == part && *a == attribute)
+            else {
+                return;
+            };
+            entry.2 = true;
+            let (cluster, id) = attribute.path();
+            let path = (part, cluster, id);
+            if state.remembered.record(key, &device.layout, path, value) {
+                self.arm_remember(state);
+            }
+        });
+    }
+
     /// Persists a written value in the device's entry.
     fn persist(
         &self,
@@ -1098,7 +1230,7 @@ fn attributes_key(key: &DeviceKey) -> String {
 /// Encodes the persisted values of a device: a version byte `1`, then per value the slot part
 /// (`u16`), the cluster (`u32`), the attribute (`u32`), the length of the encoded value (`u16`)
 /// and the value in the encoding of the `encoding` module, all big-endian.
-fn encode_persisted(values: &BTreeMap<(u16, ClusterId, AttributeId), Value>) -> Vec<u8> {
+pub(crate) fn encode_persisted(values: &BTreeMap<(u16, ClusterId, AttributeId), Value>) -> Vec<u8> {
     let mut out = alloc::vec![ATTRIBUTES_VERSION];
     for ((slot, cluster, attribute), value) in values {
         let Some(encoded) = encoding::encode(value) else {
@@ -1117,7 +1249,7 @@ fn encode_persisted(values: &BTreeMap<(u16, ClusterId, AttributeId), Value>) -> 
     out
 }
 
-fn decode_persisted(
+pub(crate) fn decode_persisted(
     bytes: &[u8],
 ) -> Result<BTreeMap<(u16, ClusterId, AttributeId), Value>, String> {
     let Some((&version, mut rest)) = bytes.split_first() else {
@@ -1335,7 +1467,33 @@ impl DeviceHandle {
         })
     }
 
+    /// The attributes the adapter added as unknown
+    /// ([`InitialValues::unknown`](crate::InitialValues::unknown)) that have no value yet:
+    /// required from the adapter, not nullable, never reported in this run and not remembered
+    /// from an earlier one. What the node serves for them is the adapter's stand-in, so the
+    /// adapter keeps the device unreachable while the list is not empty. Empty for a removed
+    /// device.
+    #[must_use]
+    pub fn awaited(&self) -> Vec<(PartIndex, Attribute)> {
+        self.inner.state.with(|state| {
+            state
+                .devices
+                .get(&self.key)
+                .map_or_else(Vec::new, |device| {
+                    device
+                        .unknown
+                        .iter()
+                        .filter(|(_, _, known)| !known)
+                        .map(|(part, attribute, _)| (*part, *attribute))
+                        .collect()
+                })
+        })
+    }
+
     /// Reports a new value of an attribute of a part; subscribers of the node are told.
+    ///
+    /// A value of an attribute the adapter added as unknown is remembered for the next start,
+    /// see [`REMEMBER_INTERVAL`].
     ///
     /// The value is checked against the attribute's type and range. A change of a contact
     /// sensor's `StateValue` also emits the Boolean State `StateChange` event. A position a
@@ -1436,6 +1594,7 @@ impl DeviceHandle {
                 }
             });
         }
+        self.inner.remember(&self.key, part, attribute, &value);
         if matches!(attribute, Attribute::LiftPosition | Attribute::TiltPosition) {
             self.inner.track_travel(endpoint, true);
         }

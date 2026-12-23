@@ -283,6 +283,11 @@ impl Features {
     pub(crate) const fn has(self, feature: PartFeature) -> bool {
         self.0 & feature.bit() != 0
     }
+
+    /// The set as bits, one per feature; the same for the same set in every run.
+    pub(crate) const fn bits(self) -> u16 {
+        self.0
+    }
 }
 
 /// One part of a device: a device kind with an optional label and semantic tags.
@@ -815,6 +820,8 @@ impl fmt::Display for Attribute {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct InitialValues {
     values: BTreeMap<(PartIndex, Attribute), Value>,
+    /// The attributes whose value is a stand-in, see [`InitialValues::unknown`].
+    unknown: Vec<(PartIndex, Attribute)>,
     reachable: Option<bool>,
 }
 
@@ -829,6 +836,8 @@ impl InitialValues {
     #[must_use]
     pub fn with(mut self, part: PartIndex, attribute: Attribute, value: impl Into<Value>) -> Self {
         self.values.insert((part, attribute), value.into());
+        // A value that is known replaces an earlier stand-in.
+        self.unknown.retain(|known| *known != (part, attribute));
         self
     }
 
@@ -836,6 +845,48 @@ impl InitialValues {
     #[must_use]
     pub fn value(self, attribute: Attribute, value: impl Into<Value>) -> Self {
         self.with(0, attribute, value)
+    }
+
+    /// Says that the adapter does not know the value of an attribute of a part yet, for an
+    /// adapter that adds a device before its source has reported.
+    ///
+    /// For an attribute the kind requires from the adapter, the bridge then picks what it
+    /// serves until the first report ([`DeviceHandle::set`](crate::DeviceHandle::set)):
+    ///
+    /// - null, when the attribute may be null; `stand_in` is not used;
+    /// - otherwise the value the adapter reported last, which the bridge remembers across
+    ///   restarts for exactly these attributes (see
+    ///   [`REMEMBER_INTERVAL`](crate::REMEMBER_INTERVAL));
+    /// - otherwise `stand_in`, which is no value of the device. The attribute is then listed
+    ///   in [`DeviceHandle::awaited`](crate::DeviceHandle::awaited), and the adapter must keep
+    ///   the device unreachable until nothing is awaited any more.
+    ///
+    /// For an attribute the kind does not require, `stand_in` is an ordinary initial value as
+    /// [`with`](Self::with) supplies it.
+    #[must_use]
+    pub fn unknown(
+        mut self,
+        part: PartIndex,
+        attribute: Attribute,
+        stand_in: impl Into<Value>,
+    ) -> Self {
+        self.values.insert((part, attribute), stand_in.into());
+        if !self.unknown.contains(&(part, attribute)) {
+            self.unknown.push((part, attribute));
+        }
+        self
+    }
+
+    /// Whether any value was supplied as unknown.
+    #[must_use]
+    pub fn has_unknown(&self) -> bool {
+        !self.unknown.is_empty()
+    }
+
+    /// Whether the value of an attribute of a part was supplied as unknown.
+    #[must_use]
+    pub fn is_unknown(&self, part: PartIndex, attribute: Attribute) -> bool {
+        self.unknown.contains(&(part, attribute))
     }
 
     /// Sets whether the device is reachable when it is added; `true` when not set.

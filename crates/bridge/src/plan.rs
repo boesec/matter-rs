@@ -167,6 +167,15 @@ pub(crate) struct Numbers {
 /// A source of persisted attribute values: the slot part, the attribute, the value if any.
 pub(crate) type Persisted<'a> = &'a dyn Fn(u16, Attribute) -> Option<Value>;
 
+/// What the storage holds for a device that is planned.
+#[derive(Clone, Copy)]
+pub(crate) struct Stored<'a> {
+    /// The values controllers wrote.
+    pub persisted: Persisted<'a>,
+    /// The values the adapter reported last, for the attributes it adds as unknown.
+    pub remembered: Persisted<'a>,
+}
+
 /// The endpoints of a device as [`plan_device`] plans them.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct DevicePlan {
@@ -175,6 +184,9 @@ pub(crate) struct DevicePlan {
     /// The description the engine receives for each endpoint, in the same order. The bridge
     /// hands them over and keeps no copy: the engine is the one place that holds them.
     pub descriptions: Vec<EndpointDescription>,
+    /// The required, non-nullable attributes the adapter added as unknown, each with whether
+    /// a remembered value stands in its place; without one the adapter's stand-in does.
+    pub unknown: Vec<(PartIndex, Attribute, bool)>,
 }
 
 /// Plans the endpoints of a device.
@@ -185,11 +197,32 @@ pub(crate) struct DevicePlan {
 /// [`Error::UnknownAttribute`] for an initial value that addresses nothing,
 /// [`Error::MissingInitialValue`] for a required value that is missing, [`Error::InvalidValue`]
 /// for a value that does not fit its attribute.
+#[cfg(test)]
 pub(crate) fn plan_device(
     spec: &DeviceSpec,
     initial: &InitialValues,
     numbers: &Numbers,
     persisted: Persisted<'_>,
+    specs: &mut SharedSpecs,
+) -> Result<DevicePlan, Error> {
+    let stored = Stored {
+        persisted,
+        remembered: &|_, _| None,
+    };
+    plan_device_with(spec, initial, numbers, stored, specs)
+}
+
+/// Plans the endpoints of a device with what the storage holds for it: the values controllers
+/// wrote and the values the adapter reported last.
+///
+/// # Errors
+///
+/// As [`plan_device`].
+pub(crate) fn plan_device_with(
+    spec: &DeviceSpec,
+    initial: &InitialValues,
+    numbers: &Numbers,
+    stored: Stored<'_>,
     specs: &mut SharedSpecs,
 ) -> Result<DevicePlan, Error> {
     validate_spec(spec, specs)?;
@@ -229,6 +262,7 @@ pub(crate) fn plan_device(
     let mut plan = DevicePlan {
         endpoints: Vec::with_capacity(count),
         descriptions: Vec::with_capacity(count),
+        unknown: Vec::new(),
     };
     if let Some(parent) = numbers.parent {
         let clusters = Clusters {
@@ -236,7 +270,15 @@ pub(crate) fn plan_device(
             extra: Vec::new(),
             device: Some(specs.bridged_device()),
         };
-        let values = resolve_values(spec, None, Slot::PARENT, &clusters, initial, persisted)?;
+        let values = resolve_values(
+            spec,
+            None,
+            Slot::PARENT,
+            &clusters,
+            initial,
+            stored,
+            &mut plan.unknown,
+        )?;
         plan.push(assemble(
             parent,
             None,
@@ -264,7 +306,8 @@ pub(crate) fn plan_device(
             part_index,
             &clusters,
             initial,
-            persisted,
+            stored,
+            &mut plan.unknown,
         )?;
         let tags = if composed {
             tags_of(spec, index)
@@ -484,7 +527,8 @@ fn resolve_values(
     slot_part: u16,
     clusters: &Clusters,
     initial: &InitialValues,
-    persisted: Persisted<'_>,
+    stored: Stored<'_>,
+    unknown: &mut Vec<(PartIndex, Attribute, bool)>,
 ) -> Result<Values, Error> {
     // Every attribute gets exactly one value, so the vector never grows afterwards.
     let count = clusters.iter().map(|c| c.attributes.len()).sum();
@@ -496,10 +540,30 @@ fn resolve_values(
                 initial
                     .iter()
                     .find(|(p, a, _)| *p == part && canonical(*a) == attribute.attribute)
-                    .map(|(_, _, value)| value.clone())
+                    .map(|(p, a, value)| (initial.is_unknown(p, a), value.clone()))
             });
-            let stored = if attribute.access == Access::Persisted {
-                persisted(slot_part, attribute.attribute)
+            // A value the adapter does not know yet: null where the attribute allows it, else
+            // what the adapter reported last, else the adapter's stand-in. Only for what the
+            // kind requires from the adapter; an attribute of an extra cluster has no type the
+            // bridge could check a remembered value against.
+            let awaited = matches!(supplied, Some((true, _)))
+                && attribute.initial == Initial::Required
+                && attribute.kind.is_some();
+            let supplied = match supplied {
+                Some(_) if awaited && attribute.nullable => Some(Value::Null),
+                Some((_, stand_in)) if awaited => {
+                    let remembered = (stored.remembered)(slot_part, attribute.attribute)
+                        .filter(|value| attribute.check(value).is_ok());
+                    if let Some(part) = part {
+                        unknown.push((part, attribute.attribute, remembered.is_some()));
+                    }
+                    Some(remembered.unwrap_or(stand_in))
+                }
+                Some((_, value)) => Some(value),
+                None => None,
+            };
+            let written = if attribute.access == Access::Persisted {
+                (stored.persisted)(slot_part, attribute.attribute)
             } else {
                 None
             };
@@ -508,7 +572,7 @@ fn resolve_values(
                 Initial::Device => device_value(spec, initial, path),
                 Initial::Required => None,
             };
-            let Some(value) = stored.or(supplied).or(fallback) else {
+            let Some(value) = written.or(supplied).or(fallback) else {
                 return Err(Error::MissingInitialValue {
                     key: spec.key.clone(),
                     part: part.unwrap_or(0),
@@ -924,6 +988,7 @@ mod tests {
         let DevicePlan {
             endpoints,
             descriptions,
+            ..
         } = plan_device(
             &composed(),
             &composed_initial(),
@@ -974,6 +1039,7 @@ mod tests {
         let DevicePlan {
             endpoints,
             descriptions,
+            ..
         } = plan_device(
             &composed(),
             &composed_initial(),
@@ -1518,6 +1584,7 @@ mod tests {
         let DevicePlan {
             endpoints,
             descriptions,
+            ..
         } = plan_device(
             &spec,
             &composed_initial().with(1, Attribute::Raw(vendor, AttributeId::new(0)), Value::U8(1)),
