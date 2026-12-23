@@ -139,6 +139,16 @@ either. The handle:
 - `emit(part, event)` reports switch presses (`DeviceEvent::InitialPress`, `ShortRelease`, ...)
   for a generic switch.
 - `value(part, attribute)` reads what the bridge currently serves, for a resync after restart.
+- `awaited()` lists the attributes added as unknown (see below) that still have no value.
+
+A source does not always know a device's state when the adapter adds it (a broker that keeps no
+retained state, for example). Supply such an attribute with
+`InitialValues::unknown(part, attribute, stand_in)` instead of inventing a value. For an
+attribute the kind requires, the bridge then serves null when the attribute may be null; else
+the value your adapter reported last, which the bridge remembers in the state directory across
+restarts for exactly these attributes; else `stand_in`, which is no value of the device. In the
+last case the attribute is listed by `awaited()`, and your adapter keeps the device unreachable
+until the list is empty, that is until it has reported a value with `set`.
 
 Commands arrive on `ctx.commands()` as `CommandEvent { key, part, command }`. The typed variants
 of `DeviceCommand` carry *target values*: the bridge has already set the attributes and answered
