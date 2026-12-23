@@ -64,6 +64,12 @@ pub struct Mapping {
     #[serde(default)]
     #[schemars(length(min = 1))]
     pub online: Option<String>,
+    /// A message that makes the source publish the device's current state. The bridge sends
+    /// it once after every connect to the broker and when a reload adds the device, as soon
+    /// as the device's source is available, so that a source that does not retain its state
+    /// is known without waiting for its next report. Nothing is asked when absent.
+    #[serde(default)]
+    pub query: Option<QueryMapping>,
     /// Deviations per attribute, by the attribute's name (`on-off`, `level`, `temperature`, ...,
     /// and `name` for the device label). For a composed device only `name` may appear here;
     /// its parts map their attributes in `parts`. A `window-covering` has `position`, `tilt`
@@ -118,6 +124,28 @@ pub struct EventsMapping {
     /// `multi-press-<n>` (n from 2 to 255), `long-press` and `long-release`; action values
     /// are matched case-insensitively. At least one entry.
     pub map: BTreeMap<String, String>,
+}
+
+/// The message that asks a source for the current state of a device. The answer is whatever
+/// the source then publishes on the device's status topics; the bridge does not wait for it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QueryMapping {
+    /// The full topic the message is published to, for example `zigbee/<device>/get`.
+    #[schemars(length(min = 1))]
+    pub topic: String,
+    /// The payload, published as it is, for example `{"state":""}`; empty when absent.
+    #[serde(default)]
+    pub payload: String,
+}
+
+/// The message that asks the source for a device's state, as the adapter publishes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Query {
+    /// The topic.
+    pub topic: String,
+    /// The payload.
+    pub payload: String,
 }
 
 /// An availability topic: where a source adapter or a device says whether it is there, and
@@ -360,6 +388,8 @@ pub struct ResolvedDevice {
     pub online_topic: Option<Arc<str>>,
     /// The topic a controller's rename is published to, when configured.
     pub rename_topic: Option<String>,
+    /// The message that asks the source for the device's state, when configured.
+    pub query: Option<Query>,
     /// The attributes, in a vector that is exactly as long as it needs to be.
     pub items: Vec<ResolvedItem>,
     /// The events tables of the `generic-switch` parts, in the order of the parts.
@@ -456,6 +486,19 @@ pub fn resolve(definition: &DeviceDefinition) -> Result<ResolvedDevice, Vec<Mapp
     let source_availability =
         availability("source_availability", mapping.source_availability.as_ref());
     let device_availability = availability("availability", mapping.availability.as_ref());
+
+    let query = mapping.query.as_ref().map(|query| {
+        if let Err(reason) = check_topic(&query.topic) {
+            errors.push(MappingError::new(
+                &["query", "topic"],
+                format!("the topic {reason}"),
+            ));
+        }
+        Query {
+            topic: query.topic.clone(),
+            payload: query.payload.clone(),
+        }
+    });
 
     if composed && mapping.events.is_some() {
         errors.push(MappingError::new(
@@ -817,6 +860,7 @@ pub fn resolve(definition: &DeviceDefinition) -> Result<ResolvedDevice, Vec<Mapp
             .as_ref()
             .map(|online| Arc::from(format!("{status_prefix}/{online}"))),
         rename_topic,
+        query,
         items,
         switches,
     })
@@ -2253,6 +2297,52 @@ map = { online = true, offline = false }
         let plain = resolve(&definition(DeviceKind::OnOffLight, "source = \"a/b\"")).unwrap();
         assert_eq!(plain.source_availability, None);
         assert_eq!(plain.availability, None);
+    }
+
+    #[test]
+    fn a_query_resolves_to_its_topic_and_payload() {
+        let resolved = resolve(&definition(
+            DeviceKind::OnOffPlugInUnit,
+            "source = \"zigbee/plug\"\n\
+             query = { topic = \"zigbee/Plug one/get\", payload = '{\"state\":\"\"}' }\n",
+        ))
+        .unwrap();
+        let query = resolved.query.expect("the query");
+        assert_eq!(query.topic, "zigbee/Plug one/get");
+        assert_eq!(query.payload, r#"{"state":""}"#);
+
+        // The payload is optional, and a device without the key asks nothing.
+        let bare = resolve(&definition(
+            DeviceKind::OnOffPlugInUnit,
+            "source = \"zigbee/plug\"\nquery = { topic = \"zigbee/plug/get\" }\n",
+        ))
+        .unwrap();
+        assert_eq!(bare.query.expect("the query").payload, "");
+        let none = resolve(&definition(
+            DeviceKind::OnOffPlugInUnit,
+            "source = \"zigbee/plug\"",
+        ))
+        .unwrap();
+        assert_eq!(none.query, None);
+    }
+
+    #[test]
+    fn a_query_topic_is_checked_and_its_table_takes_no_other_key() {
+        for topic in ["zigbee/+/get", "zigbee/#", "zigbee//get", ""] {
+            let errors = resolve(&definition(
+                DeviceKind::OnOffPlugInUnit,
+                &format!("source = \"zigbee/plug\"\nquery = {{ topic = \"{topic}\" }}\n"),
+            ))
+            .unwrap_err();
+            assert_eq!(paths(&errors), ["query.topic"], "{topic}");
+        }
+        let unknown: Result<Mapping, _> = toml::from_str(
+            "source = \"zigbee/plug\"\nquery = { topic = \"zigbee/plug/get\", retain = true }\n",
+        );
+        assert!(unknown.is_err());
+        let no_topic: Result<Mapping, _> =
+            toml::from_str("source = \"zigbee/plug\"\nquery = { payload = \"x\" }\n");
+        assert!(no_topic.is_err());
     }
 
     #[test]

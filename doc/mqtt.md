@@ -204,11 +204,13 @@ true on the broker) while all of this holds:
   topic named there instead and does not look at `<adapter>/connected`;
 - when the mapping names `availability`, **the device is available**: that topic says so;
 - when the mapping names an `online` item, `<adapter>/status/<device>/<online>` is true;
-- every attribute the device kind requires has received a value at least once (fixed values
-  count). A device whose source has never published stays unreachable until the first value.
+- every attribute the device kind requires **and that cannot be null** has a value: a fixed
+  one, one the source has reported, or one the bridge remembers from an earlier run (see
+  [Values that are not known yet](#values-that-are-not-known-yet)). A required attribute that
+  may be null does not hold the device back.
 
 In short: reachable = broker connection up ∧ source available ∧ (if named) device available,
-plus the two conditions on `online` and the required values. Without `source_availability` and
+plus the two conditions on `online` and the required values that cannot be null. Without `source_availability` and
 `availability` a mapping behaves exactly as the mqtt-smarthome convention says.
 
 #### Availability topics
@@ -268,9 +270,90 @@ tables are independent, so devices of one source may name different topics, and 
 without the key keeps following `<adapter>/connected`. The
 [Zigbee2MQTT import](#5-importing-the-devices-of-zigbee2mqtt) writes both keys for every device.
 
-The device exists on the bridge from the start, so controllers see it at once. Until the first
-value arrives, attributes that may be null are null and the others carry the cluster's "off"
-value (`false`, `0`), with the device marked unreachable.
+#### Values that are not known yet
+
+The device exists on the bridge from the start, so controllers see it at once. A source that
+retains its status items (as mqtt-smarthome requires for state) is known as soon as the bridge
+has subscribed. A source that does not, such as Zigbee2MQTT without `retain`, says nothing
+until a device reports again, which a plug or a light may only do when it is switched. What the
+bridge serves until then depends on the attribute:
+
+| Attribute | Until the first value arrives | Reachable meanwhile |
+|---|---|---|
+| may be null: the measured value of a sensor, `level`, the positions of a covering, `local-temperature` | null | yes, when the other conditions hold |
+| cannot be null and was reported in an earlier run: `on-off`, `state` (contact), `occupancy`, `system-mode`, the setpoints and their limits, `running-state`, `dead-band`, `color-temperature` and its bounds | the value the source reported last | yes |
+| cannot be null and was never reported | the cluster's "off" value (`false`, `0`, the first word of a choice) as a placeholder | **no**: the device stays unreachable until the value arrives |
+| has a fixed `value` in the mapping | that value | yes |
+| is not required by the device kind (hue, saturation and the colour coordinates of a colour light) | the cluster's default | yes; it never decided reachability |
+
+Nothing is made up: a placeholder is only ever served by a device that is marked unreachable,
+and a remembered value is one the source really reported.
+
+**The remembered values.** The bridge keeps the last reported value of every required
+attribute that cannot be null, and of no other, in its state directory (`bridge/remembered`),
+and starts with it after a restart. So a plug that was on when the service stopped is reachable
+and on as soon as its source is available again. The value may be stale when the device was
+switched while the service was down; the next report, or the answer to a
+[state query](#asking-for-the-state-query), corrects it.
+
+- The values are written **when the service stops cleanly and, while it runs, at most every
+  5 minutes** and only when one of them changed since the last write. A report itself never
+  writes, to spare the flash memory of small boards. A service that is killed starts with the
+  values of its last write; what changed since then counts as it was then.
+- The values belong to the device id and to its parts. A device that is removed from the
+  configuration loses them. A device whose parts changed (another `kind`, more or fewer parts,
+  another order, a thermostat that now cools as well) starts without them, because the same
+  attribute would be another thing's value. A changed label or mapping keeps them.
+- A file that cannot be read is dropped as a whole and written anew; the devices then wait
+  for their sources as on a first start.
+- Values that may be null are never stored: they are null after every start until the source
+  reports.
+
+#### Asking for the state: `query`
+
+A mapping may name a message that makes the source publish the device's state, for sources
+that read a device when asked:
+
+```toml
+[devices.plug.mapping]
+source = "zigbee2mqtt/plug"
+query = { topic = "zigbee2mqtt/plug/get", payload = '{"state":""}' }
+```
+
+| Key | Required | Meaning |
+|---|---|---|
+| `topic` | yes | The full topic the message is published to. No wildcards, and not below the instance's own name. |
+| `payload` | no | The payload, published as it is; empty when absent. |
+
+The instance publishes it, not retained and with QoS 0,
+
+- **once after every connect to the broker** (the start and every reconnect), for every device
+  with a `query`, and **when a reload adds or changes the device**;
+- **as soon as the device's source is available** (section 2.4): nobody would hear the question
+  before. A source that becomes available later in the same connection is asked then; a
+  source that goes away and comes back while the connection stands is not asked a second
+  time;
+- **behind the subscriptions** of the connect or the reload, so that the answer finds the
+  instance listening;
+- **one device after the other, at least 100 ms apart**, in the order of the configuration. A
+  query usually makes the source talk to the device over its own network, and a hundred
+  devices asked at once would flood it; a hundred devices are asked within ten seconds.
+
+The bridge does not wait for an answer and does not know one: whatever the source publishes on
+the device's status topics is read like any other report, replaces a remembered value and
+makes a device that waited for its first value reachable. A device that does not answer (a
+battery device that sleeps, a device that is switched off) stays as it was.
+
+**A broker that refuses the query.** A broker whose access rules do not let the instance
+publish on the topic usually drops the message without a word (MQTT 3.1.1 has no way to refuse
+a publish); the instance cannot see that, logs nothing and works as without the `query`. Some
+brokers close the connection instead. When the connection is lost within 5 seconds after a
+query on two connections in a row, the instance stops asking until it is started again and
+says so once at `warn`, so that it does not lose its connection at every attempt. The devices
+are bridged as before.
+
+An mqtt-smarthome source retains its state and needs no query. Where such a source offers the
+reserved `<name>/get/<item>` topic of the specification (section 3.4), `query` can name it.
 
 ### 2.5 Commands become `set` messages
 
@@ -311,16 +394,19 @@ applies the change itself, between two messages:
   at a start. Its topics are subscribed; the broker answers with their retained messages, and
   from there the [reachability](#24-reachability) rules decide as always. What the instance
   knows already counts at once: a source whose `connected` item says `2`, an availability topic
-  another device reads too. The instance publishes the device's `reachable` item.
+  another device reads too. The instance publishes the device's `reachable` item and, when the
+  mapping names one, the device's [`query`](#asking-for-the-state-query).
 - **A device that was removed** leaves the node. Topics no other device reads are unsubscribed,
   and so are the source's `connected` item and the availability topics once their last device is
   gone. A topic another device still reads stays subscribed. The device's retained `reachable`
   item is deleted at the broker (an empty retained message).
 - **A device that was changed** (its label, its parts or its mapping) is replaced: it is removed
-  and added again with its new definition, and keeps its endpoint numbers. It starts over
-  without values and unreachable, and is reachable again as soon as its topics have spoken. The
-  topics only this device reads are unsubscribed and subscribed anew, so the broker sends their
-  retained messages again, also when the topics are the same as before.
+  and added again with its new definition, and keeps its endpoint numbers. It starts over like
+  a device at a start: with the [remembered values](#values-that-are-not-known-yet) when its
+  parts are the same as before, without any when they changed, and unreachable until nothing
+  it needs is missing. The topics only this device reads are unsubscribed and subscribed anew,
+  so the broker sends their retained messages again, also when the topics are the same as
+  before, and its `query` is published again.
 - **Every other device is not touched**: no endpoint change, no report to controllers, no new
   subscription, and no message to it is lost or reaches another device because of the change.
 
@@ -631,7 +717,8 @@ own words with a `map`), served as the heat and cool bits of `ThermostatRunningS
   exponential backoff from `reconnect.initial` seconds (1) doubling up to `reconnect.max` (60).
   On reconnect it republishes `connected`, `info`, the commissioning items and every `reachable`,
   and subscribes to every mapped topic again; the retained status items of the sources then
-  arrive anew.
+  arrive anew, and the devices with a [`query`](#asking-for-the-state-query) are asked for
+  their state again.
 - TLS (`mqtts://`) is described in [TLS](#tls) below.
 
 ### TLS
@@ -681,6 +768,11 @@ instance fails with a configuration error and is not restarted. A device that ca
 when the devices [change while the instance runs](#26-devices-that-change-while-the-instance-runs)
 is reported the same way; the instance keeps running, also when it then serves no device.
 
+The [state queries](#asking-for-the-state-query) are logged like every publish at `debug`, and
+with one line at `info` when the devices that were to be asked have all been asked (`asked <n>
+device(s) for their state`). That the instance stops asking, because its connection was lost
+right after its queries twice in a row, is logged once at `warn`.
+
 A change of the devices is logged at `info` with the number of added, changed and removed
 devices, followed by a line per device and by the number of topics that were subscribed;
 unsubscribed topics are logged at `debug`.
@@ -701,7 +793,7 @@ list Zigbee2MQTT retains on `<base>/bridge/devices` (and, to learn whether its
 [availability feature](#53-what-to-know-before-bridging-the-imported-devices) is on, the bridge
 information on `<base>/bridge/info`), and writes one `[devices.<id>]` table per device into a
 [devices file](config.md#the-devices-file), with the topics on which Zigbee2MQTT reports
-availability. The command belongs to the Cargo
+availability and the message that asks it for the device's state. The command belongs to the Cargo
 feature `z2m-import` of the binary, which is on by default; a build without it answers the
 command with exit code 2 and the name of the feature. Reading a devices file needs no feature.
 
@@ -908,6 +1000,9 @@ The file is the owner's after the first import. A later import
   from what Zigbee2MQTT exposes now (another kind, other attributes, other action values of a
   button, another topic after a rename). To take the new mapping, delete the table and import
   again; to follow a rename, edit the topics, the one in `availability` included;
+- only reports tables whose mapping has no `query` although the import would write one now
+  (tables of an import before the key existed, or edited since), each with the line to add.
+  Such a device works as before and learns its state from the device's next report;
 - only reports tables whose mapping has no `source_availability` or no `availability` (tables
   of an import before these keys existed, or edited since), with the lines to add. Such a
   device keeps following `<base>/connected`, or is not checked per device. When Zigbee2MQTT's
@@ -942,6 +1037,21 @@ tables) is refused and left alone.
   The topics and settings are described in the Zigbee2MQTT documentation on
   [device availability](https://www.zigbee2mqtt.io/guide/configuration/device-availability.html)
   and [MQTT topics](https://www.zigbee2mqtt.io/guide/usage/mqtt_topics_and_messages.html).
+- **The state after a start.** Zigbee2MQTT does not retain the state of its devices unless
+  `retain` is set for them, so a bridge that has just started hears nothing until a device
+  reports again. The import therefore writes a [`query`](#asking-for-the-state-query) for
+  every device with a mapped value Zigbee2MQTT can read: a message on
+  `<base>/<friendly name>/get` whose payload names the keys of those values, each with an
+  empty value, as `{"state":""}` for a plug or `{"brightness":"","color_temp":"","state":""}`
+  for a light. Which values can be read is what the exposes say (access bit 4, "get"); the two
+  colour coordinates are asked for by their common key `color`. A device none of whose mapped
+  values can be read, which is most battery sensors and every button, gets no `query`: a
+  sensor is reachable with a null value until it reports, a contact or motion sensor with the
+  value the bridge [remembers](#values-that-are-not-known-yet), and one that was never seen
+  once it has reported. The broker must let the bridge's user publish on `<base>/+/get`; a
+  broker that only allows `<base>/+/set` drops the queries, and the devices are known as
+  without them. After a rename in Zigbee2MQTT the topic of the `query` is to be edited like
+  the other topics of the table.
 - **Buttons.** Zigbee2MQTT publishes an action in the state message of the moment and does not
   keep `action` in the device state it publishes again with later values; some versions and
   settings follow the action with a message that clears it to an empty string. Both fit the

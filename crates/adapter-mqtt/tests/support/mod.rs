@@ -634,12 +634,23 @@ impl Harness {
         config: Config,
         devices: Vec<DeviceDefinition>,
     ) -> Self {
+        Self::start_stored(fake, Arc::new(MemoryStorage::new()), config, devices).await
+    }
+
+    /// Like [`start_on`](Self::start_on), with the storage the bridge keeps its state in: a
+    /// second harness on the same storage is the bridge after a restart.
+    pub async fn start_stored(
+        fake: FakeEngine,
+        storage: Arc<MemoryStorage>,
+        config: Config,
+        devices: Vec<DeviceDefinition>,
+    ) -> Self {
         let bridge = Bridge::start_with(
             Box::new(fake.clone()),
             identity(),
             NetworkConfig::default(),
             Attestation::Test,
-            Arc::new(MemoryStorage::new()),
+            storage,
             Options {
                 timer: Some(Arc::new(TokioTimer)),
                 ..Options::default()
@@ -809,7 +820,7 @@ impl Harness {
 
 /// Captures every log record of the process, so that a test can search the lines.
 pub struct LogCapture {
-    lines: Mutex<Vec<String>>,
+    lines: Mutex<Vec<(Instant, String)>>,
 }
 
 static CAPTURE: OnceLock<LogCapture> = OnceLock::new();
@@ -820,12 +831,10 @@ impl log::Log for LogCapture {
     }
 
     fn log(&self, record: &log::Record) {
-        self.lines.lock().unwrap().push(format!(
-            "{} {} {}",
-            record.level(),
-            record.target(),
-            record.args()
-        ));
+        let line = format!("{} {} {}", record.level(), record.target(), record.args());
+        // The time is taken under the lock, so the lines are in the order of their times.
+        let mut lines = self.lines.lock().unwrap();
+        lines.push((Instant::now(), line));
     }
 
     fn flush(&self) {}
@@ -843,6 +852,14 @@ impl LogCapture {
     }
 
     pub fn lines(&self) -> Vec<String> {
+        self.timed_lines()
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect()
+    }
+
+    /// The lines, each with the moment it was logged at.
+    pub fn timed_lines(&self) -> Vec<(Instant, String)> {
         self.lines.lock().unwrap().clone()
     }
 }

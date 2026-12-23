@@ -5,7 +5,8 @@
 //! it and changes nothing else: not a table, not a comment, not a blank line. Devices that have
 //! gone from `Zigbee2MQTT`, tables that no longer match what `Zigbee2MQTT` exposes and tables
 //! that name no availability topic are named in the report, for the owner of the file to act
-//! on.
+//! on. So are tables without a state query for a device whose state `Zigbee2MQTT` can read,
+//! each with the line to add.
 
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,7 +17,7 @@ use super::map::{
     bridge_state_topic, map_device, printable, quoted,
 };
 use super::parse::Device;
-use super::render::{availability_table, file_header, render_device};
+use super::render::{availability_table, file_header, query_table, render_device};
 
 /// Why an import cannot work with the existing devices file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +88,11 @@ pub struct ImportReport {
     /// the detail says which. Such a device also counts as unchanged or differing. The file is
     /// not changed.
     pub without_availability: Vec<Entry>,
+    /// Devices that are in the file already with a table that has no `query`, although the
+    /// import would write one now; the detail is the line to add. Such a device also counts as
+    /// unchanged or differing, and is nothing that needs attention: it works as before, and
+    /// only learns its state from the device's next report. The file is not changed.
+    pub without_query: Vec<Entry>,
     /// Imported devices of the file that `Zigbee2MQTT` no longer lists. The file is not changed.
     pub gone: Vec<String>,
     /// Devices whose id is defined elsewhere in the configuration, not in the devices file.
@@ -188,6 +194,16 @@ pub fn plan_import(
                 report
                     .without_availability
                     .push(entry(format!("no {}", missing.join(" and no "))));
+            }
+            if let Some(query) = &imported.mapping.query
+                && table
+                    .get("mapping")
+                    .and_then(|mapping| mapping.get("query"))
+                    .is_none()
+            {
+                report
+                    .without_query
+                    .push(entry(format!("query = {}", query_table(query))));
             }
             let differences = differences(table, &imported);
             if differences.is_empty() {
@@ -586,6 +602,20 @@ impl fmt::Display for ImportReport {
                     })
             {
                 writeln!(f, "    {name} = {}", availability_table(&availability))?;
+            }
+        }
+        if !self.without_query.is_empty() {
+            writeln!(
+                f,
+                "\nIn the file without a state query, although Zigbee2MQTT can read their \
+                 state; the file is not changed ({}). Such a device is known to the bridge \
+                 after a start only once it has reported, or from the bridge's last run. To \
+                 ask for its state at every start, add the line to its `mapping` table \
+                 (before its item tables):",
+                self.without_query.len()
+            )?;
+            for entry in &self.without_query {
+                writeln!(f, "  {}: {}", named(entry), entry.detail)?;
             }
         }
         if !self.gone.is_empty() {

@@ -806,6 +806,113 @@ fn sighup_reloads_the_configuration() {
     assert!(!output.contains(&PASSCODE.to_string()), "{output}");
 }
 
+/// Plays a source on the broker at `port`: says on `source/state` (retained) that it runs and
+/// hands back the client its device's state messages are published with.
+#[cfg(all(unix, feature = "adapter-mqtt"))]
+fn source_client(port: u16) -> rumqttc::Client {
+    use rumqttc::{Client, MqttOptions, QoS};
+
+    let mut options = MqttOptions::new("source", "127.0.0.1", port);
+    options.set_keep_alive(Duration::from_secs(5));
+    let (client, mut connection) = Client::new(options, 64);
+    thread::spawn(move || {
+        for event in connection.iter() {
+            if event.is_err() {
+                return;
+            }
+        }
+    });
+    client
+        .publish("source/state", QoS::AtLeastOnce, true, "online")
+        .expect("queue the source's state");
+    client
+}
+
+/// A plug that said it is on is reachable at once after a restart, with that state: the
+/// service remembers it in its state directory when it stops. The source retains nothing, so
+/// without that the plug would stay unreachable until it is switched the next time.
+#[cfg(all(unix, feature = "adapter-mqtt"))]
+#[test]
+fn a_restart_keeps_the_last_reported_state_and_the_device_reachable() {
+    use matter_rs_engine::Storage as _;
+    use rumqttc::QoS;
+
+    const REACHABLE: &str = "device plug is reachable";
+
+    let port = common::broker::start_broker();
+    let directory = scratch("remembered");
+    let config = write_config(&directory, "text", "debug");
+    let base = fs::read_to_string(&config).expect("read the configuration");
+    write_private(
+        &config,
+        &format!(
+            "{base}\n[adapters.home]\nkind = \"mqtt\"\nurl = \"mqtt://127.0.0.1:{port}\"\n\n\
+             [devices.plug]\nkind = \"on-off-plug-in-unit\"\nadapter = \"home\"\n\n\
+             [devices.plug.mapping]\nsource = \"source/plug\"\n\
+             source_availability = {{ topic = \"source/state\", map = {{ online = true }} }}\n\n\
+             [devices.plug.mapping.items.on-off]\nstatus = \"source/plug\"\npath = \"/state\"\n\
+             map = {{ ON = true, OFF = false }}\n"
+        ),
+    );
+    let source = source_client(port);
+    let remembered = || {
+        matter_rs_engine::DirectoryStorage::open(directory.join("state"))
+            .expect("open the state directory")
+            .load("bridge/remembered")
+            .expect("read the remembered values")
+    };
+    let stop = |service: Service| {
+        service.signal("TERM");
+        let (status, lines, _) = service.wait_exit(STOP_TIMEOUT);
+        assert_eq!(status.code(), Some(0), "{}", lines.join("\n"));
+    };
+
+    // The first run: the plug has never been seen and is unreachable until it reports. The
+    // state is not retained and the adapter subscribes a moment after it started, so the
+    // plug reports until it is heard.
+    let service = Service::start(&config);
+    service.wait_for("device plug (1 part(s)) added", START_TIMEOUT);
+    let deadline = Instant::now() + START_TIMEOUT;
+    while !service
+        .output
+        .snapshot()
+        .iter()
+        .any(|line| line.contains(REACHABLE))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the plug did not become reachable; output:\n{}",
+            service.describe()
+        );
+        source
+            .publish("source/plug", QoS::AtMostOnce, false, r#"{"state":"ON"}"#)
+            .expect("queue the plug's state");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(remembered(), None, "a report does not write");
+    stop(service);
+    // Written at the clean stop: the record of the one plug ends with its `OnOff`, a boolean
+    // (tag 1) that is true.
+    let record = remembered().expect("the remembered values are written at the stop");
+    assert!(record.ends_with(&[0x01, 0x01]), "{record:?}");
+
+    // The second run: nothing reports, and the plug is reachable as soon as its source is
+    // heard.
+    let service = Service::start(&config);
+    service.wait_for(REACHABLE, START_TIMEOUT);
+    // A report replaces what was remembered. The adapter has subscribed by now: it has heard
+    // the source.
+    source
+        .publish("source/plug", QoS::AtMostOnce, false, r#"{"state":"OFF"}"#)
+        .expect("queue the plug's state");
+    // The adapter logs the value it read before it hands it to the bridge, and takes the
+    // stop signal only after it is done with the message.
+    service.wait_for("on-off = Bool(false) from source/plug", START_TIMEOUT);
+    stop(service);
+    let record = remembered().expect("the remembered values are still there");
+    assert!(record.ends_with(&[0x01, 0x00]), "{record:?}");
+}
+
 /// A reload applies a new `log.level` at once: no debug line before it, debug lines after it, no
 /// restart asked for, and the level goes down again the same way.
 #[cfg(unix)]

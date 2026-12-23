@@ -792,6 +792,221 @@ fn a_reimport_reports_tables_without_availability_and_leaves_them_alone() {
     );
 }
 
+// --- The state query ----------------------------------------------------------------------
+
+/// The query of an imported device: its topic and the keys its payload asks for.
+fn query_of(name: &str) -> Option<(String, Vec<String>)> {
+    let query = imported(name).mapping.query?;
+    let payload: Json = serde_json::from_str(&query.payload).expect("the payload is JSON");
+    let keys = payload
+        .as_object()
+        .expect("the payload is an object")
+        .iter()
+        .map(|(key, value)| {
+            assert_eq!(
+                value,
+                &json!(""),
+                "{name}: {key} is asked with an empty value"
+            );
+            key.clone()
+        })
+        .collect();
+    Some((query.topic, keys))
+}
+
+#[test]
+fn a_device_whose_mapped_values_can_be_read_gets_a_query_for_them() {
+    let keys = |keys: &[&str]| keys.iter().map(|key| (*key).to_owned()).collect::<Vec<_>>();
+    for (name, expected) in [
+        ("Hallway ceiling", keys(&["state"])),
+        ("Coffee plug", keys(&["state"])),
+        ("Desk lamp", keys(&["brightness", "state"])),
+        (
+            "Kitchen spots",
+            keys(&["brightness", "color_temp", "state"]),
+        ),
+        // The two coordinates live below `color`, which is the key to ask for.
+        (
+            "Sofa strip",
+            keys(&["brightness", "color", "color_temp", "state"]),
+        ),
+        // Every part of a composed device, in one message.
+        ("Double switch", keys(&["state_left", "state_right"])),
+        // The state of a cover is only set; its position can be read.
+        ("Bedroom blind", keys(&["position"])),
+        (
+            "Radiator",
+            keys(&[
+                "local_temperature",
+                "occupied_heating_setpoint",
+                "system_mode",
+            ]),
+        ),
+    ] {
+        let (topic, asked) = query_of(name).unwrap_or_else(|| panic!("{name} has no query"));
+        assert_eq!(topic, format!("zigbee2mqtt/{name}/get"), "{name}");
+        assert_eq!(asked, expected, "{name}");
+    }
+    // The plug's `power` can be read as well, but it is not mapped: it is not asked for.
+    let plug = imported("Coffee plug").mapping.query.unwrap();
+    assert_eq!(plug.payload, r#"{"state":""}"#);
+    // A friendly name with a slash is the topic as it is.
+    let (topic, _) = query_of("Küche/Unterschrank").unwrap();
+    assert_eq!(topic, "zigbee2mqtt/Küche/Unterschrank/get");
+}
+
+#[test]
+fn a_device_that_only_reports_gets_no_query() {
+    // Battery sensors and remotes publish their values and cannot be asked for them.
+    for name in [
+        "Balcony door",
+        "Bath thermometer",
+        "Cellar climate",
+        "Stairs motion",
+        "Office presence",
+        "Wall remote",
+    ] {
+        assert_eq!(query_of(name), None, "{name}");
+    }
+    // The access of the exposes decides, nothing else: a plug that cannot be read has none.
+    let mut list = fixture_json();
+    let plug = list
+        .iter_mut()
+        .find(|device| device["friendly_name"] == "Coffee plug")
+        .unwrap();
+    plug["definition"]["exposes"][0]["features"][0]["access"] = json!(3);
+    let devices = devices_of(&list);
+    let Mapped::Imported(plug) = map_device(by_name(&devices, "Coffee plug"), &OPTIONS) else {
+        panic!("the plug is imported");
+    };
+    assert_eq!(plug.mapping.query, None);
+}
+
+#[test]
+fn the_query_is_written_to_the_file_and_read_back() {
+    let plan = plan(&fixture(), None);
+    assert!(
+        plan.append.contains(
+            "query = { topic = \"zigbee2mqtt/Coffee plug/get\", payload = '{\"state\":\"\"}' }\n"
+        ),
+        "{}",
+        plan.append
+    );
+    let tables = tables(&plan.append);
+    for name in [
+        "Coffee plug",
+        "Sofa strip",
+        "Double switch",
+        "Bath thermometer",
+    ] {
+        let device = imported(name);
+        let written: Mapping = tables[&device.id]["mapping"]
+            .clone()
+            .try_into()
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(written.query, device.mapping.query, "{name}");
+        // The mapping with its query is one the adapter takes.
+        let mut definition = device.definition();
+        definition.mapping = std::sync::Arc::new(written);
+        let resolved = resolve(&definition).expect("the written mapping resolves");
+        assert_eq!(
+            resolved.query.map(|query| query.topic),
+            device.mapping.query.map(|query| query.topic),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_query_payload_with_a_quote_is_still_valid_toml() {
+    // A property name is text of the device list. One with an apostrophe cannot stand in a
+    // TOML literal string.
+    let mut list = fixture_json();
+    let plug = list
+        .iter_mut()
+        .find(|device| device["friendly_name"] == "Coffee plug")
+        .unwrap();
+    plug["definition"]["exposes"][0]["features"][0]["property"] = json!("sta'te\"x");
+    let devices = devices_of(&list);
+    let Mapped::Imported(plug) = map_device(by_name(&devices, "Coffee plug"), &OPTIONS) else {
+        panic!("the plug is imported");
+    };
+    let expected = plug.mapping.query.clone().expect("a query");
+    assert_eq!(expected.payload, r#"{"sta'te\"x":""}"#);
+    let plan = plan(&devices, None);
+    let written: Mapping = tables(&plan.append)[&plug.id]["mapping"]
+        .clone()
+        .try_into()
+        .expect("the mapping is read back");
+    assert_eq!(written.query, Some(expected));
+}
+
+#[test]
+fn a_reimport_names_the_tables_without_a_query_and_the_line_to_add() {
+    let first = plan(&fixture(), None);
+    // The file as an import wrote it before it knew the query.
+    let old: String = first
+        .append
+        .lines()
+        .filter(|line| !line.starts_with("query = "))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    assert_ne!(old, first.append);
+
+    let second = plan(&fixture(), Some(&old));
+    assert_eq!(second.append, "", "the file is not changed");
+    assert_eq!(second.report.unchanged.len(), 17);
+    assert!(second.report.differing.is_empty(), "{}", second.report);
+    // The devices that would get a query now, each with its line.
+    let ids: Vec<&str> = second
+        .report
+        .without_query
+        .iter()
+        .map(|entry| entry.id.as_str())
+        .collect();
+    let expected: Vec<String> = fixture()
+        .iter()
+        .filter_map(|device| match map_device(device, &OPTIONS) {
+            Mapped::Imported(device) if device.mapping.query.is_some() => Some(device.id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids, expected);
+    assert!(ids.len() > 5 && ids.len() < 17, "{ids:?}");
+    let shown = second.report.to_string();
+    for expected in [
+        "In the file without a state query",
+        "  z2m-0x0000000000000a05 \"Coffee plug\": query = { topic = \"zigbee2mqtt/Coffee \
+         plug/get\", payload = '{\"state\":\"\"}' }",
+    ] {
+        assert!(shown.contains(expected), "missing {expected:?} in\n{shown}");
+    }
+    // Such a table works as before: nothing the owner has to act on. (The devices that
+    // cannot be imported need attention with and without it.)
+    let mut only_queries = second.report.clone();
+    only_queries.not_imported.clear();
+    assert!(!only_queries.needs_attention());
+
+    // The line as it is shown makes the table complete.
+    let line =
+        "query = { topic = \"zigbee2mqtt/Coffee plug/get\", payload = '{\"state\":\"\"}' }\n";
+    let source = "source = \"zigbee2mqtt/0x0000000000000a05\"\n";
+    let completed = old.replacen(source, &format!("{source}{line}"), 1);
+    assert_ne!(completed, old);
+    let third = plan(&fixture(), Some(&completed));
+    assert!(
+        !third
+            .report
+            .without_query
+            .iter()
+            .any(|entry| entry.id == "z2m-0x0000000000000a05")
+    );
+    // A file the import wrote with the queries has nothing to report.
+    let current = plan(&fixture(), Some(&first.append));
+    assert!(current.report.without_query.is_empty());
+    assert!(!current.report.to_string().contains("without a state query"));
+}
+
 #[test]
 fn a_second_import_of_the_same_list_adds_nothing() {
     let first = plan(&fixture(), None);

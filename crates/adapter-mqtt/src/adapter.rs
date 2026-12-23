@@ -13,6 +13,10 @@
 //! the subscriptions nobody else needs. Everything a route points to keeps its index for as
 //! long as it lives ([`Slots`]), so a change never moves an unchanged device.
 //!
+//! A device whose mapping names a `query` is asked for its state: after every connect and when
+//! a change adds it, once its source is available, one message per device and no two closer
+//! together than [`QUERY_INTERVAL`]. What the source answers arrives like any other report.
+//!
 //! Everything the run needs besides its configuration comes from the context: the device
 //! definitions with their [`Mapping`] as settings, the node's identity for `info` and its
 //! commissioning state for `connected` and `status/commissioning/...`, and the control of the
@@ -35,7 +39,7 @@ use rumqttc::{AsyncClient, Event, EventLoop, Incoming, LastWill, MqttOptions, Ou
 use serde_json::Value as Json;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep, sleep_until};
 
 use crate::attributes;
 use crate::availability::Availability;
@@ -48,6 +52,19 @@ use crate::payload;
 
 /// The kind the configuration selects this adapter with.
 pub const KIND: &str = "mqtt";
+
+/// The least time between two state queries (the `query` of a mapping) of one instance, so
+/// that the devices of a large network are asked one after the other and not all at once: a
+/// query makes the source talk to its device, over a radio network for one.
+pub const QUERY_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How long after a state query a lost connection counts as caused by it: a broker that does
+/// not let the instance publish a query may close the connection instead of dropping the
+/// message.
+const QUERY_SETTLE: Duration = Duration::from_secs(5);
+
+/// How many connections in a row have to end that way before the instance stops asking.
+const QUERY_STRIKES: u8 = 2;
 
 /// The adapter instance before it runs; also its factory.
 ///
@@ -250,6 +267,14 @@ fn resolve_device(config: &Config, generic: &Definition) -> Result<ResolvedDevic
             definition.key, config.name
         )));
     }
+    if let Some(query) = &device.query
+        && query.topic.split('/').next() == Some(config.name.as_str())
+    {
+        return Err(Error::Config(format!(
+            "device `{}`: its `query` topic is below the bridge's own instance name `{}`",
+            definition.key, config.name
+        )));
+    }
     Ok(device)
 }
 
@@ -432,8 +457,10 @@ struct DeviceState {
     source: SourceCheck,
     /// The watch of the device's own availability topic, when the mapping has one.
     availability: Option<usize>,
-    /// Per item: whether a value has arrived (fixed values count as arrived).
-    seen: Vec<bool>,
+    /// Per item: whether the device waits for its value. That is so for a required attribute
+    /// that cannot be null and has no value yet: no fixed one, none the source reported in
+    /// this run, none the bridge remembers from an earlier one.
+    awaited: Vec<bool>,
     /// The online item's last value, when the mapping has one.
     online: Option<bool>,
     reachable: bool,
@@ -451,18 +478,30 @@ const MAX_UNKNOWN_ACTIONS: usize = 32;
 impl DeviceState {
     /// Whether the device should be reachable: its source adapter is there (`source_available`),
     /// its own availability topic (when configured) says so (`device_available`), its online
-    /// item (when configured) says so, and every required attribute has a value.
+    /// item (when configured) says so, and no value is awaited. A required attribute that may
+    /// be null is not awaited: it is served as null until its first value arrives.
     fn wants_reachable(&self, source_available: bool, device_available: bool) -> bool {
-        source_available
-            && device_available
-            && (self.resolved.online_topic.is_none() || self.online == Some(true))
-            && self
-                .resolved
-                .items
-                .iter()
-                .zip(&self.seen)
-                .all(|(item, seen)| *seen || !item.required)
+        wants_reachable(
+            source_available,
+            device_available,
+            self.resolved.online_topic.as_ref().map(|_| self.online),
+            &self.awaited,
+        )
     }
+}
+
+/// The rule of [`DeviceState::wants_reachable`]. `online` is the online item's last value when
+/// the mapping has one; `awaited` says per item whether the device waits for its value.
+fn wants_reachable(
+    source_available: bool,
+    device_available: bool,
+    online: Option<Option<bool>>,
+    awaited: &[bool],
+) -> bool {
+    source_available
+        && device_available
+        && online.is_none_or(|online| online == Some(true))
+        && !awaited.contains(&true)
 }
 
 struct Runner {
@@ -499,6 +538,18 @@ struct Runner {
     to_unsubscribe: VecDeque<String>,
     /// The last value and `lc` of every status item the instance published.
     published: HashMap<String, (Json, u64)>,
+    /// The devices still to ask for their state, by slot, in the order they are asked.
+    queries: VecDeque<usize>,
+    /// The earliest moment of the next state query.
+    query_at: Instant,
+    /// When the last state query of this connection was sent.
+    last_query: Option<Instant>,
+    /// How many state queries were sent since the queue was last empty, for the log.
+    asked: usize,
+    /// How many connections in a row were lost right after a state query.
+    query_strikes: u8,
+    /// Whether the instance has stopped asking, see [`QUERY_STRIKES`].
+    queries_off: bool,
     connected: bool,
     losses: u32,
     started: SystemTime,
@@ -553,6 +604,12 @@ impl Runner {
             to_subscribe: Vec::new(),
             to_unsubscribe: VecDeque::new(),
             published: HashMap::new(),
+            queries: VecDeque::new(),
+            query_at: Instant::now(),
+            last_query: None,
+            asked: 0,
+            query_strikes: 0,
+            queries_off: false,
             connected: false,
             losses: 0,
             started: SystemTime::now(),
@@ -587,24 +644,32 @@ impl Runner {
         Ok(runner)
     }
 
-    /// Adds a device to the bridge, unreachable and with placeholders, and routes its topics
-    /// to it. Returns its slot, or `None` when the engine refused it: that is logged, the key
-    /// is kept for the health report, and nothing is routed.
+    /// Adds a device to the bridge, unreachable, and routes its topics to it. A value the
+    /// mapping does not fix is not known yet: the bridge serves null for it where the attribute
+    /// allows that, else what the source reported in an earlier run, else a placeholder, for
+    /// which the device then waits. Returns the device's slot, or `None` when the engine
+    /// refused it: that is logged, the key is kept for the health report, and nothing is
+    /// routed.
     async fn add_device(&mut self, mut resolved: ResolvedDevice) -> Option<usize> {
         let mut initial = InitialValues::new().reachable(false);
-        let mut seen = Vec::with_capacity(resolved.items.len());
         for item in &resolved.items {
             let Some(attribute) = item.attribute.attribute else {
-                // An item that carries commands has no value to wait for.
-                seen.push(true);
+                // An item that carries commands has no value.
                 continue;
             };
-            let value = item
-                .constant
-                .clone()
-                .unwrap_or_else(|| attributes::placeholder(item.attribute));
-            initial = initial.with(item.part, attribute, value);
-            seen.push(item.constant.is_some());
+            initial = match &item.constant {
+                Some(value) => initial.with(item.part, attribute, value.clone()),
+                None if item.required => initial.unknown(
+                    item.part,
+                    attribute,
+                    attributes::placeholder(item.attribute),
+                ),
+                None => initial.with(
+                    item.part,
+                    attribute,
+                    attributes::placeholder(item.attribute),
+                ),
+            };
         }
         for switch in resolved
             .switches
@@ -670,12 +735,23 @@ impl Runner {
             resolved.source
         );
         let held = vec![false; resolved.switches.len()];
+        // What the bridge has no value for: neither null nor remembered.
+        let waiting = handle.awaited();
+        let awaited: Vec<bool> = resolved
+            .items
+            .iter()
+            .map(|item| {
+                item.attribute
+                    .attribute
+                    .is_some_and(|attribute| waiting.contains(&(item.part, attribute)))
+            })
+            .collect();
         let index = self.devices.insert(DeviceState {
             resolved,
             handle,
             source,
             availability,
-            seen,
+            awaited,
             online: None,
             reachable: false,
             held,
@@ -789,6 +865,8 @@ impl Runner {
         let Some(state) = self.devices.remove(slot) else {
             return;
         };
+        // The slot may be another device's soon.
+        self.queries.retain(|queued| *queued != slot);
         for (item, resolved) in state.resolved.items.iter().enumerate() {
             if let Some(topic) = &resolved.status_topic {
                 self.unroute(topic, Route::Status(slot, item));
@@ -885,6 +963,7 @@ impl Runner {
             };
             if self.connected {
                 self.publish_reachable(slot);
+                self.queue_query(slot);
             }
             // What is known already counts for the new device as well: a source that is
             // connected, an availability topic another device reads too.
@@ -996,6 +1075,9 @@ impl Runner {
                 _ = self.node_state.changed() => {
                     self.publish_node_state();
                     self.publish_connected();
+                }
+                () = sleep_until(self.query_at), if self.next_query().is_some() => {
+                    self.send_query();
                 }
             }
         }
@@ -1125,6 +1207,102 @@ impl Runner {
         self.to_unsubscribe.clear();
         self.to_subscribe = self.routes.keys().map(|topic| topic.to_string()).collect();
         self.flush_subscriptions();
+        // Every device with a query is asked for its state, behind the subscriptions that
+        // bring the answers.
+        self.queries.clear();
+        self.last_query = None;
+        self.asked = 0;
+        for device in self.devices.indices() {
+            self.queue_query(device);
+        }
+    }
+
+    /// Puts the device in `slot` in the line of those to ask for their state, when its
+    /// mapping names a query.
+    fn queue_query(&mut self, slot: usize) {
+        if self.devices[slot].resolved.query.is_some() && !self.queries.contains(&slot) {
+            self.queries.push_back(slot);
+        }
+    }
+
+    /// Where in the line the device is that can be asked now: the first whose source is
+    /// available, because nobody else would hear the question. Nothing is asked without a
+    /// connection, and nothing before every topic is subscribed: the answer must not arrive
+    /// before somebody listens.
+    fn next_query(&self) -> Option<usize> {
+        if !self.connected || self.queries_off || !self.to_subscribe.is_empty() {
+            return None;
+        }
+        self.queries
+            .iter()
+            .position(|slot| self.source_available(&self.devices[*slot]))
+    }
+
+    /// Asks the next device for its state and holds the one after it back for
+    /// [`QUERY_INTERVAL`].
+    fn send_query(&mut self) {
+        let Some(slot) = self
+            .next_query()
+            .and_then(|position| self.queries.remove(position))
+        else {
+            return;
+        };
+        if let Some(query) = &self.devices[slot].resolved.query {
+            self.publish(&query.topic, query.payload.clone(), false);
+            self.asked += 1;
+        }
+        let now = Instant::now();
+        self.last_query = Some(now);
+        self.query_at = now + QUERY_INTERVAL;
+        if self.queries.is_empty() {
+            log::info!(
+                "{}: asked {} device(s) for their state",
+                self.ctx.instance(),
+                self.asked
+            );
+            self.asked = 0;
+        }
+    }
+
+    /// Whether the source adapter of a device is there.
+    fn source_available(&self, state: &DeviceState) -> bool {
+        match state.source {
+            SourceCheck::Connected => self
+                .sources
+                .get(&*state.resolved.connected_topic)
+                .and_then(|source| source.level)
+                .is_some_and(|level| level >= 2),
+            SourceCheck::Availability(watch) => self.watches[watch].state == Some(true),
+        }
+    }
+
+    /// A connection that ended right after a state query may have ended because of it: a
+    /// broker whose access rules do not let the instance publish the query can close the
+    /// connection (others drop the message silently, which nobody can see). When that happens
+    /// [`QUERY_STRIKES`] times in a row, the instance stops asking until it is started again,
+    /// so that it does not lose its connection over and over, and says so once.
+    fn judge_queries(&mut self) {
+        let suspect = self
+            .last_query
+            .is_some_and(|sent| sent.elapsed() < QUERY_SETTLE);
+        self.last_query = None;
+        self.queries.clear();
+        if !suspect {
+            self.query_strikes = 0;
+            return;
+        }
+        self.query_strikes = self.query_strikes.saturating_add(1);
+        if self.query_strikes >= QUERY_STRIKES && !self.queries_off {
+            self.queries_off = true;
+            log::warn!(
+                "{}: the connection to {} was lost {QUERY_STRIKES} times in a row right after \
+                 a state query; the broker seems to refuse them (may the instance publish the \
+                 `query` topics of its devices?). No device is asked for its state any more \
+                 until the instance is started again; the devices are bridged as before",
+                self.ctx.instance(),
+                self.url
+            );
+        }
     }
 
     /// A failed or lost connection. A TLS failure (unknown CA, wrong name, expired
@@ -1136,6 +1314,9 @@ impl Runner {
     /// the availability topics are forgotten, and every device is unreachable until what
     /// decides its reachability has spoken again after the reconnect.
     async fn on_lost(&mut self, reason: &str, retry_in: Duration, tls: bool) {
+        if self.connected {
+            self.judge_queries();
+        }
         self.connected = false;
         self.losses += 1;
         let message = format!(
@@ -1284,7 +1465,7 @@ impl Runner {
                                 );
                                 continue;
                             }
-                            self.devices[device].seen[item_index] = true;
+                            self.devices[device].awaited[item_index] = false;
                             self.update_reachable(device).await;
                         }
                         Err(rejected) => log::debug!(
@@ -1434,14 +1615,7 @@ impl Runner {
     async fn update_reachable(&mut self, device: usize) {
         let state = &self.devices[device];
         let available = |watch: usize| self.watches[watch].state == Some(true);
-        let source_available = match state.source {
-            SourceCheck::Connected => self
-                .sources
-                .get(&*state.resolved.connected_topic)
-                .and_then(|source| source.level)
-                .is_some_and(|level| level >= 2),
-            SourceCheck::Availability(watch) => available(watch),
-        };
+        let source_available = self.source_available(state);
         let device_available = state.availability.is_none_or(available);
         let wanted = state.wants_reachable(source_available, device_available);
         if wanted == state.reachable {
@@ -1948,6 +2122,23 @@ mod tests {
     }
 
     /// The error of a refused build; a build that succeeds is a test failure.
+    #[test]
+    fn a_device_is_reachable_when_its_source_is_there_and_nothing_is_awaited() {
+        use super::wants_reachable;
+        // Nothing awaited: a sensor whose required value may be null, a device whose values
+        // have all arrived or are remembered.
+        assert!(wants_reachable(true, true, None, &[]));
+        assert!(wants_reachable(true, true, None, &[false, false]));
+        // One required value that cannot be null has never been seen.
+        assert!(!wants_reachable(true, true, None, &[false, true]));
+        // The source, the device's availability topic and its online item still decide.
+        assert!(!wants_reachable(false, true, None, &[false]));
+        assert!(!wants_reachable(true, false, None, &[false]));
+        assert!(!wants_reachable(true, true, Some(None), &[false]));
+        assert!(!wants_reachable(true, true, Some(Some(false)), &[false]));
+        assert!(wants_reachable(true, true, Some(Some(true)), &[false]));
+    }
+
     fn refused(text: &str) -> Error {
         match MqttAdapter::build(AdapterId::new(MqttAdapter::KIND, "home"), config(text)) {
             Ok(_) => panic!("the configuration was accepted: {text}"),
@@ -2129,6 +2320,17 @@ tls_ca = \"{}\"",
 
         let bad = resolve(&[lamp("hue").into()]);
         assert!(bad.contains("device `lamp`: `mapping.source`"), "{bad}");
+
+        // A query must not go to the instance's own items, its `set` item among them.
+        let mut asks_itself = lamp("hue/lamp");
+        asks_itself.mapping = Arc::new(
+            toml::from_str(
+                "source = \"hue/lamp\"\nquery = { topic = \"matter/set/commissioning/window\" }",
+            )
+            .unwrap(),
+        );
+        let own_query = resolve(&[asks_itself.into()]);
+        assert!(own_query.contains("`query` topic"), "{own_query}");
 
         let mut foreign: Definition = lamp("hue/lamp").into();
         foreign.settings = DeviceSettings::new(String::from("hue/lamp"));

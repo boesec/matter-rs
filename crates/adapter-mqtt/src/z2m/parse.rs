@@ -118,6 +118,13 @@ impl Expose {
         self.access.is_some_and(|access| access & 2 != 0)
     }
 
+    /// Whether the value can be asked for: `Zigbee2MQTT` reads it from the device when its
+    /// key is published on the device's `get` topic.
+    #[must_use]
+    pub fn is_readable(&self) -> bool {
+        self.access.is_some_and(|access| access & 4 != 0)
+    }
+
     /// The feature with this name.
     #[must_use]
     pub fn feature(&self, name: &str) -> Option<&Self> {
