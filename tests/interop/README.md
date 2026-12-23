@@ -178,7 +178,7 @@ The scenarios run once per device, in file order:
 |---|---|
 | `test_strict_policy_refuses_then_manual_code_commissions` | with the default policy (`strict`) the commissioning is refused as `attestation-rejected` and the refusal names `unknown-root`; right after, without a wait, the same device is commissioned by its **manual pairing code**, the probe reports the device's vendor and product id, `Toggle` is answered with success and the read-back `OnOff` flipped |
 | `test_restarted_controller_reaches_the_device_over_case` | the probe is stopped and started on the same state directory: it reports the same compressed fabric id, reads the `OnOff` value the device had, toggles it and reads the change, and no commissioning step was reported since the restart (the session is CASE on the stored fabric) |
-| `test_cancelled_commissioning_then_qr_text_commissions` | the device is made factory-new (stopped, state volume removed, started); a commissioning by **QR text** is cancelled when the controller reports the step `ArmingFailSafe` and ends as `cancelled`; right after, without a wait, the device is commissioned by the same QR text, toggled and read back |
+| `test_cancelled_commissioning_then_qr_text_commissions` | the device is made factory-new (stopped, state volume removed, started); a commissioning by **QR text** is cancelled when the controller reports the step `ArmingFailSafe` and ends as `cancelled` (the controller lets the exchanges on the passcode session end and then disarms the fail-safe); right after, without a wait, the device is commissioned by the same QR text, toggled and read back |
 
 ### A node with several hundred bridged devices
 

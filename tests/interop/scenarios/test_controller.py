@@ -174,6 +174,11 @@ def test_cancelled_commissioning_then_qr_text_commissions(probe: ControllerProbe
     node = NODE_IDS[device.kind][1]
     device.factory_new()
 
+    # The cancel is sent when the fail-safe is being armed. The controller lets the exchanges
+    # on the passcode session end and then disarms the fail-safe, so the device has seen
+    # credentials by then. What follows the reported step (the certificate signing request,
+    # the credentials, finding the device again and CASE) takes two orders of magnitude
+    # longer than sending the cancel, so the cancel does not come too late.
     since = probe.mark()
     pending = probe.begin_commission(node, device.qr_text, accept_test_attestation=True)
     probe.wait_event(STEP.format(node=node, step="ArmingFailSafe"), COMMISSION_TIMEOUT, since)
