@@ -8,8 +8,7 @@
 //! context tag, anything else a fully qualified 64-bit tag.
 
 use matter_rs_engine::Value;
-use rs_matter::error::{Error, ErrorCode};
-use rs_matter::tlv::{TLV, TLVElement, TLVTag, TLVValue, TLVWrite, TlvError, ToTLV};
+use rs_matter::tlv::{TLV, TLVElement, TLVTag, TLVValue, TLVWrite, TlvError, TlvErrorCode, ToTLV};
 
 /// Encodes a facade value as TLV, for [`rs_matter::dm::Reply::set`] and event writers.
 pub(crate) struct ValueTlv<'a>(pub(crate) &'a Value);
@@ -153,9 +152,8 @@ pub(crate) fn raw_from_tag(tag: &TLVTag) -> u64 {
 ///
 /// # Errors
 ///
-/// rs-matter's error when the element is malformed; the TLV reader's own error is converted
-/// into the global one.
-pub(crate) fn value_from_tlv(element: &TLVElement<'_>) -> Result<Value, Error> {
+/// The TLV reader's error when the element is malformed.
+pub(crate) fn value_from_tlv(element: &TLVElement<'_>) -> Result<Value, TlvError> {
     Ok(match element.value()? {
         TLVValue::S8(v) => Value::I8(v),
         TLVValue::S16(v) => Value::I16(v),
@@ -191,7 +189,7 @@ pub(crate) fn value_from_tlv(element: &TLVElement<'_>) -> Result<Value, Error> {
             }
             Value::List(items)
         }
-        TLVValue::EndCnt => return Err(ErrorCode::InvalidData.into()),
+        TLVValue::EndCnt => return Err(TlvErrorCode::Malformed.into()),
     })
 }
 

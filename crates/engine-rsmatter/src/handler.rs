@@ -18,11 +18,10 @@ use matter_rs_engine::{
     AttributeId, ClusterId, CommandId, EndpointId, Event, FabricIndex, Response, Status, Value,
 };
 use rs_matter::dm::{
-    AsyncHandler, AttrDetails, InvokeContext, InvokeReply, MatchContext, Metadata, Node,
-    ReadContext, ReadReply, Reply, WriteContext,
+    AsyncHandler, AttrDetails, DmError, DmErrorCode, ImStatusErrorCode, InvokeContext, InvokeReply,
+    MatchContext, Metadata, Node, ReadContext, ReadReply, Reply, WriteContext,
 };
-use rs_matter::error::{Error, ErrorCode};
-use rs_matter::tlv::{TLVWrite, TagType, ToTLV};
+use rs_matter::tlv::{TLVWrite, TagType, TlvError, TlvErrorCode, ToTLV};
 use rs_matter::utils::futures::{Either, select};
 
 use crate::channel::Shared;
@@ -64,7 +63,7 @@ impl DynamicHandler {
     pub(crate) async fn response(
         &self,
         correlation: matter_rs_engine::Correlation,
-    ) -> Result<Response, Error> {
+    ) -> Result<Response, DmError> {
         let timeout = embassy_time::Duration::from_millis(
             u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX),
         );
@@ -77,7 +76,7 @@ impl DynamicHandler {
             Either::First(Some(response)) => Ok(response),
             Either::First(None) => {
                 log::warn!("request {correlation}: the node stopped before the product answered");
-                Err(ErrorCode::Failure.into())
+                Err(status_error(ImStatusErrorCode::Failure))
             }
             Either::Second(()) => {
                 self.shared.forget(correlation);
@@ -85,7 +84,7 @@ impl DynamicHandler {
                     "request {correlation}: no response from the product within {:?}, answering Failure",
                     self.timeout
                 );
-                Err(ErrorCode::Failure.into())
+                Err(status_error(ImStatusErrorCode::Failure))
             }
         }
     }
@@ -95,35 +94,52 @@ fn fabric_of(fab_idx: u8) -> Option<FabricIndex> {
     (fab_idx != 0).then(|| FabricIndex::new(fab_idx))
 }
 
+/// The handler error that makes the Interaction Model answer with `status`.
+fn status_error(status: ImStatusErrorCode) -> DmError {
+    DmErrorCode::Status(status).into()
+}
+
 /// The rs-matter error that makes the Interaction Model answer with `status`.
 ///
-/// rs-matter carries a status to the client as an error code; the codes it has cover the
-/// common statuses. A status without a code reaches the client as `Failure`.
-pub(crate) fn error_for_status(status: Status) -> Error {
-    let code = match status {
-        Status::UnsupportedAccess => ErrorCode::UnsupportedAccess,
-        Status::UnsupportedEndpoint => ErrorCode::EndpointNotFound,
-        Status::InvalidAction => ErrorCode::InvalidAction,
-        Status::UnsupportedCommand => ErrorCode::CommandNotFound,
-        Status::InvalidCommand => ErrorCode::InvalidCommand,
-        Status::UnsupportedAttribute => ErrorCode::AttributeNotFound,
-        Status::ConstraintError => ErrorCode::ConstraintError,
-        Status::ResourceExhausted => ErrorCode::ResourceExhausted,
-        Status::NotFound => ErrorCode::NotFound,
-        Status::InvalidDataType => ErrorCode::InvalidDataType,
-        Status::DataVersionMismatch => ErrorCode::DataVersionMismatch,
-        Status::Busy => ErrorCode::Busy,
-        Status::UnsupportedCluster => ErrorCode::ClusterNotFound,
-        Status::NeedsTimedInteraction => ErrorCode::NeedsTimedInteraction,
-        Status::UnsupportedEvent => ErrorCode::EventNotFound,
-        Status::FailsafeRequired => ErrorCode::FailSafeRequired,
-        Status::InvalidInState => ErrorCode::InvalidInState,
-        Status::DynamicConstraintError => ErrorCode::DynamicConstraintError,
-        Status::AlreadyExists => ErrorCode::AlreadyExists,
-        Status::InvalidTransportType => ErrorCode::InvalidTransportType,
-        _ => ErrorCode::Failure,
+/// A handler error carries the status for the client itself, so every failure status the
+/// facade and rs-matter both know reaches the client unchanged. The two statuses rs-matter
+/// does not know (`PersistFailReject`, `PersistFailAccept`), a status added to the facade
+/// later, and `Success`, which is no failure, reach the client as `Failure`.
+pub(crate) fn error_for_status(status: Status) -> DmError {
+    let status = match status {
+        Status::InvalidSubscription => ImStatusErrorCode::InvalidSubscription,
+        Status::UnsupportedAccess => ImStatusErrorCode::UnsupportedAccess,
+        Status::UnsupportedEndpoint => ImStatusErrorCode::UnsupportedEndpoint,
+        Status::InvalidAction => ImStatusErrorCode::InvalidAction,
+        Status::UnsupportedCommand => ImStatusErrorCode::UnsupportedCommand,
+        Status::InvalidCommand => ImStatusErrorCode::InvalidCommand,
+        Status::UnsupportedAttribute => ImStatusErrorCode::UnsupportedAttribute,
+        Status::ConstraintError => ImStatusErrorCode::ConstraintError,
+        Status::UnsupportedWrite => ImStatusErrorCode::UnsupportedWrite,
+        Status::ResourceExhausted => ImStatusErrorCode::ResourceExhausted,
+        Status::NotFound => ImStatusErrorCode::NotFound,
+        Status::UnreportableAttribute => ImStatusErrorCode::UnreportableAttribute,
+        Status::InvalidDataType => ImStatusErrorCode::InvalidDataType,
+        Status::UnsupportedRead => ImStatusErrorCode::UnsupportedRead,
+        Status::DataVersionMismatch => ImStatusErrorCode::DataVersionMismatch,
+        Status::Timeout => ImStatusErrorCode::Timeout,
+        Status::Busy => ImStatusErrorCode::Busy,
+        Status::AccessRestricted => ImStatusErrorCode::AccessRestricted,
+        Status::UnsupportedCluster => ImStatusErrorCode::UnsupportedCluster,
+        Status::NoUpstreamSubscription => ImStatusErrorCode::NoUpstreamSubscription,
+        Status::NeedsTimedInteraction => ImStatusErrorCode::NeedsTimedInteraction,
+        Status::UnsupportedEvent => ImStatusErrorCode::UnsupportedEvent,
+        Status::PathsExhausted => ImStatusErrorCode::PathsExhausted,
+        Status::TimedRequestMismatch => ImStatusErrorCode::TimedRequestMisMatch,
+        Status::FailsafeRequired => ImStatusErrorCode::FailSafeRequired,
+        Status::InvalidInState => ImStatusErrorCode::InvalidInState,
+        Status::NoCommandResponse => ImStatusErrorCode::NoCommandResponse,
+        Status::DynamicConstraintError => ImStatusErrorCode::DynamicConstraintError,
+        Status::AlreadyExists => ImStatusErrorCode::AlreadyExists,
+        Status::InvalidTransportType => ImStatusErrorCode::InvalidTransportType,
+        _ => ImStatusErrorCode::Failure,
     };
-    code.into()
+    status_error(status)
 }
 
 /// The room, in bytes, that stays free in the report buffer behind every attribute this handler
@@ -154,19 +170,19 @@ struct WithTailRoom<R>(R);
 impl<R: Reply> WithTailRoom<R> {
     /// Checks that the end of the attribute report and the room behind it fit, by writing
     /// that many bytes and taking them back.
-    fn check_room(&mut self) -> Result<(), Error> {
+    fn check_room(&mut self) -> Result<(), TlvError> {
         let mut tw = self.0.writer();
         let tail = tw.get_tail();
         let fits = (0..REPORT_END_LEN + REPORT_TAIL_ROOM).try_for_each(|_| tw.write(0));
         tw.rewind_to(tail);
-        fits.map_err(|_| ErrorCode::NoSpace.into())
+        fits.map_err(|_| TlvErrorCode::NoSpace.into())
     }
 }
 
 impl<R: Reply> Reply for WithTailRoom<R> {
     const TAG: TagType = R::TAG;
 
-    fn set<T: ToTLV>(mut self, value: T) -> Result<(), Error> {
+    fn set<T: ToTLV>(mut self, value: T) -> Result<(), TlvError> {
         value.to_tlv(&Self::TAG, self.0.writer())?;
         self.complete()
     }
@@ -179,7 +195,7 @@ impl<R: Reply> Reply for WithTailRoom<R> {
         self.0.writer()
     }
 
-    fn complete(mut self) -> Result<(), Error> {
+    fn complete(mut self) -> Result<(), TlvError> {
         self.check_room()?;
         self.0.complete()
     }
@@ -191,9 +207,9 @@ fn reply_with_value(
     attr: &AttrDetails,
     value: &Value,
     mut writer: impl Reply,
-) -> Result<(), Error> {
+) -> Result<(), DmError> {
     match attr.list_index.clone().map(|index| index.into_option()) {
-        None => writer.set(ValueTlv(value)),
+        None => Ok(writer.set(ValueTlv(value))?),
         Some(None) => {
             let tag = writer.tag().clone();
             {
@@ -201,20 +217,20 @@ fn reply_with_value(
                 tw.start_array(&tag)?;
                 tw.end_container()?;
             }
-            writer.complete()
+            Ok(writer.complete()?)
         }
         Some(Some(index)) => match value {
             Value::List(items) => match items.get(usize::from(index)) {
-                Some(item) => writer.set(ValueTlv(item)),
-                None => Err(ErrorCode::ConstraintError.into()),
+                Some(item) => Ok(writer.set(ValueTlv(item))?),
+                None => Err(status_error(ImStatusErrorCode::ConstraintError)),
             },
-            _ => Err(ErrorCode::InvalidAction.into()),
+            _ => Err(status_error(ImStatusErrorCode::InvalidAction)),
         },
     }
 }
 
 impl AsyncHandler for DynamicHandler {
-    async fn read(&self, ctx: impl ReadContext, reply: impl ReadReply) -> Result<(), Error> {
+    async fn read(&self, ctx: impl ReadContext, reply: impl ReadReply) -> Result<(), DmError> {
         let attr = ctx.attr();
         // rs-matter's own trace of a read names the endpoint only for the ones it knows at
         // compile time; this line is what tells which bridged endpoint a controller asked.
@@ -244,7 +260,7 @@ impl AsyncHandler for DynamicHandler {
         }
     }
 
-    async fn write(&self, ctx: impl WriteContext) -> Result<(), Error> {
+    async fn write(&self, ctx: impl WriteContext) -> Result<(), DmError> {
         let attr = ctx.attr();
         let (endpoint, cluster, attribute) = (attr.endpoint_id, attr.cluster_id, attr.attr_id);
         {
@@ -252,14 +268,14 @@ impl AsyncHandler for DynamicHandler {
             let dataver = table.dataver(endpoint, cluster)?;
             attr.check_dataver(dataver)?;
             if attr.is_system() {
-                return Err(ErrorCode::InvalidAction.into());
+                return Err(status_error(ImStatusErrorCode::InvalidAction));
             }
             table.check_write(endpoint, cluster, attribute)?;
         }
         if attr.list_index.is_some() {
             // A write of single list elements (chunked list writes) is not supported; the
             // product receives whole values only.
-            return Err(ErrorCode::InvalidAction.into());
+            return Err(status_error(ImStatusErrorCode::InvalidAction));
         }
         let value = value_from_tlv(ctx.data())?;
         let correlation = self.shared.issue();
@@ -285,7 +301,11 @@ impl AsyncHandler for DynamicHandler {
         }
     }
 
-    async fn invoke(&self, ctx: impl InvokeContext, reply: impl InvokeReply) -> Result<(), Error> {
+    async fn invoke(
+        &self,
+        ctx: impl InvokeContext,
+        reply: impl InvokeReply,
+    ) -> Result<(), DmError> {
         let cmd = ctx.cmd();
         let (endpoint, cluster, command) = (cmd.endpoint_id, cmd.cluster_id, cmd.cmd_id);
         let response_id = self
@@ -315,7 +335,7 @@ impl AsyncHandler for DynamicHandler {
         }
         match (response.payload, response_id) {
             (Some(payload), Some(response_id)) => {
-                reply.with_command(response_id)?.set(ValueTlv(&payload))
+                Ok(reply.with_command(response_id)?.set(ValueTlv(&payload))?)
             }
             (Some(_), None) => {
                 log::warn!(
@@ -337,9 +357,8 @@ impl AsyncHandler for DynamicHandler {
 #[cfg(test)]
 mod tests {
     use matter_rs_engine::Status;
-    use rs_matter::dm::Reply;
-    use rs_matter::error::{Error, ErrorCode};
-    use rs_matter::tlv::{TLVTag, TLVWrite, TagType, ToTLV};
+    use rs_matter::dm::{DmErrorCode, ImStatusErrorCode, Reply};
+    use rs_matter::tlv::{TLVTag, TLVWrite, TagType, TlvError, TlvErrorCode, ToTLV};
     use rs_matter::utils::storage::WriteBuf;
 
     use super::{REPORT_END_LEN, REPORT_TAIL_ROOM, WithTailRoom, error_for_status};
@@ -351,7 +370,7 @@ mod tests {
     impl Reply for BufferReply<'_, '_> {
         const TAG: TagType = TLVTag::Context(2);
 
-        fn set<T: ToTLV>(mut self, value: T) -> Result<(), Error> {
+        fn set<T: ToTLV>(mut self, value: T) -> Result<(), TlvError> {
             value.to_tlv(&Self::TAG, self.writer())?;
             self.complete()
         }
@@ -364,7 +383,7 @@ mod tests {
             &mut *self.0
         }
 
-        fn complete(self) -> Result<(), Error> {
+        fn complete(self) -> Result<(), TlvError> {
             self.0.end_container()?;
             self.0.end_container()?;
             Ok(())
@@ -376,7 +395,7 @@ mod tests {
 
     /// Writes a `u8` through the guarded reply into a buffer of `size` bytes; returns the
     /// outcome and how many bytes the buffer holds afterwards.
-    fn set_into(size: usize) -> (Result<(), ErrorCode>, usize) {
+    fn set_into(size: usize) -> (Result<(), TlvErrorCode>, usize) {
         let mut buffer = vec![0_u8; size];
         let mut wb = WriteBuf::new(&mut buffer);
         let outcome = WithTailRoom(BufferReply(&mut wb))
@@ -399,10 +418,14 @@ mod tests {
         // the guard the reply would complete and leave the buffer too full to be closed.
         for size in VALUE_LEN + REPORT_END_LEN..needed {
             let (outcome, _) = set_into(size);
-            assert_eq!(outcome, Err(ErrorCode::NoSpace), "buffer of {size} bytes");
+            assert_eq!(
+                outcome,
+                Err(TlvErrorCode::NoSpace),
+                "buffer of {size} bytes"
+            );
         }
         // A value that does not fit at all stays the same error.
-        assert_eq!(set_into(1).0, Err(ErrorCode::NoSpace));
+        assert_eq!(set_into(1).0, Err(TlvErrorCode::NoSpace));
     }
 
     #[test]
@@ -420,31 +443,48 @@ mod tests {
                 }
                 reply.complete()
             })()
-            .map_err(|error: Error| error.code());
+            .map_err(|error: TlvError| error.code());
             (outcome, wb.get_tail())
         };
         // An empty array under a context tag: control, tag, end.
         let needed = 3 + REPORT_END_LEN + REPORT_TAIL_ROOM;
         assert_eq!(write(needed), (Ok(()), 3 + REPORT_END_LEN));
-        assert_eq!(write(needed - 1).0, Err(ErrorCode::NoSpace));
+        assert_eq!(write(needed - 1).0, Err(TlvErrorCode::NoSpace));
+    }
+
+    /// The status a handler error makes the Interaction Model answer with.
+    fn answered(status: Status) -> ImStatusErrorCode {
+        match error_for_status(status).code() {
+            DmErrorCode::Status(status) => status,
+            other => panic!("{status} became {other:?}, which is no status"),
+        }
     }
 
     #[test]
-    fn statuses_map_to_rs_matter_codes() {
+    fn statuses_reach_the_client_with_their_own_code() {
+        // Every status of the facade, found through its wire code.
+        let statuses: Vec<Status> = (0..=u8::MAX).filter_map(Status::from_code).collect();
+        assert_eq!(statuses.len(), 34);
+        for status in statuses {
+            let expected = match status {
+                // No failure, and the two statuses rs-matter does not know.
+                Status::Success | Status::PersistFailReject | Status::PersistFailAccept => {
+                    ImStatusErrorCode::Failure as u8
+                }
+                other => other.code(),
+            };
+            assert_eq!(answered(status) as u8, expected, "{status}");
+        }
         assert_eq!(
-            error_for_status(Status::ConstraintError).code(),
-            ErrorCode::ConstraintError
+            answered(Status::UnsupportedCommand),
+            ImStatusErrorCode::UnsupportedCommand
         );
+        // Two statuses that were a general failure while rs-matter carried a status to the
+        // client as one of its global error codes.
         assert_eq!(
-            error_for_status(Status::UnsupportedCommand).code(),
-            ErrorCode::CommandNotFound
+            answered(Status::UnsupportedWrite),
+            ImStatusErrorCode::UnsupportedWrite
         );
-        assert_eq!(error_for_status(Status::Busy).code(), ErrorCode::Busy);
-        // Statuses rs-matter has no code for become a general failure.
-        assert_eq!(
-            error_for_status(Status::UnsupportedWrite).code(),
-            ErrorCode::Failure
-        );
-        assert_eq!(error_for_status(Status::Timeout).code(), ErrorCode::Failure);
+        assert_eq!(answered(Status::Timeout), ImStatusErrorCode::Timeout);
     }
 }

@@ -210,7 +210,7 @@ fn run_node(
 
     let table = Rc::new(RefCell::new(Table::new(aggregator, endpoint_capacity)));
     let handler = DynamicHandler::new(Rc::clone(&table), Arc::clone(shared), response_timeout);
-    let rand = crypto.rand().map_err(|e| facade_error(&e))?;
+    let rand = crypto.rand().map_err(|e| facade_error(&e.into()))?;
     let data_model = (
         TableMetadata(Rc::clone(&table)),
         EthSysHandlerBuilder::new()
@@ -624,7 +624,7 @@ pub(crate) fn emit<E: EventEmitter>(
             cluster.raw(),
             event.raw(),
             EventPriority::Info,
-            |mut tw| write_event_fields(payload, &EVENT_DATA_TAG, &mut tw).map_err(Into::into),
+            |mut tw| write_event_fields(payload, &EVENT_DATA_TAG, &mut tw),
         )
         .map(|_| ())
         .map_err(|e| facade_error(&e))
@@ -674,8 +674,8 @@ mod tests {
     use rs_matter::dm::endpoints::{EthSysHandlerBuilder, ROOT_ENDPOINT_ID};
     use rs_matter::dm::networks::SysNetifs;
     use rs_matter::dm::{
-        AsyncHandler, AttrChangeNotifier, HandlerContext, InvokeContext, InvokeReply, LifecycleOp,
-        MatchContext, ReadContext, ReadReply, WriteContext,
+        AsyncHandler, AttrChangeNotifier, DmError, HandlerContext, InvokeContext, InvokeReply,
+        LifecycleOp, MatchContext, ReadContext, ReadReply, WriteContext,
     };
     use rs_matter::im::{InteractionModel, InteractionModelState};
     use rs_matter::transport::MatterBuffers;
@@ -809,14 +809,11 @@ mod tests {
             &self,
             ctx: impl ReadContext,
             reply: impl ReadReply,
-        ) -> impl Future<Output = Result<(), rs_matter::error::Error>> {
+        ) -> impl Future<Output = Result<(), DmError>> {
             self.inner.read(ctx, reply)
         }
 
-        fn write(
-            &self,
-            ctx: impl WriteContext,
-        ) -> impl Future<Output = Result<(), rs_matter::error::Error>> {
+        fn write(&self, ctx: impl WriteContext) -> impl Future<Output = Result<(), DmError>> {
             self.inner.write(ctx)
         }
 
@@ -824,7 +821,7 @@ mod tests {
             &self,
             ctx: impl InvokeContext,
             reply: impl InvokeReply,
-        ) -> impl Future<Output = Result<(), rs_matter::error::Error>> {
+        ) -> impl Future<Output = Result<(), DmError>> {
             self.inner.invoke(ctx, reply)
         }
 

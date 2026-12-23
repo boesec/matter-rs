@@ -32,9 +32,9 @@ use rs_matter::dm::clusters::desc::{CLUSTER_TAG_LIST, ClusterHandler as _, DescH
 use rs_matter::dm::devices::DEV_TYPE_AGGREGATOR;
 use rs_matter::dm::{
     ACCEPTED_COMMAND_LIST, ATTRIBUTE_LIST, Access, Attribute, CLUSTER_REVISION, Cluster, Command,
-    Dataver, DeviceType, Endpoint, Event, FEATURE_MAP, GENERATED_COMMAND_LIST, Quality,
+    Dataver, DeviceType, DmError, DmErrorCode, Endpoint, Event, FEATURE_MAP,
+    GENERATED_COMMAND_LIST, ImStatusErrorCode, Quality,
 };
-use rs_matter::error::ErrorCode;
 
 use crate::sorted::SortedMap;
 
@@ -128,14 +128,14 @@ pub(crate) enum PathError {
     Command,
 }
 
-impl From<PathError> for rs_matter::error::Error {
+impl From<PathError> for DmError {
     fn from(error: PathError) -> Self {
-        match error {
-            PathError::Endpoint => ErrorCode::EndpointNotFound,
-            PathError::Cluster => ErrorCode::ClusterNotFound,
-            PathError::Attribute => ErrorCode::AttributeNotFound,
-            PathError::Command => ErrorCode::CommandNotFound,
-        }
+        DmErrorCode::Status(match error {
+            PathError::Endpoint => ImStatusErrorCode::UnsupportedEndpoint,
+            PathError::Cluster => ImStatusErrorCode::UnsupportedCluster,
+            PathError::Attribute => ImStatusErrorCode::UnsupportedAttribute,
+            PathError::Command => ImStatusErrorCode::UnsupportedCommand,
+        })
         .into()
     }
 }

@@ -12,8 +12,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use matter_rs_engine::{Storage, StorageError};
-use rs_matter::error::{Error, ErrorCode};
-use rs_matter::persist::KvBlobStore;
+use rs_matter::persist::{KvBlobStore, PersistError, PersistErrorCode};
 
 /// The prefix of every key rs-matter stores through the facade.
 pub(crate) const KEY_PREFIX: &str = "engine/rsmatter/";
@@ -125,14 +124,14 @@ impl FacadeKvStore {
     }
 }
 
-fn storage_failure(operation: &str, key: u16, error: &StorageError) -> Error {
+fn storage_failure(operation: &str, key: u16, error: &StorageError) -> PersistError {
     // The message names the key, never the value, as the storage contract promises.
     log::error!("storage {operation} of rs-matter key {key} failed: {error}");
-    ErrorCode::StdIoError.into()
+    PersistErrorCode::Io.into()
 }
 
 impl KvBlobStore for FacadeKvStore {
-    fn load<'a>(&mut self, key: u16, buf: &'a mut [u8]) -> Result<Option<&'a [u8]>, Error> {
+    fn load<'a>(&mut self, key: u16, buf: &'a mut [u8]) -> Result<Option<&'a [u8]>, PersistError> {
         match self.storage.load(&key_name(key)) {
             Ok(None) => Ok(None),
             Ok(Some(value)) => {
@@ -142,7 +141,7 @@ impl KvBlobStore for FacadeKvStore {
                         "rs-matter key {key} holds {len} bytes, more than the {} byte scratch buffer",
                         buf.len()
                     );
-                    return Err(ErrorCode::BufferTooSmall.into());
+                    return Err(PersistErrorCode::BufferTooSmall.into());
                 }
                 buf[..len].copy_from_slice(&value);
                 Ok(Some(&buf[..len]))
@@ -151,14 +150,14 @@ impl KvBlobStore for FacadeKvStore {
         }
     }
 
-    fn store(&mut self, key: u16, data: &[u8], _buf: &mut [u8]) -> Result<(), Error> {
+    fn store(&mut self, key: u16, data: &[u8], _buf: &mut [u8]) -> Result<(), PersistError> {
         self.storage
             .store(&key_name(key), data)
             .and_then(|()| self.index.record_store(key))
             .map_err(|error| storage_failure("store", key, &error))
     }
 
-    fn remove(&mut self, key: u16, _buf: &mut [u8]) -> Result<(), Error> {
+    fn remove(&mut self, key: u16, _buf: &mut [u8]) -> Result<(), PersistError> {
         self.storage
             .remove(&key_name(key))
             .and_then(|()| self.index.record_remove(key))

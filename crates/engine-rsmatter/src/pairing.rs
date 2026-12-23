@@ -72,7 +72,9 @@ pub fn pairing_info_for(identity: &NodeIdentity) -> Result<PairingInfo, Error> {
         no_optional_data,
     );
     let mut buffer = [0_u8; 512];
-    let (qr_text, _) = payload.as_str(&mut buffer)?;
+    let (qr_text, _) = payload
+        .as_str(&mut buffer)
+        .map_err(rs_matter::error::Error::from)?;
     Ok(PairingInfo {
         qr_text: Secret::new(qr_text.to_owned()),
         manual_code: Secret::new(manual_code.as_str().to_owned()),
