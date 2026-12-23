@@ -6,6 +6,10 @@ ready pattern (:class:`DutSpec`). Two are built in: the matter.js on/off light f
 ``containers/matterjs/`` (the default, ``INTEROP_DUT_COMMAND`` swaps it for any other program)
 and the engine example ``onoff_node`` of this repository, a native binary named by
 ``INTEROP_ENGINE_DUT`` that runs on its own port and discriminator next to the first.
+
+The engine's controller is the third party under test: the probe ``controller_probe``, a native
+binary named by ``INTEROP_CONTROLLER_PROBE``, commissions devices that are started for it alone
+(:meth:`HarnessConfig.controlled_matterjs`, :meth:`HarnessConfig.controlled_all_clusters`).
 """
 
 from __future__ import annotations
@@ -16,6 +20,8 @@ import tomllib
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+
+from harness.docker import DBUS_CLIENT_SECURITY_OPTS, run_command
 
 INTEROP_ROOT = Path(__file__).resolve().parent.parent
 IMAGES_FILE = INTEROP_ROOT / "containers" / "images.toml"
@@ -34,6 +40,24 @@ DEFAULT_ENGINE_PORT = 5541
 DEFAULT_ENGINE_DISCRIMINATOR = 3841
 ENGINE_READY_PATTERN = r"onoff_node: ready"
 ENGINE_ENDPOINT = 2
+# The controller probe is a node of its own (a bridge without devices) with the controller on
+# it. The devices it commissions are started for it alone. Their discriminators differ from
+# each other and from every other device of the run in the upper four bits, which is all a
+# manual pairing code carries: a commissioning by manual code then finds exactly one device.
+DEFAULT_CONTROLLER_PORT = 5560
+DEFAULT_CONTROLLER_DISCRIMINATOR = 3860
+CONTROLLER_READY_PATTERN = r"controller_probe: ready fabric=(?P<fabric>\S+)"
+CONTROLLED_MATTERJS_PORT = 5550
+CONTROLLED_MATTERJS_DISCRIMINATOR = 0x555
+CONTROLLED_MATTERJS_PRODUCT_ID = 0x8002
+CONTROLLED_ALL_CLUSTERS_PORT = 5551
+CONTROLLED_ALL_CLUSTERS_DISCRIMINATOR = 0xAAA
+ALL_CLUSTERS_APP = "/root/chip-all-clusters-app"
+# What the all-clusters-app of the certification image says about itself (its example
+# configuration); the QR text carries both ids.
+ALL_CLUSTERS_VENDOR_ID = 0xFFF1
+ALL_CLUSTERS_PRODUCT_ID = 0x8001
+ALL_CLUSTERS_READY_PATTERN = r"Server Listening\.\.\."
 
 
 def _int(value: str | None, default: int | None) -> int | None:
@@ -90,6 +114,20 @@ class DutSpec:
     container_name: str | None = None
     # True when the device takes commands on its standard input (the engine DUT does).
     stdin: bool = False
+    # Named volumes that hold the device's state; removing them makes the next start a
+    # factory-new device.
+    volumes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ControlledDevice:
+    """A device the controller under test commissions: how to start it and how to pair it."""
+
+    spec: DutSpec
+    passcode: int
+    discriminator: int
+    vendor_id: int
+    product_id: int
 
 
 @dataclass(frozen=True)
@@ -113,6 +151,10 @@ class HarnessConfig:
     engine_interface: str | None
     engine_port: int
     engine_discriminator: int
+    engine_controller: bool
+    controller_probe_binary: Path | None
+    controller_port: int
+    controller_discriminator: int
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> HarnessConfig:
@@ -140,6 +182,14 @@ class HarnessConfig:
             engine_interface=env.get("INTEROP_ENGINE_INTERFACE") or None,
             engine_port=_int(env.get("INTEROP_ENGINE_DUT_PORT"), DEFAULT_ENGINE_PORT),
             engine_discriminator=_int(env.get("INTEROP_ENGINE_DISCRIMINATOR"), DEFAULT_ENGINE_DISCRIMINATOR),
+            engine_controller=env.get("INTEROP_ENGINE_CONTROLLER", "") not in ("", "0", "false"),
+            controller_probe_binary=(
+                Path(env["INTEROP_CONTROLLER_PROBE"]).resolve() if env.get("INTEROP_CONTROLLER_PROBE") else None
+            ),
+            controller_port=_int(env.get("INTEROP_CONTROLLER_PORT"), DEFAULT_CONTROLLER_PORT),
+            controller_discriminator=_int(
+                env.get("INTEROP_CONTROLLER_DISCRIMINATOR"), DEFAULT_CONTROLLER_DISCRIMINATOR
+            ),
         )
 
     def container_name(self, component: str) -> str:
@@ -148,9 +198,10 @@ class HarnessConfig:
     def volume_name(self, component: str) -> str:
         return f"interop-{self.run_id}-{component}"
 
-    def matterjs_dut(self) -> DutSpec:
-        """The default device under test: the matter.js on/off light in its container."""
-        name = self.container_name("dut")
+    def _matterjs_device(self, component: str, name: str, *, port: int, discriminator: int, product_id: int) -> DutSpec:
+        """The matter.js on/off light in its container, with its state in a named volume."""
+        container = self.container_name(component)
+        volume = self.volume_name(component)
         command = (
             "docker",
             "run",
@@ -158,34 +209,141 @@ class HarnessConfig:
             "--network",
             "host",
             "--name",
-            name,
+            container,
             "-v",
-            f"{self.volume_name('dut')}:/state",
+            f"{volume}:/state",
             self.matterjs_image,
             "node",
             "device.mjs",
             f"--passcode={self.passcode}",
-            f"--discriminator={self.discriminator}",
-            f"--port={self.dut_port}",
+            f"--discriminator={discriminator}",
+            f"--port={port}",
             f"--vendorid={self.vendor_id}",
-            f"--productid={self.product_id}",
+            f"--productid={product_id}",
             "--storage-path=/state",
             "--log-format=plain",
         )
         return DutSpec(
-            name="matterjs-onoff-light",
+            name=name,
             command=command,
             ready_pattern=r"interop-dut: node is online",
             ready_timeout=self.ready_timeout,
             endpoint=1,
-            container_name=name,
+            container_name=container,
+            volumes=(volume,),
+        )
+
+    def matterjs_dut(self) -> DutSpec:
+        """The default device under test: the matter.js on/off light in its container."""
+        return self._matterjs_device(
+            "dut",
+            "matterjs-onoff-light",
+            port=self.dut_port,
+            discriminator=self.discriminator,
+            product_id=self.product_id,
+        )
+
+    def controlled_matterjs(self) -> ControlledDevice:
+        """A second matter.js light, for the controller under test alone."""
+        spec = self._matterjs_device(
+            "controlled-matterjs",
+            "controlled-matterjs-light",
+            port=CONTROLLED_MATTERJS_PORT,
+            discriminator=CONTROLLED_MATTERJS_DISCRIMINATOR,
+            product_id=CONTROLLED_MATTERJS_PRODUCT_ID,
+        )
+        return ControlledDevice(
+            spec=spec,
+            passcode=self.passcode,
+            discriminator=CONTROLLED_MATTERJS_DISCRIMINATOR,
+            vendor_id=self.vendor_id,
+            product_id=CONTROLLED_MATTERJS_PRODUCT_ID,
+        )
+
+    def controlled_all_clusters(self) -> ControlledDevice:
+        """The ``chip-all-clusters-app`` of the certification image, for the controller under test.
+
+        It runs on the host network like every counterpart. The D-Bus socket is mounted as for
+        the other programs of that image, for a build that announces itself through the host's
+        Avahi daemon; a build with its own mDNS responder does not use it. Its state lives in a
+        named volume; its on/off light is endpoint 1.
+        """
+        container = self.container_name("controlled-all-clusters")
+        volume = self.volume_name("controlled-all-clusters")
+        command = run_command(
+            self.chip_image,
+            (
+                ALL_CLUSTERS_APP,
+                "--discriminator",
+                str(CONTROLLED_ALL_CLUSTERS_DISCRIMINATOR),
+                "--passcode",
+                str(self.passcode),
+                "--secured-device-port",
+                str(CONTROLLED_ALL_CLUSTERS_PORT),
+                "--KVS",
+                "/state/kvs",
+            ),
+            name=container,
+            mounts=(
+                (self.dbus_socket, self.dbus_socket, False),
+                (volume, "/state", False),
+            ),
+            security_opts=DBUS_CLIENT_SECURITY_OPTS,
+        )
+        spec = DutSpec(
+            name="controlled-all-clusters-app",
+            command=command,
+            ready_pattern=ALL_CLUSTERS_READY_PATTERN,
+            ready_timeout=self.ready_timeout,
+            endpoint=1,
+            container_name=container,
+            volumes=(volume,),
+        )
+        return ControlledDevice(
+            spec=spec,
+            passcode=self.passcode,
+            discriminator=CONTROLLED_ALL_CLUSTERS_DISCRIMINATOR,
+            vendor_id=ALL_CLUSTERS_VENDOR_ID,
+            product_id=ALL_CLUSTERS_PRODUCT_ID,
+        )
+
+    def controller_probe(self, state_dir: Path) -> DutSpec:
+        """The engine's controller probe as a native process on ``state_dir``.
+
+        ``INTEROP_CONTROLLER_PROBE`` names the built binary; without it there is no controller
+        under test.
+        """
+        if self.controller_probe_binary is None:
+            raise ValueError("INTEROP_CONTROLLER_PROBE names the built controller_probe binary; it is not set")
+        command: list[str] = [
+            str(self.controller_probe_binary),
+            "--state-dir",
+            str(state_dir),
+            "--port",
+            str(self.controller_port),
+            "--discriminator",
+            str(self.controller_discriminator),
+            "--passcode",
+            str(self.passcode),
+        ]
+        if self.engine_interface:
+            command += ["--interface", self.engine_interface]
+        return DutSpec(
+            name="controller-probe",
+            command=tuple(command),
+            ready_pattern=CONTROLLER_READY_PATTERN,
+            ready_timeout=self.ready_timeout,
+            endpoint=0,
+            stdin=True,
         )
 
     def engine_dut(self, state_dir: Path) -> DutSpec:
         """The engine example ``onoff_node`` as a native process on ``state_dir``.
 
         It keeps its initial light at endpoint 2 and takes the line protocol on standard input.
-        ``INTEROP_ENGINE_DUT`` names the built binary; without it there is no engine DUT.
+        ``INTEROP_ENGINE_DUT`` names the built binary; without it there is no engine DUT. With
+        ``INTEROP_ENGINE_CONTROLLER`` the node also starts the engine's controller (the binary
+        must be built with the feature ``controller``).
         """
         if self.engine_dut_binary is None:
             raise ValueError("INTEROP_ENGINE_DUT names the built onoff_node binary; it is not set")
@@ -202,6 +360,10 @@ class HarnessConfig:
         ]
         if self.engine_interface:
             command += ["--interface", self.engine_interface]
+        if self.engine_controller:
+            # The node then carries the fabric of its own controller while it is tested as a
+            # bridge; nothing a commissioner sees of the bridge may change through it.
+            command.append("--controller")
         return DutSpec(
             name="engine-onoff-node",
             command=tuple(command),

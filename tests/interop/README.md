@@ -19,6 +19,12 @@ its own chip-tool fabric:
   scenarios can add and remove endpoints while chip-tool watches; see
   [The engine example as device under test](#the-engine-example-as-device-under-test).
 
+The engine's **controller** is under test as well, in the other direction: the probe
+`controller_probe` of this repository, built on the runner from
+`crates/engine-rsmatter/examples/controller_probe.rs`, commissions a matter.js light and the
+`chip-all-clusters-app` of the certification image, which are started for it alone; see
+[The engine's controller under test](#the-engines-controller-under-test).
+
 Any other program takes the matter.js light's place by changing one fixture parameter (see
 [Swapping the DUT](#swapping-the-device-under-test)); the scenarios do not change.
 
@@ -32,8 +38,8 @@ uploads `logs/` as an artefact.
 | Path | Purpose |
 |---|---|
 | `conftest.py` | Fixtures: configuration, redactor, harness log, both DUTs, their chip-tools, the commissioned DUTs |
-| `harness/` | The harness: process control with log collection (`process.py`), redaction (`redact.py`), chip-tool with its interactive session (`chiptool.py`), the lookup of bridged devices by id (`devices.py`), the engine DUT driver (`enginedut.py`), the plan and the DUT of the scale scenario (`scale.py`), the service DUT (`servicedut.py`), the Mosquitto broker (plain, or with TLS and a password on a CA generated at test time) and the service with an MQTT adapter (`mqtt.py`), the shell (`shell.py`), the Python framework runner (`pythontc.py`), pins and configuration (`config.py`), manual pairing code (`pairing.py`) |
-| `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_scale.py` the scenarios with several hundred bridged devices, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios |
+| `harness/` | The harness: process control with log collection (`process.py`), redaction (`redact.py`), chip-tool with its interactive session (`chiptool.py`), the lookup of bridged devices by id (`devices.py`), the engine DUT driver (`enginedut.py`), the controller probe driver (`controllerprobe.py`), the plan and the DUT of the scale scenario (`scale.py`), the service DUT (`servicedut.py`), the Mosquitto broker (plain, or with TLS and a password on a CA generated at test time) and the service with an MQTT adapter (`mqtt.py`), the shell (`shell.py`), the Python framework runner (`pythontc.py`), pins and configuration (`config.py`), manual pairing code and QR text (`pairing.py`) |
+| `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_scale.py` the scenarios with several hundred bridged devices, `test_controller.py` the scenarios of the engine's controller, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios |
 | `selftest/test_*.py` | Tests of the harness itself; run without Docker |
 | `containers/images.toml` | Every image with tag and digest; the harness pulls by digest |
 | `containers/matterjs/` | `Dockerfile`, `package.json`, `package-lock.json` and `device.mjs` of the matter.js image |
@@ -129,6 +135,50 @@ findings from the first runs shape how the conformance scenario is arranged:
   happens on the matter.js device after `TC_CGEN_2_1`). The conformance scenario runs last on
   the engine DUT for that reason; a scenario that needs chip-tool's fabric on this node after a
   framework run would fail at session setup.
+
+With `INTEROP_ENGINE_CONTROLLER=1` (set by the workflow) the example is started with
+`--controller`: the node then also runs the engine's controller and carries the controller's
+own fabric from the start. Every scenario of this section must pass unchanged on such a node:
+it is commissionable although its fabric table is not empty, and what the example prints about
+its commissioning (`commissioned`, the window) does not count the controller's fabric. The
+binary must be built with the feature `controller` for this.
+
+### The engine's controller under test
+
+`scenarios/test_controller.py` turns the roles around: the party under test is the engine's
+controller, the counterparts are devices. The controller runs in the probe `controller_probe`,
+started natively from the binary `INTEROP_CONTROLLER_PROBE` names on a temporary state
+directory. The probe is a node of the engine (a bridge without devices, port
+`INTEROP_CONTROLLER_PORT`, 5560) with the controller on a fabric of its own, and takes a line
+protocol on standard input (documented in full in the probe's source): every command carries a
+tag and is answered `<tag> ok [<result>]` or `<tag> err <kind> <reason>`, the controller's
+events are printed as `event ...` lines. Commands run at the same time, which is how a
+scenario cancels a commissioning in progress. `harness/controllerprobe.py` drives it.
+
+Two devices are started for the controller alone, each factory-new, with their logs in
+`logs/controller/`:
+
+| Device | Where it runs | Port, discriminator | Light |
+|---|---|---|---|
+| matter.js on/off light (`device.mjs`) | the matter.js image | 5550, `0x555` | endpoint 1 |
+| `chip-all-clusters-app` | the certification image | 5551, `0xAAA` | endpoint 1 |
+
+Their discriminators differ from each other and from every other device of the run in the
+upper four bits, which is all a manual pairing code carries, so a commissioning by manual code
+finds exactly one device. The harness computes the manual pairing code and the QR text of both
+devices itself (`harness/pairing.py`) and treats them as secrets.
+
+Both devices carry test attestation certificates. The engine cannot verify attestation
+certificates yet: it reports the finding `unknown-root` for every device, and only a policy
+that accepts this finding (`accept` in the probe's `commission` command) lets a device in.
+
+The scenarios run once per device, in file order:
+
+| Test | What it proves |
+|---|---|
+| `test_strict_policy_refuses_then_manual_code_commissions` | with the default policy (`strict`) the commissioning is refused as `attestation-rejected` and the refusal names `unknown-root`; right after, without a wait, the same device is commissioned by its **manual pairing code**, the probe reports the device's vendor and product id, `Toggle` is answered with success and the read-back `OnOff` flipped |
+| `test_restarted_controller_reaches_the_device_over_case` | the probe is stopped and started on the same state directory: it reports the same compressed fabric id, reads the `OnOff` value the device had, toggles it and reads the change, and no commissioning step was reported since the restart (the session is CASE on the stored fabric) |
+| `test_cancelled_commissioning_then_qr_text_commissions` | the device is made factory-new (stopped, state volume removed, started); a commissioning by **QR text** is cancelled when the controller reports the step `ArmingFailSafe` and ends as `cancelled`; right after, without a wait, the device is commissioned by the same QR text, toggled and read back |
 
 ### A node with several hundred bridged devices
 
@@ -237,7 +287,10 @@ and 3845) with their logs in `logs/dut-mqtt-tls/` and `logs/dut-mqtt-tls-wrong-c
 | `test_mqtt_tls_sections_are_complete` | the TLS adapter table names `mqtts://localhost`, an absolute `tls_ca` and the login (no Docker needed) |
 
 `selftest/` covers the harness without Docker: the manual pairing code against the well-known
-development vector (`20202021`/`3840` gives `34970112332`), redaction and secret capture, process
+development vector (`20202021`/`3840` gives `34970112332`), the QR text against the one every
+SDK example prints (`MT:-24J042C00KA0648G00`), the controller probe driver against a scripted
+stand-in (tags, refusals, a commissioning cancelled by a second command, restart, the pairing
+code in neither log nor message), redaction and secret capture, process
 control with timeouts, configuration and DUT swapping, parsing of the framework summary, the plan
 of the scale scenario and the scanner for chip-tool's reports, the TLS
 material of the MQTT TLS broker (the broker certificate checks against its CA only; needs
@@ -290,8 +343,10 @@ scenarios to pass, each found by a red run before it:
 **The engine example on the runner:** the job installs the pinned toolchain from
 `rust-toolchain.toml` (rustup is on the image), restores the cargo registry, git and
 `target/release` caches keyed on `Cargo.lock` and the toolchain (the sources as a secondary key),
-builds `onoff_node` with `cargo build --release` and hands its path (`INTEROP_ENGINE_DUT`) and
-the default-route interface (`INTEROP_ENGINE_INTERFACE`) to the harness. The example runs
+builds `onoff_node` and `controller_probe` with `cargo build --release --features controller`
+and hands their paths (`INTEROP_ENGINE_DUT`, `INTEROP_CONTROLLER_PROBE`) and the default-route
+interface (`INTEROP_ENGINE_INTERFACE`) to the harness; `INTEROP_ENGINE_CONTROLLER=1` makes the
+engine example start the controller too. The example runs
 natively with host networking next to Avahi; its built-in mDNS responder shares port 5353 through
 address reuse, like the matter.js device.
 
@@ -347,6 +402,15 @@ INTEROP_ENGINE_DUT=../../target/release/examples/onoff_node INTEROP_ENGINE_INTER
 INTEROP_REQUIRE_DOCKER=1 python -m pytest -v
 ```
 
+The controller scenarios need the probe and, per device, only that device's image, so the
+matter.js half runs without the certification image:
+
+```sh
+cargo build --release -p matter-rs-engine-rsmatter --features controller --example controller_probe
+INTEROP_CONTROLLER_PROBE=../../target/release/examples/controller_probe INTEROP_ENGINE_INTERFACE=eth0 \
+python -m pytest -v scenarios/test_controller.py -k matterjs
+```
+
 Without Docker (or without the images) the Docker scenarios are skipped; `INTEROP_REQUIRE_DOCKER=1`
 turns that into a failure, which is what the workflow sets.
 
@@ -375,6 +439,9 @@ All settings are environment variables with defaults (`harness/config.py`):
 | `INTEROP_ENGINE_INTERFACE` | unset | Network interface the engine example announces on (`--interface`); the engine chooses one when unset |
 | `INTEROP_ENGINE_DUT_PORT` | `5541` | UDP port of the engine example |
 | `INTEROP_ENGINE_DISCRIMINATOR` | `3841` | Long discriminator of the engine example |
+| `INTEROP_ENGINE_CONTROLLER` | unset | `1`: the engine example is started with `--controller` (needs a build with the feature `controller`) |
+| `INTEROP_CONTROLLER_PROBE` | unset | Path of the built `controller_probe` example; without it the controller scenarios skip (fail with `INTEROP_REQUIRE_DOCKER=1`) |
+| `INTEROP_CONTROLLER_PORT`, `INTEROP_CONTROLLER_DISCRIMINATOR` | `5560`, `3860` | UDP port and long discriminator of the probe's own node |
 | `INTEROP_SERVICE_DUT` | unset | Path of the built `matter-rs` binary; without it the service scenarios build it with `cargo build --release -p matter-rs` |
 | `INTEROP_SERVICE_DUT_PORT`, `INTEROP_SERVICE_DISCRIMINATOR` | `5542`, `3842` | UDP port and long discriminator of the service DUT |
 | `INTEROP_MQTT_PORT` | `1884` | Port of the Mosquitto broker of the MQTT scenarios |
@@ -406,11 +473,14 @@ goes into `pics/` and is referenced from the Python scenario.
 Every process the harness starts writes to a file under `logs/` (`dut/` for both devices,
 `chip-tool/`, `matterjs-shell/`, `python-tc/`, `broken-dut/`, and for the engine device
 `engine-chip-tool/` with the interactive sessions and `engine-python-tc/`, for the scale node
-`scale-chip-tool/` and `scale-matterjs-shell/`), the harness itself
+`scale-chip-tool/` and `scale-matterjs-shell/`, for the controller probe and its devices
+`controller/`), the harness itself
 to `logs/harness.log`, and the workflow adds `logs/pytest.log`. All of it passes through one
 redactor:
 
-- the configured passcode and the manual pairing code derived from it are masked as `<redacted>`;
+- the configured passcode and the manual pairing codes derived from it are masked as
+  `<redacted>`, and so are the QR texts of the devices the controller commissions; the harness
+  logs a command to the controller probe only after that masking;
 - onboarding payloads (`MT:...`) and any 11- or 21-digit number (the shape of a manual pairing
   code) are masked without configuration;
 - a pairing code that a tool creates at run time (chip-tool's enhanced commissioning window) is

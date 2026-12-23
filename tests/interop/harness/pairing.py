@@ -1,7 +1,8 @@
 """Matter onboarding payload helpers.
 
-Only the manual pairing code is needed here: the harness computes it from the configured passcode
-and discriminator so that it can treat the code as a secret before any tool prints it.
+The harness computes the manual pairing code and the QR text from the configured passcode and
+discriminator: it treats both as secrets before any tool prints them, and it hands them to the
+controller under test, which takes a device by either.
 """
 
 from __future__ import annotations
@@ -57,3 +58,59 @@ def manual_pairing_code(passcode: int, discriminator: int) -> str:
     digits_7_10 = passcode >> 14
     body = f"{digit1:01d}{digits_2_6:05d}{digits_7_10:04d}"
     return body + verhoeff_check_digit(body)
+
+
+# The alphabet of the QR text, 38 characters (Matter core specification, onboarding payload).
+_BASE38 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-."
+# How many characters a group of one, two or three bytes becomes.
+_BASE38_CHARS = {1: 2, 2: 4, 3: 5}
+# Bit 2 of the discovery capabilities: the device is found on the IP network.
+ON_NETWORK = 0x04
+QR_PREFIX = "MT:"
+
+
+def qr_text(
+    passcode: int,
+    discriminator: int,
+    vendor_id: int,
+    product_id: int,
+    *,
+    discovery_capabilities: int = ON_NETWORK,
+    commissioning_flow: int = 0,
+) -> str:
+    """Return the QR text (``MT:...``) of a device without optional data.
+
+    Layout (Matter core specification, QR code): 88 bits, least significant first: 3 bits
+    version (0), 16 bits vendor id, 16 bits product id, 2 bits commissioning flow, 8 bits
+    discovery capabilities, 12 bits discriminator, 27 bits passcode, 4 bits padding. The eleven
+    bytes are written in groups of three, each group as base-38 digits, least significant first.
+    """
+    if not 0 <= discriminator <= 0xFFF:
+        raise ValueError(f"discriminator out of range: {discriminator}")
+    if not 0 < passcode < 2**27:
+        raise ValueError(f"passcode out of range: {passcode}")
+    if not (0 <= vendor_id <= 0xFFFF and 0 <= product_id <= 0xFFFF):
+        raise ValueError("vendor or product id out of range")
+    if not (0 <= commissioning_flow <= 3 and 0 <= discovery_capabilities <= 0xFF):
+        raise ValueError("commissioning flow or discovery capabilities out of range")
+    bits = 0
+    offset = 3  # the version, zero
+    for value, width in (
+        (vendor_id, 16),
+        (product_id, 16),
+        (commissioning_flow, 2),
+        (discovery_capabilities, 8),
+        (discriminator, 12),
+        (passcode, 27),
+    ):
+        bits |= value << offset
+        offset += width
+    data = bits.to_bytes(11, "little")
+    text = []
+    for start in range(0, len(data), 3):
+        group = data[start : start + 3]
+        number = int.from_bytes(group, "little")
+        for _ in range(_BASE38_CHARS[len(group)]):
+            number, digit = divmod(number, 38)
+            text.append(_BASE38[digit])
+    return QR_PREFIX + "".join(text)

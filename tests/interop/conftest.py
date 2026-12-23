@@ -9,6 +9,10 @@ Two devices under test exist side by side: the matter.js light (``dut``, ``chipt
 ``engine_chiptool``, ``engine_commissioned_dut``), each on its own port and discriminator and
 each with its own chip-tool fabric. The engine fixtures skip when ``INTEROP_ENGINE_DUT`` does not
 name the built example.
+
+The engine's controller is under test through its probe (``controller_probe``), which
+commissions devices of its own; those fixtures live with their scenarios in
+``scenarios/test_controller.py``.
 """
 
 from __future__ import annotations
@@ -29,7 +33,7 @@ from harness.chiptool import ChipTool
 from harness.config import DutSpec, HarnessConfig
 from harness.docker import docker_available, image_present, remove_volume
 from harness.enginedut import EngineDut
-from harness.pairing import manual_pairing_code
+from harness.pairing import manual_pairing_code, qr_text
 from harness.process import HarnessError, ManagedProcess
 from harness.redact import Redactor
 
@@ -120,13 +124,16 @@ def config() -> HarnessConfig:
 def redactor(config: HarnessConfig) -> Redactor:
     # The manual pairing codes of both devices derive from the same passcode but differ in
     # the discriminator; both are secrets.
-    return Redactor(
-        [
-            str(config.passcode),
-            manual_pairing_code(config.passcode, config.discriminator),
-            manual_pairing_code(config.passcode, config.engine_discriminator),
-        ]
-    )
+    secrets = [
+        str(config.passcode),
+        manual_pairing_code(config.passcode, config.discriminator),
+        manual_pairing_code(config.passcode, config.engine_discriminator),
+    ]
+    # The devices the controller under test commissions, by manual code and by QR text.
+    for device in (config.controlled_matterjs(), config.controlled_all_clusters()):
+        secrets.append(manual_pairing_code(device.passcode, device.discriminator))
+        secrets.append(qr_text(device.passcode, device.discriminator, device.vendor_id, device.product_id))
+    return Redactor(secrets)
 
 
 @pytest.fixture(scope="session")
