@@ -5,7 +5,9 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use matter_rs_adapter_api::{AdapterId, Health, NodeState};
-use matter_rs_config::{ConfigSource, Diagnostic, Loaded, SystemEnvironment, load_source};
+use matter_rs_config::{
+    ConfigSource, Diagnostic, Environment, Loaded, Platform, SystemEnvironment, load_source,
+};
 use matter_rs_engine::{BoxFuture, Secret};
 
 /// The state of the service: its version, the node and the adapters.
@@ -164,6 +166,31 @@ impl fmt::Display for Unavailable {
     }
 }
 
+/// The real system, except that the devices file reads as the text a client sent.
+struct WithDevices<'a>(&'a str);
+
+impl Environment for WithDevices<'_> {
+    fn var(&self, name: &str) -> Option<String> {
+        SystemEnvironment.var(name)
+    }
+
+    fn read_file(&self, path: &Path) -> std::io::Result<String> {
+        SystemEnvironment.read_file(path)
+    }
+
+    fn read_devices_file(&self, _path: &Path) -> std::io::Result<String> {
+        Ok(self.0.to_owned())
+    }
+
+    fn platform(&self) -> Platform {
+        SystemEnvironment.platform()
+    }
+
+    fn is_privileged(&self) -> bool {
+        SystemEnvironment.is_privileged()
+    }
+}
+
 /// What the management API serves. The service implements it over its supervisor and its
 /// configuration file; tests implement it with fixed data.
 ///
@@ -207,6 +234,22 @@ pub trait ManagementSource: Send + Sync + 'static {
     /// The errors of [`matter_rs_config::load_source`].
     fn load_config(&self, source: &ConfigSource<'_>) -> Result<Loaded, matter_rs_config::Error> {
         load_source(source, &SystemEnvironment)
+    }
+
+    /// Loads a configuration from its text like [`load_config`](Self::load_config), with
+    /// `devices` as the content of the devices file it names instead of what is on disk: how a
+    /// devices file is checked before it is written. The default uses the real environment
+    /// for everything else.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`matter_rs_config::load_source`].
+    fn load_config_with_devices(
+        &self,
+        source: &ConfigSource<'_>,
+        devices: &str,
+    ) -> Result<Loaded, matter_rs_config::Error> {
+        load_source(source, &WithDevices(devices))
     }
 }
 

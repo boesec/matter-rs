@@ -358,6 +358,9 @@ fn enabled_features() -> Vec<&'static str> {
     if cfg!(feature = "mgmt-api") {
         features.push("mgmt-api");
     }
+    if cfg!(feature = "ui") {
+        features.push("ui");
+    }
     if cfg!(feature = "z2m-import") {
         features.push("z2m-import");
     }
@@ -572,6 +575,7 @@ mod tests {
         assert_eq!(features.contains(&"log-json"), cfg!(feature = "log-json"));
         assert_eq!(features.contains(&"schema"), cfg!(feature = "schema"));
         assert_eq!(features.contains(&"mgmt-api"), cfg!(feature = "mgmt-api"));
+        assert_eq!(features.contains(&"ui"), cfg!(feature = "ui"));
         assert_eq!(
             features.contains(&"z2m-import"),
             cfg!(feature = "z2m-import")

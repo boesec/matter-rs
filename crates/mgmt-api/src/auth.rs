@@ -118,18 +118,43 @@ pub(crate) fn check(
             if access == Access::Token {
                 return Err(Refusal::TokenNotConfigured);
             }
-            // An unknown peer is not known to be local: fail closed.
-            if !peer.is_some_and(|peer| peer.ip().is_loopback()) {
-                return Err(Refusal::PeerNotLocal);
-            }
-            if headers
-                .get(HOST)
-                .is_some_and(|host| !is_local_host(host.as_bytes()))
-            {
-                return Err(Refusal::HostNotLocal);
-            }
-            Ok(())
+            check_local(headers, peer)
         }
+    }
+}
+
+/// Whether a request comes from this machine and addresses the server as a local one: the
+/// rule for a server without a token.
+fn check_local(headers: &HeaderMap, peer: Option<SocketAddr>) -> Result<(), Refusal> {
+    // An unknown peer is not known to be local: fail closed.
+    if !peer.is_some_and(|peer| peer.ip().is_loopback()) {
+        return Err(Refusal::PeerNotLocal);
+    }
+    if headers
+        .get(HOST)
+        .is_some_and(|host| !is_local_host(host.as_bytes()))
+    {
+        return Err(Refusal::HostNotLocal);
+    }
+    Ok(())
+}
+
+/// Decides whether a request may fetch a file of the static site served next to the API.
+///
+/// The files are the same for everyone and hold no secret, and a browser cannot present a
+/// token when it loads a page. So with a token the site is open to whoever reaches the
+/// server: everything the page then asks the API for needs the token. Without a token the
+/// rule for reading applies: the same machine, addressed as a local server.
+#[cfg(feature = "site")]
+pub(crate) fn check_site(
+    has_token: bool,
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+) -> Result<(), Refusal> {
+    if has_token {
+        Ok(())
+    } else {
+        check_local(headers, peer)
     }
 }
 
@@ -231,6 +256,27 @@ mod tests {
                 Err(Refusal::Unauthorized)
             );
         }
+    }
+
+    #[cfg(feature = "site")]
+    #[test]
+    fn the_site_is_open_with_a_token_and_local_without() {
+        use super::check_site;
+
+        let local = Some("127.0.0.1:5000".parse().unwrap());
+        let remote = Some("192.168.1.20:5000".parse().unwrap());
+        let none = HeaderMap::new();
+        // With a token: the page loads from anywhere, without presenting anything.
+        assert_eq!(check_site(true, &none, remote), Ok(()));
+        assert_eq!(check_site(true, &none, None), Ok(()));
+        // Without: as for reading.
+        assert_eq!(check_site(false, &none, local), Ok(()));
+        assert_eq!(check_site(false, &none, remote), Err(Refusal::PeerNotLocal));
+        assert_eq!(check_site(false, &none, None), Err(Refusal::PeerNotLocal));
+        assert_eq!(
+            check_site(false, &headers(&[(HOST, "evil.example")]), local),
+            Err(Refusal::HostNotLocal)
+        );
     }
 
     #[test]

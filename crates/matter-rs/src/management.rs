@@ -6,6 +6,8 @@
 //! with and the bridge, and the configuration file from the path the service was started with;
 //! a reload asked for through the API goes to the service's reloader. It runs as
 //! one task on the service's runtime and is stopped before the adapters and the bridge.
+//!
+//! With the Cargo feature `ui` the API also serves the web UI under `/` on the same address.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -46,6 +48,9 @@ pub(crate) async fn bind(config: &Config) -> Result<Option<Server>, StartError> 
     let server = Server::bind(management.listen, management.token.clone())
         .await
         .map_err(|error| StartError::new("the management API cannot start", &error))?;
+    // The web UI is the management API's static site: same address, same gate.
+    #[cfg(feature = "ui")]
+    let server = server.with_site(matter_rs_ui::site());
     Ok(Some(server))
 }
 
@@ -66,6 +71,11 @@ pub(crate) fn start(
         address = %server.local_addr(),
         token = server.has_token(),
         "management API listening"
+    );
+    #[cfg(feature = "ui")]
+    info!(
+        "web UI served by the management API at http://{}/",
+        server.local_addr()
     );
     if !server.has_token() {
         info!(

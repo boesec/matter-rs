@@ -2,7 +2,7 @@
 
 A Matter bridge and controller written in Rust.
 
-> **Status: pre-release.** The bridge (release 1) is usable for testing and in pre-release; live acceptance with the smart-home ecosystems is still ongoing. Interfaces, including the config schema and the MQTT contract, may still change before the first release; the controller and the web UI are planned, not built yet.
+> **Status: pre-release.** The bridge (release 1) is usable for testing and in pre-release; live acceptance with the smart-home ecosystems is still ongoing. Interfaces, including the config schema and the MQTT contract, may still change before the first release; the controller is planned, not built yet.
 
 ## What it is
 
@@ -13,7 +13,7 @@ built. It aims to be universal:
   route for external programs; topics follow the
   [mqtt-smarthome](https://github.com/mqtt-smarthome/mqtt-smarthome) conventions.
 - **Config first.** The service is configured through one TOML file and runs headless: as a systemd
-  service or in a container on Linux, in the foreground on Linux and Windows. A web UI is planned but strictly optional: everything it does can
+  service or in a container on Linux, in the foreground on Linux and Windows. The web UI is strictly optional: everything it does can
   be done through the config file and the command line.
 - **Only what you need.** Parts that are not needed can be left out at compile time through Cargo
   features and switched off at run time, so the same code base fits a server, a small Linux board
@@ -168,6 +168,12 @@ commented example.
 **Management API.** A build with the Cargo feature `mgmt-api` can serve a local HTTP API for
 status, devices, pairing and the configuration file (`[management] enabled = true`); it is off by
 default and described in [`doc/mgmt-api.md`](doc/mgmt-api.md).
+
+**Web UI.** A build with the Cargo feature `ui` (which implies `mgmt-api`) also serves a web UI
+on the management API's address: status, devices, the pairing QR code, an editor for the
+configuration file that validates, saves and reloads through the API, and forms for adapters,
+devices and mappings that are generated from the configuration schema and change the same
+files. It is off by default, never required, and described in [`doc/ui.md`](doc/ui.md).
 
 **Reload.** A running service reads its configuration file again with `systemctl reload matter-rs`
 (`SIGHUP`), or with `POST /api/v1/config/reload` of the management API; the reload rules are in

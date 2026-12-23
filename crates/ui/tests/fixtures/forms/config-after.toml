@@ -1,0 +1,55 @@
+# The configuration the form tests start from. Its comments, its order and the way its
+# tables are written must survive every edit that does not touch them.
+
+[node]
+passcode = 73914826 # the setup passcode
+discriminator = 2049
+
+[state]
+dir = "state"
+
+[bridge]
+
+[management]
+enabled = true
+token = "mgmt-token-SECRET-0123456789"
+
+# The broker in the house.
+[adapters.home]
+kind = "mqtt"
+url = "mqtt://broker.local:1884" # plain MQTT inside the LAN
+password = "broker-password-SECRET"
+keep_alive = 60
+
+[adapters.garden]
+kind = "mqtt"
+url = "mqtt://garden.local"
+name = "garden"
+
+# The lamp on the desk, written the short way.
+[devices.lamp]
+kind = "dimmable-light"
+adapter = "home"
+mapping = { source = "hue/lamp", items = { level = { item = "brightness" } } } # follows the convention
+name = "Desk lamp"
+
+# A plug of another bridge, written with tables of its own.
+[devices.plug]
+kind = "on-off-plug-in-unit"
+adapter = "home"
+
+[devices.plug.mapping]
+source = "zigbee2mqtt/plug"
+availability = { topic = "zigbee2mqtt/plug/availability", map = { online = true } }
+
+# The state is a word inside a JSON document.
+[devices.plug.mapping.items.on-off]
+status = "zigbee2mqtt/plug"
+set = "zigbee2mqtt/plug/set"
+path = "/power"
+map = { ON = true, OFF = false }
+
+[devices.desk]
+adapter = "home"
+mapping = { source = "hue/desk" }
+kind = "on-off-light"

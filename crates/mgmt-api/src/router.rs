@@ -24,7 +24,7 @@ use axum::routing::{MethodRouter, get, post, put};
 use matter_rs_adapter_api::{Health, NodeState};
 use matter_rs_config::{
     ConfigSource, Diagnostic, Error as ConfigError, REDACTED_PLACEHOLDER, Report, Severity,
-    redact_secrets, restore_secrets,
+    config_schema, mapping_schemas, redact_secrets, restore_secrets,
 };
 use matter_rs_engine::Secret;
 use serde_json::{Value, json};
@@ -33,6 +33,8 @@ pub use crate::auth::Access;
 use crate::auth::{Refusal, TokenVerifier, check};
 use crate::config_file::{self, Current};
 use crate::source::{ManagementSource, ReloadReport, ReloadResult};
+
+mod devices_file;
 
 /// The path prefix of every route.
 pub const API_PREFIX: &str = "/api/v1";
@@ -52,9 +54,9 @@ pub struct Route {
 }
 
 /// What every handler shares.
-struct Shared {
+pub(crate) struct Shared {
     source: Arc<dyn ManagementSource>,
-    verifier: Option<TokenVerifier>,
+    pub(crate) verifier: Option<TokenVerifier>,
     /// The key of the entity tags. An entity tag is a hash of the configuration file including
     /// its secrets; hashed with a key that never leaves the process it tells a client whether
     /// the file changed and nothing about what is in it.
@@ -64,7 +66,7 @@ struct Shared {
     write: tokio::sync::Mutex<()>,
 }
 
-type AppState = Arc<Shared>;
+pub(crate) type AppState = Arc<Shared>;
 
 /// One row of the route table.
 struct Entry {
@@ -106,6 +108,25 @@ fn table() -> Vec<Entry> {
             Access::Token,
             post(reload_config),
         ),
+        entry("/config/schema", Method::GET, Access::Read, get(schema)),
+        entry(
+            "/config/devices-file",
+            Method::GET,
+            Access::Read,
+            get(devices_file::get_devices_file),
+        ),
+        entry(
+            "/config/devices-file",
+            Method::PUT,
+            Access::Token,
+            put(devices_file::put_devices_file),
+        ),
+        entry(
+            "/config/devices-file/validate",
+            Method::POST,
+            Access::Read,
+            post(devices_file::validate_devices_file),
+        ),
     ]
 }
 
@@ -132,6 +153,29 @@ pub fn routes() -> Vec<Route> {
 /// as [`Server`](crate::Server) does: the peer address is checked when there is no token and
 /// named in the log.
 pub fn router(source: Arc<dyn ManagementSource>, token: Option<Secret<String>>) -> Router {
+    build(source, token, |router, _| router)
+}
+
+/// The router of the management API over `source` that also serves the static `site` next to
+/// the API; see [`router`] for the API and [`Site`](crate::Site) for who may fetch the site.
+#[cfg(feature = "site")]
+pub fn router_with_site(
+    source: Arc<dyn ManagementSource>,
+    token: Option<Secret<String>>,
+    site: crate::site::Site,
+) -> Router {
+    build(source, token, |router, state| {
+        crate::site::mount(router, state, site)
+    })
+}
+
+/// Builds the router. `extend` adds routes that pass their own gate instead of the one for
+/// reading.
+fn build(
+    source: Arc<dyn ManagementSource>,
+    token: Option<Secret<String>>,
+    extend: impl FnOnce(Router<AppState>, &AppState) -> Router<AppState>,
+) -> Router {
     let state: AppState = Arc::new(Shared {
         source,
         verifier: token.map(TokenVerifier::new),
@@ -147,13 +191,14 @@ pub fn router(source: Arc<dyn ManagementSource>, token: Option<Secret<String>>) 
         // that share a path are merged by the router.
         api = api.route(entry.path, entry.handler.layer(gate(entry.access)));
     }
-    Router::new()
+    let router = Router::new()
         .nest(API_PREFIX, api)
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         // Everything else (unknown paths, wrong methods) is gated as reading, so that a server
         // with a token answers nothing at all without it.
-        .layer(gate(Access::Read))
+        .layer(gate(Access::Read));
+    extend(router, &state)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn(common_headers))
         .with_state(state)
@@ -173,7 +218,7 @@ async fn common_headers(request: Request, next: Next) -> Response {
 }
 
 /// The address of the client, when the router is served with connection information.
-fn peer_of(request: &Request) -> Option<SocketAddr> {
+pub(crate) fn peer_of(request: &Request) -> Option<SocketAddr> {
     request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -194,20 +239,23 @@ async fn authorize(
     let peer = peer_of(&request);
     match check(state.verifier.as_ref(), access, request.headers(), peer) {
         Ok(()) => next.run(request).await,
-        Err(refusal) => {
-            // The log names who asked for what, never what was presented: neither the
-            // `Authorization` header nor the query string, where a client may have put a token
-            // by mistake.
-            let path: String = request.uri().path().chars().take(120).collect();
-            log::warn!(
-                "management API: {} {path} from {} refused: {}",
-                request.method(),
-                peer_text(peer),
-                refusal_reason(refusal)
-            );
-            refuse(refusal).into_response()
-        }
+        Err(refusal) => refused(&request, refusal),
     }
+}
+
+/// Logs a refused request and answers it.
+pub(crate) fn refused(request: &Request, refusal: Refusal) -> Response {
+    // The log names who asked for what, never what was presented: neither the
+    // `Authorization` header nor the query string, where a client may have put a token by
+    // mistake.
+    let path: String = request.uri().path().chars().take(120).collect();
+    log::warn!(
+        "management API: {} {path} from {} refused: {}",
+        request.method(),
+        peer_text(peer_of(request)),
+        refusal_reason(refusal)
+    );
+    refuse(refusal).into_response()
 }
 
 fn refusal_reason(refusal: Refusal) -> &'static str {
@@ -250,7 +298,7 @@ fn refuse(refusal: Refusal) -> ApiError {
 
 /// An error answer: `{ "error": <code>, "message": <text> }`, with the diagnostics of the
 /// configuration where there are any. Boxed, so that the handlers' results stay small.
-struct ApiError(Box<Problem>);
+pub(crate) struct ApiError(Box<Problem>);
 
 struct Problem {
     status: StatusCode,
@@ -328,7 +376,7 @@ async fn not_found() -> ApiError {
     )
 }
 
-async fn method_not_allowed() -> ApiError {
+pub(crate) async fn method_not_allowed() -> ApiError {
     ApiError::new(
         StatusCode::METHOD_NOT_ALLOWED,
         "method_not_allowed",
@@ -527,6 +575,7 @@ fn if_match_names(header: &HeaderValue, etag: &str) -> bool {
 
 fn diagnostic_json(diagnostic: &Diagnostic) -> Value {
     json!({
+        "file": diagnostic.file,
         "severity": match diagnostic.severity {
             Severity::Error => "error",
             Severity::Warning => "warning",
@@ -565,6 +614,15 @@ async fn read_current(state: &AppState) -> Result<Current, ApiError> {
             "reading the configuration file failed",
         )),
     }
+}
+
+/// The schemas that describe the configuration: the schema of the file, and the schemas of a
+/// device's `mapping` table by adapter kind, which the file's schema leaves open.
+async fn schema() -> Json<Value> {
+    Json(json!({
+        "config": config_schema(),
+        "mappings": mapping_schemas(),
+    }))
 }
 
 async fn get_config(State(state): State<AppState>) -> Result<Response, ApiError> {
@@ -801,7 +859,7 @@ mod tests {
     #[test]
     fn every_route_is_under_the_prefix_and_listed_once() {
         let routes = routes();
-        assert_eq!(routes.len(), 8);
+        assert_eq!(routes.len(), 12);
         for route in &routes {
             assert!(route.path.starts_with(API_PREFIX), "{route:?}");
             let same = routes
@@ -824,7 +882,8 @@ mod tests {
             [
                 "GET /api/v1/pairing/code",
                 "PUT /api/v1/config",
-                "POST /api/v1/config/reload"
+                "POST /api/v1/config/reload",
+                "PUT /api/v1/config/devices-file"
             ]
         );
     }

@@ -1,0 +1,13 @@
+# The devices file the form tests start from.
+
+# The lamp on the desk.
+[devices.lamp]
+kind = "dimmable-light"
+adapter = "home"
+mapping = { source = "hue/lamp" } # follows the convention
+
+# The test removes this one.
+[devices.fan]
+kind = "on-off-plug-in-unit"
+adapter = "home"
+mapping = { source = "hue/fan" }

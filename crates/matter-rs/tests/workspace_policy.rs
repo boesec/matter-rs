@@ -42,6 +42,9 @@ fn workspace_has_every_expected_crate() {
         "matter-rs-adapter-mqtt",
         "matter-rs-config",
         "matter-rs-mgmt-api",
+        "matter-rs-ui",
+        "matter-rs-ui-core",
+        "matter-rs-ui-app",
         "matter-rs",
     ] {
         assert!(

@@ -45,6 +45,7 @@ run test test --workspace --all-features
 # fuzz workflow.
 run fuzz-adapter-mqtt check --manifest-path crates/adapter-mqtt/fuzz/Cargo.toml --bins
 run fuzz-config check --manifest-path crates/config/fuzz/Cargo.toml --bins
+run fuzz-ui-core check --manifest-path crates/ui-core/fuzz/Cargo.toml --bins
 # The no_std tier must build without the standard library; the target comes from
 # rust-toolchain.toml and needs no linker for `cargo check`.
 run no_std check -p matter-rs-engine -p matter-rs-adapter-api -p matter-rs-bridge \
@@ -59,6 +60,15 @@ run role-bridge-test test -p matter-rs -p matter-rs-config --no-default-features
     --features role-bridge
 run default-build check -p matter-rs
 run deny deny check
+# The committed bundle of the web UI must be what the sources of the browser application
+# build. Rebuilding it needs the `wasm-bindgen` command, which nothing else here needs: without
+# it the step is skipped and CI (job `ui-bundle`) is the check.
+if command -v wasm-bindgen >/dev/null 2>&1; then
+    run ui-bundle xtask ui --check
+else
+    echo
+    echo "==> cargo xtask ui --check: skipped, the wasm-bindgen command is not installed (CI checks the bundle)"
+fi
 
 echo
 if [ ${#failed[@]} -gt 0 ]; then

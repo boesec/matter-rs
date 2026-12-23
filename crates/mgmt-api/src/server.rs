@@ -20,6 +20,8 @@ pub struct Server {
     listener: TcpListener,
     address: SocketAddr,
     token: Option<Secret<String>>,
+    #[cfg(feature = "site")]
+    site: Option<crate::site::Site>,
 }
 
 impl fmt::Debug for Server {
@@ -53,7 +55,17 @@ impl Server {
             listener,
             address,
             token,
+            #[cfg(feature = "site")]
+            site: None,
         })
+    }
+
+    /// Also serves `site` next to the API, under `/`.
+    #[cfg(feature = "site")]
+    #[must_use]
+    pub fn with_site(mut self, site: crate::site::Site) -> Self {
+        self.site = Some(site);
+        self
     }
 
     /// The address the server listens on; with port `0` configured, the port it got.
@@ -77,6 +89,12 @@ impl Server {
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        #[cfg(feature = "site")]
+        let app = match self.site {
+            Some(site) => crate::router::router_with_site(source, self.token, site),
+            None => router(source, self.token),
+        };
+        #[cfg(not(feature = "site"))]
         let app = router(source, self.token);
         axum::serve(
             self.listener,
