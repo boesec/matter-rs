@@ -518,7 +518,7 @@ items.temperature.factor = 100
                 "config.toml:12:11: error: missing required key `source` in \
                  `[devices.lamp.mapping]`",
                 "config.toml:12:13: error: unknown key `topic` in `[devices.lamp.mapping]`; \
-                 expected one of `source`, `source_availability`, `availability`, `online`, \
+                 expected one of `source`, `source_availability`, `availability`, `online`, `query`, \
                  `items`, `events`, `travel_timeout`, `parts`",
             ]
         );

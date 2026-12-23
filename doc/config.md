@@ -175,6 +175,7 @@ Where the device lives on the broker: its `source`, the two leading topic levels
 | `source_availability` | a table with `topic`, `map` | – | For a source adapter that is no mqtt-smarthome instance: the topic on which it says whether it runs, and the payloads that say so. It replaces the `<adapter>/connected` check for this device; the device is unreachable until the topic says "available". |
 | `availability` | a table with `topic`, `map` | – | The topic on which the source says whether this device is there, and the payloads that say so. The device is reachable only while its source is available and this topic says "available"; it is unreachable until the topic has said so. Not read when absent. |
 | `online` | string, not empty | – | The item that reports whether the device itself is reachable (`<adapter>/status/<device>/<online>`, a boolean); the device is unreachable while it is false. Not read when absent. |
+| `query` | a table with `topic` | – | A message that makes the source publish the device's current state. The bridge sends it once after every connect to the broker and when a reload adds the device, as soon as the device's source is available, so that a source that does not retain its state is known without waiting for its next report. Nothing is asked when absent. |
 | `items` | a table | – | Deviations per attribute, by the attribute's name (`on-off`, `level`, `temperature`, ..., and `name` for the device label). For a composed device only `name` may appear here; its parts map their attributes in `parts`. A `window-covering` has `position`, `tilt` and `moving` only when they are named here (an empty table `{}` takes the convention's topics), and can do what is named. A `thermostat` heats with `heating-setpoint` and cools with `cooling-setpoint`, each with its `-min` and `-max` limits, and has an auto mode with `dead-band` and the word `auto` among those of `system-mode`. |
 | `events` | a table with `map` | – | For a single `generic-switch` device: where the source publishes the button's action value and which values are which presses. A composed device names the table of each switch part in `parts`. |
 | `travel_timeout` | integer, 1 to 3600 | – | For a `window-covering` part without a `moving` item: how many seconds, from 1 to 3600, the covering may move after a command or its last position report before it is shown as stopped. 120 when absent. The target then follows the last reported position, or stays as commanded when no position was reported. |
@@ -199,6 +200,15 @@ An availability topic: where a source adapter or a device says whether it is the
 | `topic` | string, not empty | required | The full topic the availability is published on. |
 | `path` | string | – | A JSON pointer (`/state`) to the value inside a payload that is a JSON object. A payload that is a plain value is still matched as it is, so one mapping reads both forms. Without it an object is read as the mqtt-smarthome form (its `val`). |
 | `map` | a table | required | Payload text to available (`true`) or unavailable (`false`), for example `{ online = true, offline = false }`; matched case-insensitively. At least one payload must map to `true`. |
+
+#### `mapping.query`
+
+The message that asks a source for the current state of a device. The answer is whatever the source then publishes on the device's status topics; the bridge does not wait for it.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `topic` | string, not empty | required | The full topic the message is published to, for example `zigbee/<device>/get`. |
+| `payload` | string | `""` | The payload, published as it is, for example `{"state":""}`; empty when absent. |
 
 #### `mapping.items.<name>`
 

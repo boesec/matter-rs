@@ -64,7 +64,7 @@ pub mod transform;
 pub mod z2m;
 
 #[cfg(feature = "role-bridge")]
-pub use adapter::{KIND, MqttAdapter, resolve_devices};
+pub use adapter::{KIND, MqttAdapter, QUERY_INTERVAL, resolve_devices};
 pub use availability::Availability;
 pub use config::{
     BrokerUrl, Config, ConfigIssue, DEFAULT_KEEP_ALIVE, DEFAULT_NAME, DEFAULT_PORT,
@@ -75,6 +75,6 @@ pub use error::Error;
 #[cfg(feature = "role-bridge")]
 pub use mapping::{
     AvailabilityMapping, DeviceDefinition, EventsMapping, ItemMapping, Mapping, MappingError,
-    PartDefinition, PartMapping,
+    PartDefinition, PartMapping, QueryMapping,
 };
 pub use transform::{Choice, Rejected, Transform, ValueType};

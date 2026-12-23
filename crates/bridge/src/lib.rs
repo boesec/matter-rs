@@ -34,6 +34,15 @@
 //!   again, only if a controller wrote them: without a persisted value the adapter's first value
 //!   stands. The bridge invents no value: every attribute has a default the specification names
 //!   or is required from the adapter.
+//! - An adapter that adds a device before its source has reported supplies the values it does
+//!   not know as unknown ([`InitialValues::unknown`]). A required attribute that may be null is
+//!   then served as null. One that may not is served with the value the adapter reported last:
+//!   the bridge remembers those values, and only those, across restarts in one record under
+//!   [`REMEMBERED_KEY`], written when the bridge stops and at most once per
+//!   [`REMEMBER_INTERVAL`] while it runs, never per report. Without a remembered value the
+//!   attribute is listed in [`DeviceHandle::awaited`] and the adapter keeps the device
+//!   unreachable. A forgotten device and one that comes back with other parts start without
+//!   remembered values.
 //! - Sensors have no commands; a generic switch reports its presses as [`DeviceEvent`]s, which
 //!   become the Switch cluster's events.
 //! - Commands and writes on the extra clusters a part may list reach the adapter as
@@ -179,6 +188,7 @@ mod kinds;
 mod model;
 pub mod numbering;
 mod plan;
+mod remembered;
 mod semantics;
 mod sync;
 mod timer;
@@ -196,6 +206,7 @@ pub use model::{
     endpoint_count,
 };
 pub use plan::{EndpointPlan, unique_id};
+pub use remembered::{REMEMBER_INTERVAL, REMEMBERED_KEY};
 #[cfg(feature = "std")]
 pub use timer::ThreadTimer;
 pub use timer::Timer;

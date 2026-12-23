@@ -60,6 +60,13 @@
 //! JSON object `{"state": ...}`. `Zigbee2MQTT` publishes the second only with its availability
 //! feature on; when the import knows that it is off, the mapping has the first only.
 //!
+//! `Zigbee2MQTT` does not retain the state of its devices unless it is told to, so a bridge
+//! that has just started knows nothing until a device reports again. The mapping's `query`
+//! asks for the state instead ([`query`]): a message on `<base>/<friendly name>/get` that names
+//! every mapped value the exposes mark as readable (access bit 4), each with an empty value, as
+//! `{"state":""}` for a plug. A device none of whose mapped values can be read (most battery
+//! sensors and buttons) gets no `query`.
+//!
 //! A device with several of these becomes a composed device with one part each. Everything
 //! else is left out and named: nothing is guessed, and a value the exposes do not give (a
 //! range, a unit) is never filled in.
@@ -76,7 +83,7 @@ use crate::config::check_topic_level;
 use crate::events::SwitchEvent;
 use crate::mapping::{
     self, AvailabilityMapping, DeviceDefinition, EventsMapping, ItemMapping, Mapping,
-    PartDefinition, PartMapping,
+    PartDefinition, PartMapping, QueryMapping,
 };
 use crate::payload;
 
@@ -317,6 +324,12 @@ pub fn map_device(device: &Device, options: &ImportOptions<'_>) -> Mapped {
         ));
     }
 
+    let query = query(
+        options.base_topic,
+        &friendly_name,
+        &definition.exposes,
+        walk.parts.iter().flat_map(|part| part.items.values()),
+    );
     let (name, shortened) = shorten(&friendly_name);
     if shortened {
         walk.notes.push(format!(
@@ -355,6 +368,7 @@ pub fn map_device(device: &Device, options: &ImportOptions<'_>) -> Mapped {
             source_availability: Some(availability(bridge_state_topic(options.base_topic))),
             availability: (options.availability != AvailabilitySetting::Disabled)
                 .then(|| availability(availability_topic(options.base_topic, &friendly_name))),
+            query,
             items,
             events,
             travel_timeout: None,
@@ -409,6 +423,66 @@ fn availability(topic: String) -> AvailabilityMapping {
             (String::from("offline"), false),
         ]),
     }
+}
+
+/// The topic on which `Zigbee2MQTT` takes the keys of the values it shall read from a device.
+fn get_topic(base_topic: &str, friendly_name: &str) -> String {
+    format!("{base_topic}/{friendly_name}/get")
+}
+
+/// The message that makes `Zigbee2MQTT` read the device's state: the keys of the mapped values
+/// that can be asked for, each with an empty value, on the device's `get` topic. `None` when
+/// none of the mapped values can be asked for.
+///
+/// A key is the first level of an item's `path` in the state message: `state`, `brightness`,
+/// and `color` for the two coordinates below it. `Zigbee2MQTT` looks at the keys only.
+fn query<'i>(
+    base_topic: &str,
+    friendly_name: &str,
+    exposes: &[Expose],
+    items: impl Iterator<Item = &'i ItemMapping>,
+) -> Option<QueryMapping> {
+    let mut readable = Vec::new();
+    readable_keys(exposes, &mut readable);
+    let mut keys: Vec<String> = items
+        .filter_map(|item| item.path.as_deref().and_then(first_key))
+        .filter(|key| readable.contains(key))
+        .collect();
+    keys.sort();
+    keys.dedup();
+    if keys.is_empty() {
+        return None;
+    }
+    let payload: serde_json::Map<String, Json> = keys
+        .into_iter()
+        .map(|key| (key, Json::String(String::new())))
+        .collect();
+    Some(QueryMapping {
+        topic: get_topic(base_topic, friendly_name),
+        payload: Json::Object(payload).to_string(),
+    })
+}
+
+/// The keys of the state message whose values can be asked for. The features of a `light`, a
+/// `switch`, a `cover` or a `climate` are keys of the state message themselves; those of a
+/// `composite` or a `list` live below the key of their expose, which is the one to ask for.
+fn readable_keys(exposes: &[Expose], keys: &mut Vec<String>) {
+    for expose in exposes {
+        let nested = matches!(expose.kind.as_deref(), Some("composite" | "list"));
+        if !nested && !expose.features.is_empty() {
+            readable_keys(&expose.features, keys);
+        } else if expose.is_readable()
+            && let Some(property) = expose.property.as_deref().filter(|key| !key.is_empty())
+        {
+            keys.push(property.to_owned());
+        }
+    }
+}
+
+/// The first key of a JSON pointer (RFC 6901), unescaped; `None` for the empty pointer.
+fn first_key(pointer: &str) -> Option<String> {
+    let first = pointer.strip_prefix('/')?.split('/').next()?;
+    Some(first.replace("~1", "/").replace("~0", "~"))
 }
 
 /// The two availability keys of an imported mapping, with `<friendly name>` in place of a

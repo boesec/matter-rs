@@ -13,7 +13,7 @@ use serde_json::Value as Json;
 use super::info::AvailabilitySetting;
 use super::map::{ImportedDevice, list, printable};
 use crate::attributes;
-use crate::mapping::{AvailabilityMapping, EventsMapping, ItemMapping};
+use crate::mapping::{AvailabilityMapping, EventsMapping, ItemMapping, QueryMapping};
 
 /// The first lines of a devices file the import creates; the last ones depend on whether
 /// `Zigbee2MQTT` publishes the availability of its devices.
@@ -125,6 +125,9 @@ pub fn render_device(device: &ImportedDevice, adapter: &str) -> String {
             let _ = writeln!(out, "{name} = {}", availability_table(availability));
         }
     }
+    if let Some(query) = &device.mapping.query {
+        let _ = writeln!(out, "query = {}", query_table(query));
+    }
     items(
         &mut out,
         &format!("devices.{id}.mapping.items"),
@@ -228,6 +231,21 @@ pub(super) fn availability_table(availability: &AvailabilityMapping) -> String {
         .collect();
     let _ = write!(out, ", map = {{ {} }} }}", entries.join(", "));
     out
+}
+
+/// A state query as an inline table, on one line. The payload is JSON, so it is written as a
+/// literal string where TOML allows that: its quotes then stand as they are.
+pub(super) fn query_table(query: &QueryMapping) -> String {
+    let literal = !query.payload.contains('\'') && !query.payload.chars().any(char::is_control);
+    let payload = if literal {
+        format!("'{}'", query.payload)
+    } else {
+        string(&query.payload)
+    };
+    format!(
+        "{{ topic = {}, payload = {payload} }}",
+        string(&query.topic)
+    )
 }
 
 /// A comment line; long text is wrapped at word boundaries.
