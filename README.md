@@ -24,7 +24,7 @@ engine, behind a facade of its own. rs-matter is a protocol toolkit; matter-rs b
 on top of it: a dynamic bridge, the adapter model, configuration, service integration and build
 profiles for small targets.
 
-The engine is pinned to one git revision of rs-matter (0.4.1 plus the unreleased fixes up to that
+The engine is pinned to one git revision of rs-matter (0.5.1 plus the unreleased changes up to that
 commit) in the workspace manifest; only the crate `matter-rs-engine-rsmatter` depends on it. That
 crate runs rs-matter on a dedicated thread, binds a dual-stack UDP socket so that IPv4 works on
 Windows too, announces the node with rs-matter's built-in mDNS responder, keeps rs-matter's state

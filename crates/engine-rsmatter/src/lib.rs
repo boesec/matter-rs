@@ -37,8 +37,8 @@
 //! # The rs-matter pin and how to upgrade it
 //!
 //! The workspace manifest pins `rs-matter` and `rs-matter-macros` to one git revision of
-//! <https://github.com/project-chip/rs-matter>: `af3e49ac71c778f62a466c272535d2bbf4d301fb` of
-//! 2026-11-26, which is 0.4.1 plus the unreleased changes up to that commit. Since the split of
+//! <https://github.com/project-chip/rs-matter>: `a6785099f09055d57bb6185b69c4f67f34b3daf3` of
+//! 2026-12-22, which is 0.5.1 plus the unreleased changes up to that commit. Since the split of
 //! rs-matter into micro crates (`rs-matter-tlv`, `rs-matter-dm-core`, `rs-matter-im`,
 //! `rs-matter-node`, `rs-matter-stack` and the others), the `rs-matter` crate is a facade that
 //! re-exports them under the paths this crate has always used; the micro crates are not named
@@ -77,8 +77,9 @@
 //! `AttrChangeNotifier`, `EventEmitter` and `HandlerContext` traits), `MatterBuffers`,
 //! `DefaultResponder`, the `AsyncHandler`,
 //! `Metadata`, `Node`, `Endpoint` and `Cluster` types with the generated `FULL_CLUSTER`
-//! constants, `EthSysHandlerBuilder` and `root_endpoint!`, `KvBlobStore`, the TLV reader and
-//! writer with their `TlvError`, `BasicCommData`'s pairing code and `QrPayload`,
+//! constants, the handler error `DmError` with `ImStatusErrorCode`, `EthSysHandlerBuilder` and
+//! `root_endpoint!`, `KvBlobStore` with its `PersistError`, the TLV reader and writer with
+//! their `TlvError`, `BasicCommData`'s pairing code and `QrPayload`,
 //! `DeviceAttestation` and the test credentials, `BuiltinMdns` and the async-io UDP adapter;
 //! the contract tests also use `FabricPersist`, the certificate generators of `onboard` and
 //! the test-only crypto to mint a fabric into the storage.
@@ -121,6 +122,71 @@
 //! `paste` advisory ignore and the MPL-2.0 exceptions of `deny.toml` are still needed at this
 //! revision: `pinned-init` still depends on `paste`, and the code generator still on
 //! `nom-supreme`.
+//!
+//! **`af3e49a` (2026-11-26) to `a678509` (2026-12-22).** 31 upstream commits, with the releases
+//! 0.5.0 and 0.5.1 among them. Upstream is replacing its one global error type with an error
+//! type per crate; that is what broke the build here:
+//!
+//! - A handler returns `DmError` (#703), whose code is either a TLV code or
+//!   `DmErrorCode::Status` with the status for the client. The handler of this crate, the
+//!   table's path errors and the status of a product's response build that status directly.
+//!   Before, a status travelled as one of the global error codes, and a status without such a
+//!   code reached the client as `Failure`; now every failure status of the facade that
+//!   rs-matter knows reaches the client as it is (`UnsupportedWrite`, `Timeout`,
+//!   `AccessRestricted` and the others that had no code). Only `PersistFailReject` and
+//!   `PersistFailAccept`, which rs-matter does not have, still become `Failure`.
+//! - `IMStatusCode` is `ImStatusCode` (#708), an enum of `Success` and
+//!   `Error(ImStatusErrorCode)`; a failure is an `ImStatusErrorCode`.
+//! - The replies of a read and of a command and the closure that writes an event's data return
+//!   the TLV crate's `TlvError` (#703, #709), as does the decoding of a write's or a command's
+//!   data into a facade value here.
+//! - `KvBlobStore` returns `PersistError` (#713): the store over the facade's storage reports
+//!   a failed back-end as `PersistErrorCode::Io` and a value larger than the scratch buffer as
+//!   `BufferTooSmall`, the codes the global ones were converted to before.
+//! - The crypto and pairing crates report `CryptoError` and `PairingError` (#682); both
+//!   convert to the global error, which is what the two call sites here do.
+//! - The closures of the client's request builders return the TLV error (#701, #709); only
+//!   the in-memory controller of the access tests builds requests.
+//!
+//! Behaviour that changed underneath without a code change here:
+//!
+//! - A reliable message over UDP that no exchange takes in time is dropped without an
+//!   acknowledgement, so that its sender retransmits it, instead of occupying the one receive
+//!   buffer and holding up every other message, among them the acknowledgements busy handlers
+//!   wait for; retransmissions get a random jitter (#723). This is the stall a node met when
+//!   more requests or reports arrived at once than it has exchange handlers. It is not tested
+//!   in this crate: the outcome differs from the old one only in how long the answers take,
+//!   which a test here could assert with a time limit alone, and upstream's own
+//!   `rs-matter/tests/mrp.rs` covers the transport at the pinned revision.
+//! - Four security issues are fixed in 0.5.0 (upstream's security advisories; #650, #689).
+//! - When the subscription table is full, a new subscription takes the place of the oldest one
+//!   of a fabric that has at least two more than its share, and a subscriber that replaces its
+//!   subscriptions over a new session aborts a report still in flight over the old one (#696).
+//!   The table still holds 15 subscriptions, now defined as three per fabric (#691).
+//! - Without the `groups` feature, Group Key Management keeps one group key set besides the
+//!   IPK and one group key map entry per fabric (#696).
+//! - Basic Information, General Diagnostics and the other system clusters declare only the
+//!   events they emit (#691); General Diagnostics serves `ActiveHardwareFaults`, empty (#710).
+//! - `AddNOC` and `UpdateNOC` answer a certificate that verifies but cannot be read with
+//!   `FAILURE` instead of `NOT_FOUND` (#716); a CASE responder answers a Sigma3 with a
+//!   signature of the wrong length with `INVALID_PARAMETER` instead of dropping the exchange
+//!   (#682).
+//! - Log levels: a failed attribute or command path and an invalid request are logged at
+//!   debug level unless the node itself failed, a failed CASE or PASE handshake as a warning
+//!   (#702).
+//! - embassy-sync 0.9 (#718): locking one of rs-matter's blocking mutexes again from within
+//!   its own `lock` panics. This crate takes rs-matter's state only through `with_state` and
+//!   never nests it.
+//! - Several nodes in one process can share one built-in mDNS responder (`SharedBuiltinMdns`,
+//!   #722), and a node can be given a handler for the reports of its own subscriptions (#726).
+//!   Neither is used yet; both are what a controller next to the bridge needs.
+//!
+//! The report that ends exactly at the end of a message (see "Nodes with many endpoints") is
+//! not fixed upstream, so the tail room stays. The `paste` advisory ignore and the MPL-2.0
+//! exceptions of `deny.toml` are still needed: `pinned-init` still depends on `paste`, and
+//! the code generator still on `nom-supreme`, which brings `brownstone` and `indent_write`.
+//! No new exception was needed; `mutex-traits` (MIT or Apache-2.0) is the one new crate, and
+//! `x509-cert`, `spki`, `flagset` and `base64ct` left the dependency graph.
 //!
 //! # Node bring-up
 //!
@@ -356,7 +422,7 @@
 //! # Secrets
 //!
 //! No log line of this crate contains the passcode, the pairing code or key material. rs-matter's
-//! log statements are audited at every pinned revision (last at `af3e49a`): the only ones that
+//! log statements are audited at every pinned revision (last at `a678509`): the only ones that
 //! print the pairing code or the QR text are `Matter::print_standard_qr_text`,
 //! `print_standard_qr_code` and `print_standard_nfc_ndef`, which this crate never calls; the
 //! commissioning data's `Debug` output is rs-matter's redacting `CryptoSensitive` wrapper. [`Running::pairing_info`] and

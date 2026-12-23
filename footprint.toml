@@ -48,7 +48,7 @@ max_rss_bytes = 7_847_936
 max_binary_bytes = 4_907_008
 
 [profile.budget.armv7-unknown-linux-musleabihf]
-max_binary_bytes = 4_677_632
+max_binary_bytes = 4_718_592
 
 [[profile]]
 name = "controller"

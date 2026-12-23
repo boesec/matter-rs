@@ -27,7 +27,7 @@ use rs_matter::dm::devices::test::{TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
 use rs_matter::dm::endpoints::{EthSysHandlerBuilder, ROOT_ENDPOINT_ID};
 use rs_matter::dm::networks::SysNetifs;
 use rs_matter::error::Error;
-use rs_matter::im::{AttrDataTag, IMStatusCode, ImClient as _};
+use rs_matter::im::{AttrDataTag, ImClient as _, ImStatusCode, ImStatusErrorCode};
 use rs_matter::im::{InteractionModel, InteractionModelState};
 use rs_matter::respond::DefaultResponder;
 use rs_matter::tlv::{TLVTag, ToTLV as _};
@@ -189,7 +189,7 @@ fn join(matter: &Matter<'_>, crypto: impl Crypto, local: u64, peer: u64) -> u32 
 #[derive(Debug, PartialEq)]
 struct Outcome {
     /// The status the node answered for each write, in order.
-    statuses: Vec<IMStatusCode>,
+    statuses: Vec<ImStatusCode>,
     /// The writes that reached the product, as (cluster, attribute, value).
     reached: Vec<(ClusterId, AttributeId, Value)>,
 }
@@ -274,11 +274,7 @@ fn write_with(privilege: Privilege, attributes: &[(ClusterId, AttributeId)]) -> 
                         .write_requests()?
                         .push()?
                         .path(DEVICE.raw(), cluster.raw(), attribute.raw())?
-                        .data(|w| {
-                            value
-                                .to_tlv(&TLVTag::Context(AttrDataTag::Data as u8), w)
-                                .map_err(Into::into)
-                        })?
+                        .data(|w| value.to_tlv(&TLVTag::Context(AttrDataTag::Data as u8), w))?
                         .end()?
                         .end()?
                         .end()
@@ -336,7 +332,7 @@ fn system_mode_write_with_operate_is_unsupported_access() {
     assert_eq!(
         outcome,
         Outcome {
-            statuses: vec![IMStatusCode::UnsupportedAccess],
+            statuses: vec![ImStatusCode::Error(ImStatusErrorCode::UnsupportedAccess)],
             reached: vec![],
         }
     );
@@ -349,7 +345,7 @@ fn system_mode_write_with_manage_reaches_the_product() {
     assert_eq!(
         outcome,
         Outcome {
-            statuses: vec![IMStatusCode::Success],
+            statuses: vec![ImStatusCode::Success],
             reached: vec![(THERMOSTAT, SYSTEM_MODE, Value::U8(1))],
         }
     );
@@ -364,14 +360,17 @@ fn manage_list_guards_attributes_rs_matter_does_not_know() {
     assert_eq!(
         write_with(Privilege::OPERATE, &writes),
         Outcome {
-            statuses: vec![IMStatusCode::UnsupportedAccess, IMStatusCode::Success],
+            statuses: vec![
+                ImStatusCode::Error(ImStatusErrorCode::UnsupportedAccess),
+                ImStatusCode::Success
+            ],
             reached: vec![(VENDOR, VENDOR_OPERATED, Value::U8(2))],
         }
     );
     assert_eq!(
         write_with(Privilege::MANAGE, &writes),
         Outcome {
-            statuses: vec![IMStatusCode::Success, IMStatusCode::Success],
+            statuses: vec![ImStatusCode::Success, ImStatusCode::Success],
             reached: vec![
                 (VENDOR, VENDOR_MANAGED, Value::U8(1)),
                 (VENDOR, VENDOR_OPERATED, Value::U8(2)),
@@ -390,7 +389,7 @@ fn attributes_outside_the_list_keep_operate() {
             &[(THERMOSTAT, OCCUPIED_HEATING_SETPOINT)]
         ),
         Outcome {
-            statuses: vec![IMStatusCode::Success],
+            statuses: vec![ImStatusCode::Success],
             reached: vec![(THERMOSTAT, OCCUPIED_HEATING_SETPOINT, Value::U8(1))],
         }
     );
@@ -404,8 +403,8 @@ fn attributes_outside_the_list_keep_operate() {
         ),
         Outcome {
             statuses: vec![
-                IMStatusCode::UnsupportedAccess,
-                IMStatusCode::UnsupportedAccess
+                ImStatusCode::Error(ImStatusErrorCode::UnsupportedAccess),
+                ImStatusCode::Error(ImStatusErrorCode::UnsupportedAccess)
             ],
             reached: vec![],
         }

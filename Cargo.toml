@@ -55,14 +55,14 @@ rumqttd = { version = "0.20.0", default-features = false }
 # rs-matter.
 critical-section = { version = "1.2", default-features = false }
 
-# The Matter engine. Pinned to one git revision of rs-matter: `af3e49a` of 2026-11-26 (0.4.1
-# plus the unreleased changes up to that commit, among them the split into `rs-matter-*` micro
+# The Matter engine. Pinned to one git revision of rs-matter: `a678509` of 2026-12-22 (0.5.1
+# plus the unreleased changes up to that commit; rs-matter is a set of `rs-matter-*` micro
 # crates, which the `rs-matter` crate re-exports under the old paths). `rs-matter-macros` comes
 # from the same revision so that the two never drift apart; the micro crates follow the
 # `rs-matter` entry of the lockfile. The upgrade procedure is in the rustdoc of the
 # `matter-rs-engine-rsmatter` crate. Only that crate may depend on rs-matter and its crates.
-rs-matter = { git = "https://github.com/project-chip/rs-matter", rev = "af3e49ac71c778f62a466c272535d2bbf4d301fb", default-features = false, features = ["os", "rustcrypto", "log"] }
-rs-matter-macros = { git = "https://github.com/project-chip/rs-matter", rev = "af3e49ac71c778f62a466c272535d2bbf4d301fb" }
+rs-matter = { git = "https://github.com/project-chip/rs-matter", rev = "a6785099f09055d57bb6185b69c4f67f34b3daf3", default-features = false, features = ["os", "rustcrypto", "log"] }
+rs-matter-macros = { git = "https://github.com/project-chip/rs-matter", rev = "a6785099f09055d57bb6185b69c4f67f34b3daf3" }
 # What the rs-matter engine implementation needs around rs-matter: the embassy time driver and
 # timer queue that rs-matter's timers run on under std, the async-io reactor for its UDP
 # sockets, socket2 for the explicit dual-stack bind, if-addrs for interface selection (with

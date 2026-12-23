@@ -514,7 +514,10 @@ fn unanswered_command_times_out() {
     let correlation = shared.issue();
     let started = Instant::now();
     let error = block_on_within(handler.response(correlation), Duration::from_secs(5)).unwrap_err();
-    assert_eq!(error.code(), rs_matter::error::ErrorCode::Failure);
+    assert_eq!(
+        error.code(),
+        rs_matter::dm::DmErrorCode::Status(rs_matter::dm::ImStatusErrorCode::Failure)
+    );
     assert!(started.elapsed() >= Duration::from_millis(100));
     // A late response is unknown.
     assert_eq!(
