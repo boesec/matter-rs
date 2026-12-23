@@ -296,6 +296,13 @@ async fn without_a_token_reads_are_open_to_local_clients_only() {
         let request = || call(route.method.clone(), &route.path).body(config_text());
         match route.access {
             Access::Read => {
+                // This configuration names no devices file: the answer that there is none
+                // shows as well that the request passed the gate.
+                let passed = if route.path.contains("/devices-file") {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::OK
+                };
                 for local in [
                     request(),
                     request().host("localhost:8080"),
@@ -303,7 +310,7 @@ async fn without_a_token_reads_are_open_to_local_clients_only() {
                     request().host("[::1]:8080").peer(Some("[::1]:40000")),
                 ] {
                     let answer = local.send(&app).await;
-                    assert_eq!(answer.status, StatusCode::OK, "{name}: {}", answer.text);
+                    assert_eq!(answer.status, passed, "{name}: {}", answer.text);
                 }
                 // A page that reaches the server under another name (DNS rebinding), and a
                 // client on another machine.
@@ -496,6 +503,7 @@ async fn validate_answers_the_diagnostics() {
         json!({
             "valid": false,
             "diagnostics": [{
+                "file": path.display().to_string(),
                 "severity": "error",
                 "line": 4,
                 "column": 17,
@@ -978,7 +986,13 @@ async fn reload_answers_with_its_report_and_the_status_keeps_it() {
             { "subject": "adapter `cellar`", "message": "the CA file cannot be read" },
         ],
         "diagnostics": [
-            { "severity": "warning", "line": 4, "column": 1, "message": "the token is short" },
+            {
+                "file": "config.toml",
+                "severity": "warning",
+                "line": 4,
+                "column": 1,
+                "message": "the token is short",
+            },
         ],
     });
     assert_eq!(answer.json(), expected);
@@ -1073,7 +1087,13 @@ async fn reload_that_changed_nothing_is_an_error_with_its_reason() {
             assert_eq!(
                 body["diagnostics"],
                 json!([
-                    { "severity": "error", "line": 4, "column": 1, "message": "the token is short" },
+                    {
+                        "file": "config.toml",
+                        "severity": "error",
+                        "line": 4,
+                        "column": 1,
+                        "message": "the token is short",
+                    },
                 ])
             );
         } else {

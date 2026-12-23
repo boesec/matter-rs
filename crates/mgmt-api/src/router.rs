@@ -24,7 +24,7 @@ use axum::routing::{MethodRouter, get, post, put};
 use matter_rs_adapter_api::{Health, NodeState};
 use matter_rs_config::{
     ConfigSource, Diagnostic, Error as ConfigError, REDACTED_PLACEHOLDER, Report, Severity,
-    redact_secrets, restore_secrets,
+    config_schema, mapping_schemas, redact_secrets, restore_secrets,
 };
 use matter_rs_engine::Secret;
 use serde_json::{Value, json};
@@ -33,6 +33,8 @@ pub use crate::auth::Access;
 use crate::auth::{Refusal, TokenVerifier, check};
 use crate::config_file::{self, Current};
 use crate::source::{ManagementSource, ReloadReport, ReloadResult};
+
+mod devices_file;
 
 /// The path prefix of every route.
 pub const API_PREFIX: &str = "/api/v1";
@@ -105,6 +107,25 @@ fn table() -> Vec<Entry> {
             Method::POST,
             Access::Token,
             post(reload_config),
+        ),
+        entry("/config/schema", Method::GET, Access::Read, get(schema)),
+        entry(
+            "/config/devices-file",
+            Method::GET,
+            Access::Read,
+            get(devices_file::get_devices_file),
+        ),
+        entry(
+            "/config/devices-file",
+            Method::PUT,
+            Access::Token,
+            put(devices_file::put_devices_file),
+        ),
+        entry(
+            "/config/devices-file/validate",
+            Method::POST,
+            Access::Read,
+            post(devices_file::validate_devices_file),
         ),
     ]
 }
@@ -554,6 +575,7 @@ fn if_match_names(header: &HeaderValue, etag: &str) -> bool {
 
 fn diagnostic_json(diagnostic: &Diagnostic) -> Value {
     json!({
+        "file": diagnostic.file,
         "severity": match diagnostic.severity {
             Severity::Error => "error",
             Severity::Warning => "warning",
@@ -592,6 +614,15 @@ async fn read_current(state: &AppState) -> Result<Current, ApiError> {
             "reading the configuration file failed",
         )),
     }
+}
+
+/// The schemas that describe the configuration: the schema of the file, and the schemas of a
+/// device's `mapping` table by adapter kind, which the file's schema leaves open.
+async fn schema() -> Json<Value> {
+    Json(json!({
+        "config": config_schema(),
+        "mappings": mapping_schemas(),
+    }))
 }
 
 async fn get_config(State(state): State<AppState>) -> Result<Response, ApiError> {
@@ -828,7 +859,7 @@ mod tests {
     #[test]
     fn every_route_is_under_the_prefix_and_listed_once() {
         let routes = routes();
-        assert_eq!(routes.len(), 8);
+        assert_eq!(routes.len(), 12);
         for route in &routes {
             assert!(route.path.starts_with(API_PREFIX), "{route:?}");
             let same = routes
@@ -851,7 +882,8 @@ mod tests {
             [
                 "GET /api/v1/pairing/code",
                 "PUT /api/v1/config",
-                "POST /api/v1/config/reload"
+                "POST /api/v1/config/reload",
+                "PUT /api/v1/config/devices-file"
             ]
         );
     }

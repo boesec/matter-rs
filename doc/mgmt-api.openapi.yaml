@@ -318,6 +318,190 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+  /api/v1/config/schema:
+    get:
+      operationId: getConfigSchema
+      summary: The schemas that describe the configuration.
+      description: |
+        The JSON schema (draft 2020-12) of the configuration file as this build of the service
+        reads it, and the JSON schemas of a device's `mapping` table by adapter kind, which the
+        file's schema leaves open because its keys depend on the kind of the device's adapter.
+        A client can generate forms from the two. Open on loopback when no token is configured.
+      security:
+        - bearerToken: []
+        - {}
+      responses:
+        "200":
+          description: The schemas.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConfigSchema"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /api/v1/config/devices-file:
+    get:
+      operationId: getDevicesFile
+      summary: The devices file, as TOML text and as JSON, without its secrets.
+      description: |
+        The file the configuration names with `devices_file`: a second file that holds
+        `[devices.<id>]` tables only. A file that is named but does not exist yet is shown as
+        an empty one (`exists` is false); the first write creates it. Secrets are replaced as
+        in `GET /api/v1/config`. Open on loopback when no token is configured.
+      security:
+        - bearerToken: []
+        - {}
+      responses:
+        "200":
+          description: The devices file.
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DevicesFile"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NoDevicesFile"
+        "500":
+          description: |
+            The configuration file or the devices file cannot be read (`config_unreadable`,
+            `devices_file_unreadable`), or the devices file is not valid TOML, so that it
+            cannot be shown without its secrets (`devices_file_not_shown`, with diagnostics).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    put:
+      operationId: putDevicesFile
+      summary: Replace the devices file.
+      description: |
+        The body is the new devices file as TOML text. It is checked first, as a part of the
+        configuration file as that is on disk, and written only when the configuration is
+        valid with it. The file is replaced atomically and the previous file is kept as
+        `<name>.bak` next to it; a file that did not exist is created, readable by its owner
+        only. The service does not reload: `POST /api/v1/config/reload` applies the devices.
+
+        The `If-Match` header must carry the entity tag of the version that was edited, as
+        `GET /api/v1/config/devices-file` returned it. The operation always needs the token.
+      parameters:
+        - name: If-Match
+          in: header
+          required: true
+          description: The entity tag of the devices file that was edited. `*` is not accepted.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        description: The devices file as TOML text, at most 256 KiB.
+        content:
+          application/toml:
+            schema:
+              type: string
+          text/plain:
+            schema:
+              type: string
+      responses:
+        "200":
+          description: The file was written.
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DevicesFileWritten"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NoDevicesFile"
+        "412":
+          description: |
+            The file is not the version `If-Match` names (`devices_file_changed`): it changed
+            on disk, or the service restarted since it was read. The `ETag` header names the
+            current version.
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/BodyTooLarge"
+        "422":
+          description: |
+            The configuration is not valid with this devices file (`invalid_devices_file`);
+            nothing was written.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "428":
+          description: The `If-Match` header is missing (`if_match_required`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "500":
+          description: |
+            The configuration file or the devices file cannot be read (`config_unreadable`,
+            `devices_file_unreadable`), or the devices file cannot be written
+            (`devices_file_not_written`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/config/devices-file/validate:
+    post:
+      operationId: validateDevicesFile
+      summary: Check a devices file without writing it.
+      description: |
+        The body is a devices file as TOML text. The configuration file is loaded as it is on
+        disk with the body as its devices file, exactly as `PUT /api/v1/config/devices-file`
+        would check it. The answer lists every error and warning of both files; `file` says
+        which one a diagnostic is about. Nothing is written. Open on loopback when no token is
+        configured.
+      security:
+        - bearerToken: []
+        - {}
+      requestBody:
+        required: true
+        description: The devices file as TOML text, at most 256 KiB.
+        content:
+          application/toml:
+            schema:
+              type: string
+          text/plain:
+            schema:
+              type: string
+      responses:
+        "200":
+          description: The result of the check, for a valid and for an invalid file.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Validation"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NoDevicesFile"
+        "413":
+          $ref: "#/components/responses/BodyTooLarge"
 components:
   securitySchemes:
     bearerToken:
@@ -359,6 +543,14 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/Error"
+    NoDevicesFile:
+      description: |
+        `no_devices_file`: the configuration names no devices file (`devices_file`), or this
+        build has no bridge role and reads none.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
     BodyTooLarge:
       description: The body is larger than 256 KiB (`body_too_large`).
       content:
@@ -383,8 +575,13 @@ components:
             $ref: "#/components/schemas/Diagnostic"
     Diagnostic:
       type: object
-      required: [severity, line, column, message]
+      required: [file, severity, line, column, message]
       properties:
+        file:
+          type: string
+          description: |
+            The file the diagnostic is about: the configuration file or its devices file, as
+            the answers' `path` names them.
         severity:
           type: string
           enum: [error, warning]
@@ -669,5 +866,66 @@ components:
         diagnostics:
           type: array
           description: The warnings about the written configuration.
+          items:
+            $ref: "#/components/schemas/Diagnostic"
+    ConfigSchema:
+      type: object
+      required: [config, mappings]
+      properties:
+        config:
+          type: object
+          description: The JSON schema of the configuration file.
+        mappings:
+          type: object
+          description: |
+            The JSON schema of a device's `mapping` table, by adapter kind (`mqtt`), for every
+            kind of this build whose adapters take devices.
+          additionalProperties:
+            type: object
+    DevicesFile:
+      type: object
+      required: [path, exists, etag, redacted, toml, devices]
+      properties:
+        path:
+          type: string
+          description: The devices file the configuration names.
+        exists:
+          type: boolean
+          description: False when the file does not exist yet; it is then shown as an empty one.
+        etag:
+          type: string
+          description: The entity tag, as in the `ETag` header.
+        redacted:
+          type: string
+          const: <redacted>
+          description: The placeholder that stands for a secret.
+        toml:
+          type: string
+          description: The text of the file, comments and layout included, secrets replaced.
+        devices:
+          type: object
+          description: The `[devices.<id>]` tables of the file as JSON.
+    DevicesFileWritten:
+      type: object
+      required: [restart_required, path, etag, diagnostics]
+      properties:
+        restart_required:
+          type: boolean
+          const: true
+          description: |
+            Writing does not apply the devices. The service applies them at its next start;
+            `POST /api/v1/config/reload` applies them to a running service.
+        path:
+          type: string
+          description: The file that was written.
+        backup:
+          type: string
+          description: The previous file; absent when the write created the file.
+        etag:
+          type: string
+          description: The entity tag of the written file, as in the `ETag` header.
+        diagnostics:
+          type: array
+          description: The warnings about the configuration with the written devices file.
           items:
             $ref: "#/components/schemas/Diagnostic"

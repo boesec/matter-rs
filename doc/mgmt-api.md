@@ -49,9 +49,9 @@ behind a reverse proxy that adds TLS. The token travels in clear text.
 | | No token configured | Token configured |
 |---|---|---|
 | Where it may listen | loopback addresses only; another address is refused when the file is loaded | any address |
-| `GET /status`, `/devices`, `/pairing`, `/config`, `POST /config/validate` | open to clients on the same machine | token |
+| `GET /status`, `/devices`, `/pairing`, `/config`, `/config/schema`, `/config/devices-file`, `POST /config/validate`, `/config/devices-file/validate` | open to clients on the same machine | token |
 | `GET /pairing/code` | `403 token_required` | token |
-| `PUT /config` | `403 token_required` | token |
+| `PUT /config`, `PUT /config/devices-file` | `403 token_required` | token |
 | `POST /config/reload` | `403 token_required` | token |
 
 - The token is sent as `Authorization: Bearer <token>` and compared in constant time. A wrong or
@@ -85,9 +85,13 @@ body may be at most 256 KiB (`413 body_too_large`).
 | `GET /pairing` | `discriminator`, `vendor_id`, `product_id`, `commissioned`, `window_open`. Never the passcode or a pairing code |
 | `GET /pairing/code` | `qr_payload` and `manual_code`. Always needs the token |
 | `GET /config` | The configuration file as `toml` text and as `config` JSON, with every secret replaced by `"<redacted>"`, and its entity tag (`etag`, also the `ETag` header) |
-| `POST /config/validate` | Body: the TOML text. `valid` and the `diagnostics` (severity, line, column, message) the loader reports; nothing is written |
+| `POST /config/validate` | Body: the TOML text. `valid` and the `diagnostics` (file, severity, line, column, message) the loader reports; nothing is written |
 | `PUT /config` | Body: the TOML text; header `If-Match` with the entity tag. Validates, then replaces the file |
 | `POST /config/reload` | No body. Reads the file again and applies what a running service can apply; answers with the reload report. Always needs the token |
+| `GET /config/schema` | `config`: the JSON schema of the configuration file as this build reads it; `mappings`: the JSON schema of a device's `mapping` table by adapter kind |
+| `GET /config/devices-file` | The devices file the configuration names with `devices_file`: `toml` text, `devices` JSON, `exists` and its entity tag |
+| `POST /config/devices-file/validate` | Body: the TOML text of a devices file. Checks the configuration with it; `valid` and the `diagnostics` of both files |
+| `PUT /config/devices-file` | Body: the TOML text; header `If-Match` with the entity tag. Validates, then replaces or creates the file. Always needs the token |
 
 Status and devices describe the configuration the service runs with: the one it was started
 with, changed by every reload since. A written configuration takes effect with a reload, as far
@@ -99,7 +103,8 @@ Every error has the same shape; `error` is a stable code, `message` is for peopl
 
 ```json
 { "error": "invalid_config", "message": "the configuration is not valid and was not written",
-  "diagnostics": [ { "severity": "error", "line": 3, "column": 9, "message": "..." } ] }
+  "diagnostics": [ { "file": "/etc/matter-rs/config.toml", "severity": "error", "line": 3,
+                     "column": 9, "message": "..." } ] }
 ```
 
 | Status | Codes |
@@ -107,13 +112,13 @@ Every error has the same shape; `error` is a stable code, `message` is for peopl
 | `400` | `bad_request` (the body is not UTF-8 text or cannot be read) |
 | `401` | `unauthorized` |
 | `403` | `token_required`, `not_local`, `host_not_allowed` |
-| `404`, `405` | `not_found`, `method_not_allowed` |
+| `404`, `405` | `not_found`, `no_devices_file` (the configuration names none), `method_not_allowed` |
 | `409` | `reload_refused` (the reloaded file needs more endpoints than the node runs with) |
-| `412` | `config_changed` (the answer carries the current `ETag`) |
+| `412` | `config_changed`, `devices_file_changed` (the answer carries the current `ETag`) |
 | `413` | `body_too_large` |
-| `422` | `invalid_config` (with `diagnostics`) |
+| `422` | `invalid_config`, `invalid_devices_file` (with `diagnostics`) |
 | `428` | `if_match_required` |
-| `500` | `config_unreadable`, `config_not_shown`, `config_not_written`, `internal` |
+| `500` | `config_unreadable`, `config_not_shown`, `config_not_written`, `devices_file_unreadable`, `devices_file_not_shown`, `devices_file_not_written`, `internal` |
 | `503` | `pairing_code_unavailable`, `reload_unavailable` |
 
 Error messages and diagnostics never contain a secret.
@@ -154,6 +159,40 @@ curl -s -H "$auth" -H "If-Match: $etag" -X PUT --data-binary @edited.toml $api/c
 - **Not applied by the write.** The answer says `"restart_required": true`: writing the file
   changes nothing in the running node. A reload (below) applies what a running service can
   apply; a restart applies everything.
+
+## The devices file and the schemas
+
+A configuration may keep its devices in a second file (`devices_file`, see the
+[configuration reference](config.md)). The API reads, checks and writes that file with the same
+rules as the configuration file: the placeholder for secrets, `If-Match` with the entity tag,
+validation before the write, an atomic write with a `<name>.bak` beside it, the token for the
+write, and no effect on the running node before a reload.
+
+```sh
+curl -s -H "$auth" $api/config/devices-file | jq -r .toml > devices.toml
+etag=$(curl -s -H "$auth" $api/config/devices-file | jq -r .etag)
+
+$EDITOR devices.toml
+curl -s -H "$auth" --data-binary @devices.toml $api/config/devices-file/validate
+curl -s -H "$auth" -H "If-Match: $etag" -X PUT --data-binary @devices.toml $api/config/devices-file
+curl -s -H "$auth" -X POST $api/config/reload
+```
+
+- **Checked as a part of the configuration.** The configuration file is loaded as it is on disk
+  with the sent text as its devices file. The diagnostics are those of both files; `file` says
+  which one a diagnostic is about. A devices file is therefore not valid while the
+  configuration file is not.
+- **A file that does not exist yet.** When the configuration names a devices file that is not
+  there, `GET` shows an empty one with `"exists": false`, and the first `PUT` creates it,
+  readable by its owner only; that answer has no `backup`.
+- **No devices file.** When the configuration names none, the three routes answer
+  `404 no_devices_file`. The devices are then in the configuration file itself.
+
+`GET /config/schema` returns what describes the two files, for clients that build forms:
+`config` is the JSON schema of the configuration file, the same as `matter-rs schema` prints,
+and `mappings` holds the JSON schema of a device's `mapping` table for every adapter kind of the
+build (`mqtt`). The file's schema leaves `mapping` open, because its keys depend on the kind of
+the adapter the device names.
 
 ## Reloading the configuration
 
