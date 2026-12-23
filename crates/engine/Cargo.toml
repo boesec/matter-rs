@@ -34,5 +34,9 @@ required-features = ["testing"]
 name = "contract_fake"
 required-features = ["testing"]
 
+[[test]]
+name = "fake_controller"
+required-features = ["testing"]
+
 [lints]
 workspace = true
