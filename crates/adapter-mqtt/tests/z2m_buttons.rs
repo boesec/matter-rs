@@ -335,6 +335,23 @@ fn gestures_are_recognised_with_the_name_before_or_after() {
                 vec![("long", "long-press"), ("long_release", "long-release")],
             )],
         ),
+        // A device that reports its short press only as a release: the plain release is the
+        // short press, the release of its own ends the long press.
+        (
+            json!([
+                "button_a_release",
+                "button_a_longpress",
+                "button_a_longpress_release"
+            ]),
+            vec![(
+                "button_a",
+                vec![
+                    ("button_a_longpress", "long-press"),
+                    ("button_a_longpress_release", "long-release"),
+                    ("button_a_release", "press"),
+                ],
+            )],
+        ),
         (
             json!(["up_hold", "up_hold_release", "up_long_release"]),
             vec![(

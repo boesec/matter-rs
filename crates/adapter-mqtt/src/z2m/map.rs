@@ -50,7 +50,7 @@
 //! button: `single`, `1_double`, `left_hold`, or, on remotes that send commands,
 //! `brightness_move_up`. The import makes one part per button ([`buttons`]): the values that
 //! are a gesture (`single`, `double`, `triple`, `quadruple`, `hold`, `long`, `release`,
-//! `long_release`, `hold_release`), alone or with the button's name before or after, are
+//! `long_release`, `hold_release`, `longpress`, `longpress_release`), alone or with the button's name before or after, are
 //! grouped by that name into one part with the matching events; every other value is a
 //! command and becomes a part of its own that reports a single press.
 //!
@@ -1647,7 +1647,8 @@ const UNNAMED_BUTTON: &str = "button";
 /// The gestures an action value can name, with their events. A longer word comes before the
 /// words it ends or starts with, so that `long_release` is not read as a `release` of the
 /// button `long`.
-const GESTURES: [(&str, SwitchEvent); 9] = [
+const GESTURES: [(&str, SwitchEvent); 11] = [
+    ("longpress_release", SwitchEvent::LongRelease),
     ("long_release", SwitchEvent::LongRelease),
     ("hold_release", SwitchEvent::LongRelease),
     ("quadruple", SwitchEvent::MultiPress(4)),
@@ -1656,20 +1657,21 @@ const GESTURES: [(&str, SwitchEvent); 9] = [
     ("double", SwitchEvent::MultiPress(2)),
     ("triple", SwitchEvent::MultiPress(3)),
     ("hold", SwitchEvent::LongPress),
+    ("longpress", SwitchEvent::LongPress),
     ("long", SwitchEvent::LongPress),
 ];
 
 /// What an action value is: a gesture on a button, with the button's name (empty when the
-/// value is the gesture alone), or `None` for a command.
+/// value is the gesture alone) and the gesture's word, or `None` for a command.
 ///
 /// The gesture is a word of its own, joined to the name with `_`: after it (`1_single`,
 /// `button_2_double`) or before it (`single_left`).
-fn gesture(value: &str) -> Option<(&str, SwitchEvent)> {
+fn gesture(value: &str) -> Option<(&str, SwitchEvent, &'static str)> {
     // ASCII lower case keeps every byte offset.
     let lower = value.to_ascii_lowercase();
     for (word, event) in GESTURES {
         if lower == word {
-            return Some(("", event));
+            return Some(("", event, word));
         }
     }
     for (word, event) in GESTURES {
@@ -1678,7 +1680,7 @@ fn gesture(value: &str) -> Option<(&str, SwitchEvent)> {
             .and_then(|name| name.strip_suffix('_'))
             && !name.is_empty()
         {
-            return Some((&value[..name.len()], event));
+            return Some((&value[..name.len()], event, word));
         }
     }
     for (word, event) in GESTURES {
@@ -1687,11 +1689,17 @@ fn gesture(value: &str) -> Option<(&str, SwitchEvent)> {
             .and_then(|name| name.strip_prefix('_'))
             && !name.is_empty()
         {
-            return Some((&value[value.len() - name.len()..], event));
+            return Some((&value[value.len() - name.len()..], event, word));
         }
     }
     None
 }
+
+/// The word of a gesture that is a plain release.
+const PLAIN_RELEASE: &str = "release";
+
+/// The words of the gestures that end a long press for certain.
+const LONG_RELEASES: [&str; 3] = ["longpress_release", "long_release", "hold_release"];
 
 /// Groups the action values of a device into buttons, in the order in which the values name
 /// them, and returns the values that are left out.
@@ -1700,6 +1708,9 @@ fn gesture(value: &str) -> Option<(&str, SwitchEvent)> {
 ///   make one part.
 /// - Every other value is a command (`on`, `brightness_move_up`, `arrow_left_click`) and is a
 ///   button of its own with a single press.
+/// - A release is the end of a long press, unless the button also has a release of its own for
+///   the long press (`long_release`, `hold_release`, `longpress_release`): then the plain
+///   `release` is the end of a short press, a `press`.
 /// - A release is the end of a long press. A button whose values have a release but no hold
 ///   or long press cannot report it, so the release is left out; so is a value that is empty,
 ///   listed before (values are matched case-insensitively) or not printable.
@@ -1707,6 +1718,10 @@ pub(super) fn buttons(values: &[String]) -> (Vec<Button>, Vec<String>) {
     let mut buttons: Vec<(String, Button)> = Vec::new();
     let mut left_out = Vec::new();
     let mut seen: Vec<&str> = Vec::new();
+    // The plain releases (button key, value) and the buttons with a release of their own for
+    // the long press.
+    let mut plain_releases: Vec<(String, String)> = Vec::new();
+    let mut long_released: Vec<String> = Vec::new();
     for value in values {
         let text = value.trim();
         if text.is_empty() || seen.iter().any(|known| known.eq_ignore_ascii_case(text)) {
@@ -1718,16 +1733,27 @@ pub(super) fn buttons(values: &[String]) -> (Vec<Button>, Vec<String>) {
             continue;
         }
         // The key keeps a command apart from a button that happens to have its name.
-        let (key, label, event) = match gesture(value) {
-            Some(("", event)) => (String::from("button:"), UNNAMED_BUTTON, event),
-            Some((name, event)) => (format!("button:{}", name.to_ascii_lowercase()), name, event),
+        let (key, label, event, word) = match gesture(value) {
+            Some(("", event, word)) => (String::from("button:"), UNNAMED_BUTTON, event, word),
+            Some((name, event, word)) => (
+                format!("button:{}", name.to_ascii_lowercase()),
+                name,
+                event,
+                word,
+            ),
             None => (
                 format!("command:{}", value.to_ascii_lowercase()),
                 value.as_str(),
                 SwitchEvent::Press,
+                "",
             ),
         };
         let action = (value.clone(), event);
+        if word == PLAIN_RELEASE {
+            plain_releases.push((key.clone(), value.clone()));
+        } else if LONG_RELEASES.contains(&word) {
+            long_released.push(key.clone());
+        }
         match buttons.iter_mut().find(|(known, _)| *known == key) {
             Some((_, button)) => button.actions.push(action),
             None => buttons.push((
@@ -1737,6 +1763,20 @@ pub(super) fn buttons(values: &[String]) -> (Vec<Button>, Vec<String>) {
                     actions: vec![action],
                 },
             )),
+        }
+    }
+    // A plain release next to a release of its own for the long press is the end of a short
+    // press: this is a device that reports a short press only as its release.
+    for (key, value) in &plain_releases {
+        if !long_released.contains(key) {
+            continue;
+        }
+        if let Some((_, button)) = buttons.iter_mut().find(|(known, _)| known == key) {
+            for (action, event) in &mut button.actions {
+                if action == value {
+                    *event = SwitchEvent::Press;
+                }
+            }
         }
     }
     let mut kept = Vec::new();

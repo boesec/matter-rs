@@ -859,7 +859,16 @@ makes **one `generic-switch` part per button** from the values the expose lists,
 | `single` | `press` |
 | `double`, `triple`, `quadruple` | `multi-press-2`, `multi-press-3`, `multi-press-4` |
 | `hold`, `long` | `long-press` |
-| `release`, `long_release`, `hold_release` | `long-release` |
+| `release`, `long_release`, `hold_release`, `longpress_release` | `long-release` |
+| `longpress` (as `hold` and `long`) | `long-press` |
+| `release` of a button that also has `long_release`, `hold_release` or `longpress_release` | `press` |
+
+A device that reports a short press only as its release (`button_1_release` next to
+`button_1_longpress` and `button_1_longpress_release`) is one part per button: its plain `release`
+is the end of a short press and becomes `press`, so a controller sees `InitialPress` and
+`ShortRelease`, while `longpress` is the long press and `longpress_release` ends it. Where a
+button has a release but no release of its own for the long press, the `release` ends the long
+press as before.
 
 Each part states the Switch features of its own gestures (see the table of features in
 [Buttons](#27-buttons-actions-become-switch-events)): a command reports a single press only,
