@@ -1,0 +1,96 @@
+//! The error type of the controller role.
+
+use alloc::string::String;
+
+use matter_rs_engine::{AttestationFindingKind, NodeId};
+
+/// Error of the controller role.
+///
+/// Errors of the engine facade are wrapped in [`Error::Engine`] rather than re-exported.
+/// Messages name keys, node ids and finding kinds, never secrets.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    /// An error of the engine facade.
+    #[error("engine error")]
+    Engine(#[from] matter_rs_engine::Error),
+    /// The storage failed while the controller read or wrote its own state.
+    #[error("storage error")]
+    Storage(#[from] matter_rs_engine::StorageError),
+    /// A record of the controller's own state cannot be read. It is left as it is: replacing
+    /// it with a fresh one could hand out a node id a device already has.
+    #[error("the stored record {key} cannot be read")]
+    CorruptRecord {
+        /// The storage key of the record.
+        key: &'static str,
+    },
+    /// The id is no operational node id.
+    #[error("{0} is no operational node id")]
+    InvalidNodeId(NodeId),
+    /// Every operational node id has been handed out.
+    #[error("no node id is left")]
+    NodeIdsExhausted,
+    /// A configuration names an attestation finding this build does not know.
+    #[error("unknown attestation finding {term:?}")]
+    UnknownFinding {
+        /// The term as the configuration wrote it.
+        term: String,
+    },
+    /// A configuration accepts an attestation finding that no configuration may accept.
+    #[error("the attestation finding {0} can never be accepted")]
+    FindingNeverAccepted(AttestationFindingKind),
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::{String, ToString};
+
+    use matter_rs_engine::{AttestationFindingKind, NodeId, StorageError};
+
+    use super::Error;
+
+    #[test]
+    fn error_is_core_error() {
+        fn assert_error<E: core::error::Error + Send + Sync + 'static>() {}
+        assert_error::<Error>();
+    }
+
+    #[test]
+    fn messages_name_what_is_wrong() {
+        assert_eq!(
+            Error::CorruptRecord {
+                key: "controller/node-ids/next"
+            }
+            .to_string(),
+            "the stored record controller/node-ids/next cannot be read"
+        );
+        assert_eq!(
+            Error::InvalidNodeId(NodeId::new(0)).to_string(),
+            "0x0000000000000000 is no operational node id"
+        );
+        assert_eq!(Error::NodeIdsExhausted.to_string(), "no node id is left");
+        assert_eq!(
+            Error::UnknownFinding {
+                term: String::from("unknown-paa")
+            }
+            .to_string(),
+            "unknown attestation finding \"unknown-paa\""
+        );
+        assert_eq!(
+            Error::FindingNeverAccepted(AttestationFindingKind::NonceMismatch).to_string(),
+            "the attestation finding nonce-mismatch can never be accepted"
+        );
+    }
+
+    #[test]
+    fn facade_errors_are_wrapped_with_source() {
+        let error = Error::from(StorageError::Backend {
+            message: String::from("disk full"),
+        });
+        assert_eq!(error.to_string(), "storage error");
+        assert!(core::error::Error::source(&error).is_some());
+        let error = Error::from(matter_rs_engine::Error::NotRunning);
+        assert_eq!(error.to_string(), "engine error");
+        assert!(core::error::Error::source(&error).is_some());
+    }
+}

@@ -1,0 +1,71 @@
+//! Controller role of matter-rs (layer 2).
+//!
+//! The controller commissions Matter devices into a fabric of its own and controls them. It
+//! sees the Matter engine only through the controller contract of the engine facade
+//! ([`matter_rs_engine::controller`]) and never names an engine implementation.
+//!
+//! The crate is `no_std` with `alloc` unless the default `std` feature is enabled, and
+//! runtime-neutral: it names no executor and no clock.
+//!
+//! # What is here
+//!
+//! The parts of the role that are decisions rather than machinery, each a small, pure piece
+//! that the later parts build on:
+//!
+//! - **Node ids** ([`NodeIdAllocator`]): the engine leaves the node id of a commissioned
+//!   device to the product. The allocator hands them out in ascending order, never twice and
+//!   never the controller's own, and records each one in the storage before it is used.
+//! - **The resubscription schedule** ([`backoff`]): how long to wait before the attempt with
+//!   a given retry index, as a pure function of the index and a random source. It is the
+//!   schedule of the Matter SDK; its source is cited in the module.
+//! - **The attestation policy** ([`attestation`]): the mapping from the terms a configuration
+//!   uses to the [`AttestationPolicy`](matter_rs_engine::AttestationPolicy) a commissioning is
+//!   run with, which refuses terms that no configuration may accept.
+//!
+//! The registry of commissioned nodes and the subscription state machine that uses the
+//! schedule are not here yet.
+//!
+//! # Example
+//!
+//! ```
+//! use std::sync::Arc;
+//! use std::time::Duration;
+//!
+//! use matter_rs_controller::backoff::resubscribe_delay;
+//! use matter_rs_controller::{attestation, NodeIdAllocator};
+//! use matter_rs_engine::{AttestationFindingKind, MemoryStorage, NodeId};
+//!
+//! // Node ids for the devices to commission; the controller itself is node 1.
+//! let mut ids = NodeIdAllocator::load(Arc::new(MemoryStorage::new()), NodeId::new(1))?;
+//! assert_eq!(ids.allocate()?, NodeId::new(2));
+//! assert_eq!(ids.allocate()?, NodeId::new(3));
+//!
+//! // The policy for a configuration that admits development devices.
+//! let policy = attestation::attestation_policy(["unknown-root", "test-declaration-signer"])?;
+//! assert!(policy.accepts(AttestationFindingKind::UnknownRoot));
+//! assert!(attestation::attestation_policy(["nonce-mismatch"]).is_err());
+//!
+//! // The wait before the third resubscription attempt (index 2): between 3 s and 10 s.
+//! let mut random = || 4_000_u32;
+//! let wait = resubscribe_delay(2, &mut random, Duration::ZERO);
+//! assert_eq!(wait, Duration::from_secs(7));
+//! # Ok::<(), matter_rs_controller::Error>(())
+//! ```
+//!
+//! Unsafe code is forbidden in every crate of this workspace, twice over: by the workspace lint
+//! and by the attribute at the crate root; doc tests inherit the rule through
+//! `#![doc(test(attr(forbid(unsafe_code))))]`.
+
+#![cfg_attr(not(feature = "std"), no_std)]
+#![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
+
+extern crate alloc;
+
+pub mod attestation;
+pub mod backoff;
+mod error;
+mod node_id;
+
+pub use error::Error;
+pub use node_id::{NODE_ID_KEY, NodeIdAllocator};

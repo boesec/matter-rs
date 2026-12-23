@@ -32,10 +32,10 @@ lower layers (section 3).
 
 | Package | Directory | Layer | `no_std` | Responsibility | Status |
 |---|---|---|---|---|---|
-| `matter-rs-engine` | `crates/engine` | 0 engine facade | yes | Engine-neutral contract: ids, dynamic values, endpoint descriptions with semantic tags, events, storage contract, errors, `Secret<T>`; fake engine behind the `testing` feature | contract in place; the controller extension follows |
+| `matter-rs-engine` | `crates/engine` | 0 engine facade | yes | Engine-neutral contract: ids, dynamic values, endpoint descriptions with semantic tags, events, storage contract, errors, `Secret<T>`; the controller contract (commission, read, write, invoke, subscribe on other nodes, with per-path results and attestation findings decided by a policy); fake engines behind the `testing` feature | contract in place for the device node and for the controller, each with an engine-agnostic contract suite and a fake engine; the fake controller simulates devices on a clock the test moves |
 | `matter-rs-engine-rsmatter` | `crates/engine-rsmatter` | 1 engine implementation | no | The only crate that depends on rs-matter; runs it on a dedicated thread | engine in place: node bring-up, dual-stack socket, built-in mDNS, storage over the facade, endpoints and values, commissioning and fabrics, pairing info; dynamic endpoints as far as the pinned revision allows (see its rustdoc) |
 | `matter-rs-bridge` | `crates/bridge` | 2 role | yes | Aggregator, bridged devices, endpoint numbering, device types | bridge role in place: stable endpoint numbering, composed devices, Bridged Device Basic Information, the twelve device kinds of the first release with pass-through cluster semantics, semantic tags in the Descriptor `TagList`, typed device API |
-| `matter-rs-controller` | `crates/controller` | 2 role | yes | Controller role: commission and control devices | planned (release 2) |
+| `matter-rs-controller` | `crates/controller` | 2 role | yes | Controller role: commission and control devices | first parts in place: node-id allocation, the resubscription schedule of the Matter SDK as a pure function, the mapping from configuration terms to the attestation policy; the node registry and the subscription state machine follow (release 2) |
 | `matter-rs-adapter-api` | `crates/adapter-api` | 3 adapter contract | yes | Trait and types every adapter implements | contract in place: adapter trait, context with device registrar and command stream, health, factory trait, tokio supervisor with isolation, restart with backoff and routing by ownership, mock adapter behind `testing`; author guide in `doc/adapters.md` |
 | `matter-rs-adapter-mqtt` | `crates/adapter-mqtt` | 4 adapter | no | MQTT adapter along mqtt-smarthome; public contract in `doc/mqtt.md` | adapter in place: declarative device mapping with the mqtt-smarthome convention as default and a fixed set of transforms, status to attributes and commands to `set` messages, reachability from the source's `connected`, the bridge as an mqtt-smarthome 2.0 instance, reconnect with backoff; TLS (`mqtts://`) with rustls and the ring provider behind the feature `tls`, trusting a CA file or the system roots, without client certificates or an insecure mode; fuzz target for the parsers |
 | `matter-rs-config` | `crates/config` | 5 config | no | TOML config model, validation, schema; generated reference in `doc/` | config model, validation, schema and reference in place; the `mqtt` adapter kind with its secrets and the `[devices]` section, whose mappings are checked against the rules of the adapter's kind with locations |
@@ -123,8 +123,8 @@ it keeps the same facade.
 
 ## 5. The `no_std` tier
 
-Three crates build without the standard library: `matter-rs-engine`, `matter-rs-adapter-api` and
-`matter-rs-bridge`. Each is `#![cfg_attr(not(feature = "std"), no_std)]` with
+Four crates build without the standard library: `matter-rs-engine`, `matter-rs-adapter-api`,
+`matter-rs-bridge` and `matter-rs-controller`. Each is `#![cfg_attr(not(feature = "std"), no_std)]` with
 `extern crate alloc`, and each has a `std` feature that is on by default. Product crates on the
 std tier depend on them with `std` enabled; an embedded build turns the default features off.
 `matter-rs-engine-rsmatter` is a std crate (threads, sockets, files); a microcontroller engine is
@@ -135,7 +135,7 @@ a separate crate, not a feature of it.
 
 ```sh
 cargo check -p matter-rs-engine -p matter-rs-adapter-api -p matter-rs-bridge \
-    --no-default-features --target thumbv7em-none-eabihf
+    -p matter-rs-controller --no-default-features --target thumbv7em-none-eabihf
 ```
 
 locally (`scripts/check.sh`, `scripts/check.ps1`) and in CI. A std dependency that slips into one

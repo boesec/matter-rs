@@ -9,10 +9,11 @@ use common::{read, workspace_packages, workspace_root};
 
 /// The crates that build without the standard library. They are `no_std` unless their default
 /// `std` feature is on; the CI checks them against a bare-metal target.
-const NO_STD_TIER: [&str; 3] = [
+const NO_STD_TIER: [&str; 4] = [
     "matter-rs-engine",
     "matter-rs-adapter-api",
     "matter-rs-bridge",
+    "matter-rs-controller",
 ];
 
 #[test]
@@ -36,6 +37,7 @@ fn workspace_has_every_expected_crate() {
         "matter-rs-engine",
         "matter-rs-engine-rsmatter",
         "matter-rs-bridge",
+        "matter-rs-controller",
         "matter-rs-adapter-api",
         "matter-rs-adapter-mqtt",
         "matter-rs-config",
