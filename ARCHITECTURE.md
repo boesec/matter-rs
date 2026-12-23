@@ -229,7 +229,9 @@ Features of the binary package `matter-rs`:
 | `clusters-<group>` | per group | A group of cluster implementations in the bridge role; the groups are defined with the bridge |
 
 Library crates carry only the features that the binary forwards to them, plus `std` on the
-`no_std` tier. The binary builds with its defaults and with
+`no_std` tier. The engine facade has one more, `controller`: the controller contract, which the
+controller role crate turns on, so that a build without `role-controller` contains nothing of
+it. The binary builds with its defaults and with
 `--no-default-features --features role-bridge`; CI checks both, so that a minimal build selects
 only its own features.
 

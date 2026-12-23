@@ -22,10 +22,11 @@
 //! - **The engine contract**: [`Engine`] starts a node, [`Running`] drives it, [`Event`]s come
 //!   back, [`Response`]s with a [`Status`] go in. The guarantees every implementation keeps are
 //!   listed in the [`engine`] module.
-//! - **The controller contract** in the [`controller`] module: [`ControllerEngine`] starts a
-//!   controller, [`ControllerRunning`] commissions devices and reads, writes, invokes and
-//!   subscribes on them, [`ControllerEvent`]s come back. An engine that is no controller says
-//!   so through [`Engine::controller`].
+//! - **The controller contract** in the `controller` module, behind the feature `controller`:
+//!   `ControllerEngine` starts a controller, `ControllerRunning` commissions devices and reads,
+//!   writes, invokes and subscribes on them, `ControllerEvent`s come back. An engine that is no
+//!   controller says so through `Engine::controller`. A build without the feature contains
+//!   nothing of it.
 //! - **Errors** ([`Error`]) and the [`Secret`] wrapper for passcodes, keys and pairing codes.
 //! - **The fake engine** [`testing::FakeEngine`] behind the `testing` feature, for testing
 //!   product code without a Matter stack.
@@ -178,6 +179,7 @@ extern crate alloc;
 
 #[cfg(feature = "testing")]
 pub mod contract;
+#[cfg(feature = "controller")]
 pub mod controller;
 mod description;
 pub mod engine;
@@ -191,6 +193,7 @@ mod storage;
 pub mod testing;
 mod value;
 
+#[cfg(feature = "controller")]
 pub use controller::{
     AttestationFinding, AttestationFindingKind, AttestationPolicy, AttestationTrust,
     AttributeOutcome, AttributePath, AttributeReport, AttributeWrite, CommandPath, Commissionable,

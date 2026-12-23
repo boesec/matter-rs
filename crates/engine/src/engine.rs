@@ -67,6 +67,7 @@ use core::future::Future;
 use core::pin::Pin;
 use core::time::Duration;
 
+#[cfg(feature = "controller")]
 use crate::controller::ControllerEngine;
 use crate::description::EndpointDescription;
 #[cfg(doc)]
@@ -123,6 +124,9 @@ pub trait Engine: Send + Sync {
     /// only serves a device node needs no change, and a product that wants the controller role
     /// finds out before it starts anything. The limits of the controller are
     /// [`ControllerEngine::controller_capabilities`].
+    ///
+    /// The method exists with the feature `controller` only.
+    #[cfg(feature = "controller")]
     fn controller(&self) -> Option<&dyn ControllerEngine> {
         None
     }

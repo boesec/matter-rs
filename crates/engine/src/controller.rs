@@ -8,6 +8,10 @@
 //! engine produces. An engine that is no controller says so: its
 //! [`Engine::controller`](crate::Engine::controller) is `None`.
 //!
+//! The whole contract is behind the feature `controller` of this crate, which is off by
+//! default and which the controller role turns on: a product that is built without the role
+//! contains nothing of the contract, not even the controller variants of [`Error`].
+//!
 //! Everything is phrased in the product's terms with dynamic [`Value`]s. The engine carries no
 //! cluster knowledge here either: a path names raw ids, a result is a value or a status.
 //!
