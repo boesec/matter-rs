@@ -127,6 +127,7 @@ cargo xtask ui --check    # compare what the sources build with the committed fi
 After a change to `crates/ui-app` or `crates/ui-core`, or to a dependency of them in
 `Cargo.lock`, run `cargo xtask ui` and commit the result with the change. The build is
 reproducible (pinned toolchain and dependencies, the `wasm-bindgen` command in the version of
-the crate, the paths of the build machine mapped away), and CI rebuilds the bundle on Linux and
+the crate, the paths of the build machine mapped away, and the one export name that still
+carries a hash of such a path set to zeros), and CI rebuilds the bundle on Linux and
 fails when it differs from the committed one; `cargo xtask ui` tells which version of the
 command it needs.

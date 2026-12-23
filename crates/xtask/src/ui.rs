@@ -12,6 +12,12 @@
 //! command must have the version of the `wasm-bindgen` crate in the lock file, and the paths of
 //! this machine (the workspace, cargo's home, the toolchain) are mapped to fixed names in the
 //! compiled code.
+//!
+//! One name in the module still depends on the machine and is made the same afterwards: a
+//! dependency of Leptos (`wasm_split_helpers`) exports a marker whose name ends in a hash of
+//! the absolute path of its own manifest, which lies in cargo's home. Nothing refers to the
+//! export by its name (code splitting, which would, is not used), so the hash is replaced by
+//! zeros in the written module ([`normalize_markers`]).
 
 use std::ffi::OsString;
 use std::fs;
@@ -194,7 +200,46 @@ fn build(workspace: &Workspace, out: &Path) -> Result<(), String> {
     if !status.success() {
         return Err(String::from("wasm-bindgen failed"));
     }
+
+    let module_path = out.join("app_bg.wasm");
+    let mut module =
+        fs::read(&module_path).map_err(|error| format!("{}: {error}", module_path.display()))?;
+    if normalize_markers(&mut module) > 0 {
+        fs::write(&module_path, &module)
+            .map_err(|error| format!("{}: {error}", module_path.display()))?;
+    }
     Ok(())
+}
+
+/// The name of the marker export, up to the hash of a path on the building machine.
+const MARKER_PREFIX: &[u8] = b"_WASM_SPLIT_MARKER_";
+/// The length of that hash: hexadecimal digits.
+const MARKER_HASH_LENGTH: usize = 16;
+
+/// Replaces the machine-dependent hash in the name of every marker export by zeros and
+/// returns how many names were changed. The name keeps its length, so the module stays what
+/// it was; see the module documentation for why nothing depends on the name.
+pub(crate) fn normalize_markers(module: &mut [u8]) -> usize {
+    let mut changed = 0;
+    let mut position = 0;
+    while let Some(found) = module[position..]
+        .windows(MARKER_PREFIX.len())
+        .position(|window| window == MARKER_PREFIX)
+    {
+        let start = position + found + MARKER_PREFIX.len();
+        position = start;
+        let Some(hash) = module.get_mut(start..start + MARKER_HASH_LENGTH) else {
+            break;
+        };
+        let is_hash = hash
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte));
+        if is_hash {
+            hash.fill(b'0');
+            changed += 1;
+        }
+    }
+    changed
 }
 
 /// How a built file differs from the committed one; `None` when they are the same.
@@ -262,7 +307,40 @@ pub(crate) fn run(root: &Path, check: bool) -> Result<bool, String> {
 mod tests {
     use std::path::Path;
 
-    use super::{GENERATED, difference, locked_wasm_bindgen, remap_flags, tool_version};
+    use super::{
+        GENERATED, difference, locked_wasm_bindgen, normalize_markers, remap_flags, tool_version,
+    };
+
+    #[test]
+    fn the_hash_of_a_marker_name_is_made_the_same_on_every_machine() {
+        let mut module = b"\x2a_WASM_SPLIT_MARKER_9a850d531534495eversion\x03\x03 other \
+                           _WASM_SPLIT_MARKER_60ca729de25dcdad"
+            .to_vec();
+        let length = module.len();
+        assert_eq!(normalize_markers(&mut module), 2);
+        assert_eq!(
+            module,
+            b"\x2a_WASM_SPLIT_MARKER_0000000000000000version\x03\x03 other \
+              _WASM_SPLIT_MARKER_0000000000000000"
+        );
+        assert_eq!(module.len(), length);
+        // Done once, nothing is left to change in the name, and the module stays the same.
+        let normalized = module.clone();
+        normalize_markers(&mut module);
+        assert_eq!(module, normalized);
+
+        // What is not such a hash stays: another name, a name cut off at the end.
+        for other in [
+            &b"_WASM_SPLIT_MARKER_not-a-hash-at-all"[..],
+            b"_WASM_SPLIT_MARKER_9a85",
+            b"_WASM_SPLIT_MARKER_",
+            b"",
+        ] {
+            let mut module = other.to_vec();
+            assert_eq!(normalize_markers(&mut module), 0);
+            assert_eq!(module, other);
+        }
+    }
 
     #[test]
     fn the_locked_version_is_read_from_the_lock_file() {
