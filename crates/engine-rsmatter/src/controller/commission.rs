@@ -20,7 +20,16 @@
 //!
 //! **Rolling back.** A commissioning that is cancelled or fails before the device is looked
 //! for under its new identity disarms the device's fail-safe, so the device is commissionable
-//! again at once. A failure after that point (the device was not found, or did not complete)
+//! again at once.
+//!
+//! A cancel does not interrupt an exchange on the passcode session. rs-matter closes a session
+//! when an exchange on it is dropped while its request is still unacknowledged, and the
+//! fail-safe can only be disarmed over that session: a device of the reference SDK that loses
+//! the session instead rolls back, but does not announce itself again (seen with its
+//! all-clusters-app). So while the device is being set up over the passcode session a cancel
+//! waits for the steps in progress to end, for [`CANCEL_GRACE`] at most, and then disarms the
+//! fail-safe; only a device that does not answer within the grace is abandoned to its
+//! fail-safe. A failure after that point (the device was not found, or did not complete)
 //! leaves the fail-safe to expire, as the reference commissioner does: the device takes up to
 //! [`FAIL_SAFE_SECS`] seconds to become commissionable again.
 //!
@@ -30,6 +39,8 @@
 use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::net::SocketAddr;
+
+use embassy_time::{Duration, Timer};
 
 use matter_rs_engine::{
     AttestationFinding, AttestationFindingKind, AttestationPolicy, AttributeId, AttributePath,
@@ -55,6 +66,10 @@ use super::state::Controller;
 /// How long the device keeps what a commissioning installed without the commissioning being
 /// completed.
 pub(crate) const FAIL_SAFE_SECS: u16 = 60;
+
+/// How long a cancel waits for the exchanges on the passcode session to end before it
+/// abandons them, and with them the session.
+pub(crate) const CANCEL_GRACE: Duration = Duration::from_secs(5);
 
 /// The scratch space for one certificate.
 const CERT_BUFFER_LEN: usize = 1024;
@@ -122,6 +137,8 @@ struct Progress<'a> {
     node: NodeId,
     policy: &'a AttestationPolicy,
     cancel: &'a Signal,
+    /// Whether the device is being set up over the passcode session, where a cancel waits.
+    over_pase: Cell<bool>,
     last: Cell<Option<CommissioningStep>>,
     findings: RefCell<Vec<AttestationFinding>>,
 }
@@ -165,7 +182,7 @@ impl Progress<'_> {
                 findings: rejected,
             };
         }
-        if error.code() == ErrorCode::Cancelled {
+        if error.code() == ErrorCode::Cancelled || self.cancel.is_raised() {
             return Error::CommissioningCancelled(self.node);
         }
         self.failed(reason(error))
@@ -174,6 +191,24 @@ impl Progress<'_> {
     /// Runs `future` unless the commissioning is cancelled first.
     async fn unless_cancelled<T>(&self, future: impl Future<Output = T>) -> Result<T, Error> {
         match select(future, self.cancel.wait()).await {
+            Either::First(value) => Ok(value),
+            Either::Second(()) => Err(Error::CommissioningCancelled(self.node)),
+        }
+    }
+}
+
+impl Progress<'_> {
+    /// Resolves when the commissioning is cancelled and the exchanges in progress had
+    /// [`CANCEL_GRACE`] to end.
+    async fn cancelled_past_grace(&self) {
+        self.cancel.wait().await;
+        Timer::after(CANCEL_GRACE).await;
+    }
+
+    /// Runs `future` to its end, unless the commissioning is cancelled and `future` does
+    /// not end within the grace.
+    async fn unless_abandoned<T>(&self, future: impl Future<Output = T>) -> Result<T, Error> {
+        match select(future, self.cancelled_past_grace()).await {
             Either::First(value) => Ok(value),
             Either::Second(()) => Err(Error::CommissioningCancelled(self.node)),
         }
@@ -209,8 +244,12 @@ impl CommissionHooks for Progress<'_> {
         }
     }
 
-    fn cancelled(&self) -> impl Future<Output = ()> {
-        self.cancel.wait()
+    async fn cancelled(&self) {
+        if self.over_pase.get() {
+            self.cancelled_past_grace().await;
+        } else {
+            self.cancel.wait().await;
+        }
     }
 }
 
@@ -248,6 +287,7 @@ pub(crate) async fn commission<C: Crypto>(
         node,
         policy,
         cancel,
+        over_pase: Cell::new(false),
         last: Cell::new(None),
         findings: RefCell::new(Vec::new()),
     };
@@ -313,7 +353,7 @@ pub(crate) async fn commission<C: Crypto>(
 
     progress.reach(CommissioningStep::ReadingDeviceInfo);
     let info = progress
-        .unless_cancelled(async {
+        .unless_abandoned(async {
             let vendor = link
                 .read_on_session(
                     session,
@@ -341,16 +381,33 @@ pub(crate) async fn commission<C: Crypto>(
         }
     };
 
+    if cancel.is_raised() {
+        // Cancelled while the device was read: the device has armed a fail-safe of its own
+        // for the passcode session, or none; disarming gives it back in both cases.
+        let _ = commissioner.disarm_fail_safe(session).await;
+        commissioner.end_pase(session);
+        return Err(Error::CommissioningCancelled(node));
+    }
+
     let options = CommissionOptions {
         fail_safe_secs: FAIL_SAFE_SECS,
         // rs-matter verifies nothing: it goes on for every device or for none. It goes on
         // when the policy accepts the one finding every unverified device has.
         allow_test_attestation: policy.accepts(AttestationFindingKind::UnknownRoot),
     };
+    progress.over_pase.set(true);
     let phase1 = commissioner
         .commission_over_pase(session, &options, node.raw(), VALID_FOREVER, &progress)
         .await
         .map_err(|error| progress.error(&error))?;
+    progress.over_pase.set(false);
+    if cancel.is_raised() {
+        // Cancelled while the device was set up: every exchange has ended, so the session
+        // is intact and the device is told to roll back.
+        let _ = commissioner.disarm_fail_safe(session).await;
+        commissioner.end_pase(session);
+        return Err(Error::CommissioningCancelled(node));
+    }
 
     // What the device answers while it is looked for is no announcement of its own.
     let _looking = controller.looking_for(node);
