@@ -1,9 +1,10 @@
 //! `matter-rs commissioning open|close`: asks the running service to open or close its
 //! commissioning window (Unix).
 //!
-//! The command finds the service through the PID file in the state directory, leaves the
-//! duration for `open` in the request file, sends `SIGUSR1` (open) or `SIGUSR2` (close) and
-//! waits for the result file, in which the service says what the node did. It prints that and
+//! The command finds the service through the PID file in the state directory, leaves what it
+//! asks for in the request file with a token of its own, sends `SIGUSR1` (open) or `SIGUSR2`
+//! (close) and waits for the result that carries its token, in which the service says what
+//! the node did. It prints that and
 //! nothing else: the window uses the setup code of the bridge, which `matter-rs pairing-info`
 //! shows and this command never touches.
 
@@ -15,7 +16,7 @@ use std::time::{Duration, Instant};
 use matter_rs_config::{Error, SystemEnvironment, load};
 use rustix::process::Signal;
 
-use super::files::{self, NotRunning};
+use super::files::{self, NotRunning, Token};
 use super::{Action, Outcome};
 use crate::{config_path, error_chain, fail};
 
@@ -98,31 +99,25 @@ pub(crate) fn request(
         }
     })?;
 
-    // An answer of an earlier request must not be taken for this one's.
-    files::remove_result(state_dir).map_err(|error| {
+    // The service answers every signal into the same file, plain ones included, and the
+    // answer to an earlier one may be written at any moment. The token says which answer is
+    // this request's: only the result that carries it is taken, whatever else is or comes
+    // to be in the file meanwhile.
+    let token = Token::new();
+    files::write_request(state_dir, action, &token).map_err(|error| {
         format!(
-            "cannot remove {} in {}: {error}; run the command as root or as the user of the \
+            "cannot write {} in {}: {error}; run the command as root or as the user of the \
              service",
-            files::RESULT_FILE,
+            files::REQUEST_FILE,
             state_dir.display()
         )
     })?;
     let (signal, name) = match action {
-        Action::Open(duration) => {
-            files::write_request(state_dir, duration).map_err(|error| {
-                format!(
-                    "cannot write {} in {}: {error}; run the command as root or as the user \
-                     of the service",
-                    files::REQUEST_FILE,
-                    state_dir.display()
-                )
-            })?;
-            (Signal::USR1, "SIGUSR1")
-        }
+        Action::Open(_) => (Signal::USR1, "SIGUSR1"),
         Action::Close => (Signal::USR2, "SIGUSR2"),
     };
     if let Err(error) = service.signal(signal) {
-        files::remove_request(state_dir);
+        files::remove_request(state_dir, &token);
         return Err(format!(
             "cannot send {name} to the service (process {}): {error}; run the command as root \
              or as the user of the service",
@@ -132,13 +127,12 @@ pub(crate) fn request(
 
     let deadline = Instant::now() + timeout;
     loop {
-        if let Some(result) = files::read_result(state_dir) {
-            let _ = files::remove_result(state_dir);
+        if let Some(result) = files::read_result(state_dir, &token) {
             return result;
         }
         if Instant::now() >= deadline {
             // A request the service never read must not decide a later signal.
-            files::remove_request(state_dir);
+            files::remove_request(state_dir, &token);
             return Err(format!(
                 "{name} was sent to the service (process {}), but it did not answer within \
                  {} seconds; its log says what happened",
@@ -153,13 +147,14 @@ pub(crate) fn request(
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::PathBuf;
-    use std::time::Duration;
+    use std::path::{Path, PathBuf};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     use matter_rs_adapter_api::WindowDuration;
 
     use super::super::files::{PID_FILE, REQUEST_FILE, RESULT_FILE};
-    use super::{Action, request};
+    use super::{Action, Outcome, POLL, request};
 
     fn scratch(name: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
@@ -169,6 +164,139 @@ mod tests {
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("create the scratch directory");
         path
+    }
+
+    /// A process of this user that stands where the service would: the command's signal
+    /// ends it, and the test writes the answers itself.
+    struct StandIn(std::process::Child);
+
+    impl StandIn {
+        fn start(directory: &Path) -> Self {
+            let child = std::process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .expect("run `sleep`");
+            fs::write(directory.join(PID_FILE), format!("{}\n", child.id())).unwrap();
+            Self(child)
+        }
+    }
+
+    impl Drop for StandIn {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// The token of the request file, once the command has written it.
+    fn token_of_the_request(directory: &Path, position: usize) -> String {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = fs::read_to_string(directory.join(REQUEST_FILE)).unwrap_or_default();
+            if let Some(token) = text.split_ascii_whitespace().nth(position) {
+                return token.to_owned();
+            }
+            assert!(Instant::now() < deadline, "the command wrote no request");
+            thread::sleep(POLL);
+        }
+    }
+
+    /// The service answers every signal into the one result file, and the answer to an
+    /// earlier signal can be written while a command waits for its own. Whatever is in the
+    /// file, the command takes the answer with its token and no other.
+    #[test]
+    fn only_the_answer_to_its_own_request_is_taken() {
+        let directory = scratch("correlation");
+        let _service = StandIn::start(&directory);
+        // The answer to a plain signal is there before the command starts ...
+        fs::write(directory.join(RESULT_FILE), "- opened 900\n").unwrap();
+        let waiting = thread::spawn({
+            let directory = directory.clone();
+            move || {
+                let action = Action::open(300).unwrap();
+                request(&directory, action, Duration::from_secs(10))
+            }
+        });
+        let token = token_of_the_request(&directory, 2);
+        // ... and answers to other requests arrive while it waits.
+        for foreign in [
+            String::from("- opened 900\n"),
+            String::from("- replaced 900\n"),
+            String::from("another-command opened 900\n"),
+            format!("{token}0 replaced 900\n"),
+            String::from("- error the commissioning window cannot be opened\n"),
+        ] {
+            fs::write(directory.join(RESULT_FILE), &foreign).unwrap();
+            thread::sleep(POLL * 4);
+            assert!(
+                !waiting.is_finished(),
+                "{foreign:?} was taken as the answer"
+            );
+        }
+        fs::write(
+            directory.join(RESULT_FILE),
+            format!("{token} replaced 300\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            waiting.join().unwrap(),
+            Ok(Outcome::Opened {
+                duration: WindowDuration::from_seconds(300).unwrap(),
+                replaced: true,
+            })
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// Without an answer of its own the command gives up, takes its request back and leaves
+    /// the answers of others where they are.
+    #[test]
+    fn answers_to_other_requests_do_not_end_the_wait() {
+        let directory = scratch("no-answer");
+        for (action, name, foreign) in [
+            (Action::Close, "SIGUSR2", "- closed\n"),
+            (Action::Close, "SIGUSR2", "another-command not-open\n"),
+            (
+                Action::Open(WindowDuration::DEFAULT),
+                "SIGUSR1",
+                "another-command opened 900\n",
+            ),
+        ] {
+            let _service = StandIn::start(&directory);
+            fs::write(directory.join(RESULT_FILE), foreign).unwrap();
+            let error = request(&directory, action, POLL * 6).unwrap_err();
+            assert!(error.contains(name), "{error}");
+            assert!(error.contains("did not answer"), "{error}");
+            assert!(!directory.join(REQUEST_FILE).exists());
+            assert_eq!(
+                fs::read_to_string(directory.join(RESULT_FILE)).unwrap(),
+                foreign
+            );
+        }
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// `close` asks with a request of its own as well, so its answer is told apart too.
+    #[test]
+    fn close_is_answered_by_token() {
+        let directory = scratch("close");
+        let _service = StandIn::start(&directory);
+        let waiting = thread::spawn({
+            let directory = directory.clone();
+            move || request(&directory, Action::Close, Duration::from_secs(10))
+        });
+        let token = token_of_the_request(&directory, 1);
+        assert!(
+            fs::read_to_string(directory.join(REQUEST_FILE))
+                .unwrap()
+                .starts_with("close ")
+        );
+        fs::write(directory.join(RESULT_FILE), "- closed\n").unwrap();
+        thread::sleep(POLL * 4);
+        assert!(!waiting.is_finished());
+        fs::write(directory.join(RESULT_FILE), format!("{token} not-open\n")).unwrap();
+        assert_eq!(waiting.join().unwrap(), Ok(Outcome::NotOpen));
+        let _ = fs::remove_dir_all(&directory);
     }
 
     #[test]

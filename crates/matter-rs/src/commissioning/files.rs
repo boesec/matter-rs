@@ -4,12 +4,19 @@
 //! | File | Written by | Content |
 //! |---|---|---|
 //! | `matter-rs.pid` | the service, at start; removed at a clean stop | the process id, and on Linux the start time of the process |
-//! | `commissioning.request` | the command, before `SIGUSR1` | the seconds the window is to stay open |
-//! | `commissioning.result` | the service, after `SIGUSR1` or `SIGUSR2` | what the node did, one line |
+//! | `commissioning.request` | the command, before its signal | `open` with the seconds the window is to stay open, or `close`; a token; when it was written |
+//! | `commissioning.result` | the service, after `SIGUSR1` or `SIGUSR2` | the token of the request, and what the node did, one line |
 //!
 //! The service removes the request file when it reads it; without one, `SIGUSR1` opens for the
-//! default duration, which is what a plain `systemctl kill -s USR1` does. The result file
-//! holds the outcome of the last request by signal until the next one or the service's stop.
+//! default duration and `SIGUSR2` closes, which is what a plain `systemctl kill` does. The
+//! result file holds the outcome of the last signal until the next one or the service's stop.
+//!
+//! Signals carry nothing, and the service answers plain ones as well, so the files say which
+//! answer belongs to which request: the command puts a token of its own making into its
+//! request, the service copies it into the result, and the command waits for the result with
+//! its token and takes no other. The answer to an earlier signal, which may be written at any
+//! moment, is therefore never taken for the answer to a later request. A request file whose
+//! command died before the signal is ignored once it is older than [`REQUEST_MAX_AGE`].
 //!
 //! Every file is written to a temporary name and renamed, so a reader never sees half of one.
 //! The names contain a dot, which no file of the engine's storage in the same directory does.
@@ -29,12 +36,14 @@
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use matter_rs_adapter_api::WindowDuration;
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal};
 
-use super::Outcome;
+use super::{Action, Outcome};
 
 /// The file with the process id of the running service.
 pub(crate) const PID_FILE: &str = "matter-rs.pid";
@@ -407,103 +416,246 @@ fn status_uids(status: &str) -> Option<[u32; 4]> {
     fields.next().is_none().then_some(uids)
 }
 
-/// Writes the request file: the duration `SIGUSR1` is to open the window for.
-pub(crate) fn write_request(state_dir: &Path, duration: WindowDuration) -> io::Result<()> {
+/// What ties a request of the command to the service's answer to it: the command makes one
+/// up for every request, the service copies it into its result, and the command takes no
+/// result that carries another or none. Unique is all it has to be, not secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Token(String);
+
+impl Token {
+    /// The longest text that is one.
+    const MAX_LENGTH: usize = 64;
+
+    /// A token no other request has: the process id of the command, the time, and a count
+    /// within the process.
+    pub(crate) fn new() -> Self {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let nanoseconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+        Self(format!(
+            "{:x}-{nanoseconds:x}-{:x}",
+            std::process::id(),
+            COUNT.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    /// Reads a token: letters, digits and hyphens, and not the lone hyphen that stands for
+    /// "none" in a result.
+    fn parse(text: &str) -> Option<Self> {
+        let valid = !text.is_empty()
+            && text.len() <= Self::MAX_LENGTH
+            && text != NO_TOKEN
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
+        valid.then(|| Self(text.to_owned()))
+    }
+}
+
+/// What a result says in the place of the token when the signal came without a request.
+const NO_TOKEN: &str = "-";
+
+/// How old a request file may be when its signal arrives. The command waits a few seconds for
+/// its answer and removes its request when none comes; a file older than this was left by a
+/// command that could not (it was killed), and must not decide a signal somebody sends later.
+pub(crate) const REQUEST_MAX_AGE: Duration = Duration::from_secs(30);
+
+/// The seconds since the Unix epoch, as request files carry them.
+pub(crate) fn unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+/// The line of a request file: `open <seconds> <token> <written>` or `close <token>
+/// <written>`, `written` in seconds since the Unix epoch.
+fn request_text(action: Action, token: &Token, written: u64) -> String {
+    match action {
+        Action::Open(duration) => {
+            format!("open {} {} {written}\n", duration.seconds(), token.0)
+        }
+        Action::Close => format!("close {} {written}\n", token.0),
+    }
+}
+
+/// Writes the request file: what the signal that follows is to do, and the token its result
+/// is to carry.
+pub(crate) fn write_request(state_dir: &Path, action: Action, token: &Token) -> io::Result<()> {
     write_atomic(
         &state_dir.join(REQUEST_FILE),
-        &format!("{}\n", duration.seconds()),
+        &request_text(action, token, unix_seconds()),
     )
 }
 
-/// Removes the request file, if there is one.
-pub(crate) fn remove_request(state_dir: &Path) {
-    let _ = remove(&state_dir.join(REQUEST_FILE));
+/// Removes the request file if it is still the one with `token`: the command's own request,
+/// which the service never read. A request another command wrote meanwhile stays.
+pub(crate) fn remove_request(state_dir: &Path, token: &Token) {
+    let path = state_dir.join(REQUEST_FILE);
+    let own = fs::read_to_string(&path).is_ok_and(|text| {
+        let mut words = text.split_ascii_whitespace();
+        let position = if words.next() == Some("open") { 1 } else { 0 };
+        words.nth(position) == Some(token.0.as_str())
+    });
+    if own {
+        let _ = remove(&path);
+    }
 }
 
-/// Reads and removes the request file: the duration it asks for, `None` when there is no
-/// file.
+/// Which of the two signals arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Asked {
+    /// `SIGUSR1`.
+    Open,
+    /// `SIGUSR2`.
+    Close,
+}
+
+/// What the request file says to a signal.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Taken {
+    /// Nothing: there is no request file, or it is for the other signal (and stays for it).
+    /// The signal is a plain one.
+    Plain,
+    /// Nothing any more: the file was older than [`REQUEST_MAX_AGE`] and is removed. The
+    /// signal is a plain one.
+    Outdated,
+    /// A request for this signal, removed now.
+    Request {
+        /// The token the result is to carry, where the file held one that can be read.
+        token: Option<Token>,
+        /// What is asked for, or why the file is refused.
+        action: Result<Action, String>,
+    },
+}
+
+/// Reads the request file for the signal `asked`, at the time `now` (seconds since the Unix
+/// epoch), and removes it unless it is meant for the other signal.
 ///
-/// # Errors
-///
-/// The reason when the file is there but does not hold a duration a window can have; the file
-/// is removed all the same, so that it does not decide the next request too.
-pub(crate) fn take_request(state_dir: &Path) -> Result<Option<WindowDuration>, String> {
+/// A file that is no request at all is removed and refuses this signal: something was asked
+/// for, and doing the default instead would not be it.
+pub(crate) fn take_request(state_dir: &Path, asked: Asked, now: u64) -> Taken {
     let path = state_dir.join(REQUEST_FILE);
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Taken::Plain,
         Err(error) => {
             let _ = remove(&path);
-            return Err(format!(
-                "the request file {REQUEST_FILE} cannot be read: {error}"
-            ));
+            return Taken::Request {
+                token: None,
+                action: Err(format!(
+                    "the request file {REQUEST_FILE} cannot be read: {error}"
+                )),
+            };
+        }
+    };
+    let words: Vec<&str> = text.split_ascii_whitespace().collect();
+    let (seconds, rest) = match (words.first().copied(), asked) {
+        (Some("open"), Asked::Open) => (words.get(1).copied(), words.get(2..)),
+        (Some("close"), Asked::Close) => (None, words.get(1..)),
+        (Some("open" | "close"), _) => return Taken::Plain,
+        _ => {
+            let _ = remove(&path);
+            return Taken::Request {
+                token: None,
+                action: Err(format!("the request file {REQUEST_FILE} is not a request")),
+            };
         }
     };
     let _ = remove(&path);
-    let seconds = text.trim();
-    seconds
-        .parse::<u64>()
-        .map_err(|_| format!("the request file {REQUEST_FILE} does not hold a number of seconds"))
-        .and_then(|seconds| {
-            WindowDuration::from_seconds(seconds)
-                .map_err(|error| format!("the request file {REQUEST_FILE} is refused: {error}"))
-        })
-        .map(Some)
+    let rest = rest.unwrap_or_default();
+    let token = rest.first().and_then(|token| Token::parse(token));
+    let written = rest.get(1).and_then(|written| written.parse::<u64>().ok());
+    let (Some(_), Some(written), 2) = (&token, written, rest.len()) else {
+        return Taken::Request {
+            token,
+            action: Err(format!("the request file {REQUEST_FILE} is not a request")),
+        };
+    };
+    if now.abs_diff(written) > REQUEST_MAX_AGE.as_secs() {
+        return Taken::Outdated;
+    }
+    let action = match asked {
+        Asked::Close => Ok(Action::Close),
+        Asked::Open => seconds
+            .and_then(|seconds| seconds.parse::<u64>().ok())
+            .ok_or_else(|| {
+                format!("the request file {REQUEST_FILE} does not hold a number of seconds")
+            })
+            .and_then(|seconds| {
+                WindowDuration::from_seconds(seconds)
+                    .map(Action::Open)
+                    .map_err(|error| format!("the request file {REQUEST_FILE} is refused: {error}"))
+            }),
+    };
+    Taken::Request { token, action }
 }
 
-/// The one line of a result file.
-fn result_text(result: &Result<Outcome, String>) -> String {
+/// The one line of a result file: the token of the request it answers (a hyphen when the
+/// signal came without one), then what the node did.
+fn result_text(token: Option<&Token>, result: &Result<Outcome, String>) -> String {
+    let token = token.map_or(NO_TOKEN, |token| token.0.as_str());
     match result {
         Ok(Outcome::Opened {
             duration,
             replaced: false,
-        }) => format!("opened {}\n", duration.seconds()),
+        }) => format!("{token} opened {}\n", duration.seconds()),
         Ok(Outcome::Opened {
             duration,
             replaced: true,
-        }) => format!("replaced {}\n", duration.seconds()),
-        Ok(Outcome::Closed) => String::from("closed\n"),
-        Ok(Outcome::NotOpen) => String::from("not-open\n"),
+        }) => format!("{token} replaced {}\n", duration.seconds()),
+        Ok(Outcome::Closed) => format!("{token} closed\n"),
+        Ok(Outcome::NotOpen) => format!("{token} not-open\n"),
         // One line: an error text never spans several, and must not here.
-        Err(reason) => format!("error {}\n", reason.replace(['\n', '\r'], " ")),
+        Err(reason) => format!("{token} error {}\n", reason.replace(['\n', '\r'], " ")),
     }
 }
 
-/// Reads the line of a result file; `None` when it is not one.
-fn parse_result(text: &str) -> Option<Result<Outcome, String>> {
+/// Reads the line of a result file: the token it carries, if any, and the outcome; `None`
+/// when it is not one.
+fn parse_result(text: &str) -> Option<(Option<Token>, Result<Outcome, String>)> {
     let line = text.lines().next()?.trim();
+    let (token, line) = line.split_once(' ')?;
+    let token = if token == NO_TOKEN {
+        None
+    } else {
+        Some(Token::parse(token)?)
+    };
     let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
     let opened = |replaced| {
         let duration = WindowDuration::from_seconds(rest.trim().parse().ok()?).ok()?;
         Some(Ok(Outcome::Opened { duration, replaced }))
     };
-    match word {
+    let result = match word {
         "opened" => opened(false),
         "replaced" => opened(true),
         "closed" if rest.is_empty() => Some(Ok(Outcome::Closed)),
         "not-open" if rest.is_empty() => Some(Ok(Outcome::NotOpen)),
         "error" => Some(Err(rest.to_owned())),
         _ => None,
-    }
+    }?;
+    Some((token, result))
 }
 
-/// Writes the result file: what the node did with the last request by signal.
-pub(crate) fn write_result(state_dir: &Path, result: &Result<Outcome, String>) -> io::Result<()> {
-    write_atomic(&state_dir.join(RESULT_FILE), &result_text(result))
+/// Writes the result file: what the node did with the last request by signal, and the token
+/// of that request if it had one.
+pub(crate) fn write_result(
+    state_dir: &Path,
+    token: Option<&Token>,
+    result: &Result<Outcome, String>,
+) -> io::Result<()> {
+    write_atomic(&state_dir.join(RESULT_FILE), &result_text(token, result))
 }
 
-/// Removes the result file, if there is one.
+/// Reads the result file for the request with `token`; `None` while there is no result, or
+/// only that of another request or of a plain signal.
 ///
-/// # Errors
-///
-/// The system's error when the file is there and cannot be removed.
-pub(crate) fn remove_result(state_dir: &Path) -> io::Result<()> {
-    remove(&state_dir.join(RESULT_FILE))
-}
-
-/// Reads the result file; `None` while there is none (or none that is complete).
-pub(crate) fn read_result(state_dir: &Path) -> Option<Result<Outcome, String>> {
-    parse_result(&fs::read_to_string(state_dir.join(RESULT_FILE)).ok()?)
+/// The service answers every signal, and the file holds the answer to the last one. An answer
+/// to an earlier signal can still be on its way when the command asks, so the command only
+/// ever takes the one that names its own request.
+pub(crate) fn read_result(state_dir: &Path, token: &Token) -> Option<Result<Outcome, String>> {
+    let (answered, result) = parse_result(&fs::read_to_string(state_dir.join(RESULT_FILE)).ok()?)?;
+    (answered.as_ref() == Some(token)).then_some(result)
 }
 
 #[cfg(test)]
@@ -514,9 +666,10 @@ pub(crate) mod tests {
     use matter_rs_adapter_api::WindowDuration;
 
     use super::{
-        NotRunning, Outcome, PID_FILE, PidFile, ProcessId, REQUEST_FILE, RESULT_FILE, parse_result,
-        read_result, remove_request, remove_result, result_text, running_service, start_time,
-        stat_start_time, status_uids, take_request, trusted, write_request, write_result,
+        Action, Asked, NotRunning, Outcome, PID_FILE, PidFile, ProcessId, REQUEST_FILE,
+        REQUEST_MAX_AGE, RESULT_FILE, Taken, Token, parse_result, read_result, remove_request,
+        request_text, result_text, running_service, start_time, stat_start_time, status_uids,
+        take_request, trusted, unix_seconds, write_request, write_result,
     };
 
     /// A fresh directory for one test, removed when the value is dropped.
@@ -561,48 +714,193 @@ pub(crate) mod tests {
     #[test]
     fn request_file_round_trip() {
         let scratch = Scratch::new("request");
-        // No file: the default is the caller's.
-        assert_eq!(take_request(&scratch.0), Ok(None));
-        for duration in [180, 300, 900] {
-            write_request(&scratch.0, seconds(duration)).unwrap();
+        let now = unix_seconds();
+        // No file: the signal is a plain one.
+        assert_eq!(take_request(&scratch.0, Asked::Open, now), Taken::Plain);
+        assert_eq!(take_request(&scratch.0, Asked::Close, now), Taken::Plain);
+        for (action, asked, other) in [
+            (Action::Open(seconds(180)), Asked::Open, Asked::Close),
+            (Action::Open(seconds(300)), Asked::Open, Asked::Close),
+            (Action::Open(seconds(900)), Asked::Open, Asked::Close),
+            (Action::Close, Asked::Close, Asked::Open),
+        ] {
+            let token = Token::new();
+            write_request(&scratch.0, action, &token).unwrap();
             assert_eq!(names(&scratch), [REQUEST_FILE]);
-            assert_eq!(take_request(&scratch.0), Ok(Some(seconds(duration))));
+            // The other signal is a plain one and leaves the request to the one it is for.
+            assert_eq!(take_request(&scratch.0, other, now), Taken::Plain);
+            assert_eq!(names(&scratch), [REQUEST_FILE]);
+            assert_eq!(
+                take_request(&scratch.0, asked, now),
+                Taken::Request {
+                    token: Some(token),
+                    action: Ok(action),
+                }
+            );
             // Read once: the file is gone, and no temporary file stays behind.
             assert_eq!(names(&scratch), [] as [&str; 0]);
-            assert_eq!(take_request(&scratch.0), Ok(None));
+            assert_eq!(take_request(&scratch.0, asked, now), Taken::Plain);
         }
-        write_request(&scratch.0, seconds(300)).unwrap();
-        remove_request(&scratch.0);
-        assert_eq!(take_request(&scratch.0), Ok(None));
     }
 
     #[test]
-    fn request_file_with_a_bad_duration_is_refused_and_removed() {
+    fn tokens_differ_and_are_read_back() {
+        let first = Token::new();
+        let second = Token::new();
+        assert_ne!(first, second);
+        assert_eq!(Token::parse(&first.0), Some(first));
+        for text in ["", "-", "a b", "a\n", "tökén", &"a".repeat(65)] {
+            assert_eq!(Token::parse(text), None, "{text:?}");
+        }
+        assert!(Token::parse(&"a".repeat(64)).is_some());
+        assert!(Token::parse("by-hand").is_some());
+    }
+
+    /// The command removes the request the service never read, and only that one.
+    #[test]
+    fn a_request_is_only_removed_by_the_command_that_wrote_it() {
+        let scratch = Scratch::new("remove-request");
+        let (own, other) = (Token::new(), Token::new());
+        for action in [Action::Open(seconds(300)), Action::Close] {
+            write_request(&scratch.0, action, &other).unwrap();
+            remove_request(&scratch.0, &own);
+            assert_eq!(names(&scratch), [REQUEST_FILE]);
+            remove_request(&scratch.0, &other);
+            assert_eq!(names(&scratch), [] as [&str; 0]);
+        }
+        // Nothing there: fine.
+        remove_request(&scratch.0, &own);
+    }
+
+    /// A command that was killed leaves its request behind. Once the command would have
+    /// given up long ago, the file decides no signal any more.
+    #[test]
+    fn an_old_request_file_is_ignored_and_removed() {
+        let scratch = Scratch::new("old-request");
+        let token = Token(String::from("t1"));
+        let limit = REQUEST_MAX_AGE.as_secs();
+        for (action, asked) in [
+            (Action::Open(seconds(300)), Asked::Open),
+            (Action::Close, Asked::Close),
+        ] {
+            let request = || Taken::Request {
+                token: Some(token.clone()),
+                action: Ok(action),
+            };
+            let write = || {
+                fs::write(
+                    scratch.0.join(REQUEST_FILE),
+                    request_text(action, &token, 1000),
+                )
+                .unwrap();
+            };
+            // Still good at the limit, and with a clock that went back a little.
+            for now in [1000, 1000 + limit, 1000 - limit] {
+                write();
+                assert_eq!(take_request(&scratch.0, asked, now), request(), "{now}");
+            }
+            for now in [1000 + limit + 1, 1000 - limit - 1, 1_000_000, 0] {
+                write();
+                assert_eq!(take_request(&scratch.0, asked, now), Taken::Outdated);
+                assert_eq!(names(&scratch), [] as [&str; 0]);
+            }
+        }
+    }
+
+    #[test]
+    fn request_file_that_is_no_request_is_refused_and_removed() {
         let scratch = Scratch::new("bad-request");
-        for (text, expected) in [
+        let now = 1000;
+        let token = || Some(Token(String::from("t1")));
+        for (text, asked, expected_token, expected) in [
             (
-                "60\n",
+                "open 60 t1 1000\n",
+                Asked::Open,
+                token(),
                 "is refused: a commissioning window stays open for 180 to 900 seconds, not 60",
             ),
-            ("901", "180 to 900 seconds, not 901"),
-            ("0", "not 0"),
-            ("", "does not hold a number of seconds"),
-            ("soon\n", "does not hold a number of seconds"),
-            ("-300", "does not hold a number of seconds"),
-            ("300 400", "does not hold a number of seconds"),
+            (
+                "open 901 t1 1000",
+                Asked::Open,
+                token(),
+                "180 to 900 seconds, not 901",
+            ),
+            ("open 0 t1 1000", Asked::Open, token(), "not 0"),
+            (
+                "open soon t1 1000",
+                Asked::Open,
+                token(),
+                "does not hold a number of seconds",
+            ),
+            (
+                "open -300 t1 1000",
+                Asked::Open,
+                token(),
+                "does not hold a number of seconds",
+            ),
+            // No time, or more than a request has: the token is still the answer's.
+            ("open 300 t1", Asked::Open, token(), "is not a request"),
+            (
+                "open 300 t1 1000 more",
+                Asked::Open,
+                token(),
+                "is not a request",
+            ),
+            ("open 300 t1 then", Asked::Open, token(), "is not a request"),
+            ("close t1", Asked::Close, token(), "is not a request"),
+            (
+                "close t1 1000 more",
+                Asked::Close,
+                token(),
+                "is not a request",
+            ),
+            ("open 300", Asked::Open, None, "is not a request"),
+            ("open", Asked::Open, None, "is not a request"),
+            ("close", Asked::Close, None, "is not a request"),
+            ("close - 1000", Asked::Close, None, "is not a request"),
+            ("open 300 - 1000", Asked::Open, None, "is not a request"),
+            // Neither word: whichever signal comes is refused.
+            ("", Asked::Open, None, "is not a request"),
+            ("", Asked::Close, None, "is not a request"),
+            ("300\n", Asked::Open, None, "is not a request"),
+            ("shut t1 1000\n", Asked::Close, None, "is not a request"),
+            ("OPEN 300 t1 1000\n", Asked::Open, None, "is not a request"),
         ] {
             fs::write(scratch.0.join(REQUEST_FILE), text).unwrap();
-            let error = take_request(&scratch.0).unwrap_err();
-            assert!(error.contains(expected), "{text:?}: {error}");
+            match take_request(&scratch.0, asked, now) {
+                Taken::Request {
+                    token,
+                    action: Err(error),
+                } => {
+                    assert_eq!(token, expected_token, "{text:?}");
+                    assert!(error.contains(expected), "{text:?}: {error}");
+                }
+                other => panic!("{text:?} was not refused: {other:?}"),
+            }
             // It must not decide the next signal as well.
-            assert_eq!(take_request(&scratch.0), Ok(None), "{text:?}");
+            assert_eq!(
+                take_request(&scratch.0, asked, now),
+                Taken::Plain,
+                "{text:?}"
+            );
         }
+        // Not text at all.
+        fs::write(scratch.0.join(REQUEST_FILE), [0xff, 0xfe, 0x00]).unwrap();
+        assert!(matches!(
+            take_request(&scratch.0, Asked::Close, now),
+            Taken::Request {
+                token: None,
+                action: Err(_)
+            }
+        ));
+        assert_eq!(names(&scratch), [] as [&str; 0]);
     }
 
     #[test]
     fn result_file_round_trip() {
         let scratch = Scratch::new("result");
-        assert_eq!(read_result(&scratch.0), None);
+        let (own, other) = (Token::new(), Token::new());
+        assert_eq!(read_result(&scratch.0, &own), None);
         for result in [
             Ok(Outcome::Opened {
                 duration: seconds(900),
@@ -618,35 +916,47 @@ pub(crate) mod tests {
                 "the commissioning window cannot be opened: engine error",
             )),
         ] {
-            write_result(&scratch.0, &result).unwrap();
+            write_result(&scratch.0, Some(&own), &result).unwrap();
             assert_eq!(names(&scratch), [RESULT_FILE]);
-            assert_eq!(read_result(&scratch.0), Some(result));
+            assert_eq!(read_result(&scratch.0, &own), Some(result.clone()));
+            // It is the answer to that request and to no other ...
+            assert_eq!(read_result(&scratch.0, &other), None);
+            // ... and the answer to a plain signal is nobody's.
+            write_result(&scratch.0, None, &result).unwrap();
+            assert_eq!(read_result(&scratch.0, &own), None);
+            let text = fs::read_to_string(scratch.0.join(RESULT_FILE)).unwrap();
+            assert_eq!(parse_result(&text), Some((None, result)));
         }
-        remove_result(&scratch.0).unwrap();
-        assert_eq!(read_result(&scratch.0), None);
-        // Removing what is not there is fine.
-        remove_result(&scratch.0).unwrap();
     }
 
     #[test]
     fn result_lines_are_one_line_and_unknown_ones_are_no_result() {
+        let token = Token(String::from("t1"));
         assert_eq!(
-            result_text(&Err(String::from("first\nsecond\r\nthird"))),
-            "error first second  third\n"
+            result_text(Some(&token), &Err(String::from("first\nsecond\r\nthird"))),
+            "t1 error first second  third\n"
         );
+        assert_eq!(result_text(None, &Ok(Outcome::Closed)), "- closed\n");
         for text in [
             "",
             "\n",
-            "open 900",
-            "opened",
-            "opened 60",
-            "opened many",
-            "closed 3",
-            "not-open x",
+            "closed",
+            "opened 900",
+            "t1",
+            "t1 open 900",
+            "t1 opened",
+            "t1 opened 60",
+            "t1 opened many",
+            "t1 closed 3",
+            "t1 not-open x",
+            "t/1 closed",
         ] {
             assert_eq!(parse_result(text), None, "{text:?}");
         }
-        assert_eq!(parse_result("error"), Some(Err(String::new())));
+        assert_eq!(
+            parse_result("t1 error"),
+            Some((Some(token), Err(String::new())))
+        );
     }
 
     #[test]
@@ -671,7 +981,7 @@ pub(crate) mod tests {
             })
         );
 
-        write_result(&scratch.0, &Ok(Outcome::Closed)).unwrap();
+        write_result(&scratch.0, None, &Ok(Outcome::Closed)).unwrap();
         drop(pid_file);
         assert_eq!(names(&scratch), [] as [&str; 0]);
         assert_eq!(found(&scratch), Err(NotRunning::NoPidFile));
@@ -918,9 +1228,16 @@ pub(crate) mod tests {
             .join(format!("{REQUEST_FILE}.{}.tmp", std::process::id()));
         std::os::unix::fs::symlink(&victim, &temporary).unwrap();
 
-        write_request(&scratch.0, seconds(300)).unwrap();
+        let token = Token::new();
+        write_request(&scratch.0, Action::Open(seconds(300)), &token).unwrap();
         assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
-        assert_eq!(take_request(&scratch.0), Ok(Some(seconds(300))));
+        assert_eq!(
+            take_request(&scratch.0, Asked::Open, unix_seconds()),
+            Taken::Request {
+                token: Some(token),
+                action: Ok(Action::Open(seconds(300))),
+            }
+        );
         assert_eq!(names(&scratch), ["victim"]);
     }
 

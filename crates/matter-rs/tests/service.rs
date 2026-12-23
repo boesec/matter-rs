@@ -1012,11 +1012,35 @@ mod commissioning {
         }
         // ... and by the service, when a request file asks for one: the window stays as
         // it is, and the request does not decide the next signal.
-        fs::write(state.join("commissioning.request"), "60\n").expect("write a request");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("a clock after 1970")
+            .as_secs();
+        fs::write(
+            state.join("commissioning.request"),
+            format!("open 60 by-hand {now}\n"),
+        )
+        .expect("write a request");
         service.signal("USR1");
-        let line = service.wait_for("the commissioning window was not opened", START_TIMEOUT);
+        let line = service.wait_for("the commissioning request was refused", START_TIMEOUT);
         assert!(line.contains("180 to 900 seconds, not 60"), "{line}");
         assert!(!state.join("commissioning.request").exists());
+        // The answer names the request it is for.
+        let deadline = Instant::now() + START_TIMEOUT;
+        loop {
+            let result = fs::read_to_string(state.join("commissioning.result"));
+            if result
+                .as_ref()
+                .is_ok_and(|text| text.starts_with("by-hand error "))
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no result for the refused request: {result:?}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
         service.signal("USR1");
         let line = service.wait_for_lines(&[OPENED], 4, START_TIMEOUT);
         assert!(line.contains("duration_s=900"), "{line}");

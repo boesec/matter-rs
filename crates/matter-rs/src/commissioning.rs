@@ -4,7 +4,7 @@
 //! only join while one is open. The service opens and closes a window on two routes:
 //!
 //! - **by signal** (Unix): `SIGUSR1` opens, `SIGUSR2` closes. `matter-rs commissioning` is the
-//!   command for it; it leaves the duration it was given in a request file and reads what the
+//!   command for it; it leaves what it was asked for in a request file and reads what the
 //!   service did from a result file (see the [`files`] module);
 //! - **from an adapter**: the [`Host`] is the commissioning control the adapter contexts
 //!   offer. The MQTT adapter passes on what arrives on its `set` item, if the configuration
@@ -268,7 +268,8 @@ impl CommissioningHost for Host {
 
 /// Opens or closes the window after a signal. `SIGUSR1` opens for the duration the request
 /// file names, or for the default when there is none; `SIGUSR2` closes. What happened goes to
-/// the result file, where `matter-rs commissioning` reads it.
+/// the result file, with the token of the request if there was one, where `matter-rs
+/// commissioning` waits for the result that carries its token.
 #[cfg(unix)]
 pub(crate) async fn on_signal(
     bridge: &Bridge,
@@ -276,25 +277,36 @@ pub(crate) async fn on_signal(
     signal: crate::signals::WindowSignal,
 ) {
     use crate::signals::WindowSignal;
+    use files::{Asked, Taken};
 
-    let result = match signal {
-        WindowSignal::Open => match files::take_request(state_dir) {
-            Ok(duration) => {
-                let duration = duration.unwrap_or_default();
-                apply(bridge, Action::Open(duration), &Route::Signal).await
-            }
-            Err(reason) => {
-                warn!(
-                    route = "signal",
-                    error = reason.as_str(),
-                    "the commissioning window was not opened"
-                );
-                Err(reason)
-            }
-        },
-        WindowSignal::Close => apply(bridge, Action::Close, &Route::Signal).await,
+    let (asked, plain) = match signal {
+        WindowSignal::Open => (Asked::Open, Action::Open(WindowDuration::DEFAULT)),
+        WindowSignal::Close => (Asked::Close, Action::Close),
     };
-    if let Err(error) = files::write_result(state_dir, &result) {
+    let (token, action) = match files::take_request(state_dir, asked, files::unix_seconds()) {
+        Taken::Plain => (None, Ok(plain)),
+        Taken::Outdated => {
+            info!(
+                max_age_s = files::REQUEST_MAX_AGE.as_secs(),
+                "an old commissioning request file was ignored: its command is gone"
+            );
+            (None, Ok(plain))
+        }
+        Taken::Request { token, action } => (token, action),
+    };
+    let result = match action {
+        Ok(action) => apply(bridge, action, &Route::Signal).await,
+        Err(reason) => {
+            warn!(
+                route = "signal",
+                error = reason.as_str(),
+                "the commissioning request was refused"
+            );
+            Err(reason)
+        }
+    };
+    // The token of the request goes into the result: the command takes no other answer.
+    if let Err(error) = files::write_result(state_dir, token.as_ref(), &result) {
         warn!(
             %error,
             "the result of the commissioning request cannot be written; `matter-rs \
