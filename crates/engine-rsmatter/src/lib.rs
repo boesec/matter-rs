@@ -473,6 +473,10 @@ mod changes;
 mod channel;
 #[cfg(test)]
 mod contract_on_rsmatter;
+#[cfg(feature = "controller")]
+mod controller;
+#[cfg(all(test, feature = "controller"))]
+mod controller_on_rsmatter;
 mod engine;
 mod error;
 mod events;
@@ -483,8 +487,12 @@ mod pairing;
 mod sorted;
 mod store;
 mod table;
+#[cfg(feature = "controller")]
+mod tasks;
 mod tlv;
 
+#[cfg(feature = "controller")]
+pub use controller::DEFAULT_CONTROLLER_SUBSCRIPTIONS;
 pub use engine::{DEFAULT_ENDPOINT_CAPACITY, DEFAULT_RESPONSE_TIMEOUT, RsMatterEngine};
 pub use error::{Error, RsMatterError};
 pub use pairing::pairing_info_for;

@@ -7,7 +7,7 @@
 //! service loop below drains next to rs-matter's own jobs (transport, mDNS, responders,
 //! interaction model).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::{Ipv4Addr, UdpSocket};
@@ -33,6 +33,7 @@ use rs_matter::dm::devices::DEV_TYPE_AGGREGATOR;
 use rs_matter::dm::endpoints::{EthSysHandlerBuilder, ROOT_ENDPOINT_ID};
 use rs_matter::dm::networks::SysNetifs;
 use rs_matter::dm::{AttrChangeNotifier, DataModel, EVENT_DATA_TAG, EventEmitter, HandlerContext};
+use rs_matter::im::ReportDataHandler;
 use rs_matter::im::encoding::EventPriority;
 use rs_matter::im::subscriptions::DEFAULT_MAX_SUBSCRIPTIONS;
 use rs_matter::im::{InteractionModel, InteractionModelState};
@@ -51,6 +52,14 @@ use rs_matter::utils::storage::pooled::ByteBuffers;
 use crate::attestation::NodeAttestation;
 use crate::changes::{ChangeWatch, Snapshot};
 use crate::channel::{Reply, Request, Shared};
+#[cfg(feature = "controller")]
+use crate::controller::discovery::Tee;
+#[cfg(feature = "controller")]
+use crate::controller::interact::Link;
+#[cfg(feature = "controller")]
+use crate::controller::state::{
+    Context as ControllerContext, Controller, handle_command, supervise,
+};
 use crate::error::facade_error;
 use crate::events::EVENT_BUFFER_SIZE;
 use crate::handler::{DynamicHandler, TableMetadata};
@@ -58,6 +67,8 @@ use crate::network;
 use crate::pairing;
 use crate::store::{FacadeKvStore, KeyIndex};
 use crate::table::{Changed, DESCRIPTOR, PARTS_LIST, Table};
+#[cfg(feature = "controller")]
+use crate::tasks::LocalTasks;
 use crate::tlv::write_event_fields;
 
 /// How long the interaction model keeps running after the shut-down event, so that subscribers
@@ -218,16 +229,49 @@ fn run_node(
             .build(&matter, rand)
             .chain(|endpoint, _| endpoint != ROOT_ENDPOINT_ID, handler),
     );
+    let (mdns_socket, ipv6_joined) = network::bind_mdns_socket(&network, &interface)
+        .map_err(|e| io_error("binding the mDNS socket", &e))?;
+    // The controller's state exists with the node, started or not: it knows which fabric of
+    // the table is the controller's, and it takes the reports devices send.
+    #[cfg(feature = "controller")]
+    let controller = Controller::new(
+        &matter,
+        Arc::clone(&storage),
+        ipv6_joined.then_some(interface.index),
+    );
+    #[cfg(feature = "controller")]
+    let im = InteractionModel::new_with_reports(
+        &matter,
+        &crypto,
+        &buffers,
+        data_model,
+        &kv,
+        &controller,
+        &im_state,
+    );
+    #[cfg(not(feature = "controller"))]
     let im = InteractionModel::new(&matter, &crypto, &buffers, data_model, &kv, &im_state);
     block_on(im.startup()).map_err(|e| facade_error(&e))?;
     let responder = DefaultResponder::new(&im);
 
     let matter_socket: Async<UdpSocket> = Async::new_nonblocking(matter_socket)
         .map_err(|e| io_error("registering the Matter socket", &e))?;
-    let (mdns_socket, ipv6_joined) = network::bind_mdns_socket(&network, &interface)
-        .map_err(|e| io_error("binding the mDNS socket", &e))?;
     let mdns_socket: Async<UdpSocket> = Async::new_nonblocking(mdns_socket)
         .map_err(|e| io_error("registering the mDNS socket", &e))?;
+    #[cfg(feature = "controller")]
+    let tasks = LocalTasks::new();
+    #[cfg(feature = "controller")]
+    let side = ControllerContext {
+        link: Link {
+            matter: &matter,
+            crypto: &crypto,
+            controller: &controller,
+        },
+        tasks: &tasks,
+        node: shared,
+    };
+    #[cfg(not(feature = "controller"))]
+    let side = ();
     let hostname = network::hostname(&identity.unique_id);
     let host = Host {
         hostname: &hostname,
@@ -236,7 +280,9 @@ fn run_node(
     };
     let mut mdns = BuiltinMdns::new();
 
-    if !matter.has_fabrics() {
+    // Uncommissioned is a node nobody else has commissioned: the fabric of its own
+    // controller does not count.
+    if own_fabrics(&matter, side.hidden_fabric()) == 0 {
         im.open_basic_comm_window(MAX_COMM_WINDOW_TIMEOUT_SECS)
             .map_err(|e| facade_error(&e))?;
     }
@@ -253,16 +299,26 @@ fn run_node(
             format!("{} address(es)", interface.ipv6.len())
         },
         port,
-        matter.with_state(|state| state.fabrics.iter().count()),
+        own_fabrics(&matter, side.hidden_fabric()),
     );
     if let Some(started) = started.take() {
         started.complete(Ok(port));
     }
 
     let mut transport = pin!(matter.run(&crypto, &matter_socket, &matter_socket, &matter_socket));
+    // The controller looks at what the responder receives: that is where it sees the
+    // commissionable devices and the nodes of its fabric.
+    #[cfg(feature = "controller")]
+    let mdns_receive = Tee {
+        inner: &mdns_socket,
+        controller: &controller,
+        matter: &matter,
+    };
+    #[cfg(not(feature = "controller"))]
+    let mdns_receive = &mdns_socket;
     let mut mdns_job = pin!(mdns.run(
         &mdns_socket,
-        &mdns_socket,
+        mdns_receive,
         &host,
         interface.ipv4,
         ipv6_joined.then_some(interface.index),
@@ -271,11 +327,18 @@ fn run_node(
     ));
     let mut respond = pin!(responder.run::<4, 4>());
     let mut im_job = pin!(im.run());
-    let changes = ChangeWatch::new(shared, || snapshot(&matter));
+    let keep = KeepCommissionable::new(&matter, side.hidden_fabric());
+    let changes = ChangeWatch::new(shared, || {
+        let hidden = side.hidden_fabric();
+        keep.check(&im, &matter, hidden);
+        snapshot(&matter, hidden)
+    });
     let mut service = pin!(service_loop(
-        shared, &im, &matter, &kv, &table, &index, &identity, &changes, stop_reply
+        shared, &im, &matter, &kv, &table, &index, &identity, &changes, &side, stop_reply
     ));
+    let mut side_jobs = pin!(side.run());
     let jobs = select4(&mut transport, &mut mdns_job, &mut respond, &mut im_job).coalesce();
+    let jobs = select(jobs, &mut side_jobs).coalesce();
     // Whatever a job or a request changes is reported by the poll that changed it.
     let result = block_on(changes.after_every_poll(select(jobs, &mut service)));
 
@@ -336,8 +399,125 @@ fn apply_node_label(matter: &Matter<'_>, label: &str) {
     });
 }
 
-/// What the node shows of its commissioning and fabrics right now.
-fn snapshot(matter: &Matter<'_>) -> Snapshot {
+/// What the node's own jobs and request handling need of the controller that may live on the
+/// node. `()` is the node without a controller.
+trait ControllerSide {
+    /// The fabric of the node's table that is the controller's: no part of what the product
+    /// sees of the node's commissioning.
+    fn hidden_fabric(&self) -> Option<NonZeroU8> {
+        None
+    }
+
+    /// The controller's jobs; never completes.
+    async fn run(&self) -> Result<(), rs_matter::error::Error> {
+        std::future::pending().await
+    }
+
+    /// The node is reset to its factory state: the controller ends and leaves nothing
+    /// behind.
+    fn factory_reset(&self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// The node is about to stop.
+    fn node_stopping(&self) {}
+
+    /// Handles a request to the controller.
+    #[cfg(feature = "controller")]
+    async fn handle<K: KvBlobStoreAccess>(&self, command: crate::controller::Command, _kv: K) {
+        command.fail(Error::Unsupported {
+            operation: "the controller",
+        });
+    }
+}
+
+impl ControllerSide for () {}
+
+#[cfg(feature = "controller")]
+impl<C: Crypto> ControllerSide for ControllerContext<'_, '_, C> {
+    fn hidden_fabric(&self) -> Option<NonZeroU8> {
+        self.link.controller.hidden_fabric()
+    }
+
+    async fn run(&self) -> Result<(), rs_matter::error::Error> {
+        select(self.tasks.run(), supervise(self)).await;
+        Ok(())
+    }
+
+    fn factory_reset(&self) -> Result<(), Error> {
+        self.tasks.abort(0);
+        self.node.set_controller(None);
+        self.link.controller.factory_reset()
+    }
+
+    fn node_stopping(&self) {
+        self.link.controller.cancel_all_commissionings();
+    }
+
+    async fn handle<K: KvBlobStoreAccess>(&self, command: crate::controller::Command, kv: K) {
+        handle_command(command, self, kv).await;
+    }
+}
+
+/// How many fabrics the node has besides `hidden`.
+fn own_fabrics(matter: &Matter<'_>, hidden: Option<NonZeroU8>) -> usize {
+    matter.with_state(|state| {
+        state
+            .fabrics
+            .iter()
+            .filter(|fabric| Some(fabric.fab_idx()) != hidden)
+            .count()
+    })
+}
+
+/// Opens the commissioning window when the node lost the last fabric somebody else
+/// commissioned it into.
+///
+/// rs-matter does that itself for a node whose fabric table became empty. With the fabric of
+/// the node's own controller in it the table never is, and the node would stay without a
+/// window and without anyone to open one. The node is looked at whenever its state is
+/// observed for the product, so the product never sees it uncommissioned and closed.
+struct KeepCommissionable {
+    /// Whether the node had a fabric of somebody else when it was last looked at.
+    commissioned: Cell<bool>,
+}
+
+impl KeepCommissionable {
+    fn new(matter: &Matter<'_>, hidden: Option<NonZeroU8>) -> Self {
+        Self {
+            commissioned: Cell::new(own_fabrics(matter, hidden) > 0),
+        }
+    }
+
+    fn check<C, B, T, K, R, const NS: usize, const NE: usize>(
+        &self,
+        im: &InteractionModel<'_, C, B, T, K, R, NS, NE>,
+        matter: &Matter<'_>,
+        hidden: Option<NonZeroU8>,
+    ) where
+        C: Crypto,
+        B: ByteBuffers,
+        T: DataModel,
+        K: KvBlobStoreAccess,
+        R: ReportDataHandler,
+    {
+        let commissioned = own_fabrics(matter, hidden) > 0;
+        if self.commissioned.replace(commissioned)
+            && !commissioned
+            && hidden.is_some()
+            && matches!(matter.comm_window_state(), CommWindowState::Closed)
+        {
+            log::info!("last fabric removed; opening the commissioning window");
+            if let Err(error) = im.open_basic_comm_window(MAX_COMM_WINDOW_TIMEOUT_SECS) {
+                log::warn!("commissioning window not opened: {:?}", error.code());
+            }
+        }
+    }
+}
+
+/// What the node shows of its commissioning and fabrics right now, without the fabric
+/// `hidden`.
+fn snapshot(matter: &Matter<'_>, hidden: Option<NonZeroU8>) -> Snapshot {
     let window = match matter.comm_window_state() {
         CommWindowState::Closed => None,
         CommWindowState::Open { .. } => {
@@ -359,6 +539,7 @@ fn snapshot(matter: &Matter<'_>) -> Snapshot {
         state
             .fabrics
             .iter()
+            .filter(|fabric| Some(fabric.fab_idx()) != hidden)
             .map(|fabric| {
                 let index = fabric.fab_idx().get();
                 (
@@ -386,15 +567,16 @@ fn snapshot(matter: &Matter<'_>) -> Snapshot {
 /// Drains the product's requests, next to rs-matter's jobs, and reports what each request
 /// changed before the next one is handled. Returns when the product stops the node.
 #[allow(clippy::too_many_arguments)]
-async fn service_loop<C, B, T, K, O, const NS: usize, const NE: usize>(
+async fn service_loop<C, B, T, K, R, O, S, const NS: usize, const NE: usize>(
     shared: &Arc<Shared>,
-    im: &InteractionModel<'_, C, B, T, K, (), NS, NE>,
+    im: &InteractionModel<'_, C, B, T, K, R, NS, NE>,
     matter: &Matter<'_>,
     kv: K,
     table: &Rc<RefCell<Table>>,
     index: &KeyIndex,
     identity: &NodeIdentity,
     changes: &ChangeWatch<'_, O>,
+    side: &S,
     stop_reply: &mut Option<Reply<Result<(), Error>>>,
 ) -> Result<(), rs_matter::error::Error>
 where
@@ -402,11 +584,14 @@ where
     B: ByteBuffers,
     T: DataModel,
     K: KvBlobStoreAccess + Copy,
+    R: ReportDataHandler,
     O: Fn() -> Snapshot,
+    S: ControllerSide,
 {
     loop {
         match shared.next_request().await {
             Request::Stop(reply) => {
+                side.node_stopping();
                 if let Err(error) = im.emit_shut_down() {
                     log::debug!("shut-down event not emitted: {error:?}");
                 }
@@ -415,7 +600,7 @@ where
                 return Ok(());
             }
             other => {
-                handle_request(other, shared, im, matter, kv, table, index, identity).await;
+                handle_request(other, shared, im, matter, kv, table, index, identity, side).await;
             }
         }
         changes.report();
@@ -424,20 +609,23 @@ where
 
 /// Handles one request and completes its reply.
 #[allow(clippy::too_many_arguments)]
-async fn handle_request<C, B, T, K, const NS: usize, const NE: usize>(
+async fn handle_request<C, B, T, K, R, S, const NS: usize, const NE: usize>(
     request: Request,
     shared: &Arc<Shared>,
-    im: &InteractionModel<'_, C, B, T, K, (), NS, NE>,
+    im: &InteractionModel<'_, C, B, T, K, R, NS, NE>,
     matter: &Matter<'_>,
     kv: K,
     table: &Rc<RefCell<Table>>,
     index: &KeyIndex,
     identity: &NodeIdentity,
+    side: &S,
 ) where
     C: Crypto,
     B: ByteBuffers,
     T: DataModel,
     K: KvBlobStoreAccess + Copy,
+    R: ReportDataHandler,
+    S: ControllerSide,
 {
     match request {
         Request::AddEndpoint(description, reply) => {
@@ -503,7 +691,9 @@ async fn handle_request<C, B, T, K, const NS: usize, const NE: usize>(
                 });
             reply.complete(result);
         }
-        Request::CommissioningState(reply) => reply.complete(Ok(snapshot(matter).state)),
+        Request::CommissioningState(reply) => {
+            reply.complete(Ok(snapshot(matter, side.hidden_fabric()).state));
+        }
         Request::OpenWindow(window, timeout, reply) => {
             let result = match window {
                 Window::Basic => {
@@ -527,10 +717,19 @@ async fn handle_request<C, B, T, K, const NS: usize, const NE: usize>(
             );
         }
         Request::Fabrics(reply) => {
-            reply.complete(Ok(snapshot(matter).fabrics.into_values().collect()));
+            reply.complete(Ok(snapshot(matter, side.hidden_fabric())
+                .fabrics
+                .into_values()
+                .collect()));
         }
         Request::RemoveFabric(fabric, reply) => {
-            reply.complete(remove_fabric(im, matter, kv, fabric));
+            // The controller's fabric is not the product's to remove as a fabric of the node.
+            let hidden = side.hidden_fabric().map(NonZeroU8::get);
+            reply.complete(if hidden == Some(fabric.raw()) {
+                Err(Error::UnknownFabric(fabric))
+            } else {
+                remove_fabric(im, matter, kv, fabric)
+            });
         }
         Request::PairingInfo(reply) => {
             reply.complete(
@@ -546,13 +745,16 @@ async fn handle_request<C, B, T, K, const NS: usize, const NE: usize>(
                 .factory_reset(kv)
                 .map_err(|e| facade_error(&e))
                 .and(im.factory_reset().await.map_err(|e| facade_error(&e)))
-                .and(index.remove_all().map_err(Error::Storage));
+                .and(index.remove_all().map_err(Error::Storage))
+                .and(side.factory_reset());
             reply.complete(result);
         }
         Request::Stop(reply) => {
             // Handled by the service loop; a stop that lands here would be a logic error.
             reply.complete(Err(Error::NotRunning));
         }
+        #[cfg(feature = "controller")]
+        Request::Controller(command) => side.handle(command, kv).await,
         #[cfg(test)]
         Request::Read {
             endpoint,
@@ -566,14 +768,15 @@ async fn handle_request<C, B, T, K, const NS: usize, const NE: usize>(
 
 /// Tells the interaction model what an add or a removal changed, and bumps the node's
 /// configuration version because its fixed-quality surface changed.
-fn notify_changed<C, B, T, K, const NS: usize, const NE: usize>(
-    im: &InteractionModel<'_, C, B, T, K, (), NS, NE>,
+fn notify_changed<C, B, T, K, R, const NS: usize, const NE: usize>(
+    im: &InteractionModel<'_, C, B, T, K, R, NS, NE>,
     changed: &Changed,
 ) where
     C: Crypto,
     B: ByteBuffers,
     T: DataModel,
     K: KvBlobStoreAccess,
+    R: ReportDataHandler,
 {
     notify_endpoints(im, changed);
     if let Err(error) = im.bump_configuration_version() {
@@ -633,8 +836,8 @@ pub(crate) fn emit<E: EventEmitter>(
 /// Removes a fabric the way rs-matter's `RemoveFabric` command does: the fabric table entry,
 /// the sessions on it, the persisted record and the next fabric index, the mDNS records and
 /// the `Leave` event; then the handlers are told so that they drop what they keep of it.
-fn remove_fabric<C, B, T, K, const NS: usize, const NE: usize>(
-    im: &InteractionModel<'_, C, B, T, K, (), NS, NE>,
+fn remove_fabric<C, B, T, K, R, const NS: usize, const NE: usize>(
+    im: &InteractionModel<'_, C, B, T, K, R, NS, NE>,
     matter: &Matter<'_>,
     kv: K,
     fabric: FabricIndex,
@@ -644,6 +847,7 @@ where
     B: ByteBuffers,
     T: DataModel,
     K: KvBlobStoreAccess + Copy,
+    R: ReportDataHandler,
 {
     let index = NonZeroU8::new(fabric.raw()).ok_or(Error::UnknownFabric(fabric))?;
     match matter.remove_fabric(index, None, kv, im, im) {

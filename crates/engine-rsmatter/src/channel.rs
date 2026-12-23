@@ -114,6 +114,9 @@ pub(crate) enum Request {
     PairingInfo(Reply<Result<PairingInfo, Error>>),
     FactoryReset(Reply<Result<(), Error>>),
     Stop(Reply<Result<(), Error>>),
+    /// A request to the controller on this node.
+    #[cfg(feature = "controller")]
+    Controller(crate::controller::Command),
     /// The value a client would read, from the table; the in-process view of the tests.
     #[cfg(test)]
     Read {
@@ -141,6 +144,8 @@ impl Request {
             Self::CommissioningState(reply) => reply.complete(Err(error)),
             Self::Fabrics(reply) => reply.complete(Err(error)),
             Self::PairingInfo(reply) => reply.complete(Err(error)),
+            #[cfg(feature = "controller")]
+            Self::Controller(command) => command.fail(error),
             #[cfg(test)]
             Self::Read { reply, .. } => reply.complete(Err(error)),
         }
@@ -173,6 +178,9 @@ struct SharedState {
     pending: BTreeMap<u64, Pending>,
     /// The next correlation to issue.
     next_correlation: u64,
+    /// The event queue of the controller that runs on this node, which ends with the node.
+    #[cfg(feature = "controller")]
+    controller: Option<Arc<crate::controller::ControllerShared>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -191,6 +199,8 @@ impl Shared {
                 product_waker: None,
                 pending: BTreeMap::new(),
                 next_correlation: 1,
+                #[cfg(feature = "controller")]
+                controller: None,
             }),
         }
     }
@@ -198,6 +208,15 @@ impl Shared {
     /// Whether the node runs.
     pub(crate) fn is_running(&self) -> bool {
         lock(&self.state).running
+    }
+
+    /// Records the controller that runs on this node, or that none does any more.
+    #[cfg(feature = "controller")]
+    pub(crate) fn set_controller(
+        &self,
+        controller: Option<Arc<crate::controller::ControllerShared>>,
+    ) {
+        lock(&self.state).controller = controller;
     }
 
     /// Queues a request for the engine thread.
@@ -331,6 +350,11 @@ impl Shared {
         let (requests, wakers) = {
             let mut state = lock(&self.state);
             state.running = false;
+            // The controller ends with its node, and for the same reason.
+            #[cfg(feature = "controller")]
+            if let Some(controller) = state.controller.take() {
+                controller.finish(reason.clone());
+            }
             state.events.push_back(Event::Stopped(reason));
             let requests: Vec<Request> = state.requests.drain(..).collect();
             let mut wakers: Vec<Waker> = state

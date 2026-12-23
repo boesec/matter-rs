@@ -16,10 +16,17 @@ use matter_rs_engine::{
     EventId, FabricIndex, FabricInfo, NetworkConfig, NodeIdentity, NodeRole, PairingInfo, Response,
     Running, Storage, Value, Window,
 };
+#[cfg(feature = "controller")]
+use matter_rs_engine::{
+    AttestationTrust, ControllerCapabilities, ControllerEngine, ControllerIdentity,
+    ControllerRunning,
+};
 use rs_matter::fabric::MAX_FABRICS;
 use rs_matter::im::subscriptions::DEFAULT_MAX_SUBSCRIPTIONS;
 
 use crate::channel::{Reply, Request, Shared};
+#[cfg(feature = "controller")]
+use crate::controller::{Command, ControllerHandle, ControllerOptions, ControllerShared};
 use crate::node::{self, NodeConfig};
 use crate::pairing;
 
@@ -30,6 +37,13 @@ pub const DEFAULT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The default number of endpoints the product may add.
 pub const DEFAULT_ENDPOINT_CAPACITY: usize = 64;
 
+/// How many fabrics other commissioners can commission the node into: with the controller
+/// built in, one place of the fabric table is the controller's own fabric.
+#[cfg(feature = "controller")]
+const OTHER_FABRICS: usize = MAX_FABRICS - 1;
+#[cfg(not(feature = "controller"))]
+const OTHER_FABRICS: usize = MAX_FABRICS;
+
 /// The engine facade on rs-matter.
 ///
 /// One engine runs one node at a time on a dedicated thread. The engine is `Send + Sync` and
@@ -37,6 +51,8 @@ pub const DEFAULT_ENDPOINT_CAPACITY: usize = 64;
 pub struct RsMatterEngine {
     response_timeout: Duration,
     endpoint_capacity: usize,
+    #[cfg(feature = "controller")]
+    controller_subscriptions: usize,
     inner: Mutex<Inner>,
 }
 
@@ -60,6 +76,8 @@ impl RsMatterEngine {
         Self {
             response_timeout: DEFAULT_RESPONSE_TIMEOUT,
             endpoint_capacity: DEFAULT_ENDPOINT_CAPACITY,
+            #[cfg(feature = "controller")]
+            controller_subscriptions: crate::controller::DEFAULT_CONTROLLER_SUBSCRIPTIONS,
             inner: Mutex::new(Inner {
                 shared: None,
                 thread: None,
@@ -80,6 +98,14 @@ impl RsMatterEngine {
     #[must_use]
     pub fn with_endpoint_capacity(mut self, capacity: usize) -> Self {
         self.endpoint_capacity = capacity;
+        self
+    }
+
+    /// Sets how many subscriptions the controller holds at once.
+    #[cfg(feature = "controller")]
+    #[must_use]
+    pub fn with_controller_subscriptions(mut self, subscriptions: usize) -> Self {
+        self.controller_subscriptions = subscriptions;
         self
     }
 
@@ -127,7 +153,7 @@ impl RsMatterEngine {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             max_endpoints: Some(self.endpoint_capacity),
-            max_fabrics: Some(MAX_FABRICS),
+            max_fabrics: Some(OTHER_FABRICS),
             max_subscriptions: Some(DEFAULT_MAX_SUBSCRIPTIONS),
             enhanced_window: false,
         }
@@ -220,6 +246,56 @@ impl Engine for RsMatterEngine {
 
     fn capabilities(&self) -> Capabilities {
         Self::capabilities(self)
+    }
+
+    #[cfg(feature = "controller")]
+    fn controller(&self) -> Option<&dyn ControllerEngine> {
+        Some(self)
+    }
+}
+
+#[cfg(feature = "controller")]
+impl RsMatterEngine {
+    fn controller_options(&self) -> ControllerOptions {
+        ControllerOptions {
+            max_subscriptions: self.controller_subscriptions,
+        }
+    }
+}
+
+#[cfg(feature = "controller")]
+impl ControllerEngine for RsMatterEngine {
+    fn start_controller(
+        &self,
+        identity: ControllerIdentity,
+        trust: AttestationTrust,
+    ) -> BoxFuture<'_, Result<Box<dyn ControllerRunning>, Error>> {
+        Box::pin(async move {
+            let node = self
+                .lock()
+                .shared
+                .clone()
+                .filter(|shared| shared.is_running())
+                .ok_or(Error::NotRunning)?;
+            let shared = Arc::new(ControllerShared::new());
+            let options = self.controller_options();
+            let (reply, started) = Reply::new();
+            node.enqueue(Request::Controller(Command::Start {
+                identity,
+                trust,
+                shared: Arc::clone(&shared),
+                options,
+                reply,
+            }))?;
+            started.await.unwrap_or(Err(Error::NotRunning))?;
+            let running: Box<dyn ControllerRunning> =
+                Box::new(ControllerHandle::new(node, shared, options.capabilities()));
+            Ok(running)
+        })
+    }
+
+    fn controller_capabilities(&self) -> ControllerCapabilities {
+        self.controller_options().capabilities()
     }
 }
 
@@ -370,7 +446,9 @@ mod tests {
         let engine = RsMatterEngine::new();
         let capabilities = engine.capabilities();
         assert_eq!(capabilities.max_endpoints, Some(DEFAULT_ENDPOINT_CAPACITY));
-        assert_eq!(capabilities.max_fabrics, Some(5));
+        // One place of rs-matter's five is the controller's when it is built in.
+        let fabrics = if cfg!(feature = "controller") { 4 } else { 5 };
+        assert_eq!(capabilities.max_fabrics, Some(fabrics));
         assert_eq!(capabilities.max_subscriptions, Some(15));
         assert!(!capabilities.enhanced_window);
         assert_eq!(engine.response_timeout, DEFAULT_RESPONSE_TIMEOUT);
