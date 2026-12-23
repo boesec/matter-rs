@@ -5,10 +5,10 @@ use leptos::html::Textarea;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use matter_rs_ui_core::api::{Document, Failure, File, Request};
-use matter_rs_ui_core::editor::{Editor, Level};
+use matter_rs_ui_core::editor::Editor;
 use matter_rs_ui_core::text::utf16_offset;
 
-use super::{Diagnostics, FailureNote};
+use super::{EditorBar, FailureNote};
 use crate::session::Session;
 
 /// The configuration page.
@@ -56,51 +56,6 @@ pub(crate) fn ConfigPage() -> impl IntoView {
         }
     });
 
-    // One action at a time: the request the editor builds, and what it does with the answer.
-    let validate = move |_| {
-        let Some(request) = editor.with_untracked(|e| e.as_ref().map(Editor::validate_request))
-        else {
-            return;
-        };
-        busy.set(true);
-        spawn_local(async move {
-            let answer = session.call(request).await;
-            editor.update(|editor| {
-                if let Some(editor) = editor {
-                    editor.validated(answer);
-                }
-            });
-            busy.set(false);
-        });
-    };
-    let save = move |_| {
-        let Some(request) = editor.with_untracked(|e| e.as_ref().map(Editor::write_request)) else {
-            return;
-        };
-        let sent = request.body.clone().unwrap_or_default();
-        busy.set(true);
-        spawn_local(async move {
-            let answer = session.call(request).await;
-            editor.update(|editor| {
-                if let Some(editor) = editor {
-                    editor.written(&sent, answer);
-                }
-            });
-            busy.set(false);
-        });
-    };
-    let reload = move |_| {
-        busy.set(true);
-        spawn_local(async move {
-            let answer = session.call(Request::reload()).await;
-            editor.update(|editor| {
-                if let Some(editor) = editor {
-                    editor.reloaded(answer);
-                }
-            });
-            busy.set(false);
-        });
-    };
     let jump = Callback::new(move |(line, column): (usize, usize)| {
         let Some(area) = area.get_untracked() else {
             return;
@@ -117,18 +72,6 @@ pub(crate) fn ConfigPage() -> impl IntoView {
         editor.with(|editor| editor.as_ref().map(|editor| editor.path().to_owned()))
     });
     let dirty = Memo::new(move |_| editor.with(|e| e.as_ref().is_some_and(Editor::is_dirty)));
-    let conflict =
-        Memo::new(move |_| editor.with(|e| e.as_ref().is_some_and(Editor::has_conflict)));
-    let notice = Memo::new(move |_| editor.with(|e| e.as_ref().and_then(|e| e.notice.clone())));
-    let diagnostics = Memo::new(move |_| {
-        editor.with(|editor| {
-            editor
-                .as_ref()
-                .map(|editor| editor.diagnostics.clone())
-                .unwrap_or_default()
-        })
-    });
-    let idle = move || !busy.get() && loaded.get();
 
     view! {
         <h2>"Configuration"</h2>
@@ -156,41 +99,6 @@ pub(crate) fn ConfigPage() -> impl IntoView {
                 });
             }
         ></textarea>
-        <div class="actions">
-            <button type="button" disabled=move || !idle() on:click=validate>"Validate"</button>
-            <button type="button" disabled=move || !(idle() && dirty.get()) on:click=save>
-                "Save"
-            </button>
-            <button type="button" disabled=move || !idle() on:click=reload>
-                "Reload the service"
-            </button>
-            <button
-                type="button"
-                class:attention=move || conflict.get()
-                disabled=move || busy.get()
-                on:click=move |_| load()
-            >
-                {move || {
-                    if dirty.get() {
-                        "Load the current version (discards the changes)"
-                    } else {
-                        "Load the current version"
-                    }
-                }}
-            </button>
-        </div>
-        {move || {
-            notice
-                .get()
-                .map(|notice| {
-                    let class = match notice.level {
-                        Level::Good => "notice good",
-                        Level::Warning => "notice warning",
-                        Level::Bad => "notice bad",
-                    };
-                    view! { <p class=class>{notice.text}</p> }
-                })
-        }}
-        {move || view! { <Diagnostics diagnostics=diagnostics.get() on_pick=jump /> }}
+        <EditorBar editor busy on_load=Callback::new(move |()| load()) on_pick=jump />
     }
 }

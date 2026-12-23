@@ -110,6 +110,6 @@ fn reload_view(report: ReloadReport) -> impl IntoView {
             <dd>{report.trigger.clone()}</dd>
         </dl>
         <p>{summary}</p>
-        <Diagnostics diagnostics=report.diagnostics />
+        <Diagnostics diagnostics=report.diagnostics shown="" />
     }
 }

@@ -46,8 +46,8 @@ The UI follows the rules of the management API (see
 |---|---|---|
 | Where the service may listen | loopback addresses only | any address |
 | Loading the page | browsers on the same machine, addressed as `localhost` or by a loopback address | anyone who reaches the address; the page holds no secret |
-| Status, devices, pairing data, reading and validating the configuration | open in that browser | after entering the token |
-| Pairing QR code and manual code, saving the configuration, reloading the service | closed (`403 token_required`); the UI says so | after entering the token |
+| Status, devices, pairing data, reading and validating the configuration and the devices file, the forms | open in that browser | after entering the token |
+| Pairing QR code and manual code, saving the configuration or the devices file, reloading the service | closed (`403 token_required`); the UI says so | after entering the token |
 
 - Enter the token in the field at the top right. It is kept in the browser's session storage:
   for this tab, until the tab is closed. It is not stored anywhere else, not in a cookie and
@@ -68,6 +68,8 @@ The UI follows the rules of the management API (see
 | Status | The node (running, commissioned, commissioning window, fabrics), every adapter with its health, and the last reload of the configuration with what it changed. Refreshed every five seconds. |
 | Devices | The bridged devices of the running configuration: id, name, kind, adapter, and whether each is reachable. Refreshed every five seconds. |
 | Pairing | Discriminator, vendor and product id, commissioning state. "Show the pairing code" fetches the codes with the token and draws the QR code in the browser from the payload; they are gone when the page is left or "Hide" is pressed. The service logs every time they are read. |
+| Adapters | A form per adapter instance (`[adapters.<id>]`): add, change and remove adapters. |
+| Device setup | A form per bridged device (`[devices.<id>]`) with its mapping: add, change and remove devices, their parts and the keys of their mappings. |
 | Configuration | The configuration file as text, with every secret shown as `"<redacted>"`. |
 
 The configuration editor:
@@ -89,6 +91,44 @@ The configuration editor:
 
 Comments, order and formatting of the file are the user's: the editor sends the text as it
 stands.
+
+### The forms
+
+The two form pages edit the same files as the text editor, key by key, and have the same
+Validate, Save, Reload and "Load the current version" with the same rules.
+
+- **The fields come from the service.** The UI asks the service for the JSON schema of its
+  configuration and for the schemas of the device mappings per adapter kind
+  (`GET /api/v1/config/schema`) and draws a field for every key they allow: a text or number
+  field, a choice for enumerations and for true or false, a nested group for a table, a list
+  for an array, and a choice of alternatives where a key takes several forms (a secret is a
+  text, `{ env = ... }` or `{ file = ... }`). Description, limits and default of a field are
+  the schema's. A key that a later version of the service adds therefore shows up without a
+  new UI, and a key the build of the service does not have is not offered.
+- **A mapping follows its adapter.** The fields of a device's `mapping` are those of the kind
+  of the adapter the device names; they appear once `adapter` is set to an adapter of the
+  configuration.
+- **An empty field is an absent key.** Emptying a field removes the key from the file, so the
+  service's default applies; the file never gets a made-up value. A table, list or alternative
+  that the file does not have is added with "Add", with the keys the schema demands, and
+  removed with "Remove".
+- **The file is changed in place.** Every edit puts, replaces or removes one value in the
+  TOML text. Comments, the order of tables and keys, and the way the rest is written (inline
+  tables, tables with headers, arrays of tables) stay as they are. A new adapter or device
+  becomes a table with a header of its own (`[devices.lamp]`) after the others of its kind;
+  what is new below it is written inline. "The text of the file as it will be saved" under
+  the form shows the result before it is saved.
+- **Which file.** Adapters are in the configuration file. Devices are edited in the devices
+  file when the configuration names one (`devices_file`), which the first save creates if it
+  does not exist yet, and in the configuration file otherwise. Devices that stand in the
+  configuration file although there is a devices file are edited on the configuration page.
+- **What the form cannot show.** A value that is not what the schema describes is shown as
+  it is written, can be removed, and is changed on the configuration page. The forms cover
+  adapters and devices; the other sections (`[node]`, `[network]`, `[log]`, ...) are edited
+  as text.
+- **Checked by the service.** The forms check only what was typed against the type of the
+  field (a number is a number). Everything else is the loader's: Validate and Save show its
+  diagnostics with line and column in the file.
 
 ## What the browser is allowed to do
 

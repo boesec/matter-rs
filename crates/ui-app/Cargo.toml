@@ -23,7 +23,9 @@ wasm-bindgen = { workspace = true }
 wasm-bindgen-futures = { workspace = true }
 web-sys = { workspace = true, features = [
     "Headers",
+    "HtmlDetailsElement",
     "HtmlElement",
+    "HtmlInputElement",
     "HtmlTextAreaElement",
     "Location",
     "Request",

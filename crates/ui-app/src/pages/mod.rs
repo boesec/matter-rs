@@ -2,6 +2,7 @@
 
 mod config;
 mod devices;
+mod forms;
 mod pairing;
 mod status;
 
@@ -10,11 +11,13 @@ use std::time::Duration;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use matter_rs_ui_core::api::{Diagnostic, Failure, Request};
+use matter_rs_ui_core::editor::{Editor, Level};
 use matter_rs_ui_core::text::Tone;
 use serde::de::DeserializeOwned;
 
 pub(crate) use config::ConfigPage;
 pub(crate) use devices::DevicesPage;
+pub(crate) use forms::FormsPage;
 pub(crate) use pairing::PairingPage;
 pub(crate) use status::StatusPage;
 
@@ -72,11 +75,13 @@ fn FailureNote(failure: Failure) -> impl IntoView {
     view! { <p class="notice bad">{failure.message}</p> }
 }
 
-/// The loader's errors and warnings about a configuration. With `on_pick`, a diagnostic is a
-/// button that hands its position over.
+/// The loader's errors and warnings about a file. `shown` is the path of the file the page
+/// shows: a diagnostic about another file names it. With `on_pick`, a diagnostic about the
+/// shown file is a button that hands its position over.
 #[component]
 fn Diagnostics(
     diagnostics: Vec<Diagnostic>,
+    #[prop(into)] shown: String,
     #[prop(optional)] on_pick: Option<Callback<(usize, usize)>>,
 ) -> impl IntoView {
     let rows = diagnostics
@@ -87,12 +92,9 @@ fn Diagnostics(
             } else {
                 "warning"
             };
-            let position = match &diagnostic.file {
-                Some(file) => format!("{file}:{}:{}", diagnostic.line, diagnostic.column),
-                None => format!("{}:{}", diagnostic.line, diagnostic.column),
-            };
+            let position = diagnostic.place(&shown);
             let (line, column) = (diagnostic.line, diagnostic.column);
-            let place = match on_pick {
+            let place = match on_pick.filter(|_| diagnostic.is_in(&shown)) {
                 Some(pick) => view! {
                     <button type="button" class="link" on:click=move |_| pick.run((line, column))>
                         {position}
@@ -113,4 +115,123 @@ fn Diagnostics(
         })
         .collect_view();
     view! { <ul class="diagnostics">{rows}</ul> }
+}
+
+/// What a page that edits a file does with it: check, save, reload the service, load the
+/// current version; and below the buttons what the service last said. The requests are the
+/// editor's, and so is what it makes of the answers.
+#[component]
+fn EditorBar(
+    editor: RwSignal<Option<Editor>>,
+    busy: RwSignal<bool>,
+    on_load: Callback<()>,
+    #[prop(optional)] on_pick: Option<Callback<(usize, usize)>>,
+) -> impl IntoView {
+    let session = expect_context::<Session>();
+    // One action at a time: the request the editor builds, and what it does with the answer.
+    let validate = move |_| {
+        let Some(request) = editor.with_untracked(|e| e.as_ref().map(Editor::validate_request))
+        else {
+            return;
+        };
+        busy.set(true);
+        spawn_local(async move {
+            let answer = session.call(request).await;
+            editor.update(|editor| {
+                if let Some(editor) = editor {
+                    editor.validated(answer);
+                }
+            });
+            busy.set(false);
+        });
+    };
+    let save = move |_| {
+        let Some(request) = editor.with_untracked(|e| e.as_ref().map(Editor::write_request)) else {
+            return;
+        };
+        let sent = request.body.clone().unwrap_or_default();
+        busy.set(true);
+        spawn_local(async move {
+            let answer = session.call(request).await;
+            editor.update(|editor| {
+                if let Some(editor) = editor {
+                    editor.written(&sent, answer);
+                }
+            });
+            busy.set(false);
+        });
+    };
+    let reload = move |_| {
+        busy.set(true);
+        spawn_local(async move {
+            let answer = session.call(Request::reload()).await;
+            editor.update(|editor| {
+                if let Some(editor) = editor {
+                    editor.reloaded(answer);
+                }
+            });
+            busy.set(false);
+        });
+    };
+
+    // What the bar shows of the editor, each part redrawn only when it changes.
+    let loaded = Memo::new(move |_| editor.with(Option::is_some));
+    let dirty = Memo::new(move |_| editor.with(|e| e.as_ref().is_some_and(Editor::is_dirty)));
+    let conflict =
+        Memo::new(move |_| editor.with(|e| e.as_ref().is_some_and(Editor::has_conflict)));
+    let notice = Memo::new(move |_| editor.with(|e| e.as_ref().and_then(|e| e.notice.clone())));
+    let diagnostics = Memo::new(move |_| {
+        editor.with(|editor| {
+            editor
+                .as_ref()
+                .map(|editor| (editor.path().to_owned(), editor.diagnostics.clone()))
+                .unwrap_or_default()
+        })
+    });
+    let idle = move || !busy.get() && loaded.get();
+
+    view! {
+        <div class="actions">
+            <button type="button" disabled=move || !idle() on:click=validate>"Validate"</button>
+            <button type="button" disabled=move || !(idle() && dirty.get()) on:click=save>
+                "Save"
+            </button>
+            <button type="button" disabled=move || !idle() on:click=reload>
+                "Reload the service"
+            </button>
+            <button
+                type="button"
+                class:attention=move || conflict.get()
+                disabled=move || busy.get()
+                on:click=move |_| on_load.run(())
+            >
+                {move || {
+                    if dirty.get() {
+                        "Load the current version (discards the changes)"
+                    } else {
+                        "Load the current version"
+                    }
+                }}
+            </button>
+        </div>
+        {move || {
+            notice
+                .get()
+                .map(|notice| {
+                    let class = match notice.level {
+                        Level::Good => "notice good",
+                        Level::Warning => "notice warning",
+                        Level::Bad => "notice bad",
+                    };
+                    view! { <p class=class>{notice.text}</p> }
+                })
+        }}
+        {move || {
+            let (shown, diagnostics) = diagnostics.get();
+            match on_pick {
+                Some(on_pick) => view! { <Diagnostics diagnostics shown on_pick /> }.into_any(),
+                None => view! { <Diagnostics diagnostics shown /> }.into_any(),
+            }
+        }}
+    }
 }

@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-# The fuzz crates of the config parser and of the MQTT adapter are built by `cargo fuzz` on their
-# own (nightly, Linux) and are not part of the normal build.
-exclude = ["crates/config/fuzz", "crates/adapter-mqtt/fuzz"]
+# The fuzz crates of the config parser, the MQTT adapter and the web UI's forms are built by
+# `cargo fuzz` on their own (nightly, Linux) and are not part of the normal build.
+exclude = ["crates/config/fuzz", "crates/adapter-mqtt/fuzz", "crates/ui-core/fuzz"]
 
 [workspace.package]
 version = "0.0.0"
@@ -112,6 +112,8 @@ wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "0.4"
 web-sys = "0.3"
 qrcodegen = "1.8"
+# The forms of the web UI change the configuration file in place (comments and order stay).
+toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
 # Sends a signal to another process without unsafe code: `matter-rs commissioning` signals the
 # running service (Unix). Already in the dependency graph through async-io.
 rustix = { version = "1.1", default-features = false, features = ["std", "process"] }

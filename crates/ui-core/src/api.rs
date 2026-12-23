@@ -158,6 +158,12 @@ impl Request {
         Self::new(Method::Post, "/config/reload")
     }
 
+    /// `GET /config/schema`.
+    #[must_use]
+    pub fn schema() -> Self {
+        Self::new(Method::Get, "/config/schema")
+    }
+
     /// Reads `file`.
     #[must_use]
     pub fn read(file: File) -> Self {
@@ -187,6 +193,8 @@ impl Request {
 pub enum File {
     /// The configuration file.
     Config,
+    /// The devices file the configuration names with `devices_file`.
+    Devices,
 }
 
 impl File {
@@ -195,6 +203,7 @@ impl File {
     pub const fn path(self) -> &'static str {
         match self {
             Self::Config => "/config",
+            Self::Devices => "/config/devices-file",
         }
     }
 
@@ -203,6 +212,7 @@ impl File {
     pub const fn title(self) -> &'static str {
         match self {
             Self::Config => "configuration file",
+            Self::Devices => "devices file",
         }
     }
 }
@@ -265,6 +275,13 @@ impl Failure {
     #[must_use]
     pub fn is_token_not_configured(&self) -> bool {
         self.status == 403 && self.code == "token_required"
+    }
+
+    /// The configuration names no devices file: its devices are in the configuration file
+    /// itself.
+    #[must_use]
+    pub fn is_no_devices_file(&self) -> bool {
+        self.status == 404 && self.code == "no_devices_file"
     }
 
     /// The file changed on the server since it was read.
@@ -596,6 +613,26 @@ impl Diagnostic {
     pub fn is_error(&self) -> bool {
         self.severity != "warning"
     }
+
+    /// Where the problem is, for a reader who looks at the file `shown`: line and column, and
+    /// the name of the file in front when the service says it is about another one.
+    #[must_use]
+    pub fn place(&self, shown: &str) -> String {
+        let position = format!("{}:{}", self.line, self.column);
+        match self.file.as_deref() {
+            Some(file) if file != shown => {
+                let name = file.rsplit(['/', '\\']).next().unwrap_or(file);
+                format!("{name}:{position}")
+            }
+            _ => position,
+        }
+    }
+
+    /// Whether the problem is in the file `shown`, as far as the service says.
+    #[must_use]
+    pub fn is_in(&self, shown: &str) -> bool {
+        self.file.as_deref().is_none_or(|file| file == shown)
+    }
 }
 
 #[cfg(test)]
@@ -778,6 +815,54 @@ mod tests {
         ))
         .unwrap_err();
         assert!(conflict.is_conflict());
+    }
+
+    #[test]
+    fn the_devices_file_and_the_schema_have_their_routes() {
+        assert_eq!(Request::schema().path, "/api/v1/config/schema");
+        assert_eq!(
+            Request::read(File::Devices).path,
+            "/api/v1/config/devices-file"
+        );
+        assert_eq!(
+            Request::validate(File::Devices, "").path,
+            "/api/v1/config/devices-file/validate"
+        );
+        let write = Request::write(File::Devices, "", "\"tag\"");
+        assert_eq!(
+            (write.method, write.path.as_str()),
+            (Method::Put, "/api/v1/config/devices-file")
+        );
+        let none = parse::<Document>(&response(
+            404,
+            r#"{"error":"no_devices_file","message":"none"}"#,
+        ))
+        .unwrap_err();
+        assert!(none.is_no_devices_file());
+        let other = parse::<Document>(&response(404, r#"{"error":"not_found"}"#)).unwrap_err();
+        assert!(!other.is_no_devices_file());
+    }
+
+    #[test]
+    fn a_diagnostic_names_its_file_only_when_it_is_another_one() {
+        let diagnostic = |file: Option<&str>| Diagnostic {
+            severity: String::from("error"),
+            file: file.map(str::to_owned),
+            line: 4,
+            column: 17,
+            message: String::new(),
+        };
+        let shown = "/etc/matter-rs/config.toml";
+        assert_eq!(diagnostic(None).place(shown), "4:17");
+        assert_eq!(diagnostic(Some(shown)).place(shown), "4:17");
+        assert!(diagnostic(Some(shown)).is_in(shown) && diagnostic(None).is_in(shown));
+        let other = diagnostic(Some("/etc/matter-rs/devices.toml"));
+        assert_eq!(other.place(shown), "devices.toml:4:17");
+        assert!(!other.is_in(shown));
+        assert_eq!(
+            diagnostic(Some(r"C:\ProgramData\matter-rs\devices.toml")).place(shown),
+            "devices.toml:4:17"
+        );
     }
 
     #[test]

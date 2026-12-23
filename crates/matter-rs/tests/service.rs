@@ -2089,5 +2089,112 @@ mod management {
             let log = service.kill().join("\n");
             assert!(!log.contains(TOKEN), "the log contains the token");
         }
+
+        /// The device page of the UI against the running service: the forms come from the
+        /// service's schemas, the new device goes into the devices file the configuration
+        /// names, and a reload bridges it.
+        #[cfg(all(feature = "role-bridge", feature = "adapter-mqtt"))]
+        #[test]
+        fn the_forms_add_a_device_to_the_devices_file_of_the_running_service() {
+            use matter_rs_ui_core::api::{Devices, Validation, Written};
+            use matter_rs_ui_core::document::Path;
+            use matter_rs_ui_core::form::{self, Context, Edit, Section};
+            use matter_rs_ui_core::schema::Schemas;
+
+            let directory = scratch("ui-forms");
+            let config = config_with(
+                &directory,
+                &format!(
+                    "\n[management]\nenabled = true\nlisten = \"127.0.0.1:0\"\ntoken = \"{TOKEN}\"\n\
+                     \n[adapters.home]\nkind = \"mqtt\"\nurl = \"mqtt://127.0.0.1:1\"\n"
+                ),
+            );
+            // `devices_file` is a key of the document itself, so it stands before the tables.
+            let text = fs::read_to_string(&config).expect("read the configuration");
+            fs::write(&config, format!("devices_file = \"devices.toml\"\n{text}"))
+                .expect("name the devices file");
+            let devices_path = directory.join("devices.toml");
+            let comment = "# Devices of the test; kept by hand.\n";
+            fs::write(&devices_path, comment).expect("write the devices file");
+
+            let service = Service::start(&config);
+            let address = listen_address(&service);
+            service.wait_for(READY, START_TIMEOUT);
+            let token = Token::new(TOKEN);
+            let call = |request: Request| send(address, &request.with_token(token.as_ref()));
+
+            // What the page loads.
+            let schemas: Schemas = parse(&call(Request::schema())).expect("the schemas");
+            let configuration: Document =
+                parse(&call(Request::read(File::Config))).expect("the configuration");
+            let context = Context::new(schemas, &configuration.toml);
+            let (file, document) = form::target(
+                Section::Devices,
+                configuration,
+                parse(&call(Request::read(File::Devices))),
+            )
+            .expect("the file of the devices");
+            assert_eq!(file, File::Devices);
+            let mut editor = Editor::open(file, document);
+            assert!(
+                form::entries(&context, &editor.text, Section::Devices)
+                    .expect("the forms")
+                    .is_empty()
+            );
+
+            // What the user does in the form of a new device.
+            let device = Path::keys(&["devices", "porch"]);
+            let edits = [
+                Edit::AddEntry {
+                    path: Section::Devices.path(),
+                    key: String::from("porch"),
+                },
+                Edit::Set {
+                    path: device.key("kind"),
+                    text: String::from("on-off-light"),
+                },
+                Edit::Set {
+                    path: device.key("adapter"),
+                    text: String::from("home"),
+                },
+                Edit::Set {
+                    path: device.key("mapping").key("source"),
+                    text: String::from("lights/porch"),
+                },
+            ];
+            for edit in &edits {
+                editor.text = form::apply(&context, &editor.text, edit)
+                    .unwrap_or_else(|error| panic!("{edit:?}: {error}"));
+            }
+
+            // Validate, save, reload.
+            let checked: Validation = parse(&call(editor.validate_request())).expect("checked");
+            assert!(checked.valid, "{:?}", checked.diagnostics);
+            let request = editor.write_request();
+            let sent = request.body.clone().unwrap_or_default();
+            let written: Result<Written, _> = parse(&call(request));
+            editor.written(&sent, written);
+            assert_eq!(
+                editor.notice.as_ref().map(|notice| notice.level),
+                Some(Level::Good),
+                "{:?} {:?}",
+                editor.notice,
+                editor.diagnostics
+            );
+            let on_disk = fs::read_to_string(&devices_path).expect("read the devices file");
+            assert!(on_disk.starts_with(comment), "{on_disk}");
+            assert!(on_disk.contains("[devices.porch]"), "{on_disk}");
+
+            editor.reloaded(parse(&call(Request::reload())));
+            let notice = editor.notice.clone().expect("a notice");
+            assert_eq!(notice.level, Level::Good, "{notice:?}");
+            assert!(notice.text.contains("porch"), "{notice:?}");
+            let devices: Devices = parse(&call(Request::devices())).expect("the devices");
+            assert!(
+                devices.devices.iter().any(|device| device.key == "porch"),
+                "{devices:?}"
+            );
+            drop(service.kill());
+        }
     }
 }

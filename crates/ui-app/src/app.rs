@@ -5,7 +5,9 @@ use leptos::prelude::*;
 use matter_rs_ui_core::api::Token;
 use matter_rs_ui_core::route::Page;
 
-use crate::pages::{ConfigPage, DevicesPage, PairingPage, StatusPage};
+use matter_rs_ui_core::form::Section;
+
+use crate::pages::{ConfigPage, DevicesPage, FormsPage, PairingPage, StatusPage};
 use crate::session::Session;
 
 /// The fragment of the page's address (`#/status`).
@@ -46,6 +48,8 @@ pub(crate) fn App() -> impl IntoView {
                 Page::Status => view! { <StatusPage /> }.into_any(),
                 Page::Devices => view! { <DevicesPage /> }.into_any(),
                 Page::Pairing => view! { <PairingPage /> }.into_any(),
+                Page::Adapters => view! { <FormsPage section=Section::Adapters /> }.into_any(),
+                Page::DeviceSetup => view! { <FormsPage section=Section::Devices /> }.into_any(),
                 Page::Config => view! { <ConfigPage /> }.into_any(),
             }}
         </main>

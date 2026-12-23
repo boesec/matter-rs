@@ -12,8 +12,10 @@ publish = false
 # crate names no browser type and depends on no workspace crate.
 [dependencies]
 serde = { workspace = true }
-serde_json = { workspace = true }
+# `preserve_order`: the forms show the keys of a schema and of a file in their own order.
+serde_json = { workspace = true, features = ["preserve_order"] }
 qrcodegen = { workspace = true }
+toml_edit = { workspace = true }
 
 [lints]
 workspace = true

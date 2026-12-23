@@ -13,13 +13,24 @@ pub enum Page {
     Devices,
     /// The pairing data and, on request, the pairing codes.
     Pairing,
+    /// The adapter instances, as forms.
+    Adapters,
+    /// The bridged devices and their mappings, as forms.
+    DeviceSetup,
     /// The configuration file as text.
     Config,
 }
 
 impl Page {
     /// Every page, in the order of the navigation.
-    pub const ALL: [Self; 4] = [Self::Status, Self::Devices, Self::Pairing, Self::Config];
+    pub const ALL: [Self; 6] = [
+        Self::Status,
+        Self::Devices,
+        Self::Pairing,
+        Self::Adapters,
+        Self::DeviceSetup,
+        Self::Config,
+    ];
 
     /// The fragment that addresses the page, with its `#`.
     #[must_use]
@@ -28,6 +39,8 @@ impl Page {
             Self::Status => "#/status",
             Self::Devices => "#/devices",
             Self::Pairing => "#/pairing",
+            Self::Adapters => "#/adapters",
+            Self::DeviceSetup => "#/device-setup",
             Self::Config => "#/config",
         }
     }
@@ -39,6 +52,8 @@ impl Page {
             Self::Status => "Status",
             Self::Devices => "Devices",
             Self::Pairing => "Pairing",
+            Self::Adapters => "Adapters",
+            Self::DeviceSetup => "Device setup",
             Self::Config => "Configuration",
         }
     }
