@@ -67,6 +67,7 @@ use core::future::Future;
 use core::pin::Pin;
 use core::time::Duration;
 
+use crate::controller::ControllerEngine;
 use crate::description::EndpointDescription;
 #[cfg(doc)]
 use crate::description::SemanticTag;
@@ -114,6 +115,17 @@ pub trait Engine: Send + Sync {
     /// The limits of this engine, so that a configuration can be validated before the node
     /// is started.
     fn capabilities(&self) -> Capabilities;
+
+    /// The controller side of this engine, or `None` when the engine cannot act as a Matter
+    /// controller.
+    ///
+    /// This is how an engine reports the capability: the default is `None`, so an engine that
+    /// only serves a device node needs no change, and a product that wants the controller role
+    /// finds out before it starts anything. The limits of the controller are
+    /// [`ControllerEngine::controller_capabilities`].
+    fn controller(&self) -> Option<&dyn ControllerEngine> {
+        None
+    }
 }
 
 /// A running node.

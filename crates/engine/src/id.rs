@@ -97,8 +97,39 @@ id! {
     ProductId(u16), "0x{:04X}"
 }
 
+id! {
+    /// Node id of a node within a fabric (64 bits).
+    ///
+    /// A controller gives every device it commissions an operational node id
+    /// ([`NodeId::is_operational`]) and addresses the device by it afterwards.
+    NodeId(u64), "0x{:016X}"
+}
+
+id! {
+    /// Handle of a subscription a controller holds on a node.
+    ///
+    /// The engine issues it; it is unique while the controller runs and names no Matter id.
+    SubscriptionId(u64), "{}"
+}
+
 /// The root endpoint of every node; it carries the node-wide utility clusters.
 pub const ROOT_ENDPOINT: EndpointId = EndpointId::new(0);
+
+impl NodeId {
+    /// The smallest operational node id.
+    pub const MIN_OPERATIONAL: NodeId = NodeId(0x0000_0000_0000_0001);
+    /// The largest operational node id; the ids above it are group, temporary and other
+    /// reserved ids.
+    pub const MAX_OPERATIONAL: NodeId = NodeId(0xFFFF_FFEF_FFFF_FFFF);
+
+    /// Whether the id lies in the operational range a node of a fabric may have
+    /// (`0x0000_0000_0000_0001..=0xFFFF_FFEF_FFFF_FFFF`, Matter Core Specification, "Node
+    /// Identifier").
+    #[must_use]
+    pub const fn is_operational(self) -> bool {
+        self.0 >= Self::MIN_OPERATIONAL.0 && self.0 <= Self::MAX_OPERATIONAL.0
+    }
+}
 
 impl AttributeId {
     /// First id of the global attribute range (`0xF000..=0xFFFE`).
@@ -121,7 +152,10 @@ impl AttributeId {
 mod tests {
     use alloc::format;
 
-    use super::{AttributeId, ClusterId, EndpointId, FabricIndex, ROOT_ENDPOINT, VendorId};
+    use super::{
+        AttributeId, ClusterId, EndpointId, FabricIndex, NodeId, ROOT_ENDPOINT, SubscriptionId,
+        VendorId,
+    };
 
     #[test]
     fn id_round_trips_through_raw() {
@@ -152,6 +186,17 @@ mod tests {
         assert!(!AttributeId::new(0xFFFF).is_global());
         assert!(!AttributeId::new(0x0000).is_global());
         assert!(!AttributeId::new(0x1_F000).is_global());
+    }
+
+    #[test]
+    fn node_ids_display_with_sixteen_digits_and_know_their_range() {
+        assert_eq!(format!("{}", NodeId::new(0x12)), "0x0000000000000012");
+        assert_eq!(format!("{}", SubscriptionId::new(7)), "7");
+        assert!(!NodeId::new(0).is_operational());
+        assert!(NodeId::MIN_OPERATIONAL.is_operational());
+        assert!(NodeId::MAX_OPERATIONAL.is_operational());
+        assert!(!NodeId::new(0xFFFF_FFF0_0000_0000).is_operational());
+        assert!(!NodeId::new(u64::MAX).is_operational());
     }
 
     #[test]

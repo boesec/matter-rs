@@ -2,8 +2,11 @@
 
 use alloc::string::String;
 
+use alloc::vec::Vec;
+
+use crate::controller::{AttestationFindingKind, CommissioningStep, FindingKinds, PeerStatus};
 use crate::engine::Correlation;
-use crate::id::{AttributeId, ClusterId, EndpointId, EventId, FabricIndex};
+use crate::id::{AttributeId, ClusterId, EndpointId, EventId, FabricIndex, NodeId, SubscriptionId};
 use crate::storage::StorageError;
 
 /// Error of the engine facade.
@@ -84,6 +87,56 @@ pub enum Error {
     /// Nothing waits for a response with this correlation.
     #[error("no pending request with correlation {0}")]
     UnknownCorrelation(Correlation),
+    /// A request names nothing the engine could act on, or contradicts itself.
+    #[error("invalid request: {reason}")]
+    InvalidRequest {
+        /// What is wrong, without any secret.
+        reason: String,
+    },
+    /// The pairing code is no Matter pairing code. The message never shows the code.
+    #[error("the pairing code is not a valid Matter pairing code")]
+    InvalidPairingCode,
+    /// A commissioning for this node id is in progress already.
+    #[error("node {0} is being commissioned already")]
+    CommissioningInProgress(NodeId),
+    /// No commissioning is in progress for this node id.
+    #[error("no commissioning of node {0} is in progress")]
+    NoCommissioning(NodeId),
+    /// The commissioning was cancelled; the device is commissionable as before.
+    #[error("the commissioning of node {0} was cancelled")]
+    CommissioningCancelled(NodeId),
+    /// The commissioning failed at a step; the device is commissionable as before.
+    #[error("the commissioning of node {node} failed while {step}: {reason}")]
+    CommissioningFailed {
+        /// The node id the device was to get.
+        node: NodeId,
+        /// The step that failed.
+        step: CommissioningStep,
+        /// What went wrong, without the pairing code or the passcode.
+        reason: String,
+    },
+    /// The attestation of the device has findings the policy does not accept.
+    #[error("the attestation of node {node} was rejected: {}", FindingKinds(.findings))]
+    AttestationRejected {
+        /// The node id the device was to get.
+        node: NodeId,
+        /// The kinds of findings that were not accepted, each once.
+        findings: Vec<AttestationFindingKind>,
+    },
+    /// The node did not answer: it is off the network, or it does not know the controller.
+    #[error("node {0} cannot be reached")]
+    NodeUnreachable(NodeId),
+    /// The node refused the interaction as a whole.
+    #[error("node {node} refused the interaction: {status}")]
+    InteractionRefused {
+        /// The node.
+        node: NodeId,
+        /// The status it answered with.
+        status: PeerStatus,
+    },
+    /// No live subscription has this id.
+    #[error("unknown subscription {0}")]
+    UnknownSubscription(SubscriptionId),
     /// The storage failed.
     #[error("storage error")]
     Storage(#[from] StorageError),
@@ -98,8 +151,10 @@ mod tests {
     use alloc::string::{String, ToString};
 
     use super::Error;
+    use crate::controller::{AttestationFindingKind, CommissioningStep, PeerStatus};
     use crate::engine::Correlation;
-    use crate::id::{AttributeId, ClusterId, EndpointId, FabricIndex};
+    use crate::id::{AttributeId, ClusterId, EndpointId, FabricIndex, NodeId, SubscriptionId};
+    use crate::status::Status;
     use crate::storage::StorageError;
 
     #[test]
@@ -153,6 +208,61 @@ mod tests {
         assert_eq!(
             Error::Engine(String::from("socket closed")).to_string(),
             "engine failure: socket closed"
+        );
+    }
+
+    #[test]
+    fn controller_messages_name_nodes_steps_and_findings() {
+        let node = NodeId::new(0x11);
+        assert_eq!(
+            Error::CommissioningFailed {
+                node,
+                step: CommissioningStep::EstablishingPase,
+                reason: String::from("the device did not answer"),
+            }
+            .to_string(),
+            "the commissioning of node 0x0000000000000011 failed while establishing-pase: the \
+             device did not answer"
+        );
+        assert_eq!(
+            Error::AttestationRejected {
+                node,
+                findings: alloc::vec![
+                    AttestationFindingKind::UnknownRoot,
+                    AttestationFindingKind::TestDeclarationSigner,
+                ],
+            }
+            .to_string(),
+            "the attestation of node 0x0000000000000011 was rejected: unknown-root, \
+             test-declaration-signer"
+        );
+        assert_eq!(
+            Error::NodeUnreachable(node).to_string(),
+            "node 0x0000000000000011 cannot be reached"
+        );
+        assert_eq!(
+            Error::InteractionRefused {
+                node,
+                status: Status::Busy.into(),
+            }
+            .to_string(),
+            "node 0x0000000000000011 refused the interaction: Busy (0x9C)"
+        );
+        assert_eq!(
+            Error::UnknownSubscription(SubscriptionId::new(4)).to_string(),
+            "unknown subscription 4"
+        );
+        assert_eq!(
+            Error::InvalidPairingCode.to_string(),
+            "the pairing code is not a valid Matter pairing code"
+        );
+        assert_eq!(
+            Error::InteractionRefused {
+                node,
+                status: PeerStatus::new(0x82),
+            }
+            .to_string(),
+            "node 0x0000000000000011 refused the interaction: 0x82"
         );
     }
 

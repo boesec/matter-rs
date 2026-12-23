@@ -22,6 +22,10 @@
 //! - **The engine contract**: [`Engine`] starts a node, [`Running`] drives it, [`Event`]s come
 //!   back, [`Response`]s with a [`Status`] go in. The guarantees every implementation keeps are
 //!   listed in the [`engine`] module.
+//! - **The controller contract** in the [`controller`] module: [`ControllerEngine`] starts a
+//!   controller, [`ControllerRunning`] commissions devices and reads, writes, invokes and
+//!   subscribes on them, [`ControllerEvent`]s come back. An engine that is no controller says
+//!   so through [`Engine::controller`].
 //! - **Errors** ([`Error`]) and the [`Secret`] wrapper for passcodes, keys and pairing codes.
 //! - **The fake engine** [`testing::FakeEngine`] behind the `testing` feature, for testing
 //!   product code without a Matter stack.
@@ -174,6 +178,7 @@ extern crate alloc;
 
 #[cfg(feature = "testing")]
 pub mod contract;
+pub mod controller;
 mod description;
 pub mod engine;
 mod error;
@@ -186,6 +191,15 @@ mod storage;
 pub mod testing;
 mod value;
 
+pub use controller::{
+    AttestationFinding, AttestationFindingKind, AttestationPolicy, AttestationTrust,
+    AttributeOutcome, AttributePath, AttributeReport, AttributeWrite, CommandPath, Commissionable,
+    CommissionableFilter, CommissionedNode, CommissioningStep, ConcreteAttributePath,
+    ConcreteEventPath, ControllerCapabilities, ControllerEngine, ControllerEvent,
+    ControllerFabricInfo, ControllerIdentity, ControllerRunning, Discriminator, EventOutcome,
+    EventPath, EventPriority, EventRecord, EventReport, EventTimestamp, InvokeResult,
+    PairingTarget, PeerStatus, SubscribeRequest, SubscriptionLossCause, WriteResult,
+};
 pub use description::{ClusterDescription, DeviceType, EndpointDescription, SemanticTag};
 pub use engine::{
     AttributeValue, BoxFuture, Capabilities, CommissioningState, Correlation, Engine, Event,
@@ -193,8 +207,8 @@ pub use engine::{
 };
 pub use error::Error;
 pub use id::{
-    AttributeId, ClusterId, CommandId, DeviceTypeId, EndpointId, EventId, FabricIndex, ProductId,
-    ROOT_ENDPOINT, VendorId,
+    AttributeId, ClusterId, CommandId, DeviceTypeId, EndpointId, EventId, FabricIndex, NodeId,
+    ProductId, ROOT_ENDPOINT, SubscriptionId, VendorId,
 };
 pub use identity::{
     Attestation, INVALID_PASSCODES, MATTER_PORT, MAX_DISCRIMINATOR, MAX_PASSCODE, NetworkConfig,
