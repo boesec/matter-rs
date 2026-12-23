@@ -6,11 +6,11 @@
 use std::sync::{Mutex, Once, PoisonError};
 use std::time::Duration;
 
-use matter_rs_adapter_api::testing::MockControl;
+use matter_rs_adapter_api::testing::{CommissioningRequest, MockControl, RecordingCommissioning};
 use matter_rs_adapter_api::{
     Adapter, AdapterContext, AdapterFactory, AdapterId, BoxFuture, DeviceChange, DeviceDefinition,
     DeviceSettings, DeviceUpdate, Error, Health, NodeIdentity as MatterIdentity, NodeState,
-    PartDefinition, Supervisor, SupervisorOptions, TokioTimer,
+    PartDefinition, Supervisor, SupervisorOptions, TokioTimer, WindowDuration,
 };
 use matter_rs_bridge::{
     Attribute, Bridge, BridgeEvent, DeviceCommand, DeviceHandle, DeviceKey, DeviceKind, DeviceSpec,
@@ -984,6 +984,54 @@ async fn node_state_reaches_adapter() {
         events.next().await,
         Some(BridgeEvent::FabricAdded(_))
     ));
+
+    harness.shutdown().await.expect("orderly shutdown");
+}
+
+/// The control of the commissioning window reaches the host the supervisor was given, with
+/// the adapter's id, also for an adapter that ran before the host was set; without a host a
+/// request is refused.
+#[tokio::test(start_paused = true)]
+async fn commissioning_requests_reach_the_host() {
+    let mock = MockControl::new();
+    let harness = Harness::start(SupervisorOptions::default(), &[("mock", &mock)]).await;
+    mock.wait_until_running().await;
+    let control = mock.context().expect("the adapter runs").commissioning();
+    assert!(!control.is_available());
+    assert_eq!(
+        control.open(WindowDuration::DEFAULT).await,
+        Err(Error::NoCommissioningControl)
+    );
+    assert_eq!(control.close().await, Err(Error::NoCommissioningControl));
+
+    let host = RecordingCommissioning::new();
+    harness
+        .supervisor
+        .set_commissioning_host(std::sync::Arc::new(host.clone()));
+    assert!(control.is_available());
+    let five_minutes = WindowDuration::from_seconds(300).unwrap();
+    control.open(five_minutes).await.expect("the host opens");
+    control.close().await.expect("the host closes");
+    assert_eq!(
+        host.wait_for(2).await,
+        [
+            CommissioningRequest::Open {
+                requester: id("mock"),
+                duration: five_minutes,
+            },
+            CommissioningRequest::Close {
+                requester: id("mock"),
+            },
+        ]
+    );
+
+    // The host's refusal is the adapter's error.
+    host.refuse(true);
+    assert!(matches!(
+        control.open(WindowDuration::DEFAULT).await,
+        Err(Error::Internal(_))
+    ));
+    assert_eq!(host.requests().len(), 3);
 
     harness.shutdown().await.expect("orderly shutdown");
 }

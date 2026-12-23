@@ -26,6 +26,8 @@ Type=simple
 ExecStart=/usr/bin/matter-rs run --config /etc/matter-rs/config.toml
 # `systemctl reload matter-rs` sends SIGHUP: the service reads its configuration file again.
 ExecReload=/bin/kill -HUP $MAINPID
+# `systemctl kill -s USR1 matter-rs` opens the commissioning window for 15 minutes, `-s USR2`
+# closes it; `matter-rs commissioning open|close` does the same and reports the outcome.
 User=matter-rs
 Group=matter-rs
 # The default state directory of a non-root user is $XDG_STATE_HOME/matter-rs; pointing it at

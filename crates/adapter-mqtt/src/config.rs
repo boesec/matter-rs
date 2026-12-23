@@ -76,6 +76,14 @@ pub struct Config {
     /// values.
     #[serde(default)]
     pub set_json: bool,
+    /// Let MQTT clients open and close the commissioning window of the node: with `true` the
+    /// bridge subscribes to `<name>/set/commissioning/window_open` and takes `true` or `1`
+    /// (open for 900 seconds), a number of seconds from 180 to 900 (open for that long) and
+    /// `false` or `0` (close). Off by default: everybody who may publish on the broker can
+    /// then make the node commissionable. A controller still needs the setup code to join,
+    /// which is never published.
+    #[serde(default)]
+    pub commissioning_set: bool,
     /// Seconds between keep-alive pings when nothing else is sent; `0` switches them off.
     #[serde(default = "default_keep_alive")]
     pub keep_alive: u16,

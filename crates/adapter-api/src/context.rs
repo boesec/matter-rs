@@ -2,7 +2,8 @@
 //!
 //! The context is the adapter's only connection to the product. It carries the adapter's
 //! identity, the health cell the adapter reports into, the shutdown signal the host raises, and,
-//! with the bridge role, the node (its identity and commissioning state), the device registrar
+//! with the bridge role, the node (its identity and commissioning state), the control of the
+//! node's commissioning window, the device registrar
 //! with the device definitions of the instance, and the stream of commands for the adapter's own
 //! devices. It is cheap to clone and every clone sees the same state, so an adapter can hand it
 //! to the tasks it spawns.
@@ -48,6 +49,8 @@ struct Inner {
     devices: Arc<bridge::Devices>,
     #[cfg(feature = "role-bridge")]
     node: Arc<crate::node::NodeCell>,
+    #[cfg(feature = "role-bridge")]
+    commissioning: Arc<crate::commissioning::HostCell>,
 }
 
 impl fmt::Debug for AdapterContext {
@@ -223,6 +226,7 @@ mod bridge {
     };
 
     use super::{AdapterContext, Inner, RunState};
+    use crate::commissioning::{CommissioningControl, HostCell};
     use crate::definition::{DeviceChange, DeviceDefinition};
     use crate::error::Error;
     use crate::id::AdapterId;
@@ -238,10 +242,12 @@ mod bridge {
         pub(crate) definitions: Arc<[DeviceDefinition]>,
     }
 
-    /// Where a context of the bridge role is placed: the node, the bridge, the ownership table
-    /// and the adapter's slot with its device definitions.
+    /// Where a context of the bridge role is placed: the node, the host's commissioning
+    /// control, the bridge, the ownership table and the adapter's slot with its device
+    /// definitions.
     pub(crate) struct Placement {
         pub(crate) node: Arc<NodeCell>,
+        pub(crate) commissioning: Arc<HostCell>,
         pub(crate) devices: Devices,
     }
 
@@ -257,6 +263,7 @@ mod bridge {
                     run,
                     devices: Arc::new(placement.devices),
                     node: placement.node,
+                    commissioning: placement.commissioning,
                 }),
             }
         }
@@ -265,6 +272,14 @@ mod bridge {
         #[must_use]
         pub fn node(&self) -> NodeInfo {
             NodeInfo::new(Arc::clone(&self.inner.node))
+        }
+
+        /// The control of the node's commissioning window: an adapter that takes a request to
+        /// open or close the window from the outside passes it on to the host here. The
+        /// result shows in the node's state ([`node`](Self::node)).
+        #[must_use]
+        pub fn commissioning(&self) -> CommissioningControl {
+            CommissioningControl::new(self.inner.id.clone(), Arc::clone(&self.inner.commissioning))
         }
 
         /// The registrar through which the adapter adds, removes and forgets its devices.
@@ -783,6 +798,7 @@ mod tests {
                 Arc::clone(run),
                 super::bridge::Placement {
                     node: crate::node::NodeCell::new(),
+                    commissioning: crate::commissioning::HostCell::new(),
                     devices: super::bridge::Devices {
                         bridge: Arc::new(bridge),
                         ownership: super::bridge::Ownership::new(),
@@ -1020,6 +1036,7 @@ mod tests {
                 RunState::new(4),
                 super::super::bridge::Placement {
                     node: Arc::clone(&ctx.inner.node),
+                    commissioning: Arc::clone(&ctx.inner.commissioning),
                     devices: super::super::bridge::Devices {
                         bridge: Arc::clone(&ctx.inner.devices.bridge),
                         ownership: Arc::clone(&ctx.inner.devices.ownership),

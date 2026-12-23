@@ -1,10 +1,13 @@
 //! Shared helpers of the workspace tests: locating the workspace, reading its manifests and
-//! listing the direct dependencies of every member package.
+//! listing the direct dependencies of every member package; and an in-process MQTT broker
+//! ([`broker`]) for the tests that run the binary against one.
 //!
 //! Each integration test is its own crate and uses only part of this module, hence the
 //! dead-code allowance.
 
 #![allow(dead_code)]
+
+pub mod broker;
 
 use std::fs;
 use std::path::{Path, PathBuf};

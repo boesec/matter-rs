@@ -18,7 +18,11 @@
 //!    management API, on request (see the `reload` module): adapters and devices that were
 //!    added, removed or changed are applied to the running node, everything else waits for a
 //!    restart;
-//! 8. waits for a stop signal, then stops the management API, the adapters and the bridge, in
+//! 8. opens and closes the commissioning window of the node on `SIGUSR1` and `SIGUSR2` (Unix)
+//!    and on the request of an adapter (see the `commissioning` module); on Unix it writes
+//!    its process id to `matter-rs.pid` in the state directory, where `matter-rs
+//!    commissioning` finds it, and removes the file at a clean stop;
+//! 9. waits for a stop signal, then stops the management API, the adapters and the bridge, in
 //!    that order, and drops the supervisor, which owns the bridge and so the engine. The engine flushes its deferred
 //!    persistence before its thread ends, and the drop waits for that thread, so the state
 //!    directory is complete when the process exits.
@@ -43,7 +47,7 @@ use tracing::{debug, error, info, warn};
 use crate::logging::{self, LogHandle, Output};
 #[cfg(feature = "role-bridge")]
 use crate::reload::{Reloader, Trigger};
-use crate::signals::{ReloadSignal, StopSignals};
+use crate::signals::{ReloadSignal, StopSignals, WindowSignals};
 use crate::{EXIT_FAILURE, error_chain};
 
 #[cfg(all(feature = "role-bridge", feature = "adapter-mqtt"))]
@@ -408,11 +412,14 @@ async fn serve(config: Config, path: &Path, log: LogHandle) -> Result<(), StartE
     // The reload signal is handled from here on as well: by default it would end the process.
     let reload = ReloadSignal::install()
         .map_err(|error| StartError::new("cannot install the signal handlers", &error))?;
+    // So are the signals of the commissioning window, which would end the process as well.
+    let window = WindowSignals::install()
+        .map_err(|error| StartError::new("cannot install the signal handlers", &error))?;
 
     #[cfg(feature = "role-bridge")]
     {
         if config.bridge.as_ref().is_some_and(|bridge| bridge.enabled) {
-            return serve_bridge(config, path, log, signals, reload).await;
+            return serve_bridge(config, path, log, signals, reload, window).await;
         }
         Err(StartError(String::from(
             "no role is enabled: add a `[bridge]` section to the configuration (or set \
@@ -421,7 +428,7 @@ async fn serve(config: Config, path: &Path, log: LogHandle) -> Result<(), StartE
     }
     #[cfg(not(feature = "role-bridge"))]
     {
-        let _ = (config, log, signals, reload);
+        let _ = (config, log, signals, reload, window);
         Err(StartError(String::from(
             "this binary contains no role; build it with the Cargo feature `role-bridge`",
         )))
@@ -436,6 +443,7 @@ async fn serve_bridge(
     log: LogHandle,
     mut signals: StopSignals,
     mut reload: ReloadSignal,
+    mut window: WindowSignals,
 ) -> Result<(), StartError> {
     // The management API's address is bound first: an address in use stops the start before
     // the node exists.
@@ -483,11 +491,37 @@ async fn serve_bridge(
     // drop joins the engine thread where the shutdown expects it.
     let port = engine.local_port();
     drop(engine);
+    // From here on the service can be found and asked for a commissioning window. The file
+    // is removed when this function returns, however it does.
+    #[cfg(unix)]
+    let _pid_file = match crate::commissioning::files::PidFile::create(&state_dir) {
+        Ok((pid_file, note)) => {
+            if let Some(note) = note {
+                warn!("{note}");
+            }
+            Some(pid_file)
+        }
+        Err(error) => {
+            warn!(
+                %error,
+                state_dir = %state_dir.display(),
+                "the PID file cannot be written; `matter-rs commissioning` will not find the \
+                 service (the signals still work)"
+            );
+            None
+        }
+    };
 
     let mut adapters = Adapters {
         supervisor: Supervisor::new(bridge, SupervisorOptions::default()),
         run: None,
     };
+    // The adapters ask for a commissioning window through this host; their requests are
+    // served by the loop below, one at a time, next to the ones that come by signal.
+    let (commissioning_host, mut window_requests) = crate::commissioning::channel();
+    adapters
+        .supervisor
+        .set_commissioning_host(commissioning_host);
     if let Err(error) = start_adapters(&adapters.supervisor, &config) {
         let _ = adapters.supervisor.bridge().stop().await;
         drop_adapters(adapters).await;
@@ -528,6 +562,16 @@ async fn serve_bridge(
                 let reloader = reloader.clone();
                 tokio::spawn(async move { reloader.reload(Trigger::Signal).await });
             }
+            signal = window.next() => {
+                #[cfg(unix)]
+                crate::commissioning::on_signal(adapters.supervisor.bridge(), &state_dir, signal)
+                    .await;
+                #[cfg(not(unix))]
+                let _ = signal;
+            }
+            Some(request) = window_requests.recv() => {
+                request.serve(adapters.supervisor.bridge()).await;
+            }
             ended = &mut events => {
                 // The node stopped on its own: the engine failed.
                 let reason = match ended {
@@ -547,6 +591,9 @@ async fn serve_bridge(
             }
         }
     };
+    // No commissioning request is served from here on; an adapter that still asks is refused
+    // instead of left waiting.
+    drop(window_requests);
     // A second signal ends the process at once. The handlers stay installed, so a signal that
     // arrives before this task first runs is not lost.
     tokio::spawn(async move {

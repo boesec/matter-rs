@@ -59,6 +59,7 @@ impl Adapter for Nothing {
 | `instance()` | The `AdapterId` of this instance, for log lines |
 | `devices()` | The `DeviceRegistrar`: `add`, `remove`, `forget`, `get`, `keys`, and `definitions()`, the devices the configuration defines for this instance (section 4) |
 | `node()` | The node: `identity()` (vendor and product id, when the host gives them) and `state()`, a `NodeStateWatch` on its commissioning state (section 4) |
+| `commissioning()` | The `CommissioningControl`: `open(duration)` and `close()` pass a request for the node's commissioning window on to the host (section 4) |
 | `commands()` | The `CommandStream`: `next().await` yields the next `CommandEvent` for one of your devices, `None` after shutdown |
 | `set_health(Health)` | Report `Starting`, `Healthy`, `Degraded(reason)` or `Failed(reason)` |
 | `shutdown()` | A future that resolves when the host asks you to stop; `is_shutting_down()` is the same as a flag |
@@ -342,6 +343,41 @@ impl Adapter for Bus {
     }
 }
 ```
+
+**The commissioning window.** A node that is commissioned keeps its commissioning window
+closed, and a further controller can only join while one is open. An adapter that receives a
+request for that from the outside (a message on a broker, a button on a bus) passes it on with
+`ctx.commissioning()`: `open(duration).await` opens a basic window, which uses the node's own
+setup code, and `close().await` closes it. The duration is a `WindowDuration`, 180 to 900
+seconds (`WindowDuration::from_seconds` refuses anything else, `WindowDuration::DEFAULT` is
+900). The host decides: the service opens the window, replacing one that is open, and logs the
+request with your instance; a host that offers no control answers
+`Error::NoCommissioningControl`. The result reaches you like every other change, through
+`ctx.node().state()`. Three rules: make this something the operator switches on in your
+configuration, off by default, because it lets whoever can reach your adapter make the node
+commissionable; take the duration from the request or use the default, never a longer one;
+and never ask for, log or publish a setup code, which is not needed for any of this.
+
+```rust
+use matter_rs_adapter_api::{AdapterContext, Error, WindowDuration};
+
+/// A request from the outside: the seconds to open the window for, or `None` to close it.
+async fn on_window_request(ctx: &AdapterContext, seconds: Option<u64>) -> Result<(), Error> {
+    let control = ctx.commissioning();
+    match seconds {
+        Some(seconds) => {
+            let duration = WindowDuration::from_seconds(seconds)
+                .map_err(|refused| Error::Internal(refused.to_string()))?;
+            control.open(duration).await
+        }
+        None => control.close().await,
+    }
+}
+# fn main() {}
+```
+
+A host gives the supervisor its control with `Supervisor::set_commissioning_host`; the test
+host `testing::RecordingCommissioning` records what your adapter asks for.
 
 The service builds the definitions for an adapter kind from its configuration and checks them
 before the node starts, so that a mapping the adapter cannot serve is a start-up error. For a

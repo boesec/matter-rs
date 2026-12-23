@@ -97,6 +97,9 @@ tower = { version = "0.5.3", default-features = false, features = ["util"] }
 # The constant-time comparison of the management API's bearer token. Already in the dependency
 # graph through rs-matter's cryptography.
 subtle = "2.6"
+# Sends a signal to another process without unsafe code: `matter-rs commissioning` signals the
+# running service (Unix). Already in the dependency graph through async-io.
+rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
 # The counting global allocator of the engine example (`--heap-stats`): it wraps `System` and
 # keeps the current and the peak heap size. A dependency because implementing `GlobalAlloc` is
 # unsafe and the workspace forbids unsafe code in every target, examples included.

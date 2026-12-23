@@ -15,7 +15,8 @@
 //!
 //! Everything the run needs besides its configuration comes from the context: the device
 //! definitions with their [`Mapping`] as settings, the node's identity for `info` and its
-//! commissioning state for `connected` and `status/commissioning/...`.
+//! commissioning state for `connected` and `status/commissioning/...`, and the control of the
+//! commissioning window for the instance's `set` item (`commissioning_set`).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -38,6 +39,7 @@ use tokio::time::sleep;
 
 use crate::attributes;
 use crate::availability::Availability;
+use crate::commissioning::{self, WindowRequest};
 use crate::config::{BrokerUrl, Config, Reconnect, SecretText};
 use crate::events;
 use crate::instance;
@@ -310,6 +312,8 @@ enum Route {
     Status(usize, usize),
     /// The action value of a switch part: the slot of the device and the index of its switch.
     Action(usize, usize),
+    /// The instance's own `set` item for the node's commissioning window.
+    CommissioningSet,
 }
 
 /// What routes point to: devices and availability watches. An entry keeps its index from
@@ -553,6 +557,11 @@ impl Runner {
             losses: 0,
             started: SystemTime::now(),
         };
+        if runner.config.commissioning_set {
+            // The one `set` item of the instance itself; subscribed only when it is asked for.
+            let topic: Arc<str> = Arc::from(runner.topic(commissioning::SET_TOPIC_SUFFIX));
+            add_route(&mut runner.routes, &topic, Route::CommissioningSet);
+        }
         for resolved in devices {
             // One device the engine refuses (capacity, a duplicate key, a spec it cannot
             // serve) is reported and left out; the others are still bridged.
@@ -1288,6 +1297,62 @@ impl Runner {
                 Route::Action(device, switch) => {
                     self.on_action(device, switch, topic, bytes, retained).await;
                 }
+                Route::CommissioningSet => {
+                    self.on_commissioning_set(topic, bytes, retained).await;
+                }
+            }
+        }
+    }
+
+    /// A message on the instance's `set` item for the commissioning window: the request goes
+    /// to the host, and the status item follows the node's state like after any other change.
+    ///
+    /// A retained message is refused: a `set` is a request of the moment it is sent, and a
+    /// retained one would open the window again at every connect.
+    async fn on_commissioning_set(&mut self, topic: &str, bytes: &[u8], retained: bool) {
+        // A refused or failed request is logged with its topic and payload (specification
+        // section 3.3).
+        if retained {
+            log::warn!(
+                "{}: retained message on {topic} ignored (payload {}); a `set` message must \
+                 not be retained, clear it with an empty retained message",
+                self.ctx.instance(),
+                payload_excerpt(bytes)
+            );
+            return;
+        }
+        let request = match commissioning::parse(bytes) {
+            Ok(request) => request,
+            Err(refused) => {
+                log::warn!(
+                    "{}: message on {topic} refused (payload {}): {refused}",
+                    self.ctx.instance(),
+                    payload_excerpt(bytes)
+                );
+                return;
+            }
+        };
+        let control = self.ctx.commissioning();
+        let result = match request {
+            WindowRequest::Open(duration) => control.open(duration).await,
+            WindowRequest::Close => control.close().await,
+        };
+        match result {
+            Ok(()) => log::debug!(
+                "{}: {request:?} from {topic} passed on",
+                self.ctx.instance()
+            ),
+            Err(error) => {
+                let reason = match &error {
+                    Error::Bridge(inner) => inner.to_string(),
+                    Error::Engine(inner) => inner.to_string(),
+                    other => other.to_string(),
+                };
+                log::warn!(
+                    "{}: message on {topic} failed (payload {}): {reason}",
+                    self.ctx.instance(),
+                    payload_excerpt(bytes)
+                );
             }
         }
     }

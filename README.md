@@ -86,6 +86,7 @@ matter-rs schema                      # JSON schema of the file
 matter-rs schema --markdown           # configuration reference
 matter-rs pairing-info config.toml    # manual pairing code, QR code text and discriminator
 matter-rs mqtt import-z2m            # devices of a Zigbee2MQTT instance into a devices file
+matter-rs commissioning open         # open the commissioning window of the running service (Unix)
 ```
 
 `mqtt import-z2m` is described in [`doc/mqtt.md`](doc/mqtt.md#5-importing-the-devices-of-zigbee2mqtt).
@@ -159,7 +160,8 @@ convention and a fixed set of transforms (`scale`, `factor`, `map`, `path`, `inv
 topic layouts and units. Matter commands leave as `set` messages and are never echoed as status,
 reachability follows the source's `connected` item, and the bridge itself appears on the broker as
 an mqtt-smarthome 2.0 instance (`matter/connected`, `matter/info`, its commissioning state and
-every device's reachability; never a pairing code). The contract, with every deviation from the
+every device's reachability; never a pairing code; on request one `set` item that opens the
+commissioning window). The contract, with every deviation from the
 specification and its reason, is [`doc/mqtt.md`](doc/mqtt.md); the starter file carries a
 commented example.
 
@@ -183,6 +185,30 @@ bridge's endpoint numbers and a generated unique id of the node are kept in the 
 (`[state] dir`, by default `/var/lib/matter-rs` for root and `~/.local/state/matter-rs` otherwise
 on Linux, `%ProgramData%\matter-rs` or `%LOCALAPPDATA%\matter-rs` on Windows), so a restart
 keeps the fabrics without commissioning again.
+
+**Adding another controller.** A node that is commissioned keeps its commissioning window
+closed. To add a second ecosystem, open a window on the running service and pair within its
+time with the setup code of the bridge (`matter-rs pairing-info`):
+
+```sh
+matter-rs commissioning open                  # 900 seconds, the longest Matter allows
+matter-rs commissioning open --duration 300   # 180 to 900 seconds
+matter-rs commissioning close                 # close it at once
+systemctl kill -s USR1 matter-rs              # the same by signal: SIGUSR1 opens for 900 seconds,
+systemctl kill -s USR2 matter-rs              # SIGUSR2 closes
+```
+
+The window is a basic one: no new code comes into being and none is printed, logged or
+published. It closes by itself when its time is over or a commissioning completes; opening
+again replaces an open window. The command finds the service through `matter-rs.pid` in the
+state directory, sends the signal and prints what the node did; run it as root or as the user
+of the service (`matter-rs commissioning --help` has the details, and `--state-dir` for when
+the command does not see the service's configuration). In a container:
+`docker exec matter-rs matter-rs commissioning open`, or `docker kill -s USR1 matter-rs`. It is
+not available on Windows. With
+`commissioning_set = true` in an MQTT adapter table the window is also opened and closed from
+the broker, see [`doc/mqtt.md`](doc/mqtt.md#11-opening-the-commissioning-window-the-one-set-item);
+that is off by default.
 
 **Stopping.** SIGTERM and SIGINT (Unix), Ctrl-C, Ctrl-Break and closing the console (Windows)
 stop the node cleanly: the adapters stop, then the bridge, then the engine, which writes its

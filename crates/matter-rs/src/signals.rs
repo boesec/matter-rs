@@ -8,6 +8,9 @@
 //!
 //! The reload signal is `SIGHUP` on Unix: the service reads its configuration file again.
 //! Windows has no such signal; there a reload is asked for through the management API.
+//!
+//! `SIGUSR1` and `SIGUSR2` (Unix) open and close the commissioning window of the node; see
+//! the `commissioning` module. Windows has no such signals either.
 
 use std::io;
 
@@ -129,5 +132,69 @@ impl ReloadSignal {
     #[cfg(not(unix))]
     pub(crate) async fn next(&mut self) {
         std::future::pending::<()>().await;
+    }
+}
+
+/// What a commissioning window signal asks for.
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowSignal {
+    /// `SIGUSR1`: open a commissioning window.
+    Open,
+    /// `SIGUSR2`: close the commissioning window.
+    Close,
+}
+
+/// The installed handlers of the commissioning window signals.
+pub(crate) struct WindowSignals {
+    #[cfg(unix)]
+    open: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    close: tokio::signal::unix::Signal,
+}
+
+impl WindowSignals {
+    /// Installs the handlers. Must be called inside the tokio runtime. Once they are
+    /// installed, a `SIGUSR1` or `SIGUSR2` no longer ends the process.
+    ///
+    /// # Errors
+    ///
+    /// The operating system's error when a handler cannot be installed.
+    #[cfg(unix)]
+    pub(crate) fn install() -> io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            open: signal(SignalKind::user_defined1())?,
+            close: signal(SignalKind::user_defined2())?,
+        })
+    }
+
+    /// Windows has no such signals: there is nothing to install.
+    ///
+    /// # Errors
+    ///
+    /// None on this platform.
+    #[cfg(not(unix))]
+    #[allow(clippy::unnecessary_wraps)] // The same signature as on Unix.
+    pub(crate) fn install() -> io::Result<Self> {
+        Ok(Self {})
+    }
+
+    /// Waits for the next of the two signals. Several signals of one kind that arrive while
+    /// nobody waits are remembered as one.
+    #[cfg(unix)]
+    pub(crate) async fn next(&mut self) -> WindowSignal {
+        tokio::select! {
+            Some(()) = self.open.recv() => WindowSignal::Open,
+            Some(()) = self.close.recv() => WindowSignal::Close,
+            // Both signal streams ended; there will be no further signal.
+            else => std::future::pending().await,
+        }
+    }
+
+    /// Never resolves: Windows has no such signals.
+    #[cfg(not(unix))]
+    pub(crate) async fn next(&mut self) -> WindowSignal {
+        std::future::pending().await
     }
 }

@@ -11,7 +11,9 @@
 //! node's identity (set by the host with [`Supervisor::set_node_identity`]) and its
 //! commissioning state, which the supervisor reads from the bridge when the run starts and again
 //! after every commissioning or fabric event; and every context of an instance offers the device
-//! definitions the instance was added with ([`Supervisor::add_with_devices`]).
+//! definitions the instance was added with ([`Supervisor::add_with_devices`]). A host that lets
+//! adapters open and close the node's commissioning window says so with
+//! [`Supervisor::set_commissioning_host`].
 //!
 //! The set of adapters can change while the supervisor runs, which is how a host applies a
 //! reloaded configuration: [`Supervisor::start_adapter`] adds and starts an instance,
@@ -46,6 +48,7 @@ use tokio::task::{JoinError, JoinHandle};
 use tokio::time::{Instant, sleep, timeout};
 
 use crate::adapter::Adapter;
+use crate::commissioning::{CommissioningHost, HostCell};
 use crate::context::{AdapterContext, Devices, Ownership, Placement, Push, RunState};
 use crate::definition::{DeviceChange, DeviceDefinition};
 use crate::error::Error;
@@ -130,6 +133,8 @@ struct Inner {
     events_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<BridgeEvent>>>,
     running: AtomicBool,
     node: Arc<NodeCell>,
+    /// The host's control of the commissioning window, for the adapters.
+    commissioning: Arc<HostCell>,
     /// Raised by the event pump when the node's commissioning state may have changed.
     node_changed: Notify,
 }
@@ -228,6 +233,7 @@ impl Supervisor {
                 events_rx: Arc::new(tokio::sync::Mutex::new(events_rx)),
                 running: AtomicBool::new(false),
                 node: NodeCell::new(),
+                commissioning: HostCell::new(),
                 node_changed: Notify::new(),
             }),
         }
@@ -426,6 +432,19 @@ impl Supervisor {
     /// [`NodeInfo::identity`].
     pub fn set_node_identity(&self, identity: NodeIdentity) {
         self.inner.node.set_identity(identity);
+    }
+
+    /// Lets the adapters open and close the node's commissioning window through `host`; every
+    /// adapter context then offers it as
+    /// [`AdapterContext::commissioning`](crate::AdapterContext::commissioning), also the
+    /// contexts of adapters that run already. Without a host the adapters' requests are
+    /// refused.
+    ///
+    /// The supervisor keeps `host` for as long as it lives. A host that holds a handle on the
+    /// supervisor in turn would keep it, and with it the bridge and the engine, alive for
+    /// ever; a host passes the requests to whoever owns the supervisor instead (a channel).
+    pub fn set_commissioning_host(&self, host: Arc<dyn CommissioningHost>) {
+        self.inner.commissioning.set(Some(host));
     }
 
     /// The node as the adapters see it: its identity and its commissioning state.
@@ -882,6 +901,7 @@ async fn supervise(inner: Arc<Inner>, slot: Arc<Slot>) {
             Arc::clone(&run),
             Placement {
                 node: Arc::clone(&inner.node),
+                commissioning: Arc::clone(&inner.commissioning),
                 devices: Devices {
                     bridge: Arc::clone(&inner.bridge),
                     ownership: Arc::clone(&inner.ownership),
