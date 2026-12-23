@@ -214,40 +214,325 @@ fn a_remote_with_numbered_buttons_is_one_part_per_button() {
 }
 
 #[test]
-fn the_commands_of_a_dimmer_remote_are_buttons_with_a_single_press() {
+fn the_dimmer_values_of_a_remote_are_the_long_press_of_its_up_and_down_buttons() {
     let dimmer = imported("Sofa dimmer");
-    let commands = [
-        "on",
-        "off",
-        "brightness_move_up",
-        "brightness_move_down",
-        "brightness_stop",
-        "arrow_left_click",
-        "arrow_right_click",
-    ];
-    let expected: Parts<'_> = commands
-        .into_iter()
-        .map(|command| ("generic-switch", Some(command), vec![(command, "press")]))
-        .collect();
-    assert_eq!(parts(&dimmer), expected);
+    assert_eq!(
+        parts(&dimmer),
+        [
+            (
+                "generic-switch",
+                Some("on"),
+                vec![
+                    ("brightness_move_up", "long-press"),
+                    ("brightness_stop", "long-release"),
+                    ("on", "press"),
+                ],
+            ),
+            (
+                "generic-switch",
+                Some("off"),
+                vec![
+                    ("brightness_move_down", "long-press"),
+                    ("brightness_stop", "long-release"),
+                    ("off", "press"),
+                ],
+            ),
+            (
+                "generic-switch",
+                Some("arrow_left_click"),
+                vec![("arrow_left_click", "press")],
+            ),
+            (
+                "generic-switch",
+                Some("arrow_right_click"),
+                vec![("arrow_right_click", "press")],
+            ),
+        ]
+    );
     assert!(dimmer.notes.is_empty(), "{:?}", dimmer.notes);
     assert!(
-        dimmer
-            .summary()
-            .starts_with("generic-switch \"on\" (on) + generic-switch \"off\" (off) + "),
+        dimmer.summary().starts_with(
+            "generic-switch \"on\" (on, brightness_move_up, brightness_stop) + \
+             generic-switch \"off\" (off, brightness_move_down, brightness_stop) + "
+        ),
         "{}",
         dimmer.summary()
     );
     let resolved = resolve(&dimmer.definition()).expect("the mapping resolves");
-    assert_eq!(resolved.switches.len(), commands.len());
-    for (switch, command) in resolved.switches.iter().zip(commands) {
-        assert_eq!(switch.event(command), Some(SwitchEvent::Press));
-        assert_eq!(switch.multi_press_max(), 2);
-        // A command is a press: no long press, no counted presses.
+    assert_eq!(resolved.switches.len(), 4);
+    // The one stop value is in both tables: the button that is held reports the release.
+    for (switch, move_value) in resolved
+        .switches
+        .iter()
+        .zip(["brightness_move_up", "brightness_move_down"])
+    {
+        assert_eq!(switch.event(move_value), Some(SwitchEvent::LongPress));
         assert_eq!(
-            resolved.spec.parts[usize::from(switch.part)].features,
-            [SwitchRelease]
+            switch.event("brightness_stop"),
+            Some(SwitchEvent::LongRelease)
         );
+        assert!(
+            resolved.spec.parts[usize::from(switch.part)]
+                .features
+                .contains(&SwitchLongPress)
+        );
+    }
+    // A command is a press: no long press, no counted presses.
+    let arrow = &resolved.switches[2];
+    assert_eq!(arrow.event("arrow_left_click"), Some(SwitchEvent::Press));
+    assert_eq!(
+        resolved.spec.parts[usize::from(arrow.part)].features,
+        [SwitchRelease]
+    );
+}
+
+/// A button as label and events table, owned.
+type Found = Vec<(String, Vec<(String, String)>)>;
+
+/// The imported buttons of the fixture device with these action values, and its notes.
+fn buttons_of(values: &Json) -> (Found, Vec<String>) {
+    let devices = with_actions("Hallway remote", values);
+    let device = imported_from(&devices, "Hallway remote");
+    let found = parts(&device)
+        .into_iter()
+        .map(|(_, label, events)| {
+            (
+                label.unwrap_or("button").to_owned(),
+                events
+                    .into_iter()
+                    .map(|(value, event)| (value.to_owned(), event.to_owned()))
+                    .collect(),
+            )
+        })
+        .collect();
+    (found, device.notes)
+}
+
+fn events_of<'a>(
+    found: &'a [(String, Vec<(String, String)>)],
+    label: &str,
+) -> Vec<(&'a str, &'a str)> {
+    found
+        .iter()
+        .find(|(name, _)| name == label)
+        .unwrap_or_else(|| panic!("no button {label:?} in {found:?}"))
+        .1
+        .iter()
+        .map(|(value, event)| (value.as_str(), event.as_str()))
+        .collect()
+}
+
+#[test]
+fn a_movement_goes_to_the_button_that_shares_its_stem() {
+    // Rule 1: the label starts with `<stem>_up` or `<stem>_down`, even next to an `on`/`off`.
+    let (found, notes) = buttons_of(&json!([
+        "on",
+        "off",
+        "brightness_up_click",
+        "brightness_down_click",
+        "brightness_move_up",
+        "brightness_move_down",
+        "brightness_stop"
+    ]));
+    assert_eq!(found.len(), 4, "{found:?}");
+    assert_eq!(
+        events_of(&found, "brightness_up_click"),
+        [
+            ("brightness_move_up", "long-press"),
+            ("brightness_stop", "long-release"),
+            ("brightness_up_click", "press"),
+        ]
+    );
+    assert_eq!(events_of(&found, "on"), [("on", "press")]);
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+#[test]
+fn a_movement_goes_to_a_button_named_with_an_up_or_down_word() {
+    // Rule 2 (the label is the word) and rule 3 (the word is among the label's words).
+    for (up, down) in [("up", "down"), ("on", "off"), ("plus", "minus")] {
+        let (found, notes) = buttons_of(&json!([
+            up,
+            down,
+            "color_temperature_move_up",
+            "color_temperature_move_down",
+            "color_temperature_stop"
+        ]));
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(
+            events_of(&found, up),
+            [
+                ("color_temperature_move_up", "long-press"),
+                ("color_temperature_stop", "long-release"),
+                (up, "press"),
+            ]
+        );
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+    let (found, _) = buttons_of(&json!([
+        "arrow_up_click",
+        "arrow_down_click",
+        "brightness_move_up",
+        "brightness_move_down",
+        "brightness_stop"
+    ]));
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!(
+        events_of(&found, "arrow_down_click"),
+        [
+            ("arrow_down_click", "press"),
+            ("brightness_move_down", "long-press"),
+            ("brightness_stop", "long-release"),
+        ]
+    );
+}
+
+#[test]
+fn a_movement_in_one_direction_releases_with_its_stop_only_there() {
+    let (found, _) = buttons_of(&json!([
+        "on",
+        "off",
+        "brightness_move_up",
+        "brightness_stop"
+    ]));
+    assert_eq!(found.len(), 2);
+    assert_eq!(events_of(&found, "off"), [("off", "press")]);
+    assert_eq!(
+        events_of(&found, "on"),
+        [
+            ("brightness_move_up", "long-press"),
+            ("brightness_stop", "long-release"),
+            ("on", "press"),
+        ]
+    );
+}
+
+#[test]
+fn the_stop_of_one_stem_releases_only_the_movements_of_that_stem() {
+    let (found, notes) = buttons_of(&json!([
+        "up",
+        "down",
+        "brightness_move_up",
+        "color_temperature_move_down",
+        "brightness_stop",
+        "color_temperature_stop"
+    ]));
+    assert_eq!(
+        events_of(&found, "up"),
+        [
+            ("brightness_move_up", "long-press"),
+            ("brightness_stop", "long-release"),
+            ("up", "press"),
+        ]
+    );
+    assert_eq!(
+        events_of(&found, "down"),
+        [
+            ("color_temperature_move_down", "long-press"),
+            ("color_temperature_stop", "long-release"),
+            ("down", "press"),
+        ]
+    );
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+#[test]
+fn dimmer_values_without_a_recognisable_button_are_left_out_and_named() {
+    // No up or down button at all: nothing is guessed, and no part is made of a value.
+    let (found, notes) = buttons_of(&json!([
+        "arrow_left_click",
+        "brightness_move_up",
+        "brightness_move_down",
+        "brightness_stop",
+        "hue_move"
+    ]));
+    assert_eq!(found.len(), 1, "{found:?}");
+    // A device with one part carries no label.
+    assert_eq!(events_of(&found, "button"), [("arrow_left_click", "press")]);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    for value in [
+        "`brightness_move_up`",
+        "`brightness_move_down`",
+        "`brightness_stop`",
+        "`hue_move`",
+    ] {
+        assert!(notes[0].contains(value), "{value} in {notes:?}");
+    }
+    assert!(notes[0].starts_with("Dimmer values that belong to no button"));
+
+    // Two buttons fit the same direction: no single one can be told.
+    let (found, notes) = buttons_of(&json!([
+        "up",
+        "on",
+        "down",
+        "brightness_move_up",
+        "brightness_move_down",
+        "brightness_stop"
+    ]));
+    assert_eq!(events_of(&found, "up"), [("up", "press")]);
+    assert_eq!(events_of(&found, "on"), [("on", "press")]);
+    assert_eq!(
+        events_of(&found, "down"),
+        [
+            ("brightness_move_down", "long-press"),
+            ("brightness_stop", "long-release"),
+            ("down", "press"),
+        ]
+    );
+    assert!(notes[0].contains("`brightness_move_up`"), "{notes:?}");
+    assert!(!notes[0].contains("brightness_stop"), "{notes:?}");
+
+    // A button that holds on its own keeps that hold; the movement is not a second one.
+    let (found, notes) = buttons_of(&json!(["up_hold", "up_single", "brightness_move_up"]));
+    assert_eq!(events_of(&found, "button").len(), 2, "{found:?}");
+    assert!(notes[0].contains("`brightness_move_up`"), "{notes:?}");
+
+    // A bare `stop` and values that only look similar stay commands.
+    let (found, notes) = buttons_of(&json!(["stop", "brightness_step_up", "move_up"]));
+    assert_eq!(found.len(), 3, "{found:?}");
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+#[test]
+fn only_dimmer_values_make_no_device() {
+    let devices = with_actions(
+        "Hallway remote",
+        &json!(["brightness_move_up", "brightness_stop"]),
+    );
+    let device = devices
+        .iter()
+        .find(|device| device.friendly_name.as_deref() == Some("Hallway remote"))
+        .expect("the device");
+    assert!(matches!(
+        map_device(device, &OPTIONS),
+        Mapped::NotImported(_)
+    ));
+}
+
+#[test]
+fn no_remote_of_the_fixtures_keeps_a_switch_part_per_dimmer_value() {
+    for fixture in [
+        include_str!("fixtures/z2m/buttons.json"),
+        include_str!("fixtures/z2m/buttons-diagnostic.json"),
+        include_str!("fixtures/z2m/devices.json"),
+    ] {
+        let devices = parse_device_list(fixture.as_bytes()).expect("a device list");
+        for device in &devices {
+            let Mapped::Imported(device) = map_device(device, &OPTIONS) else {
+                continue;
+            };
+            for part in &device.parts {
+                if part.kind.name() != "generic-switch" {
+                    continue;
+                }
+                let label = part.label.as_deref().unwrap_or("");
+                assert!(
+                    !label.contains("_move") && !label.ends_with("_stop"),
+                    "{}: a part {label:?}",
+                    device.friendly_name
+                );
+            }
+        }
     }
 }
 
@@ -520,7 +805,8 @@ fn the_written_file_reads_back_and_the_report_lists_the_grouping() {
          path = \"/action\"\n\
          map = { 1_double = \"multi-press-2\", 1_hold = \"long-press\", 1_release = \
          \"long-release\", 1_single = \"press\" }\n",
-        "# (brightness_move_up) \"brightness_move_up\" -> generic-switch; action (brightness_move_down)\n",
+        "# Mapped: action (on, brightness_move_up, brightness_stop) \"on\" -> generic-switch; action \
+         (off,\n",
         "# Mapped: switch (state) -> on-off-plug-in-unit; action (single_left, double_left) \
          \"left\" ->\n",
         "# Action values that are not mapped: `release_left`, `long_release`",
@@ -534,9 +820,9 @@ fn the_written_file_reads_back_and_the_report_lists_the_grouping() {
          release)",
         "  z2m-0x0000000000000b02 \"Hallway remote\": generic-switch \"1\" (1_single, \
          1_double, 1_hold, 1_release) + generic-switch \"2\" (",
-        "  z2m-0x0000000000000b03 \"Sofa dimmer\": generic-switch \"on\" (on) + \
-         generic-switch \"off\" (off) + generic-switch \"brightness_move_up\" \
-         (brightness_move_up) + ",
+        "  z2m-0x0000000000000b03 \"Sofa dimmer\": generic-switch \"on\" (on, brightness_move_up, \
+         brightness_stop) + \
+         generic-switch \"off\" (off, brightness_move_down, brightness_stop) + ",
         "  z2m-0x0000000000000b04 \"Kitchen wall switch\": on-off-plug-in-unit + \
          generic-switch \"left\" (single_left, double_left) + generic-switch \"right\" \
          (single_right, hold_right, release_right) + generic-switch \"button_3\" \
@@ -653,5 +939,46 @@ async fn an_imported_remote_reports_the_presses_of_its_buttons() {
     for untouched in [PARENT, 3, 5] {
         assert!(switch_events(&harness, untouched).is_empty());
     }
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dimmer_remote_holds_one_button_and_the_shared_stop_releases_it() {
+    const PARENT: u16 = 2;
+    // The parts follow the parent: on, off, two arrows.
+    const ON: u16 = 3;
+    const OFF: u16 = 4;
+    let remote = imported("Sofa dimmer");
+    let port = start_broker();
+    let z2m = TestClient::connect(port, "z2m").await;
+    z2m.publish("zigbee2mqtt/bridge/state", "{\"state\":\"online\"}", true)
+        .await;
+    z2m.publish(
+        "zigbee2mqtt/Sofa dimmer/availability",
+        "{\"state\":\"online\"}",
+        true,
+    )
+    .await;
+    let harness = Harness::start(config(port, ""), vec![remote.definition()]).await;
+    harness
+        .wait_value(PARENT, BRIDGED_DEVICE, REACHABLE, &Value::Bool(true))
+        .await;
+
+    let position = |position: u8| Value::Struct(vec![(0, Value::U8(position))]);
+    for value in ["brightness_move_down", "brightness_stop"] {
+        let state = json!({ "action": value, "battery": 74 });
+        z2m.publish("zigbee2mqtt/Sofa dimmer", &state.to_string(), false)
+            .await;
+    }
+    harness
+        .wait_for(|| switch_events(&harness, OFF).len() >= 3)
+        .await;
+    // InitialPress, LongPress, LongRelease on the down button; the up button saw the stop
+    // too and, not being held, reports nothing.
+    assert_eq!(
+        switch_events(&harness, OFF),
+        [(1, position(1)), (2, position(1)), (4, position(1))]
+    );
+    assert!(switch_events(&harness, ON).is_empty());
     harness.shutdown().await;
 }

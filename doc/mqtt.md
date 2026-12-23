@@ -852,7 +852,8 @@ makes **one `generic-switch` part per button** from the values the expose lists,
 | Action value | Becomes |
 |---|---|
 | a gesture, alone or with the button's name before or after it, joined by `_`: `single`, `1_single`, `left_hold`, `button_2_double`, `single_left` | an event of the button it names; all gestures of one button are one part, labelled with the button's name (`1`, `left`, `button_2`), or `button` when the values name none |
-| anything else, as remotes that send commands list it: `on`, `off`, `brightness_move_up`, `arrow_left_click` | a part of its own, labelled with the value, that reports a single `press` |
+| a dimmer value: `<stem>_move_up`, `<stem>_move_down`, `<stem>_stop` (`brightness_move_up`, `color_temperature_stop`) | no part of its own: the long press and the long release of the up or down button it belongs to, see [Dimmer values](#dimmer-values) |
+| anything else, as remotes that send commands list it: `on`, `off`, `arrow_left_click` | a part of its own, labelled with the value, that reports a single `press` |
 
 | Gesture | Event |
 |---|---|
@@ -873,6 +874,33 @@ press as before.
 Each part states the Switch features of its own gestures (see the table of features in
 [Buttons](#27-buttons-actions-become-switch-events)): a command reports a single press only,
 and a button without `double` does not count presses.
+
+##### Dimmer values
+
+Remotes with a dimmer report holding a button as `<stem>_move_up` or `<stem>_move_down` and
+letting go as `<stem>_stop` (`brightness_`, `color_temperature_` and the like), and one stop for
+both directions. These are not buttons of their own: a movement is the **long press**
+(`InitialPress`, `LongPress`) of the button it belongs to, a stop its **long release**
+(`LongRelease`). The button is found by the stem and by its label, and the first rule that
+finds buttons decides, if it finds exactly one:
+
+1. the label starts with `<stem>_up` or `<stem>_down` (`brightness_up_click` for
+   `brightness_move_up`);
+2. the label is an up word (`up`, `on`, `plus`, `increase`, `brighter`) for `_move_up`, or a
+   down word (`down`, `off`, `minus`, `decrease`, `dimmer`) for `_move_down`;
+3. the label has such a word among its words, split at `_`, `-` and spaces (`arrow_up_click`).
+
+A button that already has a long press of its own (`up_hold`) is never the target. A stop goes
+into the table of every button that got a movement of its stem, so the one stop value is in both
+the up and the down table: the button that is held reports `LongRelease` and the other, not
+being held, reports nothing. Stems are kept apart: `brightness_stop` does not release a
+`color_temperature_` movement.
+
+Left out, and named in the comment as dimmer values that belong to no button: a movement for
+which no or several buttons fit, a movement without a direction (`hue_move`), and a stop whose
+stem has no movement on a button. Steps (`brightness_step_up`) and a bare `stop` are not dimmer
+values here and stay commands. The rules read the labels only; rename the buttons or edit the
+table where a remote is known better.
 
 The parts are in the order in which the values name their buttons. The comment above the
 table and the report list the grouping, for example

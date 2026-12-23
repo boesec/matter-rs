@@ -48,11 +48,14 @@
 //!
 //! Buttons and remotes expose one enum, `action`, whose values name what was done to which
 //! button: `single`, `1_double`, `left_hold`, or, on remotes that send commands,
-//! `brightness_move_up`. The import makes one part per button ([`buttons`]): the values that
+//! `on`. The import makes one part per button ([`buttons`]): the values that
 //! are a gesture (`single`, `double`, `triple`, `quadruple`, `hold`, `long`, `release`,
 //! `long_release`, `hold_release`, `longpress`, `longpress_release`), alone or with the button's name before or after, are
 //! grouped by that name into one part with the matching events; every other value is a
-//! command and becomes a part of its own that reports a single press.
+//! command and becomes a part of its own that reports a single press. The exception are the
+//! dimmer values of a remote (`brightness_move_up`, `brightness_move_down`, `brightness_stop`
+//! and the like): they are no buttons but the long press and the long release of the up or
+//! down button they belong to, and are left out, and named, where no button can be told.
 //!
 //! Reachability comes from the two topics `Zigbee2MQTT` has for it: `<base>/bridge/state` for
 //! the instance (the mapping's `source_availability`) and `<base>/<friendly name>/availability`
@@ -1455,7 +1458,7 @@ impl Walk {
                 "the exposes list no action values, which the buttons are made from",
             ));
         }
-        let (buttons, left_out) = buttons(&expose.values);
+        let (buttons, left_out, dimmers) = buttons(&expose.values);
         if buttons.is_empty() {
             return Err(String::from(
                 "none of its action values can be the press of a button",
@@ -1475,6 +1478,17 @@ impl Walk {
             self.notes.push(format!(
                 "Action values that are not mapped: {} (a release without a hold or long press \
                  of its button, or a value that cannot be a label).",
+                list(&names, 12)
+            ));
+        }
+        if !dimmers.is_empty() {
+            let names: Vec<String> = dimmers
+                .iter()
+                .map(|value| format!("`{}`", printable(value, 40)))
+                .collect();
+            self.notes.push(format!(
+                "Dimmer values that belong to no button: {} (no single button could be told \
+                 whose up or down they are).",
                 list(&names, 12)
             ));
         }
@@ -1701,20 +1715,163 @@ const PLAIN_RELEASE: &str = "release";
 /// The words of the gestures that end a long press for certain.
 const LONG_RELEASES: [&str; 3] = ["longpress_release", "long_release", "hold_release"];
 
+/// What a dimmer value of a remote does to the button it belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dimming {
+    /// `<stem>_move_up`: the up button is held.
+    Up,
+    /// `<stem>_move_down`: the down button is held.
+    Down,
+    /// `<stem>_move`, a movement without a direction: no button can be told.
+    Undirected,
+    /// `<stem>_stop`: whatever is held is released.
+    Stop,
+}
+
+/// A dimmer value: the stem (`brightness`, `color_temperature`) and what it does. The stem
+/// must not be empty, so a bare `stop` stays a command.
+fn dimmer(value: &str) -> Option<(String, Dimming)> {
+    let lower = value.to_ascii_lowercase();
+    for (suffix, dimming) in [
+        ("_move_up", Dimming::Up),
+        ("_move_down", Dimming::Down),
+        ("_move", Dimming::Undirected),
+        ("_stop", Dimming::Stop),
+    ] {
+        if let Some(stem) = lower.strip_suffix(suffix)
+            && !stem.is_empty()
+        {
+            return Some((stem.to_owned(), dimming));
+        }
+    }
+    None
+}
+
+/// The words of a button's label that make it the up or the down button of a dimmer.
+const UP_WORDS: [&str; 5] = ["up", "on", "plus", "increase", "brighter"];
+const DOWN_WORDS: [&str; 5] = ["down", "off", "minus", "decrease", "dimmer"];
+
+/// The button a movement belongs to, as an index into `buttons`, or `None` when no single one
+/// can be told. The first rule that finds buttons decides, and it must find exactly one:
+///
+/// 1. a button whose label starts with `<stem>_up` or `<stem>_down` (`brightness_up_click`
+///    for `brightness_move_up`: its press values share the stem);
+/// 2. a button whose label is one of the up words (`up`, `on`, `plus`, `increase`,
+///    `brighter`) or down words (`down`, `off`, `minus`, `decrease`, `dimmer`);
+/// 3. a button whose label has such a word among its words (`arrow_up_click`, `button_on`).
+///
+/// A button that already has a long press of its own is never the target: the remote reports
+/// the hold there, and a second long press would be a guess.
+fn dimmer_target(buttons: &[Button], stem: &str, up: bool) -> Option<usize> {
+    let (direction, words) = if up {
+        ("up", UP_WORDS)
+    } else {
+        ("down", DOWN_WORDS)
+    };
+    let eligible = |button: &Button| {
+        !button
+            .actions
+            .iter()
+            .any(|(_, event)| *event == SwitchEvent::LongPress)
+    };
+    let label = |button: &Button| button.label.to_ascii_lowercase();
+    let words_of = |text: &str| -> Vec<String> {
+        text.split(|c: char| c == '_' || c == '-' || c.is_whitespace())
+            .filter(|word| !word.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let prefix = format!("{stem}_{direction}");
+    let rules: [&dyn Fn(&Button) -> bool; 3] = [
+        &|button| label(button).starts_with(&prefix),
+        &|button| words.contains(&label(button).as_str()),
+        &|button| {
+            words_of(&label(button))
+                .iter()
+                .any(|word| words.contains(&word.as_str()))
+        },
+    ];
+    for rule in rules {
+        let found: Vec<usize> = buttons
+            .iter()
+            .enumerate()
+            .filter(|(_, button)| eligible(button) && rule(button))
+            .map(|(index, _)| index)
+            .collect();
+        match found.as_slice() {
+            [] => {}
+            [only] => return Some(*only),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Attaches the dimmer values to the buttons they belong to, and returns the ones that belong
+/// to none.
+///
+/// A `<stem>_move_up` or `<stem>_move_down` is a long press of its button. A `<stem>_stop` is
+/// the long release of every button that got a movement of the same stem; the source sends one
+/// stop for both directions, so the value is in the table of each, and the one that is held
+/// reports the release (a button that is not held reports nothing). A stop without a movement
+/// of its stem, and a movement without a direction, belong to no button.
+fn attach_dimmers(buttons: &mut [Button], dimmers: Vec<(String, String, Dimming)>) -> Vec<String> {
+    let mut unmatched = Vec::new();
+    let mut moved: Vec<(String, usize)> = Vec::new();
+    for (value, stem, dimming) in &dimmers {
+        let up = match dimming {
+            Dimming::Up => true,
+            Dimming::Down => false,
+            Dimming::Undirected | Dimming::Stop => continue,
+        };
+        match dimmer_target(buttons, stem, up) {
+            Some(index) => {
+                buttons[index]
+                    .actions
+                    .push((value.clone(), SwitchEvent::LongPress));
+                moved.push((stem.clone(), index));
+            }
+            None => unmatched.push(value.clone()),
+        }
+    }
+    for (value, stem, dimming) in dimmers {
+        match dimming {
+            Dimming::Undirected => unmatched.push(value),
+            Dimming::Stop => {
+                let mut released = false;
+                for (_, index) in moved.iter().filter(|(moved_stem, _)| *moved_stem == stem) {
+                    buttons[*index]
+                        .actions
+                        .push((value.clone(), SwitchEvent::LongRelease));
+                    released = true;
+                }
+                if !released {
+                    unmatched.push(value);
+                }
+            }
+            Dimming::Up | Dimming::Down => {}
+        }
+    }
+    unmatched
+}
+
 /// Groups the action values of a device into buttons, in the order in which the values name
 /// them, and returns the values that are left out.
 ///
 /// - A value that is a gesture belongs to the button it names; the gestures of one button
 ///   make one part.
-/// - Every other value is a command (`on`, `brightness_move_up`, `arrow_left_click`) and is a
-///   button of its own with a single press.
+/// - A dimmer value (`<stem>_move_up`, `<stem>_move_down`, `<stem>_stop`, `<stem>_move`) is no
+///   button: it joins the button it belongs to ([`attach_dimmers`]), or is returned as the
+///   third list, the dimmer values without a button.
+/// - Every other value is a command (`on`, `arrow_left_click`) and is a button of its own with
+///   a single press.
 /// - A release is the end of a long press, unless the button also has a release of its own for
 ///   the long press (`long_release`, `hold_release`, `longpress_release`): then the plain
 ///   `release` is the end of a short press, a `press`.
 /// - A release is the end of a long press. A button whose values have a release but no hold
 ///   or long press cannot report it, so the release is left out; so is a value that is empty,
 ///   listed before (values are matched case-insensitively) or not printable.
-pub(super) fn buttons(values: &[String]) -> (Vec<Button>, Vec<String>) {
+pub(super) fn buttons(values: &[String]) -> (Vec<Button>, Vec<String>, Vec<String>) {
     let mut buttons: Vec<(String, Button)> = Vec::new();
     let mut left_out = Vec::new();
     let mut seen: Vec<&str> = Vec::new();
@@ -1722,6 +1879,7 @@ pub(super) fn buttons(values: &[String]) -> (Vec<Button>, Vec<String>) {
     // the long press.
     let mut plain_releases: Vec<(String, String)> = Vec::new();
     let mut long_released: Vec<String> = Vec::new();
+    let mut dimmers: Vec<(String, String, Dimming)> = Vec::new();
     for value in values {
         let text = value.trim();
         if text.is_empty() || seen.iter().any(|known| known.eq_ignore_ascii_case(text)) {
@@ -1730,6 +1888,10 @@ pub(super) fn buttons(values: &[String]) -> (Vec<Button>, Vec<String>) {
         seen.push(text);
         if value.chars().any(char::is_control) || text != value {
             left_out.push(value.clone());
+            continue;
+        }
+        if let Some((stem, dimming)) = dimmer(value) {
+            dimmers.push((value.clone(), stem, dimming));
             continue;
         }
         // The key keeps a command apart from a button that happens to have its name.
@@ -1798,7 +1960,8 @@ pub(super) fn buttons(values: &[String]) -> (Vec<Button>, Vec<String>) {
             kept.push(button);
         }
     }
-    (kept, left_out)
+    let unmatched = attach_dimmers(&mut kept, dimmers);
+    (kept, left_out, unmatched)
 }
 
 /// The key of a published value in the state message, or why the expose cannot be read.
