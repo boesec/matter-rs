@@ -851,18 +851,19 @@ makes **one `generic-switch` part per button** from the values the expose lists,
 
 | Action value | Becomes |
 |---|---|
-| a gesture, alone or with the button's name before or after it, joined by `_`: `single`, `1_single`, `left_hold`, `button_2_double`, `single_left` | an event of the button it names; all gestures of one button are one part, labelled with the button's name (`1`, `left`, `button_2`), or `button` when the values name none |
+| a gesture, alone or with the button's name before or after it, joined by `_`: `single`, `1_single`, `left_hold`, `button_2_double`, `single_left`, `left_press`, `arrow_left_click`, `press_released_left` | an event of the button it names; all gestures of one button are one part, labelled with the button's name (`1`, `left`, `button_2`), or `button` when the values name none |
 | a dimmer value: `<stem>_move_up`, `<stem>_move_down`, `<stem>_stop` (`brightness_move_up`, `color_temperature_stop`) | no part of its own: the long press and the long release of the up or down button it belongs to, see [Dimmer values](#dimmer-values) |
 | anything else, as remotes that send commands list it: `on`, `off`, `arrow_left_click` | a part of its own, labelled with the value, that reports a single `press` |
 
 | Gesture | Event |
 |---|---|
-| `single` | `press` |
+| `single`, `press`, `click` | `press` |
+| `press_release`, `press_released` (a short press reported when the button is released) | `press` |
 | `double`, `triple`, `quadruple` | `multi-press-2`, `multi-press-3`, `multi-press-4` |
 | `hold`, `long` | `long-press` |
-| `release`, `long_release`, `hold_release`, `longpress_release` | `long-release` |
+| `release`, `long_release`, `hold_release`, `hold_released`, `longpress_release` | `long-release` |
 | `longpress` (as `hold` and `long`) | `long-press` |
-| `release` of a button that also has `long_release`, `hold_release` or `longpress_release` | `press` |
+| `release` of a button that also has `long_release`, `hold_release`, `hold_released` or `longpress_release` | `press` |
 
 A device that reports a short press only as its release (`button_1_release` next to
 `button_1_longpress` and `button_1_longpress_release`) is one part per button: its plain `release`
@@ -906,7 +907,7 @@ The parts are in the order in which the values name their buttons. The comment a
 table and the report list the grouping, for example
 `generic-switch "1" (1_single, 1_double) + generic-switch "2" (2_single, 2_double)`.
 
-Left out, and named in the comment: a release of a button that lists no `hold` or `long` (it
+Left out, and named in the comment: the value `none` (the source's "no action", never a button), a release of a button that lists no `hold` or `long` (it
 could never be reported), and a value with a control character or surrounding whitespace. A
 value that is listed twice (values are matched case-insensitively) is taken once. An `action`
 expose without values, or with more buttons than the 64 parts a device may have, is not
