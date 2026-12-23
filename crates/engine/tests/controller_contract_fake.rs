@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use matter_rs_engine::contract::controller::{
     CONTROLLER_CASES, ControllerFixture, ControllerUnderTest, DeviceUnderControl,
+    NodeUnderController,
 };
 use matter_rs_engine::testing::{FakeControllerEngine, FakeDevice, FakeDeviceConfig, light};
 use matter_rs_engine::{
@@ -17,8 +18,8 @@ use matter_rs_engine::{
     AttributeOutcome, AttributePath, AttributeReport, AttributeWrite, BoxFuture, CommandPath,
     Commissionable, CommissionableFilter, CommissionedNode, ConcreteAttributePath,
     ControllerCapabilities, ControllerEngine, ControllerEvent, ControllerFabricInfo,
-    ControllerIdentity, ControllerRunning, EndpointId, Error, InvokeResult, NetworkConfig, NodeId,
-    PairingTarget, Storage, SubscribeRequest, SubscriptionId, Value, WriteResult,
+    ControllerIdentity, ControllerRunning, EndpointId, Error, InvokeResult, NodeId, PairingTarget,
+    Storage, SubscribeRequest, SubscriptionId, Value, WriteResult,
 };
 
 /// The findings the fake's lights have by default: what a device with the test certificates of
@@ -99,6 +100,15 @@ impl ControllerUnderTest for FakeUnderTest {
     }
 }
 
+/// The stand-in for the node the fake's controller lives on.
+struct FakeNode(FakeControllerEngine);
+
+impl NodeUnderController for FakeNode {
+    fn stop(&self) {
+        self.0.stop_node().expect("the node was running");
+    }
+}
+
 struct FakeFixture {
     fake: FakeControllerEngine,
     engine: FaultyEngine,
@@ -131,6 +141,13 @@ impl FakeFixture {
 impl ControllerFixture for FakeFixture {
     fn engine(&self) -> &dyn ControllerEngine {
         &self.engine
+    }
+
+    fn start_node(&self, storage: Arc<dyn Storage>) -> Box<dyn NodeUnderController> {
+        self.fake
+            .start_node(storage)
+            .expect("the suite stops a node before it starts the next");
+        Box::new(FakeNode(self.fake.clone()))
     }
 
     fn light(&self) -> Box<dyn DeviceUnderControl> {
@@ -322,15 +339,10 @@ impl ControllerEngine for FaultyEngine {
     fn start_controller(
         &self,
         identity: ControllerIdentity,
-        network: NetworkConfig,
         trust: AttestationTrust,
-        storage: Arc<dyn Storage>,
     ) -> BoxFuture<'_, Result<Box<dyn ControllerRunning>, Error>> {
         Box::pin(async move {
-            let inner = self
-                .inner
-                .start_controller(identity, network, trust, storage)
-                .await?;
+            let inner = self.inner.start_controller(identity, trust).await?;
             let running: Box<dyn ControllerRunning> = Box::new(FaultyRunning {
                 inner,
                 fault: self.fault,

@@ -11,6 +11,14 @@
 //! the devices; an engine with a Matter stack starts real ones in the same process or next to
 //! it.
 //!
+//! # The node
+//!
+//! A controller lives on the node its engine runs, and keeps its fabric in that node's
+//! storage. The suite therefore asks the fixture to start that node
+//! ([`ControllerFixture::start_node`]) with the storage of the case before it starts the
+//! controller, and stops it after the controller: [`start_controller`] and [`stop_and_drain`]
+//! do both, and a [`StartedController`] holds the two handles.
+//!
 //! # The light
 //!
 //! Every device the suite asks for is the same small on/off light, which every Matter stack can
@@ -60,10 +68,10 @@ pub use super::controller_cases::{
     cancelled_commissioning_leaves_the_device_commissionable,
     commissioning_failure_names_the_step_and_hides_the_code, commissioning_reports_steps_in_order,
     contradicting_identity_is_refused, controller_capacity_matches_capabilities,
-    controller_keys_are_namespaced, controller_start_stop_restart_keeps_the_fabric,
-    controller_stop_ends_event_stream, decommission_removes_the_controller_from_the_device,
-    discovery_finds_commissionable_devices, forget_drops_subscriptions_silently,
-    invalid_pairing_code_is_refused_without_leaking_it,
+    controller_keys_are_namespaced, controller_lives_and_ends_with_its_node,
+    controller_start_stop_restart_keeps_the_fabric, controller_stop_ends_event_stream,
+    decommission_removes_the_controller_from_the_device, discovery_finds_commissionable_devices,
+    forget_drops_subscriptions_silently, invalid_pairing_code_is_refused_without_leaking_it,
     invoke_changes_the_device_and_reports_statuses, malformed_requests_are_refused,
     read_reports_values_and_statuses_per_path, restarted_device_is_announced,
     second_controller_start_is_already_running, subscription_primes_then_follows_changes,
@@ -78,7 +86,6 @@ use crate::controller::{
 use crate::engine::StopReason;
 use crate::error::Error;
 use crate::id::{EndpointId, NodeId, VendorId};
-use crate::identity::NetworkConfig;
 use crate::storage::{MemoryStorage, Storage};
 
 /// How much time a case lets pass between two looks at something it waits for.
@@ -113,14 +120,6 @@ pub trait ControllerFixture {
         }
     }
 
-    /// The network configuration: by default an ephemeral port on every interface.
-    fn network(&self) -> NetworkConfig {
-        NetworkConfig {
-            port: 0,
-            ..NetworkConfig::default()
-        }
-    }
-
     /// What the controller trusts when it attests the fixture's devices; nothing by default.
     fn trust(&self) -> AttestationTrust {
         AttestationTrust::default()
@@ -130,6 +129,12 @@ pub trait ControllerFixture {
     fn storage(&self) -> Arc<dyn Storage> {
         Arc::new(MemoryStorage::new())
     }
+
+    /// Starts the node of the engine, the one the controller lives on, with `storage` as its
+    /// storage. The node has no fabric but what the storage holds, and the fixture chooses
+    /// everything else about it. The engine runs one node at a time; the suite stops a node
+    /// before it starts the next.
+    fn start_node(&self, storage: Arc<dyn Storage>) -> Box<dyn NodeUnderController>;
 
     /// Puts a new light (see the module documentation) on the network.
     fn light(&self) -> Box<dyn DeviceUnderControl>;
@@ -145,6 +150,37 @@ pub trait ControllerFixture {
     /// Lets `duration` pass for the engine and the devices. The default sleeps.
     fn pass_time(&self, duration: Duration) {
         thread::sleep(duration);
+    }
+}
+
+/// The node a controller lives on, as the suite sees it: something to stop.
+pub trait NodeUnderController {
+    /// Stops the node and returns once it has stopped. A controller that still runs on it
+    /// stops with it.
+    fn stop(&self);
+}
+
+/// A controller the suite started, with the node it lives on.
+///
+/// It dereferences to the controller, so a case calls the controller's methods on it.
+pub struct StartedController {
+    controller: Box<dyn ControllerRunning>,
+    node: Box<dyn NodeUnderController>,
+}
+
+impl StartedController {
+    /// The node the controller lives on.
+    #[must_use]
+    pub fn node(&self) -> &dyn NodeUnderController {
+        &*self.node
+    }
+}
+
+impl core::ops::Deref for StartedController {
+    type Target = dyn ControllerRunning;
+
+    fn deref(&self) -> &Self::Target {
+        &*self.controller
     }
 }
 
@@ -187,6 +223,10 @@ pub type ControllerCase = fn(&dyn ControllerUnderTest);
 /// Every case of the suite with its name, in the order the
 /// [`controller_contract_tests!`](crate::controller_contract_tests) macro expands them.
 pub const CONTROLLER_CASES: &[(&str, ControllerCase)] = &[
+    (
+        "controller_lives_and_ends_with_its_node",
+        controller_lives_and_ends_with_its_node,
+    ),
     (
         "controller_start_stop_restart_keeps_the_fabric",
         controller_start_stop_restart_keeps_the_fabric,
@@ -303,6 +343,7 @@ macro_rules! controller_contract_tests {
     ($eut:expr) => {
         $crate::controller_contract_tests! {
             @cases $eut;
+            controller_lives_and_ends_with_its_node,
             controller_start_stop_restart_keeps_the_fabric,
             second_controller_start_is_already_running,
             contradicting_identity_is_refused,
@@ -381,7 +422,8 @@ pub fn run_passing_time<T>(
     }
 }
 
-/// Starts the controller of `fixture` with its parameters and the given storage.
+/// Starts the node of `fixture` with the given storage and the controller on it, with the
+/// fixture's parameters.
 ///
 /// # Panics
 ///
@@ -390,17 +432,16 @@ pub fn start_controller(
     eut: &dyn ControllerUnderTest,
     fixture: &dyn ControllerFixture,
     storage: Arc<dyn Storage>,
-) -> Box<dyn ControllerRunning> {
-    run(
+) -> StartedController {
+    let node = fixture.start_node(storage);
+    let controller = run(
         eut,
-        fixture.engine().start_controller(
-            fixture.identity(),
-            fixture.network(),
-            fixture.trust(),
-            storage,
-        ),
+        fixture
+            .engine()
+            .start_controller(fixture.identity(), fixture.trust()),
     )
-    .expect("the controller starts")
+    .expect("the controller starts");
+    StartedController { controller, node }
 }
 
 /// The policy that accepts exactly what an attestation check finds on `device`.
@@ -452,18 +493,34 @@ pub fn wait_for_event(
     }
 }
 
-/// Stops the controller and returns every event that was still queued, without the stop
-/// event; checks that [`ControllerEvent::Stopped`] with [`StopReason::Requested`] is the last
-/// event and that the stream ends after it.
+/// Stops the controller and then its node, and returns every event that was still queued,
+/// without the stop event; checks that [`ControllerEvent::Stopped`] with
+/// [`StopReason::Requested`] is the last event and that the stream ends after it.
 ///
 /// # Panics
 ///
 /// When the stop fails, the stop event is missing or an event follows it.
 pub fn stop_and_drain(
     eut: &dyn ControllerUnderTest,
-    controller: &dyn ControllerRunning,
+    controller: &StartedController,
 ) -> Vec<ControllerEvent> {
     run(eut, controller.stop()).expect("the controller stops");
+    let events = drain_stopped(eut, &**controller);
+    controller.node.stop();
+    events
+}
+
+/// Pulls the events of a controller that was stopped up to the stop event, which must be
+/// [`ControllerEvent::Stopped`] with [`StopReason::Requested`] and the last one, and returns
+/// those before it.
+///
+/// # Panics
+///
+/// When the stop event is missing or an event follows it.
+pub fn drain_stopped(
+    eut: &dyn ControllerUnderTest,
+    controller: &dyn ControllerRunning,
+) -> Vec<ControllerEvent> {
     let mut events = Vec::new();
     loop {
         match run(eut, controller.next_event()) {
@@ -497,7 +554,7 @@ mod tests {
             CONTROLLER_CASES.len(),
             "every case is listed once"
         );
-        assert_eq!(CONTROLLER_CASES.len(), 26);
+        assert_eq!(CONTROLLER_CASES.len(), 27);
     }
 
     #[test]
