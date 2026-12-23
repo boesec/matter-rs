@@ -80,3 +80,30 @@ fn a_contact_sensor_with_an_action_gets_its_buttons_beside_the_contact() {
     assert!(sensor.not_mapped.iter().any(|name| name == "battery_low"));
     assert!(!sensor.not_mapped.iter().any(|name| name == "action"));
 }
+
+#[test]
+fn the_four_button_remote_has_a_short_and_a_long_press_per_button() {
+    let remote = imported("button-3");
+    assert_eq!(remote.parts.len(), 4);
+    for (part, mapped) in remote.parts.iter().zip(&remote.mapping.parts) {
+        let label = part.label.as_deref().expect("a label");
+        let events = mapped.events.as_ref().expect("an events table");
+        let mut table: Vec<(&str, &str)> = events
+            .map
+            .iter()
+            .map(|(value, event)| (value.as_str(), event.as_str()))
+            .collect();
+        table.sort_unstable();
+        let release = format!("{label}_release");
+        let long = format!("{label}_longpress");
+        let long_release = format!("{label}_longpress_release");
+        let mut expected = vec![
+            (release.as_str(), "press"),
+            (long.as_str(), "long-press"),
+            (long_release.as_str(), "long-release"),
+        ];
+        expected.sort_unstable();
+        assert_eq!(table, expected, "{label}");
+    }
+    assert!(remote.notes.is_empty(), "{:?}", remote.notes);
+}
