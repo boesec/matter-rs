@@ -1,0 +1,522 @@
+//! The engine-agnostic suite of the controller contract: what every implementation of
+//! [`ControllerEngine`] must pass.
+//!
+//! The suite is written against the facade only and knows no engine. Each case pins one of the
+//! rules listed in the [`controller`](crate::controller) module documentation and says which in
+//! its own documentation.
+//!
+//! A controller is tested against devices, so the suite asks the implementation for more than
+//! an engine: a [`ControllerFixture`] is one world for one case, an engine that has never
+//! started a controller plus the means to put devices on its network. A fake engine simulates
+//! the devices; an engine with a Matter stack starts real ones in the same process or next to
+//! it.
+//!
+//! # The light
+//!
+//! Every device the suite asks for is the same small on/off light, which every Matter stack can
+//! provide. The cases rely on exactly this of it:
+//!
+//! - It is on the network, commissionable and on no fabric when the fixture returns it.
+//! - An endpoint ([`DeviceUnderControl::endpoint`]) carries the On/Off cluster (`0x0006`) with
+//!   the attribute `OnOff` (`0x0000`, a boolean, `false` at first) and the commands `Off`
+//!   (`0x00`), `On` (`0x01`) and `Toggle` (`0x02`) with their standard meaning. `OnOff` cannot
+//!   be written.
+//! - The root endpoint carries Basic Information (`0x0028`) with a writable `NodeLabel`
+//!   (`0x0005`, a string) and Administrator Commissioning (`0x003C`) whose command
+//!   `OpenCommissioningWindow` (`0x00`) needs a timed interaction. Both are mandatory on every
+//!   Matter node.
+//! - The device has no cluster `0xFFF1_FC00` (a manufacturer-specific id of the test vendor), no
+//!   endpoint `0xFFF0`, and no attribute or command `0x3FFF` in On/Off.
+//!
+//! # Time
+//!
+//! Some rules are about time passing: the liveness of a subscription, a commissioning that can
+//! be cancelled. The cases never sleep themselves; where time has to pass they call
+//! [`ControllerFixture::pass_time`] and look again. An engine on a real network lets the time
+//! pass (the default sleeps); a fake engine with a clock of its own moves that clock, so the
+//! suite takes no time there. Every wait is bounded by [`ControllerUnderTest::timeout`].
+//!
+//! # Running the suite against an engine
+//!
+//! Implement [`ControllerUnderTest`], [`ControllerFixture`] and [`DeviceUnderControl`], then
+//! expand [`controller_contract_tests!`](crate::controller_contract_tests) with an expression
+//! that builds the implementation. The macro expands to one `#[test]` per case, named like the
+//! case. Every case is also a `pub fn`, and [`CONTROLLER_CASES`] lists them with their names.
+
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::future::Future;
+use core::pin::pin;
+use core::task::{Context, Poll, Waker};
+use core::time::Duration;
+use std::thread;
+use std::time::Instant;
+
+use super::block_on_within;
+pub use super::controller_cases::{
+    accepted_findings_are_reported, attestation_findings_are_rejected_by_default_and_named,
+    cancelled_commissioning_leaves_the_device_commissionable,
+    commissioning_failure_names_the_step_and_hides_the_code, commissioning_reports_steps_in_order,
+    contradicting_identity_is_refused, controller_capacity_matches_capabilities,
+    controller_keys_are_namespaced, controller_start_stop_restart_keeps_the_fabric,
+    controller_stop_ends_event_stream, decommission_removes_the_controller_from_the_device,
+    discovery_finds_commissionable_devices, forget_drops_subscriptions_silently,
+    invalid_pairing_code_is_refused_without_leaking_it,
+    invoke_changes_the_device_and_reports_statuses, malformed_requests_are_refused,
+    read_reports_values_and_statuses_per_path, restarted_device_is_announced,
+    second_controller_start_is_already_running, subscription_primes_then_follows_changes,
+    timed_invoke_is_honoured, unreachable_node_does_not_block_others,
+    unsubscribe_ends_reports_without_a_loss, vanished_device_loses_the_subscription_once,
+    wildcard_read_reports_only_what_exists, write_reports_a_status_per_path,
+};
+use crate::controller::{
+    AttestationFindingKind, AttestationPolicy, AttestationTrust, CommissionedNode,
+    ControllerEngine, ControllerEvent, ControllerIdentity, ControllerRunning, PairingTarget,
+};
+use crate::engine::StopReason;
+use crate::error::Error;
+use crate::id::{EndpointId, NodeId, VendorId};
+use crate::identity::NetworkConfig;
+use crate::storage::{MemoryStorage, Storage};
+
+/// How much time a case lets pass between two looks at something it waits for.
+pub const TIME_STEP: Duration = Duration::from_millis(250);
+
+/// A controller engine implementation as the suite sees it.
+pub trait ControllerUnderTest: Sync {
+    /// A fresh world for one case: an engine that has never started a controller, and no
+    /// devices yet.
+    fn fixture(&self) -> Box<dyn ControllerFixture>;
+
+    /// How long a case waits for a request, an event or a condition before it fails. The
+    /// default suits real devices: commissioning and a liveness timeout take seconds there.
+    fn timeout(&self) -> Duration {
+        Duration::from_secs(60)
+    }
+}
+
+/// One world for one case: the engine and the devices on its network.
+pub trait ControllerFixture {
+    /// The engine. Every call returns the same engine.
+    fn engine(&self) -> &dyn ControllerEngine;
+
+    /// The identity every case starts the controller with; by default fabric `1` of the test
+    /// vendor with the controller as node `0x1B669`.
+    fn identity(&self) -> ControllerIdentity {
+        ControllerIdentity {
+            fabric_id: 1,
+            node_id: NodeId::new(0x0001_B669),
+            vendor_id: VendorId::new(0xFFF1),
+            fabric_label: String::from("contract"),
+        }
+    }
+
+    /// The network configuration: by default an ephemeral port on every interface.
+    fn network(&self) -> NetworkConfig {
+        NetworkConfig {
+            port: 0,
+            ..NetworkConfig::default()
+        }
+    }
+
+    /// What the controller trusts when it attests the fixture's devices; nothing by default.
+    fn trust(&self) -> AttestationTrust {
+        AttestationTrust::default()
+    }
+
+    /// A fresh storage; an in-memory storage by default.
+    fn storage(&self) -> Arc<dyn Storage> {
+        Arc::new(MemoryStorage::new())
+    }
+
+    /// Puts a new light (see the module documentation) on the network.
+    fn light(&self) -> Box<dyn DeviceUnderControl>;
+
+    /// A light whose commissioning takes long enough to be cancelled after its first step.
+    /// The default is [`light`](ControllerFixture::light), which suits real devices; a fake
+    /// that commissions at once returns a slowed one, whose commissioning goes on as
+    /// [`pass_time`](ControllerFixture::pass_time) is called.
+    fn slow_light(&self) -> Box<dyn DeviceUnderControl> {
+        self.light()
+    }
+
+    /// Lets `duration` pass for the engine and the devices. The default sleeps.
+    fn pass_time(&self, duration: Duration) {
+        thread::sleep(duration);
+    }
+}
+
+/// A device of a fixture: the suite's hand on the device itself, beside the controller.
+pub trait DeviceUnderControl {
+    /// How a controller finds and authenticates the device.
+    fn pairing_target(&self) -> PairingTarget;
+
+    /// The device's 12-bit discriminator.
+    fn discriminator(&self) -> u16;
+
+    /// The kinds of findings an attestation check has on this device under the fixture's
+    /// [`trust`](ControllerFixture::trust), each once; empty for a device that attests
+    /// cleanly. A device with test certificates names them here, and the suite checks that
+    /// the engine finds exactly these.
+    fn attestation_findings(&self) -> Vec<AttestationFindingKind>;
+
+    /// The endpoint that carries the On/Off cluster.
+    fn endpoint(&self) -> EndpointId;
+
+    /// The `OnOff` value the device holds.
+    fn on_off(&self) -> bool;
+
+    /// Changes `OnOff` on the device itself, as a press of its button would.
+    fn set_on_off(&self, on: bool);
+
+    /// Takes the device off the network without telling anyone; it keeps its state.
+    fn disconnect(&self);
+
+    /// Puts the device back on the network after [`disconnect`](Self::disconnect).
+    fn reconnect(&self);
+
+    /// Restarts the device; it comes back on the network and announces itself.
+    fn restart(&self);
+}
+
+/// One case of the suite: a function that panics when the engine breaks the rule it pins.
+pub type ControllerCase = fn(&dyn ControllerUnderTest);
+
+/// Every case of the suite with its name, in the order the
+/// [`controller_contract_tests!`](crate::controller_contract_tests) macro expands them.
+pub const CONTROLLER_CASES: &[(&str, ControllerCase)] = &[
+    (
+        "controller_start_stop_restart_keeps_the_fabric",
+        controller_start_stop_restart_keeps_the_fabric,
+    ),
+    (
+        "second_controller_start_is_already_running",
+        second_controller_start_is_already_running,
+    ),
+    (
+        "contradicting_identity_is_refused",
+        contradicting_identity_is_refused,
+    ),
+    (
+        "controller_keys_are_namespaced",
+        controller_keys_are_namespaced,
+    ),
+    (
+        "controller_stop_ends_event_stream",
+        controller_stop_ends_event_stream,
+    ),
+    (
+        "discovery_finds_commissionable_devices",
+        discovery_finds_commissionable_devices,
+    ),
+    (
+        "commissioning_reports_steps_in_order",
+        commissioning_reports_steps_in_order,
+    ),
+    (
+        "attestation_findings_are_rejected_by_default_and_named",
+        attestation_findings_are_rejected_by_default_and_named,
+    ),
+    (
+        "accepted_findings_are_reported",
+        accepted_findings_are_reported,
+    ),
+    (
+        "invalid_pairing_code_is_refused_without_leaking_it",
+        invalid_pairing_code_is_refused_without_leaking_it,
+    ),
+    (
+        "commissioning_failure_names_the_step_and_hides_the_code",
+        commissioning_failure_names_the_step_and_hides_the_code,
+    ),
+    (
+        "cancelled_commissioning_leaves_the_device_commissionable",
+        cancelled_commissioning_leaves_the_device_commissionable,
+    ),
+    (
+        "read_reports_values_and_statuses_per_path",
+        read_reports_values_and_statuses_per_path,
+    ),
+    (
+        "wildcard_read_reports_only_what_exists",
+        wildcard_read_reports_only_what_exists,
+    ),
+    (
+        "write_reports_a_status_per_path",
+        write_reports_a_status_per_path,
+    ),
+    (
+        "invoke_changes_the_device_and_reports_statuses",
+        invoke_changes_the_device_and_reports_statuses,
+    ),
+    ("timed_invoke_is_honoured", timed_invoke_is_honoured),
+    (
+        "malformed_requests_are_refused",
+        malformed_requests_are_refused,
+    ),
+    (
+        "subscription_primes_then_follows_changes",
+        subscription_primes_then_follows_changes,
+    ),
+    (
+        "unsubscribe_ends_reports_without_a_loss",
+        unsubscribe_ends_reports_without_a_loss,
+    ),
+    (
+        "vanished_device_loses_the_subscription_once",
+        vanished_device_loses_the_subscription_once,
+    ),
+    (
+        "restarted_device_is_announced",
+        restarted_device_is_announced,
+    ),
+    (
+        "unreachable_node_does_not_block_others",
+        unreachable_node_does_not_block_others,
+    ),
+    (
+        "decommission_removes_the_controller_from_the_device",
+        decommission_removes_the_controller_from_the_device,
+    ),
+    (
+        "forget_drops_subscriptions_silently",
+        forget_drops_subscriptions_silently,
+    ),
+    (
+        "controller_capacity_matches_capabilities",
+        controller_capacity_matches_capabilities,
+    ),
+];
+
+/// Expands to one `#[test]` function per case of the controller contract suite.
+///
+/// The argument is an expression that builds the [`ControllerUnderTest`]; it is evaluated once
+/// per test. The tests are named like the cases, so a failure names the rule that was broken.
+///
+/// ```ignore
+/// matter_rs_engine::controller_contract_tests!(MyControllerUnderTest::new());
+/// ```
+#[macro_export]
+macro_rules! controller_contract_tests {
+    ($eut:expr) => {
+        $crate::controller_contract_tests! {
+            @cases $eut;
+            controller_start_stop_restart_keeps_the_fabric,
+            second_controller_start_is_already_running,
+            contradicting_identity_is_refused,
+            controller_keys_are_namespaced,
+            controller_stop_ends_event_stream,
+            discovery_finds_commissionable_devices,
+            commissioning_reports_steps_in_order,
+            attestation_findings_are_rejected_by_default_and_named,
+            accepted_findings_are_reported,
+            invalid_pairing_code_is_refused_without_leaking_it,
+            commissioning_failure_names_the_step_and_hides_the_code,
+            cancelled_commissioning_leaves_the_device_commissionable,
+            read_reports_values_and_statuses_per_path,
+            wildcard_read_reports_only_what_exists,
+            write_reports_a_status_per_path,
+            invoke_changes_the_device_and_reports_statuses,
+            timed_invoke_is_honoured,
+            malformed_requests_are_refused,
+            subscription_primes_then_follows_changes,
+            unsubscribe_ends_reports_without_a_loss,
+            vanished_device_loses_the_subscription_once,
+            restarted_device_is_announced,
+            unreachable_node_does_not_block_others,
+            decommission_removes_the_controller_from_the_device,
+            forget_drops_subscriptions_silently,
+            controller_capacity_matches_capabilities,
+        }
+    };
+    (@cases $eut:expr; $($case:ident),* $(,)?) => {
+        $(
+            #[test]
+            fn $case() {
+                let under_test = $eut;
+                let under_test: &dyn $crate::contract::controller::ControllerUnderTest =
+                    &under_test;
+                $crate::contract::controller::$case(under_test);
+            }
+        )*
+    };
+}
+
+/// Runs a request to completion within the timeout of `eut`, without letting time pass for
+/// the fixture.
+///
+/// # Panics
+///
+/// When the engine does not answer in time.
+pub fn run<T>(eut: &dyn ControllerUnderTest, future: impl Future<Output = T>) -> T {
+    block_on_within(future, eut.timeout())
+}
+
+/// Runs a request to completion, letting time pass for the fixture in steps of [`TIME_STEP`]
+/// while it is pending: for requests whose answer depends on time passing.
+///
+/// # Panics
+///
+/// When the request is not complete within the timeout of `eut`.
+pub fn run_passing_time<T>(
+    eut: &dyn ControllerUnderTest,
+    fixture: &dyn ControllerFixture,
+    future: impl Future<Output = T>,
+) -> T {
+    let timeout = eut.timeout();
+    let deadline = Instant::now() + timeout;
+    let mut future = pin!(future);
+    let mut context = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+            return output;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the engine did not answer within {timeout:?}"
+        );
+        fixture.pass_time(TIME_STEP);
+    }
+}
+
+/// Starts the controller of `fixture` with its parameters and the given storage.
+///
+/// # Panics
+///
+/// When the engine refuses to start or does not answer within the timeout.
+pub fn start_controller(
+    eut: &dyn ControllerUnderTest,
+    fixture: &dyn ControllerFixture,
+    storage: Arc<dyn Storage>,
+) -> Box<dyn ControllerRunning> {
+    run(
+        eut,
+        fixture.engine().start_controller(
+            fixture.identity(),
+            fixture.network(),
+            fixture.trust(),
+            storage,
+        ),
+    )
+    .expect("the controller starts")
+}
+
+/// The policy that accepts exactly what an attestation check finds on `device`.
+#[must_use]
+pub fn accepting_policy(device: &dyn DeviceUnderControl) -> AttestationPolicy {
+    AttestationPolicy::accepting(device.attestation_findings())
+}
+
+/// Commissions `device` as `node` with the policy that accepts its findings.
+///
+/// # Panics
+///
+/// When the commissioning fails or does not finish within the timeout.
+pub fn commission(
+    eut: &dyn ControllerUnderTest,
+    fixture: &dyn ControllerFixture,
+    controller: &dyn ControllerRunning,
+    device: &dyn DeviceUnderControl,
+    node: NodeId,
+) -> CommissionedNode {
+    run_passing_time(
+        eut,
+        fixture,
+        controller.commission(device.pairing_target(), node, accepting_policy(device)),
+    )
+    .expect("the device is commissioned")
+}
+
+/// Pulls events, letting time pass while there is none, until one fits `wanted`. Returns the
+/// events that came before it and the event itself.
+///
+/// # Panics
+///
+/// When no fitting event arrives within the timeout of `eut`, or the event stream ends.
+pub fn wait_for_event(
+    eut: &dyn ControllerUnderTest,
+    fixture: &dyn ControllerFixture,
+    controller: &dyn ControllerRunning,
+    wanted: impl Fn(&ControllerEvent) -> bool,
+) -> (Vec<ControllerEvent>, ControllerEvent) {
+    let mut before = Vec::new();
+    loop {
+        let event = run_passing_time(eut, fixture, controller.next_event())
+            .unwrap_or_else(|error| panic!("the event stream ended ({error}) after {before:?}"));
+        if wanted(&event) {
+            return (before, event);
+        }
+        before.push(event);
+    }
+}
+
+/// Stops the controller and returns every event that was still queued, without the stop
+/// event; checks that [`ControllerEvent::Stopped`] with [`StopReason::Requested`] is the last
+/// event and that the stream ends after it.
+///
+/// # Panics
+///
+/// When the stop fails, the stop event is missing or an event follows it.
+pub fn stop_and_drain(
+    eut: &dyn ControllerUnderTest,
+    controller: &dyn ControllerRunning,
+) -> Vec<ControllerEvent> {
+    run(eut, controller.stop()).expect("the controller stops");
+    let mut events = Vec::new();
+    loop {
+        match run(eut, controller.next_event()) {
+            Ok(ControllerEvent::Stopped(reason)) => {
+                assert_eq!(reason, StopReason::Requested, "the stop was requested");
+                break;
+            }
+            Ok(event) => events.push(event),
+            Err(error) => panic!("the event stream ended without a stop event: {error}"),
+        }
+    }
+    assert_eq!(
+        run(eut, controller.next_event()),
+        Err(Error::NotRunning),
+        "the stop event is the last event"
+    );
+    events
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CONTROLLER_CASES;
+
+    #[test]
+    fn case_table_is_unique_and_named() {
+        let mut names: Vec<&str> = CONTROLLER_CASES.iter().map(|(name, _)| *name).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(
+            names.len(),
+            CONTROLLER_CASES.len(),
+            "every case is listed once"
+        );
+        assert_eq!(CONTROLLER_CASES.len(), 26);
+    }
+
+    #[test]
+    fn case_table_matches_the_macro() {
+        // The macro lists the cases a second time; this keeps both lists the same.
+        let source = include_str!("controller.rs");
+        let macro_body = source
+            .split("@cases $eut;")
+            .nth(1)
+            .expect("the macro's case list")
+            .split('}')
+            .next()
+            .expect("the end of the case list");
+        let listed: Vec<&str> = macro_body
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .collect();
+        let table: Vec<&str> = CONTROLLER_CASES.iter().map(|(name, _)| *name).collect();
+        assert_eq!(listed, table);
+    }
+}

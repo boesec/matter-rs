@@ -47,11 +47,16 @@
 //! with their names, so that a harness can run them one by one (for example under
 //! `catch_unwind`, to show that a broken engine fails).
 //!
+//! The controller side of the facade has a suite of its own in [`controller`], with the same
+//! shape: a trait for the implementation under test, a table of cases and a macro.
+//!
 //! Every case starts its own node and stops it at the end; an engine that limits itself to one
 //! node at a time is fine because the cases of one process may run in parallel only when each
 //! case has its own engine, which [`EngineUnderTest::engine`] guarantees.
 
 mod cases;
+pub mod controller;
+mod controller_cases;
 
 use alloc::boxed::Box;
 use alloc::string::String;

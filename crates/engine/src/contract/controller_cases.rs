@@ -1,0 +1,1392 @@
+//! The cases of the controller contract suite. Each one pins a rule of the
+//! [`controller`](crate::controller) module documentation.
+
+// Every case panics when the engine breaks the rule it pins: that is what a contract test
+// is for, and a `# Panics` section on each would repeat its first sentence.
+#![allow(clippy::missing_panics_doc)]
+
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::time::Duration;
+use std::thread;
+
+use super::RecordingStorage;
+use super::controller::{
+    ControllerFixture, ControllerUnderTest, DeviceUnderControl, accepting_policy, commission, run,
+    run_passing_time, start_controller, stop_and_drain, wait_for_event,
+};
+use crate::controller::{
+    AttestationPolicy, AttributeOutcome, AttributePath, AttributeReport, AttributeWrite,
+    CommandPath, CommissionableFilter, CommissioningStep, ConcreteAttributePath, ControllerEvent,
+    ControllerIdentity, ControllerRunning, Discriminator, InvokeResult, PairingTarget,
+    SubscribeRequest,
+};
+use crate::error::Error;
+use crate::id::{
+    AttributeId, ClusterId, CommandId, EndpointId, NodeId, ROOT_ENDPOINT, SubscriptionId,
+};
+use crate::secret::{REDACTED, Secret};
+use crate::status::Status;
+use crate::storage::Storage;
+use crate::value::Value;
+
+/// The On/Off cluster of the light.
+const ON_OFF: ClusterId = ClusterId::new(0x0006);
+/// `OnOff` of On/Off.
+const ON_OFF_ATTRIBUTE: AttributeId = AttributeId::new(0x0000);
+/// `On` of On/Off.
+const ON: CommandId = CommandId::new(0x01);
+/// `Toggle` of On/Off.
+const TOGGLE: CommandId = CommandId::new(0x02);
+/// Basic Information on the root endpoint.
+const BASIC_INFORMATION: ClusterId = ClusterId::new(0x0028);
+/// `NodeLabel` of Basic Information.
+const NODE_LABEL: AttributeId = AttributeId::new(0x0005);
+/// Administrator Commissioning on the root endpoint.
+const ADMINISTRATOR_COMMISSIONING: ClusterId = ClusterId::new(0x003C);
+/// `OpenCommissioningWindow` of Administrator Commissioning.
+const OPEN_COMMISSIONING_WINDOW: CommandId = CommandId::new(0x00);
+/// A cluster, an endpoint and an attribute or command id the light does not have.
+const NO_CLUSTER: ClusterId = ClusterId::new(0xFFF1_FC00);
+const NO_ENDPOINT: EndpointId = EndpointId::new(0xFFF0);
+const NO_MEMBER: u32 = 0x3FFF;
+
+/// The node ids the cases give their devices.
+const NODE: NodeId = NodeId::new(0x11);
+const OTHER_NODE: NodeId = NodeId::new(0x12);
+
+fn on_off_path(device: &dyn DeviceUnderControl) -> ConcreteAttributePath {
+    ConcreteAttributePath::new(device.endpoint(), ON_OFF, ON_OFF_ATTRIBUTE)
+}
+
+/// A started controller with one commissioned light.
+struct World {
+    fixture: Box<dyn ControllerFixture>,
+    controller: Box<dyn ControllerRunning>,
+    light: Box<dyn DeviceUnderControl>,
+}
+
+fn world(eut: &dyn ControllerUnderTest) -> World {
+    let fixture = eut.fixture();
+    let controller = start_controller(eut, &*fixture, fixture.storage());
+    let light = fixture.light();
+    commission(eut, &*fixture, &*controller, &*light, NODE);
+    World {
+        fixture,
+        controller,
+        light,
+    }
+}
+
+/// The report for `path` among `reports`; fails when there is none or more than one.
+#[track_caller]
+fn report_for(reports: &[AttributeReport], path: ConcreteAttributePath) -> &AttributeReport {
+    let mut matching = reports.iter().filter(|report| report.path == path);
+    let report = matching
+        .next()
+        .unwrap_or_else(|| panic!("no report for {path:?} in {reports:?}"));
+    assert!(
+        matching.next().is_none(),
+        "more than one report for {path:?} in {reports:?}"
+    );
+    report
+}
+
+/// The `OnOff` value and its data version the controller reads from `node`.
+fn read_on_off(
+    eut: &dyn ControllerUnderTest,
+    controller: &dyn ControllerRunning,
+    node: NodeId,
+    device: &dyn DeviceUnderControl,
+) -> (Value, u32) {
+    let path = on_off_path(device);
+    let reports = run(eut, controller.read(node, vec![path.into()])).expect("the read succeeds");
+    match &report_for(&reports, path).outcome {
+        AttributeOutcome::Value {
+            value,
+            data_version,
+        } => (value.clone(), *data_version),
+        AttributeOutcome::Status(status) => panic!("OnOff was answered with status {status}"),
+    }
+}
+
+fn subscribe_on_off(
+    eut: &dyn ControllerUnderTest,
+    world: &World,
+    max_interval: Duration,
+) -> SubscriptionId {
+    run_passing_time(
+        eut,
+        &*world.fixture,
+        world.controller.subscribe(
+            NODE,
+            SubscribeRequest {
+                attributes: vec![on_off_path(&*world.light).into()],
+                events: Vec::new(),
+                min_interval: Duration::ZERO,
+                max_interval,
+                event_min: None,
+                keep_subscriptions: true,
+            },
+        ),
+    )
+    .expect("the subscription is established")
+}
+
+/// Whether `event` is a report of `subscription` that carries `OnOff` with `on`.
+fn reports_on_off(
+    event: &ControllerEvent,
+    subscription: SubscriptionId,
+    path: ConcreteAttributePath,
+    on: bool,
+) -> bool {
+    matches!(event, ControllerEvent::Report { subscription: id, attributes, .. }
+    if *id == subscription
+        && attributes.iter().any(|report| {
+            report.path == path && report.value() == Some(&Value::Bool(on))
+        }))
+}
+
+/// Whether `event` belongs to `subscription`.
+fn concerns(event: &ControllerEvent, subscription: SubscriptionId) -> bool {
+    match event {
+        ControllerEvent::Report {
+            subscription: id, ..
+        }
+        | ControllerEvent::SubscriptionEstablished {
+            subscription: id, ..
+        }
+        | ControllerEvent::SubscriptionLost {
+            subscription: id, ..
+        } => *id == subscription,
+        _ => false,
+    }
+}
+
+#[track_caller]
+fn assert_refused<T: core::fmt::Debug>(
+    result: &Result<T, Error>,
+    what: &str,
+    predicate: impl Fn(&Error) -> bool,
+) {
+    match result {
+        Err(error) if predicate(error) => {}
+        Err(error) => panic!("{what}: unexpected error {error:?}"),
+        Ok(value) => panic!("{what}: the engine accepted it with {value:?}"),
+    }
+}
+
+/// Rule "one fabric per storage": the first start creates the fabric, a later start with the
+/// same storage finds it again, and another storage gets another fabric.
+pub fn controller_start_stop_restart_keeps_the_fabric(eut: &dyn ControllerUnderTest) {
+    let fixture = eut.fixture();
+    let identity = fixture.identity();
+    let storage = fixture.storage();
+
+    let controller = start_controller(eut, &*fixture, Arc::clone(&storage));
+    let first = run(eut, controller.fabric()).expect("the fabric is readable");
+    assert_eq!(first.fabric_id, identity.fabric_id);
+    assert_eq!(first.node_id, identity.node_id);
+    assert!(
+        !first.root_public_key.is_empty(),
+        "the fabric has a root key"
+    );
+    assert!(stop_and_drain(eut, &*controller).is_empty());
+
+    let controller = start_controller(eut, &*fixture, storage);
+    let again = run(eut, controller.fabric()).expect("the fabric is readable");
+    assert_eq!(again, first, "the same storage holds the same fabric");
+    stop_and_drain(eut, &*controller);
+
+    let controller = start_controller(eut, &*fixture, fixture.storage());
+    let other = run(eut, controller.fabric()).expect("the fabric is readable");
+    assert_ne!(
+        other.root_public_key, first.root_public_key,
+        "an empty storage gets a fabric of its own"
+    );
+    stop_and_drain(eut, &*controller);
+}
+
+/// Rule: an engine starts one controller at a time.
+pub fn second_controller_start_is_already_running(eut: &dyn ControllerUnderTest) {
+    let fixture = eut.fixture();
+    let controller = start_controller(eut, &*fixture, fixture.storage());
+    let second = run(
+        eut,
+        fixture.engine().start_controller(
+            fixture.identity(),
+            fixture.network(),
+            fixture.trust(),
+            fixture.storage(),
+        ),
+    );
+    assert!(
+        matches!(second, Err(Error::AlreadyRunning)),
+        "a second start is refused"
+    );
+    run(eut, controller.fabric()).expect("the first controller is unharmed");
+    stop_and_drain(eut, &*controller);
+}
+
+/// Rule "a stored fabric is never replaced silently": an identity that contradicts the stored
+/// fabric, or that is no identity at all, is refused, and the fabric is still there afterwards.
+pub fn contradicting_identity_is_refused(eut: &dyn ControllerUnderTest) {
+    let fixture = eut.fixture();
+    let storage = fixture.storage();
+    let controller = start_controller(eut, &*fixture, Arc::clone(&storage));
+    let fabric = run(eut, controller.fabric()).expect("the fabric is readable");
+    stop_and_drain(eut, &*controller);
+
+    let start = |identity: ControllerIdentity| {
+        run(
+            eut,
+            fixture.engine().start_controller(
+                identity,
+                fixture.network(),
+                fixture.trust(),
+                Arc::clone(&storage),
+            ),
+        )
+        .map(|_| ())
+    };
+    let other_fabric = ControllerIdentity {
+        fabric_id: fixture.identity().fabric_id + 1,
+        ..fixture.identity()
+    };
+    assert_refused(&start(other_fabric), "another fabric id", |error| {
+        matches!(error, Error::InvalidIdentity { .. })
+    });
+    let other_node = ControllerIdentity {
+        node_id: NodeId::new(fixture.identity().node_id.raw() + 1),
+        ..fixture.identity()
+    };
+    assert_refused(&start(other_node), "another node id", |error| {
+        matches!(error, Error::InvalidIdentity { .. })
+    });
+    let no_node = ControllerIdentity {
+        node_id: NodeId::new(0),
+        ..fixture.identity()
+    };
+    assert_refused(&start(no_node), "node id 0", |error| {
+        matches!(error, Error::InvalidIdentity { .. })
+    });
+
+    let controller = start_controller(eut, &*fixture, storage);
+    assert_eq!(
+        run(eut, controller.fabric()).expect("the fabric is readable"),
+        fabric,
+        "the refused starts left the fabric alone"
+    );
+    stop_and_drain(eut, &*controller);
+}
+
+/// Rule of the storage contract: the controller keeps its state under keys that start with
+/// `engine/` and touches nothing else.
+pub fn controller_keys_are_namespaced(eut: &dyn ControllerUnderTest) {
+    let fixture = eut.fixture();
+    let recording = Arc::new(RecordingStorage::new(fixture.storage()));
+    let storage: Arc<dyn Storage> = Arc::clone(&recording) as Arc<dyn Storage>;
+    let controller = start_controller(eut, &*fixture, Arc::clone(&storage));
+    let light = fixture.light();
+    commission(eut, &*fixture, &*controller, &*light, NODE);
+    stop_and_drain(eut, &*controller);
+    let controller = start_controller(eut, &*fixture, storage);
+    stop_and_drain(eut, &*controller);
+
+    assert!(
+        !recording.touched().is_empty(),
+        "the fabric is kept in the storage"
+    );
+    let outside: Vec<String> = recording
+        .touched()
+        .into_iter()
+        .filter(|key| !key.starts_with("engine/"))
+        .collect();
+    assert!(
+        outside.is_empty(),
+        "the controller touched keys outside its namespace: {outside:?}"
+    );
+}
+
+/// Rule: [`ControllerEvent::Stopped`] is the last event; after the stop every method answers
+/// [`Error::NotRunning`] instead of waiting.
+pub fn controller_stop_ends_event_stream(eut: &dyn ControllerUnderTest) {
+    let world = world(eut);
+    let controller = &*world.controller;
+    let path = on_off_path(&*world.light);
+    stop_and_drain(eut, controller);
+
+    let not_running = |error: &Error| matches!(error, Error::NotRunning);
+    assert_refused(&run(eut, controller.stop()), "stop", not_running);
+    assert_refused(&run(eut, controller.fabric()), "fabric", not_running);
+    assert_refused(
+        &run(
+            eut,
+            controller.discover(CommissionableFilter::default(), Duration::from_secs(1)),
+        ),
+        "discover",
+        not_running,
+    );
+    assert_refused(
+        &run(
+            eut,
+            controller.commission(
+                world.light.pairing_target(),
+                OTHER_NODE,
+                accepting_policy(&*world.light),
+            ),
+        ),
+        "commission",
+        not_running,
+    );
+    assert_refused(
+        &run(eut, controller.cancel_commissioning(OTHER_NODE)),
+        "cancel_commissioning",
+        not_running,
+    );
+    assert_refused(
+        &run(eut, controller.read(NODE, vec![path.into()])),
+        "read",
+        not_running,
+    );
+    assert_refused(
+        &run(
+            eut,
+            controller.write(
+                NODE,
+                vec![AttributeWrite::new(path, Value::Bool(true))],
+                None,
+            ),
+        ),
+        "write",
+        not_running,
+    );
+    assert_refused(
+        &run(
+            eut,
+            controller.invoke(
+                NODE,
+                CommandPath::new(path.endpoint, ON_OFF, ON),
+                Value::Null,
+                None,
+            ),
+        ),
+        "invoke",
+        not_running,
+    );
+    assert_refused(
+        &run(
+            eut,
+            controller.subscribe(
+                NODE,
+                SubscribeRequest {
+                    attributes: vec![path.into()],
+                    events: Vec::new(),
+                    min_interval: Duration::ZERO,
+                    max_interval: Duration::from_secs(10),
+                    event_min: None,
+                    keep_subscriptions: true,
+                },
+            ),
+        ),
+        "subscribe",
+        not_running,
+    );
+    assert_refused(
+        &run(eut, controller.unsubscribe(SubscriptionId::new(1))),
+        "unsubscribe",
+        not_running,
+    );
+    assert_refused(&run(eut, controller.forget(NODE)), "forget", not_running);
+    assert_refused(
+        &run(eut, controller.decommission(NODE)),
+        "decommission",
+        not_running,
+    );
+}
+
+/// Rule: discovery returns the commissionable devices that fit the filter, and a device that
+/// was commissioned is not commissionable any more.
+pub fn discovery_finds_commissionable_devices(eut: &dyn ControllerUnderTest) {
+    let fixture = eut.fixture();
+    let controller = start_controller(eut, &*fixture, fixture.storage());
+    let light = fixture.light();
+    let discriminator = light.discriminator();
+    let filter = CommissionableFilter {
+        discriminator: Some(Discriminator::Long(discriminator)),
+        ..CommissionableFilter::default()
+    };
+    let window = Duration::from_secs(3);
+
+    let found = run_passing_time(eut, &*fixture, controller.discover(filter, window))
+        .expect("discovery succeeds");
+    assert!(
+        !found.is_empty(),
+        "the commissionable light is found by its discriminator"
+    );
+    for device in &found {
+        assert_eq!(
+            device.discriminator, discriminator,
+            "the filter is applied: {device:?}"
+        );
+    }
+    let short = CommissionableFilter {
+        discriminator: Some(Discriminator::Short(
+            u8::try_from(discriminator >> 8).expect("four bits"),
+        )),
+        ..CommissionableFilter::default()
+    };
+    let by_short = run_passing_time(eut, &*fixture, controller.discover(short, window))
+        .expect("discovery succeeds");
+    assert!(
+        by_short
+            .iter()
+            .any(|device| device.discriminator == discriminator),
+        "the light is found by its short discriminator"
+    );
+
+    commission(eut, &*fixture, &*controller, &*light, NODE);
+    let after = run_passing_time(eut, &*fixture, controller.discover(filter, window))
+        .expect("discovery succeeds");
+    assert!(
+        after.is_empty(),
+        "a commissioned device is not commissionable: {after:?}"
+    );
+    stop_and_drain(eut, &*controller);
+}
+
+/// Rule "commissioning is all or nothing", its progress: the steps are reported for the node,
+/// in ascending order, each at most once, up to the last; afterwards the device answers as the
+/// node it was made.
+pub fn commissioning_reports_steps_in_order(eut: &dyn ControllerUnderTest) {
+    let world = world(eut);
+    let (value, _) = read_on_off(eut, &*world.controller, NODE, &*world.light);
+    assert_eq!(value, Value::Bool(false), "the commissioned light answers");
+
+    let events = stop_and_drain(eut, &*world.controller);
+    let steps: Vec<CommissioningStep> = events
+        .iter()
+        .filter_map(|event| match event {
+            ControllerEvent::CommissioningStep { node, step } => {
+                assert_eq!(*node, NODE, "the step names the node");
+                Some(*step)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        steps.windows(2).all(|pair| pair[0] < pair[1]),
+        "the steps ascend, each once: {steps:?}"
+    );
+    assert_eq!(
+        steps.last(),
+        Some(&CommissioningStep::Completing),
+        "the last step completes the commissioning: {steps:?}"
+    );
+    assert!(
+        steps.contains(&CommissioningStep::VerifyingAttestation),
+        "attestation is a step of every commissioning: {steps:?}"
+    );
+}
+
+/// Rule "attestation is decided by the policy, and named": with the default policy a device
+/// with findings is refused, the error and the event name exactly its findings, and the device
+/// is commissionable afterwards. A device without findings passes the default policy.
+pub fn attestation_findings_are_rejected_by_default_and_named(eut: &dyn ControllerUnderTest) {
+    let fixture = eut.fixture();
+    let controller = start_controller(eut, &*fixture, fixture.storage());
+    let light = fixture.light();
+    let mut expected = light.attestation_findings();
+    expected.sort_unstable();
+
+    let strict = run_passing_time(
+        eut,
+        &*fixture,
+        controller.commission(light.pairing_target(), NODE, AttestationPolicy::strict()),
+    );
+    if expected.is_empty() {
+        strict.expect("a device without findings passes the default policy");
+    } else {
+        match strict {
+            Err(Error::AttestationRejected { node, findings }) => {
+                assert_eq!(node, NODE);
+                assert_eq!(findings, expected, "the error names the findings");
+            }
+            other => panic!("the default policy let findings through: {other:?}"),
+        }
+        let (_, event) = wait_for_event(eut, &*fixture, &*controller, |event| {
+            matches!(event, ControllerEvent::AttestationFindings { .. })
+        });
+        let ControllerEvent::AttestationFindings { node, findings } = event else {
+            unreachable!("the wait returned another event");
+        };
+        assert_eq!(node, NODE);
+        let mut reported: Vec<_> = findings.iter().map(|finding| finding.kind).collect();
+        reported.sort_unstable();
+        reported.dedup();
+        assert_eq!(reported, expected, "the event names the findings");
+        assert_refused(
+            &run_passing_time(
+                eut,
+                &*fixture,
+                controller.read(NODE, vec![on_off_path(&*light).into()]),
+            ),
+            "a read from the refused device",
+            |error| matches!(error, Error::NodeUnreachable(node) if *node == NODE),
+        );
+
+        // Accepting all but one finding is still a refusal, and names the one.
+        let partial = AttestationPolicy::accepting(expected[1..].iter().copied());
+        match run_passing_time(
+            eut,
+            &*fixture,
+            controller.commission(light.pairing_target(), NODE, partial),
+        ) {
+            Err(Error::AttestationRejected { findings, .. }) => {
+                assert_eq!(findings, vec![expected[0]]);
+            }
+            other => panic!("one unaccepted finding was let through: {other:?}"),
+        }
+
+        commission(eut, &*fixture, &*controller, &*light, NODE);
+    }
+    let (value, _) = read_on_off(eut, &*controller, NODE, &*light);
+    assert_eq!(value, Value::Bool(false));
+    stop_and_drain(eut, &*controller);
+}
+
+/// Rule "attestation is decided by the policy, and named", the accepting side: findings the
+/// policy accepts do not end the commissioning, and they are reported with its result and as an
+/// event.
+pub fn accepted_findings_are_reported(eut: &dyn ControllerUnderTest) {
+    let fixture = eut.fixture();
+    let controller = start_controller(eut, &*fixture, fixture.storage());
+    let light = fixture.light();
+    let mut expected = light.attestation_findings();
+    expected.sort_unstable();
+
+    let commissioned = commission(eut, &*fixture, &*controller, &*light, NODE);
+    assert_eq!(commissioned.node, NODE);
+    let mut accepted: Vec<_> = commissioned
+        .findings
+        .iter()
+        .map(|finding| finding.kind)
+        .collect();
+    accepted.sort_unstable();
+    accepted.dedup();
+    assert_eq!(accepted, expected, "the result carries the findings");
+
+    let events = stop_and_drain(eut, &*controller);
+    let reported: Vec<&ControllerEvent> = events
+        .iter()
+        .filter(|event| matches!(event, ControllerEvent::AttestationFindings { .. }))
+        .collect();
+    if expected.is_empty() {
+        assert!(
+            reported.is_empty(),
+            "a clean attestation has no findings event: {reported:?}"
+        );
+    } else {
+        assert_eq!(reported.len(), 1, "one findings event: {reported:?}");
+        assert_eq!(
+            reported[0],
+            &ControllerEvent::AttestationFindings {
+                node: NODE,
+                findings: commissioned.findings,
+            }
+        );
+    }
+}
+
+/// Rule "secrets stay secret": a code that is no Matter pairing code is refused as such, and
+/// neither the error nor the target's `Debug` output shows it.
+pub fn invalid_pairing_code_is_refused_without_leaking_it(eut: &dyn ControllerUnderTest) {
+    let fixture = eut.fixture();
+    let controller = start_controller(eut, &*fixture, fixture.storage());
+    for code in ["not-a-pairing-code-7391", "7391", ""] {
+        let target = PairingTarget::Code(Secret::new(String::from(code)));
+        let shown = format!("{target:?}");
+        assert!(shown.contains(REDACTED));
+        let result = run(
+            eut,
+            controller.commission(target, NODE, AttestationPolicy::strict()),
+        );
+        assert_refused(&result, "a malformed pairing code", |error| {
+            matches!(error, Error::InvalidPairingCode)
+        });
+        if !code.is_empty() {
+            assert!(!shown.contains(code), "Debug shows the code: {shown}");
+            let error = result.expect_err("refused");
+            let text = format!("{error} {error:?}");
+            assert!(!text.contains(code), "the error shows the code: {text}");
+        }
+    }
+    assert!(
+        stop_and_drain(eut, &*controller).is_empty(),
+        "a refused code starts no commissioning"
+    );
+}
+
+/// Rules "commissioning is all or nothing" and "secrets stay secret": commissioning a device
+/// that is not commissionable (it was commissioned a moment ago) fails with the step that
+/// failed, the error shows nothing of the pairing target, and the device keeps answering as the
+/// node it is.
+pub fn commissioning_failure_names_the_step_and_hides_the_code(eut: &dyn ControllerUnderTest) {
+    let world = world(eut);
+    let target = world.light.pairing_target();
+    let secret = match &target {
+        PairingTarget::Code(code) => code.expose().clone(),
+        PairingTarget::Address { passcode, .. } => passcode.expose().to_string(),
+    };
+    let result = run_passing_time(
+        eut,
+        &*world.fixture,
+        world
+            .controller
+            .commission(target, OTHER_NODE, accepting_policy(&*world.light)),
+    );
+    match result {
+        Err(error @ Error::CommissioningFailed { .. }) => {
+            let Error::CommissioningFailed { node, step, .. } = &error else {
+                unreachable!("matched above");
+            };
+            assert_eq!(*node, OTHER_NODE);
+            assert!(
+                *step <= CommissioningStep::EstablishingPase,
+                "a device without a window fails before a session exists, not while {step}"
+            );
+            let text = format!("{error} {error:?}");
+            assert!(
+                !text.contains(&secret),
+                "the error shows the pairing secret: {text}"
+            );
+        }
+        other => panic!("a commissioned device was commissioned again: {other:?}"),
+    }
+    let (value, _) = read_on_off(eut, &*world.controller, NODE, &*world.light);
+    assert_eq!(value, Value::Bool(false), "the device is still node {NODE}");
+    assert_refused(
+        &run_passing_time(
+            eut,
+            &*world.fixture,
+            world
+                .controller
+                .read(OTHER_NODE, vec![on_off_path(&*world.light).into()]),
+        ),
+        "a read from the node id of the failed commissioning",
+        |error| matches!(error, Error::NodeUnreachable(node) if *node == OTHER_NODE),
+    );
+    stop_and_drain(eut, &*world.controller);
+}
+
+/// Rule "commissioning is all or nothing", the cancelled side: a commissioning in progress
+/// blocks a second one for the same node id, can be cancelled, resolves as cancelled, and
+/// leaves the device commissionable at once.
+pub fn cancelled_commissioning_leaves_the_device_commissionable(eut: &dyn ControllerUnderTest) {
+    let fixture = eut.fixture();
+    let controller = start_controller(eut, &*fixture, fixture.storage());
+    let controller = &*controller;
+    let light = fixture.light();
+    let slow = fixture.slow_light();
+    let policy = accepting_policy(&*slow);
+
+    assert_refused(
+        &run(eut, controller.cancel_commissioning(NODE)),
+        "cancelling when nothing is in progress",
+        |error| matches!(error, Error::NoCommissioning(node) if *node == NODE),
+    );
+
+    let cancelled = thread::scope(|scope| {
+        let target = slow.pairing_target();
+        let first_policy = policy.clone();
+        let commissioning =
+            scope.spawn(move || run(eut, controller.commission(target, NODE, first_policy)));
+
+        // The first step is out: the commissioning is in progress.
+        let event = run(eut, controller.next_event()).expect("an event");
+        assert!(
+            matches!(event, ControllerEvent::CommissioningStep { node, .. } if node == NODE),
+            "the first event of a commissioning is a step: {event:?}"
+        );
+        assert_refused(
+            &run(
+                eut,
+                controller.commission(light.pairing_target(), NODE, policy.clone()),
+            ),
+            "a second commissioning for the same node id",
+            |error| matches!(error, Error::CommissioningInProgress(node) if *node == NODE),
+        );
+        run(eut, controller.cancel_commissioning(NODE)).expect("the commissioning is cancelled");
+        commissioning
+            .join()
+            .expect("the commissioning thread ended")
+    });
+    assert_refused(
+        &cancelled,
+        "the cancelled commissioning",
+        |error| matches!(error, Error::CommissioningCancelled(node) if *node == NODE),
+    );
+    assert_refused(
+        &run(eut, controller.cancel_commissioning(NODE)),
+        "cancelling twice",
+        |error| matches!(error, Error::NoCommissioning(node) if *node == NODE),
+    );
+
+    commission(eut, &*fixture, controller, &*slow, NODE);
+    let (value, _) = read_on_off(eut, controller, NODE, &*slow);
+    assert_eq!(value, Value::Bool(false));
+    stop_and_drain(eut, controller);
+}
+
+/// Rule "results are per path", reads: a concrete path yields a value with its data version or
+/// a status, and one path that does not exist does not fail the others.
+pub fn read_reports_values_and_statuses_per_path(eut: &dyn ControllerUnderTest) {
+    let world = world(eut);
+    let endpoint = world.light.endpoint();
+    let on_off = on_off_path(&*world.light);
+    let no_attribute = ConcreteAttributePath::new(endpoint, ON_OFF, AttributeId::new(NO_MEMBER));
+    let no_cluster = ConcreteAttributePath::new(endpoint, NO_CLUSTER, AttributeId::new(0));
+    let no_endpoint = ConcreteAttributePath::new(NO_ENDPOINT, ON_OFF, ON_OFF_ATTRIBUTE);
+
+    let reports = run(
+        eut,
+        world.controller.read(
+            NODE,
+            vec![
+                no_endpoint.into(),
+                on_off.into(),
+                no_attribute.into(),
+                no_cluster.into(),
+            ],
+        ),
+    )
+    .expect("a read with paths that do not exist succeeds as a whole");
+    assert_eq!(
+        reports.len(),
+        4,
+        "one report per concrete path: {reports:?}"
+    );
+    assert_eq!(
+        report_for(&reports, on_off).value(),
+        Some(&Value::Bool(false))
+    );
+    for (path, status) in [
+        (no_attribute, Status::UnsupportedAttribute),
+        (no_cluster, Status::UnsupportedCluster),
+        (no_endpoint, Status::UnsupportedEndpoint),
+    ] {
+        match &report_for(&reports, path).outcome {
+            AttributeOutcome::Status(reported) => assert_eq!(*reported, status, "{path:?}"),
+            AttributeOutcome::Value { value, .. } => {
+                panic!("{path:?} does not exist but was reported as {value:?}")
+            }
+        }
+    }
+
+    world.light.set_on_off(true);
+    let (_, before) = read_on_off(eut, &*world.controller, NODE, &*world.light);
+    world.light.set_on_off(false);
+    let (value, after) = read_on_off(eut, &*world.controller, NODE, &*world.light);
+    assert_eq!(value, Value::Bool(false));
+    assert_ne!(before, after, "a change moves the data version");
+    stop_and_drain(eut, &*world.controller);
+}
+
+/// Rule "results are per path", wildcards: a wildcard path yields the attributes that exist,
+/// each once, and no status for what does not.
+pub fn wildcard_read_reports_only_what_exists(eut: &dyn ControllerUnderTest) {
+    let world = world(eut);
+    let endpoint = world.light.endpoint();
+    let on_off = on_off_path(&*world.light);
+
+    let cluster = run(
+        eut,
+        world
+            .controller
+            .read(NODE, vec![AttributePath::cluster(endpoint, ON_OFF)]),
+    )
+    .expect("the read succeeds");
+    assert_eq!(
+        report_for(&cluster, on_off).value(),
+        Some(&Value::Bool(false))
+    );
+    for report in &cluster {
+        assert_eq!(
+            (report.path.endpoint, report.path.cluster),
+            (endpoint, ON_OFF)
+        );
+        assert!(
+            report.value().is_some(),
+            "a wildcard yields no status: {report:?}"
+        );
+    }
+
+    let everything =
+        run(eut, world.controller.read(NODE, vec![AttributePath::ALL])).expect("the read succeeds");
+    assert_eq!(
+        report_for(&everything, on_off).value(),
+        Some(&Value::Bool(false))
+    );
+    report_for(
+        &everything,
+        ConcreteAttributePath::new(ROOT_ENDPOINT, BASIC_INFORMATION, NODE_LABEL),
+    );
+    let mut paths: Vec<ConcreteAttributePath> =
+        everything.iter().map(|report| report.path).collect();
+    paths.sort_unstable();
+    paths.dedup();
+    assert_eq!(paths.len(), everything.len(), "every attribute once");
+
+    let nothing = run(
+        eut,
+        world.controller.read(
+            NODE,
+            vec![AttributePath {
+                endpoint: None,
+                cluster: Some(NO_CLUSTER),
+                attribute: None,
+            }],
+        ),
+    )
+    .expect("a wildcard that fits nothing succeeds");
+    assert!(nothing.is_empty(), "nothing exists there: {nothing:?}");
+    stop_and_drain(eut, &*world.controller);
+}
+
+/// Rule "results are per path", writes: every write gets the status the device gave it, a
+/// refused write does not fail the accepted one, and the accepted value is read back.
+pub fn write_reports_a_status_per_path(eut: &dyn ControllerUnderTest) {
+    let world = world(eut);
+    let label = ConcreteAttributePath::new(ROOT_ENDPOINT, BASIC_INFORMATION, NODE_LABEL);
+    let on_off = on_off_path(&*world.light);
+    let no_endpoint = ConcreteAttributePath::new(NO_ENDPOINT, ON_OFF, ON_OFF_ATTRIBUTE);
+    let written = Value::Utf8(String::from("contract"));
+
+    let results = run(
+        eut,
+        world.controller.write(
+            NODE,
+            vec![
+                AttributeWrite::new(on_off, Value::Bool(true)),
+                AttributeWrite::new(label, written.clone()),
+                AttributeWrite::new(no_endpoint, Value::Bool(true)),
+            ],
+            None,
+        ),
+    )
+    .expect("a write with refused paths succeeds as a whole");
+    assert_eq!(results.len(), 3, "one result per write: {results:?}");
+    let status_of = |path: ConcreteAttributePath| {
+        results
+            .iter()
+            .find(|result| result.path == path)
+            .unwrap_or_else(|| panic!("no result for {path:?} in {results:?}"))
+            .status
+    };
+    assert_eq!(status_of(label), Status::Success);
+    assert_eq!(status_of(on_off), Status::UnsupportedWrite);
+    assert_eq!(status_of(no_endpoint), Status::UnsupportedEndpoint);
+
+    let reports =
+        run(eut, world.controller.read(NODE, vec![label.into()])).expect("the read succeeds");
+    assert_eq!(report_for(&reports, label).value(), Some(&written));
+    assert!(!world.light.on_off(), "the refused write changed nothing");
+    stop_and_drain(eut, &*world.controller);
+}
+
+/// Rule "results are per path", commands: a command reaches the device and its status comes
+/// back; a command, cluster or endpoint that does not exist is a status, not an error.
+pub fn invoke_changes_the_device_and_reports_statuses(eut: &dyn ControllerUnderTest) {
+    let world = world(eut);
+    let endpoint = world.light.endpoint();
+    let invoke = |path: CommandPath| {
+        run(eut, world.controller.invoke(NODE, path, Value::Null, None))
+            .expect("the invoke reaches the device")
+    };
+
+    assert!(!world.light.on_off());
+    let on = invoke(CommandPath::new(endpoint, ON_OFF, ON));
+    assert!(on.is_success(), "On succeeds: {on:?}");
+    assert!(world.light.on_off(), "the device turned on");
+    let (value, _) = read_on_off(eut, &*world.controller, NODE, &*world.light);
+    assert_eq!(value, Value::Bool(true));
+
+    for (path, status) in [
+        (
+            CommandPath::new(endpoint, ON_OFF, CommandId::new(NO_MEMBER)),
+            Status::UnsupportedCommand,
+        ),
+        (
+            CommandPath::new(endpoint, NO_CLUSTER, ON),
+            Status::UnsupportedCluster,
+        ),
+        (
+            CommandPath::new(NO_ENDPOINT, ON_OFF, ON),
+            Status::UnsupportedEndpoint,
+        ),
+    ] {
+        match invoke(path) {
+            InvokeResult::Status(reported) => assert_eq!(reported, status, "{path:?}"),
+            InvokeResult::Response { .. } => panic!("{path:?} does not exist but responded"),
+        }
+    }
+    assert!(world.light.on_off(), "the refused commands changed nothing");
+    stop_and_drain(eut, &*world.controller);
+}
+
+/// Rule: a timed interaction is carried out as one. A command works when it is sent timed, and
+/// a command that needs a timed interaction is answered `NeedsTimedInteraction` without one.
+pub fn timed_invoke_is_honoured(eut: &dyn ControllerUnderTest) {
+    let world = world(eut);
+    let toggle = CommandPath::new(world.light.endpoint(), ON_OFF, TOGGLE);
+    let timed = run(
+        eut,
+        world
+            .controller
+            .invoke(NODE, toggle, Value::Null, Some(Duration::from_secs(5))),
+    )
+    .expect("the timed invoke reaches the device");
+    assert!(timed.is_success(), "a timed Toggle succeeds: {timed:?}");
+    assert!(world.light.on_off(), "the device toggled");
+
+    let untimed = run(
+        eut,
+        world.controller.invoke(
+            NODE,
+            CommandPath::new(
+                ROOT_ENDPOINT,
+                ADMINISTRATOR_COMMISSIONING,
+                OPEN_COMMISSIONING_WINDOW,
+            ),
+            Value::Null,
+            None,
+        ),
+    )
+    .expect("the invoke reaches the device");
+    match untimed {
+        InvokeResult::Status(status) => assert_eq!(status, Status::NeedsTimedInteraction),
+        InvokeResult::Response { .. } => panic!("an untimed OpenCommissioningWindow responded"),
+    }
+    stop_and_drain(eut, &*world.controller);
+}
+
+/// Rule: a request that names nothing or contradicts itself is refused before anything is
+/// sent.
+pub fn malformed_requests_are_refused(eut: &dyn ControllerUnderTest) {
+    let world = world(eut);
+    let controller = &*world.controller;
+    let path = on_off_path(&*world.light);
+    let invalid = |error: &Error| matches!(error, Error::InvalidRequest { .. });
+
+    assert_refused(
+        &run(eut, controller.read(NODE, Vec::new())),
+        "a read without paths",
+        invalid,
+    );
+    assert_refused(
+        &run(eut, controller.write(NODE, Vec::new(), None)),
+        "a write without paths",
+        invalid,
+    );
+    let request = |attributes: Vec<AttributePath>, min: u64, max: u64| SubscribeRequest {
+        attributes,
+        events: Vec::new(),
+        min_interval: Duration::from_secs(min),
+        max_interval: Duration::from_secs(max),
+        event_min: None,
+        keep_subscriptions: true,
+    };
+    assert_refused(
+        &run(eut, controller.subscribe(NODE, request(Vec::new(), 0, 10))),
+        "a subscription without paths",
+        invalid,
+    );
+    assert_refused(
+        &run(
+            eut,
+            controller.subscribe(NODE, request(vec![path.into()], 10, 1)),
+        ),
+        "a subscription whose minimum interval exceeds its maximum",
+        invalid,
+    );
+    for node in [NodeId::new(0), NodeId::new(u64::MAX)] {
+        assert_refused(
+            &run(
+                eut,
+                controller.commission(
+                    world.light.pairing_target(),
+                    node,
+                    accepting_policy(&*world.light),
+                ),
+            ),
+            "a commissioning with a node id outside the operational range",
+            invalid,
+        );
+    }
+    let events = stop_and_drain(eut, controller);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, ControllerEvent::SubscriptionEstablished { .. })),
+        "a refused subscription is not established: {events:?}"
+    );
+}
+
+/// Rule "a subscription is established once and lost once", its start: the primed value
+/// arrives as a report, then the subscription is established, both queued before `subscribe`
+/// resolves; a change on the device arrives as a report with a new data version.
+pub fn subscription_primes_then_follows_changes(eut: &dyn ControllerUnderTest) {
+    let world = world(eut);
+    let path = on_off_path(&*world.light);
+    let subscription = subscribe_on_off(eut, &world, Duration::from_secs(30));
+
+    // Everything up to the established event is queued already: no time has to pass.
+    let mut primed = None;
+    let max_interval = loop {
+        let event = run(eut, world.controller.next_event()).expect("a queued event");
+        match event {
+            ControllerEvent::Report {
+                subscription: id,
+                node,
+                attributes,
+                ..
+            } if id == subscription => {
+                assert_eq!(node, NODE, "the report names the node");
+                if let Some(report) = attributes.iter().find(|report| report.path == path) {
+                    primed = Some(report.outcome.clone());
+                }
+            }
+            ControllerEvent::SubscriptionEstablished {
+                subscription: id,
+                node,
+                max_interval,
+            } if id == subscription => {
+                assert_eq!(node, NODE);
+                break max_interval;
+            }
+            _ => {}
+        }
+    };
+    assert!(!max_interval.is_zero(), "the device agreed to an interval");
+    let Some(AttributeOutcome::Value {
+        value,
+        data_version: primed_version,
+    }) = primed
+    else {
+        panic!("the primed value came before the established event: {primed:?}");
+    };
+    assert_eq!(value, Value::Bool(false));
+
+    world.light.set_on_off(true);
+    let (_, event) = wait_for_event(eut, &*world.fixture, &*world.controller, |event| {
+        reports_on_off(event, subscription, path, true)
+    });
+    let ControllerEvent::Report { attributes, .. } = event else {
+        unreachable!("the wait returned another event");
+    };
+    match &report_for(&attributes, path).outcome {
+        AttributeOutcome::Value { data_version, .. } => {
+            assert_ne!(*data_version, primed_version, "the data version moved");
+        }
+        AttributeOutcome::Status(status) => panic!("the change was reported as {status}"),
+    }
+
+    world.light.set_on_off(false);
+    wait_for_event(eut, &*world.fixture, &*world.controller, |event| {
+        reports_on_off(event, subscription, path, false)
+    });
+    stop_and_drain(eut, &*world.controller);
+}
+
+/// Rule "a subscription is established once and lost once", ended by the product: after
+/// `unsubscribe` the id is unknown, nothing is reported for it any more, and no loss is
+/// reported either.
+pub fn unsubscribe_ends_reports_without_a_loss(eut: &dyn ControllerUnderTest) {
+    let world = world(eut);
+    let subscription = subscribe_on_off(eut, &world, Duration::from_secs(30));
+    wait_for_event(eut, &*world.fixture, &*world.controller, |event| {
+        matches!(event, ControllerEvent::SubscriptionEstablished { subscription: id, .. }
+            if *id == subscription)
+    });
+
+    run(eut, world.controller.unsubscribe(subscription)).expect("the subscription ends");
+    assert_refused(
+        &run(eut, world.controller.unsubscribe(subscription)),
+        "ending a subscription twice",
+        |error| matches!(error, Error::UnknownSubscription(id) if *id == subscription),
+    );
+
+    world.light.set_on_off(true);
+    // The change has reached the device's own view; a read confirms the device answers, and
+    // gives a report that might still be on its way the time to arrive.
+    let (value, _) = read_on_off(eut, &*world.controller, NODE, &*world.light);
+    assert_eq!(value, Value::Bool(true));
+    world.fixture.pass_time(super::controller::TIME_STEP);
+
+    let events = stop_and_drain(eut, &*world.controller);
+    let late: Vec<&ControllerEvent> = events
+        .iter()
+        .filter(|event| concerns(event, subscription))
+        .collect();
+    assert!(
+        late.is_empty(),
+        "an ended subscription reports nothing: {late:?}"
+    );
+}
+
+/// Rule "a subscription is established once and lost once", the liveness: when the device
+/// vanishes, the subscription is reported lost exactly once, its id is unknown afterwards, and
+/// the device answers again when it is back.
+pub fn vanished_device_loses_the_subscription_once(eut: &dyn ControllerUnderTest) {
+    let world = world(eut);
+    let subscription = subscribe_on_off(eut, &world, Duration::from_secs(2));
+    wait_for_event(eut, &*world.fixture, &*world.controller, |event| {
+        matches!(event, ControllerEvent::SubscriptionEstablished { subscription: id, .. }
+            if *id == subscription)
+    });
+
+    world.light.disconnect();
+    let (before, lost) = wait_for_event(eut, &*world.fixture, &*world.controller, |event| {
+        matches!(event, ControllerEvent::SubscriptionLost { subscription: id, .. }
+            if *id == subscription)
+    });
+    assert!(
+        matches!(lost, ControllerEvent::SubscriptionLost { node, .. } if node == NODE),
+        "the loss names the node: {lost:?}"
+    );
+    assert!(
+        !before.iter().any(|event| concerns(event, subscription)),
+        "a vanished device reports nothing: {before:?}"
+    );
+    assert_refused(
+        &run(eut, world.controller.unsubscribe(subscription)),
+        "ending a lost subscription",
+        |error| matches!(error, Error::UnknownSubscription(id) if *id == subscription),
+    );
+
+    world.light.reconnect();
+    let path = on_off_path(&*world.light);
+    let reports = run_passing_time(
+        eut,
+        &*world.fixture,
+        world.controller.read(NODE, vec![path.into()]),
+    )
+    .expect("the device answers again");
+    assert_eq!(
+        report_for(&reports, path).value(),
+        Some(&Value::Bool(false))
+    );
+
+    let events = stop_and_drain(eut, &*world.controller);
+    let late: Vec<&ControllerEvent> = events
+        .iter()
+        .filter(|event| concerns(event, subscription))
+        .collect();
+    assert!(
+        late.is_empty(),
+        "a lost subscription is lost once and stays lost: {late:?}"
+    );
+}
+
+/// Rule: a node of the controller's fabric that comes back on the network is announced by its
+/// node id, and answers.
+pub fn restarted_device_is_announced(eut: &dyn ControllerUnderTest) {
+    let world = world(eut);
+    world.light.restart();
+    wait_for_event(
+        eut,
+        &*world.fixture,
+        &*world.controller,
+        |event| matches!(event, ControllerEvent::NodeAnnounced { node } if *node == NODE),
+    );
+    let path = on_off_path(&*world.light);
+    let reports = run_passing_time(
+        eut,
+        &*world.fixture,
+        world.controller.read(NODE, vec![path.into()]),
+    )
+    .expect("the restarted device answers");
+    assert_eq!(
+        report_for(&reports, path).value(),
+        Some(&Value::Bool(false))
+    );
+    stop_and_drain(eut, &*world.controller);
+}
+
+/// Rule "one node never blocks another": a device that is off the network, and a node id no
+/// device has, fail their own requests as unreachable while another device is served.
+pub fn unreachable_node_does_not_block_others(eut: &dyn ControllerUnderTest) {
+    let world = world(eut);
+    let other = world.fixture.light();
+    commission(
+        eut,
+        &*world.fixture,
+        &*world.controller,
+        &*other,
+        OTHER_NODE,
+    );
+    let path = on_off_path(&*world.light);
+
+    world.light.disconnect();
+    assert_refused(
+        &run_passing_time(
+            eut,
+            &*world.fixture,
+            world.controller.read(NODE, vec![path.into()]),
+        ),
+        "a read from a device that is off the network",
+        |error| matches!(error, Error::NodeUnreachable(node) if *node == NODE),
+    );
+    let (value, _) = read_on_off(eut, &*world.controller, OTHER_NODE, &*other);
+    assert_eq!(value, Value::Bool(false), "the other device is served");
+
+    let nobody = NodeId::new(0x99);
+    assert_refused(
+        &run_passing_time(
+            eut,
+            &*world.fixture,
+            world.controller.invoke(
+                nobody,
+                CommandPath::new(path.endpoint, ON_OFF, ON),
+                Value::Null,
+                None,
+            ),
+        ),
+        "a command to a node id no device has",
+        |error| matches!(error, Error::NodeUnreachable(node) if *node == nobody),
+    );
+    let on = run(
+        eut,
+        world.controller.invoke(
+            OTHER_NODE,
+            CommandPath::new(other.endpoint(), ON_OFF, ON),
+            Value::Null,
+            None,
+        ),
+    )
+    .expect("the other device is served");
+    assert!(on.is_success());
+    assert!(other.on_off());
+    assert!(!world.light.on_off(), "the unreachable device got nothing");
+    stop_and_drain(eut, &*world.controller);
+}
+
+/// Rule: `decommission` removes the controller's fabric from the device, which does not answer
+/// to its node id afterwards; a device that cannot be told stays as it is.
+pub fn decommission_removes_the_controller_from_the_device(eut: &dyn ControllerUnderTest) {
+    let world = world(eut);
+    let path = on_off_path(&*world.light);
+
+    world.light.disconnect();
+    assert_refused(
+        &run_passing_time(eut, &*world.fixture, world.controller.decommission(NODE)),
+        "decommissioning a device that is off the network",
+        |error| matches!(error, Error::NodeUnreachable(node) if *node == NODE),
+    );
+    world.light.reconnect();
+    let reports = run_passing_time(
+        eut,
+        &*world.fixture,
+        world.controller.read(NODE, vec![path.into()]),
+    )
+    .expect("the device is still on the fabric");
+    assert_eq!(
+        report_for(&reports, path).value(),
+        Some(&Value::Bool(false))
+    );
+
+    run_passing_time(eut, &*world.fixture, world.controller.decommission(NODE))
+        .expect("the device is decommissioned");
+    assert_refused(
+        &run_passing_time(
+            eut,
+            &*world.fixture,
+            world.controller.read(NODE, vec![path.into()]),
+        ),
+        "a read from a decommissioned device",
+        |error| matches!(error, Error::NodeUnreachable(node) if *node == NODE),
+    );
+    stop_and_drain(eut, &*world.controller);
+}
+
+/// Rule: `forget` drops what the engine holds for a node without a loss event and without
+/// telling the device, which still answers afterwards.
+pub fn forget_drops_subscriptions_silently(eut: &dyn ControllerUnderTest) {
+    let world = world(eut);
+    let subscription = subscribe_on_off(eut, &world, Duration::from_secs(30));
+    wait_for_event(eut, &*world.fixture, &*world.controller, |event| {
+        matches!(event, ControllerEvent::SubscriptionEstablished { subscription: id, .. }
+            if *id == subscription)
+    });
+
+    run(eut, world.controller.forget(NODE)).expect("the node is forgotten");
+    run(eut, world.controller.forget(NODE)).expect("forgetting twice is fine");
+    run(eut, world.controller.forget(OTHER_NODE)).expect("forgetting an unknown node is fine");
+    assert_refused(
+        &run(eut, world.controller.unsubscribe(subscription)),
+        "ending a forgotten subscription",
+        |error| matches!(error, Error::UnknownSubscription(id) if *id == subscription),
+    );
+    let (value, _) = read_on_off(eut, &*world.controller, NODE, &*world.light);
+    assert_eq!(value, Value::Bool(false), "the device was not told");
+
+    let events = stop_and_drain(eut, &*world.controller);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, ControllerEvent::SubscriptionLost { .. })),
+        "forgetting reports no loss: {events:?}"
+    );
+}
+
+/// Rule "capacity is reported, not hidden": the running controller reports the engine's
+/// limits, and the subscription after the last one that fits is refused and changes nothing.
+pub fn controller_capacity_matches_capabilities(eut: &dyn ControllerUnderTest) {
+    let world = world(eut);
+    let capabilities = world.fixture.engine().controller_capabilities();
+    assert_eq!(world.controller.capabilities(), capabilities);
+
+    if let Some(max) = capabilities.max_subscriptions {
+        let subscriptions: Vec<SubscriptionId> = (0..max)
+            .map(|_| subscribe_on_off(eut, &world, Duration::from_secs(30)))
+            .collect();
+        let path = on_off_path(&*world.light);
+        assert_refused(
+            &run_passing_time(
+                eut,
+                &*world.fixture,
+                world.controller.subscribe(
+                    NODE,
+                    SubscribeRequest {
+                        attributes: vec![path.into()],
+                        events: Vec::new(),
+                        min_interval: Duration::ZERO,
+                        max_interval: Duration::from_secs(30),
+                        event_min: None,
+                        keep_subscriptions: true,
+                    },
+                ),
+            ),
+            "one subscription more than the engine holds",
+            |error| matches!(error, Error::CapacityExceeded { .. }),
+        );
+        for subscription in subscriptions {
+            run(eut, world.controller.unsubscribe(subscription))
+                .expect("the subscriptions that fit are alive");
+        }
+    }
+    if let Some(max) = capabilities.max_paths_per_request {
+        let path = on_off_path(&*world.light);
+        let too_many = vec![AttributePath::from(path); max + 1];
+        assert_refused(
+            &run(eut, world.controller.read(NODE, too_many)),
+            "one path more than a request holds",
+            |error| matches!(error, Error::CapacityExceeded { .. }),
+        );
+    }
+    stop_and_drain(eut, &*world.controller);
+}
