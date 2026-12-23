@@ -23,6 +23,8 @@ matter-rs-adapter-api = { path = "crates/adapter-api", default-features = false 
 matter-rs-adapter-mqtt = { path = "crates/adapter-mqtt" }
 matter-rs-config = { path = "crates/config" }
 matter-rs-mgmt-api = { path = "crates/mgmt-api" }
+matter-rs-ui = { path = "crates/ui" }
+matter-rs-ui-core = { path = "crates/ui-core" }
 
 # External crates. `thiserror` is used without default features so that the `no_std` crates can
 # derive their error types too; crates on the std tier enable its `std` feature themselves.
@@ -98,6 +100,18 @@ tower = { version = "0.5.3", default-features = false, features = ["util"] }
 # The constant-time comparison of the management API's bearer token. Already in the dependency
 # graph through rs-matter's cryptography.
 subtle = "2.6"
+# The web UI (`matter-rs-ui-core`, `matter-rs-ui-app`; the binary's feature `ui`). The
+# application is compiled to WebAssembly and committed as a built bundle, so none of these
+# crates is part of a build of the service: Leptos renders in the browser (`csr`), `web-sys`
+# and `wasm-bindgen-futures` carry the requests to the management API with `fetch`, and
+# `qrcodegen` computes the modules of the pairing QR code. `wasm-bindgen` is pinned exactly
+# because the `wasm-bindgen` command that writes the bundle's JavaScript must have the same
+# version (`cargo xtask ui` checks it).
+leptos = { version = "0.8.23", default-features = false, features = ["csr"] }
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
+web-sys = "0.3"
+qrcodegen = "1.8"
 # Sends a signal to another process without unsafe code: `matter-rs commissioning` signals the
 # running service (Unix). Already in the dependency graph through async-io.
 rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
@@ -118,6 +132,15 @@ strip = true
 lto = "fat"
 codegen-units = 1
 panic = "unwind"
+
+# The browser application of the web UI (`cargo xtask ui`): as small as `release-small` makes
+# it. The symbols stay in the compiled module because the `wasm-bindgen` command reads the
+# module's sections and removes the names itself; a panic aborts, as it always does in
+# WebAssembly.
+[profile.ui-bundle]
+inherits = "release-small"
+strip = false
+panic = "abort"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

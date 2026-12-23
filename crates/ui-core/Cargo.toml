@@ -1,0 +1,19 @@
+[package]
+name = "matter-rs-ui-core"
+description = "The logic of the matter-rs web UI in plain Rust: the client side of the management API, the state of the configuration editor and the pairing QR code."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+# Everything the browser application decides lives here, so that it is tested natively; the
+# crate names no browser type and depends on no workspace crate.
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+qrcodegen = { workspace = true }
+
+[lints]
+workspace = true

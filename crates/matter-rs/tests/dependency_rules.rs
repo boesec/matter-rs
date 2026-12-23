@@ -8,7 +8,9 @@
 //! (`no_http_stack_without_feature`), and the controller role only with the feature
 //! `role-controller`, which is off by default too (`controller_role_only_with_its_feature`);
 //! the controller contract of the facade comes with that role only
-//! (`controller_contract_only_with_the_controller_role`).
+//! (`controller_contract_only_with_the_controller_role`); the web UI is part of a build only
+//! with the feature `ui`, and then as one crate that embeds the built browser application
+//! (`ui_only_with_its_feature`).
 //!
 //! The checker is pure (packages in, violations out) so that it can be tested with fabricated
 //! violations: a test that only ever sees the real, correct workspace would not prove that it
@@ -34,7 +36,9 @@ const WORKSPACE_PREFIX: &str = "matter-rs";
 /// not exist yet are listed so that the rule is in place when they come. The engine
 /// implementation is reserved for the binary: only the service wires an engine in. The
 /// development tasks (`xtask`) build and run the binaries as processes and depend on no
-/// workspace crate.
+/// workspace crate. The logic of the web UI (`ui-core`) and its browser application (`ui-app`)
+/// are compiled for the browser and depend on nothing of the service; the UI crate and the
+/// binary name the logic for their tests only.
 const RULES: &[(&str, &[&str])] = &[
     ("matter-rs-engine", &[]),
     ("matter-rs-xtask", &[]),
@@ -79,9 +83,12 @@ const RULES: &[(&str, &[&str])] = &[
             "matter-rs-controller",
         ],
     ),
+    ("matter-rs-ui-core", &[]),
+    ("matter-rs-ui-app", &["matter-rs-ui-core"]),
     (
         "matter-rs-ui",
         &[
+            "matter-rs-ui-core",
             "matter-rs-mgmt-api",
             "matter-rs-config",
             "matter-rs-adapter-api",
@@ -95,6 +102,7 @@ const RULES: &[(&str, &[&str])] = &[
         "matter-rs",
         &[
             "matter-rs-ui",
+            "matter-rs-ui-core",
             "matter-rs-mgmt-api",
             "matter-rs-config",
             "matter-rs-adapter-api",
@@ -493,6 +501,93 @@ fn no_http_stack_without_feature() {
             "`mgmt-api` does not resolve {expected}: {packages:?}"
         );
     }
+}
+
+/// The crates of the web UI that must never be linked into the service: the logic and the
+/// browser application are compiled to WebAssembly and embedded as a built bundle, and their
+/// dependencies with them.
+const BROWSER_SIDE: [&str; 8] = [
+    "matter-rs-ui-core",
+    "matter-rs-ui-app",
+    "leptos",
+    "reactive_graph",
+    "tachys",
+    "web-sys",
+    "js-sys",
+    "qrcodegen",
+];
+
+/// The web UI is part of a build only with the feature `ui`, which is off by default. With it
+/// the build gains one crate, the one that embeds the bundle, on top of the management API it
+/// implies; the browser side is never linked.
+#[test]
+fn ui_only_with_its_feature() {
+    const UI: &str = "matter-rs-ui";
+    let binary = workspace_packages()
+        .into_iter()
+        .find(|package| package.name == "matter-rs")
+        .expect("the binary package");
+    let features = binary.manifest["features"].as_table().expect("features");
+    assert!(
+        !features["default"]
+            .as_array()
+            .expect("default features")
+            .iter()
+            .any(|feature| feature.as_str() == Some("ui")),
+        "`ui` must not be a default feature"
+    );
+    assert!(
+        features["ui"]
+            .as_array()
+            .expect("the feature `ui`")
+            .iter()
+            .any(|feature| feature.as_str() == Some("mgmt-api")),
+        "`ui` implies `mgmt-api`"
+    );
+
+    let minimal = &["--no-default-features", "--features", "role-bridge"][..];
+    let with_api = resolved_packages(&["--features", "mgmt-api"]);
+    for (profile, packages) in [
+        ("minimal bridge", resolved_packages(minimal)),
+        ("default", resolved_packages(&[])),
+        ("mgmt-api", with_api.clone()),
+    ] {
+        assert!(
+            packages.contains("matter-rs-config"),
+            "{profile}: is the reader broken? {packages:?}"
+        );
+        let found: Vec<&str> = [UI]
+            .into_iter()
+            .chain(BROWSER_SIDE)
+            .filter(|name| packages.contains(*name))
+            .collect();
+        assert!(
+            found.is_empty(),
+            "the {profile} build resolves crates of the web UI: {found:?}"
+        );
+    }
+
+    let with_ui = resolved_packages(&["--features", "ui"]);
+    let gained: Vec<&String> = with_ui.difference(&with_api).collect();
+    assert_eq!(
+        gained,
+        [UI],
+        "`ui` adds the crate that embeds the bundle to a build with the management API, and \
+         nothing else"
+    );
+    let found: Vec<&str> = BROWSER_SIDE
+        .into_iter()
+        .filter(|name| with_ui.contains(*name))
+        .collect();
+    assert!(
+        found.is_empty(),
+        "the `ui` build links the browser side of the UI: {found:?}"
+    );
+    // The feature alone is enough: it brings the management API with it.
+    assert!(
+        with_ui.contains("matter-rs-mgmt-api") && with_ui.contains("axum"),
+        "`ui` does not bring the management API"
+    );
 }
 
 /// The controller role is part of a build only with the feature `role-controller`, which is

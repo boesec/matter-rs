@@ -1879,4 +1879,215 @@ mod management {
         assert!(output.contains("configured but not enabled"), "{output}");
         assert!(!output.contains("management API listening"), "{output}");
     }
+
+    /// The web UI (Cargo feature `ui`): the service serves the browser application under `/`
+    /// on the management API's address, and the UI's own client logic drives the
+    /// configuration editor against the running service.
+    #[cfg(feature = "ui")]
+    mod ui {
+        use std::io::{Read as _, Write as _};
+        use std::net::{SocketAddr, TcpStream};
+        use std::time::Duration;
+
+        use matter_rs_ui_core::api::{
+            Document, File, PairingCode, Request, Response, Status, Token, parse,
+        };
+        use matter_rs_ui_core::editor::{Editor, Level};
+
+        use super::super::{READY, START_TIMEOUT, Service, fs, scratch};
+        use super::{TOKEN, config_with, http, listen_address, running_status};
+
+        /// One `GET` as a browser on the machine sends it: the status code, the header lines
+        /// in lower case, and the body as bytes.
+        fn fetch(address: SocketAddr, path: &str) -> (u16, String, Vec<u8>) {
+            let mut stream = TcpStream::connect(address).expect("connect to the service");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .expect("set the read timeout");
+            stream
+                .write_all(
+                    format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                )
+                .expect("send the request");
+            let mut answer = Vec::new();
+            stream.read_to_end(&mut answer).expect("read the answer");
+            let split = answer
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .expect("an HTTP answer");
+            let head = String::from_utf8_lossy(&answer[..split]).to_lowercase();
+            let status = head
+                .split_whitespace()
+                .nth(1)
+                .and_then(|code| code.parse().ok())
+                .unwrap_or_else(|| panic!("no status code in {head:?}"));
+            (status, head, answer[split + 4..].to_vec())
+        }
+
+        /// What `fetch` does in the browser: carries a request of the UI to the service.
+        fn send(address: SocketAddr, request: &Request) -> Response {
+            let headers = request.headers();
+            let headers: Vec<(&str, &str)> = headers
+                .iter()
+                .map(|(name, value)| (*name, value.as_str()))
+                .collect();
+            let (status, body) = http(
+                address,
+                request.method.name(),
+                &request.path,
+                &headers,
+                request.body.as_deref().unwrap_or(""),
+            );
+            Response { status, body }
+        }
+
+        #[test]
+        fn the_service_serves_the_ui_and_the_api_next_to_it() {
+            let directory = scratch("ui-open");
+            let config = config_with(
+                &directory,
+                "\n[management]\nenabled = true\nlisten = \"127.0.0.1:0\"\n",
+            );
+            let service = Service::start(&config);
+            let address = listen_address(&service);
+            service.wait_for(
+                &format!("web UI served by the management API at http://{address}/"),
+                START_TIMEOUT,
+            );
+            service.wait_for(READY, START_TIMEOUT);
+
+            let (status, head, page) = fetch(address, "/");
+            assert_eq!(status, 200, "{head}");
+            assert!(
+                head.contains("content-type: text/html; charset=utf-8"),
+                "{head}"
+            );
+            assert!(
+                head.contains("content-security-policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval';"),
+                "{head}"
+            );
+            assert!(head.contains("x-content-type-options: nosniff"), "{head}");
+            let page = String::from_utf8(page).expect("the page is text");
+            assert!(
+                page.contains("<script type=\"module\" src=\"boot.js\"></script>"),
+                "{page}"
+            );
+
+            for (path, content_type, starts_with) in [
+                (
+                    "/boot.js",
+                    "text/javascript; charset=utf-8",
+                    &b"// Starts"[..],
+                ),
+                ("/app.js", "text/javascript; charset=utf-8", b""),
+                ("/app_bg.wasm", "application/wasm", b"\0asm"),
+                ("/style.css", "text/css; charset=utf-8", b"/*"),
+                ("/favicon.svg", "image/svg+xml", b"<svg"),
+            ] {
+                let (status, head, body) = fetch(address, path);
+                assert_eq!(status, 200, "{path}: {head}");
+                assert!(
+                    head.contains(&format!("content-type: {content_type}")),
+                    "{path}: {head}"
+                );
+                assert!(head.contains("content-security-policy: "), "{path}: {head}");
+                assert!(body.starts_with(starts_with), "{path}");
+                assert!(body.len() > 100, "{path}: {} bytes", body.len());
+            }
+
+            // The API is where it was, and what is not a file of the UI is not found.
+            running_status(address, None);
+            let (status, _, body) = fetch(address, "/nowhere");
+            assert_eq!(status, 404, "{}", String::from_utf8_lossy(&body));
+            drop(service.kill());
+        }
+
+        #[test]
+        fn the_ui_edits_the_configuration_of_the_running_service() {
+            let directory = scratch("ui-editor");
+            let config = config_with(
+                &directory,
+                &format!(
+                    "\n[management]\nenabled = true\nlisten = \"127.0.0.1:0\"\ntoken = \"{TOKEN}\"\n"
+                ),
+            );
+            let service = Service::start(&config);
+            let address = listen_address(&service);
+            service.wait_for(READY, START_TIMEOUT);
+            running_status(address, Some(TOKEN));
+
+            // The page loads without the token; everything it asks for needs it.
+            let (status, _, _) = fetch(address, "/");
+            assert_eq!(status, 200);
+            let refused = parse::<Status>(&send(address, &Request::status())).unwrap_err();
+            assert!(refused.is_unauthorized(), "{refused:?}");
+            let token = Token::new(TOKEN);
+            let call = |request: Request| send(address, &request.with_token(token.as_ref()));
+
+            let code: PairingCode = parse(&call(Request::pairing_code())).expect("the codes");
+            assert!(code.qr_payload.starts_with("MT:"));
+
+            // Open the configuration in the editor, break it, validate: the loader's
+            // diagnostic with its position.
+            let document: Document = parse(&call(Request::read(File::Config))).expect("the file");
+            assert!(!document.toml.contains(TOKEN), "{}", document.toml);
+            let mut editor = Editor::open(File::Config, document);
+            let original = editor.text.clone();
+            editor.text = original.replace("discriminator = 2049", "discriminator = 5000");
+            editor.validated(parse(&call(editor.validate_request())));
+            assert_eq!(
+                editor.notice.as_ref().map(|notice| notice.level),
+                Some(Level::Bad)
+            );
+            assert_eq!(editor.diagnostics.len(), 1, "{:?}", editor.diagnostics);
+            assert!(editor.diagnostics[0].line > 1 && editor.diagnostics[0].column > 1);
+
+            // A valid change, but the file changed on the machine meanwhile: refused, shown,
+            // nothing written.
+            editor.text = original.replace("discriminator = 2049", "discriminator = 2050");
+            let on_disk = fs::read_to_string(&config).expect("read the configuration");
+            let by_hand = format!("# edited by hand\n{on_disk}");
+            fs::write(&config, &by_hand).expect("change the file by hand");
+            let request = editor.write_request();
+            let sent = request.body.clone().unwrap_or_default();
+            editor.written(&sent, parse(&call(request)));
+            assert!(editor.has_conflict(), "{:?}", editor.notice);
+            assert_eq!(fs::read_to_string(&config).expect("read"), by_hand);
+
+            // Load the current version, change it, save: written with its secrets and comments.
+            let document: Document = parse(&call(Request::read(File::Config))).expect("the file");
+            let mut editor = Editor::open(File::Config, document);
+            assert!(editor.text.starts_with("# edited by hand"));
+            editor.text = editor
+                .text
+                .replace("discriminator = 2049", "discriminator = 2050");
+            let request = editor.write_request();
+            let sent = request.body.clone().unwrap_or_default();
+            editor.written(&sent, parse(&call(request)));
+            assert_eq!(
+                editor.notice.as_ref().map(|notice| notice.level),
+                Some(Level::Good),
+                "{:?} {:?}",
+                editor.notice,
+                editor.diagnostics
+            );
+            assert_eq!(
+                fs::read_to_string(&config).expect("read"),
+                by_hand.replace("discriminator = 2049", "discriminator = 2050")
+            );
+
+            // Reload: the service reads the file again and reports; the identity of the node
+            // waits for a restart, which the editor says.
+            editor.reloaded(parse(&call(Request::reload())));
+            let notice = editor.notice.clone().expect("a notice");
+            assert_ne!(notice.level, Level::Bad, "{notice:?}");
+            assert!(notice.text.contains("node.discriminator"), "{notice:?}");
+            let status: Status = parse(&call(Request::status())).expect("the status");
+            assert_eq!(status.reload.expect("the last reload").trigger, "api");
+
+            let log = service.kill().join("\n");
+            assert!(!log.contains(TOKEN), "the log contains the token");
+        }
+    }
 }

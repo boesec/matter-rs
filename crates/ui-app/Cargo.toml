@@ -1,0 +1,38 @@
+[package]
+name = "matter-rs-ui-app"
+description = "The matter-rs web UI as a browser application: Leptos components over the logic of matter-rs-ui-core, compiled to WebAssembly by `cargo xtask ui`."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+# The application is built for `wasm32-unknown-unknown` by `cargo xtask ui`, which writes the
+# bundle the `matter-rs-ui` crate embeds. It also compiles for the host, so that the quality
+# gate lints it without the WebAssembly target; a host build only says what it is for.
+[[bin]]
+name = "matter-rs-ui-app"
+path = "src/main.rs"
+
+[dependencies]
+matter-rs-ui-core = { workspace = true }
+leptos = { workspace = true }
+serde = { workspace = true }
+wasm-bindgen = { workspace = true }
+wasm-bindgen-futures = { workspace = true }
+web-sys = { workspace = true, features = [
+    "Headers",
+    "HtmlElement",
+    "HtmlTextAreaElement",
+    "Location",
+    "Request",
+    "RequestCache",
+    "RequestInit",
+    "Response",
+    "Storage",
+    "Window",
+] }
+
+[lints]
+workspace = true

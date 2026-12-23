@@ -27,6 +27,16 @@
 //!
 //! Exit codes: 0 when every measurement is within its budget (or after `--bless`), 1 when a
 //! budget is exceeded or the measurement failed, 2 on wrong usage.
+//!
+//! # `cargo xtask ui`
+//!
+//! Rebuilds the generated files of the web UI's bundle in `crates/ui/assets/` from the sources
+//! of the browser application: it needs the `wasm32-unknown-unknown` target and the
+//! `wasm-bindgen` command in the version of the `wasm-bindgen` crate in `Cargo.lock`. With
+//! `--check` it compares what the sources build with the committed files and changes nothing.
+//!
+//! Exit codes: 0 when the bundle was written (or, with `--check`, is current), 1 when the
+//! build failed or the committed bundle differs, 2 on wrong usage.
 
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
@@ -36,6 +46,7 @@ mod console;
 mod measure;
 mod report;
 mod scale;
+mod ui;
 
 use std::ffi::OsStr;
 use std::fs;
@@ -62,6 +73,17 @@ enum Task {
     /// Build the profiles of footprint.toml, measure them on Linux and compare the numbers with
     /// the budgets; exit code 1 when a budget is exceeded.
     Footprint(FootprintArgs),
+    /// Rebuild the generated files of the web UI's bundle (crates/ui/assets) from the sources
+    /// of the browser application; needs the wasm32 target and the wasm-bindgen command.
+    Ui(UiArgs),
+}
+
+#[derive(Debug, Args)]
+struct UiArgs {
+    /// Compare what the sources build with the committed bundle instead of writing it; exit
+    /// code 1 when they differ.
+    #[arg(long)]
+    check: bool,
 }
 
 #[derive(Debug, Args)]
@@ -91,19 +113,26 @@ struct FootprintArgs {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let outcome = match cli.task {
-        Task::Footprint(args) => footprint(&args),
-    };
-    match outcome {
-        Ok(Outcome::Passed) => ExitCode::SUCCESS,
-        Ok(Outcome::Exceeded) => {
-            eprintln!("footprint: a budget is exceeded");
-            ExitCode::FAILURE
-        }
-        Err(message) => {
-            eprintln!("footprint: {message}");
-            ExitCode::FAILURE
-        }
+    match cli.task {
+        Task::Footprint(args) => match footprint(&args) {
+            Ok(Outcome::Passed) => ExitCode::SUCCESS,
+            Ok(Outcome::Exceeded) => {
+                eprintln!("footprint: a budget is exceeded");
+                ExitCode::FAILURE
+            }
+            Err(message) => {
+                eprintln!("footprint: {message}");
+                ExitCode::FAILURE
+            }
+        },
+        Task::Ui(args) => match ui::run(&workspace_root(), args.check) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::FAILURE,
+            Err(message) => {
+                eprintln!("ui: {message}");
+                ExitCode::FAILURE
+            }
+        },
     }
 }
 

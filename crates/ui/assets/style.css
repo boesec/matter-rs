@@ -1,0 +1,336 @@
+/* The style sheet of the matter-rs web UI. The page's content security policy allows no
+   inline styles, so everything is styled from here. */
+
+:root {
+  color-scheme: light dark;
+  --bg: #ffffff;
+  --panel: #f4f6f8;
+  --text: #1c2128;
+  --muted: #5c6670;
+  --line: #d0d7de;
+  --accent: #1f6feb;
+  --good: #1a7f37;
+  --warning: #9a6700;
+  --bad: #cf222e;
+  --good-bg: #dafbe1;
+  --warning-bg: #fff8c5;
+  --bad-bg: #ffebe9;
+  --neutral-bg: #eaeef2;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0d1117;
+    --panel: #161b22;
+    --text: #e6edf3;
+    --muted: #9198a1;
+    --line: #30363d;
+    --accent: #58a6ff;
+    --good: #3fb950;
+    --warning: #d29922;
+    --bad: #f85149;
+    --good-bg: #12261e;
+    --warning-bg: #2a2111;
+    --bad-bg: #2d1416;
+    --neutral-bg: #21262d;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1.5rem;
+  padding: 0.6rem 1.2rem;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+
+header h1 {
+  margin: 0;
+  font-size: 1.15rem;
+}
+
+nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  flex: 1;
+}
+
+nav a {
+  padding: 0.3rem 0.7rem;
+  border-radius: 6px;
+  color: var(--text);
+  text-decoration: none;
+}
+
+nav a:hover {
+  background: var(--neutral-bg);
+}
+
+nav a.current {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+header .notice {
+  flex-basis: 100%;
+  margin: 0;
+}
+
+form.token {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+form.token label {
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+main {
+  max-width: 68rem;
+  margin: 0 auto;
+  padding: 0.5rem 1.2rem 3rem;
+}
+
+h2 {
+  margin: 1.2rem 0 0.6rem;
+  font-size: 1.3rem;
+}
+
+h3 {
+  margin: 0 0 0.5rem;
+  font-size: 1.05rem;
+}
+
+h4 {
+  margin: 0.8rem 0 0.4rem;
+  font-size: 0.95rem;
+}
+
+section {
+  margin: 1rem 0;
+  padding: 0.9rem 1rem;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+dl {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.3rem 1.2rem;
+  margin: 0;
+}
+
+dt {
+  color: var(--muted);
+}
+
+dd {
+  margin: 0;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+th,
+td {
+  padding: 0.35rem 0.6rem;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+}
+
+th {
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.badge {
+  display: inline-block;
+  padding: 0 0.55rem;
+  border-radius: 999px;
+  background: var(--neutral-bg);
+  font-size: 0.9rem;
+}
+
+.badge.good {
+  background: var(--good-bg);
+  color: var(--good);
+}
+
+.badge.warning {
+  background: var(--warning-bg);
+  color: var(--warning);
+}
+
+.badge.bad {
+  background: var(--bad-bg);
+  color: var(--bad);
+}
+
+.notice {
+  margin: 0.7rem 0;
+  padding: 0.5rem 0.8rem;
+  border-left: 4px solid var(--line);
+  border-radius: 4px;
+  background: var(--neutral-bg);
+}
+
+.notice.good {
+  border-color: var(--good);
+  background: var(--good-bg);
+}
+
+.notice.warning {
+  border-color: var(--warning);
+  background: var(--warning-bg);
+}
+
+.notice.bad {
+  border-color: var(--bad);
+  background: var(--bad-bg);
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  padding: 0.3rem 0.8rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  cursor: pointer;
+}
+
+button:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+button.attention {
+  border-color: var(--bad);
+  color: var(--bad);
+}
+
+button.link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  text-decoration: underline;
+}
+
+input,
+select {
+  padding: 0.25rem 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+}
+
+textarea.editor {
+  display: block;
+  width: 100%;
+  min-height: 28rem;
+  padding: 0.6rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  font: 13px/1.45 ui-monospace, "Cascadia Mono", Consolas, monospace;
+  tab-size: 4;
+  white-space: pre;
+  overflow: auto;
+  resize: vertical;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin: 0.7rem 0;
+}
+
+ul.diagnostics {
+  margin: 0.5rem 0;
+  padding: 0;
+  list-style: none;
+}
+
+ul.diagnostics li {
+  padding: 0.2rem 0.6rem;
+  border-left: 4px solid var(--line);
+  margin: 0.2rem 0;
+}
+
+ul.diagnostics li.bad {
+  border-color: var(--bad);
+}
+
+ul.diagnostics li.warning {
+  border-color: var(--warning);
+}
+
+.severity {
+  font-weight: 600;
+}
+
+.pairing-code {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 1.5rem;
+  margin: 0.8rem 0;
+}
+
+svg.qr {
+  width: 15rem;
+  height: 15rem;
+  border-radius: 6px;
+  shape-rendering: crispEdges;
+}
+
+.qr-light {
+  fill: #ffffff;
+}
+
+.qr-dark {
+  fill: #000000;
+}
+
+.code {
+  font: 1.1rem ui-monospace, "Cascadia Mono", Consolas, monospace;
+  letter-spacing: 0.05em;
+  user-select: all;
+}

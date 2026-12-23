@@ -1,0 +1,796 @@
+//! The client side of the management API.
+//!
+//! A request is plain data ([`Request`]) that the browser application carries to the server
+//! with `fetch`, and an answer is plain data too ([`Response`]); the functions of this module
+//! build the one and read the other. Nothing here does I/O, so the same code talks to the real
+//! router in the native tests.
+//!
+//! Answers are read tolerantly: a member this version does not know is ignored, and one that
+//! is missing reads as absent rather than failing the whole answer.
+
+use core::fmt;
+
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+
+/// The path prefix of every route of the management API.
+pub const API_PREFIX: &str = "/api/v1";
+
+/// The management token. Its `Debug` output does not show it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Token(String);
+
+impl Token {
+    /// A token from what the user typed: surrounding white space is dropped. An empty input
+    /// is no token, and neither is one with characters outside printable ASCII: the service
+    /// accepts no such token, and a header cannot carry it.
+    #[must_use]
+    pub fn new(text: &str) -> Option<Self> {
+        let text = text.trim();
+        let sendable = text.chars().all(|c| c == ' ' || c.is_ascii_graphic());
+        (!text.is_empty() && sendable).then(|| Self(text.to_owned()))
+    }
+
+    /// The token itself, for the `Authorization` header and the session storage.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Token(<redacted>)")
+    }
+}
+
+/// The HTTP method of a [`Request`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    /// `GET`.
+    Get,
+    /// `POST`.
+    Post,
+    /// `PUT`.
+    Put,
+}
+
+impl Method {
+    /// The method as HTTP spells it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+        }
+    }
+}
+
+/// A request to the management API. Its `Debug` output does not show the token.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Request {
+    /// The method.
+    pub method: Method,
+    /// The path on the server, with the API prefix.
+    pub path: String,
+    /// The entity tag for the `If-Match` header, for a request that replaces a file.
+    pub if_match: Option<String>,
+    /// The body: TOML text. `None` for a request without one.
+    pub body: Option<String>,
+    /// The token for the `Authorization` header.
+    pub token: Option<Token>,
+}
+
+impl fmt::Debug for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Request")
+            .field("method", &self.method)
+            .field("path", &self.path)
+            .field("if_match", &self.if_match)
+            .field("body", &self.body.as_ref().map(String::len))
+            .field("token", &self.token.is_some())
+            .finish()
+    }
+}
+
+impl Request {
+    fn new(method: Method, path: &str) -> Self {
+        Self {
+            method,
+            path: format!("{API_PREFIX}{path}"),
+            if_match: None,
+            body: None,
+            token: None,
+        }
+    }
+
+    /// The same request presenting `token`, if there is one.
+    #[must_use]
+    pub fn with_token(mut self, token: Option<&Token>) -> Self {
+        self.token = token.cloned();
+        self
+    }
+
+    /// The headers of the request, in the order they are sent.
+    #[must_use]
+    pub fn headers(&self) -> Vec<(&'static str, String)> {
+        let mut headers = Vec::new();
+        if let Some(token) = &self.token {
+            headers.push(("Authorization", format!("Bearer {}", token.expose())));
+        }
+        if let Some(etag) = &self.if_match {
+            headers.push(("If-Match", etag.clone()));
+        }
+        if self.body.is_some() {
+            headers.push(("Content-Type", String::from("application/toml")));
+        }
+        headers
+    }
+
+    /// `GET /status`.
+    #[must_use]
+    pub fn status() -> Self {
+        Self::new(Method::Get, "/status")
+    }
+
+    /// `GET /devices`.
+    #[must_use]
+    pub fn devices() -> Self {
+        Self::new(Method::Get, "/devices")
+    }
+
+    /// `GET /pairing`.
+    #[must_use]
+    pub fn pairing() -> Self {
+        Self::new(Method::Get, "/pairing")
+    }
+
+    /// `GET /pairing/code`.
+    #[must_use]
+    pub fn pairing_code() -> Self {
+        Self::new(Method::Get, "/pairing/code")
+    }
+
+    /// `POST /config/reload`.
+    #[must_use]
+    pub fn reload() -> Self {
+        Self::new(Method::Post, "/config/reload")
+    }
+
+    /// Reads `file`.
+    #[must_use]
+    pub fn read(file: File) -> Self {
+        Self::new(Method::Get, file.path())
+    }
+
+    /// Checks `text` as the content of `file`; nothing is written.
+    #[must_use]
+    pub fn validate(file: File, text: &str) -> Self {
+        let mut request = Self::new(Method::Post, &format!("{}/validate", file.path()));
+        request.body = Some(text.to_owned());
+        request
+    }
+
+    /// Replaces `file` by `text`, if the file still is the version `etag` names.
+    #[must_use]
+    pub fn write(file: File, text: &str, etag: &str) -> Self {
+        let mut request = Self::new(Method::Put, file.path());
+        request.body = Some(text.to_owned());
+        request.if_match = Some(etag.to_owned());
+        request
+    }
+}
+
+/// A file the management API reads, checks and writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum File {
+    /// The configuration file.
+    Config,
+}
+
+impl File {
+    /// The path of the file's routes, below the API prefix.
+    #[must_use]
+    pub const fn path(self) -> &'static str {
+        match self {
+            Self::Config => "/config",
+        }
+    }
+
+    /// What the UI calls the file.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Config => "configuration file",
+        }
+    }
+}
+
+/// An answer of the management API, as the browser hands it over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Response {
+    /// The status code.
+    pub status: u16,
+    /// The body as text.
+    pub body: String,
+}
+
+/// Why a request did not give what was asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    /// The status code; `0` when there was no answer at all.
+    pub status: u16,
+    /// The stable error code of the API (`unauthorized`, `config_changed`, ...), or one of
+    /// this module: `unreachable` when there was no answer, `unexpected` when the answer is
+    /// not the API's.
+    pub code: String,
+    /// The message for people.
+    pub message: String,
+    /// The diagnostics of a configuration that was refused.
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl Failure {
+    /// A request that got no answer: the service is down or the network is.
+    #[must_use]
+    pub fn unreachable(detail: &str) -> Self {
+        Self {
+            status: 0,
+            code: String::from("unreachable"),
+            message: format!("the service did not answer: {detail}"),
+            diagnostics: Vec::new(),
+        }
+    }
+
+    fn unexpected(status: u16) -> Self {
+        Self {
+            status,
+            code: String::from("unexpected"),
+            message: format!(
+                "the answer (status {status}) is not one of the management API; is something \
+                 else listening on this address?"
+            ),
+            diagnostics: Vec::new(),
+        }
+    }
+
+    /// The token is missing or wrong: the user has to enter it.
+    #[must_use]
+    pub fn is_unauthorized(&self) -> bool {
+        self.status == 401
+    }
+
+    /// The service has no token configured, and what was asked for is served with one only.
+    #[must_use]
+    pub fn is_token_not_configured(&self) -> bool {
+        self.status == 403 && self.code == "token_required"
+    }
+
+    /// The file changed on the server since it was read.
+    #[must_use]
+    pub fn is_conflict(&self) -> bool {
+        self.status == 412
+    }
+
+    /// The configuration is not valid; [`diagnostics`](Self::diagnostics) say why.
+    #[must_use]
+    pub fn is_invalid(&self) -> bool {
+        self.status == 422
+    }
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// The body of an error answer.
+#[derive(Deserialize)]
+struct Problem {
+    error: String,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    diagnostics: Vec<Diagnostic>,
+}
+
+/// Reads an answer: the value of a successful one, the [`Failure`] of any other.
+///
+/// # Errors
+///
+/// The failure the API reported, or `unexpected` for an answer that is not the API's.
+pub fn parse<T: DeserializeOwned>(response: &Response) -> Result<T, Failure> {
+    if (200..300).contains(&response.status) {
+        return serde_json::from_str(&response.body)
+            .map_err(|_| Failure::unexpected(response.status));
+    }
+    match serde_json::from_str::<Problem>(&response.body) {
+        Ok(problem) => Err(Failure {
+            status: response.status,
+            code: problem.error,
+            message: problem.message,
+            diagnostics: problem.diagnostics,
+        }),
+        Err(_) => Err(Failure::unexpected(response.status)),
+    }
+}
+
+/// `GET /status`: the service, the node and the adapters.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Status {
+    /// The version of the service.
+    #[serde(default)]
+    pub version: String,
+    /// The node.
+    #[serde(default)]
+    pub node: Node,
+    /// The adapter instances.
+    #[serde(default)]
+    pub adapters: Vec<Adapter>,
+    /// The last reload of the configuration since the service started.
+    #[serde(default)]
+    pub reload: Option<ReloadReport>,
+}
+
+/// The state of the Matter node. Everything but `running` is unknown while it does not run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+pub struct Node {
+    /// Whether the node runs.
+    #[serde(default)]
+    pub running: bool,
+    /// Whether a controller commissioned it.
+    #[serde(default)]
+    pub commissioned: Option<bool>,
+    /// Whether its commissioning window is open.
+    #[serde(default)]
+    pub window_open: Option<bool>,
+    /// How many fabrics it is part of.
+    #[serde(default)]
+    pub fabric_count: Option<u32>,
+}
+
+/// One adapter instance.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Adapter {
+    /// The instance: the name of its `[adapters.<id>]` table.
+    #[serde(default)]
+    pub id: String,
+    /// The adapter kind.
+    #[serde(default)]
+    pub kind: String,
+    /// Its health.
+    #[serde(default)]
+    pub health: Health,
+}
+
+/// The health of an adapter.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct Health {
+    /// `starting`, `healthy`, `degraded`, `failed`, `restarting`, `stopped` or a state a later
+    /// service adds.
+    #[serde(default)]
+    pub state: String,
+    /// What is wrong, for a degraded or failed adapter.
+    #[serde(default)]
+    pub detail: Option<String>,
+    /// The number of the restart attempt, for a restarting adapter.
+    #[serde(default)]
+    pub attempt: Option<u32>,
+    /// The seconds until that attempt.
+    #[serde(default)]
+    pub next_in_seconds: Option<f64>,
+}
+
+/// What a reload of the configuration did.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct ReloadReport {
+    /// When it ended, in seconds since the Unix epoch.
+    #[serde(default)]
+    pub time: u64,
+    /// What asked for it: `signal` or `api`.
+    #[serde(default)]
+    pub trigger: String,
+    /// `applied`, `partial`, `invalid`, `refused` or `failed`.
+    #[serde(default)]
+    pub result: String,
+    /// The outcome in one sentence.
+    #[serde(default)]
+    pub message: String,
+    /// The keys that wait for a restart.
+    #[serde(default)]
+    pub restart_required: Vec<String>,
+    /// The adapters the reload touched.
+    #[serde(default)]
+    pub adapters: AdapterChanges,
+    /// The devices the reload touched.
+    #[serde(default)]
+    pub devices: DeviceChanges,
+    /// What could not be applied.
+    #[serde(default)]
+    pub failed: Vec<ReloadFailure>,
+    /// What the loader said about the file.
+    #[serde(default)]
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// The adapter instances a reload touched.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct AdapterChanges {
+    /// Started.
+    #[serde(default)]
+    pub added: Vec<String>,
+    /// Stopped.
+    #[serde(default)]
+    pub removed: Vec<String>,
+    /// Restarted.
+    #[serde(default)]
+    pub restarted: Vec<String>,
+}
+
+/// The devices a reload touched.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct DeviceChanges {
+    /// Added.
+    #[serde(default)]
+    pub added: Vec<String>,
+    /// Removed.
+    #[serde(default)]
+    pub removed: Vec<String>,
+    /// Replaced: their definition changed.
+    #[serde(default)]
+    pub replaced: Vec<String>,
+}
+
+/// One adapter or device a reload could not apply.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct ReloadFailure {
+    /// What failed.
+    #[serde(default)]
+    pub subject: String,
+    /// Why.
+    #[serde(default)]
+    pub message: String,
+}
+
+/// `GET /devices`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct Devices {
+    /// The bridged devices of the configuration the service runs with.
+    #[serde(default)]
+    pub devices: Vec<Device>,
+}
+
+/// A bridged device.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct Device {
+    /// The id of its `[devices.<id>]` table.
+    #[serde(default)]
+    pub key: String,
+    /// The label controllers show.
+    #[serde(default)]
+    pub name: String,
+    /// Its parts; one for a single device.
+    #[serde(default)]
+    pub parts: Vec<DevicePart>,
+    /// The adapter instance that feeds it.
+    #[serde(default)]
+    pub adapter: String,
+    /// Whether it is reachable; unknown until its adapter has added it to the node.
+    #[serde(default)]
+    pub reachable: Option<bool>,
+}
+
+/// One part of a device.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct DevicePart {
+    /// The device kind.
+    #[serde(default)]
+    pub kind: String,
+    /// The label of the part.
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+/// `GET /pairing`: what identifies the node to a commissioner.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+pub struct Pairing {
+    /// The discriminator.
+    #[serde(default)]
+    pub discriminator: u16,
+    /// The vendor id.
+    #[serde(default)]
+    pub vendor_id: u16,
+    /// The product id.
+    #[serde(default)]
+    pub product_id: u16,
+    /// Whether a controller commissioned the node; unknown while it does not run.
+    #[serde(default)]
+    pub commissioned: Option<bool>,
+    /// Whether the commissioning window is open; unknown while the node does not run.
+    #[serde(default)]
+    pub window_open: Option<bool>,
+}
+
+/// `GET /pairing/code`: the codes a commissioner pairs with. Both encode the setup passcode;
+/// the `Debug` output shows neither.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+pub struct PairingCode {
+    /// The payload of the QR code (`MT:...`).
+    pub qr_payload: String,
+    /// The manual pairing code.
+    pub manual_code: String,
+}
+
+impl fmt::Debug for PairingCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PairingCode(<redacted>)")
+    }
+}
+
+/// A file as the API shows it: its text without the secrets, and the entity tag of the version.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct Document {
+    /// The path of the file on the server.
+    #[serde(default)]
+    pub path: String,
+    /// The entity tag of this version, for `If-Match` when it is written back.
+    pub etag: String,
+    /// What stands in place of a secret.
+    #[serde(default)]
+    pub redacted: String,
+    /// The text of the file.
+    pub toml: String,
+}
+
+/// The answer to a validation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct Validation {
+    /// Whether the service would start with the text.
+    pub valid: bool,
+    /// What the loader said: errors, and the warnings of a valid text.
+    #[serde(default)]
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// The answer to a write.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct Written {
+    /// The entity tag of the file as it is now.
+    pub etag: String,
+    /// The path of the file on the server.
+    #[serde(default)]
+    pub path: String,
+    /// Where the previous version was kept.
+    #[serde(default)]
+    pub backup: String,
+    /// The warnings of the loader about the written text.
+    #[serde(default)]
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// One error or warning of the loader about a configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct Diagnostic {
+    /// `error` or `warning`.
+    #[serde(default)]
+    pub severity: String,
+    /// The file it is about, when the service names it.
+    #[serde(default)]
+    pub file: Option<String>,
+    /// The line, counted from 1.
+    #[serde(default)]
+    pub line: usize,
+    /// The column in characters, counted from 1.
+    #[serde(default)]
+    pub column: usize,
+    /// What the problem is.
+    #[serde(default)]
+    pub message: String,
+}
+
+impl Diagnostic {
+    /// Whether this is an error (anything that is not a warning counts as one).
+    #[must_use]
+    pub fn is_error(&self) -> bool {
+        self.severity != "warning"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Diagnostic, Document, Failure, File, Method, PairingCode, Request, Response, Status, Token,
+        parse,
+    };
+
+    const TOKEN: &str = "t0ken-SECRET-0123456789";
+
+    fn response(status: u16, body: &str) -> Response {
+        Response {
+            status,
+            body: body.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_token_is_trimmed_and_never_empty() {
+        assert_eq!(Token::new("  abc \n").unwrap().expose(), "abc");
+        assert_eq!(Token::new("   "), None);
+        assert_eq!(Token::new(""), None);
+        assert_eq!(Token::new("tök"), None);
+        assert_eq!(Token::new("a\nb"), None);
+    }
+
+    #[test]
+    fn debug_output_never_shows_the_token_or_the_codes() {
+        let token = Token::new(TOKEN).unwrap();
+        let request = Request::write(File::Config, "[node]", "\"tag\"").with_token(Some(&token));
+        let code = PairingCode {
+            qr_payload: String::from("MT:Y.K9042C00KA0648G00"),
+            manual_code: String::from("34970112332"),
+        };
+        let shown = format!("{token:?} {request:?} {code:?}");
+        for secret in [TOKEN, "MT:Y.K9042C00KA0648G00", "34970112332"] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
+        // The request still says that it carries one.
+        assert!(shown.contains("token: true"), "{shown}");
+    }
+
+    #[test]
+    fn requests_name_method_path_and_headers() {
+        let token = Token::new(TOKEN).unwrap();
+        let status = Request::status();
+        assert_eq!(
+            (status.method, status.path.as_str()),
+            (Method::Get, "/api/v1/status")
+        );
+        assert_eq!(status.headers(), []);
+        assert_eq!(Request::devices().path, "/api/v1/devices");
+        assert_eq!(Request::pairing().path, "/api/v1/pairing");
+        assert_eq!(Request::pairing_code().path, "/api/v1/pairing/code");
+        assert_eq!(Request::read(File::Config).path, "/api/v1/config");
+
+        let reload = Request::reload().with_token(Some(&token));
+        assert_eq!(
+            (reload.method.name(), reload.path.as_str()),
+            ("POST", "/api/v1/config/reload")
+        );
+        assert_eq!(
+            reload.headers(),
+            [("Authorization", format!("Bearer {TOKEN}"))]
+        );
+
+        let validate = Request::validate(File::Config, "a = 1");
+        assert_eq!(
+            (validate.method, validate.path.as_str()),
+            (Method::Post, "/api/v1/config/validate")
+        );
+        assert_eq!(validate.body.as_deref(), Some("a = 1"));
+
+        let write = Request::write(File::Config, "a = 1", "\"tag\"").with_token(Some(&token));
+        assert_eq!(
+            (write.method, write.path.as_str()),
+            (Method::Put, "/api/v1/config")
+        );
+        assert_eq!(
+            write.headers(),
+            [
+                ("Authorization", format!("Bearer {TOKEN}")),
+                ("If-Match", String::from("\"tag\"")),
+                ("Content-Type", String::from("application/toml")),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_status_is_read_tolerantly() {
+        let status: Status = parse(&response(
+            200,
+            r#"{ "version": "1.2.3", "later": [1, 2],
+                 "node": { "running": true, "commissioned": false, "window_open": true,
+                           "fabric_count": 0 },
+                 "adapters": [ { "id": "home", "kind": "mqtt",
+                                 "health": { "state": "restarting", "attempt": 2,
+                                             "next_in_seconds": 1.5 } },
+                               { "id": "odd" } ],
+                 "reload": null }"#,
+        ))
+        .unwrap();
+        assert_eq!(status.version, "1.2.3");
+        assert!(status.node.running);
+        assert_eq!(status.node.fabric_count, Some(0));
+        assert_eq!(status.adapters[0].health.attempt, Some(2));
+        assert_eq!(status.adapters[1].health.state, "");
+        assert_eq!(status.reload, None);
+
+        // A node that does not run knows nothing else.
+        let stopped: Status = parse(&response(
+            200,
+            r#"{ "version": "1", "node": { "running": false, "commissioned": null,
+                 "window_open": null, "fabric_count": null }, "adapters": [] }"#,
+        ))
+        .unwrap();
+        assert_eq!(stopped.node.commissioned, None);
+    }
+
+    #[test]
+    fn a_document_needs_its_text_and_tag() {
+        let document: Document = parse(&response(
+            200,
+            r#"{ "path": "/etc/matter-rs/config.toml", "etag": "\"00ab\"",
+                 "redacted": "<redacted>", "toml": "[node]\n", "config": { "node": {} } }"#,
+        ))
+        .unwrap();
+        assert_eq!(document.etag, "\"00ab\"");
+        assert_eq!(document.toml, "[node]\n");
+
+        let failure = parse::<Document>(&response(200, r#"{ "path": "x" }"#)).unwrap_err();
+        assert_eq!(failure.code, "unexpected");
+    }
+
+    #[test]
+    fn failures_carry_the_code_the_message_and_the_diagnostics() {
+        let failure = parse::<Status>(&response(
+            422,
+            r#"{ "error": "invalid_config", "message": "not valid",
+                 "diagnostics": [ { "severity": "error", "line": 3, "column": 9,
+                                    "message": "unknown key" } ] }"#,
+        ))
+        .unwrap_err();
+        assert!(failure.is_invalid());
+        assert_eq!(failure.to_string(), "not valid");
+        assert_eq!(
+            failure.diagnostics,
+            [Diagnostic {
+                severity: String::from("error"),
+                file: None,
+                line: 3,
+                column: 9,
+                message: String::from("unknown key"),
+            }]
+        );
+        assert!(failure.diagnostics[0].is_error());
+
+        let unauthorized = parse::<Status>(&response(
+            401,
+            r#"{ "error": "unauthorized", "message": "m" }"#,
+        ))
+        .unwrap_err();
+        assert!(unauthorized.is_unauthorized());
+        let closed = parse::<Status>(&response(
+            403,
+            r#"{ "error": "token_required", "message": "m" }"#,
+        ))
+        .unwrap_err();
+        assert!(closed.is_token_not_configured() && !closed.is_unauthorized());
+        let other = parse::<Status>(&response(
+            403,
+            r#"{ "error": "not_local", "message": "m" }"#,
+        ))
+        .unwrap_err();
+        assert!(!other.is_token_not_configured());
+        let conflict = parse::<Status>(&response(
+            412,
+            r#"{ "error": "config_changed", "message": "m" }"#,
+        ))
+        .unwrap_err();
+        assert!(conflict.is_conflict());
+    }
+
+    #[test]
+    fn an_answer_that_is_not_the_apis_is_unexpected() {
+        for (status, body) in [(200, "<html>"), (502, "Bad Gateway"), (404, "{}")] {
+            let failure = parse::<Status>(&response(status, body)).unwrap_err();
+            assert_eq!(
+                (failure.status, failure.code.as_str()),
+                (status, "unexpected")
+            );
+        }
+        let down = Failure::unreachable("connection refused");
+        assert_eq!((down.status, down.code.as_str()), (0, "unreachable"));
+        assert!(down.message.contains("connection refused"));
+    }
+}

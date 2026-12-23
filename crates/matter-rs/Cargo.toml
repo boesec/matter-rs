@@ -56,7 +56,13 @@ schema = ["matter-rs-config/schema"]
 # default and the minimal build do not contain. Without it the validation refuses a
 # `[management]` section, naming this feature.
 mgmt-api = ["dep:matter-rs-mgmt-api", "matter-rs-config/mgmt-api"]
-# Further optional parts by their name (`ui`) and cluster groups (`clusters-<group>`) are added
+# The web UI: the management API also serves a browser application under `/` on its address.
+# It implies `mgmt-api`, uses nothing but that API, and is never required: everything it does
+# can be done with the configuration file and the command line. Off by default; without it
+# nothing of the UI is compiled into the binary. The application is embedded as a built bundle
+# that is committed, so the feature needs no WebAssembly toolchain.
+ui = ["mgmt-api", "dep:matter-rs-ui"]
+# Further optional parts and cluster groups (`clusters-<group>`) are added
 # with the crates and groups they select; the scheme is described in ARCHITECTURE.md.
 
 [dependencies]
@@ -68,6 +74,7 @@ matter-rs-adapter-api = { workspace = true, features = ["std"] }
 matter-rs-adapter-mqtt = { workspace = true, optional = true }
 matter-rs-config = { workspace = true }
 matter-rs-mgmt-api = { workspace = true, optional = true }
+matter-rs-ui = { workspace = true, optional = true }
 clap = { workspace = true }
 getrandom = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "macros", "sync", "time"] }
@@ -88,6 +95,9 @@ tracing-journald = { workspace = true, optional = true }
 matter-rs-engine = { workspace = true, features = ["std", "testing"] }
 toml = { workspace = true }
 serde_json = { workspace = true }
+# The client logic of the web UI: the service test of the feature `ui` drives the running
+# service with the requests the browser application sends.
+matter-rs-ui-core = { workspace = true }
 # Log records in the shape rs-matter writes them, for the logging unit tests.
 log = { workspace = true }
 # An in-process MQTT broker and a client that plays Zigbee2MQTT, for the import's command-line

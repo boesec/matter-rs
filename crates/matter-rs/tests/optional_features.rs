@@ -161,6 +161,7 @@ fn features_list_the_optional_parts() {
     assert_eq!(listed.contains(&"log-json"), cfg!(feature = "log-json"));
     assert_eq!(listed.contains(&"schema"), cfg!(feature = "schema"));
     assert_eq!(listed.contains(&"mgmt-api"), cfg!(feature = "mgmt-api"));
+    assert_eq!(listed.contains(&"ui"), cfg!(feature = "ui"));
     assert_eq!(listed.contains(&"mqtt-tls"), cfg!(feature = "mqtt-tls"));
 }
 

@@ -7,4 +7,7 @@ profile = "minimal"
 #
 # The two musl targets are the small Linux boards the service binary is cross-built for with
 # `cargo zigbuild` (`cargo xtask footprint --cross`, the footprint workflow).
-targets = ["thumbv7em-none-eabihf", "aarch64-unknown-linux-musl", "armv7-unknown-linux-musleabihf"]
+#
+# `wasm32-unknown-unknown` is what the web UI's browser application is compiled for by
+# `cargo xtask ui`. Building the service never needs it: the built bundle is committed.
+targets = ["thumbv7em-none-eabihf", "aarch64-unknown-linux-musl", "armv7-unknown-linux-musleabihf", "wasm32-unknown-unknown"]
