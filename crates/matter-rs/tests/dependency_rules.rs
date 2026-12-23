@@ -412,6 +412,8 @@ fn facade_features(feature_arguments: &[&str]) -> BTreeSet<String> {
             "{p}|{f}",
         ])
         .args(feature_arguments)
+        // The output is parsed: no colour codes, whatever the environment asks for.
+        .env("CARGO_TERM_COLOR", "never")
         .output()
         .expect("run cargo tree");
     assert!(
@@ -424,7 +426,9 @@ fn facade_features(feature_arguments: &[&str]) -> BTreeSet<String> {
         .lines()
         .filter(|line| line.starts_with("matter-rs-engine "))
         .filter_map(|line| line.split('|').nth(1))
-        .map(|features| features.trim_end_matches("(*)").trim())
+        // A repeated package is marked with a trailing `(*)`, which is no feature.
+        .map(|features| features.split_whitespace().next().unwrap_or(""))
+        .filter(|features| !features.starts_with('('))
         .collect();
     assert!(
         !features.is_empty(),
