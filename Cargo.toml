@@ -18,6 +18,7 @@ authors = ["matter-rs authors"]
 matter-rs-engine = { path = "crates/engine", default-features = false }
 matter-rs-engine-rsmatter = { path = "crates/engine-rsmatter" }
 matter-rs-bridge = { path = "crates/bridge", default-features = false }
+matter-rs-controller = { path = "crates/controller", default-features = false }
 matter-rs-adapter-api = { path = "crates/adapter-api", default-features = false }
 matter-rs-adapter-mqtt = { path = "crates/adapter-mqtt" }
 matter-rs-config = { path = "crates/config" }

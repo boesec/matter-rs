@@ -1,0 +1,2063 @@
+//! An in-memory controller engine with simulated devices, for testing controller code without
+//! a Matter stack and without a network.
+//!
+//! [`FakeControllerEngine`] implements [`ControllerEngine`] and [`ControllerRunning`] over a
+//! small world of [`FakeDevice`]s the test adds with [`FakeControllerEngine::add_device`]. A
+//! device has endpoints, clusters, attributes with data versions, commands with effects and an
+//! event log; it can be commissioned by its pairing code or its address, read, written, invoked
+//! and subscribed to. The test keeps the device handle and plays the device and the network
+//! through it: change a value, emit an event, take the device off the network, restart it, drop
+//! its sessions, make a commissioning step fail or take time, give it attestation findings,
+//! let it report on a schedule.
+//!
+//! # Time
+//!
+//! The fake has a clock of its own that starts at zero and moves only when the test calls
+//! [`FakeControllerEngine::advance`]. Nothing in it sleeps. Delays a test configures
+//! ([`FakeDevice::set_step_delay`], [`FakeDevice::set_response_delay`]), report schedules and
+//! the liveness of subscriptions run on that clock, so a test of timing is exact and takes no
+//! time: a request that is delayed stays pending until the clock has moved far enough.
+//!
+//! # Simplifications
+//!
+//! The fake keeps the rules of the [`controller`](crate::controller) module with these
+//! simplifications: discovery returns at once instead of listening for its window; a device
+//! that is off the network fails a request at once instead of after a timeout; the minimum
+//! interval of a subscription is ignored (every change is one report); a subscription whose
+//! device is on the network and holds it never times out, because the device's empty keep-alive
+//! reports are implied instead of sent; a delayed request is answered from the device's state
+//! at the moment the request future is polled after the delay; pairing codes are placeholders,
+//! not valid Matter payloads (11 digits and `MT:` texts that only this fake understands);
+//! nothing is encrypted, and the fabric's root key is a placeholder that is merely unique.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::net::{Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
+
+use crate::controller::{
+    AttestationFinding, AttestationPolicy, AttestationTrust, AttributeOutcome, AttributePath,
+    AttributeReport, AttributeWrite, CommandPath, Commissionable, CommissionableFilter,
+    CommissionedNode, CommissioningStep, ConcreteAttributePath, ConcreteEventPath,
+    ControllerCapabilities, ControllerEngine, ControllerEvent, ControllerFabricInfo,
+    ControllerIdentity, ControllerRunning, EventOutcome, EventPath, EventPriority, EventRecord,
+    EventReport, EventTimestamp, InvokeResult, PairingTarget, PeerStatus, SubscribeRequest,
+    SubscriptionLossCause, WriteResult,
+};
+use crate::engine::{BoxFuture, StopReason, Window};
+use crate::error::Error;
+use crate::id::{
+    AttributeId, ClusterId, CommandId, EndpointId, EventId, NodeId, ProductId, ROOT_ENDPOINT,
+    SubscriptionId, VendorId,
+};
+use crate::identity::{MATTER_PORT, MAX_DISCRIMINATOR, NetworkConfig};
+use crate::secret::Secret;
+use crate::status::Status;
+use crate::storage::Storage;
+use crate::value::Value;
+
+/// How long after the agreed maximum interval the fake declares a subscription dead: the time
+/// it allows a report to take on its way.
+///
+/// A subscription whose device stopped reporting at time `t` (it went off the network or
+/// restarted) is lost at `last report + max interval + LIVENESS_ALLOWANCE` on the fake's clock,
+/// where the last report is the latest report or implied keep-alive up to `t`.
+pub const LIVENESS_ALLOWANCE: Duration = Duration::from_secs(5);
+
+/// The storage key the fake keeps the controller's fabric under.
+const FABRIC_KEY: &str = "engine/controller/fabric";
+
+/// The length of the placeholder root key: the size of an uncompressed P-256 point.
+const ROOT_KEY_LENGTH: usize = 65;
+
+/// Ids of the clusters [`FakeDeviceConfig::light`] carries, from the Matter data model
+/// (`data_model/1.6/clusters` in <https://github.com/project-chip/connectedhomeip>).
+pub mod light {
+    use crate::id::{AttributeId, ClusterId, CommandId, EndpointId};
+
+    /// The endpoint that carries the On/Off cluster.
+    pub const ENDPOINT: EndpointId = EndpointId::new(1);
+    /// The Basic Information cluster on the root endpoint.
+    pub const BASIC_INFORMATION: ClusterId = ClusterId::new(0x0028);
+    /// `VendorID` of Basic Information.
+    pub const VENDOR_ID: AttributeId = AttributeId::new(0x0002);
+    /// `ProductID` of Basic Information.
+    pub const PRODUCT_ID: AttributeId = AttributeId::new(0x0004);
+    /// `NodeLabel` of Basic Information: writable.
+    pub const NODE_LABEL: AttributeId = AttributeId::new(0x0005);
+    /// The Administrator Commissioning cluster on the root endpoint.
+    pub const ADMINISTRATOR_COMMISSIONING: ClusterId = ClusterId::new(0x003C);
+    /// `WindowStatus` of Administrator Commissioning.
+    pub const WINDOW_STATUS: AttributeId = AttributeId::new(0x0000);
+    /// `OpenCommissioningWindow` of Administrator Commissioning: needs a timed interaction.
+    pub const OPEN_COMMISSIONING_WINDOW: CommandId = CommandId::new(0x00);
+    /// The On/Off cluster.
+    pub const ON_OFF: ClusterId = ClusterId::new(0x0006);
+    /// `OnOff` of On/Off.
+    pub const ON_OFF_ATTRIBUTE: AttributeId = AttributeId::new(0x0000);
+    /// `Off` of On/Off.
+    pub const OFF: CommandId = CommandId::new(0x00);
+    /// `On` of On/Off.
+    pub const ON: CommandId = CommandId::new(0x01);
+    /// `Toggle` of On/Off.
+    pub const TOGGLE: CommandId = CommandId::new(0x02);
+}
+
+/// What a simulated device is made of.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FakeDeviceConfig {
+    /// The vendor id the device announces and reports.
+    pub vendor_id: VendorId,
+    /// The product id the device announces and reports.
+    pub product_id: ProductId,
+    /// The 12-bit commissioning discriminator.
+    pub discriminator: u16,
+    /// The passcode of the device's commissioning window.
+    pub passcode: Secret<u32>,
+    /// The device name the device announces, if any.
+    pub device_name: Option<String>,
+    /// What an attestation check finds on the device; empty for a clean device.
+    pub findings: Vec<AttestationFinding>,
+    /// The endpoints of the device.
+    pub endpoints: Vec<FakeEndpoint>,
+}
+
+impl FakeDeviceConfig {
+    /// A device without endpoints: test vendor `0xFFF1`, product `0x8001`, the development
+    /// passcode `20202021`, no attestation findings.
+    #[must_use]
+    pub fn new(discriminator: u16) -> Self {
+        Self {
+            vendor_id: VendorId::new(0xFFF1),
+            product_id: ProductId::new(0x8001),
+            discriminator,
+            passcode: Secret::new(20_202_021),
+            device_name: None,
+            findings: Vec::new(),
+            endpoints: Vec::new(),
+        }
+    }
+
+    /// An on/off light, with the ids of [`light`]: the root endpoint with Basic Information
+    /// (`VendorID`, `ProductID`, a writable `NodeLabel`) and Administrator Commissioning
+    /// (`WindowStatus`, and `OpenCommissioningWindow`, which needs a timed interaction), and
+    /// endpoint 1 with On/Off (`OnOff`, off at first, and `Off`, `On` and `Toggle`, which
+    /// change it).
+    #[must_use]
+    pub fn light(discriminator: u16) -> Self {
+        let mut config = Self::new(discriminator);
+        config.endpoints = vec![
+            FakeEndpoint {
+                id: ROOT_ENDPOINT,
+                clusters: vec![
+                    FakeCluster {
+                        id: light::BASIC_INFORMATION,
+                        attributes: vec![
+                            FakeAttribute::read_only(
+                                light::VENDOR_ID,
+                                Value::U16(config.vendor_id.raw()),
+                            ),
+                            FakeAttribute::read_only(
+                                light::PRODUCT_ID,
+                                Value::U16(config.product_id.raw()),
+                            ),
+                            FakeAttribute::writable(light::NODE_LABEL, Value::Utf8(String::new())),
+                        ],
+                        commands: Vec::new(),
+                        events: Vec::new(),
+                    },
+                    FakeCluster {
+                        id: light::ADMINISTRATOR_COMMISSIONING,
+                        attributes: vec![FakeAttribute::read_only(
+                            light::WINDOW_STATUS,
+                            Value::U8(0),
+                        )],
+                        commands: vec![FakeCommand {
+                            id: light::OPEN_COMMISSIONING_WINDOW,
+                            timed: true,
+                            effects: Vec::new(),
+                            answer: InvokeResult::Status(PeerStatus::SUCCESS),
+                        }],
+                        events: Vec::new(),
+                    },
+                ],
+            },
+            FakeEndpoint {
+                id: light::ENDPOINT,
+                clusters: vec![FakeCluster {
+                    id: light::ON_OFF,
+                    attributes: vec![FakeAttribute::read_only(
+                        light::ON_OFF_ATTRIBUTE,
+                        Value::Bool(false),
+                    )],
+                    commands: vec![
+                        FakeCommand::setting(
+                            light::OFF,
+                            light::ON_OFF_ATTRIBUTE,
+                            Value::Bool(false),
+                        ),
+                        FakeCommand::setting(light::ON, light::ON_OFF_ATTRIBUTE, Value::Bool(true)),
+                        FakeCommand {
+                            id: light::TOGGLE,
+                            timed: false,
+                            effects: vec![FakeEffect::Toggle(light::ON_OFF_ATTRIBUTE)],
+                            answer: InvokeResult::Status(PeerStatus::SUCCESS),
+                        },
+                    ],
+                    events: Vec::new(),
+                }],
+            },
+        ];
+        config
+    }
+}
+
+/// An endpoint of a simulated device.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FakeEndpoint {
+    /// The endpoint id.
+    pub id: EndpointId,
+    /// The clusters on the endpoint.
+    pub clusters: Vec<FakeCluster>,
+}
+
+/// A cluster of a simulated device.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FakeCluster {
+    /// The cluster id.
+    pub id: ClusterId,
+    /// The attributes with their first values.
+    pub attributes: Vec<FakeAttribute>,
+    /// The commands the cluster accepts.
+    pub commands: Vec<FakeCommand>,
+    /// The events the cluster can emit.
+    pub events: Vec<EventId>,
+}
+
+/// An attribute of a simulated device.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FakeAttribute {
+    /// The attribute id.
+    pub id: AttributeId,
+    /// The first value.
+    pub value: Value,
+    /// Whether a controller may write it; a write to another attribute is answered
+    /// `UnsupportedWrite`.
+    pub writable: bool,
+    /// Whether a write needs a timed interaction; without one it is answered
+    /// `NeedsTimedInteraction`.
+    pub timed: bool,
+}
+
+impl FakeAttribute {
+    /// An attribute a controller can only read.
+    #[must_use]
+    pub const fn read_only(id: AttributeId, value: Value) -> Self {
+        Self {
+            id,
+            value,
+            writable: false,
+            timed: false,
+        }
+    }
+
+    /// An attribute a controller can write without a timed interaction.
+    #[must_use]
+    pub const fn writable(id: AttributeId, value: Value) -> Self {
+        Self {
+            id,
+            value,
+            writable: true,
+            timed: false,
+        }
+    }
+}
+
+/// A command of a simulated device: what it does to the device and what the device answers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FakeCommand {
+    /// The command id.
+    pub id: CommandId,
+    /// Whether the command needs a timed interaction; without one it is answered
+    /// `NeedsTimedInteraction` and has no effect.
+    pub timed: bool,
+    /// What the command changes in its own cluster.
+    pub effects: Vec<FakeEffect>,
+    /// What the device answers.
+    pub answer: InvokeResult,
+}
+
+impl FakeCommand {
+    /// A command that sets one attribute of its cluster and answers success.
+    #[must_use]
+    pub fn setting(id: CommandId, attribute: AttributeId, value: Value) -> Self {
+        Self {
+            id,
+            timed: false,
+            effects: vec![FakeEffect::Set(attribute, value)],
+            answer: InvokeResult::Status(PeerStatus::SUCCESS),
+        }
+    }
+}
+
+/// What a command of a simulated device changes in its cluster.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FakeEffect {
+    /// Sets the attribute to the value.
+    Set(AttributeId, Value),
+    /// Inverts a boolean attribute; no effect on an attribute that holds no boolean.
+    Toggle(AttributeId),
+}
+
+/// A command a controller invoked on a simulated device, as [`FakeDevice::invocations`]
+/// records it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FakeInvocation {
+    /// The command.
+    pub path: CommandPath,
+    /// The fields it came with.
+    pub fields: Value,
+    /// The timeout of the timed interaction, when the command came in one.
+    pub timed: Option<Duration>,
+}
+
+/// The in-memory controller engine and its world of devices. Cloning it gives another handle
+/// on the same world.
+#[derive(Clone, Debug)]
+pub struct FakeControllerEngine {
+    shared: Arc<Shared>,
+}
+
+/// A simulated device: the test's handle on it. Cloning it gives another handle on the same
+/// device.
+#[derive(Clone, Debug)]
+pub struct FakeDevice {
+    shared: Arc<Shared>,
+    index: usize,
+}
+
+#[derive(Debug)]
+struct Shared {
+    state: Mutex<State>,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Changes the world and wakes every pending future, so that each looks at the world again.
+    fn change<R>(&self, change: impl FnOnce(&mut State) -> R) -> R {
+        let (result, wakers) = {
+            let mut state = self.lock();
+            let result = change(&mut state);
+            (result, core::mem::take(&mut state.wakers))
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+        result
+    }
+
+    /// Polls the world: a ready result may have changed it and wakes every pending future;
+    /// a pending one is woken by the next change.
+    fn poll<R>(&self, cx: &mut Context<'_>, poll: impl FnOnce(&mut State) -> Poll<R>) -> Poll<R> {
+        let (result, wakers) = {
+            let mut state = self.lock();
+            let result = poll(&mut state);
+            if result.is_pending() {
+                if !state.wakers.iter().any(|waker| waker.will_wake(cx.waker())) {
+                    state.wakers.push(cx.waker().clone());
+                }
+                (result, Vec::new())
+            } else {
+                (result, core::mem::take(&mut state.wakers))
+            }
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+        result
+    }
+}
+
+#[derive(Debug)]
+struct State {
+    capabilities: ControllerCapabilities,
+    /// The fake's clock.
+    now: Duration,
+    devices: Vec<Device>,
+    wakers: Vec<Waker>,
+    /// Counts the starts; a handle of an earlier start is not running.
+    generation: u64,
+    running: bool,
+    fabric: Option<ControllerFabricInfo>,
+    events: VecDeque<ControllerEvent>,
+    jobs: BTreeMap<NodeId, Job>,
+    subscriptions: BTreeMap<SubscriptionId, Subscription>,
+    next_subscription: u64,
+    schedules: Vec<Schedule>,
+}
+
+#[derive(Debug)]
+struct Device {
+    vendor_id: VendorId,
+    product_id: ProductId,
+    discriminator: u16,
+    passcode: Secret<u32>,
+    device_name: Option<String>,
+    address: SocketAddr,
+    manual_code: Secret<String>,
+    qr_text: Secret<String>,
+    findings: Vec<AttestationFinding>,
+    clusters: BTreeMap<(EndpointId, ClusterId), Cluster>,
+    endpoints: BTreeSet<EndpointId>,
+    window: Option<Window>,
+    /// The fabrics the device is on: the fabric's root key and the device's node id in it.
+    fabrics: Vec<(Vec<u8>, NodeId)>,
+    online: bool,
+    step_delay: Duration,
+    response_delay: Duration,
+    failure: Option<(CommissioningStep, String)>,
+    max_interval: Option<Duration>,
+    next_event_number: u64,
+    event_log: Vec<(ConcreteEventPath, EventRecord)>,
+    invocations: Vec<FakeInvocation>,
+    /// When the device started, on the fake's clock; the base of its event timestamps.
+    started: Duration,
+}
+
+#[derive(Debug)]
+struct Cluster {
+    data_version: u32,
+    attributes: BTreeMap<AttributeId, FakeAttribute>,
+    commands: BTreeMap<CommandId, FakeCommand>,
+    events: BTreeSet<EventId>,
+}
+
+/// A commissioning in progress.
+#[derive(Debug)]
+struct Job {
+    target: PairingTarget,
+    policy: AttestationPolicy,
+    device: Option<usize>,
+    /// Index into [`CommissioningStep::ALL`] of the step that is next or in progress.
+    step: usize,
+    /// Whether the step at `step` has begun (its event is out) and ends at `due`.
+    begun: bool,
+    due: Duration,
+    accepted: Vec<AttestationFinding>,
+    outcome: Option<Result<CommissionedNode, Error>>,
+}
+
+#[derive(Debug)]
+struct Subscription {
+    node: NodeId,
+    device: usize,
+    attributes: Vec<AttributePath>,
+    events: Vec<EventPath>,
+    max_interval: Duration,
+    /// The latest report or implied keep-alive.
+    last_report: Duration,
+    /// Whether the device still knows the subscription; a restart makes it forget.
+    held: bool,
+    /// Attributes that changed while the device could not report.
+    dirty: BTreeSet<ConcreteAttributePath>,
+    /// The number of the first event that has not been reported.
+    next_event: u64,
+}
+
+#[derive(Debug)]
+struct Schedule {
+    device: usize,
+    path: ConcreteAttributePath,
+    every: Duration,
+    values: Vec<Value>,
+    next_value: usize,
+    due: Duration,
+}
+
+impl Default for FakeControllerEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FakeControllerEngine {
+    /// A controller engine without limits and without devices.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_capabilities(ControllerCapabilities::unbounded())
+    }
+
+    /// A controller engine with the given limits; `None` in a limit means unlimited.
+    #[must_use]
+    pub fn with_capabilities(capabilities: ControllerCapabilities) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                state: Mutex::new(State {
+                    capabilities,
+                    now: Duration::ZERO,
+                    devices: Vec::new(),
+                    wakers: Vec::new(),
+                    generation: 0,
+                    running: false,
+                    fabric: None,
+                    events: VecDeque::new(),
+                    jobs: BTreeMap::new(),
+                    subscriptions: BTreeMap::new(),
+                    next_subscription: 1,
+                    schedules: Vec::new(),
+                }),
+            }),
+        }
+    }
+
+    /// Adds a device to the network: on the network, with its commissioning window open and
+    /// on no fabric. It gets an address and pairing codes of its own.
+    ///
+    /// Of an endpoint, cluster, attribute or command that `config` lists twice, the last one
+    /// counts.
+    #[must_use]
+    pub fn add_device(&self, config: FakeDeviceConfig) -> FakeDevice {
+        let index = self.shared.change(|state| {
+            let index = state.devices.len();
+            let number = u16::try_from(index + 1).unwrap_or(u16::MAX);
+            let mut clusters = BTreeMap::new();
+            let mut endpoints = BTreeSet::new();
+            for endpoint in config.endpoints {
+                endpoints.insert(endpoint.id);
+                for cluster in endpoint.clusters {
+                    clusters.insert(
+                        (endpoint.id, cluster.id),
+                        Cluster {
+                            data_version: 1,
+                            attributes: cluster
+                                .attributes
+                                .into_iter()
+                                .map(|attribute| (attribute.id, attribute))
+                                .collect(),
+                            commands: cluster
+                                .commands
+                                .into_iter()
+                                .map(|command| (command.id, command))
+                                .collect(),
+                            events: cluster.events.into_iter().collect(),
+                        },
+                    );
+                }
+            }
+            state.devices.push(Device {
+                vendor_id: config.vendor_id,
+                product_id: config.product_id,
+                discriminator: config.discriminator & MAX_DISCRIMINATOR,
+                passcode: config.passcode,
+                device_name: config.device_name,
+                address: SocketAddr::new(
+                    Ipv6Addr::new(0xFD00, 0, 0, 0, 0, 0, 0, number).into(),
+                    MATTER_PORT,
+                ),
+                manual_code: Secret::new(format!("{:011}", 10_000_000_000_u64 + u64::from(number))),
+                qr_text: Secret::new(format!("MT:FAKE{number:05}")),
+                findings: config.findings,
+                clusters,
+                endpoints,
+                window: Some(Window::Basic),
+                fabrics: Vec::new(),
+                online: true,
+                step_delay: Duration::ZERO,
+                response_delay: Duration::ZERO,
+                failure: None,
+                max_interval: None,
+                next_event_number: 1,
+                event_log: Vec::new(),
+                invocations: Vec::new(),
+                started: state.now,
+            });
+            index
+        });
+        FakeDevice {
+            shared: Arc::clone(&self.shared),
+            index,
+        }
+    }
+
+    /// The fake's clock: how far [`advance`](Self::advance) has moved it.
+    #[must_use]
+    pub fn now(&self) -> Duration {
+        self.shared.lock().now
+    }
+
+    /// Moves the fake's clock forward by `duration` and lets everything happen that is due on
+    /// the way, in the order of its time: commissioning steps, scheduled reports, liveness
+    /// timeouts. Requests that waited for a delay become ready.
+    pub fn advance(&self, duration: Duration) {
+        self.shared.change(|state| {
+            let target = state.now.saturating_add(duration);
+            while let Some(due) = state.next_due().filter(|due| *due <= target) {
+                state.now = state.now.max(due);
+                state.run_due();
+            }
+            state.now = target;
+            state.run_due();
+        });
+    }
+
+    /// Whether a controller is running.
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        self.shared.lock().running
+    }
+
+    /// How many subscriptions the running controller holds.
+    #[must_use]
+    pub fn subscription_count(&self) -> usize {
+        self.shared.lock().subscriptions.len()
+    }
+}
+
+impl FakeDevice {
+    /// The address the device answers on.
+    #[must_use]
+    pub fn address(&self) -> SocketAddr {
+        self.shared.lock().devices[self.index].address
+    }
+
+    /// The device's manual pairing code: 11 digits that this fake understands.
+    #[must_use]
+    pub fn manual_code(&self) -> Secret<String> {
+        self.shared.lock().devices[self.index].manual_code.clone()
+    }
+
+    /// The text of the device's QR code: an `MT:` text that this fake understands.
+    #[must_use]
+    pub fn qr_text(&self) -> Secret<String> {
+        self.shared.lock().devices[self.index].qr_text.clone()
+    }
+
+    /// The passcode of the device's commissioning window.
+    #[must_use]
+    pub fn passcode(&self) -> Secret<u32> {
+        self.shared.lock().devices[self.index].passcode.clone()
+    }
+
+    /// The device's discriminator.
+    #[must_use]
+    pub fn discriminator(&self) -> u16 {
+        self.shared.lock().devices[self.index].discriminator
+    }
+
+    /// The value the device holds for an attribute, or `None` when it has no such attribute.
+    #[must_use]
+    pub fn read(&self, path: ConcreteAttributePath) -> Option<Value> {
+        let state = self.shared.lock();
+        state.devices[self.index]
+            .attribute(&path)
+            .map(|attribute| attribute.value.clone())
+    }
+
+    /// Changes an attribute on the device as the device itself would: the data version of its
+    /// cluster goes up and every subscription that covers it gets a report. While the device
+    /// is off the network the report waits until it is back.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::UnknownAttribute`] when the device has no such attribute.
+    pub fn set_attribute(&self, path: ConcreteAttributePath, value: Value) -> Result<(), Error> {
+        self.shared
+            .change(|state| state.set_attribute(self.index, path, value))
+    }
+
+    /// Emits an event on the device and returns its event number. Subscriptions that cover it
+    /// get a report; while the device is off the network the report waits until it is back.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::UnknownEvent`] when the device has no such event.
+    pub fn emit_event(
+        &self,
+        path: ConcreteEventPath,
+        priority: EventPriority,
+        payload: Value,
+    ) -> Result<u64, Error> {
+        self.shared.change(|state| {
+            let now = state.now;
+            let device = &mut state.devices[self.index];
+            let listed = device
+                .clusters
+                .get(&(path.endpoint, path.cluster))
+                .is_some_and(|cluster| cluster.events.contains(&path.event));
+            if !listed {
+                return Err(Error::UnknownEvent {
+                    endpoint: path.endpoint,
+                    cluster: path.cluster,
+                    event: path.event,
+                });
+            }
+            let number = device.next_event_number;
+            device.next_event_number += 1;
+            let since_start = now.saturating_sub(device.started);
+            device.event_log.push((
+                path,
+                EventRecord {
+                    number,
+                    priority,
+                    timestamp: EventTimestamp::System(
+                        u64::try_from(since_start.as_millis()).unwrap_or(u64::MAX),
+                    ),
+                    payload,
+                },
+            ));
+            state.flush_device(self.index);
+            Ok(number)
+        })
+    }
+
+    /// Takes the device off the network: it answers nothing and reports nothing until
+    /// [`go_online`](Self::go_online). It keeps its state and its subscriptions.
+    pub fn go_offline(&self) {
+        self.shared.change(|state| {
+            if state.devices[self.index].online {
+                state.settle_keep_alives(self.index);
+                state.devices[self.index].online = false;
+            }
+        });
+    }
+
+    /// Puts the device back on the network. It announces itself and reports what changed
+    /// meanwhile on the subscriptions that are still alive.
+    pub fn go_online(&self) {
+        self.shared.change(|state| {
+            if !state.devices[self.index].online {
+                state.devices[self.index].online = true;
+                let now = state.now;
+                for subscription in state.subscriptions.values_mut() {
+                    if subscription.device == self.index && subscription.held {
+                        subscription.last_report = now;
+                    }
+                }
+                state.flush_device(self.index);
+                state.announce(self.index);
+            }
+        });
+    }
+
+    /// Whether the device is on the network.
+    #[must_use]
+    pub fn is_online(&self) -> bool {
+        self.shared.lock().devices[self.index].online
+    }
+
+    /// Restarts the device: it forgets its subscriptions and its event log, keeps its
+    /// attribute values, its fabrics and its event counter, and announces itself when it is on
+    /// the network. The controller notices the lost subscriptions by their liveness.
+    pub fn restart(&self) {
+        self.shared.change(|state| {
+            state.settle_keep_alives(self.index);
+            for subscription in state.subscriptions.values_mut() {
+                if subscription.device == self.index {
+                    subscription.held = false;
+                }
+            }
+            let now = state.now;
+            let device = &mut state.devices[self.index];
+            device.event_log.clear();
+            device.started = now;
+            state.announce(self.index);
+        });
+    }
+
+    /// Announces the device on the network as a restart would, without restarting it.
+    pub fn announce(&self) {
+        self.shared.change(|state| state.announce(self.index));
+    }
+
+    /// Loses the sessions between the controller and the device: every subscription on the
+    /// device ends with [`SubscriptionLossCause::SessionLost`]. Later requests establish a new
+    /// session.
+    pub fn drop_sessions(&self) {
+        self.shared.change(|state| {
+            state.lose_subscriptions(self.index, SubscriptionLossCause::SessionLost);
+        });
+    }
+
+    /// Makes the device end every subscription with `status`
+    /// ([`SubscriptionLossCause::Peer`]).
+    pub fn end_subscriptions(&self, status: PeerStatus) {
+        self.shared.change(|state| {
+            state.lose_subscriptions(self.index, SubscriptionLossCause::Peer(status));
+        });
+    }
+
+    /// Opens the device's commissioning window.
+    pub fn open_window(&self) {
+        self.shared
+            .change(|state| state.devices[self.index].window = Some(Window::Basic));
+    }
+
+    /// Closes the device's commissioning window.
+    pub fn close_window(&self) {
+        self.shared
+            .change(|state| state.devices[self.index].window = None);
+    }
+
+    /// Whether the device's commissioning window is open.
+    #[must_use]
+    pub fn is_commissionable(&self) -> bool {
+        self.shared.lock().devices[self.index].window.is_some()
+    }
+
+    /// The node ids the device has on the fabrics it was commissioned into, in the order of
+    /// commissioning.
+    #[must_use]
+    pub fn node_ids(&self) -> Vec<NodeId> {
+        self.shared.lock().devices[self.index]
+            .fabrics
+            .iter()
+            .map(|(_, node)| *node)
+            .collect()
+    }
+
+    /// Replaces what an attestation check finds on the device.
+    pub fn set_findings(&self, findings: Vec<AttestationFinding>) {
+        self.shared
+            .change(|state| state.devices[self.index].findings = findings);
+    }
+
+    /// Makes every commissioning of the device fail at the end of `step` with `reason`, or,
+    /// with `None`, lets commissioning succeed again.
+    pub fn fail_commissioning_at(&self, failure: Option<(CommissioningStep, &str)>) {
+        self.shared.change(|state| {
+            state.devices[self.index].failure =
+                failure.map(|(step, reason)| (step, String::from(reason)));
+        });
+    }
+
+    /// Makes every commissioning step of the device take `delay` on the fake's clock. It
+    /// applies to steps that begin after the call.
+    pub fn set_step_delay(&self, delay: Duration) {
+        self.shared
+            .change(|state| state.devices[self.index].step_delay = delay);
+    }
+
+    /// Makes the device answer every read, write, invoke, subscribe and decommission `delay`
+    /// later on the fake's clock. It applies to requests issued after the call.
+    pub fn set_response_delay(&self, delay: Duration) {
+        self.shared
+            .change(|state| state.devices[self.index].response_delay = delay);
+    }
+
+    /// The maximum interval the device settles on for new subscriptions; `None` takes what
+    /// the controller asks for.
+    pub fn set_max_interval(&self, max_interval: Option<Duration>) {
+        self.shared
+            .change(|state| state.devices[self.index].max_interval = max_interval);
+    }
+
+    /// Lets the device change an attribute on a schedule: every `every` on the fake's clock
+    /// it sets the next of `values`, starting over after the last. The first change is due
+    /// `every` from now.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::UnknownAttribute`] when the device has no such attribute,
+    /// [`Error::InvalidRequest`] for a zero period or no values.
+    pub fn schedule_reports(
+        &self,
+        path: ConcreteAttributePath,
+        every: Duration,
+        values: Vec<Value>,
+    ) -> Result<(), Error> {
+        self.shared.change(|state| {
+            if state.devices[self.index].attribute(&path).is_none() {
+                return Err(unknown_attribute(&path));
+            }
+            if every.is_zero() || values.is_empty() {
+                return Err(Error::InvalidRequest {
+                    reason: String::from("a report schedule needs a period and values"),
+                });
+            }
+            let due = state.now.saturating_add(every);
+            state.schedules.push(Schedule {
+                device: self.index,
+                path,
+                every,
+                values,
+                next_value: 0,
+                due,
+            });
+            Ok(())
+        })
+    }
+
+    /// Ends every schedule of the device.
+    pub fn clear_schedules(&self) {
+        self.shared.change(|state| {
+            state
+                .schedules
+                .retain(|schedule| schedule.device != self.index);
+        });
+    }
+
+    /// Every command controllers invoked on the device that reached it (an existing command,
+    /// timed where it must be), in order.
+    #[must_use]
+    pub fn invocations(&self) -> Vec<FakeInvocation> {
+        self.shared.lock().devices[self.index].invocations.clone()
+    }
+
+    /// How many of the running controller's subscriptions the device still knows.
+    #[must_use]
+    pub fn subscription_count(&self) -> usize {
+        self.shared
+            .lock()
+            .subscriptions
+            .values()
+            .filter(|subscription| subscription.device == self.index && subscription.held)
+            .count()
+    }
+}
+
+fn unknown_attribute(path: &ConcreteAttributePath) -> Error {
+    Error::UnknownAttribute {
+        endpoint: path.endpoint,
+        cluster: path.cluster,
+        attribute: path.attribute,
+    }
+}
+
+/// A well-mixed 64-bit value for a counter (the finaliser of `SplitMix64`); the fake's stand-in
+/// for key material.
+const fn mix(mut value: u64) -> u64 {
+    value = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    value ^ (value >> 31)
+}
+
+/// A placeholder root key that no other fabric of this process has.
+fn fresh_root_key() -> Vec<u8> {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seed = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut key = Vec::with_capacity(ROOT_KEY_LENGTH);
+    key.push(0x04);
+    let mut block = seed;
+    while key.len() < ROOT_KEY_LENGTH {
+        block = mix(block);
+        let room = ROOT_KEY_LENGTH - key.len();
+        key.extend_from_slice(&block.to_be_bytes()[..room.min(8)]);
+    }
+    key
+}
+
+fn compressed_fabric_id(root_key: &[u8], fabric_id: u64) -> u64 {
+    root_key.chunks(8).fold(fabric_id, |accumulator, chunk| {
+        let mut bytes = [0_u8; 8];
+        bytes[..chunk.len()].copy_from_slice(chunk);
+        mix(accumulator ^ u64::from_be_bytes(bytes))
+    })
+}
+
+/// The stored form of a fabric: fabric id, node id, vendor id, root key, label.
+fn encode_fabric(fabric: &ControllerFabricInfo) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&fabric.fabric_id.to_be_bytes());
+    bytes.extend_from_slice(&fabric.node_id.raw().to_be_bytes());
+    bytes.extend_from_slice(&fabric.vendor_id.raw().to_be_bytes());
+    bytes.extend_from_slice(&fabric.root_public_key);
+    bytes.extend_from_slice(fabric.label.as_bytes());
+    bytes
+}
+
+fn decode_fabric(bytes: &[u8]) -> Option<ControllerFabricInfo> {
+    let (fabric_id, rest) = bytes.split_first_chunk::<8>()?;
+    let (node_id, rest) = rest.split_first_chunk::<8>()?;
+    let (vendor_id, rest) = rest.split_first_chunk::<2>()?;
+    let (root_key, label) = rest.split_first_chunk::<ROOT_KEY_LENGTH>()?;
+    let fabric_id = u64::from_be_bytes(*fabric_id);
+    Some(ControllerFabricInfo {
+        fabric_id,
+        compressed_fabric_id: compressed_fabric_id(root_key, fabric_id),
+        root_public_key: root_key.to_vec(),
+        node_id: NodeId::new(u64::from_be_bytes(*node_id)),
+        vendor_id: VendorId::new(u16::from_be_bytes(*vendor_id)),
+        label: String::from_utf8(label.to_vec()).ok()?,
+    })
+}
+
+/// Whether `code` has the shape of a pairing code: 11 or 21 digits, or an `MT:` text.
+fn is_pairing_code(code: &str) -> bool {
+    let digits = code.bytes().all(|byte| byte.is_ascii_digit());
+    (digits && (code.len() == 11 || code.len() == 21))
+        || code
+            .strip_prefix("MT:")
+            .is_some_and(|payload| !payload.is_empty())
+}
+
+impl Device {
+    fn attribute(&self, path: &ConcreteAttributePath) -> Option<&FakeAttribute> {
+        self.clusters
+            .get(&(path.endpoint, path.cluster))?
+            .attributes
+            .get(&path.attribute)
+    }
+
+    /// The status a device gives a path that does not exist.
+    fn missing(&self, endpoint: EndpointId, cluster: ClusterId) -> Status {
+        if !self.endpoints.contains(&endpoint) {
+            Status::UnsupportedEndpoint
+        } else if !self.clusters.contains_key(&(endpoint, cluster)) {
+            Status::UnsupportedCluster
+        } else {
+            Status::UnsupportedAttribute
+        }
+    }
+
+    /// What the device reports for `paths`: a value or a status for every concrete path, the
+    /// existing attributes for every wildcard path, each attribute once.
+    fn read(&self, paths: &[AttributePath]) -> Vec<AttributeReport> {
+        let mut reports: Vec<AttributeReport> = Vec::new();
+        let mut seen = BTreeSet::new();
+        for path in paths {
+            if let Some(concrete) = path.concrete() {
+                if seen.insert(concrete) {
+                    reports.push(self.report(concrete));
+                }
+                continue;
+            }
+            for ((endpoint, cluster), content) in &self.clusters {
+                for attribute in content.attributes.keys() {
+                    let concrete = ConcreteAttributePath::new(*endpoint, *cluster, *attribute);
+                    if path.covers(&concrete) && seen.insert(concrete) {
+                        reports.push(self.report(concrete));
+                    }
+                }
+            }
+        }
+        reports
+    }
+
+    fn report(&self, path: ConcreteAttributePath) -> AttributeReport {
+        let outcome = match self.clusters.get(&(path.endpoint, path.cluster)) {
+            Some(cluster) => match cluster.attributes.get(&path.attribute) {
+                Some(attribute) => AttributeOutcome::Value {
+                    value: attribute.value.clone(),
+                    data_version: cluster.data_version,
+                },
+                None => AttributeOutcome::Status(Status::UnsupportedAttribute.into()),
+            },
+            None => AttributeOutcome::Status(self.missing(path.endpoint, path.cluster).into()),
+        };
+        AttributeReport { path, outcome }
+    }
+
+    /// The logged events from number `from` on that `paths` cover.
+    fn events_from(&self, paths: &[EventPath], from: u64) -> Vec<EventReport> {
+        self.event_log
+            .iter()
+            .filter(|(path, record)| {
+                record.number >= from && paths.iter().any(|wanted| wanted.covers(path))
+            })
+            .map(|(path, record)| EventReport {
+                path: *path,
+                outcome: EventOutcome::Event(record.clone()),
+            })
+            .collect()
+    }
+
+    /// Stores a value and bumps the data version; `false` when the device has no such
+    /// attribute.
+    fn store(&mut self, path: &ConcreteAttributePath, value: Value) -> bool {
+        let Some(cluster) = self.clusters.get_mut(&(path.endpoint, path.cluster)) else {
+            return false;
+        };
+        let Some(attribute) = cluster.attributes.get_mut(&path.attribute) else {
+            return false;
+        };
+        attribute.value = value;
+        cluster.data_version = cluster.data_version.wrapping_add(1);
+        true
+    }
+}
+
+impl State {
+    fn require(&self, generation: u64) -> Result<(), Error> {
+        if self.running && self.generation == generation {
+            Ok(())
+        } else {
+            Err(Error::NotRunning)
+        }
+    }
+
+    fn push(&mut self, event: ControllerEvent) {
+        if self.running {
+            self.events.push_back(event);
+        }
+    }
+
+    /// The device that is `node` on the running controller's fabric.
+    fn device_of(&self, node: NodeId) -> Option<usize> {
+        let root_key = &self.fabric.as_ref()?.root_public_key;
+        self.devices.iter().position(|device| {
+            device
+                .fabrics
+                .iter()
+                .any(|(key, id)| key == root_key && *id == node)
+        })
+    }
+
+    /// The node id `device` has on the running controller's fabric.
+    fn node_of(&self, device: usize) -> Option<NodeId> {
+        let root_key = &self.fabric.as_ref()?.root_public_key;
+        self.devices[device]
+            .fabrics
+            .iter()
+            .find(|(key, _)| key == root_key)
+            .map(|(_, node)| *node)
+    }
+
+    /// The device `node` names, when it is on the network.
+    fn reachable(&self, node: NodeId) -> Result<usize, Error> {
+        self.device_of(node)
+            .filter(|device| self.devices[*device].online)
+            .ok_or(Error::NodeUnreachable(node))
+    }
+
+    fn announce(&mut self, device: usize) {
+        if self.devices[device].online
+            && let Some(node) = self.node_of(device)
+        {
+            self.push(ControllerEvent::NodeAnnounced { node });
+        }
+    }
+
+    fn start(
+        &mut self,
+        identity: &ControllerIdentity,
+        network: &NetworkConfig,
+        storage: &dyn Storage,
+    ) -> Result<u64, Error> {
+        if self.running {
+            return Err(Error::AlreadyRunning);
+        }
+        if !identity.node_id.is_operational() {
+            return Err(Error::InvalidIdentity {
+                reason: format!("{} is no operational node id", identity.node_id),
+            });
+        }
+        if identity.fabric_id == 0 {
+            return Err(Error::InvalidIdentity {
+                reason: String::from("the fabric id 0 is reserved"),
+            });
+        }
+        if !network.ipv4 && !network.ipv6 {
+            return Err(Error::InvalidIdentity {
+                reason: String::from("neither IPv4 nor IPv6 is enabled"),
+            });
+        }
+        let fabric = match storage.load(FABRIC_KEY)? {
+            Some(bytes) => {
+                let stored = decode_fabric(&bytes).ok_or_else(|| {
+                    Error::Engine(String::from("the stored fabric cannot be read"))
+                })?;
+                if stored.fabric_id != identity.fabric_id || stored.node_id != identity.node_id {
+                    return Err(Error::InvalidIdentity {
+                        reason: format!(
+                            "the storage holds fabric 0x{:016X} with the controller as node {}; \
+                             the identity names fabric 0x{:016X} and node {}",
+                            stored.fabric_id, stored.node_id, identity.fabric_id, identity.node_id
+                        ),
+                    });
+                }
+                stored
+            }
+            None => {
+                let root_public_key = fresh_root_key();
+                let fabric = ControllerFabricInfo {
+                    fabric_id: identity.fabric_id,
+                    compressed_fabric_id: compressed_fabric_id(
+                        &root_public_key,
+                        identity.fabric_id,
+                    ),
+                    root_public_key,
+                    node_id: identity.node_id,
+                    vendor_id: identity.vendor_id,
+                    label: identity.fabric_label.clone(),
+                };
+                storage.store(FABRIC_KEY, &encode_fabric(&fabric))?;
+                fabric
+            }
+        };
+        self.fabric = Some(fabric);
+        self.running = true;
+        self.generation += 1;
+        self.events.clear();
+        self.jobs.clear();
+        self.subscriptions.clear();
+        Ok(self.generation)
+    }
+
+    fn stop(&mut self, generation: u64) -> Result<(), Error> {
+        self.require(generation)?;
+        for (node, job) in &mut self.jobs {
+            if job.outcome.is_none() {
+                job.outcome = Some(Err(Error::CommissioningCancelled(*node)));
+            }
+        }
+        self.subscriptions.clear();
+        self.push(ControllerEvent::Stopped(StopReason::Requested));
+        self.running = false;
+        Ok(())
+    }
+
+    /// The next event of the start `generation`: the queue is served to its end, the stop
+    /// event included, before the handle counts as not running.
+    fn poll_event(&mut self, generation: u64) -> Poll<Result<ControllerEvent, Error>> {
+        if self.generation != generation {
+            return Poll::Ready(Err(Error::NotRunning));
+        }
+        match self.events.pop_front() {
+            Some(event) => Poll::Ready(Ok(event)),
+            None if self.running => Poll::Pending,
+            None => Poll::Ready(Err(Error::NotRunning)),
+        }
+    }
+
+    /// The earliest moment after now at which something is due: a commissioning step, a
+    /// scheduled report, a liveness timeout.
+    fn next_due(&self) -> Option<Duration> {
+        let jobs = self
+            .jobs
+            .values()
+            .filter(|job| job.outcome.is_none())
+            .map(|job| job.due);
+        let schedules = self.schedules.iter().map(|schedule| schedule.due);
+        let liveness = self
+            .subscriptions
+            .values()
+            .filter_map(|subscription| self.liveness_deadline(subscription));
+        jobs.chain(schedules)
+            .chain(liveness)
+            .filter(|due| *due > self.now)
+            .min()
+    }
+
+    /// When `subscription` times out, or `None` while its device reports.
+    fn liveness_deadline(&self, subscription: &Subscription) -> Option<Duration> {
+        if subscription.held && self.devices[subscription.device].online {
+            return None;
+        }
+        Some(
+            subscription
+                .last_report
+                .saturating_add(subscription.max_interval)
+                .saturating_add(LIVENESS_ALLOWANCE),
+        )
+    }
+
+    /// Lets everything happen that is due at the current time.
+    fn run_due(&mut self) {
+        let nodes: Vec<NodeId> = self.jobs.keys().copied().collect();
+        for node in nodes {
+            self.run_job(node);
+        }
+
+        let now = self.now;
+        for index in 0..self.schedules.len() {
+            while self.schedules[index].due <= now {
+                let schedule = &mut self.schedules[index];
+                let value = schedule.values[schedule.next_value % schedule.values.len()].clone();
+                schedule.next_value = (schedule.next_value + 1) % schedule.values.len();
+                schedule.due = schedule.due.saturating_add(schedule.every);
+                let (device, path) = (schedule.device, schedule.path);
+                // The attribute was checked when the schedule was made and devices never lose
+                // attributes.
+                let _ = self.set_attribute(device, path, value);
+            }
+        }
+
+        let timed_out: Vec<SubscriptionId> = self
+            .subscriptions
+            .iter()
+            .filter(|(_, subscription)| {
+                self.liveness_deadline(subscription)
+                    .is_some_and(|deadline| deadline <= now)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in timed_out {
+            if let Some(subscription) = self.subscriptions.remove(&id) {
+                self.push(ControllerEvent::SubscriptionLost {
+                    subscription: id,
+                    node: subscription.node,
+                    cause: SubscriptionLossCause::LivenessTimeout,
+                });
+            }
+        }
+    }
+
+    /// Moves the commissioning of `node` as far as the clock allows.
+    fn run_job(&mut self, node: NodeId) {
+        loop {
+            let Some(job) = self.jobs.get(&node) else {
+                return;
+            };
+            if job.outcome.is_some() || job.due > self.now {
+                return;
+            }
+            let step = CommissioningStep::ALL[job.step];
+            if !job.begun {
+                let delay = job
+                    .device
+                    .map_or(Duration::ZERO, |device| self.devices[device].step_delay);
+                self.push(ControllerEvent::CommissioningStep { node, step });
+                if let Some(job) = self.jobs.get_mut(&node) {
+                    job.begun = true;
+                    job.due = job.due.saturating_add(delay);
+                }
+                continue;
+            }
+            let last = job.step + 1 == CommissioningStep::ALL.len();
+            let outcome = match self.finish_step(node, step) {
+                Err(error) => Some(Err(error)),
+                Ok(()) if last => {
+                    let (device, accepted) = self.jobs.get_mut(&node).map_or_else(
+                        || (None, Vec::new()),
+                        |job| (job.device, core::mem::take(&mut job.accepted)),
+                    );
+                    Some(self.complete(node, device, accepted))
+                }
+                Ok(()) => None,
+            };
+            let Some(job) = self.jobs.get_mut(&node) else {
+                return;
+            };
+            match outcome {
+                Some(outcome) => job.outcome = Some(outcome),
+                None => {
+                    job.step += 1;
+                    job.begun = false;
+                }
+            }
+        }
+    }
+
+    /// What the end of `step` decides for the commissioning of `node`.
+    fn finish_step(&mut self, node: NodeId, step: CommissioningStep) -> Result<(), Error> {
+        let failed = |reason: &str| Error::CommissioningFailed {
+            node,
+            step,
+            reason: String::from(reason),
+        };
+        let Some((target, known, policy)) = self
+            .jobs
+            .get(&node)
+            .map(|job| (job.target.clone(), job.device, job.policy.clone()))
+        else {
+            return Err(Error::NoCommissioning(node));
+        };
+        let device = match (&target, known) {
+            (_, Some(device)) => device,
+            (PairingTarget::Code(code), None) => {
+                let code = code.expose();
+                let found = self.devices.iter().position(|device| {
+                    device.online
+                        && device.window.is_some()
+                        && (device.manual_code.expose() == code || device.qr_text.expose() == code)
+                });
+                found
+                    .ok_or_else(|| failed("no commissionable device answers to the pairing code"))?
+            }
+            (PairingTarget::Address { address, .. }, None) => self
+                .devices
+                .iter()
+                .position(|device| device.online && device.address == *address)
+                .ok_or_else(|| failed("no device answers at the address"))?,
+        };
+        if !self.devices[device].online {
+            return Err(failed("the device stopped answering"));
+        }
+        if step == CommissioningStep::EstablishingPase {
+            if self.devices[device].window.is_none() {
+                return Err(failed("the device has no commissioning window open"));
+            }
+            if let PairingTarget::Address { passcode, .. } = &target
+                && *passcode != self.devices[device].passcode
+            {
+                return Err(failed("the device refused the passcode"));
+            }
+        }
+        if let Some((failing, reason)) = &self.devices[device].failure
+            && *failing == step
+        {
+            return Err(failed(reason));
+        }
+        let mut accepted = None;
+        if step == CommissioningStep::VerifyingAttestation {
+            let findings = self.devices[device].findings.clone();
+            let rejected = policy.rejected(&findings);
+            if !findings.is_empty() {
+                self.push(ControllerEvent::AttestationFindings {
+                    node,
+                    findings: findings.clone(),
+                });
+            }
+            if !rejected.is_empty() {
+                return Err(Error::AttestationRejected {
+                    node,
+                    findings: rejected,
+                });
+            }
+            accepted = Some(findings);
+        }
+        if let Some(job) = self.jobs.get_mut(&node) {
+            job.device = Some(device);
+            if let Some(accepted) = accepted {
+                job.accepted = accepted;
+            }
+        }
+        Ok(())
+    }
+
+    /// Puts the device on the controller's fabric at the end of the last step.
+    fn complete(
+        &mut self,
+        node: NodeId,
+        device: Option<usize>,
+        findings: Vec<AttestationFinding>,
+    ) -> Result<CommissionedNode, Error> {
+        let (Some(device), Some(fabric)) = (device, self.fabric.as_ref()) else {
+            return Err(Error::NotRunning);
+        };
+        let root_key = fabric.root_public_key.clone();
+        let device = &mut self.devices[device];
+        device.fabrics.retain(|(key, _)| *key != root_key);
+        device.fabrics.push((root_key, node));
+        device.window = None;
+        Ok(CommissionedNode {
+            node,
+            vendor_id: Some(device.vendor_id),
+            product_id: Some(device.product_id),
+            findings,
+        })
+    }
+
+    fn begin_commissioning(
+        &mut self,
+        target: PairingTarget,
+        node: NodeId,
+        policy: AttestationPolicy,
+    ) -> Result<(), Error> {
+        if !node.is_operational() {
+            return Err(Error::InvalidRequest {
+                reason: format!("{node} is no operational node id"),
+            });
+        }
+        if let PairingTarget::Code(code) = &target
+            && !is_pairing_code(code.expose())
+        {
+            return Err(Error::InvalidPairingCode);
+        }
+        if self.jobs.contains_key(&node) {
+            return Err(Error::CommissioningInProgress(node));
+        }
+        if let (Some(max), Some(fabric)) = (self.capabilities.max_nodes, self.fabric.as_ref()) {
+            let nodes = self
+                .devices
+                .iter()
+                .filter(|device| {
+                    device
+                        .fabrics
+                        .iter()
+                        .any(|(key, _)| *key == fabric.root_public_key)
+                })
+                .count();
+            if nodes >= max {
+                return Err(Error::CapacityExceeded { what: "nodes" });
+            }
+        }
+        // A device at a known address is not looked for.
+        let step = match target {
+            PairingTarget::Code(_) => 0,
+            PairingTarget::Address { .. } => 1,
+        };
+        self.jobs.insert(
+            node,
+            Job {
+                target,
+                policy,
+                device: None,
+                step,
+                begun: false,
+                due: self.now,
+                accepted: Vec::new(),
+                outcome: None,
+            },
+        );
+        self.run_job(node);
+        Ok(())
+    }
+
+    /// Brings the implied keep-alive reports of the device's subscriptions up to now, before
+    /// the device stops reporting.
+    fn settle_keep_alives(&mut self, device: usize) {
+        if !self.devices[device].online {
+            return;
+        }
+        let now = self.now;
+        for subscription in self.subscriptions.values_mut() {
+            if subscription.device != device || !subscription.held {
+                continue;
+            }
+            let period = subscription.max_interval.as_nanos();
+            let silent = now.saturating_sub(subscription.last_report).as_nanos();
+            subscription.last_report = if period == 0 {
+                now
+            } else {
+                let since_keep_alive = u64::try_from(silent % period).unwrap_or(0);
+                now.saturating_sub(Duration::from_nanos(since_keep_alive))
+            };
+        }
+    }
+
+    fn lose_subscriptions(&mut self, device: usize, cause: SubscriptionLossCause) {
+        let lost: Vec<SubscriptionId> = self
+            .subscriptions
+            .iter()
+            .filter(|(_, subscription)| subscription.device == device)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in lost {
+            if let Some(subscription) = self.subscriptions.remove(&id) {
+                self.push(ControllerEvent::SubscriptionLost {
+                    subscription: id,
+                    node: subscription.node,
+                    cause,
+                });
+            }
+        }
+    }
+
+    fn drop_subscriptions(&mut self, node: NodeId) {
+        self.subscriptions
+            .retain(|_, subscription| subscription.node != node);
+    }
+
+    fn set_attribute(
+        &mut self,
+        device: usize,
+        path: ConcreteAttributePath,
+        value: Value,
+    ) -> Result<(), Error> {
+        if !self.devices[device].store(&path, value) {
+            return Err(unknown_attribute(&path));
+        }
+        for subscription in self.subscriptions.values_mut() {
+            if subscription.device == device
+                && subscription.held
+                && subscription
+                    .attributes
+                    .iter()
+                    .any(|wanted| wanted.covers(&path))
+            {
+                subscription.dirty.insert(path);
+            }
+        }
+        self.flush_device(device);
+        Ok(())
+    }
+
+    /// Reports what the device's subscriptions have not seen yet, when the device can report.
+    fn flush_device(&mut self, device: usize) {
+        if !self.devices[device].online {
+            return;
+        }
+        let now = self.now;
+        let mut reports = Vec::new();
+        for (id, subscription) in &mut self.subscriptions {
+            if subscription.device != device || !subscription.held {
+                continue;
+            }
+            let content = &self.devices[device];
+            let attributes: Vec<AttributeReport> = core::mem::take(&mut subscription.dirty)
+                .into_iter()
+                .map(|path| content.report(path))
+                .collect();
+            let events = content.events_from(&subscription.events, subscription.next_event);
+            subscription.next_event = content.next_event_number;
+            if attributes.is_empty() && events.is_empty() {
+                continue;
+            }
+            subscription.last_report = now;
+            reports.push(ControllerEvent::Report {
+                subscription: *id,
+                node: subscription.node,
+                attributes,
+                events,
+            });
+        }
+        for report in reports {
+            self.push(report);
+        }
+    }
+
+    fn check_paths(&self, paths: usize) -> Result<(), Error> {
+        if paths == 0 {
+            return Err(Error::InvalidRequest {
+                reason: String::from("the request names no path"),
+            });
+        }
+        match self.capabilities.max_paths_per_request {
+            Some(max) if paths > max => Err(Error::CapacityExceeded {
+                what: "paths in one request",
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    fn write(
+        &mut self,
+        device: usize,
+        writes: Vec<AttributeWrite>,
+        timed: Option<Duration>,
+    ) -> Vec<WriteResult> {
+        let mut results = Vec::with_capacity(writes.len());
+        for write in writes {
+            let path = write.path;
+            let content = &self.devices[device];
+            let status = match content.clusters.get(&(path.endpoint, path.cluster)) {
+                None => content.missing(path.endpoint, path.cluster),
+                Some(cluster) => match cluster.attributes.get(&path.attribute) {
+                    None => Status::UnsupportedAttribute,
+                    Some(attribute) if !attribute.writable => Status::UnsupportedWrite,
+                    Some(attribute) if attribute.timed && timed.is_none() => {
+                        Status::NeedsTimedInteraction
+                    }
+                    Some(_)
+                        if write
+                            .data_version
+                            .is_some_and(|version| version != cluster.data_version) =>
+                    {
+                        Status::DataVersionMismatch
+                    }
+                    Some(_) => Status::Success,
+                },
+            };
+            if status.is_success() {
+                // The path was just found, so the write cannot miss it.
+                let _ = self.set_attribute(device, path, write.value);
+            }
+            results.push(WriteResult {
+                path,
+                status: status.into(),
+            });
+        }
+        results
+    }
+
+    fn invoke(
+        &mut self,
+        device: usize,
+        path: CommandPath,
+        fields: Value,
+        timed: Option<Duration>,
+    ) -> InvokeResult {
+        let content = &self.devices[device];
+        let command = match content.clusters.get(&(path.endpoint, path.cluster)) {
+            None => {
+                let status = match content.missing(path.endpoint, path.cluster) {
+                    Status::UnsupportedAttribute => Status::UnsupportedCommand,
+                    other => other,
+                };
+                return InvokeResult::Status(status.into());
+            }
+            Some(cluster) => match cluster.commands.get(&path.command) {
+                None => return InvokeResult::Status(Status::UnsupportedCommand.into()),
+                Some(command) => command.clone(),
+            },
+        };
+        if command.timed && timed.is_none() {
+            return InvokeResult::Status(Status::NeedsTimedInteraction.into());
+        }
+        self.devices[device].invocations.push(FakeInvocation {
+            path,
+            fields,
+            timed,
+        });
+        for effect in command.effects {
+            let (attribute, value) = match effect {
+                FakeEffect::Set(attribute, value) => (attribute, value),
+                FakeEffect::Toggle(attribute) => {
+                    let current =
+                        ConcreteAttributePath::new(path.endpoint, path.cluster, attribute);
+                    match self.devices[device].attribute(&current).map(|a| &a.value) {
+                        Some(Value::Bool(on)) => (attribute, Value::Bool(!on)),
+                        _ => continue,
+                    }
+                }
+            };
+            // An effect on an attribute the cluster does not have changes nothing.
+            let _ = self.set_attribute(
+                device,
+                ConcreteAttributePath::new(path.endpoint, path.cluster, attribute),
+                value,
+            );
+        }
+        command.answer
+    }
+
+    fn subscribe(
+        &mut self,
+        node: NodeId,
+        device: usize,
+        request: SubscribeRequest,
+    ) -> Result<SubscriptionId, Error> {
+        if let Some(max) = self.capabilities.max_subscriptions
+            && self.subscriptions.len() >= max
+        {
+            return Err(Error::CapacityExceeded {
+                what: "subscriptions",
+            });
+        }
+        if !request.keep_subscriptions {
+            // The device drops the controller's other subscriptions; the controller notices
+            // by their liveness.
+            self.settle_keep_alives(device);
+            for subscription in self.subscriptions.values_mut() {
+                if subscription.device == device {
+                    subscription.held = false;
+                }
+            }
+        }
+        let id = SubscriptionId::new(self.next_subscription);
+        self.next_subscription += 1;
+        let content = &self.devices[device];
+        let max_interval = content.max_interval.unwrap_or(request.max_interval);
+        let attributes = content.read(&request.attributes);
+        let events = content.events_from(&request.events, request.event_min.unwrap_or(0));
+        let next_event = content.next_event_number;
+        if !attributes.is_empty() || !events.is_empty() {
+            self.push(ControllerEvent::Report {
+                subscription: id,
+                node,
+                attributes,
+                events,
+            });
+        }
+        self.push(ControllerEvent::SubscriptionEstablished {
+            subscription: id,
+            node,
+            max_interval,
+        });
+        self.subscriptions.insert(
+            id,
+            Subscription {
+                node,
+                device,
+                attributes: request.attributes,
+                events: request.events,
+                max_interval,
+                last_report: self.now,
+                held: true,
+                dirty: BTreeSet::new(),
+                next_event,
+            },
+        );
+        Ok(id)
+    }
+
+    fn decommission(&mut self, node: NodeId, device: usize) {
+        if let Some(fabric) = self.fabric.as_ref() {
+            let root_key = fabric.root_public_key.clone();
+            let device = &mut self.devices[device];
+            device.fabrics.retain(|(key, _)| *key != root_key);
+            if device.fabrics.is_empty() {
+                // A device without a fabric is commissionable again.
+                device.window = Some(Window::Basic);
+            }
+        }
+        self.drop_subscriptions(node);
+    }
+}
+
+impl ControllerEngine for FakeControllerEngine {
+    fn start_controller(
+        &self,
+        identity: ControllerIdentity,
+        network: NetworkConfig,
+        _trust: AttestationTrust,
+        storage: Arc<dyn Storage>,
+    ) -> BoxFuture<'_, Result<Box<dyn ControllerRunning>, Error>> {
+        Box::pin(async move {
+            let generation = self
+                .shared
+                .change(|state| state.start(&identity, &network, &*storage))?;
+            let running: Box<dyn ControllerRunning> = Box::new(FakeControllerRunning {
+                shared: Arc::clone(&self.shared),
+                generation,
+            });
+            Ok(running)
+        })
+    }
+
+    fn controller_capabilities(&self) -> ControllerCapabilities {
+        self.shared.lock().capabilities
+    }
+}
+
+/// The running handle of a [`FakeControllerEngine`].
+#[derive(Debug)]
+struct FakeControllerRunning {
+    shared: Arc<Shared>,
+    generation: u64,
+}
+
+impl FakeControllerRunning {
+    /// A request to the device that is `node`: it fails at once when the device cannot be
+    /// reached, waits for the device's response delay on the fake's clock, and is then
+    /// answered by `answer` from the state of that moment.
+    fn request<T: Send + 'static>(
+        &self,
+        node: NodeId,
+        check: impl FnOnce(&State) -> Result<(), Error> + Send + 'static,
+        answer: impl FnOnce(&mut State, usize) -> Result<T, Error> + Send + 'static,
+    ) -> BoxFuture<'_, Result<T, Error>> {
+        let mut check = Some(check);
+        let mut answer = Some(answer);
+        let mut ready_at = None;
+        Box::pin(core::future::poll_fn(move |cx| {
+            self.shared.poll(cx, |state| {
+                if let Err(error) = state.require(self.generation) {
+                    return Poll::Ready(Err(error));
+                }
+                if let Some(check) = check.take()
+                    && let Err(error) = check(state)
+                {
+                    return Poll::Ready(Err(error));
+                }
+                let device = match state.reachable(node) {
+                    Ok(device) => device,
+                    Err(error) => return Poll::Ready(Err(error)),
+                };
+                let due = *ready_at.get_or_insert_with(|| {
+                    state
+                        .now
+                        .saturating_add(state.devices[device].response_delay)
+                });
+                if state.now < due {
+                    return Poll::Pending;
+                }
+                match answer.take() {
+                    Some(answer) => Poll::Ready(answer(state, device)),
+                    // Polled again after completion.
+                    None => Poll::Ready(Err(Error::NotRunning)),
+                }
+            })
+        }))
+    }
+}
+
+impl ControllerRunning for FakeControllerRunning {
+    fn fabric(&self) -> BoxFuture<'_, Result<ControllerFabricInfo, Error>> {
+        Box::pin(async move {
+            let state = self.shared.lock();
+            state.require(self.generation)?;
+            state.fabric.clone().ok_or(Error::NotRunning)
+        })
+    }
+
+    fn discover(
+        &self,
+        filter: CommissionableFilter,
+        _window: Duration,
+    ) -> BoxFuture<'_, Result<Vec<Commissionable>, Error>> {
+        Box::pin(async move {
+            let state = self.shared.lock();
+            state.require(self.generation)?;
+            Ok(state
+                .devices
+                .iter()
+                .enumerate()
+                .filter_map(|(index, device)| {
+                    let window = device.window.filter(|_| device.online)?;
+                    Some(Commissionable {
+                        instance_name: format!("{:016X}", mix(index as u64)),
+                        addresses: vec![device.address],
+                        discriminator: device.discriminator,
+                        vendor_id: Some(device.vendor_id),
+                        product_id: Some(device.product_id),
+                        device_type: None,
+                        device_name: device.device_name.clone(),
+                        window,
+                    })
+                })
+                .filter(|device| filter.fits(device))
+                .collect())
+        })
+    }
+
+    fn commission(
+        &self,
+        target: PairingTarget,
+        node: NodeId,
+        policy: AttestationPolicy,
+    ) -> BoxFuture<'_, Result<CommissionedNode, Error>> {
+        let mut begin = Some((target, policy));
+        Box::pin(core::future::poll_fn(move |cx| {
+            // The first poll begins the commissioning; its first step is an event at once, so
+            // the world changes even though this future stays pending.
+            if let Some((target, policy)) = begin.take() {
+                let begun = self.shared.change(|state| {
+                    state.require(self.generation)?;
+                    state.begin_commissioning(target, node, policy)
+                });
+                if let Err(error) = begun {
+                    return Poll::Ready(Err(error));
+                }
+            }
+            self.shared.poll(cx, |state| {
+                if state.generation != self.generation {
+                    return Poll::Ready(Err(Error::NotRunning));
+                }
+                match state.jobs.get(&node) {
+                    Some(job) if job.outcome.is_none() => Poll::Pending,
+                    Some(_) => {
+                        let outcome = state.jobs.remove(&node).and_then(|job| job.outcome);
+                        Poll::Ready(outcome.unwrap_or(Err(Error::NotRunning)))
+                    }
+                    None => Poll::Ready(Err(Error::NotRunning)),
+                }
+            })
+        }))
+    }
+
+    fn cancel_commissioning(&self, node: NodeId) -> BoxFuture<'_, Result<(), Error>> {
+        Box::pin(async move {
+            self.shared.change(|state| {
+                state.require(self.generation)?;
+                match state.jobs.get_mut(&node) {
+                    Some(job) if job.outcome.is_none() => {
+                        job.outcome = Some(Err(Error::CommissioningCancelled(node)));
+                        Ok(())
+                    }
+                    _ => Err(Error::NoCommissioning(node)),
+                }
+            })
+        })
+    }
+
+    fn decommission(&self, node: NodeId) -> BoxFuture<'_, Result<(), Error>> {
+        self.request(
+            node,
+            |_| Ok(()),
+            move |state, device| {
+                state.decommission(node, device);
+                Ok(())
+            },
+        )
+    }
+
+    fn forget(&self, node: NodeId) -> BoxFuture<'_, Result<(), Error>> {
+        Box::pin(async move {
+            self.shared.change(|state| {
+                state.require(self.generation)?;
+                state.drop_subscriptions(node);
+                Ok(())
+            })
+        })
+    }
+
+    fn read(
+        &self,
+        node: NodeId,
+        attributes: Vec<AttributePath>,
+    ) -> BoxFuture<'_, Result<Vec<AttributeReport>, Error>> {
+        let paths = attributes.len();
+        self.request(
+            node,
+            move |state| state.check_paths(paths),
+            move |state, device| Ok(state.devices[device].read(&attributes)),
+        )
+    }
+
+    fn write(
+        &self,
+        node: NodeId,
+        writes: Vec<AttributeWrite>,
+        timed: Option<Duration>,
+    ) -> BoxFuture<'_, Result<Vec<WriteResult>, Error>> {
+        let paths = writes.len();
+        self.request(
+            node,
+            move |state| state.check_paths(paths),
+            move |state, device| Ok(state.write(device, writes, timed)),
+        )
+    }
+
+    fn invoke(
+        &self,
+        node: NodeId,
+        command: CommandPath,
+        fields: Value,
+        timed: Option<Duration>,
+    ) -> BoxFuture<'_, Result<InvokeResult, Error>> {
+        self.request(
+            node,
+            |_| Ok(()),
+            move |state, device| Ok(state.invoke(device, command, fields, timed)),
+        )
+    }
+
+    fn subscribe(
+        &self,
+        node: NodeId,
+        request: SubscribeRequest,
+    ) -> BoxFuture<'_, Result<SubscriptionId, Error>> {
+        let paths = request.attributes.len() + request.events.len();
+        let ordered = request.min_interval <= request.max_interval;
+        self.request(
+            node,
+            move |state| {
+                state.check_paths(paths)?;
+                if ordered {
+                    Ok(())
+                } else {
+                    Err(Error::InvalidRequest {
+                        reason: String::from("the minimum interval exceeds the maximum interval"),
+                    })
+                }
+            },
+            move |state, device| state.subscribe(node, device, request),
+        )
+    }
+
+    fn unsubscribe(&self, subscription: SubscriptionId) -> BoxFuture<'_, Result<(), Error>> {
+        Box::pin(async move {
+            self.shared.change(|state| {
+                state.require(self.generation)?;
+                state
+                    .subscriptions
+                    .remove(&subscription)
+                    .map(|_| ())
+                    .ok_or(Error::UnknownSubscription(subscription))
+            })
+        })
+    }
+
+    fn capabilities(&self) -> ControllerCapabilities {
+        self.shared.lock().capabilities
+    }
+
+    fn next_event(&self) -> BoxFuture<'_, Result<ControllerEvent, Error>> {
+        Box::pin(core::future::poll_fn(move |cx| {
+            self.shared
+                .poll(cx, |state| state.poll_event(self.generation))
+        }))
+    }
+
+    fn stop(&self) -> BoxFuture<'_, Result<(), Error>> {
+        Box::pin(async move { self.shared.change(|state| state.stop(self.generation)) })
+    }
+}

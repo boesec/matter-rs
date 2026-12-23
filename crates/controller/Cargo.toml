@@ -1,0 +1,26 @@
+[package]
+name = "matter-rs-controller"
+description = "Controller role of matter-rs: commission and control Matter devices."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[features]
+default = ["std"]
+# Links the standard library. Without it the crate is `no_std` and relies on `alloc` only.
+std = ["matter-rs-engine/std", "thiserror/std"]
+
+[dependencies]
+# The controller contract of the facade is a feature of the facade, off by default.
+matter-rs-engine = { workspace = true, features = ["controller"] }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+matter-rs-engine = { workspace = true, features = ["testing"] }
+proptest = { workspace = true }
+
+[lints]
+workspace = true

@@ -1730,6 +1730,7 @@ dependencies = [
  "matter-rs-adapter-mqtt",
  "matter-rs-bridge",
  "matter-rs-config",
+ "matter-rs-controller",
  "matter-rs-engine",
  "matter-rs-engine-rsmatter",
  "matter-rs-mgmt-api",
@@ -1807,6 +1808,15 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "toml 1.1.8+spec-1.1.0",
+]
+
+[[package]]
+name = "matter-rs-controller"
+version = "0.0.0"
+dependencies = [
+ "matter-rs-engine",
+ "proptest",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

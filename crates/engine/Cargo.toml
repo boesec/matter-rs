@@ -14,11 +14,16 @@ default = ["std"]
 # feature also enables the storage back-ends that need files or locks (`DirectoryStorage`,
 # `MemoryStorage`).
 std = ["thiserror/std"]
+# The controller contract: the `controller` module, the controller errors and
+# `Engine::controller`. Off by default, so that a product without the controller role is built
+# exactly as it was before the contract existed; the controller role crate turns it on.
+controller = []
 # The in-memory fake engine and the `block_on` helper that product crates test against, and
-# the contract suite every engine implementation runs. It implies `std`: the fake engine is
+# the contract suites every engine implementation runs, with the fake controller engine and
+# the controller suite, for which it implies `controller`. It implies `std`: the fake engine is
 # `Send + Sync` and needs a lock, which the facade has no runtime-free, standard-library-free
 # source for.
-testing = ["std"]
+testing = ["std", "controller"]
 
 [dependencies]
 thiserror = { workspace = true }
@@ -32,6 +37,14 @@ required-features = ["testing"]
 
 [[test]]
 name = "contract_fake"
+required-features = ["testing"]
+
+[[test]]
+name = "controller_contract_fake"
+required-features = ["testing"]
+
+[[test]]
+name = "fake_controller"
 required-features = ["testing"]
 
 [lints]

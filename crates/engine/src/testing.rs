@@ -9,6 +9,9 @@
 //! attribute change and every emitted event. Capacity limits are configurable so that the error
 //! paths of a product can be tested.
 //!
+//! The controller side has a fake of its own: [`FakeControllerEngine`] with its simulated
+//! [`FakeDevice`]s and a clock the test moves; see the documentation of those types.
+//!
 //! This is how product crates are tested: the product gets a `Box<dyn Engine>` (a clone of the
 //! fake), the test keeps the fake and drives it. [`block_on`] runs a future to completion on the
 //! current thread, so a test needs no runtime.
@@ -18,6 +21,8 @@
 //! product answers or the node stops), commissioning window timeouts are ignored, the pairing
 //! information is a placeholder that encodes the discriminator and the passcode but is not a
 //! valid Matter payload, and fabrics live in memory of the fake instead of in the storage.
+
+mod controller;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
@@ -42,6 +47,11 @@ use crate::secret::Secret;
 use crate::status::Status;
 use crate::storage::Storage;
 use crate::value::Value;
+
+pub use controller::{
+    FakeAttribute, FakeCluster, FakeCommand, FakeControllerEngine, FakeDevice, FakeDeviceConfig,
+    FakeEffect, FakeEndpoint, FakeInvocation, LIVENESS_ALLOWANCE, light,
+};
 
 /// The global `FeatureMap` attribute, which the fake reports for the Descriptor cluster.
 const DESCRIPTOR_FEATURE_MAP: AttributeId = AttributeId::new(0xFFFC);

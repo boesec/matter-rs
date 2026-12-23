@@ -39,7 +39,7 @@ $steps = @(
     @{ Name = 'fuzz-config';       Args = @('check', '--manifest-path', 'crates/config/fuzz/Cargo.toml', '--bins') },
     # The no_std tier must build without the standard library; the target comes from
     # rust-toolchain.toml and needs no linker for `cargo check`.
-    @{ Name = 'no_std';        Args = @('check', '-p', 'matter-rs-engine', '-p', 'matter-rs-adapter-api', '-p', 'matter-rs-bridge', '--no-default-features', '--target', 'thumbv7em-none-eabihf') },
+    @{ Name = 'no_std';        Args = @('check', '-p', 'matter-rs-engine', '-p', 'matter-rs-adapter-api', '-p', 'matter-rs-bridge', '-p', 'matter-rs-controller', '--no-default-features', '--target', 'thumbv7em-none-eabihf') },
     # A minimal build of the binary selects only its own features; the default build is the
     # one that ships. The minimal build is linted and its own tests run: the configuration, the
     # binary's unit tests, the command line and the optional parts it leaves out (JSON logging,
