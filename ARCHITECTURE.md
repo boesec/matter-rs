@@ -223,7 +223,7 @@ Features of the binary package `matter-rs`:
 | `journald` | on | Logging to the systemd journal (`[log] journald = true`, Linux) |
 | `log-json` | on | JSON log lines (`[log] format = "json"`); without it the validation refuses the format, naming the feature |
 | `schema` | on | `matter-rs schema`: the JSON schema and the Markdown reference of the configuration file; without it the subcommand exits with code 2, naming the feature. Loading and validating a file work the same without it |
-| `role-controller` | off | `matter-rs-controller` and the controller parts above it (release 2; added with the crate) |
+| `role-controller` | off | `matter-rs-controller` and the controller parts above it (release 2). So far it only links the role crate: the service has no controller function yet, and a build without the feature is unchanged by it |
 | `mgmt-api` | off | `matter-rs-mgmt-api`, the local management API, and the `[management]` section of the config; without it the validation refuses the section, naming the feature, and no HTTP stack is built |
 | `ui` | off | `matter-rs-ui`, which implies `mgmt-api` (added with the crate) |
 | `clusters-<group>` | per group | A group of cluster implementations in the bridge role; the groups are defined with the bridge |

@@ -5,7 +5,8 @@
 //!
 //! A second kind of rule is about what a build contains: the HTTP stack of the management API
 //! is resolved only with the feature `mgmt-api`, which is off by default
-//! (`no_http_stack_without_feature`).
+//! (`no_http_stack_without_feature`), and the controller role only with the feature
+//! `role-controller`, which is off by default too (`controller_role_only_with_its_feature`).
 //!
 //! The checker is pure (packages in, violations out) so that it can be tested with fabricated
 //! violations: a test that only ever sees the real, correct workspace would not prove that it
@@ -441,4 +442,36 @@ fn no_http_stack_without_feature() {
             "`mgmt-api` does not resolve {expected}: {packages:?}"
         );
     }
+}
+
+/// The controller role is part of a build only with the feature `role-controller`, which is
+/// off by default; with it, the role crate is the only crate the build gains.
+#[test]
+fn controller_role_only_with_its_feature() {
+    const CONTROLLER: &str = "matter-rs-controller";
+    let minimal = &["--no-default-features", "--features", "role-bridge"][..];
+    for (profile, arguments) in [("minimal bridge", minimal), ("default", &[][..])] {
+        let packages = resolved_packages(arguments);
+        assert!(
+            packages.contains("matter-rs-bridge"),
+            "{profile}: the build contains the bridge role"
+        );
+        assert!(
+            !packages.contains(CONTROLLER),
+            "{profile}: {CONTROLLER} is linked without the feature `role-controller`"
+        );
+    }
+
+    let without = resolved_packages(minimal);
+    let with = resolved_packages(&[
+        "--no-default-features",
+        "--features",
+        "role-bridge,role-controller",
+    ]);
+    let gained: Vec<&String> = with.difference(&without).collect();
+    assert_eq!(
+        gained,
+        [CONTROLLER],
+        "`role-controller` adds the role crate and nothing else"
+    );
 }
