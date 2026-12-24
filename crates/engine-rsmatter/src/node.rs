@@ -254,10 +254,10 @@ fn run_node(
     block_on(im.startup()).map_err(|e| facade_error(&e))?;
     let responder = DefaultResponder::new(&im);
 
-    let matter_socket: Async<UdpSocket> = Async::new_nonblocking(matter_socket)
+    let matter_socket: Async<UdpSocket> = network::register(matter_socket)
         .map_err(|e| io_error("registering the Matter socket", &e))?;
-    let mdns_socket: Async<UdpSocket> = Async::new_nonblocking(mdns_socket)
-        .map_err(|e| io_error("registering the mDNS socket", &e))?;
+    let mdns_socket: Async<UdpSocket> =
+        network::register(mdns_socket).map_err(|e| io_error("registering the mDNS socket", &e))?;
     #[cfg(feature = "controller")]
     let tasks = LocalTasks::new();
     #[cfg(feature = "controller")]
