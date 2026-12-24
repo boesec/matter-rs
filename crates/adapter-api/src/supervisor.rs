@@ -7,6 +7,13 @@
 //! the bridge's events: commands are routed to the adapter that owns the device, everything else
 //! (commissioning, fabrics, the stop) is published on [`Supervisor::events`].
 //!
+//! A device an adapter added in confirm mode
+//! ([`DeviceOptions::confirm_commands`](matter_rs_bridge::DeviceOptions::confirm_commands))
+//! waits for its adapter's confirmation of every typed command. The supervisor answers such a
+//! command `Failure` at once, with a log line, when the device is unreachable or its adapter does
+//! not run, so that the client does not wait for the response timeout of a command nobody can
+//! confirm.
+//!
 //! The supervisor also keeps the adapters informed about the node: every context offers the
 //! node's identity (set by the host with [`Supervisor::set_node_identity`]) and its
 //! commissioning state, which the supervisor reads from the bridge when the run starts and again
@@ -690,7 +697,24 @@ impl Inner {
     }
 
     /// Hands a command to the adapter that owns the device, or answers it when it cannot.
+    ///
+    /// A command that waits for its confirmation is answered `Failure` at once when its device
+    /// is unreachable: nobody can confirm it, and the client should not wait for the timeout.
     async fn route(&self, command: CommandEvent) {
+        if command.confirmation.is_some()
+            && self
+                .bridge
+                .device(&command.key)
+                .is_some_and(|device| !device.is_reachable())
+        {
+            log::info!(
+                "command for device {} not confirmed: the device is unreachable; answered \
+                 Failure",
+                command.key
+            );
+            fail(command, Status::Failure).await;
+            return;
+        }
         let owner = self.ownership.owner_of(&command.key);
         let run = owner.as_ref().and_then(|owner| {
             lock(&self.slots)
@@ -706,11 +730,20 @@ impl Inner {
             },
             None => (command, Status::Failure),
         };
-        log::debug!(
-            "command for device {} is not delivered (owner {:?}): answered {status:?}",
-            command.key,
-            owner.map(|owner| owner.id.to_string())
-        );
+        if command.confirmation.is_some() {
+            log::info!(
+                "command for device {} not confirmed: its adapter {} does not run; answered \
+                 {status:?}",
+                command.key,
+                owner.map_or_else(|| String::from("(none)"), |owner| owner.id.to_string())
+            );
+        } else {
+            log::debug!(
+                "command for device {} is not delivered (owner {:?}): answered {status:?}",
+                command.key,
+                owner.map(|owner| owner.id.to_string())
+            );
+        }
         fail(command, status).await;
     }
 
@@ -777,8 +810,12 @@ impl Inner {
 }
 
 /// Answers a command the adapter will not see: a raw command or write still waits for its
-/// answer; a typed command was answered by the bridge already and is dropped.
+/// answer, and so does a typed command of a device in confirm mode; any other typed command was
+/// answered by the bridge already and is dropped.
 async fn fail(command: CommandEvent, status: Status) {
+    if let Some(confirmation) = command.confirmation {
+        let _ = confirmation.fail(status).await;
+    }
     match command.command {
         DeviceCommand::Raw { response, .. } | DeviceCommand::Write { response, .. } => {
             let _ = response.fail(status).await;
