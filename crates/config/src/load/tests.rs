@@ -461,6 +461,73 @@ items.temperature.factor = 100
     }
 
     #[test]
+    fn confirm_commands_is_read_per_adapter_and_per_device() {
+        let text = format!(
+            "{MINIMAL}[bridge]\n[adapters.home]\nkind = \"mqtt\"\nurl = \"mqtt://b\"\n\
+             confirm_commands = true\n\n\
+             [devices.lamp]\nkind = \"on-off-light\"\nadapter = \"home\"\n\
+             mapping = {{ source = \"hue/lamp\" }}\n\n\
+             [devices.plug]\nkind = \"on-off-plug-in-unit\"\nadapter = \"home\"\n\
+             mapping = {{ source = \"hue/plug\", confirm_commands = false }}\n\n\
+             [adapters.away]\nkind = \"mqtt\"\nurl = \"mqtt://b\"\n"
+        );
+        let loaded = loaded(&text);
+        let config = &loaded.config;
+        let AdapterConfig::Mqtt(home) = &config.adapters["home"] else {
+            panic!("not an MQTT adapter");
+        };
+        assert!(home.confirm_commands);
+        let AdapterConfig::Mqtt(away) = &config.adapters["away"] else {
+            panic!("not an MQTT adapter");
+        };
+        assert!(!away.confirm_commands, "off by default");
+        let DeviceMapping::Mqtt(lamp) = &config.devices["lamp"].mapping;
+        assert_eq!(lamp.confirm_commands, None, "the adapter's setting applies");
+        let DeviceMapping::Mqtt(plug) = &config.devices["plug"].mapping;
+        assert_eq!(plug.confirm_commands, Some(false));
+        assert!(warnings(&loaded).is_empty());
+
+        // The device's setting wins over the adapter's when the adapter resolves it.
+        let resolve = |mapping: &matter_rs_adapter_mqtt::Mapping| {
+            let definitions = config.mqtt_devices("home");
+            let definition = definitions
+                .iter()
+                .find(|definition| definition.mapping.source == mapping.source)
+                .expect("the device is defined");
+            matter_rs_adapter_mqtt::mapping::resolve(definition)
+                .expect("the mapping resolves")
+                .confirm_commands
+                .unwrap_or(home.confirm_commands)
+        };
+        assert!(resolve(lamp));
+        assert!(!resolve(plug));
+    }
+
+    #[test]
+    fn confirm_commands_warns_about_commands_without_echo() {
+        // A covering without `position` and `moving` cannot show any of its commands; a lamp
+        // that confirms its commands is fine, and so is a covering that does not confirm.
+        let text = format!(
+            "{MINIMAL}[bridge]\n[adapters.home]\nkind = \"mqtt\"\nurl = \"mqtt://b\"\n\n\
+             [devices.blind]\nkind = \"window-covering\"\nadapter = \"home\"\n\
+             mapping = {{ source = \"hm/blind\", confirm_commands = true }}\n\n\
+             [devices.shade]\nkind = \"window-covering\"\nadapter = \"home\"\n\
+             mapping = {{ source = \"hm/shade\" }}\n\n\
+             [devices.lamp]\nkind = \"on-off-light\"\nadapter = \"home\"\n\
+             mapping = {{ source = \"hue/lamp\", confirm_commands = true }}\n"
+        );
+        let loaded = loaded(&text);
+        let warnings = warnings(&loaded);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("device `blind`")
+                && warnings[0].contains("open, close, stop")
+                && warnings[0].contains("answered at once"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
     fn missing_required_mapping_is_an_error_with_location() {
         // A colour temperature light needs the physical bounds, which have no default item.
         let text = format!(
@@ -519,7 +586,7 @@ items.temperature.factor = 100
                  `[devices.lamp.mapping]`",
                 "config.toml:12:13: error: unknown key `topic` in `[devices.lamp.mapping]`; \
                  expected one of `source`, `source_availability`, `availability`, `online`, `query`, \
-                 `items`, `events`, `travel_timeout`, `parts`",
+                 `items`, `events`, `travel_timeout`, `parts`, `confirm_commands`",
             ]
         );
     }

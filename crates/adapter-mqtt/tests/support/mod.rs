@@ -645,6 +645,40 @@ impl Harness {
         config: Config,
         devices: Vec<DeviceDefinition>,
     ) -> Self {
+        Self::start_full(
+            fake,
+            storage,
+            config,
+            devices,
+            Options::default().response_timeout,
+        )
+        .await
+    }
+
+    /// Like [`start`](Self::start), with the time the bridge waits for an adapter's answer
+    /// or confirmation before it answers `Failure`.
+    pub async fn start_with_response_timeout(
+        config: Config,
+        devices: Vec<DeviceDefinition>,
+        response_timeout: Duration,
+    ) -> Self {
+        Self::start_full(
+            FakeEngine::new(),
+            Arc::new(MemoryStorage::new()),
+            config,
+            devices,
+            response_timeout,
+        )
+        .await
+    }
+
+    async fn start_full(
+        fake: FakeEngine,
+        storage: Arc<MemoryStorage>,
+        config: Config,
+        devices: Vec<DeviceDefinition>,
+        response_timeout: Duration,
+    ) -> Self {
         let bridge = Bridge::start_with(
             Box::new(fake.clone()),
             identity(),
@@ -652,8 +686,8 @@ impl Harness {
             Attestation::Test,
             storage,
             Options {
+                response_timeout,
                 timer: Some(Arc::new(TokioTimer)),
-                ..Options::default()
             },
         )
         .await

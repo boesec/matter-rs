@@ -84,6 +84,17 @@ pub struct Config {
     /// which is never published.
     #[serde(default)]
     pub commissioning_set: bool,
+    /// Answer a controller's command for a device only once the device confirmed it: the
+    /// bridge waits until the device's source reports the commanded value (or, for a level, a
+    /// colour or a window covering, that the device is on its way there) on its status topic,
+    /// and answers `Failure` without changing anything when that does not happen within the
+    /// bridge's response timeout of 3 seconds, or at once when the device is unreachable. Off
+    /// by default: the bridge answers at once and sends the command afterwards. On, a
+    /// controller learns when a command did not reach the device, and every command takes as
+    /// long as the device needs to report. `confirm_commands` in a device's `mapping` overrides
+    /// this for the device. What counts as the confirmation is listed in `doc/mqtt.md`.
+    #[serde(default)]
+    pub confirm_commands: bool,
     /// Seconds between keep-alive pings when nothing else is sent; `0` switches them off.
     #[serde(default = "default_keep_alive")]
     pub keep_alive: u16,

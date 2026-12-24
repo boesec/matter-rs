@@ -13,8 +13,8 @@ use matter_rs_adapter_api::{
     PartDefinition, Supervisor, SupervisorOptions, TokioTimer, WindowDuration,
 };
 use matter_rs_bridge::{
-    Attribute, Bridge, BridgeEvent, DeviceCommand, DeviceHandle, DeviceKey, DeviceKind, DeviceSpec,
-    InitialValues, Options, PartSpec,
+    Attribute, Bridge, BridgeEvent, DEFAULT_RESPONSE_TIMEOUT, DeviceCommand, DeviceHandle,
+    DeviceKey, DeviceKind, DeviceOptions, DeviceSpec, InitialValues, Options, PartSpec,
 };
 use matter_rs_engine::testing::FakeEngine;
 use matter_rs_engine::{
@@ -1745,4 +1745,74 @@ async fn each_batch_of_devices_writes_the_numbering_once() {
 
     supervisor.shutdown();
     task.await.unwrap().expect("orderly shutdown");
+}
+
+#[tokio::test(start_paused = true)]
+async fn confirm_mode_waits_for_the_adapter_and_fails_at_once_when_nobody_can_confirm() {
+    const ON_OFF_ATTRIBUTE: AttributeId = AttributeId::new(0x0000);
+    let mock = MockControl::new();
+    // A failed adapter stays down for the test.
+    let options = SupervisorOptions {
+        initial_backoff: Duration::from_secs(3600),
+        ..SupervisorOptions::default()
+    };
+    let harness = Harness::start(options, &[("lights", &mock)]).await;
+    mock.wait_until_running().await;
+    let (spec, initial) = light("lamp");
+    let lamp = mock
+        .add_device_with(
+            spec,
+            initial,
+            DeviceOptions::new().with_confirm_commands(true),
+        )
+        .await
+        .expect("added");
+    assert!(lamp.confirms_commands());
+
+    // The adapter runs and the lamp is reachable: the client waits for the confirmation.
+    let pending = tokio::spawn({
+        let fake = harness.fake.clone();
+        async move { fake.invoke(ep(2), ON_OFF, ON, Value::Null).await }
+    });
+    let command = mock.next_command().await.expect("a command arrives");
+    assert_eq!(command.command, DeviceCommand::SetOnOff { on: true });
+    assert_eq!(
+        harness.read(2, ON_OFF, ON_OFF_ATTRIBUTE),
+        Some(Value::Bool(false))
+    );
+    let confirmation = command.confirmation.expect("a confirmation");
+    assert_eq!(confirmation.confirm().await.unwrap(), Some(Status::Success));
+    assert_eq!(pending.await.unwrap().unwrap().status, Status::Success);
+    assert_eq!(
+        harness.read(2, ON_OFF, ON_OFF_ATTRIBUTE),
+        Some(Value::Bool(true))
+    );
+
+    // The lamp is unreachable: `Failure` at once, well before the response timeout, and the
+    // adapter never sees the command.
+    lamp.set_reachable(false).await.unwrap();
+    let asked = Instant::now();
+    assert_eq!(harness.invoke(2, ON_OFF, OFF).await, Status::Failure);
+    assert!(asked.elapsed() < DEFAULT_RESPONSE_TIMEOUT);
+    assert_eq!(
+        harness.read(2, ON_OFF, ON_OFF_ATTRIBUTE),
+        Some(Value::Bool(true))
+    );
+
+    // The adapter is down; even a lamp that still counts as reachable is answered `Failure` at
+    // once.
+    mock.fail(Error::Connection("gone".into()));
+    harness
+        .wait_health(0, |health| matches!(health, Health::Restarting { .. }))
+        .await;
+    lamp.set_reachable(true).await.unwrap();
+    let asked = Instant::now();
+    assert_eq!(harness.invoke(2, ON_OFF, OFF).await, Status::Failure);
+    assert!(asked.elapsed() < DEFAULT_RESPONSE_TIMEOUT);
+    assert_eq!(
+        harness.read(2, ON_OFF, ON_OFF_ATTRIBUTE),
+        Some(Value::Bool(true))
+    );
+
+    harness.shutdown().await.expect("orderly shutdown");
 }

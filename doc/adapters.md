@@ -150,7 +150,8 @@ restarts for exactly these attributes; else `stand_in`, which is no value of the
 last case the attribute is listed by `awaited()`, and your adapter keeps the device unreachable
 until the list is empty, that is until it has reported a value with `set`.
 
-Commands arrive on `ctx.commands()` as `CommandEvent { key, part, command }`. The typed variants
+Commands arrive on `ctx.commands()` as `CommandEvent { key, part, command, confirmation }`;
+`confirmation` is `None` unless the device is in confirm mode (see below). The typed variants
 of `DeviceCommand` carry *target values*: the bridge has already set the attributes and answered
 the controller, and tells you what the device should do now: `SetOnOff { on }`, `SetLevel {
 level, transition, on_off }`, `SetColorTemperature { mireds, transition }`, `SetHue`,
@@ -162,6 +163,37 @@ part): `Raw { cluster, command, payload, response }` and `Write { attribute, val
 Answer them through the `ResponseHandle` (`succeed()`, `fail(status)`, `respond(response)`);
 an unanswered one is answered `Failure` by the bridge after its response timeout. The enum is
 `#[non_exhaustive]`: always keep a `_ => {}` arm.
+
+#### Confirm mode: answering only what the device took
+
+Answering first is fast, but a controller then hears `Success` for a command that never reached
+the device: a dead source, a lost broker connection, a device that refuses. An adapter that can
+tell when a device took a command may offer *confirm mode* per device: add the device with
+`DeviceOptions::new().with_confirm_commands(true)` (`ctx.devices().add_with(spec, initial,
+options)`). Its typed commands that ask the device to do something
+(`DeviceCommand::confirmable()`, every typed variant except `Rename` and `Written`) then arrive
+with `CommandEvent::confirmation: Some(Confirmation)`, and the bridge has neither answered nor
+set anything yet. The controller waits until you:
+
+- call `confirmation.confirm()` once the device showed that it took the command: the bridge
+  sets the target values and answers `Success`. A request that became several commands (a
+  setpoint that moves the other one with it) hands each its own confirmation; it succeeds when
+  all of them are confirmed (`confirm()` returns `None` until the last).
+- call `confirmation.fail(status)` when the device cannot take it: the controller gets `status`
+  and nothing changes.
+
+Dropping the confirmation, or letting the bridge's response timeout pass
+(`confirmation.timeout()`, 3 seconds by default), answers `Failure` without any change; a late
+`confirm()` returns an error. The supervisor answers `Failure` at once, without your adapter
+seeing the command, when the device is unreachable or your adapter does not run. A command you
+have no way to check should be confirmed at once, so that the device behaves as without the
+mode.
+
+The trade-off is yours to document for your users: confirm mode makes a controller wait for
+every command as long as the device needs to show it, and turns a slow or silent source into
+failed commands, in exchange for answers that say what happened. Keep the default off unless
+your source reliably reports what it did. The MQTT adapter's rules are in `doc/mqtt.md`
+(`confirm_commands`).
 
 A controller needs the Operate privilege to write an attribute, or Manage where the Matter
 specification asks for it (`SystemMode`, `StartUpOnOff`, the setpoint limits, `NodeLabel`, ...);
@@ -469,7 +501,8 @@ What the supervisor guarantees:
 - **Routing by ownership**: a command for a device reaches the adapter that added it. While that
   adapter is down, raw commands and writes are answered `Failure`; when its queue is full,
   `Busy`. Typed commands were answered by the bridge already and are dropped, the device shows
-  unreachable.
+  unreachable; those of a device in confirm mode are answered `Failure` (or `Busy`) like raw
+  commands, and `Failure` at once when the device is unreachable.
 - **Node events** that are not commands (commissioning changes, fabrics added or removed, the
   stop) are available on `events()`.
 - **Node information** for every adapter: the identity the host sets with

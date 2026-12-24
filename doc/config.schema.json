@@ -359,6 +359,11 @@
               "description": "Let MQTT clients open and close the commissioning window of the node: with `true` the\nbridge subscribes to `<name>/set/commissioning/window_open` and takes `true` or `1`\n(open for 900 seconds), a number of seconds from 180 to 900 (open for that long) and\n`false` or `0` (close). Off by default: everybody who may publish on the broker can\nthen make the node commissionable. A controller still needs the setup code to join,\nwhich is never published.",
               "default": false
             },
+            "confirm_commands": {
+              "type": "boolean",
+              "description": "Answer a controller's command for a device only once the device confirmed it: the\nbridge waits until the device's source reports the commanded value (or, for a level, a\ncolour or a window covering, that the device is on its way there) on its status topic,\nand answers `Failure` without changing anything when that does not happen within the\nbridge's response timeout of 3 seconds, or at once when the device is unreachable. Off\nby default: the bridge answers at once and sends the command afterwards. On, a\ncontroller learns when a command did not reach the device, and every command takes as\nlong as the device needs to report. `confirm_commands` in a device's `mapping` overrides\nthis for the device. What counts as the confirmation is listed in `doc/mqtt.md`.",
+              "default": false
+            },
             "keep_alive": {
               "type": "integer",
               "format": "uint16",

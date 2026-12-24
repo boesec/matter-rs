@@ -7,7 +7,7 @@ use matter_rs_engine::{
     ClusterId, CommandId, CommissioningState, FabricIndex, FabricInfo, StopReason, Value,
 };
 
-use crate::bridge::ResponseHandle;
+use crate::bridge::{Confirmation, ResponseHandle};
 use crate::ids::thermostat;
 use crate::model::{Attribute, DeviceKey, PartIndex};
 
@@ -15,7 +15,11 @@ use crate::model::{Attribute, DeviceKey, PartIndex};
 ///
 /// The typed variants carry *target values*: the bridge has already set the resulting attribute
 /// values on the endpoint and answered the Matter client, and tells the adapter what the device
-/// should now do. A `transition` is the time the client asked the change to take; it is a hint
+/// should now do. For a device in confirm mode
+/// ([`DeviceOptions::confirm_commands`](crate::DeviceOptions::confirm_commands)) the
+/// [confirmable](Self::confirmable) ones come with a [`Confirmation`] in their
+/// [`CommandEvent`] instead: the client waits, and the bridge sets the values only once the
+/// adapter confirmed. A `transition` is the time the client asked the change to take; it is a hint
 /// for the device, the bridge does not animate anything, and `None` means the device's default.
 ///
 /// [`Raw`](Self::Raw) and [`Write`](Self::Write) are the escapes for the extra clusters of a
@@ -155,6 +159,21 @@ pub enum DeviceCommand {
     },
 }
 
+impl DeviceCommand {
+    /// Whether the command asks the device to do something, so that a device in confirm mode
+    /// waits for the adapter's confirmation: every typed command except
+    /// [`Rename`](Self::Rename) and [`Written`](Self::Written), which the bridge serves and
+    /// keeps itself, and the escapes [`Raw`](Self::Raw) and [`Write`](Self::Write), which
+    /// carry a [`ResponseHandle`] of their own.
+    #[must_use]
+    pub fn confirmable(&self) -> bool {
+        !matches!(
+            self,
+            Self::Rename(_) | Self::Written { .. } | Self::Raw { .. } | Self::Write { .. }
+        )
+    }
+}
+
 /// A system mode a controller can switch a thermostat to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -204,6 +223,10 @@ pub struct CommandEvent {
     pub part: Option<PartIndex>,
     /// The command.
     pub command: DeviceCommand,
+    /// For a device in confirm mode, how the adapter tells the bridge that the device took the
+    /// command; the Matter client waits until it does. `None` when the client has its answer
+    /// already, which is always so for a device that does not confirm its commands.
+    pub confirmation: Option<Confirmation>,
 }
 
 /// What the bridge reports: device commands and the node's lifecycle.

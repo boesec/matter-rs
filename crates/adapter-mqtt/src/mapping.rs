@@ -95,6 +95,11 @@ pub struct Mapping {
     /// default item of attribute `x` of part `i` is `<i>/<x>`, or `<prefix>/<x>`.
     #[serde(default)]
     pub parts: Vec<PartMapping>,
+    /// Whether a controller's command for this device is answered only once the device
+    /// confirmed it on its status topic; overrides `confirm_commands` of the adapter for this
+    /// device. The adapter's setting when absent.
+    #[serde(default)]
+    pub confirm_commands: Option<bool>,
 }
 
 /// The events table of a `generic-switch` part: the topic on which the source publishes an
@@ -394,6 +399,9 @@ pub struct ResolvedDevice {
     pub items: Vec<ResolvedItem>,
     /// The events tables of the `generic-switch` parts, in the order of the parts.
     pub switches: Vec<Switch>,
+    /// Whether the device's commands wait for its confirmation, when the mapping says so; the
+    /// adapter's `confirm_commands` otherwise.
+    pub confirm_commands: Option<bool>,
 }
 
 impl ResolvedDevice {
@@ -863,6 +871,7 @@ pub fn resolve(definition: &DeviceDefinition) -> Result<ResolvedDevice, Vec<Mapp
         query,
         items,
         switches,
+        confirm_commands: mapping.confirm_commands,
     })
 }
 

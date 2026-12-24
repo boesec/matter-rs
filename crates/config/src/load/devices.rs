@@ -266,7 +266,7 @@ fn resolve_mapping(
     let mapping_span = span_at(document, &["devices", id, "mapping"]);
     match adapter {
         #[cfg(feature = "adapter-mqtt")]
-        crate::adapters::AdapterConfig::Mqtt(_) => {
+        crate::adapters::AdapterConfig::Mqtt(mqtt) => {
             let mapping: std::sync::Arc<matter_rs_adapter_mqtt::Mapping> =
                 match serde_json::from_value(Value::Object(section.mapping.clone())) {
                     Ok(mapping) => std::sync::Arc::new(mapping),
@@ -298,7 +298,26 @@ fn resolve_mapping(
                 mapping: std::sync::Arc::clone(&mapping),
             };
             match matter_rs_adapter_mqtt::mapping::resolve(&definition) {
-                Ok(_) => Some(super::DeviceMapping::Mqtt(mapping)),
+                Ok(resolved) => {
+                    let unconfirmable = if mapping.confirm_commands.unwrap_or(mqtt.confirm_commands)
+                    {
+                        matter_rs_adapter_mqtt::echo::unconfirmable(&resolved)
+                    } else {
+                        Vec::new()
+                    };
+                    if !unconfirmable.is_empty() {
+                        out.warning(
+                            &span_at(document, &["devices", id]),
+                            format!(
+                                "device `{id}`: `confirm_commands` is on, but the mapping has no \
+                                 status item that shows {}; those commands are answered at once, \
+                                 without waiting for the device",
+                                unconfirmable.join(", ")
+                            ),
+                        );
+                    }
+                    Some(super::DeviceMapping::Mqtt(mapping))
+                }
                 Err(errors) => {
                     for error in errors {
                         let mut path = vec!["devices", id, "mapping"];
