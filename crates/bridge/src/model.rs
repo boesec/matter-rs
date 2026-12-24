@@ -97,24 +97,73 @@ pub type PartIndex = u16;
 /// The most parts a device may have.
 pub const MAX_PARTS: usize = 64;
 
-/// How many endpoints a device with `parts` parts takes on the node: one for a device with a
-/// single part, and the Bridged Node parent endpoint plus one endpoint per part for a composed
-/// device. A device has at least one part, so `0` counts as one.
+/// How many endpoints a device with `parts` parts takes on the node in the
+/// [`Composed`](Layout::Composed) layout: one for a device with a single part, and the Bridged
+/// Node parent endpoint plus one endpoint per part for a composed device. A device has at least
+/// one part, so `0` counts as one. [`Layout::endpoint_count`] counts for either layout.
 ///
 /// This is the rule the bridge plans its endpoints by; whoever sizes the node for a set of
 /// devices (the configuration does, for the engine's endpoint capacity) uses it instead of
 /// repeating it.
 #[must_use]
 pub const fn endpoint_count(parts: usize) -> usize {
-    if parts > 1 { parts + 1 } else { 1 }
+    Layout::Composed.endpoint_count(parts)
+}
+
+/// How a device with several parts is shown to controllers.
+///
+/// A device with a single part is one bridged device in either layout.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Layout {
+    /// One bridged device: a Bridged Node parent endpoint with the device's name, and one child
+    /// endpoint per part.
+    #[default]
+    Composed,
+    /// One bridged device per part, each with its own name ([`DeviceSpec::part_name`]) and
+    /// unique id ([`part_unique_id`](crate::part_unique_id)), and no parent endpoint. The
+    /// parts still belong to one device: they share its reachability and its key.
+    Split,
+}
+
+impl Layout {
+    /// Every layout.
+    pub const ALL: [Self; 2] = [Self::Composed, Self::Split];
+
+    /// How many endpoints a device with `parts` parts takes on the node: one per part, plus
+    /// the parent endpoint of a composed device. A device has at least one part, so `0` counts
+    /// as one.
+    #[must_use]
+    pub const fn endpoint_count(self, parts: usize) -> usize {
+        match self {
+            _ if parts <= 1 => 1,
+            Self::Composed => parts + 1,
+            Self::Split => parts,
+        }
+    }
+
+    /// The name of the layout in the configuration: `composed` or `split`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Composed => "composed",
+            Self::Split => "split",
+        }
+    }
+
+    /// The layout of a name as [`name`](Self::name) gives it.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|layout| layout.name() == name)
+    }
 }
 
 /// What an adapter adds to the bridge: a device with one or more parts.
 ///
 /// A device with one part is a plain bridged device: one endpoint that carries the part's device
-/// type and the Bridged Node device type. A device with several parts is composed: a Bridged Node
-/// endpoint as parent and one child endpoint per part, with semantic tags on children that share
-/// a kind (see [`PartSpec::tags`]).
+/// type and the Bridged Node device type. A device with several parts is composed by default: a
+/// Bridged Node endpoint as parent and one child endpoint per part, with semantic tags on
+/// children that share a kind (see [`PartSpec::tags`]). In the [`Split`](Layout::Split) layout
+/// each part is a plain bridged device of its own instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceSpec {
     /// The stable key of the device.
@@ -124,6 +173,8 @@ pub struct DeviceSpec {
     pub name: String,
     /// The parts of the device, at least one and at most [`MAX_PARTS`].
     pub parts: Vec<PartSpec>,
+    /// How a device with several parts is shown; meaningless for a single part.
+    pub layout: Layout,
 }
 
 impl DeviceSpec {
@@ -134,19 +185,87 @@ impl DeviceSpec {
             key,
             name: name.into(),
             parts: alloc::vec![PartSpec::new(kind)],
+            layout: Layout::Composed,
         }
     }
 
-    /// Whether the device is composed of several parts.
+    /// Whether the device is composed of several parts under a parent endpoint.
     #[must_use]
     pub fn is_composed(&self) -> bool {
-        self.parts.len() > 1
+        self.parts.len() > 1 && self.layout == Layout::Composed
     }
 
-    /// How many endpoints the device takes on the node, see [`endpoint_count`].
+    /// Whether the device's several parts are bridged devices of their own.
+    #[must_use]
+    pub fn is_split(&self) -> bool {
+        self.parts.len() > 1 && self.layout == Layout::Split
+    }
+
+    /// How many endpoints the device takes on the node, see [`Layout::endpoint_count`].
     #[must_use]
     pub fn endpoint_count(&self) -> usize {
-        endpoint_count(self.parts.len())
+        self.layout.endpoint_count(self.parts.len())
+    }
+
+    /// The name of a part as a bridged device of its own, which the [`Split`](Layout::Split)
+    /// layout serves as the part's `NodeLabel`: the part's own [`name`](PartSpec::name) when it
+    /// has one, else the device's name and the part's label (or, without a label, its position
+    /// counted from 1), see [`part_name`]. `None` for a part the device does not have.
+    #[must_use]
+    pub fn part_name(&self, part: PartIndex) -> Option<String> {
+        let spec = self.parts.get(usize::from(part))?;
+        if let Some(name) = &spec.name {
+            return Some(name.clone());
+        }
+        Some(match &spec.label {
+            Some(label) => part_name(&self.name, label),
+            None => part_name(&self.name, &alloc::format!("{}", u32::from(part) + 1)),
+        })
+    }
+}
+
+/// The longest `NodeLabel`, in characters.
+const MAX_NAME_LENGTH: usize = 32;
+
+/// A device name and a part label joined into one name of at most 32 characters.
+///
+/// The label is kept whole, because it is what tells the parts of one device apart; the device
+/// name is cut at the last word boundary that leaves room for it (or within the word when its
+/// first word alone is too long), and dropped when the label alone fills the 32 characters.
+#[must_use]
+pub fn part_name(device: &str, label: &str) -> String {
+    let label = label.trim();
+    let device = device.trim();
+    let label_length = label.chars().count();
+    if label_length >= MAX_NAME_LENGTH - 1 || device.is_empty() {
+        return label.chars().take(MAX_NAME_LENGTH).collect();
+    }
+    if label.is_empty() {
+        return device.chars().take(MAX_NAME_LENGTH).collect();
+    }
+    // Room for the device name: the label and one space take the rest.
+    let room = MAX_NAME_LENGTH - 1 - label_length;
+    let shortened = cut_at_word(device, room);
+    let mut name = String::with_capacity(shortened.len() + 1 + label.len());
+    name.push_str(shortened);
+    name.push(' ');
+    name.push_str(label);
+    name
+}
+
+/// The longest prefix of `text` of at most `room` characters that ends at a word boundary,
+/// without trailing white space; the first `room` characters when the first word is longer.
+fn cut_at_word(text: &str, room: usize) -> &str {
+    let Some((end, _)) = text.char_indices().nth(room) else {
+        return text;
+    };
+    let (head, rest) = text.split_at(end);
+    if rest.starts_with(char::is_whitespace) {
+        return head.trim_end();
+    }
+    match head.rfind(char::is_whitespace) {
+        Some(space) if !head[..space].trim_end().is_empty() => head[..space].trim_end(),
+        _ => head,
     }
 }
 
@@ -297,8 +416,13 @@ pub struct PartSpec {
     pub kind: DeviceKind,
     /// What the part can do beyond the least its kind does; empty for most parts.
     pub features: Vec<PartFeature>,
-    /// A label for the part of a composed device, served as the label of its semantic tag.
+    /// A label for the part of a composed device, served as the label of its semantic tag. In
+    /// the [`Split`](Layout::Split) layout it is part of the part's name instead.
     pub label: Option<String>,
+    /// The name of the part as a bridged device of its own, in the [`Split`](Layout::Split)
+    /// layout; without it the part is named after the device and its label
+    /// ([`DeviceSpec::part_name`]). Not served in the composed layout.
+    pub name: Option<String>,
     /// Semantic tags of the part of a composed device. When empty, the bridge adds a `Common
     /// Number` tag (`One`, `Two`, ...) to every part that shares its kind with another part, and
     /// to every part with a label.
@@ -329,10 +453,18 @@ impl PartSpec {
             kind,
             features: Vec::new(),
             label: None,
+            name: None,
             tags: Vec::new(),
             extra_clusters: Vec::new(),
             travel_timeout: None,
         }
+    }
+
+    /// Sets the name the part has as a bridged device of its own.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
     }
 
     /// Sets how long a derived movement may last without a position report.
@@ -977,8 +1109,8 @@ mod tests {
     use matter_rs_engine::{AttributeId, ClusterId, Value, VendorId};
 
     use super::{
-        Attribute, DeviceKey, DeviceSpec, Features, InitialValues, MAX_PARTS, PartFeature,
-        PartSpec, SemanticTag, endpoint_count,
+        Attribute, DeviceKey, DeviceSpec, Features, InitialValues, Layout, MAX_PARTS, PartFeature,
+        PartSpec, SemanticTag, endpoint_count, part_name,
     };
     use crate::error::Error;
     use crate::kinds::DeviceKind;
@@ -994,6 +1126,7 @@ mod tests {
         let single = DeviceSpec::single(key.clone(), "Lamp", DeviceKind::OnOffLight);
         assert_eq!(single.endpoint_count(), 1);
         let composed = DeviceSpec {
+            layout: crate::Layout::Composed,
             key,
             name: "Strip".into(),
             parts: vec![
@@ -1002,6 +1135,102 @@ mod tests {
             ],
         };
         assert_eq!(composed.endpoint_count(), 3);
+        let split = DeviceSpec {
+            layout: Layout::Split,
+            ..composed
+        };
+        assert_eq!(split.endpoint_count(), 2);
+        assert!(split.is_split());
+        assert!(!split.is_composed());
+    }
+
+    #[test]
+    fn a_split_device_takes_one_endpoint_per_part() {
+        for parts in [0, 1, 2, MAX_PARTS] {
+            assert_eq!(
+                Layout::Composed.endpoint_count(parts),
+                endpoint_count(parts)
+            );
+        }
+        assert_eq!(Layout::Split.endpoint_count(0), 1);
+        assert_eq!(Layout::Split.endpoint_count(1), 1);
+        assert_eq!(Layout::Split.endpoint_count(2), 2);
+        assert_eq!(Layout::Split.endpoint_count(MAX_PARTS), MAX_PARTS);
+        for layout in Layout::ALL {
+            assert_eq!(Layout::from_name(layout.name()), Some(layout));
+        }
+        assert_eq!(Layout::from_name("Split"), None);
+        assert_eq!(Layout::default(), Layout::Composed);
+    }
+
+    #[test]
+    fn a_part_is_named_after_the_device_and_its_label() {
+        let spec = DeviceSpec {
+            key: DeviceKey::new("strip").unwrap(),
+            name: "Kitchen strip".into(),
+            parts: vec![
+                PartSpec::new(DeviceKind::OnOffPlugInUnit).with_label("Left"),
+                PartSpec::new(DeviceKind::OnOffPlugInUnit),
+                PartSpec::new(DeviceKind::TemperatureSensor)
+                    .with_label("Sensor")
+                    .with_name("Kitchen temperature"),
+            ],
+            layout: Layout::Split,
+        };
+        assert_eq!(spec.part_name(0).as_deref(), Some("Kitchen strip Left"));
+        // Without a label, the part's position counted from 1.
+        assert_eq!(spec.part_name(1).as_deref(), Some("Kitchen strip 2"));
+        // The part's own name wins as it is.
+        assert_eq!(spec.part_name(2).as_deref(), Some("Kitchen temperature"));
+        assert_eq!(spec.part_name(3), None);
+    }
+
+    #[test]
+    fn a_part_name_is_cut_to_32_characters_at_a_word_boundary() {
+        // Fits: unchanged.
+        assert_eq!(part_name("Living room", "Lamp"), "Living room Lamp");
+        // 33 characters: the device name loses its last word, the label stays whole.
+        assert_eq!(
+            part_name("Living room power strip", "Socket 12"),
+            "Living room power Socket 12"
+        );
+        assert_eq!(
+            part_name("Living room power strip big", "Left"),
+            "Living room power strip big Left"
+        );
+        assert_eq!(
+            part_name("Living room power strip bigger", "Left"),
+            "Living room power strip Left"
+        );
+        // A first word longer than the room is cut inside the word.
+        assert_eq!(
+            part_name("Wohnzimmersteckdosenleiste", "Lampe links"),
+            "Wohnzimmersteckdosen Lampe links"
+        );
+        // A label that fills the name alone is the name.
+        let long = "l".repeat(31);
+        assert_eq!(part_name("Device", &long), long);
+        assert_eq!(part_name("Device", &"l".repeat(40)), "l".repeat(32));
+        // Characters, not bytes, are counted.
+        let umlauts = "Ä".repeat(30);
+        let name = part_name(&umlauts, "Öl");
+        assert_eq!(name.chars().count(), 32);
+        assert!(name.ends_with(" Öl"));
+        assert_eq!(part_name("", "Left"), "Left");
+        assert_eq!(part_name("Device", ""), "Device");
+    }
+
+    proptest::proptest! {
+        /// Whatever the configuration names, a part name fits `NodeLabel` and keeps the label.
+        #[test]
+        fn a_part_name_always_fits(device in "\\PC{0,40}", label in "\\PC{0,40}") {
+            let name = part_name(&device, &label);
+            proptest::prop_assert!(name.chars().count() <= 32);
+            let label = label.trim();
+            if label.chars().count() <= 32 {
+                proptest::prop_assert!(name.ends_with(label));
+            }
+        }
     }
 
     #[test]

@@ -190,6 +190,7 @@ fn import(devices: &[Device]) {
             .try_into()
             .expect("the mapping has the adapter's form");
         let definition = DeviceDefinition {
+            layout: matter_rs_bridge::Layout::Composed,
             key: DeviceKey::new(id.as_str()).expect("the id is a device key"),
             name: table["name"]
                 .as_str()
@@ -204,6 +205,7 @@ fn import(devices: &[Device]) {
                         .and_then(|parts| parts[index].get("label"))
                         .and_then(toml::Value::as_str)
                         .map(str::to_owned),
+                    name: None,
                 })
                 .collect(),
             mapping: std::sync::Arc::new(mapping),

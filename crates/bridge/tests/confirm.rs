@@ -199,6 +199,7 @@ fn covering() -> (DeviceSpec, InitialValues) {
     part.features = vec![PartFeature::LiftPosition];
     (
         DeviceSpec {
+            layout: matter_rs_bridge::Layout::Composed,
             key: key("blind"),
             name: "Blind".into(),
             parts: vec![part],
@@ -212,6 +213,7 @@ fn thermostat() -> (DeviceSpec, InitialValues) {
     part.features = vec![PartFeature::Heating];
     (
         DeviceSpec {
+            layout: matter_rs_bridge::Layout::Composed,
             key: key("thermostat"),
             name: "Thermostat".into(),
             parts: vec![part],
@@ -589,6 +591,7 @@ fn a_request_of_several_commands_succeeds_when_all_are_confirmed() {
     part.features = vec![PartFeature::Heating, PartFeature::Cooling];
     harness.add_confirming(
         DeviceSpec {
+            layout: matter_rs_bridge::Layout::Composed,
             key: key("thermostat"),
             name: "Thermostat".into(),
             parts: vec![part],

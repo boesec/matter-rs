@@ -73,8 +73,8 @@ pub use load::{DeviceConfig, DeviceMapping, PartConfig};
 pub use markdown::reference_markdown;
 pub use model::{
     BridgeSection, ConfigFile, DEFAULT_MANAGEMENT_LISTEN, DEFAULT_PORT, DEFAULT_PRODUCT_ID,
-    DEFAULT_VENDOR_ID, DeviceSection, LogFormat, LogLevel, LogSection, ManagementSection,
-    NetworkSection, NodeSection, PartSection, StateSection,
+    DEFAULT_VENDOR_ID, DeviceLayout, DeviceSection, LogFormat, LogLevel, LogSection,
+    ManagementSection, NetworkSection, NodeSection, PartSection, StateSection,
 };
 pub use passcode::{
     DISCRIMINATOR_MAX, PASSCODE_MAX, PasscodeError, TEST_PASSCODE, check_passcode,

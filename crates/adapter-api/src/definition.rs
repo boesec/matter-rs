@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::fmt;
 
-use matter_rs_bridge::{DeviceKey, DeviceKind};
+use matter_rs_bridge::{DeviceKey, DeviceKind, Layout};
 
 use crate::error::Error;
 
@@ -26,6 +26,9 @@ pub struct DeviceDefinition {
     pub name: String,
     /// The parts, in order; one for a single device.
     pub parts: Vec<PartDefinition>,
+    /// How a device with several parts is shown to controllers: as one composed device, or as
+    /// one device per part.
+    pub layout: Layout,
     /// What only the adapter kind understands, such as where the device lives on its bus.
     pub settings: DeviceSettings,
 }
@@ -40,7 +43,7 @@ pub struct DeviceDefinition {
 pub struct DeviceChange {
     /// Devices that are new for the instance.
     pub added: Vec<DeviceDefinition>,
-    /// Devices of the instance whose definition differs: label, parts or settings.
+    /// Devices of the instance whose definition differs: label, parts, layout or settings.
     pub changed: Vec<DeviceDefinition>,
     /// Devices that are no longer defined for the instance.
     pub removed: Vec<DeviceKey>,
@@ -61,6 +64,8 @@ pub struct PartDefinition {
     pub kind: DeviceKind,
     /// The label of the part, for composed devices.
     pub label: Option<String>,
+    /// The name of the part as a device of its own, in the split layout.
+    pub name: Option<String>,
 }
 
 /// The adapter-specific settings of a device: one value of the adapter's own type, or none.

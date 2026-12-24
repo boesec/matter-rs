@@ -9,6 +9,7 @@ use crate::mapping::{DeviceDefinition, PartDefinition, ResolvedDevice, resolve};
 
 fn device(kinds: &[DeviceKind], mapping: &str) -> ResolvedDevice {
     resolve(&DeviceDefinition {
+        layout: matter_rs_bridge::Layout::Composed,
         key: DeviceKey::new("dev").unwrap(),
         name: String::from("Device"),
         parts: kinds
@@ -16,6 +17,7 @@ fn device(kinds: &[DeviceKind], mapping: &str) -> ResolvedDevice {
             .map(|kind| PartDefinition {
                 kind: *kind,
                 label: None,
+                name: None,
             })
             .collect(),
         mapping: Arc::new(toml::from_str(mapping).expect("the mapping parses")),

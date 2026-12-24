@@ -5,7 +5,8 @@
 //! part's clusters. A device with several parts becomes a Bridged Node parent endpoint (Bridged
 //! Device Basic Information only) and one child endpoint per part. Children that share a kind, or
 //! that have a label, get a semantic tag of the `Common Number` namespace unless the part names
-//! its own tags.
+//! its own tags. A device with several parts in the split layout becomes one endpoint per part,
+//! each planned like a device with one part, with the part's own name and unique id.
 //!
 //! Every attribute of every cluster gets its initial value here: the value the adapter supplied,
 //! else the value a controller wrote earlier and the bridge persisted, else the default the
@@ -362,6 +363,16 @@ fn validate_spec(spec: &DeviceSpec, specs: &mut SharedSpecs) -> Result<(), Error
                 reason: alloc::format!("the label of part {index} is longer than 32 characters"),
             });
         }
+        if part
+            .name
+            .as_ref()
+            .is_some_and(|name| name.chars().count() > bdbi::MAX_LABEL_LENGTH)
+        {
+            return Err(Error::InvalidSpec {
+                key: spec.key.clone(),
+                reason: alloc::format!("the name of part {index} is longer than 32 characters"),
+            });
+        }
         if let Err(reason) = part.kind.check_features(&part.features) {
             return Err(Error::InvalidSpec {
                 key: spec.key.clone(),
@@ -479,21 +490,31 @@ fn bdbi_cluster() -> ClusterSpec {
 
 /// The value of an attribute whose initial value follows from the device
 /// ([`Initial::Device`]): the name as `NodeLabel`, the reachability the adapter starts with as
-/// `Reachable`, the [`unique_id`] of the key as `UniqueID`.
+/// `Reachable`, the [`unique_id`] of the key as `UniqueID`. On the endpoint of a part of a
+/// split device (`part` is set) the name is the part's ([`DeviceSpec::part_name`]) and the
+/// unique id is [`part_unique_id`].
 fn device_value(
     spec: &DeviceSpec,
+    part: Option<PartIndex>,
     initial: &InitialValues,
     (cluster, attribute): (ClusterId, AttributeId),
 ) -> Option<Value> {
     if cluster != bdbi::CLUSTER {
         return None;
     }
+    let split_part = part.filter(|_| spec.is_split());
     if attribute == bdbi::NODE_LABEL {
-        Some(Value::from(spec.name.as_str()))
+        match split_part {
+            Some(part) => spec.part_name(part).map(Value::Utf8),
+            None => Some(Value::from(spec.name.as_str())),
+        }
     } else if attribute == bdbi::REACHABLE {
         Some(Value::Bool(initial.is_reachable()))
     } else if attribute == bdbi::UNIQUE_ID {
-        Some(Value::Utf8(unique_id(&spec.key)))
+        Some(Value::Utf8(match split_part {
+            Some(part) => part_unique_id(&spec.key, part),
+            None => unique_id(&spec.key),
+        }))
     } else {
         None
     }
@@ -512,11 +533,31 @@ pub fn unique_id(key: &DeviceKey) -> String {
     if plain {
         return String::from(text);
     }
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in text.bytes() {
-        hash ^= u64::from(byte);
+    hex(fnv1a(0xcbf2_9ce4_8422_2325, text.as_bytes()))
+}
+
+/// The `UniqueID` of a part of a device in the [`Split`](crate::Layout::Split) layout: the
+/// 64-bit FNV-1a hash of the key, a zero byte and the part's index in decimal, as 16
+/// hexadecimal digits. It is stable for the lifetime of the key and the part's place in the
+/// device; a key holds no zero byte, so no other key and part give the same input.
+#[must_use]
+pub fn part_unique_id(key: &DeviceKey, part: PartIndex) -> String {
+    let hash = fnv1a(0xcbf2_9ce4_8422_2325, key.as_str().as_bytes());
+    let hash = fnv1a(hash, &[0]);
+    hex(fnv1a(hash, alloc::format!("{part}").as_bytes()))
+}
+
+/// Continues a 64-bit FNV-1a hash over `bytes`.
+fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
+    for byte in bytes {
+        hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
+    hash
+}
+
+/// A hash as 16 hexadecimal digits.
+fn hex(hash: u64) -> String {
     alloc::format!("{hash:016x}")
 }
 
@@ -569,7 +610,7 @@ fn resolve_values(
             };
             let fallback = match &attribute.initial {
                 Initial::Default(default) => Some(default.clone()),
-                Initial::Device => device_value(spec, initial, path),
+                Initial::Device => device_value(spec, part, initial, path),
                 Initial::Required => None,
             };
             let Some(value) = written.or(supplied).or(fallback) else {
@@ -727,7 +768,7 @@ mod tests {
 
     use matter_rs_engine::{AttributeId, ClusterDescription, ClusterId, EndpointId, Value};
 
-    use super::{DevicePlan, Numbers, SharedSpecs, plan_device, unique_id};
+    use super::{DevicePlan, Numbers, SharedSpecs, part_unique_id, plan_device, unique_id};
     use crate::error::Error;
     use crate::ids::{
         bridged_device_basic_information as bdbi, color_control, device_type, identify, on_off,
@@ -735,8 +776,8 @@ mod tests {
     };
     use crate::kinds::DeviceKind;
     use crate::model::{
-        Attribute, DeviceKey, DeviceSpec, Features, InitialValues, PartFeature, PartSpec,
-        SemanticTag,
+        Attribute, DeviceKey, DeviceSpec, Features, InitialValues, PartFeature, PartIndex,
+        PartSpec, SemanticTag,
     };
 
     fn key(name: &str) -> DeviceKey {
@@ -964,6 +1005,7 @@ mod tests {
 
     fn composed() -> DeviceSpec {
         DeviceSpec {
+            layout: crate::Layout::Composed,
             key: key("strip"),
             name: String::from("Power strip"),
             parts: vec![
@@ -1263,6 +1305,159 @@ mod tests {
         let long = unique_id(&key(&"k".repeat(40)));
         assert_eq!(long.len(), 16);
         assert_ne!(long, spaced);
+        // The hash is FNV-1a over the key's bytes; it must never change, or controllers see
+        // new devices after an update.
+        assert_eq!(spaced, "e99a43b6c5defbf7");
+    }
+
+    #[test]
+    fn a_part_unique_id_is_a_fixed_hash_of_key_and_part() {
+        // FNV-1a over the key, a zero byte and the part index in decimal.
+        assert_eq!(part_unique_id(&key("strip"), 0), "29f7d4b1c7b1f969");
+        assert_eq!(part_unique_id(&key("strip"), 1), "29f7d3b1c7b1f7b6");
+        assert_eq!(part_unique_id(&key("strip"), 2), "29f7d2b1c7b1f603");
+        // Never the id of the whole device, nor of a key that merely looks like key and part.
+        assert_ne!(part_unique_id(&key("strip"), 0), unique_id(&key("strip")));
+        assert_ne!(
+            part_unique_id(&key("strip"), 1),
+            part_unique_id(&key("strip1"), 0)
+        );
+        let long = part_unique_id(&key(&"k".repeat(64)), PartIndex::MAX);
+        assert_eq!(long.len(), 16);
+        assert!(long.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    fn split() -> DeviceSpec {
+        DeviceSpec {
+            layout: crate::Layout::Split,
+            ..composed()
+        }
+    }
+
+    fn split_numbers() -> Numbers {
+        Numbers {
+            parent: None,
+            parts: vec![
+                EndpointId::new(6),
+                EndpointId::new(7),
+                EndpointId::new(8),
+                EndpointId::new(9),
+            ],
+        }
+    }
+
+    #[test]
+    fn a_split_device_is_one_bridged_device_per_part_without_a_parent() {
+        let mut spec = split();
+        spec.parts[2] = PartSpec::new(DeviceKind::TemperatureSensor).with_name("Hall temperature");
+        let DevicePlan {
+            endpoints,
+            descriptions,
+            ..
+        } = plan_device(
+            &spec,
+            &composed_initial().reachable(false),
+            &split_numbers(),
+            &none,
+            &mut SharedSpecs::new(),
+        )
+        .unwrap();
+        assert_eq!(endpoints.len(), 4);
+        assert_eq!(descriptions.len(), 4);
+        let names = [
+            "Power strip 1",
+            "Power strip Lamp",
+            "Hall temperature",
+            "Power strip 4",
+        ];
+        for (index, (endpoint, description)) in endpoints.iter().zip(&descriptions).enumerate() {
+            let part = PartIndex::try_from(index).unwrap();
+            assert_eq!(endpoint.plan.part, Some(part));
+            assert_eq!(endpoint.plan.endpoint, EndpointId::new(6 + part));
+            assert_eq!(description.parent, None);
+            assert_eq!(
+                description.device_types,
+                vec![
+                    spec.parts[index].kind.device_type(),
+                    matter_rs_engine::DeviceType {
+                        id: device_type::BRIDGED_NODE.0,
+                        revision: device_type::BRIDGED_NODE.1
+                    }
+                ]
+            );
+            // A device of its own carries no tags: they tell the parts of one device apart.
+            assert!(endpoint.plan.tags.is_empty());
+            assert_eq!(
+                description.clusters.last().map(|c| c.id),
+                Some(bdbi::CLUSTER)
+            );
+            assert_eq!(
+                endpoint.values.get(&(bdbi::CLUSTER, bdbi::NODE_LABEL)),
+                Some(&Value::from(names[index]))
+            );
+            assert_eq!(
+                endpoint.values.get(&(bdbi::CLUSTER, bdbi::UNIQUE_ID)),
+                Some(&Value::Utf8(part_unique_id(&spec.key, part)))
+            );
+            // The parts share the device's reachability.
+            assert_eq!(
+                endpoint.values.get(&(bdbi::CLUSTER, bdbi::REACHABLE)),
+                Some(&Value::Bool(false))
+            );
+            // The device cluster is the one every device shares.
+            assert!(endpoint.clusters.device.is_some());
+        }
+    }
+
+    #[test]
+    fn a_split_device_with_one_part_is_a_single_device() {
+        let spec = DeviceSpec {
+            layout: crate::Layout::Split,
+            ..DeviceSpec::single(key("dev"), "Device", DeviceKind::OnOffLight)
+        };
+        assert!(!spec.is_split());
+        assert_eq!(spec.endpoint_count(), 1);
+        let plan = plan_device(
+            &spec,
+            &InitialValues::new().value(Attribute::OnOff, true),
+            &Numbers {
+                parent: None,
+                parts: vec![EndpointId::new(2)],
+            },
+            &none,
+            &mut SharedSpecs::new(),
+        )
+        .unwrap();
+        let light = &plan.endpoints[0];
+        assert_eq!(
+            light.values.get(&(bdbi::CLUSTER, bdbi::NODE_LABEL)),
+            Some(&Value::from("Device"))
+        );
+        assert_eq!(
+            light.values.get(&(bdbi::CLUSTER, bdbi::UNIQUE_ID)),
+            Some(&Value::from("dev"))
+        );
+    }
+
+    #[test]
+    fn a_part_name_longer_than_a_label_is_refused() {
+        let mut spec = split();
+        spec.parts[0].name = Some("n".repeat(33));
+        let error = plan_device(
+            &spec,
+            &composed_initial(),
+            &split_numbers(),
+            &none,
+            &mut SharedSpecs::new(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            Error::InvalidSpec {
+                key: key("strip"),
+                reason: String::from("the name of part 0 is longer than 32 characters"),
+            }
+        );
     }
 
     #[test]
@@ -1333,6 +1528,7 @@ mod tests {
         part.features = features.to_vec();
         plan_device(
             &DeviceSpec {
+                layout: crate::Layout::Composed,
                 key: key("blind"),
                 name: String::from("Blind"),
                 parts: vec![part],
@@ -1423,6 +1619,7 @@ mod tests {
             part.features = features.to_vec();
             plan_device(
                 &DeviceSpec {
+                    layout: crate::Layout::Composed,
                     key: key("blind"),
                     name: String::from("Blind"),
                     parts: vec![part],
@@ -1475,6 +1672,7 @@ mod tests {
     fn a_feature_of_another_kind_is_refused() {
         let error = plan_device(
             &DeviceSpec {
+                layout: crate::Layout::Composed,
                 key: key("lamp"),
                 name: String::from("Lamp"),
                 parts: vec![

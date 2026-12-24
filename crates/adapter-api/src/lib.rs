@@ -174,7 +174,8 @@
 //!     Health, PartDefinition, Supervisor, SupervisorOptions, TokioTimer,
 //! };
 //! use matter_rs_bridge::{
-//!     Attribute, Bridge, DeviceKey, DeviceKind, DeviceSpec, InitialValues, Options, PartSpec,
+//!     Attribute, Bridge, DeviceKey, DeviceKind, DeviceSpec, InitialValues, Layout, Options,
+//!     PartSpec,
 //! };
 //! use matter_rs_engine::testing::FakeEngine;
 //! use matter_rs_engine::{
@@ -198,6 +199,7 @@
 //!                     key: definition.key.clone(),
 //!                     name: definition.name.clone(),
 //!                     parts: definition.parts.iter().map(|part| PartSpec::new(part.kind)).collect(),
+//!                     layout: definition.layout,
 //!                 };
 //!                 ctx.devices()
 //!                     .add(spec, InitialValues::new().value(Attribute::OnOff, false))
@@ -244,7 +246,8 @@
 //! let lamp = DeviceDefinition {
 //!     key: DeviceKey::new("lamp").unwrap(),
 //!     name: "Lamp".into(),
-//!     parts: vec![PartDefinition { kind: DeviceKind::OnOffLight, label: None }],
+//!     parts: vec![PartDefinition { kind: DeviceKind::OnOffLight, label: None, name: None }],
+//!     layout: Layout::Composed,
 //!     settings: DeviceSettings::new(Address(7)),
 //! };
 //! let supervisor = Supervisor::new(bridge, SupervisorOptions::default());

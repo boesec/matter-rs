@@ -597,9 +597,14 @@ pub fn config(port: u16, extra: &str) -> Config {
 /// A single-part device definition from a kind and a mapping in TOML.
 pub fn device(key: &str, kind: DeviceKind, mapping: &str) -> DeviceDefinition {
     DeviceDefinition {
+        layout: matter_rs_bridge::Layout::Composed,
         key: DeviceKey::new(key).expect("a valid key"),
         name: key.to_owned(),
-        parts: vec![matter_rs_adapter_mqtt::PartDefinition { kind, label: None }],
+        parts: vec![matter_rs_adapter_mqtt::PartDefinition {
+            kind,
+            label: None,
+            name: None,
+        }],
         mapping: std::sync::Arc::new(toml::from_str(mapping).expect("the mapping parses")),
     }
 }

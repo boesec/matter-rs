@@ -275,6 +275,7 @@ mod tests {
     #[test]
     fn the_layout_tells_kinds_features_and_the_order_of_parts_apart() {
         let spec = |parts: Vec<PartSpec>| DeviceSpec {
+            layout: crate::Layout::Composed,
             key: key("device"),
             name: "Device".into(),
             parts,

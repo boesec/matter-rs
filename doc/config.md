@@ -164,6 +164,7 @@ This section is optional.
 | `adapter` | string, not empty | required | The id of the `[adapters.<id>]` table that feeds the device. |
 | `name` | string, 1 to 32 characters | – | The label controllers show; the table's id when absent. |
 | `parts` | array | – | The parts of a composed device, in order, each a kind with an optional label (a power strip with two sockets and a sensor). Replaces `kind`. |
+| `layout` | one of `"composed"`, `"split"` | `"composed"` | How controllers see a device with several `parts`: `composed` is one device with a part per kind, `split` is one device per part, named after the device and the part's `label` (or the part's own `name`), without the endpoint of the composed device. The parts of a split device keep its adapter, its mapping and its reachability. Changing the layout gives controllers a new set of devices. Meaningless for a device with one kind. |
 | `mapping` | a table | required | Where the adapter finds the device. The keys depend on the adapter's kind and are listed per kind in the reference. |
 
 ### `mapping` for adapter kind `"mqtt"`

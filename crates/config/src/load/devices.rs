@@ -219,6 +219,7 @@ pub(super) fn resolve_devices(
             (Some(kind), true) => vec![super::PartConfig {
                 kind: matter_rs_bridge::DeviceKind::from_name(kind)?,
                 label: None,
+                name: None,
             }],
             (None, false) => section
                 .parts
@@ -227,6 +228,7 @@ pub(super) fn resolve_devices(
                     Some(super::PartConfig {
                         kind: matter_rs_bridge::DeviceKind::from_name(&part.kind)?,
                         label: part.label.clone(),
+                        name: part.name.clone(),
                     })
                 })
                 .collect::<Option<Vec<_>>>()?,
@@ -234,8 +236,11 @@ pub(super) fn resolve_devices(
             _ => return None,
         };
         let name = section.name.clone().unwrap_or_else(|| id.clone());
+        let layout = layout(section.layout);
+        check_layout(id, section, document, out);
         let adapter = adapters.get(&section.adapter)?;
-        let Some(mapping) = resolve_mapping(id, &name, &parts, adapter, section, document, out)
+        let Some(mapping) =
+            resolve_mapping(id, &name, &parts, layout, adapter, section, document, out)
         else {
             complete = false;
             continue;
@@ -246,6 +251,7 @@ pub(super) fn resolve_devices(
                 adapter: section.adapter.clone(),
                 name,
                 parts,
+                layout,
                 mapping,
             },
         );
@@ -253,11 +259,51 @@ pub(super) fn resolve_devices(
     complete.then_some(devices)
 }
 
+/// The bridge's layout for the layout of a device table.
+pub(super) fn layout(layout: crate::model::DeviceLayout) -> matter_rs_bridge::Layout {
+    match layout {
+        crate::model::DeviceLayout::Composed => matter_rs_bridge::Layout::Composed,
+        crate::model::DeviceLayout::Split => matter_rs_bridge::Layout::Split,
+    }
+}
+
+/// Warns about the keys of a device table that its layout does not use: `layout = "split"` on
+/// a device with one kind, and the `name` of a part of a composed device.
+fn check_layout(
+    id: &str,
+    section: &crate::model::DeviceSection,
+    document: &Spanned<DeTable<'_>>,
+    out: &mut Collector<'_>,
+) {
+    use crate::model::DeviceLayout;
+    if section.layout == DeviceLayout::Split && section.parts.len() < 2 {
+        out.warning(
+            &span_at(document, &["devices", id, "layout"]),
+            format!(
+                "device `{id}`: `layout = \"split\"` changes nothing for a device with one kind"
+            ),
+        );
+    }
+    if section.layout == DeviceLayout::Composed
+        && section.parts.iter().any(|part| part.name.is_some())
+    {
+        out.warning(
+            &span_at(document, &["devices", id, "parts"]),
+            format!(
+                "device `{id}`: the `name` of a part is used only with `layout = \"split\"`; a \
+                 composed device shows its parts by their `label`"
+            ),
+        );
+    }
+}
+
 /// The typed mapping of one device for its adapter's kind.
+#[allow(clippy::too_many_arguments)]
 fn resolve_mapping(
     id: &str,
     name: &str,
     parts: &[super::PartConfig],
+    layout: matter_rs_bridge::Layout,
     adapter: &crate::adapters::AdapterConfig,
     section: &crate::model::DeviceSection,
     document: &Spanned<DeTable<'_>>,
@@ -286,6 +332,7 @@ fn resolve_mapping(
                 }
             };
             let definition = matter_rs_adapter_mqtt::DeviceDefinition {
+                layout,
                 key,
                 name: name.to_owned(),
                 parts: parts
@@ -293,6 +340,7 @@ fn resolve_mapping(
                     .map(|part| matter_rs_adapter_mqtt::PartDefinition {
                         kind: part.kind,
                         label: part.label.clone(),
+                        name: part.name.clone(),
                     })
                     .collect(),
                 mapping: std::sync::Arc::clone(&mapping),
@@ -330,7 +378,7 @@ fn resolve_mapping(
         }
         #[allow(unreachable_patterns)]
         _ => {
-            let _ = (name, parts, section);
+            let _ = (name, parts, layout, section);
             out.error(
                 &mapping_span,
                 format!("adapter `{}` feeds no devices", adapter.kind()),

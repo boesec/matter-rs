@@ -120,8 +120,11 @@ impl Node {
 
     fn reserve(&self, devices: &[TestDevice]) -> Result<(), Error> {
         let specs: Vec<DeviceSpec> = devices.iter().map(TestDevice::spec).collect();
-        self.bridge
-            .reserve_numbers(specs.iter().map(|spec| (&spec.key, spec.parts.len())))
+        self.bridge.reserve_numbers(
+            specs
+                .iter()
+                .map(|spec| (&spec.key, spec.parts.len(), spec.layout)),
+        )
     }
 
     /// The endpoints the node serves right now.
@@ -155,6 +158,7 @@ impl TestDevice {
     fn spec(&self) -> DeviceSpec {
         if self.composed {
             DeviceSpec {
+                layout: matter_rs_bridge::Layout::Composed,
                 key: key(&self.name),
                 name: self.name.clone(),
                 parts: vec![
@@ -314,4 +318,38 @@ fn a_reservation_that_cannot_be_written_is_written_before_the_first_endpoint() {
     restarted.stop();
     // The counter was written with the map.
     assert!(storage.inner.keys().contains(&NEXT_KEY.to_owned()));
+}
+
+/// A split device has no parent endpoint, so a batch reserves no number for one: the batch and
+/// the add of the device agree.
+#[test]
+fn a_batch_reserves_no_parent_for_a_split_device() {
+    let storage = Arc::new(WatchedStorage::default());
+    let node = Node::start(&storage);
+    let strip = DeviceSpec {
+        layout: matter_rs_bridge::Layout::Split,
+        ..TestDevice::new("strip", true).spec()
+    };
+    node.bridge
+        .reserve_numbers([(&strip.key, strip.parts.len(), strip.layout)])
+        .unwrap();
+    assert_eq!(
+        node.reserved(),
+        BTreeSet::from([EndpointId::new(2), EndpointId::new(3)])
+    );
+    assert_eq!(storage.map_writes(), 1);
+    let handle = block_on(
+        node.bridge
+            .add_device(strip, TestDevice::new("strip", true).initial()),
+    )
+    .unwrap();
+    let numbers: Vec<EndpointId> = handle
+        .endpoints()
+        .unwrap()
+        .iter()
+        .map(|e| e.endpoint)
+        .collect();
+    assert_eq!(numbers, vec![EndpointId::new(2), EndpointId::new(3)]);
+    assert_eq!(storage.map_writes(), 1);
+    node.stop();
 }

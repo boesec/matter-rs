@@ -21,7 +21,9 @@ use core::time::Duration;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use matter_rs_bridge::{DeviceKey, DeviceKind, DeviceSpec, PartFeature, PartIndex, PartSpec};
+use matter_rs_bridge::{
+    DeviceKey, DeviceKind, DeviceSpec, Layout, PartFeature, PartIndex, PartSpec,
+};
 use matter_rs_engine::Value;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -282,6 +284,9 @@ pub struct DeviceDefinition {
     pub name: String,
     /// The parts; one for a single device.
     pub parts: Vec<PartDefinition>,
+    /// How a device with several parts is shown to controllers. The mapping is the same in
+    /// either layout: it maps the source device, part by part.
+    pub layout: Layout,
     /// The mapping. Shared: the configuration keeps it for the next reload, the supervisor for
     /// the next start of the adapter, and all of them hold this one allocation.
     pub mapping: Arc<Mapping>,
@@ -294,6 +299,8 @@ pub struct PartDefinition {
     pub kind: DeviceKind,
     /// The label of the part, for composed devices.
     pub label: Option<String>,
+    /// The name of the part as a device of its own, in the split layout.
+    pub name: Option<String>,
 }
 
 /// A problem in a mapping: the key path below `mapping` it concerns (empty for the mapping as a
@@ -839,6 +846,7 @@ pub fn resolve(definition: &DeviceDefinition) -> Result<ResolvedDevice, Vec<Mapp
     items.shrink_to_fit();
     switches.shrink_to_fit();
     let spec = DeviceSpec {
+        layout: definition.layout,
         key: definition.key.clone(),
         name: definition.name.clone(),
         parts: definition
@@ -850,6 +858,7 @@ pub fn resolve(definition: &DeviceDefinition) -> Result<ResolvedDevice, Vec<Mapp
                 let mut spec = PartSpec::new(part.kind);
                 spec.features = features;
                 spec.travel_timeout = travel_timeout;
+                spec.name.clone_from(&part.name);
                 match &part.label {
                     Some(label) => spec.with_label(label.clone()),
                     None => spec,
@@ -1152,7 +1161,7 @@ fn check_topic(topic: &str) -> Result<(), &'static str> {
 
 #[cfg(test)]
 mod tests {
-    use matter_rs_bridge::{DeviceKey, DeviceKind, PartFeature};
+    use matter_rs_bridge::{DeviceKey, DeviceKind, Layout, PartFeature};
     use matter_rs_engine::Value;
 
     use std::sync::Arc;
@@ -1167,9 +1176,14 @@ mod tests {
 
     fn definition(kind: DeviceKind, mapping: &str) -> DeviceDefinition {
         DeviceDefinition {
+            layout: Layout::Composed,
             key: DeviceKey::new("lamp").unwrap(),
             name: String::from("Lamp"),
-            parts: vec![PartDefinition { kind, label: None }],
+            parts: vec![PartDefinition {
+                kind,
+                label: None,
+                name: None,
+            }],
             mapping: parsed(mapping),
         }
     }
@@ -1513,9 +1527,11 @@ value = 500
         let covering = |label: &str| PartDefinition {
             kind: DeviceKind::WindowCovering,
             label: Some(String::from(label)),
+            name: None,
         };
         let composed = |mapping: &str| {
             resolve(&DeviceDefinition {
+                layout: Layout::Composed,
                 key: DeviceKey::new("blinds").unwrap(),
                 name: String::from("Blinds"),
                 parts: vec![covering("Left"), covering("Right")],
@@ -1540,20 +1556,24 @@ value = 500
     #[test]
     fn coverings_of_a_composed_device_have_their_own_features() {
         let resolved = resolve(&DeviceDefinition {
+            layout: Layout::Composed,
             key: DeviceKey::new("blinds").unwrap(),
             name: String::from("Blinds"),
             parts: vec![
                 PartDefinition {
                     kind: DeviceKind::WindowCovering,
                     label: Some(String::from("Left")),
+                    name: None,
                 },
                 PartDefinition {
                     kind: DeviceKind::WindowCovering,
                     label: None,
+                    name: None,
                 },
                 PartDefinition {
                     kind: DeviceKind::OnOffLight,
                     label: None,
+                    name: None,
                 },
             ],
             mapping: parsed(
@@ -1917,16 +1937,19 @@ scale = [0, 1]
     #[test]
     fn composed_devices_map_per_part() {
         let strip = DeviceDefinition {
+            layout: Layout::Composed,
             key: DeviceKey::new("strip").unwrap(),
             name: String::from("Strip"),
             parts: vec![
                 PartDefinition {
                     kind: DeviceKind::OnOffPlugInUnit,
                     label: Some(String::from("Left")),
+                    name: None,
                 },
                 PartDefinition {
                     kind: DeviceKind::TemperatureSensor,
                     label: None,
+                    name: None,
                 },
             ],
             mapping: parsed(
@@ -1954,6 +1977,7 @@ scale = [0, 1]
         assert_eq!(resolved.spec.parts[0].label.as_deref(), Some("Left"));
 
         let wrong = DeviceDefinition {
+            layout: Layout::Composed,
             mapping: parsed("source = \"strip/one\"\n[items.on-off]\ninvert = true\n"),
             ..strip.clone()
         };
@@ -1961,6 +1985,7 @@ scale = [0, 1]
         assert!(errors[0].to_string().contains("composed"), "{}", errors[0]);
 
         let count = DeviceDefinition {
+            layout: Layout::Composed,
             mapping: parsed("source = \"strip/one\"\nparts = [{}]\n"),
             ..strip
         };
@@ -2058,20 +2083,24 @@ map = { single = \"press\", double = \"multi-press-2\", triple = \"multi-press-3
     #[test]
     fn a_remote_maps_one_table_per_button() {
         let remote = DeviceDefinition {
+            layout: Layout::Composed,
             key: DeviceKey::new("remote").unwrap(),
             name: String::from("Remote"),
             parts: vec![
                 PartDefinition {
                     kind: DeviceKind::GenericSwitch,
                     label: Some(String::from("1")),
+                    name: None,
                 },
                 PartDefinition {
                     kind: DeviceKind::TemperatureSensor,
                     label: None,
+                    name: None,
                 },
                 PartDefinition {
                     kind: DeviceKind::GenericSwitch,
                     label: Some(String::from("2")),
+                    name: None,
                 },
             ],
             mapping: parsed(
@@ -2118,6 +2147,7 @@ events = { map = { \"2_single\" = \"press\", \"2_double\" = \"multi-press-2\" } 
 
         // The device's own `events` is for a single switch.
         let wrong = DeviceDefinition {
+            layout: Layout::Composed,
             mapping: parsed("source = \"z/remote\"\nevents = { map = { single = \"press\" } }\n"),
             ..remote
         };

@@ -1011,6 +1011,92 @@ source = \"zigbee2mqtt/plug\"
         assert_eq!(loaded.config.mqtt_devices("home")[0].parts.len(), 2);
     }
 
+    /// A strip of two sockets and a sensor with `layout = "<layout>"` (no key when empty).
+    fn strip_with_layout(layout: &str) -> String {
+        let layout = if layout.is_empty() {
+            String::new()
+        } else {
+            format!("layout = \"{layout}\"\n")
+        };
+        format!(
+            "{MINIMAL}[bridge]\n[adapters.home]\nkind = \"mqtt\"\nurl = \"mqtt://b\"\n\n\
+             [devices.strip]\nadapter = \"home\"\nname = \"Strip\"\n{layout}\
+             parts = [{{ kind = \"on-off-plug-in-unit\", label = \"Left\" }}, \
+             {{ kind = \"on-off-plug-in-unit\", label = \"Right\", name = \"Reading lamp\" }}, \
+             {{ kind = \"temperature-sensor\" }}]\n\
+             mapping = {{ source = \"x/strip\", parts = [{{ prefix = \"left\" }}, \
+             {{ prefix = \"right\" }}, {{}}] }}\n"
+        )
+    }
+
+    #[test]
+    fn a_split_device_loads_with_its_layout_and_part_names() {
+        let loaded = loaded(&strip_with_layout("split"));
+        assert!(warnings(&loaded).is_empty(), "{:?}", warnings(&loaded));
+        let strip = &loaded.config.devices["strip"];
+        assert_eq!(strip.layout, matter_rs_bridge::Layout::Split);
+        assert_eq!(strip.parts[1].name.as_deref(), Some("Reading lamp"));
+        assert_eq!(strip.parts[0].name, None);
+        let definition = &loaded.config.mqtt_devices("home")[0];
+        assert_eq!(definition.layout, matter_rs_bridge::Layout::Split);
+        assert_eq!(definition.parts[1].name.as_deref(), Some("Reading lamp"));
+        // Endpoint 0, the aggregator and one endpoint per part: no parent.
+        assert_eq!(loaded.config.node.endpoints.needed, 5);
+    }
+
+    #[test]
+    fn the_layout_is_composed_unless_the_table_says_split() {
+        let default = loaded(&strip_with_layout(""));
+        assert_eq!(
+            default.config.devices["strip"].layout,
+            matter_rs_bridge::Layout::Composed
+        );
+        // Endpoint 0, the aggregator, the parent and its three parts.
+        assert_eq!(default.config.node.endpoints.needed, 6);
+        let explicit = loaded(&strip_with_layout("composed"));
+        assert_eq!(
+            explicit.config.devices["strip"].layout,
+            matter_rs_bridge::Layout::Composed
+        );
+        let messages: Vec<String> = errors(&strip_with_layout("separate"))
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(
+            messages[0].contains("`devices.strip.layout`") && messages[0].contains("split"),
+            "{messages:?}"
+        );
+    }
+
+    #[test]
+    fn keys_the_layout_does_not_use_are_warnings() {
+        // The part `name` of a composed device is not served.
+        let composed = loaded(&strip_with_layout("composed"));
+        let warnings_composed = warnings(&composed);
+        assert_eq!(warnings_composed.len(), 1, "{warnings_composed:?}");
+        assert!(
+            warnings_composed[0]
+                .contains("the `name` of a part is used only with `layout = \"split\"`"),
+            "{warnings_composed:?}"
+        );
+        // A single device has nothing to split.
+        let text = format!(
+            "{MINIMAL}[bridge]\n[adapters.home]\nkind = \"mqtt\"\nurl = \"mqtt://b\"\n\n\
+             [devices.lamp]\nkind = \"on-off-light\"\nlayout = \"split\"\nadapter = \"home\"\n\
+             mapping = {{ source = \"x/lamp\" }}\n"
+        );
+        let single = loaded(&text);
+        let warnings_single = warnings(&single);
+        assert_eq!(warnings_single.len(), 1, "{warnings_single:?}");
+        assert!(
+            warnings_single[0].contains("config.toml:11:")
+                && warnings_single[0].contains("changes nothing for a device with one kind"),
+            "{warnings_single:?}"
+        );
+        assert_eq!(single.config.node.endpoints.needed, 3);
+    }
+
     /// A single device and a composed one with two parts: endpoint 0, the aggregator, one
     /// endpoint for the lamp, and the strip's parent with its two sockets.
     fn lamp_and_strip(node_keys: &str) -> String {

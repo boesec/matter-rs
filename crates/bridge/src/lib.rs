@@ -15,7 +15,9 @@
 //!   it), a name and one or more [`PartSpec`]s, each a [`DeviceKind`]. A device with one part is
 //!   one endpoint; a device with several parts is composed: a Bridged Node parent endpoint with
 //!   one child endpoint per part, and semantic tags on children that share a kind, which the
-//!   engine serves in their Descriptor `TagList`.
+//!   engine serves in their Descriptor `TagList`. In the [`Layout::Split`] layout the parts are
+//!   bridged devices of their own instead, each with its own name and unique id and without a
+//!   parent; they keep the device's key, adapter and reachability.
 //! - Endpoint numbers are stable across restarts: a persisted map from device key and part to
 //!   endpoint number plus a counter, kept in the storage under `bridge/endpoints/` (see
 //!   [`numbering`]). The aggregator is endpoint 1, the first bridged endpoint 2. A removed device
@@ -23,9 +25,10 @@
 //!   [`Bridge::reserve_numbers`] numbers a batch of devices with one write instead of one per
 //!   device.
 //! - Every bridged device carries the Bridged Device Basic Information cluster on its top
-//!   endpoint: `NodeLabel` (writable by controllers, persisted, reported as
-//!   [`DeviceCommand::Rename`]), `Reachable` (with `ReachableChanged`) and a stable `UniqueID`
-//!   derived from the key.
+//!   endpoint (on every part's endpoint in the split layout): `NodeLabel` (writable by
+//!   controllers, persisted, reported as [`DeviceCommand::Rename`]), `Reachable` (with
+//!   `ReachableChanged`) and a stable `UniqueID` derived from the key ([`unique_id`]), or from
+//!   the key and the part in the split layout ([`part_unique_id`]).
 //! - Cluster semantics are pass-through with target values: a Matter command sets the attribute
 //!   values it defines and becomes one typed [`DeviceCommand`] for the adapter; transitions are
 //!   hints, nothing is animated here. Writable attributes such as `OnLevel`, `StartUpOnOff`,
@@ -71,7 +74,7 @@
 //!
 //! use matter_rs_bridge::{
 //!     Attribute, Bridge, DeviceCommand, DeviceKey, DeviceKind, DeviceSpec, InitialValues,
-//!     PartSpec,
+//!     Layout, PartSpec,
 //! };
 //! use matter_rs_engine::testing::{block_on, FakeEngine};
 //! use matter_rs_engine::{
@@ -115,6 +118,7 @@
 //!         PartSpec::new(DeviceKind::OnOffPlugInUnit).with_label("Right"),
 //!         PartSpec::new(DeviceKind::TemperatureSensor),
 //!     ],
+//!     layout: Layout::Composed,
 //! };
 //! let initial = InitialValues::new()
 //!     .with(0, Attribute::OnOff, false)
@@ -206,11 +210,11 @@ pub use command::{BridgeEvent, CommandEvent, DeviceCommand, SystemMode};
 pub use error::Error;
 pub use kinds::DeviceKind;
 pub use model::{
-    Attribute, DEFAULT_TRAVEL_TIMEOUT, DeviceEvent, DeviceKey, DeviceSpec, InitialValues,
+    Attribute, DEFAULT_TRAVEL_TIMEOUT, DeviceEvent, DeviceKey, DeviceSpec, InitialValues, Layout,
     MAX_DEVICE_KEY_LENGTH, MAX_PARTS, PartFeature, PartIndex, PartSpec, SemanticTag,
-    endpoint_count,
+    endpoint_count, part_name,
 };
-pub use plan::{EndpointPlan, unique_id};
+pub use plan::{EndpointPlan, part_unique_id, unique_id};
 pub use remembered::{REMEMBER_INTERVAL, REMEMBERED_KEY};
 #[cfg(feature = "std")]
 pub use timer::ThreadTimer;

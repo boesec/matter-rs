@@ -303,6 +303,7 @@ fn only_the_awaited_attributes_of_a_device_hold_it_back() {
     let mut part = PartSpec::new(DeviceKind::Thermostat);
     part.features = vec![PartFeature::Heating];
     let spec = DeviceSpec {
+        layout: matter_rs_bridge::Layout::Composed,
         key: key("thermostat"),
         name: "Thermostat".into(),
         parts: vec![part],
@@ -457,6 +458,7 @@ fn a_removed_device_keeps_its_remembered_values_when_it_comes_back_unchanged() {
 fn a_device_with_other_parts_drops_its_remembered_values() {
     let storage = Arc::new(CountingStorage::default());
     let strip = |kinds: [DeviceKind; 2]| DeviceSpec {
+        layout: matter_rs_bridge::Layout::Composed,
         key: key("strip"),
         name: "Strip".into(),
         parts: kinds.into_iter().map(PartSpec::new).collect(),

@@ -468,6 +468,11 @@
           },
           "description": "The parts of a composed device, in order, each a kind with an optional label (a power\nstrip with two sockets and a sensor). Replaces `kind`."
         },
+        "layout": {
+          "$ref": "#/$defs/DeviceLayout",
+          "description": "How controllers see a device with several `parts`: `composed` is one device with a part\nper kind, `split` is one device per part, named after the device and the part's `label`\n(or the part's own `name`), without the endpoint of the composed device. The parts of a\nsplit device keep its adapter, its mapping and its reachability. Changing the layout\ngives controllers a new set of devices. Meaningless for a device with one kind.",
+          "default": "composed"
+        },
         "mapping": {
           "type": "object",
           "additionalProperties": true,
@@ -491,7 +496,13 @@
         },
         "label": {
           "type": "string",
-          "description": "The label of the part, shown as a semantic tag when several parts share a kind.",
+          "description": "The label of the part, shown as a semantic tag when several parts share a kind. With\n`layout = \"split\"` it is added to the device's name to name the part.",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "name": {
+          "type": "string",
+          "description": "With `layout = \"split\"`: the name controllers show for the part, in place of the\ndevice's name and the part's `label`. Not used in the `composed` layout.",
           "minLength": 1,
           "maxLength": 32
         }
@@ -500,6 +511,21 @@
         "kind"
       ],
       "description": "One part of a composed device."
+    },
+    "DeviceLayout": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "composed",
+          "description": "One device with a part per kind."
+        },
+        {
+          "type": "string",
+          "const": "split",
+          "description": "One device per part."
+        }
+      ],
+      "description": "How controllers see a device with several parts."
     },
     "ManagementSection": {
       "type": "object",

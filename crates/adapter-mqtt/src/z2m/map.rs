@@ -162,6 +162,7 @@ impl ImportedDevice {
     #[must_use]
     pub fn definition(&self) -> DeviceDefinition {
         DeviceDefinition {
+            layout: matter_rs_bridge::Layout::Composed,
             key: DeviceKey::new(self.id.as_str()).expect("an imported id is a valid device key"),
             name: self.name.clone(),
             parts: self
@@ -170,6 +171,7 @@ impl ImportedDevice {
                 .map(|part| PartDefinition {
                     kind: part.kind,
                     label: part.label.clone(),
+                    name: None,
                 })
                 .collect(),
             mapping: std::sync::Arc::new(self.mapping.clone()),
