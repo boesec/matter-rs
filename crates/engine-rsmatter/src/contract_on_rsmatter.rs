@@ -822,8 +822,9 @@ impl Drop for Recording {
     }
 }
 
-/// How many of the latest lines at `info` and above are kept for a failure message.
-const RECENT_LINES: usize = 300;
+/// How many of the latest lines are kept for a failure message: those at `info` and above,
+/// and this crate's own at `debug`.
+const RECENT_LINES: usize = 600;
 
 impl Capture {
     /// Starts keeping every line, of every thread of the process.
@@ -840,7 +841,7 @@ impl Capture {
             .clone()
     }
 
-    /// The latest lines at `info` and above, each with the time since the first line and
+    /// The latest lines (see [`RECENT_LINES`]), each with the time since the first line and
     /// the thread that logged it: what a case that is given up shows of the engine.
     #[cfg_attr(not(feature = "controller"), allow(dead_code))]
     pub(crate) fn recent(&self) -> String {
@@ -865,7 +866,8 @@ impl log::Log for Capture {
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(format!("{} {}", record.level(), record.args()));
         }
-        if record.level() <= log::Level::Info {
+        let ours = record.target().starts_with("matter_rs");
+        if record.level() <= log::Level::Info || (ours && record.level() <= log::Level::Debug) {
             static START: OnceLock<std::time::Instant> = OnceLock::new();
             let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
             let thread = std::thread::current();

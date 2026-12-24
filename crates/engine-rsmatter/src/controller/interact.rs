@@ -374,6 +374,10 @@ impl<'t, C: Crypto> Link<'t, C> {
                 Ok(value) => return Ok(value),
                 Err(error) => error,
             };
+            log::debug!(
+                "interaction with node {node} failed: {:?} (session reused: {reused})",
+                error.code()
+            );
             let unacknowledged =
                 matches!(error.code(), ErrorCode::TxTimeout | ErrorCode::NoSession);
             if error.is_peer_unresponsive() || unacknowledged {

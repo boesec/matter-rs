@@ -320,7 +320,8 @@ pub const CASE_LIMIT: Duration = Duration::from_secs(300);
 /// The waits of a case are bounded one by one, but an engine can also block where a case
 /// does not wait with a timeout: when a node is dropped, or a thread is joined. Such a case
 /// would never end; here it fails instead, with what `diagnostics` says about the engine at
-/// that moment, and its thread is left behind for the end of the test process.
+/// that moment, and its thread is left behind for the end of the test process. A case that
+/// fails by itself prints the diagnostics too.
 ///
 /// # Panics
 ///
@@ -349,6 +350,10 @@ pub fn run_case_within(
     match ended.recv_timeout(limit) {
         Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
             if let Err(panic) = thread.join() {
+                let diagnostics = diagnostics();
+                if !diagnostics.is_empty() {
+                    std::eprintln!("the case {name} failed\n{diagnostics}");
+                }
                 std::panic::resume_unwind(panic);
             }
         }
