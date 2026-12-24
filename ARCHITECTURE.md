@@ -33,7 +33,7 @@ lower layers (section 3).
 | Package | Directory | Layer | `no_std` | Responsibility | Status |
 |---|---|---|---|---|---|
 | `matter-rs-engine` | `crates/engine` | 0 engine facade | yes | Engine-neutral contract: ids, dynamic values, endpoint descriptions with semantic tags, events, storage contract, errors, `Secret<T>`; the controller contract (commission, read, write, invoke, subscribe on other nodes, with per-path results and attestation findings decided by a policy); fake engines behind the `testing` feature | contract in place for the device node and for the controller, each with an engine-agnostic contract suite and a fake engine; the fake controller simulates devices on a clock the test moves |
-| `matter-rs-engine-rsmatter` | `crates/engine-rsmatter` | 1 engine implementation | no | The only crate that depends on rs-matter; runs it on a dedicated thread | engine in place: node bring-up, dual-stack socket, built-in mDNS, storage over the facade, endpoints and values, commissioning and fabrics, pairing info; dynamic endpoints as far as the pinned revision allows (see its rustdoc) |
+| `matter-rs-engine-rsmatter` | `crates/engine-rsmatter` | 1 engine implementation | no | The only crate that depends on rs-matter; runs it on a dedicated thread | engine in place: node bring-up, dual-stack socket, built-in mDNS, storage over the facade, endpoints and values, commissioning and fabrics, pairing info; dynamic endpoints as far as the pinned revision allows (see its rustdoc); behind its feature `controller`, the controller on the same node: one UDP port, the controller's fabric is one more fabric of the node's table (the bridge's commissioned state ignores it), commissioning, CASE, read, write and invoke; it receives through its own socket wrapper, so a peer that vanished cannot hold the shared receive buffer |
 | `matter-rs-bridge` | `crates/bridge` | 2 role | yes | Aggregator, bridged devices, endpoint numbering, device types | bridge role in place: stable endpoint numbering, composed devices, Bridged Device Basic Information, the twelve device kinds of the first release with pass-through cluster semantics, semantic tags in the Descriptor `TagList`, typed device API |
 | `matter-rs-controller` | `crates/controller` | 2 role | yes | Controller role: commission and control devices | first parts in place: node-id allocation, the resubscription schedule of the Matter SDK as a pure function, the mapping from configuration terms to the attestation policy; the node registry and the subscription state machine follow (release 2) |
 | `matter-rs-adapter-api` | `crates/adapter-api` | 3 adapter contract | yes | Trait and types every adapter implements | contract in place: adapter trait, context with device registrar and command stream, health, factory trait, tokio supervisor with isolation, restart with backoff and routing by ownership, mock adapter behind `testing`; author guide in `doc/adapters.md` |
@@ -227,15 +227,16 @@ Features of the binary package `matter-rs`:
 | `journald` | on | Logging to the systemd journal (`[log] journald = true`, Linux) |
 | `log-json` | on | JSON log lines (`[log] format = "json"`); without it the validation refuses the format, naming the feature |
 | `schema` | on | `matter-rs schema`: the JSON schema and the Markdown reference of the configuration file; without it the subcommand exits with code 2, naming the feature. Loading and validating a file work the same without it |
-| `role-controller` | off | `matter-rs-controller` and the controller parts above it (release 2). So far it only links the role crate: the service has no controller function yet, and a build without the feature is unchanged by it |
+| `role-controller` | off | `matter-rs-controller` and the controller parts above it (release 2), and the engine's `controller` feature: the controller runs on the bridge's own node. Experimental: the service does not start it yet, and device attestation is not verified; a build without the feature is unchanged by it |
 | `mgmt-api` | off | `matter-rs-mgmt-api`, the local management API, and the `[management]` section of the config; without it the validation refuses the section, naming the feature, and no HTTP stack is built |
 | `ui` | off | `matter-rs-ui`, the web UI: the management API also serves a browser application under `/` on its address; implies `mgmt-api`. Without it nothing of the UI is compiled into the binary; with it the build gains that one crate, which embeds the committed bundle, so the feature needs no WebAssembly toolchain |
 | `clusters-<group>` | per group | A group of cluster implementations in the bridge role; the groups are defined with the bridge |
 
 Library crates carry only the features that the binary forwards to them, plus `std` on the
-`no_std` tier. The engine facade has one more, `controller`: the controller contract, which the
-controller role crate turns on, so that a build without `role-controller` contains nothing of
-it. The binary builds with its defaults and with
+`no_std` tier. The engine facade and the rs-matter engine have one more each, `controller`: the controller
+contract, which the controller role crate turns on, and its implementation on the node, which
+`role-controller` turns on, so that a build without `role-controller` contains nothing of
+either. The binary builds with its defaults and with
 `--no-default-features --features role-bridge`; CI checks both, so that a minimal build selects
 only its own features.
 

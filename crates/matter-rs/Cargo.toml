@@ -31,7 +31,7 @@ role-bridge = [
 ]
 # The controller role. Off by default. So far it only links the role crate: the service has
 # no controller function yet, and a build without the feature does not contain the crate.
-role-controller = ["dep:matter-rs-controller"]
+role-controller = ["dep:matter-rs-controller", "matter-rs-engine-rsmatter/controller"]
 # Adapters: `adapter-<name>`. Each one pulls in its adapter crate and its config section.
 adapter-mqtt = ["dep:matter-rs-adapter-mqtt", "matter-rs-config/adapter-mqtt"]
 # TLS for the MQTT adapter (`mqtts://`, `tls_ca`), through rustls with the ring provider.
