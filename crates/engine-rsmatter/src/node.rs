@@ -65,6 +65,7 @@ use crate::events::EVENT_BUFFER_SIZE;
 use crate::handler::{DynamicHandler, TableMetadata};
 use crate::network;
 use crate::pairing;
+use crate::receive::SocketReceive;
 use crate::store::{FacadeKvStore, KeyIndex};
 use crate::table::{Changed, DESCRIPTOR, PARTS_LIST, Table};
 #[cfg(feature = "controller")]
@@ -305,17 +306,22 @@ fn run_node(
         started.complete(Ok(port));
     }
 
-    let mut transport = pin!(matter.run(&crypto, &matter_socket, &matter_socket, &matter_socket));
+    let mut transport = pin!(matter.run(
+        &crypto,
+        &matter_socket,
+        SocketReceive::new(&matter_socket),
+        &matter_socket,
+    ));
     // The controller looks at what the responder receives: that is where it sees the
     // commissionable devices and the nodes of its fabric.
     #[cfg(feature = "controller")]
     let mdns_receive = Tee {
-        inner: &mdns_socket,
+        inner: SocketReceive::new(&mdns_socket),
         controller: &controller,
         matter: &matter,
     };
     #[cfg(not(feature = "controller"))]
-    let mdns_receive = &mdns_socket;
+    let mdns_receive = SocketReceive::new(&mdns_socket);
     let mut mdns_job = pin!(mdns.run(
         &mdns_socket,
         mdns_receive,
