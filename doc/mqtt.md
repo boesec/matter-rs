@@ -151,6 +151,12 @@ per part in the order of `parts`. The default item of attribute `x` of part `i` 
 or `<prefix>/<x>` when the entry names a `prefix`. Only `name` may appear in the device's own
 `items`. A `generic-switch` part names its `events` table in its entry.
 
+A composed device with `layout = "split"` ([configuration](config.md#devicesid)) is shown to
+controllers as one bridged device per part, but it is still one device for the adapter: one
+`mapping` with the same `source` and `parts`, one reachability, one
+`<name>/status/devices/<id>/reachable`. When the source goes away, every part becomes
+unreachable at once.
+
 ### 2.2 What the adapter accepts
 
 Status payloads are read tolerantly (section 5):
@@ -376,7 +382,7 @@ A command of a Matter controller becomes a publish to the item's `set` topic (se
 | GoToLiftPercentage, GoToTiltPercentage | `position`, `tilt` |
 | A write of `OccupiedHeatingSetpoint` or `OccupiedCoolingSetpoint`, SetpointRaiseLower | `heating-setpoint`, `cooling-setpoint`: every setpoint that changed |
 | A write of `SystemMode` | `system-mode` (`off`, `auto`, `cool`, `heat`) |
-| A write of `NodeLabel` (a rename) | `name`, only when `items.name` is listed; otherwise logged at debug level |
+| A write of `NodeLabel` (a rename) | `name`, only when `items.name` is listed; otherwise logged at debug level. A rename of one part of a `layout = "split"` device is not published either: `name` names the whole source device, so the bridge keeps the part's new name itself (logged at debug level) |
 | A write of another writable attribute of the device (`StartUpOnOff`, `OnLevel`, ...) | nothing: the bridge keeps and serves the value itself (logged at debug level) |
 | Identify, TriggerEffect | nothing (logged at debug level) |
 | Commands and writes on extra clusters | answered `UNSUPPORTED_COMMAND` / `UNSUPPORTED_WRITE` |
@@ -833,7 +839,7 @@ object per device on `<base>/<friendly name>` and takes commands on `<base>/<fri
 The mapping of section 2 can express that, and
 
 ```sh
-matter-rs --config config.toml mqtt import-z2m [--base-topic zigbee2mqtt] [--output devices.toml]
+matter-rs --config config.toml mqtt import-z2m [--base-topic zigbee2mqtt] [--output devices.toml] [--layout split]
 ```
 
 writes it for every device: it connects to the broker of the configured MQTT adapter (same URL,
@@ -852,6 +858,7 @@ command with exit code 2 and the name of the feature. Reading a devices file nee
 | `--output <path>` | the `devices_file` of the configuration, else `devices.toml` next to the configuration file | The file to write, or to append to. |
 | `--adapter <id>` | the only MQTT adapter | The adapter whose broker Zigbee2MQTT is on, when the configuration has several. |
 | `--timeout <seconds>` | `10` | How long to wait for the device list. |
+| `--layout <layout>` | `composed` | How controllers see the devices with several parts (a double switch, a remote with several buttons) that the import adds: `composed` writes no `layout` key, `split` writes `layout = "split"` into their tables, so that every part is a device of its own, named after the device and the part's label. Devices with one part get no `layout`. Tables already in the file keep theirs: the import never changes them, and does not report a table whose layout differs. |
 
 The report goes to standard output: the devices added, those left as they are, and those not
 imported with the reason. When the configuration does not include the written file yet, the

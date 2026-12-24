@@ -206,8 +206,9 @@ pub struct NodeSection {
     pub discriminator: u16,
     /// The most endpoints the node serves, with endpoint 0 and the aggregator counted. A
     /// single device takes one endpoint; a composed device takes one per part and one for
-    /// itself. When absent the limit follows the configured devices: what they need plus a
-    /// quarter of that, at least 16, as room for devices that are added while the node runs.
+    /// itself, a split one (`layout = "split"`) one per part. When absent the limit follows
+    /// the configured devices: what they need plus a quarter of that, at least 16, as room for
+    /// devices that are added while the node runs.
     /// A file whose devices need more endpoints than the limit is refused. A device added
     /// beyond the limit while the node runs is refused on its own; the others keep working.
     #[serde(default)]
