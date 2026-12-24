@@ -269,23 +269,62 @@ empty one is valid.
 ### Size of the bridge and Amazon Alexa
 
 The devices of both files and their parts take endpoints: one for a single device, one per part
-and one for itself for a composed device. Amazon Alexa limits their number: measured against an Echo Dot in December 2026, a bridge whose devices take 99
+and one for itself for a composed device, one per part for a split device. Amazon Alexa limits their number: measured against an Echo Dot in December 2026, a bridge whose devices take 99
 endpoints is commissioned, one with 107 is refused. The Echo gives up right after it has read the
 list of endpoints, and the Alexa app shows a setup error (`GS013`). A configuration whose devices
 take more than 99 endpoints is therefore valid but gets a warning from `matter-rs validate` and
 in the log at every start.
 
 To pair a large installation with Alexa, keep to 99 endpoints or fewer. Leaving devices out is
-one way; the other is to configure the parts of a composed device as devices of their own (the
-same `mapping` source, one `kind` each), which saves the endpoint of the parent. Alexa shows
-only the name of a device, never a name for its parts: it lists them below the device with
-ordinal names such as *fourth plug* or *fifth thermostat*. Parts configured as devices of their
-own get their names there. Alexa keeps the entries of devices that have gone from the bridge
-(they stay in its list), so after such a change of layout remove the bridge from
-Alexa and pair it again for a clean list.
+one way; the other is `layout = \"split\"` on composed devices (see below), which saves the
+endpoint of the parent. Alexa shows only the name of a device, never a name for its parts: it
+lists them below the device with ordinal names such as *fourth plug* or *fifth thermostat*.
+Parts of a split device get their own names there. Alexa keeps the entries of devices that have
+gone from the bridge (they stay in its list), so after a change of layout remove the bridge
+from Alexa and pair it again for a clean list.
 
 `matter-rs mqtt import-z2m` writes such a file from the device list of Zigbee2MQTT and only ever
 appends to it, so the file can be edited by hand afterwards (see [the MQTT contract](mqtt.md)).
+
+### Split devices
+
+A device with several `parts` is composed by default: controllers see one bridged device with
+one part per kind. With `layout = \"split\"` they see one bridged device per part instead, and
+no device for the whole:
+
+```toml
+[devices.strip]
+adapter = \"home\"
+name = \"Kitchen strip\"
+layout = \"split\"
+parts = [
+    { kind = \"on-off-plug-in-unit\", label = \"Left\" },
+    { kind = \"on-off-plug-in-unit\", label = \"Right\", name = \"Coffee machine\" },
+    { kind = \"temperature-sensor\" },
+]
+```
+
+- **Names.** A part is named after the device and its `label`, separated by a space
+  (`Kitchen strip Left`); a part without a label gets its position, counted from 1
+  (`Kitchen strip 3`). A part with its own `name` is called that (`Coffee machine`). Matter
+  allows 32 characters: a longer name keeps the label whole and shortens the device's name at
+  the last space that leaves room for it, or within its first word when that alone is too long.
+  Labels and names are shown as written; nothing is translated. A controller may rename a
+  part; the bridge keeps that name across restarts, but does not pass it on to the source.
+- **Identity.** Every part has its own `UniqueID`, derived from the device's id and the part's
+  position in `parts`, and keeps it across restarts. The endpoint numbers stay those of the
+  parts: switching the layout of a device keeps the numbers of its parts, and the number of the
+  composed device stays reserved for it.
+- **Reachability.** The parts share the device's adapter, `mapping` and reachability: when the
+  source or the device becomes unavailable, all of its parts become unreachable together.
+- **A layout switch is a new set of devices for controllers.** Switching a device from
+  `composed` to `split` or back removes the devices controllers knew and adds others with new
+  unique ids; rooms, names and automations a controller kept for the old ones do not carry
+  over, and some controllers (Alexa) keep the old entries until the bridge is paired again.
+  Nothing is migrated.
+
+`matter-rs mqtt import-z2m --layout split` writes `layout = \"split\"` into the tables of the
+devices with several parts it adds.
 ";
 
 /// Writes the table of keys of an object schema.

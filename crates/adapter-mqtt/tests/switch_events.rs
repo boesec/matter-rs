@@ -283,8 +283,10 @@ fn remote() -> matter_rs_adapter_mqtt::DeviceDefinition {
     let part = |kind, label: Option<&str>| PartDefinition {
         kind,
         label: label.map(str::to_owned),
+        name: None,
     };
     matter_rs_adapter_mqtt::DeviceDefinition {
+        layout: matter_rs_bridge::Layout::Composed,
         key: DeviceKey::new("remote").expect("a valid key"),
         name: String::from("Remote"),
         parts: vec![

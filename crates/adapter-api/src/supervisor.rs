@@ -687,7 +687,7 @@ impl Inner {
     ) {
         let batch = definitions
             .into_iter()
-            .map(|definition| (&definition.key, definition.parts.len()));
+            .map(|definition| (&definition.key, definition.parts.len(), definition.layout));
         if let Err(error) = self.bridge.reserve_numbers(batch) {
             log::warn!(
                 "the endpoint numbers of adapter {}'s devices are not reserved ahead: {error}",

@@ -100,7 +100,9 @@ must name at least heating or cooling, and supplies the limits of each setpoint 
 bridge refuses a write outside them and never invents them.
 
 ```rust
-use matter_rs_bridge::{Attribute, DeviceKey, DeviceKind, DeviceSpec, InitialValues, PartSpec};
+use matter_rs_bridge::{
+    Attribute, DeviceKey, DeviceKind, DeviceSpec, InitialValues, Layout, PartSpec,
+};
 use matter_rs_engine::Value;
 
 // A dimmable light: on/off and level are required.
@@ -119,6 +121,7 @@ let strip = DeviceSpec {
         PartSpec::new(DeviceKind::OnOffPlugInUnit).with_label("Right"),
         PartSpec::new(DeviceKind::TemperatureSensor),
     ],
+    layout: Layout::Composed,
 };
 let strip_values = InitialValues::new()
     .with(0, Attribute::OnOff, false)
@@ -126,7 +129,20 @@ let strip_values = InitialValues::new()
     .with(2, Attribute::Temperature, Value::I16(2150));
 assert!(strip.is_composed());
 assert_eq!(lamp_values.get(0, Attribute::CurrentLevel), Some(&Value::U8(10)));
+
+// The same strip as one bridged device per part: no parent endpoint, each part named after the
+// device and its label (or its own name) and with a unique id of its own.
+let split = DeviceSpec { layout: Layout::Split, ..strip.clone() };
+assert!(split.is_split());
+assert_eq!(split.endpoint_count(), 3);
+assert_eq!(split.part_name(0).as_deref(), Some("Power strip Left"));
 ```
+
+The layout changes only what controllers see. The adapter adds, reports and receives commands
+for a split device exactly as for a composed one: one key, part indexes, one `set_reachable`
+that the bridge applies to every part. A controller's rename of one part arrives as
+`Rename(label)` with that part's index in `CommandEvent::part`; a rename of a composed or single
+device has no part.
 
 `ctx.devices().add(spec, initial).await` returns a `DeviceHandle`. The bridge keeps the
 specification for as long as the device is added. An adapter that keeps it as well passes an
@@ -276,8 +292,9 @@ Some adapters define their devices themselves (a discovery protocol, a fixed dev
 section 7); others are told by the configuration which devices to serve. A `[devices.<id>]` table
 names its adapter instance, a kind (or parts) and a label, plus a `mapping` that only that
 adapter kind understands. The service hands these tables to the instance as a list of
-`DeviceDefinition { key, name, parts, settings }` with its context:
-`ctx.devices().definitions()`. Key, label and parts are typed; the mapping travels in
+`DeviceDefinition { key, name, parts, layout, settings }` with its context:
+`ctx.devices().definitions()`. Key, label, parts (each with its kind, `label` and `name`) and
+layout are typed; pass the layout and the part names on to the `DeviceSpec`. The mapping travels in
 `DeviceSettings`, an opaque carrier the adapter reads back with its own type. `get::<T>()` gives
 `Option<&T>`; `require::<T>(&key)` turns a missing or wrongly typed value into
 `Error::Config` naming the device, so the supervisor marks the instance failed instead of
@@ -361,6 +378,7 @@ impl Adapter for Bus {
                     key: definition.key.clone(),
                     name: definition.name.clone(),
                     parts: definition.parts.iter().map(|part| PartSpec::new(part.kind)).collect(),
+                    layout: definition.layout,
                 };
                 // Read the real value from the device here; this sketch assumes a light that is off.
                 ctx.devices().add(spec, InitialValues::new().value(Attribute::OnOff, false)).await?;

@@ -86,6 +86,8 @@ pub struct DeviceConfig {
     pub name: String,
     /// The parts; one for a single device.
     pub parts: Vec<PartConfig>,
+    /// How controllers see a device with several parts.
+    pub layout: matter_rs_bridge::Layout,
     /// Where the adapter finds the device.
     pub mapping: DeviceMapping,
 }
@@ -98,6 +100,8 @@ pub struct PartConfig {
     pub kind: matter_rs_bridge::DeviceKind,
     /// The label of the part, for composed devices.
     pub label: Option<String>,
+    /// The name of the part as a device of its own, in the split layout.
+    pub name: Option<String>,
 }
 
 /// The `mapping` of a device, one variant per adapter kind that feeds devices.
@@ -123,6 +127,7 @@ impl Config {
             .filter_map(|(id, device)| {
                 let DeviceMapping::Mqtt(mapping) = &device.mapping;
                 Some(matter_rs_adapter_mqtt::DeviceDefinition {
+                    layout: device.layout,
                     key: matter_rs_bridge::DeviceKey::new(id.as_str()).ok()?,
                     name: device.name.clone(),
                     parts: device
@@ -131,6 +136,7 @@ impl Config {
                         .map(|part| matter_rs_adapter_mqtt::PartDefinition {
                             kind: part.kind,
                             label: part.label.clone(),
+                            name: part.name.clone(),
                         })
                         .collect(),
                     mapping: std::sync::Arc::clone(mapping),
@@ -643,7 +649,7 @@ fn check_rules(
 #[cfg(feature = "role-bridge")]
 fn device_endpoints(device: &crate::model::DeviceSection) -> usize {
     // A device with `kind` has no parts and is a single device.
-    matter_rs_bridge::endpoint_count(device.parts.len())
+    devices::layout(device.layout).endpoint_count(device.parts.len())
 }
 
 /// Without the bridge role the `[devices]` section is refused as a whole; the count only keeps

@@ -27,6 +27,7 @@ const OPTIONS: ImportOptions<'static> = ImportOptions {
     base_topic: "zigbee2mqtt",
     adapter: "home",
     availability: AvailabilitySetting::Unknown,
+    layout: matter_rs_bridge::Layout::Composed,
 };
 
 fn switch(path: Option<&str>, table: &[(&str, SwitchEvent)]) -> Switch {
@@ -141,6 +142,7 @@ fn read(switch: &Switch, payload: &[u8]) {
 
 fn definition(mapping: Mapping, kinds: &[DeviceKind]) -> DeviceDefinition {
     DeviceDefinition {
+        layout: matter_rs_bridge::Layout::Composed,
         key: DeviceKey::new("fuzz").expect("a valid key"),
         name: String::from("fuzz"),
         parts: kinds
@@ -148,6 +150,7 @@ fn definition(mapping: Mapping, kinds: &[DeviceKind]) -> DeviceDefinition {
             .map(|kind| PartDefinition {
                 kind: *kind,
                 label: None,
+                name: None,
             })
             .collect(),
         mapping: Arc::new(mapping),

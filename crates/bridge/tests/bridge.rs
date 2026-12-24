@@ -19,8 +19,8 @@ use matter_rs_bridge::ids::{
 use matter_rs_bridge::numbering::{AGGREGATOR, MAP_KEY, NEXT_KEY};
 use matter_rs_bridge::{
     Attribute, Bridge, CommandEvent, DeviceCommand, DeviceEvent, DeviceHandle, DeviceKey,
-    DeviceKind, DeviceSpec, Error, InitialValues, Options, PartFeature, PartSpec, SemanticTag,
-    SystemMode, Timer,
+    DeviceKind, DeviceSpec, Error, InitialValues, Layout, Options, PartFeature, PartSpec,
+    SemanticTag, SystemMode, Timer,
 };
 use matter_rs_engine::testing::{EmittedEvent, FakeEngine, block_on};
 use matter_rs_engine::{
@@ -252,6 +252,7 @@ fn required_values(kind: DeviceKind) -> InitialValues {
 
 fn composed_strip() -> (DeviceSpec, InitialValues) {
     let spec = DeviceSpec {
+        layout: matter_rs_bridge::Layout::Composed,
         key: key("strip"),
         name: "Power strip".into(),
         parts: vec![
@@ -881,6 +882,245 @@ fn bdbi_unique_id_is_stable() {
         ))
     );
     second.stop();
+}
+
+/// A composed device is one bridged device: its name, unique id and reachability are on the
+/// parent, and its parts carry none of them.
+#[test]
+fn a_composed_device_has_one_identity_on_its_parent() {
+    let harness = Harness::start();
+    let (spec, initial) = composed_strip();
+    let strip = harness.add(spec, initial);
+    let read = |id: u16, attribute| harness.fake.read(ep(id), bdbi::CLUSTER, attribute);
+    assert_eq!(read(2, bdbi::NODE_LABEL), Some(Value::from("Power strip")));
+    assert_eq!(read(2, bdbi::UNIQUE_ID), Some(Value::from("strip")));
+    assert_eq!(read(2, bdbi::REACHABLE), Some(Value::Bool(true)));
+    for child in 3..=5 {
+        assert_eq!(read(child, bdbi::NODE_LABEL), None);
+        assert_eq!(read(child, bdbi::UNIQUE_ID), None);
+        assert_eq!(read(child, bdbi::REACHABLE), None);
+    }
+    block_on(strip.set_reachable(false)).unwrap();
+    let events: Vec<EndpointId> = harness
+        .fake
+        .event_log()
+        .iter()
+        .map(|event| event.endpoint)
+        .collect();
+    assert_eq!(events, vec![ep(2)]);
+    // Removing the device removes the parent and its children.
+    block_on(harness.bridge.remove_device(&key("strip"))).unwrap();
+    assert!(harness.fake.endpoints().is_empty());
+    harness.stop();
+}
+
+// --- split devices ---------------------------------------------------------------------------
+
+fn split_strip() -> (DeviceSpec, InitialValues) {
+    let (mut spec, initial) = composed_strip();
+    spec.layout = Layout::Split;
+    spec.parts[2] = PartSpec::new(DeviceKind::TemperatureSensor).with_name("Strip temperature");
+    (spec, initial)
+}
+
+/// A split device is one bridged device per part: no parent, each part with the Bridged Node
+/// device type, its own name and unique id, and no tags.
+#[test]
+fn a_split_device_is_a_bridged_device_per_part() {
+    let harness = Harness::start();
+    let (spec, initial) = split_strip();
+    assert_eq!(spec.endpoint_count(), 3);
+    let strip = harness.add(spec, initial);
+    let endpoints = strip.endpoints().unwrap();
+    assert_eq!(endpoints.len(), 3);
+    assert_eq!(harness.fake.endpoints().len(), 3);
+    let read = |id: u16, attribute| harness.fake.read(ep(id), bdbi::CLUSTER, attribute);
+    for (id, part, kind, name) in [
+        (2, 0, DeviceKind::OnOffPlugInUnit, "Power strip 1"),
+        (3, 1, DeviceKind::OnOffPlugInUnit, "Power strip Lamp"),
+        (4, 2, DeviceKind::TemperatureSensor, "Strip temperature"),
+    ] {
+        let endpoint = harness.endpoint(id);
+        assert_eq!(endpoint.parent, None, "{name}");
+        assert_eq!(
+            endpoint.device_types,
+            vec![
+                kind.device_type(),
+                matter_rs_engine::DeviceType {
+                    id: matter_rs_bridge::ids::device_type::BRIDGED_NODE.0,
+                    revision: matter_rs_bridge::ids::device_type::BRIDGED_NODE.1,
+                }
+            ]
+        );
+        assert_eq!(endpoints[usize::from(part)].endpoint, ep(id));
+        assert!(endpoints[usize::from(part)].tags.is_empty());
+        assert_eq!(read(id, bdbi::NODE_LABEL), Some(Value::from(name)));
+        assert_eq!(
+            read(id, bdbi::UNIQUE_ID),
+            Some(Value::Utf8(matter_rs_bridge::part_unique_id(
+                &key("strip"),
+                part
+            )))
+        );
+        assert_eq!(read(id, bdbi::REACHABLE), Some(Value::Bool(true)));
+    }
+    // Parts are addressed by index, as in a composed device.
+    block_on(strip.set(1, Attribute::OnOff, false)).unwrap();
+    assert_eq!(harness.read(3, Attribute::OnOff), Some(Value::Bool(false)));
+    let status = harness.invoke(2, on_off::CLUSTER, on_off::ON, Value::Struct(vec![]));
+    assert_eq!(status, Status::Success);
+    let command = harness.next_command();
+    assert_eq!(command.key, key("strip"));
+    assert_eq!(command.part, Some(0));
+    assert_eq!(command.command, DeviceCommand::SetOnOff { on: true });
+    // Removing the device removes every part.
+    block_on(harness.bridge.remove_device(&key("strip"))).unwrap();
+    assert!(harness.fake.endpoints().is_empty());
+    harness.stop();
+}
+
+/// Endpoint numbers, names and unique ids of a split device survive a restart.
+#[test]
+fn a_split_device_keeps_numbers_names_and_ids_across_restarts() {
+    let storage = Arc::new(MemoryStorage::new());
+    let identity = |harness: &Harness| -> Vec<(EndpointId, Option<Value>, Option<Value>)> {
+        harness
+            .fake
+            .endpoints()
+            .iter()
+            .map(|e| {
+                (
+                    e.id,
+                    harness.fake.read(e.id, bdbi::CLUSTER, bdbi::NODE_LABEL),
+                    harness.fake.read(e.id, bdbi::CLUSTER, bdbi::UNIQUE_ID),
+                )
+            })
+            .collect()
+    };
+    let first = Harness::start_on(Arc::clone(&storage), Options::default());
+    first.on_off_light("lamp", false);
+    let (spec, initial) = split_strip();
+    first.add(spec, initial);
+    let before = identity(&first);
+    assert_eq!(before.len(), 4);
+    first.stop();
+
+    let second = Harness::start_on(storage, Options::default());
+    let (spec, initial) = split_strip();
+    second.add(spec, initial);
+    second.on_off_light("lamp", false);
+    assert_eq!(identity(&second), before);
+    second.stop();
+}
+
+/// The parts of a split device share the device's reachability: one call marks every part,
+/// each with its own `ReachableChanged`.
+#[test]
+fn the_parts_of_a_split_device_share_its_reachability() {
+    let harness = Harness::start();
+    let (spec, initial) = split_strip();
+    let strip = harness.add(spec, initial.reachable(false));
+    assert!(!strip.is_reachable());
+    let reachable = |id: u16| harness.fake.read(ep(id), bdbi::CLUSTER, bdbi::REACHABLE);
+    for id in 2..=4 {
+        assert_eq!(reachable(id), Some(Value::Bool(false)));
+    }
+    block_on(strip.set_reachable(true)).unwrap();
+    assert!(strip.is_reachable());
+    for id in 2..=4 {
+        assert_eq!(reachable(id), Some(Value::Bool(true)));
+    }
+    block_on(strip.set_reachable(false)).unwrap();
+    assert!(!strip.is_reachable());
+    for id in 2..=4 {
+        assert_eq!(reachable(id), Some(Value::Bool(false)));
+    }
+    let events: Vec<(EndpointId, Value)> = harness
+        .fake
+        .event_log()
+        .into_iter()
+        .map(|event| (event.endpoint, event.payload))
+        .collect();
+    let changed = |on: bool| {
+        Value::Struct(vec![(
+            bridged_device::REACHABLE_NEW_VALUE_TAG,
+            Value::Bool(on),
+        )])
+    };
+    assert_eq!(
+        events,
+        vec![
+            (ep(2), changed(true)),
+            (ep(3), changed(true)),
+            (ep(4), changed(true)),
+            (ep(2), changed(false)),
+            (ep(3), changed(false)),
+            (ep(4), changed(false)),
+        ]
+    );
+    harness.stop();
+}
+
+/// A controller renames one part of a split device: the part keeps its new name across a
+/// restart, the other parts keep theirs, and the adapter learns which part it was.
+#[test]
+fn a_rename_of_a_split_part_names_the_part() {
+    let storage = Arc::new(MemoryStorage::new());
+    let harness = Harness::start_on(Arc::clone(&storage), Options::default());
+    let (spec, initial) = split_strip();
+    harness.add(spec, initial);
+    let status = harness.write(
+        3,
+        bdbi::CLUSTER,
+        bdbi::NODE_LABEL,
+        Value::from("Reading lamp"),
+    );
+    assert_eq!(status, Status::Success);
+    let command = harness.next_command();
+    assert_eq!(command.key, key("strip"));
+    assert_eq!(command.part, Some(1));
+    assert_eq!(
+        command.command,
+        DeviceCommand::Rename("Reading lamp".into())
+    );
+    harness.stop();
+
+    let second = Harness::start_on(storage, Options::default());
+    let (spec, initial) = split_strip();
+    second.add(spec, initial);
+    let label = |id: u16| second.fake.read(ep(id), bdbi::CLUSTER, bdbi::NODE_LABEL);
+    assert_eq!(label(2), Some(Value::from("Power strip 1")));
+    assert_eq!(label(3), Some(Value::from("Reading lamp")));
+    assert_eq!(label(4), Some(Value::from("Strip temperature")));
+    second.stop();
+}
+
+/// Switching a device's layout keeps the numbers of its parts; the parent's number stays
+/// reserved for the key, so switching back gives the composed device its old numbers.
+#[test]
+fn a_layout_switch_keeps_the_numbers_of_the_parts() {
+    let harness = Harness::start();
+    let (spec, initial) = composed_strip();
+    let strip = harness.add(spec, initial);
+    let numbers = |handle: &DeviceHandle| -> Vec<EndpointId> {
+        handle
+            .endpoints()
+            .unwrap()
+            .iter()
+            .map(|e| e.endpoint)
+            .collect()
+    };
+    assert_eq!(numbers(&strip), vec![ep(2), ep(3), ep(4), ep(5)]);
+    block_on(harness.bridge.remove_device(&key("strip"))).unwrap();
+    let (mut spec, initial) = composed_strip();
+    spec.layout = Layout::Split;
+    let strip = harness.add(spec, initial);
+    assert_eq!(numbers(&strip), vec![ep(3), ep(4), ep(5)]);
+    block_on(harness.bridge.remove_device(&key("strip"))).unwrap();
+    let (spec, initial) = composed_strip();
+    let strip = harness.add(spec, initial);
+    assert_eq!(numbers(&strip), vec![ep(2), ep(3), ep(4), ep(5)]);
+    harness.stop();
 }
 
 #[test]
@@ -1911,6 +2151,7 @@ fn generic_switch_events() {
     let harness = Harness::start();
     let button = harness.add(
         DeviceSpec {
+            layout: matter_rs_bridge::Layout::Composed,
             key: key("button"),
             name: "Button".into(),
             parts: vec![
@@ -2033,6 +2274,7 @@ fn a_generic_switch_serves_and_accepts_only_what_its_features_name() {
     // A button that only knows a single press: momentary with release, nothing else.
     let button = harness.add(
         DeviceSpec {
+            layout: matter_rs_bridge::Layout::Composed,
             key: key("button"),
             name: "Button".into(),
             parts: vec![
@@ -2107,6 +2349,7 @@ fn a_generic_switch_serves_and_accepts_only_what_its_features_name() {
     // A multi-press without the release is a combination the Switch cluster forbids.
     let refused = block_on(harness.bridge.add_device(
         DeviceSpec {
+            layout: matter_rs_bridge::Layout::Composed,
             key: key("remote"),
             name: "Remote".into(),
             parts: vec![
@@ -2129,6 +2372,7 @@ fn covering(harness: &Harness, features: &[PartFeature]) -> DeviceHandle {
     part.features = features.to_vec();
     harness.add(
         DeviceSpec {
+            layout: matter_rs_bridge::Layout::Composed,
             key: key("blind"),
             name: "Blind".into(),
             parts: vec![part],
@@ -2401,6 +2645,7 @@ fn thermostat_spec(features: &[PartFeature]) -> DeviceSpec {
     let mut part = PartSpec::new(DeviceKind::Thermostat);
     part.features = features.to_vec();
     DeviceSpec {
+        layout: matter_rs_bridge::Layout::Composed,
         key: key("thermostat"),
         name: "Thermostat".into(),
         parts: vec![part],
@@ -2845,6 +3090,7 @@ fn timed_covering(
     part.travel_timeout = timeout;
     let blind = harness.add(
         DeviceSpec {
+            layout: matter_rs_bridge::Layout::Composed,
             key: key("blind"),
             name: "Blind".into(),
             parts: vec![part],

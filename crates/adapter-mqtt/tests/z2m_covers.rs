@@ -36,6 +36,7 @@ const OPTIONS: ImportOptions<'static> = ImportOptions {
     base_topic: "zigbee2mqtt",
     adapter: "home",
     availability: AvailabilitySetting::Enabled,
+    layout: matter_rs_bridge::Layout::Composed,
 };
 
 /// The device list alone: what the import knows without the bridge information.

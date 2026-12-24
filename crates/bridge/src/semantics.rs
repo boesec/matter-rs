@@ -2496,6 +2496,7 @@ mod tests {
         }
         plan_device(
             &DeviceSpec {
+                layout: crate::Layout::Composed,
                 key: DeviceKey::new("blind").unwrap(),
                 name: "Blind".into(),
                 parts: vec![part],
@@ -3140,6 +3141,7 @@ mod tests {
         }
         plan_device(
             &DeviceSpec {
+                layout: crate::Layout::Composed,
                 key: DeviceKey::new("thermostat").unwrap(),
                 name: "Thermostat".into(),
                 parts: vec![part],

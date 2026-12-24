@@ -253,6 +253,7 @@ pub fn resolve_devices(
 /// also runs it for every device a change brings while it runs.
 fn resolve_device(config: &Config, generic: &Definition) -> Result<ResolvedDevice, Error> {
     let definition = DeviceDefinition {
+        layout: generic.layout,
         key: generic.key.clone(),
         name: generic.name.clone(),
         parts: generic
@@ -261,6 +262,7 @@ fn resolve_device(config: &Config, generic: &Definition) -> Result<ResolvedDevic
             .map(|part| mapping::PartDefinition {
                 kind: part.kind,
                 label: part.label.clone(),
+                name: part.name.clone(),
             })
             .collect(),
         mapping: generic.settings.require_shared::<Mapping>(&generic.key)?,
@@ -299,8 +301,10 @@ impl From<DeviceDefinition> for Definition {
                 .map(|part| GenericPart {
                     kind: part.kind,
                     label: part.label,
+                    name: part.name,
                 })
                 .collect(),
+            layout: definition.layout,
             settings: DeviceSettings::shared(definition.mapping),
         }
     }
@@ -1692,6 +1696,10 @@ impl Runner {
             );
             return;
         };
+        // A rename that names a part comes from a device in the split layout: the part is a
+        // device of its own for controllers, but not for the source, whose `name` names the
+        // whole device.
+        let part_renamed = part.is_some() && matches!(command, DeviceCommand::Rename(_));
         let part = part.unwrap_or(0);
         // What the device must report, from what it reported last: in confirm mode the bridge
         // sets nothing before the confirmation.
@@ -1762,6 +1770,15 @@ impl Runner {
                 attributes::SYSTEM_MODE,
                 Value::U8(mode.value()),
             ),
+            DeviceCommand::Rename(label) if part_renamed => {
+                log::debug!(
+                    "{}: part {part} of {} renamed to {label}; the source names only the whole \
+                     device, so the bridge keeps the name",
+                    self.ctx.instance(),
+                    self.devices[device].resolved.key()
+                );
+                true
+            }
             DeviceCommand::Rename(label) => {
                 let state = &self.devices[device];
                 match state.resolved.rename_topic.clone() {
@@ -2446,11 +2463,13 @@ tls_ca = \"{}\"",
     }
     fn lamp(source: &str) -> DeviceDefinition {
         DeviceDefinition {
+            layout: matter_rs_bridge::Layout::Composed,
             key: DeviceKey::new("lamp").unwrap(),
             name: "Lamp".into(),
             parts: vec![PartDefinition {
                 kind: DeviceKind::OnOffLight,
                 label: None,
+                name: None,
             }],
             mapping: Arc::new(toml::from_str(&format!("source = \"{source}\"")).unwrap()),
         }

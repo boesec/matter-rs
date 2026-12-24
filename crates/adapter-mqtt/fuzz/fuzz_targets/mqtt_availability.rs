@@ -76,11 +76,13 @@ fuzz_target!(|data: &[u8]| {
     };
     if let Ok(mapping) = toml::from_str::<Mapping>(text) {
         let definition = DeviceDefinition {
+            layout: matter_rs_bridge::Layout::Composed,
             key: DeviceKey::new("fuzz").expect("a valid key"),
             name: String::from("fuzz"),
             parts: vec![PartDefinition {
                 kind: DeviceKind::OnOffLight,
                 label: None,
+                name: None,
             }],
             mapping: std::sync::Arc::new(mapping),
         };

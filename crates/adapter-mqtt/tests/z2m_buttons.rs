@@ -33,6 +33,7 @@ const OPTIONS: ImportOptions<'static> = ImportOptions {
     base_topic: "zigbee2mqtt",
     adapter: "home",
     availability: AvailabilitySetting::Enabled,
+    layout: matter_rs_bridge::Layout::Composed,
 };
 
 fn fixture() -> Vec<Device> {

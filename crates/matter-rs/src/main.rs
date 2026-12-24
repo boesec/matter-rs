@@ -208,6 +208,20 @@ struct ImportArgs {
     /// How many seconds to wait for the device list.
     #[arg(long, value_name = "SECONDS", default_value_t = 10)]
     timeout: u64,
+    /// How controllers see the devices with several parts that the import adds: as one composed
+    /// device (`composed`), or as one device per part (`split`, writes `layout = "split"`).
+    /// Tables already in the file keep their layout.
+    #[arg(long, value_enum, default_value_t = ImportLayout::Composed)]
+    layout: ImportLayout,
+}
+
+/// The `--layout` of `mqtt import-z2m`: the values of a device's `layout` key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum ImportLayout {
+    /// One device with a part per kind.
+    Composed,
+    /// One device per part.
+    Split,
 }
 
 fn main() -> ExitCode {

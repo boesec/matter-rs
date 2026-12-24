@@ -143,9 +143,10 @@ fuzz_target!(|data: &[u8]| {
         let mapping = std::sync::Arc::new(mapping);
         for kind in DeviceKind::ALL {
             let definition = DeviceDefinition {
+                layout: matter_rs_bridge::Layout::Composed,
                 key: DeviceKey::new("fuzz").expect("a valid key"),
                 name: String::from("fuzz"),
-                parts: vec![PartDefinition { kind, label: None }],
+                parts: vec![PartDefinition { kind, label: None, name: None }],
                 mapping: std::sync::Arc::clone(&mapping),
             };
             if let Ok(resolved) = resolve(&definition) {

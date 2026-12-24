@@ -27,7 +27,8 @@ use crate::ids::{
     window_covering,
 };
 use crate::model::{
-    Attribute, DEFAULT_TRAVEL_TIMEOUT, DeviceEvent, DeviceKey, DeviceSpec, InitialValues, PartIndex,
+    Attribute, DEFAULT_TRAVEL_TIMEOUT, DeviceEvent, DeviceKey, DeviceSpec, InitialValues, Layout,
+    PartIndex,
 };
 use crate::numbering::{AGGREGATOR, MAP_KEY, NEXT_KEY, Numbering, Slot};
 use crate::plan::{
@@ -196,20 +197,23 @@ impl Device {
         self.endpoints.iter_mut().find(|e| e.plan.endpoint == id)
     }
 
-    /// The endpoint that carries the Bridged Device Basic Information cluster.
-    fn top(&self) -> &PlannedEndpoint {
+    /// The endpoints that carry the Bridged Device Basic Information cluster and have no
+    /// parent: the parent of a composed device, the one endpoint of a single device, every
+    /// part's endpoint of a split device.
+    fn tops(&self) -> impl Iterator<Item = &PlannedEndpoint> {
+        let composed = self.spec.is_composed();
         self.endpoints
             .iter()
-            .find(|e| e.plan.part.is_none())
-            .unwrap_or(&self.endpoints[0])
+            .filter(move |e| !composed || e.plan.part.is_none())
     }
 
-    /// Whether the device is marked reachable.
+    /// Whether the device is marked reachable. Every top endpoint carries the same flag.
     fn is_reachable(&self) -> bool {
-        self.top()
-            .values
-            .get(&(bridged_device::CLUSTER, bridged_device::REACHABLE))
-            .is_some_and(|value| *value == Value::Bool(true))
+        self.tops().next().is_some_and(|top| {
+            top.values
+                .get(&(bridged_device::CLUSTER, bridged_device::REACHABLE))
+                .is_some_and(|value| *value == Value::Bool(true))
+        })
     }
 }
 
@@ -549,11 +553,11 @@ impl Bridge {
     /// Numbers the endpoints of a batch of devices before they are added, and writes the
     /// numbering once for the whole batch.
     ///
-    /// Each item is a device key and the number of parts of its specification; a device with
-    /// more than one part gets a parent endpoint as well, as [`add_device`](Self::add_device)
-    /// gives it. A slot numbered before keeps its number. Nothing is added to the node: a later
-    /// `add_device` of these devices takes the reserved numbers without writing the numbering
-    /// again. Adding the devices one by one without this writes the whole numbering once per
+    /// Each item is a device key, the number of parts of its specification and its layout; a
+    /// composed device with more than one part gets a parent endpoint as well, as
+    /// [`add_device`](Self::add_device) gives it. A slot numbered before keeps its number.
+    /// Nothing is added to the node: a later `add_device` of these devices takes the reserved
+    /// numbers without writing the numbering again. Adding the devices one by one without this writes the whole numbering once per
     /// device, which grows with the square of the number of devices.
     ///
     /// The numbers stay reserved like those of a removed device until the device is forgotten.
@@ -566,11 +570,11 @@ impl Bridge {
     /// next `add_device` writes them before it serves an endpoint.
     pub fn reserve_numbers<'k>(
         &self,
-        devices: impl IntoIterator<Item = (&'k DeviceKey, usize)>,
+        devices: impl IntoIterator<Item = (&'k DeviceKey, usize, Layout)>,
     ) -> Result<(), Error> {
         self.inner.state.with(|state| {
-            let assigned = devices.into_iter().try_for_each(|(key, parts)| {
-                if parts > 1 {
+            let assigned = devices.into_iter().try_for_each(|(key, parts, layout)| {
+                if parts > 1 && layout == Layout::Composed {
                     state.assign(Slot::parent(key))?;
                 }
                 for index in 0..parts {
@@ -605,11 +609,11 @@ impl Bridge {
             }
             Ok::<_, Error>(device)
         })?;
-        // The top endpoint takes its children with it.
-        self.inner
-            .node
-            .remove_endpoint(device.top().plan.endpoint)
-            .await?;
+        // A top endpoint takes its children with it.
+        let tops: Vec<EndpointId> = device.tops().map(|top| top.plan.endpoint).collect();
+        for top in tops {
+            self.inner.node.remove_endpoint(top).await?;
+        }
         Ok(())
     }
 
@@ -1192,10 +1196,11 @@ impl Inner {
                 planned.plan.part,
                 planned.slot_part,
                 device.confirm,
+                device.spec.is_split(),
                 translate_write(planned, cluster, attribute, &value),
             ))
         });
-        let Some((key, part, slot_part, confirm, outcome)) = translated else {
+        let Some((key, part, slot_part, confirm, split, outcome)) = translated else {
             let _ = self
                 .node
                 .respond(correlation, Response::status(Status::UnsupportedEndpoint))
@@ -1250,8 +1255,9 @@ impl Inner {
                 // value the engine refuses now is the adapter's to correct with its next
                 // report.
                 let _ = self.apply(endpoint, changes, Status::Success).await;
-                // A rename belongs to the device, not to a part.
-                let part = if (cluster, attribute) == (bdbi::CLUSTER, bdbi::NODE_LABEL) {
+                // A rename belongs to the device, not to a part; in the split layout each part
+                // is a device of its own, and the rename names the part.
+                let part = if (cluster, attribute) == (bdbi::CLUSTER, bdbi::NODE_LABEL) && !split {
                     None
                 } else {
                     part
@@ -1837,22 +1843,23 @@ impl DeviceHandle {
     }
 
     /// Marks the device reachable or unreachable: sets `Reachable` and emits `ReachableChanged`
-    /// on the device's top endpoint.
+    /// on the device's top endpoint, and on the endpoint of every part of a split device.
     ///
     /// # Errors
     ///
     /// [`Error::UnknownDevice`]; the engine's errors, wrapped.
     pub async fn set_reachable(&self, reachable: bool) -> Result<(), Error> {
-        let endpoint = self.top_endpoint()?;
-        self.inner.node.set_reachable(endpoint, reachable).await?;
-        self.inner.state.with(|state| {
-            state.store_value(
-                endpoint,
-                bridged_device::CLUSTER,
-                bridged_device::REACHABLE,
-                Value::Bool(reachable),
-            );
-        });
+        for endpoint in self.top_endpoints()? {
+            self.inner.node.set_reachable(endpoint, reachable).await?;
+            self.inner.state.with(|state| {
+                state.store_value(
+                    endpoint,
+                    bridged_device::CLUSTER,
+                    bridged_device::REACHABLE,
+                    Value::Bool(reachable),
+                );
+            });
+        }
         Ok(())
     }
 
@@ -1935,12 +1942,12 @@ impl DeviceHandle {
         Ok(())
     }
 
-    fn top_endpoint(&self) -> Result<EndpointId, Error> {
+    fn top_endpoints(&self) -> Result<Vec<EndpointId>, Error> {
         self.inner.state.with(|state| {
             state
                 .devices
                 .get(&self.key)
-                .map(|device| device.top().plan.endpoint)
+                .map(|device| device.tops().map(|top| top.plan.endpoint).collect())
                 .ok_or_else(|| Error::UnknownDevice(self.key.clone()))
         })
     }

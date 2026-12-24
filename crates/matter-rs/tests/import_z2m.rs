@@ -220,6 +220,44 @@ fn import_writes_the_devices_file_the_configuration_includes() {
     let _ = fs::remove_dir_all(&directory);
 }
 
+/// `--layout split` writes `layout = "split"` into the tables of devices with several parts,
+/// and the configuration that includes them is valid.
+#[test]
+fn import_with_the_split_layout_writes_the_layout_the_configuration_accepts() {
+    let directory = scratch("split");
+    let port = start_broker();
+    retain(port, "zigbee2mqtt/bridge/devices", fixture());
+    let path = config(&directory, port, "devices_file = \"devices.toml\"\n\n");
+    let output = import(&path)
+        .args(["--layout", "split"])
+        .output()
+        .expect("run the import");
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let written = fs::read_to_string(directory.join("devices.toml")).expect("the file is written");
+    let parts = written.matches("\nparts = [").count();
+    assert!(parts > 0, "{written}");
+    assert_eq!(
+        written.matches("\nlayout = \"split\"\n").count(),
+        parts,
+        "{written}"
+    );
+    let validate = run(matter_rs().arg("validate").arg(&path));
+    assert_eq!(validate.status.code(), Some(0), "{}", describe(&validate));
+    assert!(
+        text(&validate.stdout).contains("valid, 0 warnings"),
+        "{}",
+        describe(&validate)
+    );
+
+    // Anything but the two layouts is wrong usage.
+    let wrong = import(&path)
+        .args(["--layout", "separate"])
+        .output()
+        .expect("run the import");
+    assert_eq!(wrong.status.code(), Some(2), "{}", describe(&wrong));
+    let _ = fs::remove_dir_all(&directory);
+}
+
 fn bridge_info(name: &str) -> Vec<u8> {
     fs::read(workspace_root().join(format!(
         "crates/adapter-mqtt/tests/fixtures/z2m/{name}.json"

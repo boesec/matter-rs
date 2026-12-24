@@ -94,6 +94,7 @@ fn light_with_vendor_cluster(name: &str) -> (DeviceSpec, InitialValues) {
     });
     (
         DeviceSpec {
+            layout: matter_rs_bridge::Layout::Composed,
             key: key(name),
             name: name.into(),
             parts: vec![part],
@@ -877,11 +878,13 @@ struct LampSettings {
 
 fn definition(name: &str, settings: DeviceSettings) -> DeviceDefinition {
     DeviceDefinition {
+        layout: matter_rs_bridge::Layout::Composed,
         key: key(name),
         name: name.to_uppercase(),
         parts: vec![PartDefinition {
             kind: DeviceKind::OnOffLight,
             label: None,
+            name: None,
         }],
         settings,
     }

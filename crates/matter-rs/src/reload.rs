@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::SystemTime;
 
 use matter_rs_adapter_api::{AdapterId, DeviceChange, DeviceDefinition, DeviceUpdate, Supervisor};
-use matter_rs_bridge::{DeviceKey, endpoint_count};
+use matter_rs_bridge::DeviceKey;
 use matter_rs_config::{
     AdapterConfig, Changes, Config, ConfigDiff, Diagnostic, Error as ConfigError, LogLevel,
     ReloadCapacityError, SystemEnvironment, endpoints_needed, load,
@@ -512,7 +512,7 @@ fn plan(running: &Config, new: &Config) -> Plan {
         target
             .devices
             .values()
-            .map(|device| endpoint_count(device.parts.len())),
+            .map(|device| device.layout.endpoint_count(device.parts.len())),
     );
     let limit = running.node.endpoints.limit;
     let capacity = if needed > limit {

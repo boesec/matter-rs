@@ -127,6 +127,13 @@ pub struct DeviceSection {
     /// strip with two sockets and a sensor). Replaces `kind`.
     #[serde(default)]
     pub parts: Vec<PartSection>,
+    /// How controllers see a device with several `parts`: `composed` is one device with a part
+    /// per kind, `split` is one device per part, named after the device and the part's `label`
+    /// (or the part's own `name`), without the endpoint of the composed device. The parts of a
+    /// split device keep its adapter, its mapping and its reachability. Changing the layout
+    /// gives controllers a new set of devices. Meaningless for a device with one kind.
+    #[serde(default)]
+    pub layout: DeviceLayout,
     /// Where the adapter finds the device. The keys depend on the adapter's kind and are
     /// listed per kind in the reference.
     pub mapping: serde_json::Map<String, serde_json::Value>,
@@ -139,10 +146,27 @@ pub struct PartSection {
     /// The device kind of the part, as for `kind` of the device.
     #[schemars(length(min = 1))]
     pub kind: String,
-    /// The label of the part, shown as a semantic tag when several parts share a kind.
+    /// The label of the part, shown as a semantic tag when several parts share a kind. With
+    /// `layout = "split"` it is added to the device's name to name the part.
     #[serde(default)]
     #[schemars(length(min = 1, max = 32))]
     pub label: Option<String>,
+    /// With `layout = "split"`: the name controllers show for the part, in place of the
+    /// device's name and the part's `label`. Not used in the `composed` layout.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 32))]
+    pub name: Option<String>,
+}
+
+/// How controllers see a device with several parts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum DeviceLayout {
+    /// One device with a part per kind.
+    #[default]
+    Composed,
+    /// One device per part.
+    Split,
 }
 
 /// Identity and commissioning data of the Matter node.
@@ -182,8 +206,9 @@ pub struct NodeSection {
     pub discriminator: u16,
     /// The most endpoints the node serves, with endpoint 0 and the aggregator counted. A
     /// single device takes one endpoint; a composed device takes one per part and one for
-    /// itself. When absent the limit follows the configured devices: what they need plus a
-    /// quarter of that, at least 16, as room for devices that are added while the node runs.
+    /// itself, a split one (`layout = "split"`) one per part. When absent the limit follows
+    /// the configured devices: what they need plus a quarter of that, at least 16, as room for
+    /// devices that are added while the node runs.
     /// A file whose devices need more endpoints than the limit is refused. A device added
     /// beyond the limit while the node runs is refused on its own; the others keep working.
     #[serde(default)]
