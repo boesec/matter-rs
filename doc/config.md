@@ -138,6 +138,7 @@ An MQTT broker; see the MQTT contract in `doc/mqtt.md`.
 | `json_payloads` | boolean | `true` | Publish the bridge's status items as `{ "val": ..., "ts": ..., "lc": ... }` objects (the mqtt-smarthome default). `false` publishes plain values. |
 | `set_json` | boolean | `false` | Publish `set` messages for the devices as `{ "val": ... }` objects instead of plain values. |
 | `commissioning_set` | boolean | `false` | Let MQTT clients open and close the commissioning window of the node: with `true` the bridge subscribes to `<name>/set/commissioning/window_open` and takes `true` or `1` (open for 900 seconds), a number of seconds from 180 to 900 (open for that long) and `false` or `0` (close). Off by default: everybody who may publish on the broker can then make the node commissionable. A controller still needs the setup code to join, which is never published. |
+| `confirm_commands` | boolean | `false` | Answer a controller's command for a device only once the device confirmed it: the bridge waits until the device's source reports the commanded value (or, for a level, a colour or a window covering, that the device is on its way there) on its status topic, and answers `Failure` without changing anything when that does not happen within the bridge's response timeout of 3 seconds, or at once when the device is unreachable. Off by default: the bridge answers at once and sends the command afterwards. On, a controller learns when a command did not reach the device, and every command takes as long as the device needs to report. `confirm_commands` in a device's `mapping` overrides this for the device. What counts as the confirmation is listed in `doc/mqtt.md`. |
 | `keep_alive` | integer, 0 to 65535 | `30` | Seconds between keep-alive pings when nothing else is sent; `0` switches them off. |
 | `reconnect` | a table | – | How the adapter reconnects after the broker connection was lost. |
 
@@ -180,6 +181,7 @@ Where the device lives on the broker: its `source`, the two leading topic levels
 | `events` | a table with `map` | – | For a single `generic-switch` device: where the source publishes the button's action value and which values are which presses. A composed device names the table of each switch part in `parts`. |
 | `travel_timeout` | integer, 1 to 3600 | – | For a `window-covering` part without a `moving` item: how many seconds, from 1 to 3600, the covering may move after a command or its last position report before it is shown as stopped. 120 when absent. The target then follows the last reported position, or stays as commanded when no position was reported. |
 | `parts` | array | – | For a composed device: one entry per part, in the order of the device's `parts`. The default item of attribute `x` of part `i` is `<i>/<x>`, or `<prefix>/<x>`. |
+| `confirm_commands` | boolean | – | Whether a controller's command for this device is answered only once the device confirmed it on its status topic; overrides `confirm_commands` of the adapter for this device. The adapter's setting when absent. |
 
 #### `mapping.source_availability`
 
