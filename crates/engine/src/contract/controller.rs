@@ -102,6 +102,19 @@ pub trait ControllerUnderTest: Sync {
     fn timeout(&self) -> Duration {
         Duration::from_secs(60)
     }
+
+    /// How long a case may take as a whole. A case that has not ended by then fails, also
+    /// when the engine blocks it where it waits without a timeout (dropping a node, for
+    /// example). By default five of the waits above.
+    fn case_limit(&self) -> Duration {
+        self.timeout() * 5
+    }
+
+    /// What the engine can say about itself when a case is given up at its limit, for the
+    /// failure message; nothing by default.
+    fn diagnostics(&self) -> String {
+        String::new()
+    }
 }
 
 /// One world for one case: the engine and the devices on its network.
@@ -376,10 +389,18 @@ macro_rules! controller_contract_tests {
         $(
             #[test]
             fn $case() {
-                let under_test = $eut;
-                let under_test: &dyn $crate::contract::controller::ControllerUnderTest =
-                    &under_test;
-                $crate::contract::controller::$case(under_test);
+                let limit = $crate::contract::controller::ControllerUnderTest::case_limit(&$eut);
+                $crate::contract::run_case_within(
+                    stringify!($case),
+                    limit,
+                    || $crate::contract::controller::ControllerUnderTest::diagnostics(&$eut),
+                    || {
+                        let under_test = $eut;
+                        let under_test: &dyn $crate::contract::controller::ControllerUnderTest =
+                            &under_test;
+                        $crate::contract::controller::$case(under_test);
+                    },
+                );
             }
         )*
     };

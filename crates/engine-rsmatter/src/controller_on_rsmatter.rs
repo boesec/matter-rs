@@ -382,11 +382,24 @@ struct RsMatterController;
 
 impl ControllerUnderTest for RsMatterController {
     fn fixture(&self) -> Box<dyn ControllerFixture> {
+        // Kept for the failure message of a case that does not end.
+        capture();
         Box::new(Fixture::new())
     }
 
     fn timeout(&self) -> Duration {
         Duration::from_secs(120)
+    }
+
+    fn case_limit(&self) -> Duration {
+        Duration::from_secs(300)
+    }
+
+    fn diagnostics(&self) -> String {
+        format!(
+            "the latest log lines of the process:\n{}",
+            capture().recent()
+        )
     }
 }
 
@@ -771,6 +784,7 @@ fn controller_logs_contain_no_secret() {
     /// A passcode that is not the lights'.
     const WRONG_PASSCODE: u32 = 31_415_926;
     let capture = capture();
+    let _recording = capture.record();
     let fixture = Fixture::new();
     let storage = Arc::new(MemoryStorage::new());
     let shared: Arc<dyn Storage> = storage.clone();
