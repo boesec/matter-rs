@@ -87,7 +87,7 @@ fn a_switch_waits_for_the_commanded_state() {
 
 #[test]
 fn a_level_waits_for_the_target_or_a_step_towards_it_and_for_its_on_off() {
-    // A source that counts in percent: 200 goes out as 79 and comes back as 199.
+    // A source that counts in percent: 200 goes out as 79 and comes back as 201.
     let lamp = device(
         &[DeviceKind::DimmableLight],
         "source = \"hue/lamp\"\n[items.level]\nscale = [0, 100]\n",
@@ -123,9 +123,26 @@ fn a_level_waits_for_the_target_or_a_step_towards_it_and_for_its_on_off() {
     )
     .unwrap();
     let rounded = super::round_trip(lamp.item(0, "level").unwrap(), Value::U8(200));
-    assert_ne!(rounded, Value::U8(200), "the scale rounds");
+    assert_eq!(rounded, Value::U8(201), "the scale rounds");
     assert!(!echo.report(0, Attribute::CurrentLevel, &Value::U8(100)));
     assert!(echo.report(0, Attribute::CurrentLevel, &rounded));
+}
+
+#[test]
+fn a_level_that_switches_off_waits_for_the_state_only() {
+    let lamp = device(&[DeviceKind::DimmableLight], "source = \"hue/lamp\"");
+    let command = DeviceCommand::SetLevel {
+        level: 1,
+        transition: None,
+        on_off: Some(false),
+    };
+    let values = [
+        (Attribute::OnOff, Value::Bool(true)),
+        (Attribute::CurrentLevel, Value::U8(100)),
+    ];
+    let mut echo = echo_of(&lamp, &command, &values).unwrap();
+    assert!(echo.report(0, Attribute::OnOff, &Value::Bool(false)));
+    assert!(echo.is_met());
 }
 
 #[test]

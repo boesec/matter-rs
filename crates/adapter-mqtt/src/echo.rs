@@ -172,6 +172,12 @@ pub(crate) fn expect(
     let one = |expectation: Option<Expectation>| vec![expectation];
     let requirements: Vec<Vec<Option<Expectation>>> = match command {
         DeviceCommand::SetOnOff { on } => vec![one(equals("on-off", Value::Bool(*on)))],
+        // A light that a level command switches off need not report a level: its state is
+        // the echo, where the source reports it.
+        DeviceCommand::SetLevel {
+            on_off: Some(false),
+            ..
+        } if watch("on-off").is_some() => vec![one(equals("on-off", Value::Bool(false)))],
         DeviceCommand::SetLevel { level, on_off, .. } => {
             let mut requirements = vec![one(toward("level", Value::U8(*level)))];
             if let Some(on) = on_off {
