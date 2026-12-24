@@ -78,7 +78,7 @@
 
 use std::collections::BTreeMap;
 
-use matter_rs_bridge::{DeviceKey, DeviceKind, MAX_PARTS};
+use matter_rs_bridge::{DeviceKey, DeviceKind, Layout, MAX_PARTS};
 use serde_json::Value as Json;
 
 use super::info::AvailabilitySetting;
@@ -112,6 +112,9 @@ pub struct ImportOptions<'a> {
     /// Whether `Zigbee2MQTT` publishes the availability of its devices. Off: the mapping reads
     /// only the instance's `bridge/state`.
     pub availability: AvailabilitySetting,
+    /// The layout of the devices with several parts the import writes: `Split` writes
+    /// `layout = "split"` into their tables; devices with one part have no layout.
+    pub layout: Layout,
 }
 
 impl ImportOptions<'_> {
@@ -143,6 +146,9 @@ pub struct ImportedDevice {
     pub name: String,
     /// The parts; one for a single device.
     pub parts: Vec<ImportedPart>,
+    /// The layout of a device with several parts, as the import options ask for it; always
+    /// `Composed` for a device with one part.
+    pub layout: Layout,
     /// The mapping.
     pub mapping: Mapping,
     /// Vendor, model and description as `Zigbee2MQTT` gives them, for the comment.
@@ -162,7 +168,7 @@ impl ImportedDevice {
     #[must_use]
     pub fn definition(&self) -> DeviceDefinition {
         DeviceDefinition {
-            layout: matter_rs_bridge::Layout::Composed,
+            layout: self.layout,
             key: DeviceKey::new(self.id.as_str()).expect("an imported id is a valid device key"),
             name: self.name.clone(),
             parts: self
@@ -386,6 +392,11 @@ pub fn map_device(device: &Device, options: &ImportOptions<'_>) -> Mapped {
         ieee_address,
         friendly_name,
         name,
+        layout: if parts.len() > 1 {
+            options.layout
+        } else {
+            Layout::Composed
+        },
         parts,
         model: model_text(definition),
         not_mapped: walk
@@ -2187,6 +2198,7 @@ mod tests {
         base_topic: "zigbee2mqtt",
         adapter: "home",
         availability: crate::z2m::AvailabilitySetting::Enabled,
+        layout: matter_rs_bridge::Layout::Composed,
     };
 
     #[test]

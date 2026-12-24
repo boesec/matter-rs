@@ -8,6 +8,7 @@
 use core::fmt::Write as _;
 use std::collections::BTreeMap;
 
+use matter_rs_bridge::Layout;
 use serde_json::Value as Json;
 
 use super::info::AvailabilitySetting;
@@ -111,6 +112,9 @@ pub fn render_device(device: &ImportedDevice, adapter: &str) -> String {
             out.push_str(" },\n");
         }
         out.push_str("]\n");
+        if device.layout != Layout::Composed {
+            let _ = writeln!(out, "layout = {}", string(device.layout.name()));
+        }
     }
     let _ = writeln!(out, "adapter = {}", string(adapter));
     let _ = writeln!(out, "name = {}", string(&device.name));

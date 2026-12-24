@@ -18,9 +18,10 @@ use matter_rs_adapter_mqtt::z2m::{
     AvailabilitySetting, ImportOptions, devices_topic, fetch_import_data, parse_bridge_info,
     parse_device_list, plan_import, read_device_options,
 };
+use matter_rs_bridge::Layout;
 use matter_rs_config::{AdapterConfig, Environment, Error, Platform, SystemEnvironment, load};
 
-use crate::{ImportArgs, config_path, error_chain, fail};
+use crate::{ImportArgs, ImportLayout, config_path, error_chain, fail};
 
 /// The system as the import sees it: like the real one, but a devices file that does not exist
 /// yet reads as an empty one. The first import is what creates the file the configuration
@@ -112,6 +113,10 @@ pub(crate) fn run(config: Option<PathBuf>, args: &ImportArgs) -> ExitCode {
         base_topic: &args.base_topic,
         adapter: adapter_id,
         availability: AvailabilitySetting::Unknown,
+        layout: match args.layout {
+            ImportLayout::Composed => Layout::Composed,
+            ImportLayout::Split => Layout::Split,
+        },
     };
     if let Err(message) = options.check() {
         return fail(&message);

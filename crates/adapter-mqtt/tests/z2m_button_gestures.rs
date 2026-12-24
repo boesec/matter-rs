@@ -17,6 +17,7 @@ const OPTIONS: ImportOptions<'static> = ImportOptions {
     base_topic: "zigbee2mqtt",
     adapter: "home",
     availability: AvailabilitySetting::Enabled,
+    layout: matter_rs_bridge::Layout::Composed,
 };
 
 /// The fixture device `name`, imported as it is or with other action values.

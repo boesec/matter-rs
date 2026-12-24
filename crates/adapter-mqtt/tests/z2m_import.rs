@@ -37,6 +37,7 @@ const OPTIONS: ImportOptions<'static> = ImportOptions {
     base_topic: "zigbee2mqtt",
     adapter: "home",
     availability: AvailabilitySetting::Enabled,
+    layout: matter_rs_bridge::Layout::Composed,
 };
 
 fn fixture() -> Vec<Device> {
@@ -399,6 +400,62 @@ fn a_device_with_two_switches_is_composed_with_labels() {
 }
 
 #[test]
+fn the_split_layout_is_written_for_devices_with_several_parts_only() {
+    let split = ImportOptions {
+        layout: matter_rs_bridge::Layout::Split,
+        ..OPTIONS
+    };
+    let devices = fixture();
+    let written = plan_import(&devices, None, &BTreeSet::new(), &split).expect("the import plans");
+    let file: toml::Table = written.append.parse().expect("the import writes TOML");
+    let tables = file["devices"].as_table().expect("`devices` is a table");
+    let mut composed = 0;
+    for (id, table) in tables {
+        if table.get("parts").is_some() {
+            composed += 1;
+            assert_eq!(
+                table.get("layout").and_then(toml::Value::as_str),
+                Some("split"),
+                "{id}"
+            );
+        } else {
+            assert!(table.get("layout").is_none(), "{id}");
+        }
+    }
+    assert!(composed > 0, "the fixture has devices with several parts");
+    // The table reads `layout` right after `parts`, in the plain layout of the file.
+    assert!(
+        written
+            .append
+            .contains("]\nlayout = \"split\"\nadapter = \"home\"\n"),
+        "{}",
+        written.append
+    );
+    // The adapter takes what was written, and the device it maps is split.
+    let switch = match map_device(by_name(&devices, "Double switch"), &split) {
+        Mapped::Imported(device) => *device,
+        other => panic!("not imported: {other:?}"),
+    };
+    assert_eq!(switch.layout, matter_rs_bridge::Layout::Split);
+    assert_eq!(switch.definition().layout, matter_rs_bridge::Layout::Split);
+    resolve(&switch.definition()).expect("the mapping resolves");
+    let lamp = match map_device(by_name(&devices, "Küche/Unterschrank"), &split) {
+        Mapped::Imported(device) => *device,
+        other => panic!("not imported: {other:?}"),
+    };
+    assert_eq!(lamp.layout, matter_rs_bridge::Layout::Composed);
+
+    // The default writes no layout at all, and a later split import adds nothing to and finds
+    // nothing changed in a file written without it: the layout is the owner's to edit.
+    let default = plan(&devices, None);
+    assert!(!default.append.contains("layout"), "{}", default.append);
+    let again = plan_import(&devices, Some(&default.append), &BTreeSet::new(), &split)
+        .expect("the import plans");
+    assert!(again.append.is_empty());
+    assert!(again.report.differing.is_empty(), "{}", again.report);
+}
+
+#[test]
 fn names_follow_the_friendly_name_within_the_label_limit() {
     let slash = imported("Küche/Unterschrank");
     assert_eq!(slash.name, "Küche/Unterschrank");
@@ -564,6 +621,7 @@ fn the_base_topic_is_one_level() {
             base_topic,
             adapter: "home",
             availability: AvailabilitySetting::Enabled,
+            layout: matter_rs_bridge::Layout::Composed,
         };
         assert!(options.check().is_err(), "{base_topic}");
         assert!(matches!(

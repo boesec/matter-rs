@@ -1,7 +1,7 @@
 //! Feeds arbitrary input to the Zigbee2MQTT import: as the device list a broker delivers, as
 //! changes to a well-formed device list (lights, sensors, buttons, window coverings,
-//! thermostats), and as the devices file an import appends to. None of it may panic, and
-//! whatever the import writes must be a valid devices file.
+//! thermostats), and as the devices file an import appends to, in both layouts. None of it may
+//! panic, and whatever the import writes must be a valid devices file.
 //!
 //! Run with `cargo fuzz run z2m_devices` from `crates/adapter-mqtt` (nightly toolchain, Linux).
 //!
@@ -17,7 +17,7 @@ use libfuzzer_sys::fuzz_target;
 use matter_rs_adapter_mqtt::Mapping;
 use matter_rs_adapter_mqtt::mapping::{DeviceDefinition, PartDefinition, resolve};
 use matter_rs_adapter_mqtt::z2m::{AvailabilitySetting, Device, ImportOptions, parse_device_list, plan_import};
-use matter_rs_bridge::{DeviceKey, DeviceKind};
+use matter_rs_bridge::{DeviceKey, DeviceKind, Layout};
 use serde_json::Value as Json;
 
 /// A well-formed device list with every supported kind: the fixture of the crate's tests. The
@@ -28,6 +28,7 @@ const OPTIONS: ImportOptions<'static> = ImportOptions {
     base_topic: "zigbee2mqtt",
     adapter: "home",
     availability: AvailabilitySetting::Unknown,
+    layout: matter_rs_bridge::Layout::Composed,
 };
 
 /// A well-formed list of window coverings: with and without a position, with a tilt, with
@@ -143,9 +144,15 @@ fn mutate(json: &mut Json, bytes: &mut Bytes<'_>) {
     }
 }
 
-/// Imports a device list into a new file and checks what comes out.
-fn import(devices: &[Device]) {
-    let plan = plan_import(devices, None, &BTreeSet::new(), &OPTIONS)
+/// The import options with a layout.
+fn options(layout: Layout) -> ImportOptions<'static> {
+    ImportOptions { layout, ..OPTIONS }
+}
+
+/// Imports a device list into a new file with the layout `layout` and checks what comes out.
+fn import(devices: &[Device], layout: Layout) {
+    let options = options(layout);
+    let plan = plan_import(devices, None, &BTreeSet::new(), &options)
         .expect("a new file and valid options always plan");
     for entry in plan
         .report
@@ -185,12 +192,21 @@ fn import(devices: &[Device]) {
                 .collect(),
         };
         let parts = table.get("parts").and_then(toml::Value::as_array);
+        // The layout is written for a device with several parts in the split layout only.
+        let written_layout = table.get("layout").map(|layout| {
+            layout
+                .as_str()
+                .and_then(Layout::from_name)
+                .expect("the layout is one of the layouts")
+        });
+        let expected_layout = (kinds.len() > 1 && layout == Layout::Split).then_some(Layout::Split);
+        assert_eq!(written_layout, expected_layout, "the layout of {id}");
         let mapping: Mapping = table["mapping"]
             .clone()
             .try_into()
             .expect("the mapping has the adapter's form");
         let definition = DeviceDefinition {
-            layout: matter_rs_bridge::Layout::Composed,
+            layout: written_layout.unwrap_or_default(),
             key: DeviceKey::new(id.as_str()).expect("the id is a device key"),
             name: table["name"]
                 .as_str()
@@ -216,7 +232,7 @@ fn import(devices: &[Device]) {
     }
 
     // The same list against the file it produced adds nothing and finds nothing changed.
-    let again = plan_import(devices, Some(&plan.append), &BTreeSet::new(), &OPTIONS)
+    let again = plan_import(devices, Some(&plan.append), &BTreeSet::new(), &options)
         .expect("the import reads its own file");
     assert!(again.append.is_empty(), "a second import appended tables");
     assert!(again.report.added.is_empty());
@@ -236,7 +252,8 @@ fn import(devices: &[Device]) {
 fuzz_target!(|data: &[u8]| {
     // 1. The bytes as the payload of `<base>/bridge/devices`.
     if let Ok(devices) = parse_device_list(data) {
-        import(&devices);
+        import(&devices, Layout::Composed);
+        import(&devices, Layout::Split);
     }
 
     // 2. The bytes as changes to one device of a well-formed device list; the first byte picks
@@ -256,7 +273,11 @@ fuzz_target!(|data: &[u8]| {
             for device in &mut devices {
                 device.invert_cover = direction;
             }
-            import(&devices);
+            let layout = match changes.get(1).map(|byte| byte % 2) {
+                Some(1) => Layout::Split,
+                _ => Layout::Composed,
+            };
+            import(&devices, layout);
         }
     }
 

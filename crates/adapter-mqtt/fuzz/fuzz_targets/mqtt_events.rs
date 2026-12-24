@@ -27,6 +27,7 @@ const OPTIONS: ImportOptions<'static> = ImportOptions {
     base_topic: "zigbee2mqtt",
     adapter: "home",
     availability: AvailabilitySetting::Unknown,
+    layout: matter_rs_bridge::Layout::Composed,
 };
 
 fn switch(path: Option<&str>, table: &[(&str, SwitchEvent)]) -> Switch {
