@@ -823,8 +823,8 @@ impl Drop for Recording {
 }
 
 /// How many of the latest lines are kept for a failure message: those at `info` and above,
-/// and this crate's own at `debug`.
-const RECENT_LINES: usize = 600;
+/// and at `debug` those of the controller and of DNS-SD.
+const RECENT_LINES: usize = 2000;
 
 impl Capture {
     /// Starts keeping every line, of every thread of the process.
@@ -866,8 +866,9 @@ impl log::Log for Capture {
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(format!("{} {}", record.level(), record.args()));
         }
-        let ours = record.target().starts_with("matter_rs");
-        if record.level() <= log::Level::Info || (ours && record.level() <= log::Level::Debug) {
+        let target = record.target();
+        let detail = target.contains("::controller") || target.contains("mdns");
+        if record.level() <= log::Level::Info || (detail && record.level() <= log::Level::Debug) {
             static START: OnceLock<std::time::Instant> = OnceLock::new();
             let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
             let thread = std::thread::current();
