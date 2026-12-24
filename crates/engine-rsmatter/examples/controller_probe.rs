@@ -39,6 +39,8 @@
 //! | `read <node> <endpoint> <cluster> <attribute>` | `value=<value>` or `status=<code>` |
 //! | `write <node> <endpoint> <cluster> <attribute> <value>` | `status=<code>` |
 //! | `invoke <node> <endpoint> <cluster> <command> [timed=<ms>] [<value>]` | `status=<code>` or `response=<command> fields=<value>` |
+//! | `subscribe <node> <endpoint> <cluster> <attribute> <max interval, seconds>` | Subscribes to the attribute, once and without a retry, asking the device to keep the controller's other subscriptions. Result: `subscription=<id>`. Reports, the establishment and the loss of the subscription are printed as events |
+//! | `unsubscribe <id>` | Ends the subscription |
 //! | `decommission <node>` | Removes the controller's fabric from the device |
 //! | `forget <node>` | Drops what the controller holds for the node |
 //! | `quit` | Stops the controller and the node; the process exits |
@@ -65,7 +67,8 @@ use matter_rs_engine::{
     AttributeOutcome, AttributeWrite, ClusterId, CommandId, CommandPath, CommissionableFilter,
     ConcreteAttributePath, ControllerEvent, ControllerIdentity, ControllerRunning,
     DirectoryStorage, EndpointId, Engine, Error, InvokeResult, NetworkConfig, NodeId, NodeIdentity,
-    NodeRole, PairingTarget, ProductId, Secret, Storage, Value, VendorId,
+    NodeRole, PairingTarget, ProductId, Secret, Storage, SubscribeRequest, SubscriptionId, Value,
+    VendorId,
 };
 use matter_rs_engine_rsmatter::RsMatterEngine;
 
@@ -159,6 +162,12 @@ enum Command {
         timed: Option<Duration>,
         fields: Value,
     },
+    Subscribe {
+        node: NodeId,
+        path: ConcreteAttributePath,
+        max_interval: Duration,
+    },
+    Unsubscribe(SubscriptionId),
     Decommission(NodeId),
     Forget(NodeId),
     Quit,
@@ -294,6 +303,23 @@ fn parse_command(text: &str) -> Result<Command, String> {
                 fields,
             })
         }
+        "subscribe" => {
+            let (node, path, rest) = attribute(rest)?;
+            let seconds: u64 = parse_number(
+                word(rest).0.ok_or("the maximum interval is missing")?,
+                "the maximum interval",
+            )?;
+            Ok(Command::Subscribe {
+                node,
+                path,
+                max_interval: Duration::from_secs(seconds),
+            })
+        }
+        "unsubscribe" => {
+            let id = word(rest).0.ok_or("the subscription id is missing")?;
+            parse_number(id, "the subscription id")
+                .map(|id| Command::Unsubscribe(SubscriptionId::new(id)))
+        }
         "quit" => Ok(Command::Quit),
         other => Err(format!("unknown command {other}")),
     }
@@ -359,6 +385,23 @@ fn execute(controller: &dyn ControllerRunning, command: Command) -> Result<Strin
             block_on(controller.decommission(node)).map(|()| String::new())
         }
         Command::Forget(node) => block_on(controller.forget(node)).map(|()| String::new()),
+        Command::Subscribe {
+            node,
+            path,
+            max_interval,
+        } => {
+            let request = SubscribeRequest {
+                attributes: vec![path.into()],
+                events: Vec::new(),
+                min_interval: Duration::ZERO,
+                max_interval,
+                event_min: None,
+                keep_subscriptions: true,
+            };
+            let id = block_on(controller.subscribe(node, request))?;
+            Ok(format!("subscription={id}"))
+        }
+        Command::Unsubscribe(id) => block_on(controller.unsubscribe(id)).map(|()| String::new()),
         Command::Read(node, path) => {
             let reports = block_on(controller.read(node, vec![path.into()]))?;
             let report = reports
@@ -550,7 +593,7 @@ mod tests {
 
     use matter_rs_engine::{
         AttributeId, ClusterId, CommandId, CommandPath, ConcreteAttributePath, EndpointId, Error,
-        NodeId, Secret, Value,
+        NodeId, Secret, SubscriptionId, Value,
     };
 
     use super::{Command, error_kind, parse_command, parse_options, parse_value, word};
@@ -649,6 +692,18 @@ mod tests {
                 fields: Value::U8(3),
             })
         );
+        assert_eq!(
+            parse_command("subscribe 17 1 0x0006 0 30"),
+            Ok(Command::Subscribe {
+                node: NodeId::new(17),
+                path: on_off,
+                max_interval: Duration::from_secs(30),
+            })
+        );
+        assert_eq!(
+            parse_command("unsubscribe 4"),
+            Ok(Command::Unsubscribe(SubscriptionId::new(4)))
+        );
         assert_eq!(parse_command("quit"), Ok(Command::Quit));
     }
 
@@ -674,6 +729,11 @@ mod tests {
             "invoke 17 1 6",
             "invoke 17 1 6 2 timed=soon",
             "invoke 17 1 6 2 what:ever",
+            "subscribe 17 1 6 0",
+            "subscribe 17 1 6 0 soon",
+            "subscribe 17 1 6",
+            "unsubscribe",
+            "unsubscribe one",
         ] {
             assert!(parse_command(line).is_err(), "{line:?}");
         }

@@ -88,6 +88,22 @@ def run_command(
 DBUS_CLIENT_SECURITY_OPTS: tuple[str, ...] = ("apparmor=unconfined",)
 
 
+def signal_command(name: str, signal: str) -> tuple[str, ...]:
+    """The command line that sends ``signal`` to the first process of the container ``name``."""
+    return ("docker", "kill", "--signal", signal, name)
+
+
+def signal_container(name: str, signal: str) -> None:
+    """Send ``signal`` to the first process of the container ``name``; a failure is an error.
+
+    ``SIGSTOP`` freezes a device whose program is the container's first process without ending
+    it: it keeps its sessions and subscriptions and answers nothing until ``SIGCONT``.
+    """
+    result = subprocess.run(signal_command(name, signal), capture_output=True, text=True, timeout=60, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(f"sending {signal} to container {name} failed: {result.stderr.strip()}")
+
+
 def remove_container(name: str) -> None:
     subprocess.run(
         ["docker", "rm", "-f", name],
