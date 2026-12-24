@@ -7,7 +7,8 @@ the DAC, the product id it reports, and whether a commissioner must accept it.
 The files are the `test_case_vector.json` files of the commissioner test vectors of the Matter
 SDK, taken unchanged from the connectedhomeip repository (Apache-2.0), directory
 `credentials/development/commissioner_dut/<case>/`, at revision
-`7d9f8b4f6f545453845355e50f747ef0d9fa2531`; each file here is named after its case.
+`7d9f8b4f6f545453845355e50f747ef0d9fa2531` (with Unix line endings); each file here is named
+after its case.
 
 Source: <https://github.com/project-chip/connectedhomeip/tree/7d9f8b4f6f545453845355e50f747ef0d9fa2531/credentials/development/commissioner_dut>.
 
