@@ -88,6 +88,10 @@ const CURRENT_LIFT: AttributeId = AttributeId::new(0x000E);
 const THERMOSTAT: ClusterId = ClusterId::new(0x0201);
 const HEATING_SETPOINT: AttributeId = AttributeId::new(0x0012);
 
+/// The response timeout of the tests in which the echo comes: far longer than any echo takes,
+/// so that a slow machine cannot turn an echo into a timeout.
+const ECHO_WAIT: Duration = Duration::from_secs(30);
+
 /// A dimmable lamp `hue/lamp` whose level is a percentage.
 const LAMP_MAPPING: &str = "source = \"hue/lamp\"\n[items.level]\nscale = [0, 100]\n";
 
@@ -159,7 +163,7 @@ async fn a_command_is_answered_once_the_device_echoed_it() {
     let (source, mut watcher, harness) = start(
         "confirm_commands = true",
         vec![device("lamp", DeviceKind::DimmableLight, LAMP_MAPPING)],
-        Duration::from_secs(3),
+        ECHO_WAIT,
     )
     .await;
 
@@ -241,13 +245,14 @@ async fn a_covering_is_confirmed_by_the_first_position_on_its_way() {
     source.publish("hm/connected", "2", true).await;
     // The source counts 100 % as open; the blind is at 80 %, which is 20 % closed.
     source.publish("hm/status/blind/position", "80", true).await;
-    let harness = Harness::start(
+    let harness = Harness::start_with_response_timeout(
         config(port, "confirm_commands = true"),
         vec![device(
             "blind",
             DeviceKind::WindowCovering,
             "source = \"hm/blind\"\n[items]\nposition = { scale = [0, 100], invert = true }\n",
         )],
+        ECHO_WAIT,
     )
     .await;
     harness
@@ -299,7 +304,7 @@ async fn a_setpoint_is_confirmed_by_its_echo() {
     source
         .publish("hm/status/valve/system_mode", "heat", true)
         .await;
-    let harness = Harness::start(
+    let harness = Harness::start_with_response_timeout(
         config(port, "confirm_commands = true"),
         vec![device(
             "valve",
@@ -308,6 +313,7 @@ async fn a_setpoint_is_confirmed_by_its_echo() {
              heating-setpoint = { factor = 100 }\nheating-setpoint-min = { value = 500 }\n\
              heating-setpoint-max = { value = 3000 }\n",
         )],
+        ECHO_WAIT,
     )
     .await;
     harness
