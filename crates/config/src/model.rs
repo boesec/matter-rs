@@ -67,6 +67,91 @@ pub struct ConfigFile {
     /// with the Cargo feature `mgmt-api`; the API itself is described in `doc/mgmt-api.md`.
     #[serde(default)]
     pub management: Option<ManagementSection>,
+    /// The controller role: how devices that are commissioned to this node are checked. It
+    /// needs a build with the Cargo feature `role-controller`.
+    #[serde(default)]
+    pub controller: Option<ControllerSection>,
+}
+
+/// The controller role.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ControllerSection {
+    /// Device attestation: which devices the controller commissions.
+    #[serde(default)]
+    pub attestation: AttestationSection,
+}
+
+/// Device attestation.
+///
+/// Before a device is commissioned it proves its origin: a certificate chain up to the root
+/// certificate of a Product Attestation Authority (PAA), and a Certification Declaration signed
+/// by the Connectivity Standards Alliance. Everything that does not hold is a *finding*, and a
+/// device with a finding is not commissioned. The trusted root certificates come from the
+/// Distributed Compliance Ledger (`[controller.attestation.dcl]`) and from `trust_dir`; nothing
+/// is built into the program.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AttestationSection {
+    /// A directory with further trusted root certificates: `*.der` files with one certificate
+    /// each and `*.pem` files with one or more. The place for the test roots of development
+    /// devices. A file that is not a self-signed attestation authority is skipped with a
+    /// warning. A relative path is relative to the directory of the configuration file.
+    #[serde(default)]
+    pub trust_dir: Option<PathBuf>,
+    /// Kinds of findings that are accepted, for development devices: a device whose findings
+    /// are all of these kinds is commissioned and each finding is logged as a warning. Only
+    /// findings about whom the controller trusts can be accepted: `unknown-root` (the chain
+    /// ends in a root that is not trusted), `certificate-expired` (a certificate of the chain
+    /// is not valid now), `test-declaration-signer` (the Certification Declaration is signed
+    /// with the published test key) and `unknown-declaration-signer` (it is signed with a key
+    /// the controller does not know). A finding that says the proof itself is broken is never
+    /// accepted, and naming one here is an error.
+    #[serde(default)]
+    pub accept: Vec<String>,
+    /// The Distributed Compliance Ledger as the source of trusted root certificates.
+    #[serde(default)]
+    pub dcl: DclSection,
+}
+
+/// The Distributed Compliance Ledger (DCL) of the Connectivity Standards Alliance.
+///
+/// The approved root certificates are fetched over HTTPS when the service starts and then once
+/// per `refresh`, and kept in the state directory. Without a network the roots of the last
+/// successful fetch are used. Each certificate is checked to be a self-signed attestation
+/// authority before it is trusted.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DclSection {
+    /// Fetch the approved root certificates of the production ledger (`MainNet`). With `false`
+    /// the service makes no request to the ledger and trusts the roots of `trust_dir` only.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Also trust the approved root certificates of the test ledger (`TestNet`), where vendors
+    /// register development devices. For development only.
+    #[serde(default)]
+    pub testnet: bool,
+    /// How often the root certificates are fetched again: a whole number with a unit, `m`
+    /// (minutes), `h` (hours) or `d` (days), such as `"12h"`; from `"1h"` to `"30d"`.
+    #[serde(default = "default_dcl_refresh")]
+    pub refresh: String,
+}
+
+impl Default for DclSection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            testnet: false,
+            refresh: default_dcl_refresh(),
+        }
+    }
+}
+
+/// The default of `controller.attestation.dcl.refresh`: once a day.
+pub const DEFAULT_DCL_REFRESH: &str = "24h";
+
+fn default_dcl_refresh() -> String {
+    String::from(DEFAULT_DCL_REFRESH)
 }
 
 /// The local management API.

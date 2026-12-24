@@ -64,6 +64,8 @@ pub use capacity::{
 pub use diagnostic::{Diagnostic, Location, Report, Severity};
 pub use environment::{Environment, Platform, SystemEnvironment};
 pub use error::Error;
+#[cfg(feature = "role-controller")]
+pub use load::{AttestationConfig, ControllerConfig, DclConfig, MAX_DCL_REFRESH, MIN_DCL_REFRESH};
 pub use load::{
     Config, ConfigSource, Loaded, ManagementConfig, NodeConfig, StateConfig, load_source,
 };
@@ -72,9 +74,10 @@ pub use load::{DeviceConfig, DeviceMapping, PartConfig};
 #[cfg(feature = "schema")]
 pub use markdown::reference_markdown;
 pub use model::{
-    BridgeSection, ConfigFile, DEFAULT_MANAGEMENT_LISTEN, DEFAULT_PORT, DEFAULT_PRODUCT_ID,
-    DEFAULT_VENDOR_ID, DeviceLayout, DeviceSection, LogFormat, LogLevel, LogSection,
-    ManagementSection, NetworkSection, NodeSection, PartSection, StateSection,
+    AttestationSection, BridgeSection, ConfigFile, ControllerSection, DEFAULT_DCL_REFRESH,
+    DEFAULT_MANAGEMENT_LISTEN, DEFAULT_PORT, DEFAULT_PRODUCT_ID, DEFAULT_VENDOR_ID, DclSection,
+    DeviceLayout, DeviceSection, LogFormat, LogLevel, LogSection, ManagementSection,
+    NetworkSection, NodeSection, PartSection, StateSection,
 };
 pub use passcode::{
     DISCRIMINATOR_MAX, PASSCODE_MAX, PasscodeError, TEST_PASSCODE, check_passcode,

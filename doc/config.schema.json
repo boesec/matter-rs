@@ -54,6 +54,10 @@
     "management": {
       "description": "The local management API: an HTTP interface to read the status, the devices and the\npairing information of the node and to read, check and write this file. It needs a build\nwith the Cargo feature `mgmt-api`; the API itself is described in `doc/mgmt-api.md`.",
       "$ref": "#/$defs/ManagementSection"
+    },
+    "controller": {
+      "description": "The controller role: how devices that are commissioned to this node are checked. It\nneeds a build with the Cargo feature `role-controller`.",
+      "$ref": "#/$defs/ControllerSection"
     }
   },
   "required": [
@@ -569,6 +573,62 @@
         }
       ],
       "description": "A secret: the value itself, `{ env = \"NAME\" }` to read it from an environment variable, or `{ file = \"PATH\" }` to read it from a file (surrounding whitespace is ignored)."
+    },
+    "ControllerSection": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "attestation": {
+          "$ref": "#/$defs/AttestationSection",
+          "description": "Device attestation: which devices the controller commissions."
+        }
+      },
+      "description": "The controller role."
+    },
+    "AttestationSection": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "trust_dir": {
+          "type": "string",
+          "description": "A directory with further trusted root certificates: `*.der` files with one certificate\neach and `*.pem` files with one or more. The place for the test roots of development\ndevices. A file that is not a self-signed attestation authority is skipped with a\nwarning. A relative path is relative to the directory of the configuration file."
+        },
+        "accept": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Kinds of findings that are accepted, for development devices: a device whose findings\nare all of these kinds is commissioned and each finding is logged as a warning. Only\nfindings about whom the controller trusts can be accepted: `unknown-root` (the chain\nends in a root that is not trusted), `certificate-expired` (a certificate of the chain\nis not valid now), `test-declaration-signer` (the Certification Declaration is signed\nwith the published test key) and `unknown-declaration-signer` (it is signed with a key\nthe controller does not know). A finding that says the proof itself is broken is never\naccepted, and naming one here is an error.",
+          "default": []
+        },
+        "dcl": {
+          "$ref": "#/$defs/DclSection",
+          "description": "The Distributed Compliance Ledger as the source of trusted root certificates."
+        }
+      },
+      "description": "Device attestation.\n\nBefore a device is commissioned it proves its origin: a certificate chain up to the root\ncertificate of a Product Attestation Authority (PAA), and a Certification Declaration signed\nby the Connectivity Standards Alliance. Everything that does not hold is a *finding*, and a\ndevice with a finding is not commissioned. The trusted root certificates come from the\nDistributed Compliance Ledger (`[controller.attestation.dcl]`) and from `trust_dir`; nothing\nis built into the program."
+    },
+    "DclSection": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Fetch the approved root certificates of the production ledger (`MainNet`). With `false`\nthe service makes no request to the ledger and trusts the roots of `trust_dir` only.",
+          "default": true
+        },
+        "testnet": {
+          "type": "boolean",
+          "description": "Also trust the approved root certificates of the test ledger (`TestNet`), where vendors\nregister development devices. For development only.",
+          "default": false
+        },
+        "refresh": {
+          "type": "string",
+          "description": "How often the root certificates are fetched again: a whole number with a unit, `m`\n(minutes), `h` (hours) or `d` (days), such as `\"12h\"`; from `\"1h\"` to `\"30d\"`.",
+          "default": "24h"
+        }
+      },
+      "description": "The Distributed Compliance Ledger (DCL) of the Connectivity Standards Alliance.\n\nThe approved root certificates are fetched over HTTPS when the service starts and then once\nper `refresh`, and kept in the state directory. Without a network the roots of the last\nsuccessful fetch are used. Each certificate is checked to be a self-signed attestation\nauthority before it is trusted."
     }
   }
 }

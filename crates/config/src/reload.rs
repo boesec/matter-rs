@@ -18,7 +18,8 @@ use crate::load::Config;
 
 /// The keys of the configuration file a running service cannot apply: a reload names those
 /// whose value differs and keeps the value the service started with. `management.token` stands
-/// for `management.token_file` as well, and `bridge.enabled` for the presence of the section.
+/// for `management.token_file` as well, `bridge.enabled` for the presence of the section, and
+/// `controller.attestation` for every key of that table and its `dcl` table.
 pub const RESTART_ONLY_KEYS: &[&str] = &[
     "node.vendor_id",
     "node.product_id",
@@ -41,6 +42,7 @@ pub const RESTART_ONLY_KEYS: &[&str] = &[
     "management.enabled",
     "management.listen",
     "management.token",
+    "controller.attestation",
 ];
 
 /// The ids of one kind of table (`[adapters.<id>]` or `[devices.<id>]`), sorted by what a
@@ -141,7 +143,12 @@ fn restart_required(running: &Config, new: &Config) -> Vec<&'static str> {
     // have a value to compare only when both files have the section.
     let (management_a, management_b) = (running.management.as_ref(), new.management.as_ref());
     let both = management_a.zip(management_b);
-    let differs: [(&'static str, bool); 21] = [
+    #[cfg(feature = "role-controller")]
+    let attestation = running.controller != new.controller;
+    // Without the controller role the section is refused, so there is nothing to compare.
+    #[cfg(not(feature = "role-controller"))]
+    let attestation = false;
+    let differs: [(&'static str, bool); 22] = [
         ("node.vendor_id", a.vendor_id != b.vendor_id),
         ("node.product_id", a.product_id != b.product_id),
         ("node.vendor_name", a.vendor_name != b.vendor_name),
@@ -179,6 +186,7 @@ fn restart_required(running: &Config, new: &Config) -> Vec<&'static str> {
             "management.token",
             both.is_some_and(|(a, b)| a.token != b.token),
         ),
+        ("controller.attestation", attestation),
     ];
     debug_assert!(
         differs
@@ -264,6 +272,7 @@ mod tests {
             linux: true,
             log_json: true,
             mgmt_api: true,
+            role_controller: cfg!(feature = "role-controller"),
         };
         let environment = FakeEnvironment::default().with_var("HOME", "/home/someone");
         match load_with_build(&source, &environment, &build) {
@@ -421,8 +430,19 @@ mod tests {
                    [bridge]\nenabled = false\n\
                    [management]\nenabled = false\nlisten = \"127.0.0.1:8081\"\n\
                    token = \"another-token-of-some-length\"\n";
-        let diff = diff(&running, new);
-        assert_eq!(diff.restart_required, RESTART_ONLY_KEYS);
+        // The controller's section exists in a build with that role only.
+        let new = if cfg!(feature = "role-controller") {
+            format!("{new}[controller.attestation]\naccept = [\"unknown-root\"]\n")
+        } else {
+            String::from(new)
+        };
+        let diff = diff(&running, &new);
+        let expected: Vec<&str> = RESTART_ONLY_KEYS
+            .iter()
+            .copied()
+            .filter(|key| cfg!(feature = "role-controller") || *key != "controller.attestation")
+            .collect();
+        assert_eq!(diff.restart_required, expected);
         assert!(!RESTART_ONLY_KEYS.contains(&"log.level"));
         // The level is applied by a reload, so it is a change of its own.
         assert_eq!(diff.log_level, Some(LogLevel::Debug));

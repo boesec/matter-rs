@@ -30,6 +30,7 @@ fn build() -> Build {
         linux: true,
         log_json: true,
         mgmt_api: true,
+        role_controller: cfg!(feature = "role-controller"),
     }
 }
 
@@ -2365,4 +2366,300 @@ fn every_kind_with_devices_has_a_mapping_schema() {
     assert_eq!(kinds, [&"mqtt"]);
     assert_eq!(schemas["mqtt"]["type"], "object");
     assert!(schemas["mqtt"]["properties"]["source"].is_object());
+}
+
+mod controller {
+    use super::*;
+
+    /// A build without the controller role, whatever the features of this test build are.
+    fn bridge_only() -> Build {
+        Build {
+            role_controller: false,
+            ..build()
+        }
+    }
+
+    #[test]
+    fn section_without_the_feature_is_refused() {
+        // Whatever the section holds: the build has no controller, and says so once.
+        for section in [
+            "[controller]\n",
+            "[controller.attestation]\naccept = [\"unknown-root\"]\n",
+            "[controller.attestation]\naccept = [\"nonce-mismatch\"]\nx = 1\n",
+            "[controller.attestation.dcl]\nrefresh = 5\n",
+        ] {
+            let errors = errors_with(
+                &format!("{MINIMAL}{section}"),
+                &environment(),
+                &bridge_only(),
+            );
+            assert_eq!(errors.len(), 1, "{errors:#?}");
+            assert_eq!(errors[0].location, at(4, 2));
+            assert_eq!(
+                errors[0].message,
+                "the `[controller]` section needs the Cargo feature `role-controller`, which is \
+                 not compiled into this build"
+            );
+        }
+        // And a file without the section loads in such a build.
+        load_with_build(&source(MINIMAL), &environment(), &bridge_only()).unwrap();
+    }
+
+    #[cfg(feature = "role-controller")]
+    mod attestation {
+        use core::time::Duration;
+        use std::path::PathBuf;
+
+        use matter_rs_engine::{AttestationFindingKind, AttestationPolicy};
+
+        use super::super::*;
+        use crate::load::{AttestationConfig, ControllerConfig, DclConfig};
+
+        fn attestation(text: &str) -> AttestationConfig {
+            loaded(&format!("{MINIMAL}{text}"))
+                .config
+                .controller
+                .expect("the section is present")
+                .attestation
+        }
+
+        #[test]
+        fn no_section_is_no_controller_configuration() {
+            let loaded = loaded(MINIMAL);
+            assert_eq!(loaded.config.controller, None);
+            assert!(!loaded.sections.contains(&String::from("controller")));
+        }
+
+        #[test]
+        fn defaults_are_strict_with_the_production_ledger_once_a_day() {
+            let expected = AttestationConfig {
+                trust_dir: None,
+                policy: AttestationPolicy::strict(),
+                dcl: DclConfig {
+                    enabled: true,
+                    testnet: false,
+                    refresh: Duration::from_secs(24 * 60 * 60),
+                },
+            };
+            for text in [
+                "[controller]\n",
+                "[controller.attestation]\n",
+                "[controller.attestation.dcl]\n",
+                "[controller.attestation]\naccept = []\n",
+            ] {
+                let loaded = loaded(&format!("{MINIMAL}{text}"));
+                assert_eq!(
+                    loaded.config.controller,
+                    Some(ControllerConfig {
+                        attestation: expected.clone()
+                    }),
+                    "{text}"
+                );
+                assert!(warnings(&loaded).is_empty(), "{text}");
+                assert!(loaded.sections.contains(&String::from("controller")));
+            }
+            assert_eq!(AttestationConfig::default(), expected);
+        }
+
+        #[test]
+        fn the_whole_section_is_read() {
+            let config = attestation(
+                "[controller.attestation]\n\
+                 trust_dir = \"/etc/matter-rs/paa\"\n\
+                 accept = [\"unknown-root\", \"test-declaration-signer\", \"unknown-root\"]\n\
+                 [controller.attestation.dcl]\n\
+                 enabled = false\n\
+                 testnet = false\n\
+                 refresh = \"12h\"\n",
+            );
+            assert_eq!(config.trust_dir, Some(PathBuf::from("/etc/matter-rs/paa")));
+            assert_eq!(
+                config.policy.accepted().collect::<Vec<_>>(),
+                [
+                    AttestationFindingKind::UnknownRoot,
+                    AttestationFindingKind::TestDeclarationSigner
+                ]
+            );
+            assert_eq!(
+                config.dcl,
+                DclConfig {
+                    enabled: false,
+                    testnet: false,
+                    refresh: Duration::from_secs(12 * 60 * 60),
+                }
+            );
+        }
+
+        #[test]
+        fn every_acceptable_kind_can_be_accepted() {
+            for kind in matter_rs_controller::attestation::ACCEPTABLE_FINDINGS {
+                let config = attestation(&format!(
+                    "[controller.attestation]\naccept = [\"{}\"]\n",
+                    kind.name()
+                ));
+                assert_eq!(config.policy.accepted().collect::<Vec<_>>(), [kind]);
+            }
+        }
+
+        #[test]
+        fn kinds_that_are_never_acceptable_are_refused() {
+            let never: Vec<_> = AttestationFindingKind::ALL
+                .into_iter()
+                .filter(|kind| !matter_rs_controller::attestation::is_acceptable(*kind))
+                .collect();
+            assert!(never.contains(&AttestationFindingKind::NonceMismatch));
+            for kind in never {
+                let error = single_error(&format!(
+                    "{MINIMAL}[controller.attestation]\naccept = [\"unknown-root\", \"{}\"]\n",
+                    kind.name()
+                ));
+                assert_eq!(error.location, at(5, 27), "{error}");
+                assert_eq!(
+                    error.message,
+                    format!(
+                        "`controller.attestation.accept`: the attestation finding {} can never \
+                         be accepted; the findings that can be accepted are `unknown-root`, \
+                         `certificate-expired`, `test-declaration-signer`, \
+                         `unknown-declaration-signer`",
+                        kind.name()
+                    )
+                );
+            }
+        }
+
+        #[test]
+        fn unknown_kinds_are_refused_each_at_its_place() {
+            let errors = errors(&format!(
+                "{MINIMAL}[controller.attestation]\naccept = [\"Unknown-Root\", \"all\"]\n"
+            ));
+            assert_eq!(errors.len(), 2, "{errors:#?}");
+            assert_eq!(errors[0].location, at(5, 11));
+            assert!(
+                errors[0].message.starts_with(
+                    "`controller.attestation.accept`: unknown attestation finding \
+                     \"Unknown-Root\"; the findings that can be accepted are `unknown-root`"
+                ),
+                "{}",
+                errors[0]
+            );
+            assert_eq!(errors[1].location, at(5, 27));
+            // Not a list of strings: the structure check says so.
+            let error = single_error(&format!(
+                "{MINIMAL}[controller.attestation]\naccept = \"unknown-root\"\n"
+            ));
+            assert!(
+                error.message.contains("`controller.attestation.accept`"),
+                "{error}"
+            );
+        }
+
+        #[test]
+        fn unknown_keys_are_refused() {
+            for (text, key) in [
+                ("[controller]\nmode = 1\n", "key `mode` in `[controller]`"),
+                (
+                    "[controller.attestation]\naccept_all = true\n",
+                    "key `accept_all` in `[controller.attestation]`",
+                ),
+                (
+                    "[controller.attestation.dcl]\nurl = \"https://example.org\"\n",
+                    "key `url` in `[controller.attestation.dcl]`",
+                ),
+            ] {
+                let error = single_error(&format!("{MINIMAL}{text}"));
+                assert!(error.message.contains(key), "{error}");
+                assert!(error.message.contains("unknown"), "{error}");
+            }
+        }
+
+        #[test]
+        fn the_refresh_period_is_a_number_with_a_unit_within_its_range() {
+            for (text, seconds) in [
+                ("1h", 3600),
+                ("60m", 3600),
+                ("30d", 2_592_000),
+                ("2d", 172_800),
+            ] {
+                let config = attestation(&format!(
+                    "[controller.attestation.dcl]\nrefresh = \"{text}\"\n"
+                ));
+                assert_eq!(config.dcl.refresh, Duration::from_secs(seconds), "{text}");
+            }
+            for text in [
+                "59m", "0h", "31d", "24", "1 h", "daily", "24hours", "1s", "-1h",
+            ] {
+                let error = single_error(&format!(
+                    "{MINIMAL}[controller.attestation.dcl]\nrefresh = \"{text}\"\n"
+                ));
+                assert_eq!(error.location, at(5, 11), "{text}");
+                assert!(
+                    error.message.starts_with(
+                        "`controller.attestation.dcl.refresh` must be a whole number with a unit"
+                    ),
+                    "{error}"
+                );
+            }
+            let error = single_error(&format!(
+                "{MINIMAL}[controller.attestation.dcl]\nrefresh = 24\n"
+            ));
+            assert!(error.message.contains("must be a string"), "{error}");
+        }
+
+        #[test]
+        fn the_test_ledger_is_a_switch_with_a_warning() {
+            let loaded = loaded(&format!(
+                "{MINIMAL}[controller.attestation.dcl]\ntestnet = true\n"
+            ));
+            let config = loaded.config.controller.clone().unwrap().attestation;
+            assert!(config.dcl.enabled && config.dcl.testnet);
+            let warnings = warnings(&loaded);
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(
+                warnings[0].starts_with(
+                    "config.toml:5:11: warning: `controller.attestation.dcl.testnet` trusts the \
+                     root certificates of the test ledger"
+                ),
+                "{warnings:?}"
+            );
+
+            // Without the ledger there is no test ledger either, and the file says so.
+            let loaded = super::super::loaded(&format!(
+                "{MINIMAL}[controller.attestation.dcl]\nenabled = false\ntestnet = true\n"
+            ));
+            let config = loaded.config.controller.clone().unwrap().attestation;
+            assert!(!config.dcl.enabled && !config.dcl.testnet);
+            let warnings = super::super::warnings(&loaded);
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(warnings[0].contains("has no effect"), "{warnings:?}");
+        }
+
+        #[test]
+        fn a_relative_trust_directory_is_relative_to_the_file() {
+            let text = format!("{MINIMAL}[controller.attestation]\ntrust_dir = \"paa\"\n");
+            let source = ConfigSource {
+                directory: Some(Path::new("/etc/matter-rs")),
+                ..source(&text)
+            };
+            let config = load_with_build(&source, &environment(), &build())
+                .unwrap()
+                .config
+                .controller
+                .unwrap()
+                .attestation;
+            assert_eq!(config.trust_dir, Some(PathBuf::from("/etc/matter-rs/paa")));
+        }
+
+        #[test]
+        fn errors_of_the_section_do_not_hide_others() {
+            let errors = errors(
+                "[node]\npasscode = 13572468\n[controller.attestation]\n\
+                 accept = [\"nonce-mismatch\"]\n[controller.attestation.dcl]\nrefresh = \"x\"\n",
+            );
+            let messages: Vec<&str> = errors.iter().map(|e| e.message.as_str()).collect();
+            assert_eq!(messages.len(), 3, "{messages:#?}");
+            assert!(messages.iter().any(|m| m.contains("discriminator")));
+            assert!(messages.iter().any(|m| m.contains("nonce-mismatch")));
+            assert!(messages.iter().any(|m| m.contains("refresh")));
+        }
+    }
 }

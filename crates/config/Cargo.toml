@@ -16,6 +16,10 @@ role-bridge = [
     "matter-rs-adapter-api/role-bridge",
     "matter-rs-adapter-mqtt?/role-bridge",
 ]
+# Configuration of the controller role: the `[controller]` section with the attestation policy.
+# Selected by the binary's `role-controller` feature. Without it the validation refuses the
+# section.
+role-controller = ["dep:matter-rs-controller"]
 # Configuration of the MQTT adapter. Selected by the binary's `adapter-mqtt` feature.
 adapter-mqtt = ["dep:matter-rs-adapter-mqtt"]
 # The JSON schema as text and the Markdown configuration reference (`matter-rs schema`).
@@ -32,6 +36,7 @@ mgmt-api = []
 [dependencies]
 matter-rs-engine = { workspace = true, features = ["std"] }
 matter-rs-bridge = { workspace = true, features = ["std"], optional = true }
+matter-rs-controller = { workspace = true, features = ["std"], optional = true }
 matter-rs-adapter-api = { workspace = true, features = ["std"] }
 matter-rs-adapter-mqtt = { workspace = true, optional = true }
 thiserror = { workspace = true, features = ["std"] }
