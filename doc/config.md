@@ -347,7 +347,7 @@ This section is optional.
 
 ## `[controller]`
 
-The controller role: how devices that are commissioned to this node are checked. It needs a build with the Cargo feature `role-controller`.
+The controller role: how devices that are commissioned to this node are checked. It needs a build with the Cargo feature `role-controller`; a build without it does not contain the section's types, so that it is not larger for them.
 
 This section is optional.
 

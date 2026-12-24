@@ -36,7 +36,11 @@ fn check(relative: &str, generated: &str) {
 
 #[test]
 #[cfg_attr(
-    not(all(feature = "role-bridge", feature = "adapter-mqtt")),
+    not(all(
+        feature = "role-bridge",
+        feature = "role-controller",
+        feature = "adapter-mqtt"
+    )),
     ignore = "the documents describe a build with every role and adapter"
 )]
 fn schema_is_current() {
@@ -45,7 +49,11 @@ fn schema_is_current() {
 
 #[test]
 #[cfg_attr(
-    not(all(feature = "role-bridge", feature = "adapter-mqtt")),
+    not(all(
+        feature = "role-bridge",
+        feature = "role-controller",
+        feature = "adapter-mqtt"
+    )),
     ignore = "the documents describe a build with every role and adapter"
 )]
 fn reference_is_current() {

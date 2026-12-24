@@ -56,7 +56,7 @@
       "$ref": "#/$defs/ManagementSection"
     },
     "controller": {
-      "description": "The controller role: how devices that are commissioned to this node are checked. It\nneeds a build with the Cargo feature `role-controller`.",
+      "description": "The controller role: how devices that are commissioned to this node are checked. It\nneeds a build with the Cargo feature `role-controller`; a build without it does not\ncontain the section's types, so that it is not larger for them.",
       "$ref": "#/$defs/ControllerSection"
     }
   },

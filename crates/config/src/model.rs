@@ -68,12 +68,15 @@ pub struct ConfigFile {
     #[serde(default)]
     pub management: Option<ManagementSection>,
     /// The controller role: how devices that are commissioned to this node are checked. It
-    /// needs a build with the Cargo feature `role-controller`.
+    /// needs a build with the Cargo feature `role-controller`; a build without it does not
+    /// contain the section's types, so that it is not larger for them.
+    #[cfg(feature = "role-controller")]
     #[serde(default)]
     pub controller: Option<ControllerSection>,
 }
 
 /// The controller role.
+#[cfg(feature = "role-controller")]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ControllerSection {
@@ -90,6 +93,7 @@ pub struct ControllerSection {
 /// device with a finding is not commissioned. The trusted root certificates come from the
 /// Distributed Compliance Ledger (`[controller.attestation.dcl]`) and from `trust_dir`; nothing
 /// is built into the program.
+#[cfg(feature = "role-controller")]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AttestationSection {
@@ -120,6 +124,7 @@ pub struct AttestationSection {
 /// per `refresh`, and kept in the state directory. Without a network the roots of the last
 /// successful fetch are used. Each certificate is checked to be a self-signed attestation
 /// authority before it is trusted.
+#[cfg(feature = "role-controller")]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DclSection {
@@ -137,6 +142,7 @@ pub struct DclSection {
     pub refresh: String,
 }
 
+#[cfg(feature = "role-controller")]
 impl Default for DclSection {
     fn default() -> Self {
         Self {
@@ -148,8 +154,10 @@ impl Default for DclSection {
 }
 
 /// The default of `controller.attestation.dcl.refresh`: once a day.
+#[cfg(feature = "role-controller")]
 pub const DEFAULT_DCL_REFRESH: &str = "24h";
 
+#[cfg(feature = "role-controller")]
 fn default_dcl_refresh() -> String {
     String::from(DEFAULT_DCL_REFRESH)
 }
