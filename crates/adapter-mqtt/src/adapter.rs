@@ -13,6 +13,12 @@
 //! the subscriptions nobody else needs. Everything a route points to keeps its index for as
 //! long as it lives ([`Slots`]), so a change never moves an unchanged device.
 //!
+//! A device in confirm mode (`confirm_commands`, of the adapter or the device's mapping) gets
+//! its typed commands with a confirmation: the adapter publishes the `set` and confirms the
+//! command when a status report of the device shows that it took it ([`echo`]), or gives up
+//! when the bridge's response timeout passes. A command the mapping cannot show is confirmed
+//! at once.
+//!
 //! A device whose mapping names a `query` is asked for its state: after every connect and when
 //! a change adds it, once its source is available, one message per device and no two closer
 //! together than [`QUERY_INTERVAL`]. What the source answers arrives like any other report.
@@ -32,7 +38,8 @@ use matter_rs_adapter_api::{
     PartDefinition as GenericPart,
 };
 use matter_rs_bridge::{
-    Attribute, CommandEvent, DeviceCommand, DeviceHandle, DeviceKey, InitialValues, PartIndex,
+    Attribute, CommandEvent, Confirmation, DeviceCommand, DeviceHandle, DeviceKey, DeviceOptions,
+    InitialValues, PartIndex,
 };
 use matter_rs_engine::{Status, Value};
 use rumqttc::{AsyncClient, Event, EventLoop, Incoming, LastWill, MqttOptions, Outgoing, QoS};
@@ -45,6 +52,7 @@ use crate::attributes;
 use crate::availability::Availability;
 use crate::commissioning::{self, WindowRequest};
 use crate::config::{BrokerUrl, Config, Reconnect, SecretText};
+use crate::echo::{self, Echo};
 use crate::events;
 use crate::instance;
 use crate::mapping::{self, DeviceDefinition, Mapping, ResolvedDevice};
@@ -475,6 +483,16 @@ struct DeviceState {
 /// values are not logged at all: what a source sends must not grow the adapter.
 const MAX_UNKNOWN_ACTIONS: usize = 32;
 
+/// A command of a device in confirm mode that waits for the device's echo.
+struct Waiting {
+    /// The slot of the device.
+    device: usize,
+    echo: Echo,
+    confirmation: Confirmation,
+    /// When the adapter gives up: the bridge's response timeout after the command arrived.
+    deadline: Instant,
+}
+
 impl DeviceState {
     /// Whether the device should be reachable: its source adapter is there (`source_available`),
     /// its own availability topic (when configured) says so (`device_available`), its online
@@ -553,6 +571,8 @@ struct Runner {
     connected: bool,
     losses: u32,
     started: SystemTime,
+    /// The commands of devices in confirm mode that wait for the device's echo.
+    confirming: Vec<Waiting>,
 }
 
 impl Runner {
@@ -613,6 +633,7 @@ impl Runner {
             connected: false,
             losses: 0,
             started: SystemTime::now(),
+            confirming: Vec::new(),
         };
         if runner.config.commissioning_set {
             // The one `set` item of the instance itself; subscribed only when it is asked for.
@@ -686,7 +707,12 @@ impl Runner {
         }
         // The bridge keeps the specification the adapter resolved, not a copy of it.
         let spec = Arc::clone(&resolved.spec);
-        let handle = match self.ctx.devices().add(spec, initial).await {
+        let options = DeviceOptions::new().with_confirm_commands(
+            resolved
+                .confirm_commands
+                .unwrap_or(self.config.confirm_commands),
+        );
+        let handle = match self.ctx.devices().add_with(spec, initial, options).await {
             Ok(handle) => handle,
             Err(error) => {
                 log::warn!(
@@ -865,8 +891,10 @@ impl Runner {
         let Some(state) = self.devices.remove(slot) else {
             return;
         };
-        // The slot may be another device's soon.
+        // The slot may be another device's soon. A command that waits for the device's echo
+        // is dropped, which the bridge answers `Failure`.
         self.queries.retain(|queued| *queued != slot);
+        self.confirming.retain(|waiting| waiting.device != slot);
         for (item, resolved) in state.resolved.items.iter().enumerate() {
             if let Some(topic) = &resolved.status_topic {
                 self.unroute(topic, Route::Status(slot, item));
@@ -1042,6 +1070,7 @@ impl Runner {
         let mut shutdown = self.ctx.shutdown();
         let mut commands = self.ctx.commands();
         loop {
+            let echo_deadline = self.confirming.iter().map(|waiting| waiting.deadline).min();
             tokio::select! {
                 () = &mut shutdown => {
                     self.stop().await;
@@ -1079,6 +1108,11 @@ impl Runner {
                 () = sleep_until(self.query_at), if self.next_query().is_some() => {
                     self.send_query();
                 }
+                () = sleep_until(echo_deadline.unwrap_or(self.query_at)),
+                    if echo_deadline.is_some() =>
+                {
+                    self.give_up_echoes();
+                }
             }
         }
     }
@@ -1090,13 +1124,13 @@ impl Runner {
 
     /// Publishes with `QoS` 0, if connected. A full request queue drops the message with a log
     /// line; the next connect republishes every retained item anyway.
-    fn publish(&self, topic: &str, payload: String, retain: bool) {
+    fn publish(&self, topic: &str, payload: String, retain: bool) -> bool {
         if !self.connected {
             log::debug!(
                 "{}: not connected, dropped mqtt > {topic} {payload}",
                 self.ctx.instance()
             );
-            return;
+            return false;
         }
         log::debug!("{}: mqtt > {topic} {payload}", self.ctx.instance());
         if let Err(error) = self
@@ -1107,7 +1141,9 @@ impl Runner {
                 "{}: cannot queue a publish to {topic}: {error}",
                 self.ctx.instance()
             );
+            return false;
         }
+        true
     }
 
     /// Publishes a retained status item of the instance in the configured form, with `lc` kept
@@ -1450,6 +1486,7 @@ impl Runner {
                                 state.resolved.key(),
                                 item.attribute.name
                             );
+                            let reported = value.clone();
                             if let Err(error) = state.handle.set(part, attribute, value).await {
                                 // A device the host has just removed is still routed until
                                 // its change is taken, a moment later: nothing to warn about.
@@ -1467,6 +1504,7 @@ impl Runner {
                             }
                             self.devices[device].awaited[item_index] = false;
                             self.update_reachable(device).await;
+                            self.take_echo(device, part, attribute, &reported).await;
                         }
                         Err(rejected) => log::debug!(
                             "{}: {}: payload on {topic} ignored: {rejected}",
@@ -1640,76 +1678,90 @@ impl Runner {
     }
 
     async fn on_command(&mut self, command: CommandEvent) {
-        let Some(device) = self.slot_of(&command.key) else {
+        let CommandEvent {
+            key,
+            part,
+            command,
+            confirmation,
+        } = command;
+        let Some(device) = self.slot_of(&key) else {
+            // A confirmation dropped here is answered `Failure` by the bridge.
             log::debug!(
-                "{}: command for unknown device {} dropped",
-                self.ctx.instance(),
-                command.key
+                "{}: command for unknown device {key} dropped",
+                self.ctx.instance()
             );
             return;
         };
-        let part = command.part.unwrap_or(0);
-        match command.command {
+        let part = part.unwrap_or(0);
+        // What the device must report, from what it reported last: in confirm mode the bridge
+        // sets nothing before the confirmation.
+        let echo = confirmation.as_ref().and_then(|_| {
+            let state = &self.devices[device];
+            let handle = &state.handle;
+            echo::expect(&state.resolved, part, &command, &|part, attribute| {
+                handle.value(part, attribute)
+            })
+        });
+        let has_echo = echo.is_some();
+        let published = match command {
             DeviceCommand::SetOnOff { on } => {
-                self.set_item(device, part, "on-off", Value::Bool(on));
+                self.set_item(device, part, "on-off", Value::Bool(on))
             }
             DeviceCommand::SetLevel { level, on_off, .. } => {
-                self.set_item(device, part, "level", Value::U8(level));
-                if let Some(on) = on_off {
-                    self.set_item(device, part, "on-off", Value::Bool(on));
-                }
+                let level = self.set_item(device, part, "level", Value::U8(level));
+                let on_off =
+                    on_off.is_none_or(|on| self.set_item(device, part, "on-off", Value::Bool(on)));
+                level && on_off
             }
             DeviceCommand::SetColorTemperature { mireds, .. } => {
-                self.set_item(device, part, "color-temperature", Value::U16(mireds));
+                self.set_item(device, part, "color-temperature", Value::U16(mireds))
             }
             DeviceCommand::SetHue { hue, .. } => self.set_item(device, part, "hue", Value::U8(hue)),
             DeviceCommand::SetSaturation { saturation, .. } => {
-                self.set_item(device, part, "saturation", Value::U8(saturation));
+                self.set_item(device, part, "saturation", Value::U8(saturation))
             }
             DeviceCommand::SetHueAndSaturation {
                 hue, saturation, ..
             } => {
-                self.set_item(device, part, "hue", Value::U8(hue));
-                self.set_item(device, part, "saturation", Value::U8(saturation));
+                let hue = self.set_item(device, part, "hue", Value::U8(hue));
+                let saturation = self.set_item(device, part, "saturation", Value::U8(saturation));
+                hue && saturation
             }
             DeviceCommand::SetColorXy { x, y, .. } => {
-                self.set_item(device, part, "color-x", Value::U16(x));
-                self.set_item(device, part, "color-y", Value::U16(y));
+                let x = self.set_item(device, part, "color-x", Value::U16(x));
+                let y = self.set_item(device, part, "color-y", Value::U16(y));
+                x && y
             }
             DeviceCommand::OpenCovering => {
-                self.set_item(device, part, "command", Value::U8(attributes::COMMAND_OPEN));
+                self.set_item(device, part, "command", Value::U8(attributes::COMMAND_OPEN))
             }
-            DeviceCommand::CloseCovering => {
-                self.set_item(
-                    device,
-                    part,
-                    "command",
-                    Value::U8(attributes::COMMAND_CLOSE),
-                );
-            }
+            DeviceCommand::CloseCovering => self.set_item(
+                device,
+                part,
+                "command",
+                Value::U8(attributes::COMMAND_CLOSE),
+            ),
             DeviceCommand::StopCovering => {
-                self.set_item(device, part, "command", Value::U8(attributes::COMMAND_STOP));
+                self.set_item(device, part, "command", Value::U8(attributes::COMMAND_STOP))
             }
             DeviceCommand::SetLiftPosition { percent100ths } => {
-                self.set_item(device, part, "position", Value::U16(percent100ths));
+                self.set_item(device, part, "position", Value::U16(percent100ths))
             }
             DeviceCommand::SetTiltPosition { percent100ths } => {
-                self.set_item(device, part, "tilt", Value::U16(percent100ths));
+                self.set_item(device, part, "tilt", Value::U16(percent100ths))
             }
             DeviceCommand::SetHeatingSetpoint { temperature } => {
-                self.set_item(device, part, "heating-setpoint", Value::I16(temperature));
+                self.set_item(device, part, "heating-setpoint", Value::I16(temperature))
             }
             DeviceCommand::SetCoolingSetpoint { temperature } => {
-                self.set_item(device, part, "cooling-setpoint", Value::I16(temperature));
+                self.set_item(device, part, "cooling-setpoint", Value::I16(temperature))
             }
-            DeviceCommand::SetSystemMode { mode } => {
-                self.set_item(
-                    device,
-                    part,
-                    attributes::SYSTEM_MODE,
-                    Value::U8(mode.value()),
-                );
-            }
+            DeviceCommand::SetSystemMode { mode } => self.set_item(
+                device,
+                part,
+                attributes::SYSTEM_MODE,
+                Value::U8(mode.value()),
+            ),
             DeviceCommand::Rename(label) => {
                 let state = &self.devices[device];
                 match state.resolved.rename_topic.clone() {
@@ -1719,17 +1771,21 @@ impl Runner {
                         } else {
                             label
                         };
-                        self.publish(&topic, text, false);
+                        self.publish(&topic, text, false)
                     }
-                    None => log::debug!(
-                        "{}: {} renamed to {label}; the mapping names no topic for `name`",
-                        self.ctx.instance(),
-                        state.resolved.key()
-                    ),
+                    None => {
+                        log::debug!(
+                            "{}: {} renamed to {label}; the mapping names no topic for `name`",
+                            self.ctx.instance(),
+                            state.resolved.key()
+                        );
+                        true
+                    }
                 }
             }
             DeviceCommand::Written { attribute, value } => {
                 self.set_attribute(device, part, attribute, value);
+                true
             }
             DeviceCommand::Identify { .. } | DeviceCommand::TriggerEffect { .. } => {
                 log::debug!(
@@ -1737,19 +1793,136 @@ impl Runner {
                     self.ctx.instance(),
                     self.devices[device].resolved.key()
                 );
+                true
             }
             DeviceCommand::Raw { response, .. } => {
                 let _ = response.fail(Status::UnsupportedCommand).await;
+                true
             }
             DeviceCommand::Write { response, .. } => {
                 let _ = response.fail(Status::UnsupportedWrite).await;
+                true
             }
-            _ => {}
+            _ => true,
+        };
+        if let Some(confirmation) = confirmation {
+            if !has_echo {
+                log::debug!(
+                    "{}: {key}: the mapping of source {} has no status item that shows the \
+                     command; it is answered without waiting for an echo",
+                    self.ctx.instance(),
+                    self.devices[device].resolved.source
+                );
+            }
+            self.await_echo(device, echo, published, confirmation).await;
         }
     }
 
-    /// Publishes a `set` for the attribute `name` of a part.
-    fn set_item(&self, device: usize, part: PartIndex, name: &str, value: Value) {
+    /// Confirms a command of a device in confirm mode at once, fails it, or keeps it until
+    /// the device's echo or the deadline: at once when the mapping shows nothing of it
+    /// (`echo` is `None`) or the device meets it already; `Failure` when the `set` did not go
+    /// out.
+    async fn await_echo(
+        &mut self,
+        device: usize,
+        echo: Option<Echo>,
+        published: bool,
+        confirmation: Confirmation,
+    ) {
+        let Some(echo) = echo else {
+            let _ = confirmation.confirm().await;
+            return;
+        };
+        if !published || !self.connected {
+            log::info!(
+                "{}: {}: command not confirmed: {}; answered Failure",
+                self.ctx.instance(),
+                self.devices[device].resolved.key(),
+                if self.connected {
+                    "its `set` could not be published"
+                } else {
+                    "the broker is not connected"
+                }
+            );
+            let _ = confirmation.fail(Status::Failure).await;
+            return;
+        }
+        if echo.is_met() {
+            let _ = confirmation.confirm().await;
+            return;
+        }
+        let deadline = Instant::now() + confirmation.timeout();
+        self.confirming.push(Waiting {
+            device,
+            echo,
+            confirmation,
+            deadline,
+        });
+    }
+
+    /// Takes a report of a device for the commands that wait for its echo: a command whose
+    /// echo is complete is confirmed.
+    async fn take_echo(
+        &mut self,
+        device: usize,
+        part: PartIndex,
+        attribute: Attribute,
+        value: &Value,
+    ) {
+        let mut done = Vec::new();
+        let mut index = 0;
+        while index < self.confirming.len() {
+            let waiting = &mut self.confirming[index];
+            if waiting.device == device
+                && waiting.echo.report(part, attribute, value)
+                && waiting.echo.is_met()
+            {
+                done.push(self.confirming.swap_remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        for waiting in done {
+            let key = self.devices[waiting.device].resolved.key();
+            match waiting.confirmation.confirm().await {
+                Ok(Some(status)) if !status.is_success() => log::info!(
+                    "{}: {key}: command confirmed by the device, but the bridge could not set \
+                     its values; answered {status:?}",
+                    self.ctx.instance()
+                ),
+                Ok(_) => log::debug!("{}: {key}: command confirmed", self.ctx.instance()),
+                Err(_) => log::info!(
+                    "{}: {key}: the device confirmed a command after it was answered Failure",
+                    self.ctx.instance()
+                ),
+            }
+        }
+    }
+
+    /// Gives up the commands whose echo did not come within the bridge's response timeout;
+    /// the bridge answers them `Failure`.
+    fn give_up_echoes(&mut self) {
+        let now = Instant::now();
+        let mut index = 0;
+        while index < self.confirming.len() {
+            if self.confirming[index].deadline > now {
+                index += 1;
+                continue;
+            }
+            let waiting = self.confirming.swap_remove(index);
+            log::info!(
+                "{}: {}: no echo of the command within {:?}; answered Failure",
+                self.ctx.instance(),
+                self.devices[waiting.device].resolved.key(),
+                waiting.confirmation.timeout()
+            );
+            // Dropped unconfirmed: the bridge answers `Failure`, unless its own timeout did.
+            drop(waiting);
+        }
+    }
+
+    /// Publishes a `set` for the attribute `name` of a part; whether it went out.
+    fn set_item(&self, device: usize, part: PartIndex, name: &str, value: Value) -> bool {
         let state = &self.devices[device];
         let Some(item) = state.resolved.item(part, name) else {
             log::debug!(
@@ -1757,9 +1930,9 @@ impl Runner {
                 self.ctx.instance(),
                 state.resolved.key()
             );
-            return;
+            return false;
         };
-        self.publish_set(device, item, &value);
+        self.publish_set(device, item, &value)
     }
 
     /// Publishes a `set` for a written attribute, when the mapping has an item for it.
@@ -1771,7 +1944,9 @@ impl Runner {
             .iter()
             .find(|item| item.part == part && item.attribute.attribute == Some(attribute))
         {
-            Some(item) => self.publish_set(device, item, &value),
+            Some(item) => {
+                self.publish_set(device, item, &value);
+            }
             None => log::debug!(
                 "{}: {}: written attribute {attribute} is not mapped",
                 self.ctx.instance(),
@@ -1780,7 +1955,8 @@ impl Runner {
         }
     }
 
-    fn publish_set(&self, device: usize, item: &mapping::ResolvedItem, value: &Value) {
+    /// Publishes a `set` of an item; whether it went out.
+    fn publish_set(&self, device: usize, item: &mapping::ResolvedItem, value: &Value) -> bool {
         let key = self.devices[device].resolved.key();
         let Some(topic) = &item.set_topic else {
             log::debug!(
@@ -1788,7 +1964,7 @@ impl Runner {
                 self.ctx.instance(),
                 item.attribute.name
             );
-            return;
+            return false;
         };
         let Some(wire) = item.transform().outbound(item.attribute.value_type, value) else {
             log::warn!(
@@ -1796,14 +1972,14 @@ impl Runner {
                 self.ctx.instance(),
                 item.attribute.name
             );
-            return;
+            return false;
         };
         let text = if self.config.set_json {
             payload::encode_val(wire)
         } else {
             payload::encode_plain(&wire)
         };
-        self.publish(topic, text, false);
+        self.publish(topic, text, false)
     }
 
     /// Says goodbye (`connected` = `0`), disconnects and stops the network task.

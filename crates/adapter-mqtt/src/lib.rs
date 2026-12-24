@@ -50,6 +50,8 @@ pub mod availability;
 #[cfg(feature = "role-bridge")]
 pub mod commissioning;
 mod config;
+#[cfg(feature = "role-bridge")]
+pub mod echo;
 mod error;
 #[cfg(feature = "role-bridge")]
 pub mod events;
