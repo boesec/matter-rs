@@ -194,7 +194,7 @@ pub(crate) fn value_from_tlv(element: &TLVElement<'_>) -> Result<Value, TlvError
 }
 
 /// Encodes `value` into a fresh buffer; for tests and for the array read protocol.
-#[cfg(test)]
+#[cfg(any(test, feature = "controller"))]
 pub(crate) fn encode(value: &Value) -> Vec<u8> {
     use rs_matter::utils::storage::WriteBuf;
 

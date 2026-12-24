@@ -2410,6 +2410,7 @@ version = "0.0.0"
 dependencies = [
  "async-io",
  "cap",
+ "domain",
  "embassy-time",
  "embassy-time-queue-utils",
  "env_logger",

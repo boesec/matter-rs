@@ -119,3 +119,78 @@ def test_engine_dut_needs_the_binary() -> None:
         config.engine_dut(Path("state"))
     custom = HarnessConfig.from_env({"INTEROP_ENGINE_DUT_PORT": "6000", "INTEROP_ENGINE_DISCRIMINATOR": "0x123"})
     assert (custom.engine_port, custom.engine_discriminator) == (6000, 0x123)
+
+
+def test_engine_dut_starts_its_controller_on_request(tmp_path: Path) -> None:
+    binary = str(tmp_path / "onoff_node")
+    assert "--controller" not in HarnessConfig.from_env({"INTEROP_ENGINE_DUT": binary}).engine_dut(tmp_path).command
+    config = HarnessConfig.from_env({"INTEROP_ENGINE_DUT": binary, "INTEROP_ENGINE_CONTROLLER": "1"})
+    assert config.engine_dut(tmp_path).command[-1] == "--controller"
+
+
+def test_controller_probe_runs_natively_on_its_own_port_and_discriminator(tmp_path: Path) -> None:
+    config = HarnessConfig.from_env(
+        {"INTEROP_CONTROLLER_PROBE": str(tmp_path / "controller_probe"), "INTEROP_ENGINE_INTERFACE": "eth0"}
+    )
+    probe = config.controller_probe(tmp_path / "state")
+    assert probe.command == (
+        str((tmp_path / "controller_probe").resolve()),
+        "--state-dir",
+        str(tmp_path / "state"),
+        "--port",
+        "5560",
+        "--discriminator",
+        "3860",
+        "--passcode",
+        "20202021",
+        "--interface",
+        "eth0",
+    )
+    assert probe.stdin is True
+    assert re.search(probe.ready_pattern, "controller_probe: ready fabric=0A1B node=0xC1 port=5560").group("fabric")
+    with pytest.raises(ValueError, match="INTEROP_CONTROLLER_PROBE"):
+        HarnessConfig.from_env({}).controller_probe(tmp_path)
+
+
+def test_controlled_devices_are_told_apart_by_a_manual_pairing_code() -> None:
+    config = HarnessConfig.from_env({})
+    matterjs, all_clusters = config.controlled_matterjs(), config.controlled_all_clusters()
+    # A manual pairing code carries the upper four bits of the discriminator only.
+    short = [
+        value >> 8
+        for value in (
+            config.discriminator,
+            config.engine_discriminator,
+            config.controller_discriminator,
+            matterjs.discriminator,
+            all_clusters.discriminator,
+        )
+    ]
+    assert short.count(matterjs.discriminator >> 8) == 1
+    assert short.count(all_clusters.discriminator >> 8) == 1
+    ports = [config.dut_port, config.engine_port, config.controller_port]
+    ports += [int(next(a for a in matterjs.spec.command if a.startswith("--port=")).split("=")[1])]
+    ports += [int(all_clusters.spec.command[all_clusters.spec.command.index("--secured-device-port") + 1])]
+    assert len(set(ports)) == len(ports)
+
+
+def test_controlled_devices_keep_their_state_in_volumes_of_their_own() -> None:
+    config = HarnessConfig.from_env({})
+    matterjs, all_clusters = config.controlled_matterjs().spec, config.controlled_all_clusters().spec
+    assert matterjs.volumes == (config.volume_name("controlled-matterjs"),)
+    assert f"{matterjs.volumes[0]}:/state" in matterjs.command
+    assert matterjs.container_name != config.matterjs_dut().container_name
+    assert all_clusters.volumes == (config.volume_name("controlled-all-clusters"),)
+    assert all_clusters.command[-9:] == (
+        "/root/chip-all-clusters-app",
+        "--discriminator",
+        "2730",
+        "--passcode",
+        "20202021",
+        "--secured-device-port",
+        "5551",
+        "--KVS",
+        "/state/kvs",
+    )
+    assert config.chip_image in all_clusters.command
+    assert all_clusters.endpoint == 1

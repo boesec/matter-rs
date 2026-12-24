@@ -18,9 +18,8 @@ use matter_rs_engine::{
     CommissionableFilter, CommissioningStep, ConcreteAttributePath, ConcreteEventPath,
     ControllerCapabilities, ControllerEngine, ControllerEvent, ControllerIdentity,
     ControllerRunning, EndpointId, Engine, Error, EventId, EventOutcome, EventPath, EventPriority,
-    EventTimestamp, InvokeResult, MemoryStorage, NetworkConfig, NodeId, PairingTarget, PeerStatus,
-    Secret, Status, Storage, SubscribeRequest, SubscriptionId, SubscriptionLossCause, Value,
-    VendorId,
+    EventTimestamp, InvokeResult, MemoryStorage, NodeId, PairingTarget, PeerStatus, Secret, Status,
+    Storage, SubscribeRequest, SubscriptionId, SubscriptionLossCause, Value, VendorId,
 };
 
 const NODE: NodeId = NodeId::new(0x11);
@@ -46,14 +45,15 @@ fn identity() -> ControllerIdentity {
     }
 }
 
+/// Starts the fake's node with `storage`, after stopping the one that ran, and the
+/// controller on it.
 fn start_on(fake: &FakeControllerEngine, storage: Arc<dyn Storage>) -> Box<dyn ControllerRunning> {
-    block_on(fake.start_controller(
-        identity(),
-        NetworkConfig::default(),
-        AttestationTrust::default(),
-        storage,
-    ))
-    .expect("the controller starts")
+    if fake.node_is_running() {
+        fake.stop_node().expect("the node stops");
+    }
+    fake.start_node(storage).expect("the node starts");
+    block_on(fake.start_controller(identity(), AttestationTrust::default()))
+        .expect("the controller starts")
 }
 
 fn start(fake: &FakeControllerEngine) -> Box<dyn ControllerRunning> {
@@ -497,17 +497,45 @@ fn handle_of_an_earlier_start_is_not_running() {
     );
 }
 
+/// The fake's controller lives on the fake's stand-in for a node: no node, no controller; a
+/// node runs once; and a node that stops ends its controller with the stop event.
+#[test]
+fn controller_needs_the_node_and_stops_with_it() {
+    let fake = FakeControllerEngine::new();
+    assert!(!fake.node_is_running());
+    assert!(matches!(
+        block_on(fake.start_controller(identity(), AttestationTrust::default())),
+        Err(Error::NotRunning)
+    ));
+    assert_eq!(fake.stop_node(), Err(Error::NotRunning));
+
+    let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+    fake.start_node(Arc::clone(&storage)).unwrap();
+    assert_eq!(fake.start_node(storage), Err(Error::AlreadyRunning));
+    let controller =
+        block_on(fake.start_controller(identity(), AttestationTrust::default())).unwrap();
+    assert!(fake.is_running());
+
+    fake.stop_node().unwrap();
+    assert!(!fake.is_running());
+    assert_eq!(
+        block_on(controller.next_event()),
+        Ok(ControllerEvent::Stopped(
+            matter_rs_engine::StopReason::Requested
+        ))
+    );
+    assert_eq!(block_on(controller.next_event()), Err(Error::NotRunning));
+    assert_eq!(block_on(controller.fabric()), Err(Error::NotRunning));
+}
+
 #[test]
 fn corrupt_stored_fabric_is_an_error_not_a_new_fabric() {
     let fake = FakeControllerEngine::new();
     let storage = Arc::new(MemoryStorage::new());
     storage.store("engine/controller/fabric", b"junk").unwrap();
-    let started = block_on(fake.start_controller(
-        identity(),
-        NetworkConfig::default(),
-        AttestationTrust::default(),
-        Arc::clone(&storage) as Arc<dyn Storage>,
-    ));
+    fake.start_node(Arc::clone(&storage) as Arc<dyn Storage>)
+        .expect("the node starts");
+    let started = block_on(fake.start_controller(identity(), AttestationTrust::default()));
     assert!(matches!(started, Err(Error::Engine(_))));
     assert_eq!(
         storage.load("engine/controller/fabric").unwrap(),

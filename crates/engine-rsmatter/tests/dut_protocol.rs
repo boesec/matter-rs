@@ -40,6 +40,9 @@ fn example_binary() -> PathBuf {
     if !cfg!(debug_assertions) {
         build.arg("--release");
     }
+    if cfg!(feature = "controller") {
+        build.args(["--features", "controller"]);
+    }
     let status = build.status().expect("cargo runs");
     assert!(status.success(), "the example builds");
     assert!(path.is_file(), "example binary at {}", path.display());
@@ -301,4 +304,63 @@ fn dut_refuses_an_endpoint_beyond_its_capacity() {
     assert_eq!(dut.command("add 5 on-off-light"), "ok");
     assert_eq!(dut.command("set 5 0x0006 0x0000 true"), "ok");
     let _ = std::fs::remove_dir_all(&state_dir);
+}
+
+/// With `--controller` the node carries the fabric of its own controller, and is a bridge
+/// nobody has commissioned all the same: the ready line says so on the first start, when the
+/// fabric is created, and on the second, when it comes from the state directory.
+#[cfg(feature = "controller")]
+#[test]
+fn dut_with_its_controller_stays_an_uncommissioned_bridge() {
+    let state_dir = std::env::temp_dir().join(format!(
+        "matter-rs-dut-protocol-controller-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&state_dir);
+    for start in ["first", "second"] {
+        let mut dut = Dut::start_with(&state_dir, &["--controller"]);
+        let ready = dut.expect("ready line", READY_TIMEOUT, |l| {
+            l.starts_with("onoff_node: ready")
+        });
+        assert!(ready.contains("commissioned=false"), "{start}: {ready}");
+        assert!(ready.contains("window=Some(Basic)"), "{start}: {ready}");
+        assert_eq!(dut.command("add 2 on-off-light"), "ok", "{start} start");
+        assert_eq!(dut.command("quit"), "ok", "{start} start");
+        let status = dut.child.wait().expect("the process ends");
+        assert!(status.success(), "{start} start: exit status {status}");
+    }
+    // The fabric and its certificate authority are in the state directory, for the owner only.
+    let kept: Vec<_> = std::fs::read_dir(&state_dir)
+        .expect("the state directory")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().contains("controller"))
+        .collect();
+    assert!(kept.len() >= 4, "fabric, two keys and the IPK: {kept:?}");
+    #[cfg(unix)]
+    for entry in &kept {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = entry.metadata().expect("metadata").permissions().mode();
+        assert_eq!(mode & 0o077, 0, "{:?} is mode {mode:o}", entry.file_name());
+    }
+    let _ = std::fs::remove_dir_all(&state_dir);
+}
+
+/// A build without the controller refuses `--controller` instead of ignoring it.
+#[cfg(not(feature = "controller"))]
+#[test]
+fn dut_without_the_controller_refuses_the_option() {
+    let state_dir = std::env::temp_dir().join(format!(
+        "matter-rs-dut-protocol-no-controller-{}",
+        std::process::id()
+    ));
+    let mut dut = Dut::start_with(&state_dir, &["--controller"]);
+    let status = dut.child.wait().expect("the process ends");
+    assert_eq!(status.code(), Some(2), "exit status {status}");
+    let stderr = dut.stderr.lock().unwrap_or_else(PoisonError::into_inner);
+    assert!(
+        stderr
+            .iter()
+            .any(|line| line.contains("--controller needs a build with the feature")),
+        "{stderr:?}"
+    );
 }

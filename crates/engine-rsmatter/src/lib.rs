@@ -364,6 +364,65 @@
 //!   after its own commissioning is every other fabric, chip-tool's included. The harness runs
 //!   the framework scripts last on this node for that reason; nothing for the engine.
 //!
+//! # The controller
+//!
+//! With the feature `controller` the engine also offers the controller side of the facade
+//! (`Engine::controller`, `ControllerEngine::start_controller`). It is not a second node: the
+//! controller is **one more fabric on the node the engine runs**, with the node's UDP port,
+//! its mDNS responder and its session table. The node is then commissioned into other
+//! ecosystems as a bridge and commissions devices itself at the same time.
+//!
+//! - **The fabric.** At the first start the controller creates a certificate authority (a root
+//!   and an intermediate key, with rs-matter's `NocGenerator`), an identity protection key and
+//!   its own operational certificate, and installs the fabric in the node's fabric table. All
+//!   of it is kept in the product's storage under `engine/controller/`; a later start finds it
+//!   and is the same controller. The directory storage of the facade writes every file for
+//!   the owner only. The two keys of the certificate authority are what a backup must
+//!   contain: without them no further device can join the fabric.
+//! - **Hidden from the bridge.** Everything the facade says about the node as a bridge leaves
+//!   the controller's fabric out: the fabric list and count, `commissioned`, the fabric
+//!   events, and `remove_fabric` does not know its index. rs-matter opens a commissioning
+//!   window by itself only while its fabric table is empty, which it never is with the
+//!   controller in it, so the node opens the basic window itself at a start without another
+//!   fabric and when the last other fabric is removed. On the wire the fabric is an ordinary
+//!   one: an administrator that reads the Operational Credentials cluster without the fabric
+//!   filter sees it, and it takes one of the node's fabric slots
+//!   (`Capabilities::max_fabrics` is one less with the feature).
+//! - **Discovery.** The controller sends its DNS-SD queries through the node's responder and
+//!   reads what arrives on the responder's socket; it never lists the node it runs on as a
+//!   commissionable device.
+//! - **Commissioning** runs rs-matter's commissioner (`rs_matter::onboard`) over PASE and
+//!   finishes over CASE. A commissioning that is cancelled or fails before the device is
+//!   looked for under its new identity disarms the device's fail-safe, so the device is
+//!   commissionable again at once; a later failure leaves the fail-safe to expire (60
+//!   seconds). A cancel does not interrupt an exchange on the passcode session, because
+//!   rs-matter closes a session whose exchange is dropped unacknowledged and the fail-safe
+//!   can only be disarmed over that session: the cancel takes effect when the steps over the
+//!   passcode session have ended, after five seconds at the latest. **Attestation is not verified yet:** rs-matter's commissioner at the pinned
+//!   revision can only accept or skip the device's attestation, so the engine reports the
+//!   finding `unknown-root` for every device and goes on only when the policy of the
+//!   commissioning accepts that finding. The default policy accepts nothing and refuses every
+//!   device; the configured trust roots are not read.
+//! - **Interaction.** Read, write, invoke and subscribe open a CASE session to the device on
+//!   demand, at the address DNS-SD gives for its operational name, and reuse it. The reports
+//!   of the controller's subscriptions arrive through rs-matter's report handler of the
+//!   node's Interaction Model; `RsMatterEngine::with_controller_subscriptions` bounds how
+//!   many subscriptions the controller holds (`DEFAULT_CONTROLLER_SUBSCRIPTIONS`, 64).
+//! - **Tasks.** Every operation of the controller is a task on the engine's thread, next to
+//!   rs-matter's own jobs, so a commissioning, a subscription and a read run at the same time
+//!   and each can be cancelled alone.
+//! - **Factory reset** removes the controller's fabric and its certificate authority with
+//!   everything else and ends the controller; the devices it commissioned keep a fabric
+//!   nobody can use any more and must be reset themselves.
+//!
+//! **Memory**, measured on x86-64 Linux with the release builds of the examples (the example
+//! node with and without `--controller`, the controller probe with two example nodes
+//! commissioned, each read and toggled five times): starting the controller raises the heap
+//! peak of a node from 80 748 to 81 484 bytes and its resident set from 5 868 to 5 880 kB;
+//! the probe's resident set is 5 980 kB after its start and 6 168 kB with the two devices
+//! and their sessions. The controller's state lives on the engine thread like rs-matter's
+//! own; a subscription costs heap only while it exists.
+//!
 //! # Limits of this implementation
 //!
 //! - An enhanced commissioning window cannot be opened locally; rs-matter offers no API for a
@@ -425,7 +484,18 @@
 //! log statements are audited at every pinned revision (last at `a678509`): the only ones that
 //! print the pairing code or the QR text are `Matter::print_standard_qr_text`,
 //! `print_standard_qr_code` and `print_standard_nfc_ndef`, which this crate never calls; the
-//! commissioning data's `Debug` output is rs-matter's redacting `CryptoSensitive` wrapper. [`Running::pairing_info`] and
+//! commissioning data's `Debug` output is rs-matter's redacting `CryptoSensitive` wrapper.
+//!
+//! One exception, at the levels `debug` and `trace` only: rs-matter logs the fields of every
+//! command it sends or receives at `debug` and the unencrypted content of messages at `trace`.
+//! The `AddNOC` command carries a fabric's identity protection key, so that key appears in such
+//! a line when the node is commissioned into a fabric and when the controller commissions a
+//! device into its own. Nothing of it is logged at `info` and above, and the pairing code of a
+//! device, its passcode and the private keys of the controller's certificate authority appear
+//! at no level (a test over the captured log of a commissioning checks all of this). A product
+//! that must not have the key in its log keeps rs-matter's log targets at `info`.
+//!
+//! [`Running::pairing_info`] and
 //! [`pairing_info_for`] compute the codes with rs-matter's own payload and manual-code
 //! functions and return them as [`Secret`]s; the `pairing-info` command of the service binary
 //! is the one place that shows them.
@@ -473,6 +543,10 @@ mod changes;
 mod channel;
 #[cfg(test)]
 mod contract_on_rsmatter;
+#[cfg(feature = "controller")]
+mod controller;
+#[cfg(all(test, feature = "controller"))]
+mod controller_on_rsmatter;
 mod engine;
 mod error;
 mod events;
@@ -480,11 +554,16 @@ mod handler;
 mod network;
 mod node;
 mod pairing;
+mod receive;
 mod sorted;
 mod store;
 mod table;
+#[cfg(feature = "controller")]
+mod tasks;
 mod tlv;
 
+#[cfg(feature = "controller")]
+pub use controller::DEFAULT_CONTROLLER_SUBSCRIPTIONS;
 pub use engine::{DEFAULT_ENDPOINT_CAPACITY, DEFAULT_RESPONSE_TIMEOUT, RsMatterEngine};
 pub use error::{Error, RsMatterError};
 pub use pairing::pairing_info_for;

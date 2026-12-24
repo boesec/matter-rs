@@ -11,6 +11,7 @@
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
 
+use async_io::Async;
 use matter_rs_engine::{Error, NetworkConfig};
 use rs_matter::transport::network::mdns::{
     MDNS_IPV4_BROADCAST_ADDR, MDNS_IPV6_BROADCAST_ADDR, MDNS_PORT,
@@ -201,6 +202,14 @@ pub(crate) fn bind_mdns_socket(
         socket.set_multicast_if_v6(interface.index)?;
         socket.set_multicast_loop_v6(true)?;
     }
+    // Linux gives a socket the datagrams of every multicast group any socket of the host
+    // joined, on every interface, unless told otherwise: with this off, the IPv4 group is
+    // heard on the chosen interface only. (IPv6 has no such switch for a joined group; there
+    // the receiving side tells the interfaces apart by the sender's scope.)
+    #[cfg(target_os = "linux")]
+    if interface.ipv4.is_some() {
+        socket.set_multicast_all_v4(false)?;
+    }
     let socket: UdpSocket = socket.into();
 
     if let Some(ipv4) = interface.ipv4
@@ -232,6 +241,19 @@ pub(crate) fn bind_mdns_socket(
     Ok((socket, ipv6_joined))
 }
 
+/// Registers a bound socket with the reactor of the engine's thread.
+///
+/// The socket is switched to non-blocking mode here. rs-matter waits until a socket is
+/// readable before it receives, so a blocking socket seems to work, until a receive finds
+/// nothing after all: Windows reports a send to a closed port as a connection reset of the
+/// next receive, rs-matter's adapter ignores it and receives again, and that second receive
+/// would block the whole engine thread until the next datagram arrives. A node that talks to
+/// a peer that has gone off the network (a controller does, with every device that is
+/// switched off) would then answer nothing any more and could not even be stopped.
+pub(crate) fn register(socket: UdpSocket) -> io::Result<Async<UdpSocket>> {
+    Async::new(socket)
+}
+
 /// The mDNS host name of a node: 16 hexadecimal digits derived from its unique id, so that the
 /// name is stable across restarts and distinct for distinct nodes.
 pub(crate) fn hostname(unique_id: &str) -> String {
@@ -250,7 +272,7 @@ mod tests {
 
     use matter_rs_engine::{Error, NetworkConfig};
 
-    use super::{SystemInterface, bind_matter_socket, choose_interface, hostname};
+    use super::{SystemInterface, bind_matter_socket, choose_interface, hostname, register};
 
     fn lan() -> SystemInterface {
         SystemInterface {
@@ -408,5 +430,24 @@ mod tests {
         assert!(name.chars().all(|c| c.is_ascii_hexdigit()));
         assert_eq!(name, hostname("bridge-1"));
         assert_ne!(name, hostname("bridge-2"));
+    }
+
+    /// A receive on a registered socket that has nothing to receive returns at once: the
+    /// engine's thread is never parked inside a socket call.
+    #[test]
+    fn a_registered_socket_never_blocks() {
+        let config = NetworkConfig {
+            interface: None,
+            ipv4: true,
+            ipv6: false,
+            port: 0,
+        };
+        let socket = register(bind_matter_socket(&config).expect("a socket")).expect("registered");
+        let mut buffer = [0_u8; 16];
+        let error = socket
+            .get_ref()
+            .recv_from(&mut buffer)
+            .expect_err("nothing was sent");
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
     }
 }

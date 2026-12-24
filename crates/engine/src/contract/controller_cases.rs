@@ -16,8 +16,9 @@ use std::thread;
 
 use super::RecordingStorage;
 use super::controller::{
-    ControllerFixture, ControllerUnderTest, DeviceUnderControl, accepting_policy, commission, run,
-    run_passing_time, start_controller, stop_and_drain, wait_for_event,
+    ControllerFixture, ControllerUnderTest, DeviceUnderControl, StartedController,
+    accepting_policy, commission, drain_stopped, run, run_passing_time, start_controller,
+    stop_and_drain, wait_for_event,
 };
 use crate::controller::{
     AttestationPolicy, AttributeOutcome, AttributePath, AttributeReport, AttributeWrite,
@@ -66,7 +67,7 @@ fn on_off_path(device: &dyn DeviceUnderControl) -> ConcreteAttributePath {
 /// A started controller with one commissioned light.
 struct World {
     fixture: Box<dyn ControllerFixture>,
-    controller: Box<dyn ControllerRunning>,
+    controller: StartedController,
     light: Box<dyn DeviceUnderControl>,
 }
 
@@ -180,6 +181,50 @@ fn assert_refused<T: core::fmt::Debug>(
     }
 }
 
+/// Rule "the controller lives and ends with its node": without a node there is no controller,
+/// stopping the controller leaves the node to start it again, and stopping the node ends the
+/// controller with a stop event.
+pub fn controller_lives_and_ends_with_its_node(eut: &dyn ControllerUnderTest) {
+    let fixture = eut.fixture();
+    let start = || {
+        run(
+            eut,
+            fixture
+                .engine()
+                .start_controller(fixture.identity(), fixture.trust()),
+        )
+    };
+    assert_refused(&start().map(|_| ()), "a start without a node", |error| {
+        matches!(error, Error::NotRunning)
+    });
+
+    let node = fixture.start_node(fixture.storage());
+    let controller = start().expect("the controller starts on the node");
+    let fabric = run(eut, controller.fabric()).expect("the fabric is readable");
+    run(eut, controller.stop()).expect("the controller stops");
+    assert!(drain_stopped(eut, &*controller).is_empty());
+
+    // The node went on: the controller starts on it again and finds its fabric.
+    let controller = start().expect("the controller starts again on the same node");
+    assert_eq!(
+        run(eut, controller.fabric()).expect("the fabric is readable"),
+        fabric
+    );
+    node.stop();
+    assert!(
+        drain_stopped(eut, &*controller).is_empty(),
+        "a stopping node stops its controller"
+    );
+    assert_refused(
+        &run(eut, controller.fabric()),
+        "a request after the node stopped",
+        |error| matches!(error, Error::NotRunning),
+    );
+    assert_refused(&start().map(|_| ()), "a start on a stopped node", |error| {
+        matches!(error, Error::NotRunning)
+    });
+}
+
 /// Rule "one fabric per storage": the first start creates the fabric, a later start with the
 /// same storage finds it again, and another storage gets another fabric.
 pub fn controller_start_stop_restart_keeps_the_fabric(eut: &dyn ControllerUnderTest) {
@@ -195,12 +240,12 @@ pub fn controller_start_stop_restart_keeps_the_fabric(eut: &dyn ControllerUnderT
         !first.root_public_key.is_empty(),
         "the fabric has a root key"
     );
-    assert!(stop_and_drain(eut, &*controller).is_empty());
+    assert!(stop_and_drain(eut, &controller).is_empty());
 
     let controller = start_controller(eut, &*fixture, storage);
     let again = run(eut, controller.fabric()).expect("the fabric is readable");
     assert_eq!(again, first, "the same storage holds the same fabric");
-    stop_and_drain(eut, &*controller);
+    stop_and_drain(eut, &controller);
 
     let controller = start_controller(eut, &*fixture, fixture.storage());
     let other = run(eut, controller.fabric()).expect("the fabric is readable");
@@ -208,7 +253,7 @@ pub fn controller_start_stop_restart_keeps_the_fabric(eut: &dyn ControllerUnderT
         other.root_public_key, first.root_public_key,
         "an empty storage gets a fabric of its own"
     );
-    stop_and_drain(eut, &*controller);
+    stop_and_drain(eut, &controller);
 }
 
 /// Rule: an engine starts one controller at a time.
@@ -217,19 +262,16 @@ pub fn second_controller_start_is_already_running(eut: &dyn ControllerUnderTest)
     let controller = start_controller(eut, &*fixture, fixture.storage());
     let second = run(
         eut,
-        fixture.engine().start_controller(
-            fixture.identity(),
-            fixture.network(),
-            fixture.trust(),
-            fixture.storage(),
-        ),
+        fixture
+            .engine()
+            .start_controller(fixture.identity(), fixture.trust()),
     );
     assert!(
         matches!(second, Err(Error::AlreadyRunning)),
         "a second start is refused"
     );
     run(eut, controller.fabric()).expect("the first controller is unharmed");
-    stop_and_drain(eut, &*controller);
+    stop_and_drain(eut, &controller);
 }
 
 /// Rule "a stored fabric is never replaced silently": an identity that contradicts the stored
@@ -239,17 +281,13 @@ pub fn contradicting_identity_is_refused(eut: &dyn ControllerUnderTest) {
     let storage = fixture.storage();
     let controller = start_controller(eut, &*fixture, Arc::clone(&storage));
     let fabric = run(eut, controller.fabric()).expect("the fabric is readable");
-    stop_and_drain(eut, &*controller);
+    stop_and_drain(eut, &controller);
 
+    let node = fixture.start_node(Arc::clone(&storage));
     let start = |identity: ControllerIdentity| {
         run(
             eut,
-            fixture.engine().start_controller(
-                identity,
-                fixture.network(),
-                fixture.trust(),
-                Arc::clone(&storage),
-            ),
+            fixture.engine().start_controller(identity, fixture.trust()),
         )
         .map(|_| ())
     };
@@ -274,6 +312,7 @@ pub fn contradicting_identity_is_refused(eut: &dyn ControllerUnderTest) {
     assert_refused(&start(no_node), "node id 0", |error| {
         matches!(error, Error::InvalidIdentity { .. })
     });
+    node.stop();
 
     let controller = start_controller(eut, &*fixture, storage);
     assert_eq!(
@@ -281,7 +320,7 @@ pub fn contradicting_identity_is_refused(eut: &dyn ControllerUnderTest) {
         fabric,
         "the refused starts left the fabric alone"
     );
-    stop_and_drain(eut, &*controller);
+    stop_and_drain(eut, &controller);
 }
 
 /// Rule of the storage contract: the controller keeps its state under keys that start with
@@ -293,9 +332,9 @@ pub fn controller_keys_are_namespaced(eut: &dyn ControllerUnderTest) {
     let controller = start_controller(eut, &*fixture, Arc::clone(&storage));
     let light = fixture.light();
     commission(eut, &*fixture, &*controller, &*light, NODE);
-    stop_and_drain(eut, &*controller);
+    stop_and_drain(eut, &controller);
     let controller = start_controller(eut, &*fixture, storage);
-    stop_and_drain(eut, &*controller);
+    stop_and_drain(eut, &controller);
 
     assert!(
         !recording.touched().is_empty(),
@@ -318,7 +357,7 @@ pub fn controller_stop_ends_event_stream(eut: &dyn ControllerUnderTest) {
     let world = world(eut);
     let controller = &*world.controller;
     let path = on_off_path(&*world.light);
-    stop_and_drain(eut, controller);
+    stop_and_drain(eut, &world.controller);
 
     let not_running = |error: &Error| matches!(error, Error::NotRunning);
     assert_refused(&run(eut, controller.stop()), "stop", not_running);
@@ -456,7 +495,7 @@ pub fn discovery_finds_commissionable_devices(eut: &dyn ControllerUnderTest) {
         after.is_empty(),
         "a commissioned device is not commissionable: {after:?}"
     );
-    stop_and_drain(eut, &*controller);
+    stop_and_drain(eut, &controller);
 }
 
 /// Rule "commissioning is all or nothing", its progress: the steps are reported for the node,
@@ -467,7 +506,7 @@ pub fn commissioning_reports_steps_in_order(eut: &dyn ControllerUnderTest) {
     let (value, _) = read_on_off(eut, &*world.controller, NODE, &*world.light);
     assert_eq!(value, Value::Bool(false), "the commissioned light answers");
 
-    let events = stop_and_drain(eut, &*world.controller);
+    let events = stop_and_drain(eut, &world.controller);
     let steps: Vec<CommissioningStep> = events
         .iter()
         .filter_map(|event| match event {
@@ -556,7 +595,7 @@ pub fn attestation_findings_are_rejected_by_default_and_named(eut: &dyn Controll
     }
     let (value, _) = read_on_off(eut, &*controller, NODE, &*light);
     assert_eq!(value, Value::Bool(false));
-    stop_and_drain(eut, &*controller);
+    stop_and_drain(eut, &controller);
 }
 
 /// Rule "attestation is decided by the policy, and named", the accepting side: findings the
@@ -580,7 +619,7 @@ pub fn accepted_findings_are_reported(eut: &dyn ControllerUnderTest) {
     accepted.dedup();
     assert_eq!(accepted, expected, "the result carries the findings");
 
-    let events = stop_and_drain(eut, &*controller);
+    let events = stop_and_drain(eut, &controller);
     let reported: Vec<&ControllerEvent> = events
         .iter()
         .filter(|event| matches!(event, ControllerEvent::AttestationFindings { .. }))
@@ -626,7 +665,7 @@ pub fn invalid_pairing_code_is_refused_without_leaking_it(eut: &dyn ControllerUn
         }
     }
     assert!(
-        stop_and_drain(eut, &*controller).is_empty(),
+        stop_and_drain(eut, &controller).is_empty(),
         "a refused code starts no commissioning"
     );
 }
@@ -680,7 +719,7 @@ pub fn commissioning_failure_names_the_step_and_hides_the_code(eut: &dyn Control
         "a read from the node id of the failed commissioning",
         |error| matches!(error, Error::NodeUnreachable(node) if *node == OTHER_NODE),
     );
-    stop_and_drain(eut, &*world.controller);
+    stop_and_drain(eut, &world.controller);
 }
 
 /// Rule "commissioning is all or nothing", the cancelled side: a commissioning in progress
@@ -688,8 +727,8 @@ pub fn commissioning_failure_names_the_step_and_hides_the_code(eut: &dyn Control
 /// leaves the device commissionable at once.
 pub fn cancelled_commissioning_leaves_the_device_commissionable(eut: &dyn ControllerUnderTest) {
     let fixture = eut.fixture();
-    let controller = start_controller(eut, &*fixture, fixture.storage());
-    let controller = &*controller;
+    let started = start_controller(eut, &*fixture, fixture.storage());
+    let controller = &*started;
     let light = fixture.light();
     let slow = fixture.slow_light();
     let policy = accepting_policy(&*slow);
@@ -739,7 +778,7 @@ pub fn cancelled_commissioning_leaves_the_device_commissionable(eut: &dyn Contro
     commission(eut, &*fixture, controller, &*slow, NODE);
     let (value, _) = read_on_off(eut, controller, NODE, &*slow);
     assert_eq!(value, Value::Bool(false));
-    stop_and_drain(eut, controller);
+    stop_and_drain(eut, &started);
 }
 
 /// Rule "results are per path", reads: a concrete path yields a value with its data version or
@@ -793,7 +832,7 @@ pub fn read_reports_values_and_statuses_per_path(eut: &dyn ControllerUnderTest) 
     let (value, after) = read_on_off(eut, &*world.controller, NODE, &*world.light);
     assert_eq!(value, Value::Bool(false));
     assert_ne!(before, after, "a change moves the data version");
-    stop_and_drain(eut, &*world.controller);
+    stop_and_drain(eut, &world.controller);
 }
 
 /// Rule "results are per path", wildcards: a wildcard path yields the attributes that exist,
@@ -854,7 +893,7 @@ pub fn wildcard_read_reports_only_what_exists(eut: &dyn ControllerUnderTest) {
     )
     .expect("a wildcard that fits nothing succeeds");
     assert!(nothing.is_empty(), "nothing exists there: {nothing:?}");
-    stop_and_drain(eut, &*world.controller);
+    stop_and_drain(eut, &world.controller);
 }
 
 /// Rule "results are per path", writes: every write gets the status the device gave it, a
@@ -895,7 +934,7 @@ pub fn write_reports_a_status_per_path(eut: &dyn ControllerUnderTest) {
         run(eut, world.controller.read(NODE, vec![label.into()])).expect("the read succeeds");
     assert_eq!(report_for(&reports, label).value(), Some(&written));
     assert!(!world.light.on_off(), "the refused write changed nothing");
-    stop_and_drain(eut, &*world.controller);
+    stop_and_drain(eut, &world.controller);
 }
 
 /// Rule "results are per path", commands: a command reaches the device and its status comes
@@ -935,7 +974,7 @@ pub fn invoke_changes_the_device_and_reports_statuses(eut: &dyn ControllerUnderT
         }
     }
     assert!(world.light.on_off(), "the refused commands changed nothing");
-    stop_and_drain(eut, &*world.controller);
+    stop_and_drain(eut, &world.controller);
 }
 
 /// Rule: a timed interaction is carried out as one. A command works when it is sent timed, and
@@ -971,7 +1010,7 @@ pub fn timed_invoke_is_honoured(eut: &dyn ControllerUnderTest) {
         InvokeResult::Status(status) => assert_eq!(status, Status::NeedsTimedInteraction),
         InvokeResult::Response { .. } => panic!("an untimed OpenCommissioningWindow responded"),
     }
-    stop_and_drain(eut, &*world.controller);
+    stop_and_drain(eut, &world.controller);
 }
 
 /// Rule: a request that names nothing or contradicts itself is refused before anything is
@@ -1027,7 +1066,7 @@ pub fn malformed_requests_are_refused(eut: &dyn ControllerUnderTest) {
             invalid,
         );
     }
-    let events = stop_and_drain(eut, controller);
+    let events = stop_and_drain(eut, &world.controller);
     assert!(
         !events
             .iter()
@@ -1099,7 +1138,7 @@ pub fn subscription_primes_then_follows_changes(eut: &dyn ControllerUnderTest) {
     wait_for_event(eut, &*world.fixture, &*world.controller, |event| {
         reports_on_off(event, subscription, path, false)
     });
-    stop_and_drain(eut, &*world.controller);
+    stop_and_drain(eut, &world.controller);
 }
 
 /// Rule "a subscription is established once and lost once", ended by the product: after
@@ -1127,7 +1166,7 @@ pub fn unsubscribe_ends_reports_without_a_loss(eut: &dyn ControllerUnderTest) {
     assert_eq!(value, Value::Bool(true));
     world.fixture.pass_time(super::controller::TIME_STEP);
 
-    let events = stop_and_drain(eut, &*world.controller);
+    let events = stop_and_drain(eut, &world.controller);
     let late: Vec<&ControllerEvent> = events
         .iter()
         .filter(|event| concerns(event, subscription))
@@ -1181,7 +1220,7 @@ pub fn vanished_device_loses_the_subscription_once(eut: &dyn ControllerUnderTest
         Some(&Value::Bool(false))
     );
 
-    let events = stop_and_drain(eut, &*world.controller);
+    let events = stop_and_drain(eut, &world.controller);
     let late: Vec<&ControllerEvent> = events
         .iter()
         .filter(|event| concerns(event, subscription))
@@ -1214,7 +1253,7 @@ pub fn restarted_device_is_announced(eut: &dyn ControllerUnderTest) {
         report_for(&reports, path).value(),
         Some(&Value::Bool(false))
     );
-    stop_and_drain(eut, &*world.controller);
+    stop_and_drain(eut, &world.controller);
 }
 
 /// Rule "one node never blocks another": a device that is off the network, and a node id no
@@ -1272,7 +1311,7 @@ pub fn unreachable_node_does_not_block_others(eut: &dyn ControllerUnderTest) {
     assert!(on.is_success());
     assert!(other.on_off());
     assert!(!world.light.on_off(), "the unreachable device got nothing");
-    stop_and_drain(eut, &*world.controller);
+    stop_and_drain(eut, &world.controller);
 }
 
 /// Rule: `decommission` removes the controller's fabric from the device, which does not answer
@@ -1310,7 +1349,7 @@ pub fn decommission_removes_the_controller_from_the_device(eut: &dyn ControllerU
         "a read from a decommissioned device",
         |error| matches!(error, Error::NodeUnreachable(node) if *node == NODE),
     );
-    stop_and_drain(eut, &*world.controller);
+    stop_and_drain(eut, &world.controller);
 }
 
 /// Rule: `forget` drops what the engine holds for a node without a loss event and without
@@ -1334,7 +1373,7 @@ pub fn forget_drops_subscriptions_silently(eut: &dyn ControllerUnderTest) {
     let (value, _) = read_on_off(eut, &*world.controller, NODE, &*world.light);
     assert_eq!(value, Value::Bool(false), "the device was not told");
 
-    let events = stop_and_drain(eut, &*world.controller);
+    let events = stop_and_drain(eut, &world.controller);
     assert!(
         !events
             .iter()
@@ -1388,5 +1427,5 @@ pub fn controller_capacity_matches_capabilities(eut: &dyn ControllerUnderTest) {
             |error| matches!(error, Error::CapacityExceeded { .. }),
         );
     }
-    stop_and_drain(eut, &*world.controller);
+    stop_and_drain(eut, &world.controller);
 }

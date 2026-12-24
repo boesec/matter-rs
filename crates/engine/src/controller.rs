@@ -1,12 +1,16 @@
 //! The controller contract: how the product commissions devices and talks to them.
 //!
-//! An engine that can act as a Matter controller implements [`ControllerEngine`] next to (or
-//! instead of) [`Engine`](crate::Engine). [`ControllerEngine::start_controller`] starts a
-//! controller node with its own fabric and hands back a [`ControllerRunning`] handle. Through the
-//! handle the product discovers and commissions devices, reads and writes their attributes,
-//! invokes their commands, subscribes to their reports and pulls the [`ControllerEvent`]s the
-//! engine produces. An engine that is no controller says so: its
-//! [`Engine::controller`](crate::Engine::controller) is `None`.
+//! An engine that can act as a Matter controller implements [`ControllerEngine`] next to
+//! [`Engine`](crate::Engine). The controller is no node of its own: it lives on the node the
+//! engine runs ([`Engine::start`](crate::Engine::start)), as one more fabric of that node, the
+//! fabric the controller administers. The node keeps everything it does for the product (its
+//! endpoints, its commissioning window, the fabrics other controllers put it on) and uses the
+//! same network port and the same storage for the controller.
+//! [`ControllerEngine::start_controller`] starts the controller on the running node and hands
+//! back a [`ControllerRunning`] handle. Through the handle the product discovers and
+//! commissions devices, reads and writes their attributes, invokes their commands, subscribes
+//! to their reports and pulls the [`ControllerEvent`]s the engine produces. An engine that is no
+//! controller says so: its [`Engine::controller`](crate::Engine::controller) is `None`.
 //!
 //! The whole contract is behind the feature `controller` of this crate, which is off by
 //! default and which the controller role turns on: a product that is built without the role
@@ -20,12 +24,24 @@
 //! Every implementation, the fake controller included, keeps these rules; the engine-agnostic
 //! controller suite checks them:
 //!
-//! - **One fabric per storage.** The first start with an empty [`Storage`] creates the
-//!   controller's fabric from the [`ControllerIdentity`]; every later start with the same
-//!   storage finds the same fabric again ([`ControllerRunning::fabric`] reports the same root
-//!   key). A stored fabric is never replaced silently: an identity that contradicts it is
+//! - **The controller lives and ends with its node.** Without a running node
+//!   [`ControllerEngine::start_controller`] fails with [`Error::NotRunning`]. When the node
+//!   stops, the controller stops with it: its last event is [`ControllerEvent::Stopped`] with
+//!   the reason the node stopped for. Stopping the controller leaves the node running.
+//! - **One fabric per storage.** The storage is the node's
+//!   ([`Storage`](crate::Storage), given to [`Engine::start`](crate::Engine::start)). The
+//!   first start on a node with an empty storage creates the controller's fabric from the
+//!   [`ControllerIdentity`]; every later start on a node with the same storage finds the same
+//!   fabric again ([`ControllerRunning::fabric`] reports the same root key). A stored fabric
+//!   is never replaced silently: an identity that contradicts it is
 //!   [`Error::InvalidIdentity`]. The engine keeps its state under keys that start with
 //!   `engine/`.
+//! - **The controller's fabric is not the node's commissioning.** The node does not count the
+//!   controller's fabric among the fabrics it reports to the product
+//!   ([`Running::fabrics`](crate::Running::fabrics),
+//!   [`Event::FabricAdded`](crate::Event::FabricAdded)): a node whose only fabric is the
+//!   controller's is not commissioned
+//!   ([`CommissioningState`](crate::CommissioningState)).
 //! - **Node ids are the product's.** The product chooses the node id a device gets when it is
 //!   commissioned and names the device by it afterwards. The engine does not allocate ids and
 //!   keeps no list of nodes; a node it cannot reach is [`Error::NodeUnreachable`].
@@ -64,7 +80,6 @@
 use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::net::SocketAddr;
@@ -76,34 +91,32 @@ use crate::id::{
     AttributeId, ClusterId, CommandId, DeviceTypeId, EndpointId, EventId, NodeId, ProductId,
     SubscriptionId, VendorId,
 };
-use crate::identity::NetworkConfig;
 use crate::secret::Secret;
 use crate::status::Status;
-use crate::storage::Storage;
 use crate::value::Value;
 
-/// A Matter engine that can start a controller node.
+/// A Matter engine that can start a controller on the node it runs.
 ///
 /// A product reaches it through [`Engine::controller`](crate::Engine::controller) of the engine
-/// its build selected. The controller is a node of its own, with its own fabric, storage and
-/// state; an engine that also runs a device node ([`Engine::start`](crate::Engine::start)) keeps
-/// the two apart. An engine starts one controller at a time.
+/// its build selected, after it started the node with [`Engine::start`](crate::Engine::start).
+/// The controller is a further fabric of that node, not a node of its own: it uses the node's
+/// network port and keeps its fabric and keys in the node's storage. An engine starts one
+/// controller at a time.
 pub trait ControllerEngine: Send + Sync {
-    /// Starts the controller with the given identity and network settings, trusting `trust`
-    /// when it attests devices, and persisting its fabric and keys in `storage`.
+    /// Starts the controller on the running node with the given identity, trusting `trust`
+    /// when it attests devices. Its fabric and keys are kept in the node's storage.
     ///
     /// # Errors
     ///
-    /// [`Error::AlreadyRunning`] while a controller runs, [`Error::InvalidIdentity`] for an
-    /// identity the engine cannot use or that contradicts the fabric already stored,
-    /// [`Error::Storage`] when the persisted state cannot be read or written,
-    /// [`Error::Engine`] for an implementation-specific failure.
+    /// [`Error::NotRunning`] when the engine runs no node, [`Error::AlreadyRunning`] while a
+    /// controller runs, [`Error::InvalidIdentity`] for an identity the engine cannot use or
+    /// that contradicts the fabric already stored, [`Error::CapacityExceeded`] when the node
+    /// has no room for one more fabric, [`Error::Storage`] when the persisted state cannot be
+    /// read or written, [`Error::Engine`] for an implementation-specific failure.
     fn start_controller(
         &self,
         identity: ControllerIdentity,
-        network: NetworkConfig,
         trust: AttestationTrust,
-        storage: Arc<dyn Storage>,
     ) -> BoxFuture<'_, Result<Box<dyn ControllerRunning>, Error>>;
 
     /// The limits of this engine as a controller.
@@ -272,7 +285,7 @@ pub trait ControllerRunning: Send + Sync {
 
     /// Stops the controller: subscriptions end without an event, commissionings in progress
     /// are cancelled, and [`ControllerEvent::Stopped`] with [`StopReason::Requested`] is the
-    /// last event. The fabric stays in the storage.
+    /// last event. The fabric stays in the storage, and the node keeps running.
     ///
     /// # Errors
     ///

@@ -12,7 +12,7 @@
 //! ```text
 //! onoff_node [--state-dir DIR] [--interface NAME] [--port N] [--discriminator N]
 //!            [--passcode N] [--ipv4-only] [--print-pairing] [--no-initial-device]
-//!            [--endpoint-capacity N] [--heap-stats]
+//!            [--endpoint-capacity N] [--heap-stats] [--controller]
 //! ```
 //!
 //! Unless `--no-initial-device` is given, the node starts with one on/off light at endpoint 2,
@@ -30,6 +30,11 @@
 //! footprint measurement uses it as the heap peak of a node with bridged devices. The counting
 //! allocator behind it is the example's global allocator (see [`ALLOCATOR`]); library crates
 //! choose no allocator.
+//!
+//! `--controller` starts the engine's controller on the node before the ready line, so that the
+//! node carries the controller's own fabric while it is tested as a bridge; the example does
+//! nothing else with it. It needs a build with the feature `controller` and is refused
+//! otherwise.
 //!
 //! # Line protocol on standard input
 //!
@@ -166,6 +171,7 @@ struct Options {
     initial_device: bool,
     endpoint_capacity: Option<usize>,
     heap_stats: bool,
+    controller: bool,
 }
 
 fn parse_options() -> Result<Options, String> {
@@ -180,6 +186,7 @@ fn parse_options() -> Result<Options, String> {
         initial_device: true,
         endpoint_capacity: None,
         heap_stats: false,
+        controller: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -213,6 +220,14 @@ fn parse_options() -> Result<Options, String> {
                 );
             }
             "--heap-stats" => options.heap_stats = true,
+            "--controller" => {
+                if !cfg!(feature = "controller") {
+                    return Err(String::from(
+                        "--controller needs a build with the feature `controller`",
+                    ));
+                }
+                options.controller = true;
+            }
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -1007,6 +1022,33 @@ fn event_line(event: &Event, status: Option<Status>) -> String {
     }
 }
 
+/// Starts the engine's controller on the node, on a fabric of its own.
+#[cfg(feature = "controller")]
+fn start_controller(
+    engine: &RsMatterEngine,
+) -> Result<Box<dyn matter_rs_engine::ControllerRunning>, String> {
+    use matter_rs_engine::{AttestationTrust, ControllerIdentity, NodeId};
+
+    let controller = engine.controller().ok_or("the engine has no controller")?;
+    block_on(controller.start_controller(
+        ControllerIdentity {
+            fabric_id: 0xC0,
+            node_id: NodeId::new(0xC1),
+            vendor_id: VendorId::new(0xFFF1),
+            fabric_label: String::from("onoff-node"),
+        },
+        AttestationTrust::default(),
+    ))
+    .map_err(|e| format!("controller: {e}"))
+}
+
+#[cfg(not(feature = "controller"))]
+fn start_controller(_engine: &RsMatterEngine) -> Result<(), String> {
+    Err(String::from(
+        "--controller needs a build with the feature `controller`",
+    ))
+}
+
 fn main() {
     env_logger::init_from_env(
         env_logger::Env::default().filter_or(env_logger::DEFAULT_FILTER_ENV, "info"),
@@ -1069,6 +1111,12 @@ fn run(options: Options) -> Result<(), String> {
         Arc::clone(&storage),
     ))
     .map_err(|e| format!("start: {e}"))?;
+    // Kept until the node has stopped: the controller ends with its handle.
+    let _controller = if options.controller {
+        Some(start_controller(&engine)?)
+    } else {
+        None
+    };
     let product = Arc::new(Product {
         node: Arc::from(node),
         model: Mutex::new(Model::default()),

@@ -7,7 +7,9 @@
 //! Every test starts its own node on an ephemeral Matter port; the mDNS responders share port
 //! 5353. The interface comes from the engine's heuristic, or from `MATTER_RS_TEST_INTERFACE`.
 
+use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -111,6 +113,11 @@ impl Engine for SharedEngine {
     fn capabilities(&self) -> Capabilities {
         Engine::capabilities(&*self.0)
     }
+
+    #[cfg(feature = "controller")]
+    fn controller(&self) -> Option<&dyn matter_rs_engine::ControllerEngine> {
+        self.0.controller()
+    }
 }
 
 impl EngineUnderTest for RsMatterUnderTest {
@@ -140,6 +147,85 @@ impl EngineUnderTest for RsMatterUnderTest {
 }
 
 matter_rs_engine::contract_tests!(RsMatterUnderTest::default());
+
+/// The same suite once more on a node whose controller is started: the node's contract holds
+/// whether or not the controller's fabric is in its fabric table.
+#[cfg(feature = "controller")]
+mod with_controller {
+    use std::sync::Arc;
+
+    use matter_rs_engine::contract::EngineUnderTest;
+    use matter_rs_engine::{
+        Attestation, AttestationTrust, AttributeId, BoxFuture, Capabilities, ClusterId,
+        ControllerIdentity, EndpointId, Engine, Error, NetworkConfig, NodeId, NodeIdentity,
+        NodeRole, Running, Storage, Value, VendorId,
+    };
+
+    use super::RsMatterUnderTest;
+
+    /// An engine that starts its controller with every node it starts.
+    struct WithController(Box<dyn Engine>);
+
+    impl Engine for WithController {
+        fn start(
+            &self,
+            identity: NodeIdentity,
+            network: NetworkConfig,
+            attestation: Attestation,
+            role: NodeRole,
+            storage: Arc<dyn Storage>,
+        ) -> BoxFuture<'_, Result<Box<dyn Running>, Error>> {
+            Box::pin(async move {
+                let node = self
+                    .0
+                    .start(identity, network, attestation, role, storage)
+                    .await?;
+                let controller = self.0.controller().expect("the engine has a controller");
+                // The handle is not kept: the controller runs until its node stops.
+                controller
+                    .start_controller(
+                        ControllerIdentity {
+                            fabric_id: 0xC0,
+                            node_id: NodeId::new(0xC1),
+                            vendor_id: VendorId::new(0xFFF1),
+                            fabric_label: String::from("controller"),
+                        },
+                        AttestationTrust::default(),
+                    )
+                    .await?;
+                Ok(node)
+            })
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            self.0.capabilities()
+        }
+    }
+
+    #[derive(Default)]
+    struct UnderTest(RsMatterUnderTest);
+
+    impl EngineUnderTest for UnderTest {
+        fn engine(&self) -> Box<dyn Engine> {
+            Box::new(WithController(self.0.engine()))
+        }
+
+        fn network(&self) -> NetworkConfig {
+            self.0.network()
+        }
+
+        fn read_attribute(
+            &self,
+            endpoint: EndpointId,
+            cluster: ClusterId,
+            attribute: AttributeId,
+        ) -> Option<Value> {
+            self.0.read_attribute(endpoint, cluster, attribute)
+        }
+    }
+
+    matter_rs_engine::contract_tests!(UnderTest::default());
+}
 
 fn start_with(
     engine: &RsMatterEngine,
@@ -222,7 +308,8 @@ fn configured_capacity_is_reported() {
     let engine = engine().with_endpoint_capacity(2);
     let expected = Capabilities {
         max_endpoints: Some(2),
-        max_fabrics: Some(5),
+        // One place of rs-matter's fabric table is the controller's when it is built in.
+        max_fabrics: Some(if cfg!(feature = "controller") { 4 } else { 5 }),
         max_subscriptions: Some(15),
         enhanced_window: false,
     };
@@ -337,7 +424,7 @@ fn several_hundred_endpoints_fit_a_capacity_sized_for_them() {
 
 /// Installs a fabric into `storage` the way a commissioner would leave it: a root CA, a node
 /// operational certificate signed by it and the fabric record under rs-matter's keys.
-fn install_fabric(storage: &Arc<dyn Storage>, fabric_id: u64, node_id: u64) -> u8 {
+pub(crate) fn install_fabric(storage: &Arc<dyn Storage>, fabric_id: u64, node_id: u64) -> u8 {
     const IPK: [u8; 16] = [0x5a; 16];
 
     let crypto = test_only_crypto();
@@ -721,7 +808,51 @@ fn state_files_are_restricted() {
 }
 
 /// A logger that keeps every line, so that tests can look for secrets in them.
-struct Capture(Mutex<Vec<String>>);
+///
+/// Lines are kept only while a test records, so that the other tests of the process do not
+/// pile up theirs.
+pub(crate) struct Capture(Mutex<Vec<String>>, Mutex<VecDeque<String>>, AtomicUsize);
+
+/// Keeps the capture recording until it is dropped.
+pub(crate) struct Recording(&'static Capture);
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        self.0.2.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// How many of the latest lines are kept for a failure message: those at `info` and above,
+/// and at `debug` those of the controller and of DNS-SD.
+const RECENT_LINES: usize = 2000;
+
+impl Capture {
+    /// Starts keeping every line, of every thread of the process.
+    pub(crate) fn record(&'static self) -> Recording {
+        self.2.fetch_add(1, Ordering::SeqCst);
+        Recording(self)
+    }
+
+    /// Every line logged while a test recorded.
+    pub(crate) fn lines(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The latest lines (see [`RECENT_LINES`]), each with the time since the first line and
+    /// the thread that logged it: what a case that is given up shows of the engine.
+    #[cfg_attr(not(feature = "controller"), allow(dead_code))]
+    pub(crate) fn recent(&self) -> String {
+        let recent = self.1.lock().unwrap_or_else(PoisonError::into_inner);
+        recent.iter().fold(String::new(), |mut text, line| {
+            text.push_str(line);
+            text.push('\n');
+            text
+        })
+    }
+}
 
 impl log::Log for Capture {
     fn enabled(&self, _: &log::Metadata<'_>) -> bool {
@@ -729,19 +860,44 @@ impl log::Log for Capture {
     }
 
     fn log(&self, record: &log::Record<'_>) {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(format!("{} {}", record.level(), record.args()));
+        if self.2.load(Ordering::SeqCst) > 0 {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(format!("{} {}", record.level(), record.args()));
+        }
+        let target = record.target();
+        let detail = target.contains("::controller") || target.contains("mdns");
+        if record.level() <= log::Level::Info || (detail && record.level() <= log::Level::Debug) {
+            static START: OnceLock<std::time::Instant> = OnceLock::new();
+            let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
+            let thread = std::thread::current();
+            let mut recent = self.1.lock().unwrap_or_else(PoisonError::into_inner);
+            if recent.len() == RECENT_LINES {
+                recent.pop_front();
+            }
+            recent.push_back(format!(
+                "{:>8.3} [{}] {} {}: {}",
+                elapsed.as_secs_f64(),
+                thread.name().unwrap_or("?"),
+                record.level(),
+                record.target(),
+                record.args()
+            ));
+        }
     }
 
     fn flush(&self) {}
 }
 
-fn capture() -> &'static Capture {
+pub(crate) fn capture() -> &'static Capture {
     static CAPTURE: OnceLock<&'static Capture> = OnceLock::new();
     CAPTURE.get_or_init(|| {
-        let capture: &'static Capture = Box::leak(Box::new(Capture(Mutex::new(Vec::new()))));
+        let capture: &'static Capture = Box::leak(Box::new(Capture(
+            Mutex::new(Vec::new()),
+            Mutex::new(VecDeque::new()),
+            AtomicUsize::new(0),
+        )));
         log::set_logger(capture).expect("the first logger of the process");
         log::set_max_level(log::LevelFilter::Trace);
         capture
@@ -751,6 +907,7 @@ fn capture() -> &'static Capture {
 #[test]
 fn logs_contain_no_secret() {
     let capture = capture();
+    let _recording = capture.record();
     let engine = engine();
     let node = start(&engine, Arc::new(MemoryStorage::new()));
     let info = block_on(node.pairing_info()).unwrap();
@@ -763,13 +920,13 @@ fn logs_contain_no_secret() {
     stop(&*node);
     assert_eq!(next_event(&*node), Event::Stopped(StopReason::Requested));
 
-    let lines = capture.0.lock().unwrap_or_else(PoisonError::into_inner);
+    let lines = capture.lines();
     assert!(
         lines.iter().any(|line| line.contains("node started")),
         "the engine logged nothing; the capture is not installed"
     );
     let qr = info.qr_text.expose().as_str();
-    for line in lines.iter() {
+    for line in &lines {
         assert!(
             !line.contains(&PASSCODE.to_string()),
             "passcode in log: {line}"

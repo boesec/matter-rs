@@ -10,6 +10,13 @@
 //! its sessions, make a commissioning step fail or take time, give it attestation findings,
 //! let it report on a schedule.
 //!
+//! # The node
+//!
+//! A controller lives on the node its engine runs. The fake runs no node, so
+//! [`FakeControllerEngine::start_node`] stands in for
+//! [`Engine::start`](crate::Engine::start): it brings the storage the node would have, and
+//! [`FakeControllerEngine::stop_node`] ends a controller that runs as a stopping node does.
+//!
 //! # Time
 //!
 //! The fake has a clock of its own that starts at zero and moves only when the test calls
@@ -52,7 +59,7 @@ use crate::id::{
     AttributeId, ClusterId, CommandId, EndpointId, EventId, NodeId, ProductId, ROOT_ENDPOINT,
     SubscriptionId, VendorId,
 };
-use crate::identity::{MATTER_PORT, MAX_DISCRIMINATOR, NetworkConfig};
+use crate::identity::{MATTER_PORT, MAX_DISCRIMINATOR};
 use crate::secret::Secret;
 use crate::status::Status;
 use crate::storage::Storage;
@@ -383,6 +390,16 @@ impl Shared {
     }
 }
 
+/// The storage of the fake's node; shown without its content.
+#[derive(Clone)]
+struct NodeStorage(Arc<dyn Storage>);
+
+impl core::fmt::Debug for NodeStorage {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("NodeStorage")
+    }
+}
+
 #[derive(Debug)]
 struct State {
     capabilities: ControllerCapabilities,
@@ -393,6 +410,8 @@ struct State {
     /// Counts the starts; a handle of an earlier start is not running.
     generation: u64,
     running: bool,
+    /// The storage of the node the controller lives on, while that node "runs".
+    node: Option<NodeStorage>,
     fabric: Option<ControllerFabricInfo>,
     events: VecDeque<ControllerEvent>,
     jobs: BTreeMap<NodeId, Job>,
@@ -504,6 +523,7 @@ impl FakeControllerEngine {
                     wakers: Vec::new(),
                     generation: 0,
                     running: false,
+                    node: None,
                     fabric: None,
                     events: VecDeque::new(),
                     jobs: BTreeMap::new(),
@@ -513,6 +533,47 @@ impl FakeControllerEngine {
                 }),
             }),
         }
+    }
+
+    /// Starts the node the controller lives on, with `storage` as its storage: what
+    /// [`Engine::start`](crate::Engine::start) is for an engine with a Matter stack.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::AlreadyRunning`] while the node runs.
+    pub fn start_node(&self, storage: Arc<dyn Storage>) -> Result<(), Error> {
+        self.shared.change(|state| {
+            if state.node.is_some() {
+                return Err(Error::AlreadyRunning);
+            }
+            state.node = Some(NodeStorage(storage));
+            Ok(())
+        })
+    }
+
+    /// Stops the node. A controller that runs on it stops with it, as
+    /// [`ControllerRunning::stop`] stops it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotRunning`] when no node runs.
+    pub fn stop_node(&self) -> Result<(), Error> {
+        self.shared.change(|state| {
+            if state.node.take().is_none() {
+                return Err(Error::NotRunning);
+            }
+            if state.running {
+                let generation = state.generation;
+                state.stop(generation)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Whether the node runs.
+    #[must_use]
+    pub fn node_is_running(&self) -> bool {
+        self.shared.lock().node.is_some()
     }
 
     /// Adds a device to the network: on the network, with its commissioning window open and
@@ -1133,12 +1194,10 @@ impl State {
         }
     }
 
-    fn start(
-        &mut self,
-        identity: &ControllerIdentity,
-        network: &NetworkConfig,
-        storage: &dyn Storage,
-    ) -> Result<u64, Error> {
+    fn start(&mut self, identity: &ControllerIdentity) -> Result<u64, Error> {
+        let Some(NodeStorage(storage)) = self.node.clone() else {
+            return Err(Error::NotRunning);
+        };
         if self.running {
             return Err(Error::AlreadyRunning);
         }
@@ -1150,11 +1209,6 @@ impl State {
         if identity.fabric_id == 0 {
             return Err(Error::InvalidIdentity {
                 reason: String::from("the fabric id 0 is reserved"),
-            });
-        }
-        if !network.ipv4 && !network.ipv6 {
-            return Err(Error::InvalidIdentity {
-                reason: String::from("neither IPv4 nor IPv6 is enabled"),
             });
         }
         let fabric = match storage.load(FABRIC_KEY)? {
@@ -1786,14 +1840,10 @@ impl ControllerEngine for FakeControllerEngine {
     fn start_controller(
         &self,
         identity: ControllerIdentity,
-        network: NetworkConfig,
         _trust: AttestationTrust,
-        storage: Arc<dyn Storage>,
     ) -> BoxFuture<'_, Result<Box<dyn ControllerRunning>, Error>> {
         Box::pin(async move {
-            let generation = self
-                .shared
-                .change(|state| state.start(&identity, &network, &*storage))?;
+            let generation = self.shared.change(|state| state.start(&identity))?;
             let running: Box<dyn ControllerRunning> = Box::new(FakeControllerRunning {
                 shared: Arc::clone(&self.shared),
                 generation,

@@ -1,0 +1,922 @@
+//! The controller contract on rs-matter, in process: the engine-agnostic controller suite of
+//! the facade run against a real controller, plus what only this engine can show.
+//!
+//! The devices are real Matter nodes too: every light is a node of this engine on a thread of
+//! its own, with one on/off light endpoint behind its aggregator and a small product loop that
+//! answers the commands. Controller and lights meet over the loopback of the test interface:
+//! they find each other over DNS-SD on the shared mDNS port and talk over their own ephemeral
+//! Matter ports. Nothing is simulated.
+
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::task::{Context, Poll, Waker};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use matter_rs_engine::contract::block_on_within;
+use matter_rs_engine::contract::controller::{
+    ControllerFixture, ControllerUnderTest, DeviceUnderControl, NodeUnderController,
+};
+use matter_rs_engine::testing::block_on;
+use matter_rs_engine::{
+    Attestation, AttestationFindingKind, AttestationPolicy, AttributeId, ClusterDescription,
+    ClusterId, CommandId, CommandPath, CommissionableFilter, CommissioningState, CommissioningStep,
+    ConcreteAttributePath, ControllerEngine, ControllerEvent, ControllerRunning, DeviceType,
+    DeviceTypeId, EndpointDescription, EndpointId, Engine, Error, Event, FabricIndex,
+    MemoryStorage, NetworkConfig, NodeId, NodeIdentity, NodeRole, PairingTarget, ProductId,
+    Response, Running, Secret, Status, StopReason, Storage, Value, VendorId, Window,
+};
+
+use crate::contract_on_rsmatter::{capture, install_fabric};
+
+use crate::engine::RsMatterEngine;
+use crate::pairing::pairing_info_for;
+
+pub(crate) const AGGREGATOR: EndpointId = EndpointId::new(1);
+pub(crate) const LIGHT: EndpointId = EndpointId::new(2);
+pub(crate) const ON_OFF: ClusterId = ClusterId::new(0x0006);
+pub(crate) const ON_OFF_ATTRIBUTE: AttributeId = AttributeId::new(0x0000);
+const OFF: CommandId = CommandId::new(0x00);
+const ON: CommandId = CommandId::new(0x01);
+const TOGGLE: CommandId = CommandId::new(0x02);
+
+/// The passcode of every test node; the test vector of the Matter specification.
+const PASSCODE: u32 = 20_202_021;
+
+/// How long starting or stopping a node may take.
+const NODE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How many subscriptions the controller under test holds: few, so that the capacity case
+/// stays within what one light grants one subscriber.
+const SUBSCRIPTIONS: usize = 3;
+
+/// A discriminator no other node of this test run has. The tests of this crate run several
+/// commissionable nodes at once on one network; a device is found by its discriminator.
+pub(crate) fn unique_discriminator() -> u16 {
+    static NEXT: OnceLock<AtomicU16> = OnceLock::new();
+    let next = NEXT.get_or_init(|| {
+        // Processes that run at the same time start at different places.
+        AtomicU16::new(u16::try_from(std::process::id() % 0x0E00).unwrap_or(0))
+    });
+    loop {
+        let candidate = next.fetch_add(1, Ordering::Relaxed) % 0x0E00;
+        // 3840 (0xF00) and above are left to the nodes with the well-known discriminator,
+        // 0xE00 and above to the one light that is found by a manual pairing code.
+        if candidate != 0 {
+            return candidate;
+        }
+    }
+}
+
+pub(crate) fn identity(name: &str) -> NodeIdentity {
+    identity_with(name, unique_discriminator())
+}
+
+fn identity_with(name: &str, discriminator: u16) -> NodeIdentity {
+    NodeIdentity {
+        vendor_id: VendorId::new(0xFFF1),
+        product_id: ProductId::new(0x8001),
+        vendor_name: "matter-rs".into(),
+        product_name: name.into(),
+        node_label: name.into(),
+        serial_number: None,
+        software_version: 1,
+        software_version_string: "0.0.0".into(),
+        unique_id: format!("{name}-{}-{discriminator}", std::process::id()),
+        passcode: Secret::new(PASSCODE),
+        discriminator,
+    }
+}
+
+/// An ephemeral Matter port on the interface the environment names, or the engine's choice.
+pub(crate) fn network() -> NetworkConfig {
+    NetworkConfig {
+        interface: std::env::var("MATTER_RS_TEST_INTERFACE")
+            .ok()
+            .filter(|name| !name.is_empty()),
+        port: 0,
+        ..NetworkConfig::default()
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn light_endpoint(on: bool) -> EndpointDescription {
+    EndpointDescription {
+        id: LIGHT,
+        device_types: vec![DeviceType {
+            id: DeviceTypeId::new(0x0100),
+            revision: 3,
+        }],
+        clusters: vec![ClusterDescription {
+            id: ON_OFF,
+            revision: 6,
+            feature_map: 0,
+            attributes: vec![ON_OFF_ATTRIBUTE],
+            accepted_commands: vec![OFF, ON, TOGGLE],
+            generated_commands: vec![],
+            events: vec![],
+            manage_writes: vec![],
+        }],
+        parent: Some(AGGREGATOR),
+        initial_values: vec![(ON_OFF, ON_OFF_ATTRIBUTE, Value::Bool(on))],
+        tags: vec![],
+    }
+}
+
+/// What a light is made of, shared with its product loop.
+struct LightState {
+    engine: RsMatterEngine,
+    identity: NodeIdentity,
+    storage: Arc<dyn Storage>,
+    on: AtomicBool,
+    node: Mutex<Option<Arc<dyn Running>>>,
+}
+
+impl LightState {
+    /// The product loop of the light: answers commands and refuses writes until the node
+    /// stops.
+    fn serve(&self, node: &dyn Running) {
+        loop {
+            match block_on(node.next_event()) {
+                Ok(Event::CommandInvoked {
+                    correlation,
+                    endpoint,
+                    cluster,
+                    command,
+                    ..
+                }) => {
+                    let target = (endpoint == LIGHT && cluster == ON_OFF)
+                        .then(|| match command {
+                            OFF => Some(false),
+                            ON => Some(true),
+                            TOGGLE => Some(!self.on.load(Ordering::SeqCst)),
+                            _ => None,
+                        })
+                        .flatten();
+                    let response = match target {
+                        Some(on) => {
+                            self.on.store(on, Ordering::SeqCst);
+                            let _ = block_on(node.set_attribute(
+                                LIGHT,
+                                ON_OFF,
+                                ON_OFF_ATTRIBUTE,
+                                Value::Bool(on),
+                            ));
+                            Response::success()
+                        }
+                        None => Response::status(Status::UnsupportedCommand),
+                    };
+                    let _ = block_on(node.respond(correlation, response));
+                }
+                Ok(Event::WriteRequested { correlation, .. }) => {
+                    let _ = block_on(
+                        node.respond(correlation, Response::status(Status::UnsupportedWrite)),
+                    );
+                }
+                Ok(Event::Stopped(_)) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    }
+}
+
+/// A light: a node of this engine with one on/off light endpoint.
+pub(crate) struct Light {
+    state: Arc<LightState>,
+    product: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Light {
+    /// A light that is on the network, commissionable and on no fabric.
+    pub(crate) fn new() -> Self {
+        Self::with(identity("light"))
+    }
+
+    /// A light whose manual pairing code names no other node of this test run: a manual
+    /// code carries only the upper four bits of the discriminator, and this light has those
+    /// to itself. Only one such light exists at a time.
+    fn found_by_manual_code() -> Self {
+        let low = u16::try_from(std::process::id() % 0x100).unwrap_or(0);
+        Self::with(identity_with("light", 0x0E00 + low))
+    }
+
+    fn with(identity: NodeIdentity) -> Self {
+        let light = Self {
+            state: Arc::new(LightState {
+                engine: RsMatterEngine::new(),
+                identity,
+                storage: Arc::new(MemoryStorage::new()),
+                on: AtomicBool::new(false),
+                node: Mutex::new(None),
+            }),
+            product: Mutex::new(None),
+        };
+        light.start();
+        light
+    }
+
+    fn start(&self) {
+        let state = &self.state;
+        let node = block_on_within(
+            state.engine.start(
+                state.identity.clone(),
+                network(),
+                Attestation::Test,
+                NodeRole::Bridge {
+                    aggregator: AGGREGATOR,
+                },
+                Arc::clone(&state.storage),
+            ),
+            NODE_TIMEOUT,
+        )
+        .expect("the light starts");
+        let node: Arc<dyn Running> = Arc::from(node);
+        block_on(node.add_endpoint(light_endpoint(state.on.load(Ordering::SeqCst))))
+            .expect("the light endpoint is added");
+        *lock(&state.node) = Some(Arc::clone(&node));
+        let state = Arc::clone(state);
+        let product = thread::Builder::new()
+            .name(String::from("light"))
+            .spawn(move || state.serve(&*node))
+            .expect("the light's product thread starts");
+        *lock(&self.product) = Some(product);
+    }
+
+    fn stop(&self) {
+        if let Some(node) = lock(&self.state.node).take() {
+            let _ = block_on_within(node.stop(), NODE_TIMEOUT);
+        }
+        if let Some(product) = lock(&self.product).take() {
+            let _ = product.join();
+        }
+    }
+
+    /// The light's commissioning state: whether it is on a fabric, and whether its window is
+    /// open.
+    pub(crate) fn commissioning_state(&self) -> matter_rs_engine::CommissioningState {
+        let node = lock(&self.state.node).clone().expect("the light runs");
+        block_on_within(node.commissioning_state(), NODE_TIMEOUT).expect("the light answers")
+    }
+
+    /// The text of the light's QR code.
+    pub(crate) fn qr_text(&self) -> Secret<String> {
+        pairing_info_for(&self.state.identity)
+            .expect("the light has a pairing code")
+            .qr_text
+    }
+}
+
+impl Drop for Light {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl DeviceUnderControl for Light {
+    fn pairing_target(&self) -> PairingTarget {
+        PairingTarget::Code(self.qr_text())
+    }
+
+    fn discriminator(&self) -> u16 {
+        self.state.identity.discriminator
+    }
+
+    fn attestation_findings(&self) -> Vec<AttestationFindingKind> {
+        // What the engine finds on every device: it cannot verify an attestation yet.
+        vec![AttestationFindingKind::UnknownRoot]
+    }
+
+    fn endpoint(&self) -> EndpointId {
+        LIGHT
+    }
+
+    fn on_off(&self) -> bool {
+        self.state.on.load(Ordering::SeqCst)
+    }
+
+    fn set_on_off(&self, on: bool) {
+        self.state.on.store(on, Ordering::SeqCst);
+        if let Some(node) = lock(&self.state.node).clone() {
+            block_on(node.set_attribute(LIGHT, ON_OFF, ON_OFF_ATTRIBUTE, Value::Bool(on)))
+                .expect("the light takes the value");
+        }
+    }
+
+    fn disconnect(&self) {
+        self.stop();
+    }
+
+    fn reconnect(&self) {
+        self.start();
+    }
+
+    fn restart(&self) {
+        self.stop();
+        self.start();
+    }
+}
+
+/// The node the controller lives on.
+pub(crate) struct ControllerNode(pub(crate) Box<dyn Running>);
+
+impl NodeUnderController for ControllerNode {
+    fn stop(&self) {
+        // Stopping a node that stopped already is no failure of the fixture.
+        let _ = block_on_within(self.0.stop(), NODE_TIMEOUT);
+    }
+}
+
+/// One engine with the means to start its node, and lights on its network.
+pub(crate) struct Fixture {
+    pub(crate) engine: RsMatterEngine,
+    identity: NodeIdentity,
+}
+
+impl Fixture {
+    pub(crate) fn new() -> Self {
+        Self {
+            engine: RsMatterEngine::new().with_controller_subscriptions(SUBSCRIPTIONS),
+            identity: identity("controller"),
+        }
+    }
+
+    /// Starts the engine's node as a bridge without endpoints.
+    pub(crate) fn start(&self, storage: Arc<dyn Storage>) -> Box<dyn Running> {
+        block_on_within(
+            self.engine.start(
+                self.identity.clone(),
+                network(),
+                Attestation::Test,
+                NodeRole::Bridge {
+                    aggregator: AGGREGATOR,
+                },
+                storage,
+            ),
+            NODE_TIMEOUT,
+        )
+        .expect("the controller's node starts")
+    }
+}
+
+impl ControllerFixture for Fixture {
+    fn engine(&self) -> &dyn ControllerEngine {
+        self.engine
+            .controller()
+            .expect("the engine has a controller")
+    }
+
+    fn start_node(&self, storage: Arc<dyn Storage>) -> Box<dyn NodeUnderController> {
+        Box::new(ControllerNode(self.start(storage)))
+    }
+
+    fn light(&self) -> Box<dyn DeviceUnderControl> {
+        Box::new(Light::new())
+    }
+}
+
+/// The rs-matter engine as the controller suite sees it.
+struct RsMatterController;
+
+impl ControllerUnderTest for RsMatterController {
+    fn fixture(&self) -> Box<dyn ControllerFixture> {
+        // Kept for the failure message of a case that does not end.
+        capture();
+        Box::new(Fixture::new())
+    }
+
+    fn timeout(&self) -> Duration {
+        Duration::from_secs(120)
+    }
+
+    fn case_limit(&self) -> Duration {
+        Duration::from_secs(300)
+    }
+
+    fn diagnostics(&self) -> String {
+        format!(
+            "the latest log lines of the process:\n{}",
+            capture().recent()
+        )
+    }
+}
+
+matter_rs_engine::controller_contract_tests!(RsMatterController);
+
+/// A started node with its controller.
+fn started(
+    fixture: &Fixture,
+    storage: Arc<dyn Storage>,
+) -> (Box<dyn Running>, Box<dyn ControllerRunning>) {
+    let node = fixture.start(storage);
+    let controller = block_on_within(
+        ControllerFixture::engine(fixture).start_controller(fixture.identity(), fixture.trust()),
+        NODE_TIMEOUT,
+    )
+    .expect("the controller starts");
+    (node, controller)
+}
+
+fn stop(node: &dyn Running) {
+    block_on_within(node.stop(), NODE_TIMEOUT).expect("the node stops");
+}
+
+/// Whether the node has an event for the product right now.
+fn has_event(node: &dyn Running) -> bool {
+    let mut event = node.next_event();
+    let mut context = Context::from_waker(Waker::noop());
+    event.as_mut().poll(&mut context).is_ready()
+}
+
+const UNCOMMISSIONED: CommissioningState = CommissioningState {
+    commissioned: false,
+    window: Some(Window::Basic),
+};
+
+/// A fresh controller creates its fabric once: the same fabric is there after a restart of
+/// the node and for another engine on the same state directory, the root key is written once,
+/// and everything the controller keeps is readable by the owner only.
+#[cfg(unix)]
+#[test]
+fn the_fabric_is_created_once_and_its_keys_are_private() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use matter_rs_engine::DirectoryStorage;
+
+    let directory = std::env::temp_dir().join(format!(
+        "matter-rs-engine-rsmatter-{}-controller-state",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&directory);
+    let storage: Arc<dyn Storage> = Arc::new(DirectoryStorage::open(&directory).unwrap());
+    let controller_files = || -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                name.starts_with("engine%2Fcontroller%2F").then(|| {
+                    let mode = entry.metadata().unwrap().permissions().mode();
+                    assert_eq!(mode & 0o777, 0o600, "{name}: mode {mode:o}");
+                    (name, std::fs::read(entry.path()).unwrap())
+                })
+            })
+            .collect();
+        files.sort();
+        files
+    };
+
+    let fixture = Fixture::new();
+    let (node, controller) = started(&fixture, Arc::clone(&storage));
+    let created = block_on(controller.fabric()).unwrap();
+    assert_eq!(created.fabric_id, fixture.identity().fabric_id);
+    assert_eq!(created.node_id, fixture.identity().node_id);
+    stop(&*node);
+    let files = controller_files();
+    let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "engine%2Fcontroller%2Fca%2Fintermediate-key",
+            "engine%2Fcontroller%2Fca%2Fipk",
+            "engine%2Fcontroller%2Fca%2Froot-key",
+            "engine%2Fcontroller%2Ffabric",
+        ]
+    );
+    let mode = std::fs::metadata(&directory).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700, "directory mode {mode:o}");
+
+    // The same engine once more, and another engine as after a restart of the process.
+    let (node, controller) = started(&fixture, Arc::clone(&storage));
+    assert_eq!(block_on(controller.fabric()).unwrap(), created);
+    stop(&*node);
+    let other = Fixture::new();
+    let (node, controller) = started(&other, Arc::clone(&storage));
+    assert_eq!(block_on(controller.fabric()).unwrap(), created);
+    stop(&*node);
+    assert_eq!(
+        controller_files(),
+        files,
+        "nothing was created a second time"
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// What the product sees of the node's commissioning is what others did to the node: the
+/// controller's fabric is no fabric of that view, started or not, before and after a restart.
+#[test]
+fn the_node_view_ignores_the_controller_fabric() {
+    let fixture = Fixture::new();
+    let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+    let node = fixture.start(Arc::clone(&storage));
+    assert_eq!(
+        block_on(node.commissioning_state()).unwrap(),
+        UNCOMMISSIONED
+    );
+    assert_eq!(node.capabilities().max_fabrics, Some(4));
+
+    let controller = block_on(
+        ControllerFixture::engine(&fixture).start_controller(fixture.identity(), fixture.trust()),
+    )
+    .expect("the controller starts");
+    // The request after the start is answered after the start was reported, if it was.
+    assert_eq!(
+        block_on(node.commissioning_state()).unwrap(),
+        UNCOMMISSIONED
+    );
+    assert_eq!(block_on(node.fabrics()).unwrap(), Vec::new());
+    assert!(!has_event(&*node), "the node reported the controller");
+    for index in 1..=u8::MAX {
+        let index = FabricIndex::new(index);
+        assert_eq!(
+            block_on(node.remove_fabric(index)),
+            Err(Error::UnknownFabric(index))
+        );
+    }
+    block_on(controller.fabric()).expect("the controller's fabric is still there");
+    stop(&*node);
+
+    // The node knows its controller's fabric from its storage, before any controller starts:
+    // it is uncommissioned and opens its window.
+    let node = fixture.start(Arc::clone(&storage));
+    assert_eq!(
+        block_on(node.commissioning_state()).unwrap(),
+        UNCOMMISSIONED
+    );
+    assert_eq!(block_on(node.fabrics()).unwrap(), Vec::new());
+    assert!(!has_event(&*node));
+    stop(&*node);
+}
+
+/// A node somebody else commissioned shows that fabric alone, and when the product removes
+/// it the node is uncommissioned and opens its window again, although the controller's fabric
+/// is still in the fabric table.
+#[test]
+fn the_last_other_fabric_reopens_the_window() {
+    let fixture = Fixture::new();
+    let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+    let index = FabricIndex::new(install_fabric(&storage, 0x1234, 0x5678));
+    let (node, controller) = started(&fixture, Arc::clone(&storage));
+    let commissioned = CommissioningState {
+        commissioned: true,
+        window: None,
+    };
+    assert_eq!(block_on(node.commissioning_state()).unwrap(), commissioned);
+    let fabrics = block_on(node.fabrics()).unwrap();
+    assert_eq!(fabrics.len(), 1);
+    assert_eq!(fabrics[0].index, index);
+    assert!(!has_event(&*node));
+
+    block_on(node.remove_fabric(index)).unwrap();
+    assert_eq!(
+        block_on_within(node.next_event(), NODE_TIMEOUT),
+        Ok(Event::FabricRemoved(index))
+    );
+    assert_eq!(
+        block_on_within(node.next_event(), NODE_TIMEOUT),
+        Ok(Event::CommissioningChanged(UNCOMMISSIONED))
+    );
+    assert_eq!(block_on(node.fabrics()).unwrap(), Vec::new());
+    block_on(controller.fabric()).expect("the controller's fabric is still there");
+    stop(&*node);
+}
+
+/// A factory reset removes everything the engine keeps, the controller included: the running
+/// controller ends with a stop event, its fabric and its certificate authority are gone from
+/// the storage, and a controller started afterwards is a new fabric.
+#[test]
+fn a_factory_reset_ends_the_controller_and_removes_its_fabric() {
+    let fixture = Fixture::new();
+    let memory = Arc::new(MemoryStorage::new());
+    let storage: Arc<dyn Storage> = memory.clone();
+    let (node, controller) = started(&fixture, Arc::clone(&storage));
+    let fabric = block_on(controller.fabric()).unwrap();
+    assert!(
+        memory
+            .keys()
+            .iter()
+            .any(|key| key.starts_with("engine/controller/")),
+        "the controller keeps its fabric in the storage"
+    );
+
+    block_on_within(node.factory_reset(), NODE_TIMEOUT).unwrap();
+    assert_eq!(
+        block_on_within(controller.next_event(), NODE_TIMEOUT),
+        Ok(ControllerEvent::Stopped(StopReason::Requested))
+    );
+    assert_eq!(block_on(controller.fabric()), Err(Error::NotRunning));
+    assert_eq!(memory.keys(), Vec::<String>::new());
+    assert_eq!(block_on(node.fabrics()).unwrap(), Vec::new());
+    assert!(!block_on(node.commissioning_state()).unwrap().commissioned);
+
+    let controller = block_on_within(
+        ControllerFixture::engine(&fixture).start_controller(fixture.identity(), fixture.trust()),
+        NODE_TIMEOUT,
+    )
+    .expect("a controller starts after the reset");
+    let fresh = block_on(controller.fabric()).unwrap();
+    assert_eq!(fresh.fabric_id, fabric.fabric_id);
+    assert_ne!(
+        fresh.root_public_key, fabric.root_public_key,
+        "the certificate authority is a new one"
+    );
+    stop(&*node);
+}
+
+/// A node with an open commissioning window hears its own announcement. The controller on it
+/// does not take the node for a device: it is in no discovery, while a light is.
+#[test]
+fn the_controller_does_not_discover_its_own_node() {
+    let fixture = Fixture::new();
+    let (node, controller) = started(&fixture, Arc::new(MemoryStorage::new()));
+    assert_eq!(
+        block_on(node.commissioning_state()).unwrap(),
+        UNCOMMISSIONED
+    );
+    let light = Light::new();
+    let found = block_on_within(
+        controller.discover(CommissionableFilter::default(), Duration::from_secs(3)),
+        COMMISSION_TIMEOUT,
+    )
+    .unwrap();
+    let discriminators: Vec<u16> = found.iter().map(|device| device.discriminator).collect();
+    assert!(
+        discriminators.contains(&light.discriminator()),
+        "the light is found: {discriminators:?}"
+    );
+    assert!(
+        !discriminators.contains(&fixture.identity.discriminator),
+        "the node found itself: {discriminators:?}"
+    );
+    stop(&*node);
+}
+
+fn accepting() -> AttestationPolicy {
+    AttestationPolicy::accepting([AttestationFindingKind::UnknownRoot])
+}
+
+/// How long a commissioning or a request to a device may take.
+const COMMISSION_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The default policy refuses every device, because the engine verifies no attestation: the
+/// refusal names `unknown-root`, the finding is reported before, and the device is
+/// commissionable again at once, without waiting for a fail-safe to expire.
+#[test]
+fn the_strict_policy_refuses_and_leaves_the_device_commissionable() {
+    const NODE: NodeId = NodeId::new(0x22);
+    let fixture = Fixture::new();
+    let (node, controller) = started(&fixture, Arc::new(MemoryStorage::new()));
+    let light = Light::new();
+
+    let refused = block_on_within(
+        controller.commission(light.pairing_target(), NODE, AttestationPolicy::strict()),
+        COMMISSION_TIMEOUT,
+    );
+    assert_eq!(
+        refused,
+        Err(Error::AttestationRejected {
+            node: NODE,
+            findings: vec![AttestationFindingKind::UnknownRoot],
+        })
+    );
+    // Every event of the refused commissioning is queued when its answer is there.
+    let mut events = Vec::new();
+    while let Some(event) = pending_event(&*controller) {
+        events.push(event);
+    }
+    assert!(
+        events.iter().any(|event| matches!(event,
+            ControllerEvent::AttestationFindings { node, findings }
+                if *node == NODE
+                    && findings.len() == 1
+                    && findings[0].kind == AttestationFindingKind::UnknownRoot)),
+        "the finding is reported: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(event,
+            ControllerEvent::CommissioningStep { step, .. }
+                if *step > CommissioningStep::VerifyingAttestation)),
+        "nothing was installed on the device: {events:?}"
+    );
+    assert_eq!(light.commissioning_state(), UNCOMMISSIONED);
+
+    // No fail-safe is left to expire: the very next attempt gets through.
+    let commissioned = block_on_within(
+        controller.commission(light.pairing_target(), NODE, accepting()),
+        COMMISSION_TIMEOUT,
+    )
+    .expect("the light is commissionable at once");
+    assert_eq!(commissioned.node, NODE);
+    assert_eq!(commissioned.vendor_id, Some(VendorId::new(0xFFF1)));
+    assert_eq!(commissioned.product_id, Some(ProductId::new(0x8001)));
+    assert_eq!(
+        commissioned
+            .findings
+            .iter()
+            .map(|finding| finding.kind)
+            .collect::<Vec<_>>(),
+        [AttestationFindingKind::UnknownRoot]
+    );
+    assert!(light.commissioning_state().commissioned);
+    stop(&*node);
+}
+
+/// The event the controller has for the product right now, if it has one.
+fn pending_event(controller: &dyn ControllerRunning) -> Option<ControllerEvent> {
+    let mut event = controller.next_event();
+    let mut context = Context::from_waker(Waker::noop());
+    match event.as_mut().poll(&mut context) {
+        Poll::Ready(Ok(event)) => Some(event),
+        _ => None,
+    }
+}
+
+/// Every rendering of `bytes` a log line could carry them in.
+fn renderings(bytes: &[u8]) -> Vec<String> {
+    let hex = |separator: &str, prefix: &str, upper: bool| {
+        bytes
+            .iter()
+            .map(|byte| {
+                if upper {
+                    format!("{prefix}{byte:02X}")
+                } else {
+                    format!("{prefix}{byte:02x}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(separator)
+    };
+    let decimal = bytes
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    vec![
+        hex("", "", false),
+        hex("", "", true),
+        hex(" ", "", false),
+        hex(" ", "", true),
+        hex(":", "", false),
+        hex(", ", "", false),
+        hex(", ", "0x", false),
+        hex(", ", "0x", true),
+        decimal,
+    ]
+}
+
+/// No log line of the controller's paths carries a pairing code, a passcode or a private
+/// key: a commissioning by QR text, one that fails on a wrong passcode, a pairing code that is
+/// none, a commissioning by manual code, reads, a command and a restart, with every log level
+/// captured. The errors of the failed attempts carry none either.
+///
+/// One key is excepted, at the levels `debug` and `trace` only, because rs-matter writes it
+/// there and this engine cannot keep it from doing so: the fabric's identity protection key.
+/// It travels to the device in the `AddNOC` command, and rs-matter logs the fields of every
+/// command it sends and receives at `debug` and every packet before encryption at `trace`.
+/// At `info` and above the key is in no line. The private keys of the certificate authority
+/// never leave the engine and are in no line of any level.
+#[test]
+fn controller_logs_contain_no_secret() {
+    const NODE: NodeId = NodeId::new(0x23);
+    const OTHER: NodeId = NodeId::new(0x24);
+    /// A passcode that is not the lights'.
+    const WRONG_PASSCODE: u32 = 31_415_926;
+    let capture = capture();
+    let _recording = capture.record();
+    let fixture = Fixture::new();
+    let storage = Arc::new(MemoryStorage::new());
+    let shared: Arc<dyn Storage> = storage.clone();
+    let (node, controller) = started(&fixture, Arc::clone(&shared));
+    let light = Light::new();
+    let qr = light.qr_text();
+    let manual = pairing_info_for(&light.state.identity).unwrap().manual_code;
+
+    block_on_within(
+        controller.commission(light.pairing_target(), NODE, accepting()),
+        COMMISSION_TIMEOUT,
+    )
+    .expect("the light is commissioned");
+    let path = ConcreteAttributePath::new(LIGHT, ON_OFF, ON_OFF_ATTRIBUTE);
+    block_on_within(controller.read(NODE, vec![path.into()]), COMMISSION_TIMEOUT).unwrap();
+    block_on_within(
+        controller.invoke(
+            NODE,
+            CommandPath::new(LIGHT, ON_OFF, TOGGLE),
+            Value::Null,
+            None,
+        ),
+        COMMISSION_TIMEOUT,
+    )
+    .unwrap();
+
+    // A second light at a known address with a passcode that is not its own, and a code
+    // that is no pairing code at all.
+    let other = Light::found_by_manual_code();
+    let other_manual = pairing_info_for(&other.state.identity).unwrap().manual_code;
+    let wrong = block_on_within(
+        controller.commission(
+            PairingTarget::Address {
+                address: std::net::SocketAddr::from((
+                    std::net::Ipv6Addr::LOCALHOST,
+                    other.state.engine.local_port().expect("the light runs"),
+                )),
+                passcode: Secret::new(WRONG_PASSCODE),
+            },
+            OTHER,
+            accepting(),
+        ),
+        COMMISSION_TIMEOUT,
+    );
+    let wrong = wrong.expect_err("a wrong passcode commissions nothing");
+    let garbage = "MT:NOT-A-PAIRING-CODE-31415926";
+    let invalid = block_on_within(
+        controller.commission(
+            PairingTarget::Code(Secret::new(String::from(garbage))),
+            OTHER,
+            accepting(),
+        ),
+        COMMISSION_TIMEOUT,
+    )
+    .expect_err("no pairing code");
+    block_on_within(
+        controller.commission(
+            PairingTarget::Code(other_manual.clone()),
+            OTHER,
+            accepting(),
+        ),
+        COMMISSION_TIMEOUT,
+    )
+    .expect("the other light is commissioned by its manual code");
+
+    stop(&*node);
+    let (node, controller) = started(&fixture, Arc::clone(&shared));
+    block_on_within(controller.read(NODE, vec![path.into()]), COMMISSION_TIMEOUT)
+        .expect("the light answers the restarted controller");
+    stop(&*node);
+
+    let key = |name: &str| {
+        shared
+            .load(name)
+            .unwrap()
+            .unwrap_or_else(|| panic!("{name} is stored"))
+    };
+    let private_keys = [
+        key(crate::controller::fabric::ROOT_KEY),
+        key(crate::controller::fabric::INTERMEDIATE_KEY),
+    ];
+    let ipk = key(crate::controller::fabric::IPK_KEY);
+    let codes = [
+        PASSCODE.to_string(),
+        WRONG_PASSCODE.to_string(),
+        qr.expose().clone(),
+        manual.expose().clone(),
+        other_manual.expose().clone(),
+        String::from(garbage),
+        String::from("MT:"),
+    ];
+    for text in [
+        format!("{wrong} {wrong:?}"),
+        format!("{invalid} {invalid:?}"),
+    ] {
+        for code in &codes {
+            assert!(!text.contains(code.as_str()), "secret in an error: {text}");
+        }
+    }
+
+    let lines = capture.lines();
+    assert!(
+        lines.iter().any(|line| line.contains("controller started")),
+        "the controller logged nothing; the capture is not installed"
+    );
+    assert!(
+        lines.iter().any(|line| line.contains("commissioned")),
+        "the commissioning logged nothing"
+    );
+    for line in &lines {
+        for code in &codes {
+            assert!(
+                !line.contains(code.as_str()),
+                "pairing secret in log: {line}"
+            );
+        }
+        for private_key in &private_keys {
+            for rendering in renderings(private_key) {
+                assert!(!line.contains(&rendering), "private key in log: {line}");
+            }
+        }
+        let message_dump = (line.starts_with("TRACE") || line.starts_with("DEBUG"))
+            && ["AddNOC", "Invoke request", "packet", "payload"]
+                .iter()
+                .any(|marker| line.contains(marker));
+        if !message_dump {
+            for rendering in renderings(&ipk) {
+                assert!(
+                    !line.contains(&rendering),
+                    "identity protection key in log: {line}"
+                );
+            }
+        }
+    }
+}

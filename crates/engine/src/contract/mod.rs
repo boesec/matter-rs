@@ -297,12 +297,73 @@ macro_rules! contract_tests {
         $(
             #[test]
             fn $case() {
-                let under_test = $eut;
-                let under_test: &dyn $crate::contract::EngineUnderTest = &under_test;
-                $crate::contract::$case(under_test);
+                $crate::contract::run_case_within(
+                    stringify!($case),
+                    $crate::contract::CASE_LIMIT,
+                    ::std::string::String::new,
+                    || {
+                        let under_test = $eut;
+                        let under_test: &dyn $crate::contract::EngineUnderTest = &under_test;
+                        $crate::contract::$case(under_test);
+                    },
+                );
             }
         )*
     };
+}
+
+/// How long a case of the engine suite may take as a whole before it fails.
+pub const CASE_LIMIT: Duration = Duration::from_secs(300);
+
+/// Runs one case on a thread of its own and fails when it has not ended within `limit`.
+///
+/// The waits of a case are bounded one by one, but an engine can also block where a case
+/// does not wait with a timeout: when a node is dropped, or a thread is joined. Such a case
+/// would never end; here it fails instead, with what `diagnostics` says about the engine at
+/// that moment, and its thread is left behind for the end of the test process. A case that
+/// fails by itself prints the diagnostics too.
+///
+/// # Panics
+///
+/// When the case panics (with its panic), and when it does not end within `limit`.
+pub fn run_case_within(
+    name: &str,
+    limit: Duration,
+    diagnostics: impl FnOnce() -> String,
+    case: impl FnOnce() + Send + 'static,
+) {
+    let (done, ended) = std::sync::mpsc::channel();
+    let thread = thread::Builder::new()
+        .name(String::from(name))
+        .spawn(move || {
+            // Sent on every way out of the case, a panic included.
+            struct Ended(std::sync::mpsc::Sender<()>);
+            impl Drop for Ended {
+                fn drop(&mut self) {
+                    let _ = self.0.send(());
+                }
+            }
+            let _ended = Ended(done);
+            case();
+        })
+        .expect("a thread for the case");
+    match ended.recv_timeout(limit) {
+        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            if let Err(panic) = thread.join() {
+                let diagnostics = diagnostics();
+                if !diagnostics.is_empty() {
+                    std::eprintln!("the case {name} failed\n{diagnostics}");
+                }
+                std::panic::resume_unwind(panic);
+            }
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            let diagnostics = diagnostics();
+            panic!(
+                "the case {name} did not end within {limit:?}; it blocks the engine or is blocked by it\n{diagnostics}"
+            );
+        }
+    }
 }
 
 /// Runs a future to completion on the current thread, failing when `timeout` passes first.
@@ -501,10 +562,12 @@ pub(crate) fn assert_error(
 
 #[cfg(test)]
 mod tests {
-    use super::{CASES, EngineUnderTest, RecordingStorage, block_on_within};
+    use super::{CASES, EngineUnderTest, RecordingStorage, block_on_within, run_case_within};
     use crate::storage::{MemoryStorage, Storage};
+    use alloc::string::String;
     use alloc::sync::Arc;
     use core::time::Duration;
+    use std::thread;
 
     #[test]
     fn case_table_is_unique_and_named() {
@@ -546,6 +609,42 @@ mod tests {
         assert_eq!(storage.load("engine/a").unwrap(), None);
         assert_eq!(storage.present(), vec!["product/b"]);
         assert_eq!(storage.touched(), vec!["engine/a", "product/b"]);
+    }
+
+    #[test]
+    fn a_case_that_ends_passes_and_its_panic_is_the_tests() {
+        run_case_within("ends", Duration::from_secs(30), String::new, || {});
+        let panic = std::panic::catch_unwind(|| {
+            run_case_within("panics", Duration::from_secs(30), String::new, || {
+                panic!("the reason of the case");
+            });
+        })
+        .expect_err("the panic of the case");
+        assert_eq!(
+            panic.downcast_ref::<&str>().copied(),
+            Some("the reason of the case")
+        );
+    }
+
+    #[test]
+    fn a_case_that_never_ends_fails_with_the_diagnostics() {
+        let panic = std::panic::catch_unwind(|| {
+            run_case_within(
+                "blocked",
+                Duration::from_millis(50),
+                || String::from("what the engine logged"),
+                || loop {
+                    thread::park();
+                },
+            );
+        })
+        .expect_err("the case is given up");
+        let message = panic.downcast_ref::<String>().expect("a message");
+        assert!(
+            message.contains("the case blocked did not end within 50ms"),
+            "{message}"
+        );
+        assert!(message.contains("what the engine logged"), "{message}");
     }
 
     #[test]

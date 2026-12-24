@@ -8,6 +8,12 @@ license.workspace = true
 authors.workspace = true
 publish = false
 
+[features]
+# The controller side of the engine: one more fabric on the node, which the product
+# commissions devices into and reaches them on. Off by default, so that a bridge-only build
+# links nothing of it; the controller role of the service binary turns it on.
+controller = ["matter-rs-engine/controller", "dep:domain"]
+
 [dependencies]
 matter-rs-engine = { workspace = true, features = ["std"] }
 rs-matter = { workspace = true }
@@ -20,6 +26,9 @@ if-addrs = { workspace = true }
 rand = { workspace = true }
 log = { workspace = true }
 thiserror = { workspace = true, features = ["std"] }
+# Reads the TTL of DNS-SD records the controller sees, to tell a goodbye from an announcement.
+# The same crate and version rs-matter's mDNS responder is built on, so nothing new is linked.
+domain = { version = "0.12", default-features = false, features = ["heapless"], optional = true }
 
 [dev-dependencies]
 # The facade's `block_on` and fake engine for the tests and the example.
@@ -32,6 +41,13 @@ cap = { workspace = true }
 # parser has unit tests, and `tests/dut_protocol.rs` drives the built binary.
 [[example]]
 name = "onoff_node"
+test = true
+
+# The probe is the controller of the interop harness, driven line by line like the example
+# above; its protocol parser has unit tests.
+[[example]]
+name = "controller_probe"
+required-features = ["controller"]
 test = true
 
 [lints]
