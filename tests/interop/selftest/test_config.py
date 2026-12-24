@@ -148,6 +148,9 @@ def test_controller_probe_runs_natively_on_its_own_port_and_discriminator(tmp_pa
     )
     assert probe.stdin is True
     assert re.search(probe.ready_pattern, "controller_probe: ready fabric=0A1B node=0xC1 port=5560").group("fabric")
+    # The directory of the attestation roots the controller trusts is passed on when given.
+    trusting = config.controller_probe(tmp_path / "state", tmp_path / "paa")
+    assert trusting.command == (*probe.command, "--paa-dir", str(tmp_path / "paa"))
     with pytest.raises(ValueError, match="INTEROP_CONTROLLER_PROBE"):
         HarnessConfig.from_env({}).controller_probe(tmp_path)
 

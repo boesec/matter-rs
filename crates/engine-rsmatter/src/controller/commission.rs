@@ -7,20 +7,24 @@
 //!    given),
 //! 2. a passcode session is established with it,
 //! 3. its vendor and product ids are read,
-//! 4. rs-matter arms the fail-safe, asks for the certificate signing request, signs the
-//!    operational certificate and installs it with the fabric's root,
-//! 5. rs-matter finds the device under its operational identity and completes the
+//! 4. the fail-safe is armed, the device is asked for its attestation, and the attestation
+//!    is checked ([`attestation`]),
+//! 5. rs-matter asks for the certificate signing request, signs the operational certificate
+//!    and installs it with the fabric's root,
+//! 6. rs-matter finds the device under its operational identity and completes the
 //!    commissioning over a certificate session.
 //!
-//! **Attestation.** rs-matter does not verify the device's attestation yet: it either lets
-//! every device through or none. The controller therefore reports the one finding that is
-//! true of every device it cannot check, `unknown-root`, and goes on only when the policy of
-//! the commissioning accepts that finding. Nothing is asked of the device and nothing is
-//! verified.
+//! **Attestation.** The check is the controller's own and runs before rs-matter's
+//! commissioner is given the device: rs-matter does not verify attestation, it either lets
+//! every device through or none. What the check finds is reported, and the policy of the
+//! commissioning decides. Only a device whose findings the policy accepts, or that has none,
+//! is handed to rs-matter's commissioner, which is then told to go on: its switch means no
+//! more than that the attestation was decided before. A device the policy refuses gets
+//! nothing of the fabric.
 //!
-//! **Rolling back.** A commissioning that is cancelled or fails before the device is looked
-//! for under its new identity disarms the device's fail-safe, so the device is commissionable
-//! again at once.
+//! **Rolling back.** A commissioning that is cancelled, refused or fails before the device is
+//! looked for under its new identity disarms the device's fail-safe, so the device is
+//! commissionable again at once.
 //!
 //! A cancel does not interrupt an exchange on the passcode session. rs-matter closes a session
 //! when an exchange on it is dropped while its request is still unacknowledged, and the
@@ -59,9 +63,15 @@ use rs_matter::transport::exchange::Exchange;
 use rs_matter::transport::network::Address;
 use rs_matter::utils::futures::{Either, select};
 
+use self::attestation::DeviceIds;
 use super::interact::Link;
 use super::signal::Signal;
 use super::state::Controller;
+
+// Declared here and not next to this module: the attestation check is a step of the
+// commissioning and nothing else uses it.
+#[path = "attestation.rs"]
+pub(crate) mod attestation;
 
 /// How long the device keeps what a commissioning installed without the commissioning being
 /// completed.
@@ -218,23 +228,12 @@ impl Progress<'_> {
 impl CommissionHooks for Progress<'_> {
     fn step(&self, step: CommissionStep) {
         match step {
-            CommissionStep::Pase | CommissionStep::Cleanup => {}
-            CommissionStep::ArmFailSafe => self.reach(CommissioningStep::ArmingFailSafe),
-            CommissionStep::DeviceAttestation => {
-                self.reach(CommissioningStep::VerifyingAttestation);
-                let findings = vec![AttestationFinding {
-                    kind: AttestationFindingKind::UnknownRoot,
-                    detail: String::from(
-                        "the device's attestation was not verified: this engine cannot check \
-                         attestation certificates yet",
-                    ),
-                }];
-                self.controller.emit(ControllerEvent::AttestationFindings {
-                    node: self.node,
-                    findings: findings.clone(),
-                });
-                *self.findings.borrow_mut() = findings;
-            }
+            // The attestation was requested, checked and decided before rs-matter's
+            // commissioner was started, and the fail-safe it arms again was reported then.
+            CommissionStep::Pase
+            | CommissionStep::Cleanup
+            | CommissionStep::ArmFailSafe
+            | CommissionStep::DeviceAttestation => {}
             CommissionStep::CsrRequest => self.reach(CommissioningStep::RequestingCsr),
             CommissionStep::AddTrustedRootCertificate | CommissionStep::AddNoc => {
                 self.reach(CommissioningStep::InstallingCredentials);
@@ -270,6 +269,61 @@ fn unsigned(value: Option<Value>) -> Option<u16> {
         Value::U64(value) => u16::try_from(value).ok(),
         _ => None,
     }
+}
+
+/// The names of finding kinds, for a log line.
+fn kinds(kinds: &[AttestationFindingKind]) -> String {
+    kinds
+        .iter()
+        .map(|kind| kind.name())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Arms the fail-safe of the device, asks it for its attestation and checks the attestation
+/// against what the controller trusts. What the check found is reported and kept in
+/// `progress`; whether it is acceptable is not decided here.
+async fn attest<C: Crypto>(
+    link: Link<'_, C>,
+    session: u32,
+    device: DeviceIds,
+    progress: &Progress<'_>,
+) -> Result<(), RsError> {
+    progress.reach(CommissioningStep::ArmingFailSafe);
+    attestation::arm_fail_safe(link.matter, link.crypto, session, FAIL_SAFE_SECS).await?;
+
+    progress.reach(CommissioningStep::RequestingAttestation);
+    let evidence = attestation::request(link.matter, link.crypto, session).await?;
+
+    progress.reach(CommissioningStep::VerifyingAttestation);
+    let roots = attestation::trust();
+    let findings = attestation::verify(link.crypto, &evidence, device, &roots, attestation::now());
+    for finding in &findings {
+        let node = progress.node;
+        if progress.policy.accepts(finding.kind) {
+            log::warn!(
+                "node {node}: attestation finding {} accepted by the policy: {}",
+                finding.kind,
+                finding.detail
+            );
+        } else {
+            log::warn!(
+                "node {node}: attestation finding {}: {}",
+                finding.kind,
+                finding.detail
+            );
+        }
+    }
+    if !findings.is_empty() {
+        progress
+            .controller
+            .emit(ControllerEvent::AttestationFindings {
+                node: progress.node,
+                findings: findings.clone(),
+            });
+    }
+    *progress.findings.borrow_mut() = findings;
+    Ok(())
 }
 
 /// Commissions the device `pairing` names as `node`.
@@ -389,11 +443,50 @@ pub(crate) async fn commission<C: Crypto>(
         return Err(Error::CommissioningCancelled(node));
     }
 
+    // The attestation: asked for and checked here, decided by the policy.
+    let device = DeviceIds {
+        vendor: vendor_id,
+        product: product_id,
+    };
+    let attested = progress
+        .unless_abandoned(attest(link, session, device, &progress))
+        .await;
+    let rejected = match attested {
+        Ok(Ok(())) => progress.rejected(),
+        Ok(Err(error)) => {
+            let _ = commissioner.disarm_fail_safe(session).await;
+            commissioner.end_pase(session);
+            return Err(progress.error(&error));
+        }
+        Err(cancelled) => {
+            commissioner.end_pase(session);
+            return Err(cancelled);
+        }
+    };
+    if cancel.is_raised() {
+        let _ = commissioner.disarm_fail_safe(session).await;
+        commissioner.end_pase(session);
+        return Err(Error::CommissioningCancelled(node));
+    }
+    if !rejected.is_empty() {
+        log::warn!(
+            "node {node} is not commissioned: the attestation policy does not accept {}",
+            kinds(&rejected)
+        );
+        // The device gets nothing of the fabric and is told to roll back at once.
+        let _ = commissioner.disarm_fail_safe(session).await;
+        commissioner.end_pase(session);
+        return Err(Error::AttestationRejected {
+            node,
+            findings: rejected,
+        });
+    }
+
     let options = CommissionOptions {
         fail_safe_secs: FAIL_SAFE_SECS,
-        // rs-matter verifies nothing: it goes on for every device or for none. It goes on
-        // when the policy accepts the one finding every unverified device has.
-        allow_test_attestation: policy.accepts(AttestationFindingKind::UnknownRoot),
+        // rs-matter verifies nothing itself: it goes on for every device or for none. The
+        // attestation of this device was checked and accepted above.
+        allow_test_attestation: true,
     };
     progress.over_pase.set(true);
     let phase1 = commissioner

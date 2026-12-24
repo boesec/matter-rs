@@ -81,6 +81,11 @@
 //! `root_endpoint!`, `KvBlobStore` with its `PersistError`, the TLV reader and writer with
 //! their `TlvError`, `BasicCommData`'s pairing code and `QrPayload`,
 //! `DeviceAttestation` and the test credentials, `BuiltinMdns` and the async-io UDP adapter;
+//! for the controller's attestation check the certificate types `DacCert`, `PaiCert` and
+//! `PaaCert`, `CmsSignedData`, `CertificationElements` with `DeviceInfoForAttestation`,
+//! `lookup_cd_signing_key` and `is_test_cd_key`, `ecdsa_der_to_raw`, the generated clients of
+//! the General Commissioning and Operational Credentials clusters, and
+//! `Session::get_att_challenge`;
 //! the contract tests also use `FabricPersist`, the certificate generators of `onboard` and
 //! the test-only crypto to mint a fabric into the storage.
 //!
@@ -398,11 +403,27 @@
 //!   seconds). A cancel does not interrupt an exchange on the passcode session, because
 //!   rs-matter closes a session whose exchange is dropped unacknowledged and the fail-safe
 //!   can only be disarmed over that session: the cancel takes effect when the steps over the
-//!   passcode session have ended, after five seconds at the latest. **Attestation is not verified yet:** rs-matter's commissioner at the pinned
-//!   revision can only accept or skip the device's attestation, so the engine reports the
-//!   finding `unknown-root` for every device and goes on only when the policy of the
-//!   commissioning accepts that finding. The default policy accepts nothing and refuses every
-//!   device; the configured trust roots are not read.
+//!   passcode session have ended, after five seconds at the latest.
+//! - **Attestation** is the controller's own check, made on the passcode session before
+//!   rs-matter's commissioner is given the device (rs-matter's commissioner at the pinned
+//!   revision can only accept or skip the device's attestation): the fail-safe is armed, the
+//!   device is asked for its attestation certificates and for an attestation signed over a
+//!   fresh nonce, and the answers are checked against the trust roots the controller was
+//!   started with. Everything that is wrong is reported as a finding, and the policy of the
+//!   commissioning decides; the default policy accepts no finding. A device that is refused
+//!   gets nothing of the fabric and is told to roll back at once. The engine ships no trust
+//!   root: `AttestationTrust::additional_roots` carries all of them, `built_in_roots`
+//!   selects nothing, and a controller without roots finds `unknown-root` on every device.
+//!   Certificates are checked against the system time, but never against a time before
+//!   this crate was built, so a board without a clock does not find every device's
+//!   certificate not yet valid. Revocation is not checked. The certificate and declaration
+//!   parsers, the declaration signing keys of the Connectivity Standards Alliance and the
+//!   signature primitives are rs-matter's (`rs_matter::cert::x509`, `rs_matter::attest`);
+//!   two limits follow from its certificate parser: a certificate that carries its vendor
+//!   and product id only in the text of its common name (the fallback encoding of the
+//!   specification) is refused as `invalid-certificate-chain`, and so is one with a critical
+//!   extension the parser does not know. `paa_key_id` is the check a product applies to a
+//!   root certificate before it hands it to the controller.
 //! - **Interaction.** Read, write, invoke and subscribe open a CASE session to the device on
 //!   demand, at the address DNS-SD gives for its operational name, and reuse it. The reports
 //!   of the controller's subscriptions arrive through rs-matter's report handler of the
@@ -539,6 +560,8 @@ use embassy_time_queue_utils as _;
 #[cfg(test)]
 mod access_on_rsmatter;
 mod attestation;
+#[cfg(all(test, feature = "controller"))]
+mod attestation_on_rsmatter;
 mod changes;
 mod channel;
 #[cfg(test)]
@@ -564,6 +587,10 @@ mod tlv;
 
 #[cfg(feature = "controller")]
 pub use controller::DEFAULT_CONTROLLER_SUBSCRIPTIONS;
+#[cfg(feature = "controller")]
+pub use controller::commission::attestation::{
+    KEY_ID_LEN, NotATrustRoot, fuzz_attestation_response, paa_key_id,
+};
 pub use engine::{DEFAULT_ENDPOINT_CAPACITY, DEFAULT_RESPONSE_TIMEOUT, RsMatterEngine};
 pub use error::{Error, RsMatterError};
 pub use pairing::pairing_info_for;

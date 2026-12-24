@@ -307,11 +307,12 @@ class HarnessConfig:
             product_id=ALL_CLUSTERS_PRODUCT_ID,
         )
 
-    def controller_probe(self, state_dir: Path) -> DutSpec:
+    def controller_probe(self, state_dir: Path, paa_dir: Path | None = None) -> DutSpec:
         """The engine's controller probe as a native process on ``state_dir``.
 
         ``INTEROP_CONTROLLER_PROBE`` names the built binary; without it there is no controller
-        under test.
+        under test. ``paa_dir`` is the directory of the attestation roots the controller trusts;
+        without it the controller trusts none.
         """
         if self.controller_probe_binary is None:
             raise ValueError("INTEROP_CONTROLLER_PROBE names the built controller_probe binary; it is not set")
@@ -328,6 +329,8 @@ class HarnessConfig:
         ]
         if self.engine_interface:
             command += ["--interface", self.engine_interface]
+        if paa_dir is not None:
+            command += ["--paa-dir", str(paa_dir)]
         return DutSpec(
             name="controller-probe",
             command=tuple(command),
