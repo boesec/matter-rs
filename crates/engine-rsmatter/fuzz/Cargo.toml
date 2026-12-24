@@ -1,0 +1,27 @@
+[package]
+name = "matter-rs-engine-rsmatter-fuzz"
+description = "Fuzz targets of the controller's device attestation check, run with cargo-fuzz."
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+matter-rs-engine-rsmatter = { path = "..", features = ["controller"] }
+
+# A workspace of its own: the fuzz crate needs a nightly toolchain and libFuzzer, so it stays
+# out of the main workspace (which also lists it under `exclude`). See
+# `crates/config/fuzz/README.md` for how the fuzz crates are run, locally and in CI.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "attestation_response"
+path = "fuzz_targets/attestation_response.rs"
+test = false
+doc = false
+bench = false

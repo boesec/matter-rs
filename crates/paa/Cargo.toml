@@ -1,0 +1,33 @@
+[package]
+name = "matter-rs-paa"
+description = "Attestation trust roots of the matter-rs controller: a directory, the DCL, a cache."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+# The trust handed to the engine when the controller starts.
+matter-rs-engine = { workspace = true, features = ["std", "controller"] }
+thiserror = { workspace = true, features = ["std"] }
+log = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# The HTTPS client for the ledger's REST interface; see the workspace manifest.
+reqwest = { workspace = true }
+# TLS to the ledger: the same rustls setup as the MQTT adapter (ring provider, system roots).
+rustls = { workspace = true }
+rustls-native-certs = { workspace = true }
+# The PEM reader for certificates of the ledger and of the configured directory.
+rustls-pki-types = { workspace = true }
+# File access off the async threads and the refresh timer.
+tokio = { workspace = true, features = ["sync", "time"] }
+
+[dev-dependencies]
+# A local HTTP server with fixtures stands in for the ledger.
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "macros", "net", "io-util", "sync"] }
+
+[lints]
+workspace = true

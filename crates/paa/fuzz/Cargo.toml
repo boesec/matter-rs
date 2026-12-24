@@ -1,0 +1,41 @@
+[package]
+name = "matter-rs-paa-fuzz"
+description = "Fuzz targets of the readers of ledger answers and certificate files, run with cargo-fuzz."
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+matter-rs-paa = { path = ".." }
+
+# A workspace of its own: the fuzz crate needs a nightly toolchain and libFuzzer, so it stays
+# out of the main workspace (which also lists it under `exclude`). See
+# `crates/config/fuzz/README.md` for how the fuzz crates are run, locally and in CI.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "dcl_root_list"
+path = "fuzz_targets/dcl_root_list.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dcl_certificates"
+path = "fuzz_targets/dcl_certificates.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pem_certificates"
+path = "fuzz_targets/pem_certificates.rs"
+test = false
+doc = false
+bench = false

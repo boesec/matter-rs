@@ -29,9 +29,17 @@ role-bridge = [
     "matter-rs-adapter-api/role-bridge",
     "matter-rs-config/role-bridge",
 ]
-# The controller role. Off by default. So far it only links the role crate: the service has
-# no controller function yet, and a build without the feature does not contain the crate.
-role-controller = ["dep:matter-rs-controller", "matter-rs-engine-rsmatter/controller"]
+# The controller role. Off by default. So far it only links its crates and reads its config
+# section: the service has no controller function yet, and a build without the feature
+# contains none of them. `matter-rs-paa` brings the only HTTP client of the project (reqwest
+# with rustls), which fetches the attestation root certificates from the Distributed Compliance
+# Ledger; without the feature the validation refuses a `[controller]` section, naming it.
+role-controller = [
+    "dep:matter-rs-controller",
+    "dep:matter-rs-paa",
+    "matter-rs-engine-rsmatter/controller",
+    "matter-rs-config/role-controller",
+]
 # Adapters: `adapter-<name>`. Each one pulls in its adapter crate and its config section.
 adapter-mqtt = ["dep:matter-rs-adapter-mqtt", "matter-rs-config/adapter-mqtt"]
 # TLS for the MQTT adapter (`mqtts://`, `tls_ca`), through rustls with the ring provider.
@@ -70,6 +78,7 @@ matter-rs-engine = { workspace = true, features = ["std"] }
 matter-rs-engine-rsmatter = { workspace = true }
 matter-rs-bridge = { workspace = true, features = ["std"], optional = true }
 matter-rs-controller = { workspace = true, features = ["std"], optional = true }
+matter-rs-paa = { workspace = true, optional = true }
 matter-rs-adapter-api = { workspace = true, features = ["std"] }
 matter-rs-adapter-mqtt = { workspace = true, optional = true }
 matter-rs-config = { workspace = true }
