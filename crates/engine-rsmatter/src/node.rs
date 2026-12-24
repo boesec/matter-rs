@@ -316,12 +316,14 @@ fn run_node(
     // commissionable devices and the nodes of its fabric.
     #[cfg(feature = "controller")]
     let mdns_receive = Tee {
-        inner: SocketReceive::new(&mdns_socket),
+        inner: SocketReceive::new(&mdns_socket)
+            .on_interface(ipv6_joined.then_some(interface.index)),
         controller: &controller,
         matter: &matter,
     };
     #[cfg(not(feature = "controller"))]
-    let mdns_receive = SocketReceive::new(&mdns_socket);
+    let mdns_receive =
+        SocketReceive::new(&mdns_socket).on_interface(ipv6_joined.then_some(interface.index));
     let mut mdns_job = pin!(mdns.run(
         &mdns_socket,
         mdns_receive,

@@ -202,6 +202,14 @@ pub(crate) fn bind_mdns_socket(
         socket.set_multicast_if_v6(interface.index)?;
         socket.set_multicast_loop_v6(true)?;
     }
+    // Linux gives a socket the datagrams of every multicast group any socket of the host
+    // joined, on every interface, unless told otherwise: with this off, the IPv4 group is
+    // heard on the chosen interface only. (IPv6 has no such switch for a joined group; there
+    // the receiving side tells the interfaces apart by the sender's scope.)
+    #[cfg(target_os = "linux")]
+    if interface.ipv4.is_some() {
+        socket.set_multicast_all_v4(false)?;
+    }
     let socket: UdpSocket = socket.into();
 
     if let Some(ipv4) = interface.ipv4

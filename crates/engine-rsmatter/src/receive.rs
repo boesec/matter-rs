@@ -30,6 +30,18 @@ pub(crate) struct SocketReceive<'a> {
     buffer: Vec<u8>,
     /// The length and the sender of the datagram in `buffer` that rs-matter has not taken.
     pending: Option<(usize, SocketAddr)>,
+    /// The interface whose datagrams are taken; `None` takes them all.
+    interface: Option<u32>,
+}
+
+/// Whether a datagram from `sender` arrived on `interface`, as far as the sender tells: an
+/// IPv6 sender with a scope arrived on the interface of that scope, every other sender may
+/// have arrived anywhere.
+fn arrived_on(sender: SocketAddr, interface: u32) -> bool {
+    match sender {
+        SocketAddr::V6(v6) => v6.scope_id() == 0 || v6.scope_id() == interface,
+        SocketAddr::V4(_) => true,
+    }
 }
 
 impl<'a> SocketReceive<'a> {
@@ -38,7 +50,14 @@ impl<'a> SocketReceive<'a> {
             socket,
             buffer: vec![0; MAX_RX_BUF_SIZE],
             pending: None,
+            interface: None,
         }
+    }
+
+    /// Takes only the datagrams that arrived on `interface`, if one is given.
+    pub(crate) fn on_interface(mut self, interface: Option<u32>) -> Self {
+        self.interface = interface;
+        self
     }
 
     /// Waits until a datagram is in the buffer. Dropping the future loses nothing: a
@@ -49,6 +68,10 @@ impl<'a> SocketReceive<'a> {
                 return Ok(pending);
             }
             match self.socket.recv_from(&mut self.buffer).await {
+                Ok((_, sender))
+                    if self
+                        .interface
+                        .is_some_and(|interface| !arrived_on(sender, interface)) => {}
                 Ok(received) => self.pending = Some(received),
                 // What Windows reports for an earlier send to a closed port; the socket
                 // itself is fine, and nothing was received.
@@ -87,7 +110,24 @@ mod tests {
     use matter_rs_engine::testing::block_on;
     use rs_matter::transport::network::{Address, NetworkReceive};
 
-    use super::SocketReceive;
+    use super::{SocketReceive, arrived_on};
+
+    #[test]
+    fn a_scoped_sender_tells_the_interface_it_arrived_on() {
+        let scoped = |scope| {
+            "[fe80::1]:5353"
+                .parse::<std::net::SocketAddrV6>()
+                .map(|mut a| {
+                    a.set_scope_id(scope);
+                    std::net::SocketAddr::V6(a)
+                })
+        };
+        assert!(arrived_on(scoped(2).unwrap(), 2));
+        assert!(!arrived_on(scoped(4).unwrap(), 2), "another interface");
+        assert!(arrived_on(scoped(0).unwrap(), 2), "no scope, no verdict");
+        assert!(arrived_on("192.0.2.1:5353".parse().unwrap(), 2));
+        assert!(arrived_on("[::ffff:192.0.2.1]:5353".parse().unwrap(), 2));
+    }
 
     fn socket() -> Async<UdpSocket> {
         Async::<UdpSocket>::bind((Ipv4Addr::LOCALHOST, 0)).expect("a socket on the loopback")
