@@ -45,6 +45,10 @@
 //!   remembered values.
 //! - Sensors have no commands; a generic switch reports its presses as [`DeviceEvent`]s, which
 //!   become the Switch cluster's events.
+//! - A device added with [`DeviceOptions::confirm_commands`] waits for its adapter instead:
+//!   its typed commands come with a [`Confirmation`], and the bridge sets the target values and
+//!   answers the client only once the adapter confirmed; a failed, dropped or late
+//!   confirmation is `Failure` without any change.
 //! - Commands and writes on the extra clusters a part may list reach the adapter as
 //!   [`DeviceCommand::Raw`] and [`DeviceCommand::Write`] with a [`ResponseHandle`]; an answer
 //!   that does not come in time is `Failure`.
@@ -195,7 +199,8 @@ mod timer;
 mod values;
 
 pub use bridge::{
-    ATTRIBUTES_KEY_PREFIX, Bridge, DEFAULT_RESPONSE_TIMEOUT, DeviceHandle, Options, ResponseHandle,
+    ATTRIBUTES_KEY_PREFIX, Bridge, Confirmation, DEFAULT_RESPONSE_TIMEOUT, DeviceHandle,
+    DeviceOptions, Options, ResponseHandle,
 };
 pub use command::{BridgeEvent, CommandEvent, DeviceCommand, SystemMode};
 pub use error::Error;

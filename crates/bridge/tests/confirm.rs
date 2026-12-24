@@ -13,8 +13,9 @@ use std::time::Duration;
 
 use matter_rs_bridge::ids::{level_control as lc, on_off, thermostat as th, window_covering as wc};
 use matter_rs_bridge::{
-    Attribute, Bridge, CommandEvent, DeviceCommand, DeviceHandle, DeviceKey, DeviceKind,
-    DeviceSpec, InitialValues, Options, PartFeature, PartSpec, Timer,
+    Attribute, Bridge, CommandEvent, Confirmation, DeviceCommand, DeviceHandle, DeviceKey,
+    DeviceKind, DeviceOptions, DeviceSpec, Error, InitialValues, Options, PartFeature, PartSpec,
+    Timer,
 };
 use matter_rs_engine::testing::{FakeEngine, block_on};
 use matter_rs_engine::{
@@ -342,4 +343,370 @@ fn by_default_an_unreachable_device_is_answered_success_and_told() {
     );
     // Nothing waits for a timeout.
     harness.timer.fire();
+}
+
+// --- confirm mode -----------------------------------------------------------------------------------
+
+impl Harness {
+    fn add_confirming(&self, spec: DeviceSpec, initial: InitialValues) -> DeviceHandle {
+        block_on(self.bridge.add_device_with(
+            spec,
+            initial,
+            DeviceOptions::new().with_confirm_commands(true),
+        ))
+        .expect("the device is added")
+    }
+
+    /// Invokes a command on a client thread; the answer is the thread's result.
+    fn invoke_waiting(
+        &self,
+        endpoint: u16,
+        cluster: ClusterId,
+        command: CommandId,
+        payload: Value,
+    ) -> JoinHandle<Status> {
+        let invoke = self.fake.invoke(ep(endpoint), cluster, command, payload);
+        thread::spawn(move || block_on(invoke).expect("the node runs").status)
+    }
+
+    /// Writes an attribute on a client thread; the answer is the thread's result.
+    fn write_waiting(
+        &self,
+        endpoint: u16,
+        attribute: Attribute,
+        value: Value,
+    ) -> JoinHandle<Status> {
+        let (cluster, id) = attribute.path();
+        let write = self.fake.write(ep(endpoint), cluster, id, value);
+        thread::spawn(move || block_on(write).expect("the node runs").status)
+    }
+
+    /// The next command, which must carry a confirmation.
+    fn next_confirmable(&self) -> (DeviceCommand, Confirmation) {
+        let event = self.next_command();
+        let confirmation = event
+            .confirmation
+            .unwrap_or_else(|| panic!("{:?} carries a confirmation", event.command));
+        (event.command, confirmation)
+    }
+}
+
+#[test]
+fn a_device_is_added_with_or_without_confirm_mode() {
+    assert!(!DeviceOptions::default().confirm_commands);
+    assert_eq!(DeviceOptions::new(), DeviceOptions::default());
+    let harness = Harness::start();
+    let (spec, initial) = dimmable_light();
+    let lamp = harness.add(spec, initial);
+    assert!(!lamp.confirms_commands());
+    let (spec, initial) = covering();
+    let blind = harness.add_confirming(spec, initial);
+    assert!(blind.confirms_commands());
+
+    // Without confirm mode the command comes without a confirmation.
+    assert_eq!(
+        harness.invoke(2, on_off::CLUSTER, on_off::ON, Value::Null),
+        Status::Success
+    );
+    assert!(harness.next_command().confirmation.is_none());
+}
+
+#[test]
+fn a_confirmed_on_off_and_level_command_set_their_targets_only_then() {
+    let harness = Harness::start();
+    let (spec, initial) = dimmable_light();
+    harness.add_confirming(spec, initial);
+
+    let client = harness.invoke_waiting(2, on_off::CLUSTER, on_off::ON, Value::Null);
+    let (command, confirmation) = harness.next_confirmable();
+    assert_eq!(command, DeviceCommand::SetOnOff { on: true });
+    assert_eq!(confirmation.timeout(), Duration::from_secs(3));
+    assert!(!confirmation.is_answered());
+    // The client waits, and nothing is set yet.
+    assert!(!client.is_finished());
+    assert_eq!(harness.read(2, Attribute::OnOff), Some(Value::Bool(false)));
+    assert_eq!(
+        block_on(confirmation.confirm()).unwrap(),
+        Some(Status::Success)
+    );
+    assert_eq!(client.join().unwrap(), Status::Success);
+    assert_eq!(harness.read(2, Attribute::OnOff), Some(Value::Bool(true)));
+
+    let client = harness.invoke_waiting(2, lc::CLUSTER, lc::MOVE_TO_LEVEL, move_to_level(200));
+    let (command, confirmation) = harness.next_confirmable();
+    assert!(matches!(
+        command,
+        DeviceCommand::SetLevel { level: 200, .. }
+    ));
+    assert_eq!(
+        harness.read(2, Attribute::CurrentLevel),
+        Some(Value::U8(10))
+    );
+    block_on(confirmation.confirm()).unwrap();
+    assert_eq!(client.join().unwrap(), Status::Success);
+    assert_eq!(
+        harness.read(2, Attribute::CurrentLevel),
+        Some(Value::U8(200))
+    );
+}
+
+#[test]
+fn an_unconfirmed_command_fails_at_the_timeout_and_changes_nothing() {
+    let harness = Harness::start();
+    let (spec, initial) = dimmable_light();
+    harness.add_confirming(spec, initial);
+
+    let client = harness.invoke_waiting(2, on_off::CLUSTER, on_off::ON, Value::Null);
+    let (_, confirmation) = harness.next_confirmable();
+    harness.timer.fire();
+    assert_eq!(client.join().unwrap(), Status::Failure);
+    assert_eq!(harness.read(2, Attribute::OnOff), Some(Value::Bool(false)));
+    // An echo after the timeout is too late.
+    assert!(confirmation.is_answered());
+    assert!(matches!(
+        block_on(confirmation.confirm()),
+        Err(Error::Engine(matter_rs_engine::Error::UnknownCorrelation(
+            _
+        )))
+    ));
+    assert_eq!(harness.read(2, Attribute::OnOff), Some(Value::Bool(false)));
+}
+
+#[test]
+fn a_failed_or_dropped_confirmation_answers_and_changes_nothing() {
+    let harness = Harness::start();
+    let (spec, initial) = dimmable_light();
+    harness.add_confirming(spec, initial);
+
+    let client = harness.invoke_waiting(2, on_off::CLUSTER, on_off::ON, Value::Null);
+    let (_, confirmation) = harness.next_confirmable();
+    block_on(confirmation.fail(Status::Busy)).unwrap();
+    assert_eq!(client.join().unwrap(), Status::Busy);
+    assert_eq!(harness.read(2, Attribute::OnOff), Some(Value::Bool(false)));
+
+    let client = harness.invoke_waiting(2, on_off::CLUSTER, on_off::ON, Value::Null);
+    let (_, confirmation) = harness.next_confirmable();
+    drop(confirmation);
+    assert_eq!(client.join().unwrap(), Status::Failure);
+    assert_eq!(harness.read(2, Attribute::OnOff), Some(Value::Bool(false)));
+}
+
+#[test]
+fn a_confirmed_covering_command_starts_the_movement_only_then() {
+    let harness = Harness::start();
+    let (spec, initial) = covering();
+    let blind = harness.add_confirming(spec, initial);
+    let go_to = fields(&[(0, Value::U16(7500))]);
+    // The covering stands at 20 %, where it is meant to be.
+    block_on(blind.set(0, Attribute::LiftPosition, Value::U16(2000))).unwrap();
+    assert_eq!(
+        harness.read(2, Attribute::TargetLiftPosition),
+        Some(Value::U16(2000))
+    );
+
+    let client = harness.invoke_waiting(2, wc::CLUSTER, wc::GO_TO_LIFT_PERCENTAGE, go_to.clone());
+    let (command, confirmation) = harness.next_confirmable();
+    assert_eq!(
+        command,
+        DeviceCommand::SetLiftPosition {
+            percent100ths: 7500
+        }
+    );
+    assert_eq!(
+        harness.read(2, Attribute::TargetLiftPosition),
+        Some(Value::U16(2000))
+    );
+    assert_eq!(
+        harness.read(2, Attribute::CoveringOperationalStatus),
+        Some(Value::U8(0))
+    );
+    block_on(confirmation.confirm()).unwrap();
+    assert_eq!(client.join().unwrap(), Status::Success);
+    assert_eq!(
+        harness.read(2, Attribute::TargetLiftPosition),
+        Some(Value::U16(7500))
+    );
+    assert_eq!(
+        harness.read(2, Attribute::CoveringOperationalStatus),
+        Some(Value::U8(0b00_10_10))
+    );
+
+    // Unconfirmed: no target, no movement.
+    let client = harness.invoke_waiting(2, wc::CLUSTER, wc::UP_OR_OPEN, Value::Null);
+    let (command, _confirmation) = harness.next_confirmable();
+    assert_eq!(command, DeviceCommand::OpenCovering);
+    harness.timer.fire();
+    assert_eq!(client.join().unwrap(), Status::Failure);
+    assert_eq!(
+        harness.read(2, Attribute::TargetLiftPosition),
+        Some(Value::U16(7500))
+    );
+    // The test's timer ends the earlier movement as well; the covering never opens.
+    assert_eq!(
+        harness.read(2, Attribute::CoveringOperationalStatus),
+        Some(Value::U8(0))
+    );
+}
+
+#[test]
+fn a_confirmed_setpoint_write_is_stored_only_then() {
+    let harness = Harness::start();
+    let (spec, initial) = thermostat();
+    harness.add_confirming(spec, initial);
+
+    let client = harness.write_waiting(2, Attribute::OccupiedHeatingSetpoint, Value::I16(2200));
+    let (command, confirmation) = harness.next_confirmable();
+    assert_eq!(
+        command,
+        DeviceCommand::SetHeatingSetpoint { temperature: 2200 }
+    );
+    assert_eq!(
+        harness.read(2, Attribute::OccupiedHeatingSetpoint),
+        Some(Value::I16(2000))
+    );
+    block_on(confirmation.confirm()).unwrap();
+    assert_eq!(client.join().unwrap(), Status::Success);
+    assert_eq!(
+        harness.read(2, Attribute::OccupiedHeatingSetpoint),
+        Some(Value::I16(2200))
+    );
+
+    // Unconfirmed: the setpoint stays.
+    let client = harness.write_waiting(2, Attribute::OccupiedHeatingSetpoint, Value::I16(2500));
+    let _pending = harness.next_confirmable();
+    harness.timer.fire();
+    assert_eq!(client.join().unwrap(), Status::Failure);
+    assert_eq!(
+        harness.read(2, Attribute::OccupiedHeatingSetpoint),
+        Some(Value::I16(2200))
+    );
+}
+
+#[test]
+fn a_request_of_several_commands_succeeds_when_all_are_confirmed() {
+    let harness = Harness::start();
+    let mut part = PartSpec::new(DeviceKind::Thermostat);
+    part.features = vec![PartFeature::Heating, PartFeature::Cooling];
+    harness.add_confirming(
+        DeviceSpec {
+            key: key("thermostat"),
+            name: "Thermostat".into(),
+            parts: vec![part],
+        },
+        InitialValues::new()
+            .value(Attribute::LocalTemperature, Value::I16(2150))
+            .value(Attribute::SystemMode, Value::U8(0))
+            .value(Attribute::OccupiedHeatingSetpoint, Value::I16(2000))
+            .value(Attribute::AbsMinHeatSetpointLimit, Value::I16(500))
+            .value(Attribute::AbsMaxHeatSetpointLimit, Value::I16(3000))
+            .value(Attribute::OccupiedCoolingSetpoint, Value::I16(2600))
+            .value(Attribute::AbsMinCoolSetpointLimit, Value::I16(1600))
+            .value(Attribute::AbsMaxCoolSetpointLimit, Value::I16(3200)),
+    );
+    let both = fields(&[(0, Value::U8(th::RAISE_LOWER_BOTH)), (1, Value::I8(10))]);
+
+    let client = harness.invoke_waiting(2, th::CLUSTER, th::SETPOINT_RAISE_LOWER, both.clone());
+    let (heat, heat_confirmation) = harness.next_confirmable();
+    let (cool, cool_confirmation) = harness.next_confirmable();
+    assert_eq!(
+        heat,
+        DeviceCommand::SetHeatingSetpoint { temperature: 2100 }
+    );
+    assert_eq!(
+        cool,
+        DeviceCommand::SetCoolingSetpoint { temperature: 2700 }
+    );
+    assert_eq!(block_on(heat_confirmation.confirm()).unwrap(), None);
+    assert!(!client.is_finished());
+    assert_eq!(
+        harness.read(2, Attribute::OccupiedHeatingSetpoint),
+        Some(Value::I16(2000))
+    );
+    assert_eq!(
+        block_on(cool_confirmation.confirm()).unwrap(),
+        Some(Status::Success)
+    );
+    assert_eq!(client.join().unwrap(), Status::Success);
+    assert_eq!(
+        harness.read(2, Attribute::OccupiedHeatingSetpoint),
+        Some(Value::I16(2100))
+    );
+    assert_eq!(
+        harness.read(2, Attribute::OccupiedCoolingSetpoint),
+        Some(Value::I16(2700))
+    );
+
+    // One of them failed: the request fails, nothing moves, the other is too late.
+    let client = harness.invoke_waiting(2, th::CLUSTER, th::SETPOINT_RAISE_LOWER, both);
+    let (_, heat_confirmation) = harness.next_confirmable();
+    let (_, cool_confirmation) = harness.next_confirmable();
+    block_on(cool_confirmation.fail(Status::Failure)).unwrap();
+    assert_eq!(client.join().unwrap(), Status::Failure);
+    assert!(block_on(heat_confirmation.confirm()).is_err());
+    assert_eq!(
+        harness.read(2, Attribute::OccupiedHeatingSetpoint),
+        Some(Value::I16(2100))
+    );
+    assert_eq!(
+        harness.read(2, Attribute::OccupiedCoolingSetpoint),
+        Some(Value::I16(2700))
+    );
+}
+
+#[test]
+fn in_confirm_mode_what_the_bridge_keeps_itself_is_answered_at_once() {
+    let harness = Harness::start();
+    let (spec, initial) = dimmable_light();
+    harness.add_confirming(spec, initial);
+
+    // A rename and a written option are the bridge's: answered at once, no confirmation.
+    assert_eq!(
+        harness.write(
+            2,
+            Attribute::Raw(
+                matter_rs_bridge::ids::bridged_device_basic_information::CLUSTER,
+                matter_rs_bridge::ids::bridged_device_basic_information::NODE_LABEL
+            ),
+            Value::Utf8("Desk".into())
+        ),
+        Status::Success
+    );
+    let event = harness.next_command();
+    assert_eq!(event.command, DeviceCommand::Rename("Desk".into()));
+    assert!(event.confirmation.is_none());
+    assert_eq!(
+        harness.write(2, Attribute::OnLevel, Value::U8(50)),
+        Status::Success
+    );
+    let event = harness.next_command();
+    assert!(matches!(event.command, DeviceCommand::Written { .. }));
+    assert!(event.confirmation.is_none());
+
+    // A command that has nothing for the device (a level change while off) is answered at
+    // once as well.
+    assert_eq!(
+        harness.invoke(2, lc::CLUSTER, lc::MOVE_TO_LEVEL, move_to_level(100)),
+        Status::Success
+    );
+}
+
+#[test]
+fn confirmable_names_the_commands_that_ask_the_device_to_act() {
+    assert!(DeviceCommand::SetOnOff { on: true }.confirmable());
+    assert!(DeviceCommand::OpenCovering.confirmable());
+    assert!(DeviceCommand::SetHeatingSetpoint { temperature: 2000 }.confirmable());
+    assert!(
+        DeviceCommand::Identify {
+            duration: Duration::from_secs(1)
+        }
+        .confirmable()
+    );
+    assert!(!DeviceCommand::Rename("x".into()).confirmable());
+    assert!(
+        !DeviceCommand::Written {
+            attribute: Attribute::OnLevel,
+            value: Value::U8(1)
+        }
+        .confirmable()
+    );
 }
