@@ -21,9 +21,13 @@
 //! - **The attestation policy** ([`attestation`]): the mapping from the terms a configuration
 //!   uses to the [`AttestationPolicy`](matter_rs_engine::AttestationPolicy) a commissioning is
 //!   run with, which refuses terms that no configuration may accept.
+//! - **Subscriptions that survive** ([`subscription`]): a stable handle over the engine's
+//!   one-shot subscriptions. The [`SubscriptionManager`] subscribes again by the schedule
+//!   when a subscription is lost, at once when the node announces itself, and delivers no
+//!   event of a device twice. Time and sleeping are injected through its [`Timer`]; the state
+//!   machine underneath ([`SubscriptionMachine`]) does no input or output at all.
 //!
-//! The registry of commissioned nodes and the subscription state machine that uses the
-//! schedule are not here yet.
+//! The registry of commissioned nodes is not here yet.
 //!
 //! # Example
 //!
@@ -66,6 +70,11 @@ pub mod attestation;
 pub mod backoff;
 mod error;
 mod node_id;
+pub mod subscription;
 
 pub use error::Error;
 pub use node_id::{NODE_ID_KEY, NodeIdAllocator};
+pub use subscription::{
+    ManagerEvent, SubscriptionEvent, SubscriptionHandle, SubscriptionMachine, SubscriptionManager,
+    Timer,
+};

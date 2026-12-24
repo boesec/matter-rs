@@ -4,6 +4,8 @@ use alloc::string::String;
 
 use matter_rs_engine::{AttestationFindingKind, NodeId};
 
+use crate::subscription::SubscriptionHandle;
+
 /// Error of the controller role.
 ///
 /// Errors of the engine facade are wrapped in [`Error::Engine`] rather than re-exported.
@@ -39,6 +41,10 @@ pub enum Error {
     /// A configuration accepts an attestation finding that no configuration may accept.
     #[error("the attestation finding {0} can never be accepted")]
     FindingNeverAccepted(AttestationFindingKind),
+    /// The handle names no subscription of the manager: it was never handed out, was
+    /// unsubscribed, or ended with the engine.
+    #[error("unknown subscription handle {0}")]
+    UnknownSubscriptionHandle(SubscriptionHandle),
 }
 
 #[cfg(test)]
