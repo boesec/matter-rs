@@ -555,9 +555,9 @@ impl Bridge {
     ///
     /// Each item is a device key, the number of parts of its specification and its layout; a
     /// composed device with more than one part gets a parent endpoint as well, as
-    /// [`add_device`](Self::add_device) gives it. A slot numbered before keeps its number. Nothing is added to the node: a later
-    /// `add_device` of these devices takes the reserved numbers without writing the numbering
-    /// again. Adding the devices one by one without this writes the whole numbering once per
+    /// [`add_device`](Self::add_device) gives it. A slot numbered before keeps its number.
+    /// Nothing is added to the node: a later `add_device` of these devices takes the reserved
+    /// numbers without writing the numbering again. Adding the devices one by one without this writes the whole numbering once per
     /// device, which grows with the square of the number of devices.
     ///
     /// The numbers stay reserved like those of a removed device until the device is forgotten.
