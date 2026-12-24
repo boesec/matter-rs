@@ -1,0 +1,55 @@
+# The configuration the form tests start from. Its comments, its order and the way its
+# tables are written must survive every edit that does not touch them.
+
+[node]
+passcode = 73914826 # the setup passcode
+discriminator = 2049
+
+[state]
+dir = "state"
+
+[bridge]
+
+[management]
+enabled = true
+token = "mgmt-token-SECRET-0123456789"
+
+# The broker in the house.
+[adapters.home]
+kind = "mqtt"
+url = "mqtt://broker.local:1883" # plain MQTT inside the LAN
+password = "broker-password-SECRET"
+
+# An old broker; the test removes it.
+[adapters.old]
+kind = "mqtt"
+url = "mqtt://old.local"
+name = "old"
+
+# The lamp on the desk, written the short way.
+[devices.lamp]
+kind = "dimmable-light"
+adapter = "home"
+mapping = { source = "hue/lamp" } # follows the convention
+
+# A plug of another bridge, written with tables of its own.
+[devices.plug]
+kind = "on-off-plug-in-unit"
+adapter = "home"
+
+[devices.plug.mapping]
+source = "zigbee2mqtt/plug"
+query = { topic = "zigbee2mqtt/plug/get", payload = '{"state":""}' }
+
+# The state is a word inside a JSON document.
+[devices.plug.mapping.items.on-off]
+status = "zigbee2mqtt/plug"
+set = "zigbee2mqtt/plug/set"
+path = "/state"
+map = { ON = true, OFF = false }
+
+# On the old broker; the test removes it.
+[devices.heater]
+kind = "on-off-plug-in-unit"
+adapter = "old"
+mapping = { source = "old/heater" }

@@ -111,12 +111,35 @@ pub(crate) fn replace(path: &Path, text: &str, previous: &Current) -> io::Result
     result.map(|()| backup)
 }
 
+/// Creates the file at `path` with `text`. The content is written to a temporary file in the
+/// same directory, flushed, and renamed into place, so the path never holds a part of it. The
+/// file is owner-only on Unix, like a configuration file that is written for the first time.
+pub(crate) fn create(path: &Path, text: &str) -> io::Result<()> {
+    #[cfg(unix)]
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let new_file = temporary_path(path, "new");
+    let result = (|| {
+        write_new(&new_file, text.as_bytes(), None)?;
+        fs::rename(&new_file, path)?;
+        #[cfg(unix)]
+        sync_directory(&directory)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&new_file);
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use super::{backup_path, read, replace};
+    use super::{backup_path, create, read, replace};
 
     fn scratch(name: &str) -> PathBuf {
         let directory =
@@ -170,6 +193,24 @@ mod tests {
         replace(&path, "second", &current).unwrap_err();
         assert_eq!(fs::read_to_string(&path).unwrap(), "first");
         assert_eq!(names(&directory), ["config.toml", "config.toml.bak"]);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn create_writes_a_new_file_and_leaves_nothing_else() {
+        let directory = scratch("create");
+        let path = directory.join("devices.toml");
+        create(&path, "first").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "first");
+        assert_eq!(names(&directory), ["devices.toml"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        // A directory that does not exist is an error, not a panic.
+        create(&directory.join("missing/devices.toml"), "x").unwrap_err();
         let _ = fs::remove_dir_all(&directory);
     }
 

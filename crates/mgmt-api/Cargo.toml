@@ -8,6 +8,12 @@ license.workspace = true
 authors.workspace = true
 publish = false
 
+[features]
+default = []
+# Serving a static site next to the API (`Site`, `Server::with_site`): how the web UI is
+# delivered. Selected by the UI crate; without it nothing of it is compiled.
+site = []
+
 [dependencies]
 # The configuration file is read, checked and redacted by the config crate; a build with this
 # crate accepts the `[management]` section.

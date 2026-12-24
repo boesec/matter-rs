@@ -157,3 +157,22 @@ pub struct TestAdapterConfig {
     #[schemars(range(max = 10))]
     pub level: u8,
 }
+
+/// The JSON schemas of a device's `mapping` table, by adapter kind, for every kind of this
+/// build whose adapters take devices. Together with [`config_schema`](crate::config_schema)
+/// this is everything that describes the file: the file's schema leaves `mapping` open because
+/// its keys depend on the kind of the device's adapter. The management API hands both out.
+///
+/// Empty in a build without the bridge role: there no adapter takes devices.
+#[cfg(feature = "mgmt-api")]
+#[must_use]
+pub fn mapping_schemas() -> std::collections::BTreeMap<&'static str, serde_json::Value> {
+    #[cfg(feature = "role-bridge")]
+    return KINDS
+        .iter()
+        .filter(|kind| kind.compiled_in)
+        .filter_map(|kind| Some((kind.kind, mapping_schema(kind.kind)?)))
+        .collect();
+    #[cfg(not(feature = "role-bridge"))]
+    std::collections::BTreeMap::new()
+}

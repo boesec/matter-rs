@@ -17,3 +17,8 @@
 *.der binary
 *.zip binary
 *.gz binary
+*.wasm binary
+
+# The generated JavaScript of the web UI's bundle is compared byte for byte with what the
+# sources build, and embedded as it is: never converted.
+/crates/ui/assets/app.js -text

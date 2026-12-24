@@ -1,0 +1,270 @@
+//! The committed bundle: every file of it is embedded and served by the management API with
+//! the right media type, the page fits the content security policy it is served with, and the
+//! application keeps the management token where it was decided to keep it.
+
+#[path = "../../mgmt-api/tests/common/mod.rs"]
+mod common;
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use axum::http::{Request, StatusCode};
+use common::{FakeSource, TOKEN, scratch};
+use matter_rs_engine::Secret;
+use matter_rs_mgmt_api::{CONTENT_SECURITY_POLICY, router_with_site};
+use tower::ServiceExt as _;
+
+fn assets() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("assets")
+}
+
+fn asset(name: &str) -> Vec<u8> {
+    let path = assets().join(name);
+    fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
+fn asset_text(name: &str) -> String {
+    String::from_utf8(asset(name)).unwrap_or_else(|_| panic!("{name} is not UTF-8"))
+}
+
+/// The path a file of the bundle is served under.
+fn served_path(name: &str) -> String {
+    if name == "index.html" {
+        String::from("/")
+    } else {
+        format!("/{name}")
+    }
+}
+
+#[test]
+fn every_file_of_the_bundle_is_embedded_and_nothing_else() {
+    let on_disk: BTreeSet<String> = fs::read_dir(assets())
+        .expect("the assets directory")
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    let embedded: BTreeSet<String> = matter_rs_ui::site()
+        .files()
+        .iter()
+        .map(|file| match file.path {
+            "/" => String::from("index.html"),
+            path => path.trim_start_matches('/').to_owned(),
+        })
+        .collect();
+    assert_eq!(embedded, on_disk);
+    for file in matter_rs_ui::site().files() {
+        let name = match file.path {
+            "/" => "index.html",
+            path => path.trim_start_matches('/'),
+        };
+        assert_eq!(file.body, asset(name), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn the_management_api_serves_the_bundle() {
+    let source = FakeSource::new(&scratch("ui-bundle"));
+    let token = Some(Secret::new(String::from(TOKEN)));
+    let app = router_with_site(Arc::new(source), token, matter_rs_ui::site());
+
+    for (name, content_type) in [
+        ("index.html", "text/html; charset=utf-8"),
+        ("style.css", "text/css; charset=utf-8"),
+        ("favicon.svg", "image/svg+xml"),
+        ("boot.js", "text/javascript; charset=utf-8"),
+        ("app.js", "text/javascript; charset=utf-8"),
+        ("app_bg.wasm", "application/wasm"),
+    ] {
+        // As a browser on another machine asks: no token, the server's own name.
+        let mut request = Request::builder()
+            .uri(served_path(name))
+            .header("host", "bridge.example:8080")
+            .body(Body::empty())
+            .unwrap();
+        let peer: std::net::SocketAddr = "192.168.1.20:50000".parse().unwrap();
+        request.extensions_mut().insert(ConnectInfo(peer));
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{name}");
+        let header = |header: &str| {
+            response
+                .headers()
+                .get(header)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        };
+        assert_eq!(
+            header("content-type").as_deref(),
+            Some(content_type),
+            "{name}"
+        );
+        assert_eq!(
+            header("content-security-policy").as_deref(),
+            Some(CONTENT_SECURITY_POLICY),
+            "{name}"
+        );
+        assert_eq!(header("x-content-type-options").as_deref(), Some("nosniff"));
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), asset(name), "{name}");
+    }
+}
+
+#[test]
+fn the_page_has_nothing_inline_and_loads_only_its_own_files() {
+    let page = asset_text("index.html");
+    let lower = page.to_lowercase();
+    // No inline script or style, no event handler attribute, nothing from another server: the
+    // content security policy would block each of them, and the page must not rely on that.
+    assert!(!lower.contains("<style"), "inline style sheet");
+    assert!(!lower.contains(" style="), "inline style attribute");
+    assert!(!lower.contains("javascript:"), "script URL");
+    assert!(
+        !lower.contains("http://") && !lower.contains("https://"),
+        "foreign URL"
+    );
+    for (index, _) in lower.match_indices(" on") {
+        let attribute: String = lower[index + 1..]
+            .chars()
+            .take_while(char::is_ascii_alphabetic)
+            .collect();
+        assert!(
+            !lower[index + 1 + attribute.len()..].starts_with('='),
+            "event handler attribute {attribute}"
+        );
+    }
+    let scripts: Vec<&str> = lower
+        .match_indices("<script")
+        .map(|(index, _)| {
+            let end = lower[index..].find('>').expect("the tag ends") + index;
+            &lower[index..=end]
+        })
+        .collect();
+    assert_eq!(scripts, ["<script type=\"module\" src=\"boot.js\">"]);
+    assert!(lower.contains("<script type=\"module\" src=\"boot.js\"></script>"));
+
+    // Every file the page and its start script name is part of the bundle, by a relative
+    // address, so that the UI also works behind a proxy that serves it below a path prefix.
+    let served: Vec<&str> = matter_rs_ui::site()
+        .files()
+        .iter()
+        .map(|file| file.path)
+        .collect();
+    for reference in ["favicon.svg", "style.css", "boot.js"] {
+        assert!(page.contains(&format!("=\"{reference}\"")), "{reference}");
+        assert!(
+            served.contains(&format!("/{reference}").as_str()),
+            "{reference}"
+        );
+    }
+    let boot = asset_text("boot.js");
+    assert!(boot.contains("from \"./app.js\""), "{boot}");
+    assert!(served.contains(&"/app.js") && served.contains(&"/app_bg.wasm"));
+}
+
+#[test]
+fn the_generated_files_are_a_module_and_its_glue() {
+    let wasm = asset("app_bg.wasm");
+    assert_eq!(&wasm[..8], b"\0asm\x01\0\0\0", "not a WebAssembly module");
+    let glue = asset_text("app.js");
+    // The glue finds the module next to itself and is an ES module with a default export.
+    assert!(
+        glue.contains("app_bg.wasm"),
+        "the glue does not name the module"
+    );
+    assert!(
+        glue.contains(" as default"),
+        "the glue has no default export"
+    );
+    // The policy has no `'unsafe-eval'`: the glue must not need it.
+    for forbidden in ["eval(", "new Function("] {
+        assert!(!glue.contains(forbidden), "the glue uses {forbidden}");
+    }
+    // Built with the paths of the machine mapped away: the bundle names no user and no
+    // checkout.
+    for needle in [&b"/home/"[..], b"/Users/", b"\\Users\\"] {
+        assert!(
+            !wasm.windows(needle.len()).any(|window| window == needle),
+            "the module contains a path of the machine that built it"
+        );
+    }
+}
+
+/// The code of every Rust source file of the browser application, without its comments.
+fn application_sources() -> Vec<(PathBuf, String)> {
+    fn walk(directory: &Path, found: &mut Vec<(PathBuf, String)>) {
+        for entry in fs::read_dir(directory).expect("a source directory") {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, found);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                // The code only: what a comment says is not what the application does.
+                let text: String = fs::read_to_string(&path)
+                    .expect("a source file")
+                    .lines()
+                    .filter(|line| !line.trim_start().starts_with("//"))
+                    .map(|line| format!("{line}\n"))
+                    .collect();
+                found.push((path, text));
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../ui-app/src"),
+        &mut found,
+    );
+    assert!(found.len() >= 4, "the application's sources were not found");
+    found
+}
+
+#[test]
+fn the_token_is_kept_in_the_session_storage_and_never_logged() {
+    let sources = application_sources();
+    // The token is exposed in one module only: the session, which keeps it in the session
+    // storage. (The `Authorization` header is written by `matter-rs-ui-core`.)
+    let exposing: Vec<String> = sources
+        .iter()
+        .filter(|(_, text)| text.contains(".expose()"))
+        .map(|(path, _)| path.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(exposing, ["session.rs"]);
+    let session = &sources
+        .iter()
+        .find(|(path, _)| path.ends_with("session.rs"))
+        .expect("the session module")
+        .1;
+    assert!(session.contains(".session_storage()"));
+
+    // Nowhere else: no storage that outlives the tab, no cookie, and nothing that writes to
+    // the browser's console or any other log.
+    for (path, text) in &sources {
+        for forbidden in [
+            "local_storage",
+            "cookie",
+            "console",
+            "log::",
+            "println!",
+            "dbg!",
+            "leptos::logging",
+            "alert",
+        ] {
+            assert!(
+                !text.replace("eprintln!", "").contains(forbidden),
+                "{} uses {forbidden}",
+                path.display()
+            );
+        }
+        // The only output is the hint of a host build, which has no token.
+        if text.contains("eprintln!") {
+            assert!(
+                path.ends_with("main.rs"),
+                "{} writes to stderr",
+                path.display()
+            );
+        }
+    }
+}

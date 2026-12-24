@@ -1,0 +1,32 @@
+[package]
+name = "matter-rs-ui"
+description = "The web UI of matter-rs as the service serves it: the built browser application, embedded, as a static site of the management API."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+# The management API serves the UI on its own address, behind its own gate; this crate hands
+# it the files.
+matter-rs-mgmt-api = { workspace = true, features = ["site"] }
+
+
+[dev-dependencies]
+# The tests drive the UI's own client logic against the real router of the management API,
+# over the fake source of that crate's tests.
+matter-rs-ui-core = { workspace = true }
+matter-rs-engine = { workspace = true, features = ["std"] }
+matter-rs-adapter-api = { workspace = true, features = ["std"] }
+matter-rs-config = { workspace = true, features = ["mgmt-api", "role-bridge", "adapter-mqtt"] }
+axum = { workspace = true }
+tower = { workspace = true }
+tokio = { workspace = true, features = ["rt", "macros"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+log = { workspace = true }
+
+[lints]
+workspace = true
