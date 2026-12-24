@@ -1004,8 +1004,6 @@ impl Inner {
                 deadline,
                 timed_out: false,
             });
-            // The product loop polls the deadline; it must see it to be woken by it.
-            state.wake();
         });
         shared
     }
@@ -1048,13 +1046,8 @@ impl Inner {
             }),
         });
         let first = events.next()?;
-        self.state.with(|state| {
-            let had_queued = !state.queued.is_empty();
-            state.queued.extend(events);
-            if !had_queued && !state.queued.is_empty() {
-                state.wake();
-            }
-        });
+        // Called by the task that pulls events, which takes the queued ones before it waits.
+        self.state.with(|state| state.queued.extend(events));
         Some(first)
     }
 
