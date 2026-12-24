@@ -222,7 +222,7 @@ mod bridge {
     use core::task::{Poll, Waker};
 
     use matter_rs_bridge::{
-        Bridge, CommandEvent, DeviceHandle, DeviceKey, DeviceSpec, InitialValues,
+        Bridge, CommandEvent, DeviceHandle, DeviceKey, DeviceOptions, DeviceSpec, InitialValues,
     };
 
     use super::{AdapterContext, Inner, RunState};
@@ -346,10 +346,26 @@ mod bridge {
             spec: impl Into<Arc<DeviceSpec>>,
             initial: InitialValues,
         ) -> Result<DeviceHandle, Error> {
+            self.add_with(spec, initial, DeviceOptions::default()).await
+        }
+
+        /// Adds a device with options, as [`add`](Self::add) does with the default ones: with
+        /// [`DeviceOptions::confirm_commands`] the device's typed commands reach the adapter
+        /// with a confirmation, which the adapter confirms once the device took the command.
+        ///
+        /// # Errors
+        ///
+        /// As [`add`](Self::add).
+        pub async fn add_with(
+            &self,
+            spec: impl Into<Arc<DeviceSpec>>,
+            initial: InitialValues,
+            options: DeviceOptions,
+        ) -> Result<DeviceHandle, Error> {
             let spec: Arc<DeviceSpec> = spec.into();
             let key = spec.key.clone();
             let newly_claimed = self.claim(&key)?;
-            let result = self.replace(spec, initial).await;
+            let result = self.replace(spec, initial, options).await;
             if result.is_err() && newly_claimed {
                 self.devices.ownership.release(&key, self.devices.slot);
             }
@@ -360,12 +376,13 @@ mod bridge {
             &self,
             spec: Arc<DeviceSpec>,
             initial: InitialValues,
+            options: DeviceOptions,
         ) -> Result<DeviceHandle, Error> {
             let bridge = &self.devices.bridge;
             if bridge.device(&spec.key).is_some() {
                 bridge.remove_device(&spec.key).await?;
             }
-            Ok(bridge.add_device(spec, initial).await?)
+            Ok(bridge.add_device_with(spec, initial, options).await?)
         }
 
         /// Removes a device from the bridge. The device stays owned by this adapter and keeps
@@ -883,6 +900,7 @@ mod tests {
                 key: key(name),
                 part: Some(0),
                 command: DeviceCommand::SetOnOff { on: true },
+                confirmation: None,
             }
         }
 

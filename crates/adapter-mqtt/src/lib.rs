@@ -21,6 +21,8 @@
 //! - [`mapping::resolve`] turns a device definition into topics and [`Transform`]s and reports
 //!   every problem with its key path; the configuration loader runs it for its diagnostics.
 //! - [`payload`] parses whatever a broker delivers without a panic; the `fuzz/` crate feeds it.
+//! - [`echo`] says which status report of a device confirms a command, for devices whose
+//!   commands wait for their confirmation (`confirm_commands`).
 //! - [`events`] turns the action values of buttons and remotes into the Switch cluster events
 //!   of a `generic-switch` part, through the `events` table of its mapping.
 //! - [`commissioning`] reads the instance's one `set` item, `<name>/set/commissioning/window_open`,
@@ -50,6 +52,8 @@ pub mod availability;
 #[cfg(feature = "role-bridge")]
 pub mod commissioning;
 mod config;
+#[cfg(feature = "role-bridge")]
+pub mod echo;
 mod error;
 #[cfg(feature = "role-bridge")]
 pub mod events;

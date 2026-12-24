@@ -7,7 +7,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::future::Future;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::task::{Poll, Waker};
 use core::time::Duration;
 
@@ -84,6 +84,40 @@ impl fmt::Debug for Options {
     }
 }
 
+/// How the bridge treats one device, beyond its specification; given to
+/// [`Bridge::add_device_with`]. Start from [`Default`] and switch on what differs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DeviceOptions {
+    /// Answer the typed commands of the device only after the adapter confirmed them.
+    ///
+    /// Off (the default), the bridge answers a typed command at once with `Success`, sets the
+    /// target values it defines and tells the adapter afterwards. On, every typed command that
+    /// asks the device to do something ([`DeviceCommand::confirmable`]) reaches the adapter
+    /// with a [`Confirmation`]: the bridge sets the target values and answers `Success` only
+    /// when the adapter confirms, and answers `Failure` without any change when the adapter
+    /// fails it, drops it or lets the response timeout pass. The Matter client waits that long,
+    /// so every command takes as long as the device needs to show it took it.
+    pub confirm_commands: bool,
+}
+
+impl DeviceOptions {
+    /// The default options: commands are answered at once.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            confirm_commands: false,
+        }
+    }
+
+    /// The options with [`confirm_commands`](Self::confirm_commands) set to `confirm`.
+    #[must_use]
+    pub const fn with_confirm_commands(mut self, confirm: bool) -> Self {
+        self.confirm_commands = confirm;
+        self
+    }
+}
+
 /// A running bridge.
 ///
 /// Created by [`Bridge::start`]; adapters add devices with [`Bridge::add_device`] and receive
@@ -149,6 +183,8 @@ struct Device {
     unknown: Vec<(PartIndex, Attribute, bool)>,
     /// The layout the remembered values belong to; empty when nothing is remembered.
     layout: Vec<u8>,
+    /// Whether the device's typed commands wait for the adapter's confirmation.
+    confirm: bool,
 }
 
 impl Device {
@@ -166,6 +202,14 @@ impl Device {
             .iter()
             .find(|e| e.plan.part.is_none())
             .unwrap_or(&self.endpoints[0])
+    }
+
+    /// Whether the device is marked reachable.
+    fn is_reachable(&self) -> bool {
+        self.top()
+            .values
+            .get(&(bridged_device::CLUSTER, bridged_device::REACHABLE))
+            .is_some_and(|value| *value == Value::Bool(true))
     }
 }
 
@@ -189,6 +233,35 @@ struct Travel {
 struct PendingShared {
     answered: AtomicBool,
     dropped: AtomicBool,
+}
+
+/// The commands of one Matter request that wait for the adapter's confirmation, and what the
+/// bridge does once all of them are confirmed.
+struct Group {
+    /// How many of the commands are not confirmed yet.
+    remaining: AtomicUsize,
+    /// What the request changes; taken by the last confirmation.
+    deferred: Lock<Option<Deferred>>,
+}
+
+/// What a confirmed request changes: the attribute values its translation produced, and for a
+/// write the written value.
+struct Deferred {
+    endpoint: EndpointId,
+    changes: Vec<(ClusterId, AttributeId, Value)>,
+    /// Whether the request moves a window covering, whose movement the bridge then tracks.
+    covering: bool,
+    write: Option<DeferredWrite>,
+}
+
+/// A write that waits for the confirmation of its commands.
+struct DeferredWrite {
+    key: DeviceKey,
+    slot_part: u16,
+    cluster: ClusterId,
+    attribute: AttributeId,
+    stored: Value,
+    persist: bool,
 }
 
 impl State {
@@ -342,6 +415,22 @@ impl Bridge {
         spec: impl Into<Arc<DeviceSpec>>,
         initial: InitialValues,
     ) -> Result<DeviceHandle, Error> {
+        self.add_device_with(spec, initial, DeviceOptions::default())
+            .await
+    }
+
+    /// Adds a device with options; [`add_device`](Self::add_device) is this with the default
+    /// [`DeviceOptions`].
+    ///
+    /// # Errors
+    ///
+    /// As [`add_device`](Self::add_device).
+    pub async fn add_device_with(
+        &self,
+        spec: impl Into<Arc<DeviceSpec>>,
+        initial: InitialValues,
+        options: DeviceOptions,
+    ) -> Result<DeviceHandle, Error> {
         let spec: Arc<DeviceSpec> = spec.into();
         let inner = &self.inner;
         let key = spec.key.clone();
@@ -430,6 +519,7 @@ impl Bridge {
                 persisted,
                 unknown,
                 layout,
+                confirm: options.confirm_commands,
             };
             for change in start_up_changes {
                 if let Some(planned) = device.endpoint_mut(change.endpoint) {
@@ -897,7 +987,8 @@ impl Inner {
         }
     }
 
-    fn register_pending(self: &Arc<Self>, correlation: Correlation) -> ResponseHandle {
+    /// Registers a request that waits for the adapter's answer, under the response timeout.
+    fn register(&self, correlation: Correlation) -> Arc<PendingShared> {
         let shared = Arc::new(PendingShared {
             answered: AtomicBool::new(false),
             dropped: AtomicBool::new(false),
@@ -914,12 +1005,104 @@ impl Inner {
                 timed_out: false,
             });
         });
+        shared
+    }
+
+    fn register_pending(self: &Arc<Self>, correlation: Correlation) -> ResponseHandle {
         ResponseHandle {
             inner: Arc::clone(self),
             correlation,
-            shared,
+            shared: self.register(correlation),
             write: None,
         }
+    }
+
+    /// Registers a request whose commands wait for the adapter's confirmation and hands the
+    /// commands out, each with its confirmation: the first back, the rest queued. Nothing of
+    /// `deferred` happens before the last of them is confirmed.
+    fn defer(
+        self: &Arc<Self>,
+        correlation: Correlation,
+        key: DeviceKey,
+        part: Option<PartIndex>,
+        commands: Vec<DeviceCommand>,
+        deferred: Deferred,
+    ) -> Option<CommandEvent> {
+        let shared = self.register(correlation);
+        let group = Arc::new(Group {
+            remaining: AtomicUsize::new(commands.len()),
+            deferred: Lock::new(Some(deferred)),
+        });
+        let mut events = commands.into_iter().map(|command| CommandEvent {
+            key: key.clone(),
+            part,
+            command,
+            confirmation: Some(Confirmation {
+                inner: Arc::clone(self),
+                correlation,
+                shared: Arc::clone(&shared),
+                group: Arc::clone(&group),
+                settled: false,
+            }),
+        });
+        let first = events.next()?;
+        // Called by the task that pulls events, which takes the queued ones before it waits.
+        self.state.with(|state| state.queued.extend(events));
+        Some(first)
+    }
+
+    /// Carries out a request whose commands were all confirmed and answers it.
+    async fn complete(&self, correlation: Correlation, deferred: Deferred) -> Status {
+        let Deferred {
+            endpoint,
+            changes,
+            covering,
+            write,
+        } = deferred;
+        let status = match write {
+            Some(write) => {
+                let persisted = !write.persist
+                    || self
+                        .persist(
+                            &write.key,
+                            write.slot_part,
+                            write.cluster,
+                            write.attribute,
+                            &write.stored,
+                        )
+                        .is_ok();
+                let status = if persisted {
+                    Status::Success
+                } else {
+                    Status::Failure
+                };
+                let _ = self
+                    .node
+                    .respond(correlation, Response::status(status))
+                    .await;
+                if status.is_success() {
+                    self.state.with(|state| {
+                        state.store_value(endpoint, write.cluster, write.attribute, write.stored);
+                    });
+                    // As for a write answered at once: a value the engine refuses now is the
+                    // adapter's to correct with its next report.
+                    let _ = self.apply(endpoint, changes, Status::Success).await;
+                }
+                status
+            }
+            None => {
+                let status = self.apply(endpoint, changes, Status::Success).await;
+                let _ = self
+                    .node
+                    .respond(correlation, Response::status(status))
+                    .await;
+                status
+            }
+        };
+        if status.is_success() && covering {
+            self.track_travel(endpoint, false);
+        }
+        status
     }
 
     async fn handle_command(
@@ -931,14 +1114,15 @@ impl Inner {
         payload: &Value,
     ) -> Option<CommandEvent> {
         let translated = self.state.with(|state| {
-            let (key, _, planned) = state.device_of(endpoint)?;
+            let (key, device, planned) = state.device_of(endpoint)?;
             Some((
                 key.clone(),
                 planned.plan.part,
+                device.confirm,
                 translate_command(planned, cluster, command, payload),
             ))
         });
-        let Some((key, part, outcome)) = translated else {
+        let Some((key, part, confirm, outcome)) = translated else {
             let _ = self
                 .node
                 .respond(correlation, Response::status(Status::UnsupportedEndpoint))
@@ -946,6 +1130,19 @@ impl Inner {
             return None;
         };
         match outcome {
+            CommandOutcome::Handled(translation)
+                if confirm
+                    && translation.status.is_success()
+                    && translation.commands.iter().any(DeviceCommand::confirmable) =>
+            {
+                let deferred = Deferred {
+                    endpoint,
+                    changes: translation.changes,
+                    covering: cluster == window_covering::CLUSTER,
+                    write: None,
+                };
+                self.defer(correlation, key, part, translation.commands, deferred)
+            }
             CommandOutcome::Handled(translation) => {
                 let status = self
                     .apply(endpoint, translation.changes, translation.status)
@@ -974,6 +1171,7 @@ impl Inner {
                         payload: payload.clone(),
                         response,
                     },
+                    confirmation: None,
                 })
             }
         }
@@ -988,15 +1186,16 @@ impl Inner {
         value: Value,
     ) -> Option<CommandEvent> {
         let translated = self.state.with(|state| {
-            let (key, _, planned) = state.device_of(endpoint)?;
+            let (key, device, planned) = state.device_of(endpoint)?;
             Some((
                 key.clone(),
                 planned.plan.part,
                 planned.slot_part,
+                device.confirm,
                 translate_write(planned, cluster, attribute, &value),
             ))
         });
-        let Some((key, part, slot_part, outcome)) = translated else {
+        let Some((key, part, slot_part, confirm, outcome)) = translated else {
             let _ = self
                 .node
                 .respond(correlation, Response::status(Status::UnsupportedEndpoint))
@@ -1004,6 +1203,27 @@ impl Inner {
             return None;
         };
         match outcome {
+            WriteOutcome::Accepted {
+                stored,
+                persist,
+                changes,
+                commands,
+            } if confirm && commands.iter().any(DeviceCommand::confirmable) => {
+                let deferred = Deferred {
+                    endpoint,
+                    changes,
+                    covering: false,
+                    write: Some(DeferredWrite {
+                        key: key.clone(),
+                        slot_part,
+                        cluster,
+                        attribute,
+                        stored,
+                        persist,
+                    }),
+                };
+                self.defer(correlation, key, part, commands, deferred)
+            }
             WriteOutcome::Accepted {
                 stored,
                 persist,
@@ -1056,6 +1276,7 @@ impl Inner {
                         value,
                         response,
                     },
+                    confirmation: None,
                 })
             }
         }
@@ -1107,6 +1328,7 @@ impl Inner {
                     key: key.clone(),
                     part,
                     command,
+                    confirmation: None,
                 });
             }
         });
@@ -1114,6 +1336,7 @@ impl Inner {
             key,
             part,
             command: first,
+            confirmation: None,
         })
     }
 
@@ -1321,6 +1544,7 @@ fn start_up(
                 key: key.clone(),
                 part: endpoint.plan.part,
                 command,
+                confirmation: None,
             });
         };
         if let Some(Value::U8(start_up)) = get(Attribute::StartUpOnOff)
@@ -1639,14 +1863,19 @@ impl DeviceHandle {
             state
                 .devices
                 .get(&self.key)
-                .and_then(|device| {
-                    device
-                        .top()
-                        .values
-                        .get(&(bridged_device::CLUSTER, bridged_device::REACHABLE))
-                        .cloned()
-                })
-                .is_some_and(|value| value == Value::Bool(true))
+                .is_some_and(Device::is_reachable)
+        })
+    }
+
+    /// Whether the device's typed commands wait for the adapter's confirmation
+    /// ([`DeviceOptions::confirm_commands`]); `false` for a removed device.
+    #[must_use]
+    pub fn confirms_commands(&self) -> bool {
+        self.inner.state.with(|state| {
+            state
+                .devices
+                .get(&self.key)
+                .is_some_and(|device| device.confirm)
         })
     }
 
@@ -1802,6 +2031,130 @@ impl ResponseHandle {
 impl Drop for ResponseHandle {
     fn drop(&mut self) {
         if !self.shared.answered.load(Ordering::Acquire) {
+            self.shared.dropped.store(true, Ordering::Release);
+            self.inner.state.with(State::wake);
+        }
+    }
+}
+
+/// The adapter's way to confirm a typed command of a device in confirm mode
+/// ([`DeviceOptions::confirm_commands`]).
+///
+/// The Matter client waits until the request is answered. A request that became several
+/// commands (a setpoint that moves the other one with it) hands each its own confirmation, and
+/// the request succeeds when all of them are confirmed. Then the bridge sets the target values
+/// and answers `Success`. The first [`fail`](Self::fail) answers the request with its status; a
+/// confirmation dropped unanswered or the response timeout answers `Failure`. Nothing of the
+/// request is set unless it succeeds.
+pub struct Confirmation {
+    inner: Arc<Inner>,
+    correlation: Correlation,
+    shared: Arc<PendingShared>,
+    group: Arc<Group>,
+    /// Whether this handle has confirmed or failed; a handle dropped before counts as a failure.
+    settled: bool,
+}
+
+impl fmt::Debug for Confirmation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Confirmation")
+            .field("correlation", &self.correlation)
+            .field("answered", &self.is_answered())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for Confirmation {
+    fn eq(&self, other: &Self) -> bool {
+        self.correlation == other.correlation
+    }
+}
+
+impl Confirmation {
+    /// The correlation of the request, for diagnostics.
+    #[must_use]
+    pub fn correlation(&self) -> Correlation {
+        self.correlation
+    }
+
+    /// How long the bridge waits for the confirmation, counted from the moment the request
+    /// arrived; past that it answers `Failure`. An adapter that waits for an echo of the device
+    /// can give up at the same time.
+    #[must_use]
+    pub fn timeout(&self) -> Duration {
+        self.inner.response_timeout
+    }
+
+    /// Whether the request is answered already: confirmed, failed, or timed out.
+    #[must_use]
+    pub fn is_answered(&self) -> bool {
+        self.shared.answered.load(Ordering::Acquire)
+    }
+
+    /// Confirms the command: the device took it. The last confirmation of a request sets its
+    /// target values and answers the client with `Success`, or `Failure` when the engine or
+    /// the storage refuses them. Returns the status the client got, or `None` while other
+    /// commands of the request still wait for theirs.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Engine`] with [`matter_rs_engine::Error::UnknownCorrelation`] when the request
+    /// was answered already: failed, or timed out.
+    pub async fn confirm(mut self) -> Result<Option<Status>, Error> {
+        self.settled = true;
+        if self.is_answered() {
+            return Err(self.answered_already());
+        }
+        if self.group.remaining.fetch_sub(1, Ordering::AcqRel) > 1 {
+            return Ok(None);
+        }
+        if self.shared.answered.swap(true, Ordering::AcqRel) {
+            return Err(self.answered_already());
+        }
+        self.forget_pending();
+        let Some(deferred) = self.group.deferred.with(Option::take) else {
+            return Err(self.answered_already());
+        };
+        Ok(Some(self.inner.complete(self.correlation, deferred).await))
+    }
+
+    /// Fails the command with a status: the device did not take it. The request is answered
+    /// with `status` and nothing of it is set.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Engine`] with [`matter_rs_engine::Error::UnknownCorrelation`] when the request
+    /// was answered already; the engine's other errors, wrapped.
+    pub async fn fail(mut self, status: Status) -> Result<(), Error> {
+        self.settled = true;
+        if self.shared.answered.swap(true, Ordering::AcqRel) {
+            return Err(self.answered_already());
+        }
+        self.forget_pending();
+        self.group.deferred.with(Option::take);
+        Ok(self
+            .inner
+            .node
+            .respond(self.correlation, Response::status(status))
+            .await?)
+    }
+
+    fn answered_already(&self) -> Error {
+        Error::Engine(matter_rs_engine::Error::UnknownCorrelation(
+            self.correlation,
+        ))
+    }
+
+    fn forget_pending(&self) {
+        self.inner.state.with(|state| {
+            state.pending.retain(|p| p.correlation != self.correlation);
+        });
+    }
+}
+
+impl Drop for Confirmation {
+    fn drop(&mut self) {
+        if !self.settled && !self.shared.answered.load(Ordering::Acquire) {
             self.shared.dropped.store(true, Ordering::Release);
             self.inner.state.with(State::wake);
         }

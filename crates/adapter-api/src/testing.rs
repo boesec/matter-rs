@@ -25,7 +25,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use matter_rs_bridge::{
-    Attribute, CommandEvent, DeviceHandle, DeviceKey, DeviceSpec, InitialValues, PartIndex,
+    Attribute, CommandEvent, DeviceHandle, DeviceKey, DeviceOptions, DeviceSpec, InitialValues,
+    PartIndex,
 };
 use matter_rs_engine::{BoxFuture, Value};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -87,6 +88,7 @@ enum Action {
     AddDevice {
         spec: DeviceSpec,
         initial: InitialValues,
+        options: DeviceOptions,
         reply: oneshot::Sender<Result<DeviceHandle, Error>>,
     },
     RemoveDevice {
@@ -246,10 +248,26 @@ impl MockControl {
         spec: DeviceSpec,
         initial: InitialValues,
     ) -> Result<DeviceHandle, Error> {
+        self.add_device_with(spec, initial, DeviceOptions::default())
+            .await
+    }
+
+    /// Makes the running adapter add a device with options through its context.
+    ///
+    /// # Errors
+    ///
+    /// The registrar's error; [`Error::Internal`] when no run is active to execute the action.
+    pub async fn add_device_with(
+        &self,
+        spec: DeviceSpec,
+        initial: InitialValues,
+        options: DeviceOptions,
+    ) -> Result<DeviceHandle, Error> {
         let (reply, answer) = oneshot::channel();
         self.push(Action::AddDevice {
             spec,
             initial,
+            options,
             reply,
         });
         answer.await.unwrap_or_else(|_| Err(not_running()))
@@ -395,9 +413,11 @@ impl Adapter for MockAdapter {
                         Action::AddDevice {
                             spec,
                             initial,
+                            options,
                             reply,
                         } => {
-                            let _ = reply.send(ctx.devices().add(spec, initial).await);
+                            let _ =
+                                reply.send(ctx.devices().add_with(spec, initial, options).await);
                         }
                         Action::RemoveDevice { key, reply } => {
                             let _ = reply.send(ctx.devices().remove(&key).await);

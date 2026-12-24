@@ -384,6 +384,51 @@ A command of a Matter controller becomes a publish to the item's `set` topic (se
 While the broker connection is down nothing can be published; a `set` that falls into that
 window is dropped with a log line, and the bridge keeps serving the target value.
 
+#### Confirmed commands: `confirm_commands`
+
+By default the bridge answers a controller's command at once with `SUCCESS`, serves the target
+value and then publishes the `set`; whether the device took it shows only in the source's next
+status message. With `confirm_commands = true` in the adapter table, or in a device's `mapping`
+(which wins over the adapter's setting for that device), the controller is answered only once
+the device's source reported, on a status topic of the device, that the device took the
+command:
+
+| Command | What counts as the echo |
+|---|---|
+| On, Off, Toggle | `on-off` reports the commanded state |
+| MoveToLevel and friends | `level` reports the commanded level, or a level between the one before the command and the commanded one (the lamp is on its way, for example over a transition); for the `WithOnOff` variants `on-off` reports the commanded state as well, and one that switches the light off waits for `on-off` alone |
+| MoveToColorTemperature, MoveToHue, MoveToSaturation, MoveToHueAndSaturation, MoveToColor | each commanded attribute (`color-temperature`, `hue`, `saturation`, `color-x` and `color-y`) reports its commanded value or a value on the way to it |
+| UpOrOpen, DownOrClose | `position` reports the end position or a position on the way to it, or `moving` reports `opening` or `closing` respectively |
+| StopMotion | `moving` reports `stopped` |
+| GoToLiftPercentage | `position` reports the target or a position on the way to it, or `moving` reports the direction towards the target (any movement when the position before was not known) |
+| GoToTiltPercentage | `tilt` reports the target or a position on the way to it, or `moving` reports any movement |
+| A write of a setpoint, SetpointRaiseLower | every setpoint that changed reports its commanded value |
+| A write of `SystemMode` | `system-mode` reports the commanded mode |
+
+- The commanded value is compared as the source would echo it: published through the item's
+  transform and read back, so a scale that rounds (a level of 200 is `79` %, read back as 201)
+  is still an echo.
+- A requirement the device meets already when the command arrives counts as met: switching
+  on a lamp that its source reports as on, or opening a covering that is open, is answered at
+  once.
+- The bridge sets the target values (and, for a covering, starts the movement it shows) only
+  with the echo. Without an echo within the bridge's response timeout of 3 seconds the
+  controller gets `FAILURE` and nothing changes; an echo after that changes the attributes like
+  any report, but the command stays failed.
+- A device that is unreachable, or a `set` that cannot be published because the broker
+  connection is down, is answered `FAILURE` at once, without waiting.
+- A command the mapping cannot show, because the item it would be echoed on has no status
+  topic (a fixed `value`, a covering without `position` and `moving`, a stop without
+  `moving`), is answered at once as without the option, with a line at `debug` naming the
+  device's source. A loaded configuration warns about every device in confirm mode with such
+  commands. Identify and TriggerEffect publish nothing and are always answered at once; so are
+  renames and the writable attributes the bridge keeps itself.
+
+The price is latency: every command takes as long as the device needs to report, and a
+controller that sends a burst of commands waits for each. A source that does not report
+promptly, or reports only on change and never after a command that changes nothing, is better
+left without the option.
+
 ### 2.6 Devices that change while the instance runs
 
 When the service reloads its configuration (`SIGHUP`, or the management API) and only the
@@ -776,6 +821,10 @@ right after its queries twice in a row, is logged once at `warn`.
 A change of the devices is logged at `info` with the number of added, changed and removed
 devices, followed by a line per device and by the number of topics that were subscribed;
 unsubscribed topics are logged at `debug`.
+
+A [confirmed command](#confirmed-commands-confirm_commands) that fails (no echo within the
+response timeout, an unreachable device, a `set` that could not be published) is logged with one
+line at `info` that names the device and nothing of the command.
 
 ## 5. Importing the devices of Zigbee2MQTT
 

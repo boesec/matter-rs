@@ -378,6 +378,7 @@ pub fn map_device(device: &Device, options: &ImportOptions<'_>) -> Mapped {
             events,
             travel_timeout: None,
             parts: part_mappings,
+            confirm_commands: None,
         },
         id,
         ieee_address,
