@@ -883,6 +883,36 @@ fn bdbi_unique_id_is_stable() {
     second.stop();
 }
 
+/// A composed device is one bridged device: its name, unique id and reachability are on the
+/// parent, and its parts carry none of them.
+#[test]
+fn a_composed_device_has_one_identity_on_its_parent() {
+    let harness = Harness::start();
+    let (spec, initial) = composed_strip();
+    let strip = harness.add(spec, initial);
+    let read = |id: u16, attribute| harness.fake.read(ep(id), bdbi::CLUSTER, attribute);
+    assert_eq!(read(2, bdbi::NODE_LABEL), Some(Value::from("Power strip")));
+    assert_eq!(read(2, bdbi::UNIQUE_ID), Some(Value::from("strip")));
+    assert_eq!(read(2, bdbi::REACHABLE), Some(Value::Bool(true)));
+    for child in 3..=5 {
+        assert_eq!(read(child, bdbi::NODE_LABEL), None);
+        assert_eq!(read(child, bdbi::UNIQUE_ID), None);
+        assert_eq!(read(child, bdbi::REACHABLE), None);
+    }
+    block_on(strip.set_reachable(false)).unwrap();
+    let events: Vec<EndpointId> = harness
+        .fake
+        .event_log()
+        .iter()
+        .map(|event| event.endpoint)
+        .collect();
+    assert_eq!(events, vec![ep(2)]);
+    // Removing the device removes the parent and its children.
+    block_on(harness.bridge.remove_device(&key("strip"))).unwrap();
+    assert!(harness.fake.endpoints().is_empty());
+    harness.stop();
+}
+
 #[test]
 fn node_label_write_is_rename() {
     let storage = Arc::new(MemoryStorage::new());
