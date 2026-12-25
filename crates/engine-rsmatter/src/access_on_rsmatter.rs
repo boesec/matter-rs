@@ -40,6 +40,7 @@ use rs_matter::utils::sync::Notification;
 
 use crate::channel::Shared;
 use crate::handler::{DynamicHandler, TableMetadata};
+use crate::matter::new_matter;
 use crate::node::block_on;
 use crate::store::{FacadeKvStore, KeyIndex};
 use crate::table::Table;
@@ -202,7 +203,7 @@ fn write_with(privilege: Privilege, attributes: &[(ClusterId, AttributeId)]) -> 
 
     // The engine's node, built like the running node but on the in-memory network.
     let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
-    let node = Matter::new(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, 5540);
+    let node = new_matter(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, 5540);
     let index = Arc::new(KeyIndex::load(Arc::clone(&storage)).unwrap());
     let kv = node.kv(FacadeKvStore::new(storage, index));
     node.startup(&kv).unwrap();
@@ -235,7 +236,7 @@ fn write_with(privilege: Privilege, attributes: &[(ClusterId, AttributeId)]) -> 
     let responder = DefaultResponder::new(&im);
 
     // The controller: a bare node with the other side of the session.
-    let controller = Matter::new(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, 5541);
+    let controller = new_matter(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, 5541);
     let controller_session = join(&controller, &crypto, CONTROLLER_ID, NODE_ID);
 
     let to_node = Rc::new(Wire::default());

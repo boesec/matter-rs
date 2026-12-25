@@ -836,7 +836,6 @@ mod tests {
         AttestationTrust, ControllerEvent, ControllerIdentity, Error, MemoryStorage, NodeId,
         StopReason, Storage, SubscriptionId, SubscriptionLossCause, VendorId,
     };
-    use rs_matter::Matter;
     use rs_matter::crypto::test_only_crypto;
     use rs_matter::dm::devices::test::{TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
     use rs_matter::im::ReportDataResp;
@@ -846,6 +845,7 @@ mod tests {
     use super::super::interact::{Gathered, Link};
     use super::super::{ControllerOptions, ControllerShared};
     use super::{Controller, Settings};
+    use crate::matter::{OwnedMatter, new_matter};
     use crate::store::{FacadeKvStore, KeyIndex};
 
     const DEVICE: NodeId = NodeId::new(0x4001);
@@ -854,7 +854,7 @@ mod tests {
     /// A controller started on a node that runs nothing: the session table is filled by hand,
     /// as the handshakes with a device would fill it.
     struct Bench {
-        matter: Matter<'static>,
+        matter: OwnedMatter<'static>,
         controller: Controller,
         shared: Arc<ControllerShared>,
     }
@@ -866,7 +866,7 @@ mod tests {
 
         fn trusting(trust: &AttestationTrust) -> Self {
             let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
-            let matter = Matter::new(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, 5540);
+            let matter = new_matter(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, 5540);
             let index = Arc::new(KeyIndex::load(Arc::clone(&storage)).unwrap());
             let kv = matter.kv(FacadeKvStore::new(Arc::clone(&storage), index));
             matter.startup(&kv).unwrap();

@@ -21,7 +21,6 @@ use matter_rs_engine::{
     Event, FabricIndex, MemoryStorage, NetworkConfig, NodeIdentity, NodeRole, ProductId, Response,
     Running, Secret, Status, StopReason, Storage, Value, VendorId, Window,
 };
-use rs_matter::Matter;
 use rs_matter::cert::r#gen::VALID_FOREVER;
 use rs_matter::crypto::{
     CanonAeadKeyRef, CanonPkcSecretKey, Crypto, SecretKey, SigningSecretKey, test_only_crypto,
@@ -33,6 +32,7 @@ use rs_matter::onboard::noc::NocGenerator;
 use rs_matter::transport::network::mdns::{MDNS_IPV4_BROADCAST_ADDR, MDNS_PORT};
 
 use crate::engine::RsMatterEngine;
+use crate::matter::new_matter;
 use crate::network;
 use crate::store::{FacadeKvStore, KeyIndex};
 
@@ -450,7 +450,7 @@ pub(crate) fn install_fabric(storage: &Arc<dyn Storage>, fabric_id: u64, node_id
         .expect("node certificate");
 
     // A node object only for its fabric table and persistence; it never runs.
-    let matter = Matter::new(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, 5540);
+    let matter = new_matter(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, 5540);
     let index = Arc::new(KeyIndex::load(Arc::clone(storage)).expect("key index"));
     let kv = matter.kv(FacadeKvStore::new(Arc::clone(storage), index));
     matter.with_state(|state| {

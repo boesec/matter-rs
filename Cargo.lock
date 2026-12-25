@@ -2452,6 +2452,7 @@ dependencies = [
  "if-addrs",
  "log",
  "matter-rs-engine",
+ "pinned-init",
  "rand 0.10.3",
  "rs-matter",
  "rs-matter-macros",
@@ -3606,7 +3607,7 @@ dependencies = [
 [[package]]
 name = "rs-matter"
 version = "0.5.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=a6785099f09055d57bb6185b69c4f67f34b3daf3#a6785099f09055d57bb6185b69c4f67f34b3daf3"
+source = "git+https://github.com/boesec/rs-matter?rev=f2b61449a59bf2407c32eb2cc1b8fc4fb404258a#f2b61449a59bf2407c32eb2cc1b8fc4fb404258a"
 dependencies = [
  "bitflags 2.13.2",
  "defmt",
@@ -3635,7 +3636,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-bdx"
 version = "0.5.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=a6785099f09055d57bb6185b69c4f67f34b3daf3#a6785099f09055d57bb6185b69c4f67f34b3daf3"
+source = "git+https://github.com/boesec/rs-matter?rev=f2b61449a59bf2407c32eb2cc1b8fc4fb404258a#f2b61449a59bf2407c32eb2cc1b8fc4fb404258a"
 dependencies = [
  "defmt",
  "log",
@@ -3649,7 +3650,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-cert"
 version = "0.5.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=a6785099f09055d57bb6185b69c4f67f34b3daf3#a6785099f09055d57bb6185b69c4f67f34b3daf3"
+source = "git+https://github.com/boesec/rs-matter?rev=f2b61449a59bf2407c32eb2cc1b8fc4fb404258a#f2b61449a59bf2407c32eb2cc1b8fc4fb404258a"
 dependencies = [
  "defmt",
  "der",
@@ -3666,7 +3667,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-codegen"
 version = "0.5.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=a6785099f09055d57bb6185b69c4f67f34b3daf3#a6785099f09055d57bb6185b69c4f67f34b3daf3"
+source = "git+https://github.com/boesec/rs-matter?rev=f2b61449a59bf2407c32eb2cc1b8fc4fb404258a#f2b61449a59bf2407c32eb2cc1b8fc4fb404258a"
 dependencies = [
  "convert_case 0.6.0",
  "miette",
@@ -3685,7 +3686,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-crypto"
 version = "0.5.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=a6785099f09055d57bb6185b69c4f67f34b3daf3#a6785099f09055d57bb6185b69c4f67f34b3daf3"
+source = "git+https://github.com/boesec/rs-matter?rev=f2b61449a59bf2407c32eb2cc1b8fc4fb404258a#f2b61449a59bf2407c32eb2cc1b8fc4fb404258a"
 dependencies = [
  "aes",
  "ccm",
@@ -3714,7 +3715,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-dm"
 version = "0.5.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=a6785099f09055d57bb6185b69c4f67f34b3daf3#a6785099f09055d57bb6185b69c4f67f34b3daf3"
+source = "git+https://github.com/boesec/rs-matter?rev=f2b61449a59bf2407c32eb2cc1b8fc4fb404258a#f2b61449a59bf2407c32eb2cc1b8fc4fb404258a"
 dependencies = [
  "async-channel",
  "bitflags 2.13.2",
@@ -3745,7 +3746,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-dm-clusters"
 version = "0.5.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=a6785099f09055d57bb6185b69c4f67f34b3daf3#a6785099f09055d57bb6185b69c4f67f34b3daf3"
+source = "git+https://github.com/boesec/rs-matter?rev=f2b61449a59bf2407c32eb2cc1b8fc4fb404258a#f2b61449a59bf2407c32eb2cc1b8fc4fb404258a"
 dependencies = [
  "bitflags 2.13.2",
  "defmt",
@@ -3760,7 +3761,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-dm-core"
 version = "0.5.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=a6785099f09055d57bb6185b69c4f67f34b3daf3#a6785099f09055d57bb6185b69c4f67f34b3daf3"
+source = "git+https://github.com/boesec/rs-matter?rev=f2b61449a59bf2407c32eb2cc1b8fc4fb404258a#f2b61449a59bf2407c32eb2cc1b8fc4fb404258a"
 dependencies = [
  "cfg-if",
  "defmt",
@@ -3777,7 +3778,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-im"
 version = "0.5.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=a6785099f09055d57bb6185b69c4f67f34b3daf3#a6785099f09055d57bb6185b69c4f67f34b3daf3"
+source = "git+https://github.com/boesec/rs-matter?rev=f2b61449a59bf2407c32eb2cc1b8fc4fb404258a#f2b61449a59bf2407c32eb2cc1b8fc4fb404258a"
 dependencies = [
  "defmt",
  "log",
@@ -3794,7 +3795,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-im-core"
 version = "0.5.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=a6785099f09055d57bb6185b69c4f67f34b3daf3#a6785099f09055d57bb6185b69c4f67f34b3daf3"
+source = "git+https://github.com/boesec/rs-matter?rev=f2b61449a59bf2407c32eb2cc1b8fc4fb404258a#f2b61449a59bf2407c32eb2cc1b8fc4fb404258a"
 dependencies = [
  "defmt",
  "log",
@@ -3809,7 +3810,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-macros"
 version = "0.5.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=a6785099f09055d57bb6185b69c4f67f34b3daf3#a6785099f09055d57bb6185b69c4f67f34b3daf3"
+source = "git+https://github.com/boesec/rs-matter?rev=f2b61449a59bf2407c32eb2cc1b8fc4fb404258a#f2b61449a59bf2407c32eb2cc1b8fc4fb404258a"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -3820,7 +3821,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-node"
 version = "0.5.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=a6785099f09055d57bb6185b69c4f67f34b3daf3#a6785099f09055d57bb6185b69c4f67f34b3daf3"
+source = "git+https://github.com/boesec/rs-matter?rev=f2b61449a59bf2407c32eb2cc1b8fc4fb404258a#f2b61449a59bf2407c32eb2cc1b8fc4fb404258a"
 dependencies = [
  "defmt",
  "log",
@@ -3840,7 +3841,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-node-core"
 version = "0.5.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=a6785099f09055d57bb6185b69c4f67f34b3daf3#a6785099f09055d57bb6185b69c4f67f34b3daf3"
+source = "git+https://github.com/boesec/rs-matter?rev=f2b61449a59bf2407c32eb2cc1b8fc4fb404258a#f2b61449a59bf2407c32eb2cc1b8fc4fb404258a"
 dependencies = [
  "bitflags 2.13.2",
  "cfg-if",
@@ -3861,7 +3862,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-onboard"
 version = "0.5.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=a6785099f09055d57bb6185b69c4f67f34b3daf3#a6785099f09055d57bb6185b69c4f67f34b3daf3"
+source = "git+https://github.com/boesec/rs-matter?rev=f2b61449a59bf2407c32eb2cc1b8fc4fb404258a#f2b61449a59bf2407c32eb2cc1b8fc4fb404258a"
 dependencies = [
  "defmt",
  "log",
@@ -3879,7 +3880,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-pairing"
 version = "0.5.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=a6785099f09055d57bb6185b69c4f67f34b3daf3#a6785099f09055d57bb6185b69c4f67f34b3daf3"
+source = "git+https://github.com/boesec/rs-matter?rev=f2b61449a59bf2407c32eb2cc1b8fc4fb404258a#f2b61449a59bf2407c32eb2cc1b8fc4fb404258a"
 dependencies = [
  "defmt",
  "log",
@@ -3893,7 +3894,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-respond"
 version = "0.5.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=a6785099f09055d57bb6185b69c4f67f34b3daf3#a6785099f09055d57bb6185b69c4f67f34b3daf3"
+source = "git+https://github.com/boesec/rs-matter?rev=f2b61449a59bf2407c32eb2cc1b8fc4fb404258a#f2b61449a59bf2407c32eb2cc1b8fc4fb404258a"
 dependencies = [
  "defmt",
  "log",
@@ -3909,7 +3910,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-sc"
 version = "0.5.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=a6785099f09055d57bb6185b69c4f67f34b3daf3#a6785099f09055d57bb6185b69c4f67f34b3daf3"
+source = "git+https://github.com/boesec/rs-matter?rev=f2b61449a59bf2407c32eb2cc1b8fc4fb404258a#f2b61449a59bf2407c32eb2cc1b8fc4fb404258a"
 dependencies = [
  "defmt",
  "log",
@@ -3929,7 +3930,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-stack"
 version = "0.5.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=a6785099f09055d57bb6185b69c4f67f34b3daf3#a6785099f09055d57bb6185b69c4f67f34b3daf3"
+source = "git+https://github.com/boesec/rs-matter?rev=f2b61449a59bf2407c32eb2cc1b8fc4fb404258a#f2b61449a59bf2407c32eb2cc1b8fc4fb404258a"
 dependencies = [
  "async-io",
  "cfg-if",
@@ -3953,7 +3954,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-tlv"
 version = "0.5.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=a6785099f09055d57bb6185b69c4f67f34b3daf3#a6785099f09055d57bb6185b69c4f67f34b3daf3"
+source = "git+https://github.com/boesec/rs-matter?rev=f2b61449a59bf2407c32eb2cc1b8fc4fb404258a#f2b61449a59bf2407c32eb2cc1b8fc4fb404258a"
 dependencies = [
  "defmt",
  "log",
@@ -3968,7 +3969,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-transport"
 version = "0.5.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=a6785099f09055d57bb6185b69c4f67f34b3daf3#a6785099f09055d57bb6185b69c4f67f34b3daf3"
+source = "git+https://github.com/boesec/rs-matter?rev=f2b61449a59bf2407c32eb2cc1b8fc4fb404258a#f2b61449a59bf2407c32eb2cc1b8fc4fb404258a"
 dependencies = [
  "async-channel",
  "async-io",
@@ -3996,7 +3997,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-utils"
 version = "0.5.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=a6785099f09055d57bb6185b69c4f67f34b3daf3#a6785099f09055d57bb6185b69c4f67f34b3daf3"
+source = "git+https://github.com/boesec/rs-matter?rev=f2b61449a59bf2407c32eb2cc1b8fc4fb404258a#f2b61449a59bf2407c32eb2cc1b8fc4fb404258a"
 dependencies = [
  "bitflags 2.13.2",
  "critical-section",
