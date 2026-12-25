@@ -1,18 +1,24 @@
 #!/bin/sh
-# Disables the unit on removal. Purge also removes the service user and group, but keeps
+# A removal keeps the unit enabled or disabled as the administrator left it, so that a reinstall
+# finds it that way. Purge disables it and removes the service user and group, but keeps
 # /var/lib/matter-rs (fabrics, keys) and /etc/matter-rs: a package manager must not throw those away.
 set -e
 
 case "$1" in
     remove)
-        if command -v systemctl >/dev/null 2>&1; then
-            systemctl disable matter-rs.service >/dev/null 2>&1 || true
-        fi
         if [ -d /run/systemd/system ]; then
             systemctl daemon-reload || true
         fi
         ;;
     purge)
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl disable matter-rs.service >/dev/null 2>&1 || true
+        fi
+        # The unit file is gone by now, so the link is not left to systemctl alone.
+        rm -f /etc/systemd/system/multi-user.target.wants/matter-rs.service
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+        fi
         if getent passwd matter-rs >/dev/null; then
             userdel matter-rs >/dev/null 2>&1 || true
         fi
