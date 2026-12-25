@@ -6,6 +6,9 @@
 # Configuration and state are kept apart: the service never writes to this file. What it learns
 # at run time (fabrics, keys, counters) lives in the state directory.
 
+# "controller" adds a Matter controller to the bridge (Cargo feature `role-controller`).
+# mode = "bridge"
+
 [node]
 # Identity announced to controllers. The vendor id 0xFFF1 is the test vendor id of the Matter
 # specification; matter-rs is not certified and uses test attestation certificates.

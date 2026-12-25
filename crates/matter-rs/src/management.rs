@@ -96,6 +96,7 @@ pub(crate) fn start(
     supervisor: Supervisor,
     reloader: Reloader,
     path: &Path,
+    #[cfg(feature = "role-controller")] controller: Option<crate::controller::ControllerService>,
 ) -> Running {
     info!(
         address = %server.local_addr(),
@@ -117,6 +118,8 @@ pub(crate) fn start(
         supervisor,
         reloader,
         path: path.to_owned(),
+        #[cfg(feature = "role-controller")]
+        controller,
     });
     let (stop, stopped) = oneshot::channel::<()>();
     let task = tokio::spawn(async move {
@@ -152,6 +155,9 @@ struct ServiceSource {
     supervisor: Supervisor,
     reloader: Reloader,
     path: PathBuf,
+    /// The controller; `None` in bridge mode.
+    #[cfg(feature = "role-controller")]
+    controller: Option<crate::controller::ControllerService>,
 }
 
 /// A reload report as the management API carries it.
@@ -259,6 +265,46 @@ impl ManagementSource for ServiceSource {
 
     fn config_path(&self) -> &Path {
         &self.path
+    }
+
+    #[cfg(feature = "role-controller")]
+    fn controller_summary(&self) -> Option<matter_rs_mgmt_api::ControllerSummary> {
+        self.controller.as_ref().map(|controller| {
+            let (state, reason) = controller.summary();
+            matter_rs_mgmt_api::ControllerSummary {
+                state: String::from(state),
+                reason,
+            }
+        })
+    }
+
+    /// The controller's operations are those of the control socket: the same requests, read
+    /// by the same code and served by the same service.
+    #[cfg(feature = "role-controller")]
+    fn controller(
+        &self,
+        op: &'static str,
+        arguments: serde_json::Map<String, serde_json::Value>,
+    ) -> BoxFuture<'_, Result<serde_json::Value, matter_rs_mgmt_api::ControllerFailure>> {
+        use crate::control::protocol::{ErrorCode, Failure, request_from};
+        Box::pin(async move {
+            let result = match &self.controller {
+                None => Err(Failure::new(
+                    ErrorCode::NotControllerMode,
+                    "the service runs in bridge mode: set `mode = \"controller\"` in the \
+                     configuration and restart it to run the controller",
+                )),
+                Some(controller) => match request_from(op, &arguments) {
+                    Ok(request) => controller.call(request).await,
+                    Err(failure) => Err(failure),
+                },
+            };
+            result.map_err(|failure| matter_rs_mgmt_api::ControllerFailure {
+                code: String::from(failure.code.name()),
+                message: failure.message,
+                details: failure.details,
+            })
+        })
     }
 
     fn reload(&self) -> BoxFuture<'_, Result<ReloadReport, Unavailable>> {

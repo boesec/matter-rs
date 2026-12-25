@@ -2,8 +2,10 @@
 # pinned containers against two devices under test: the matter.js light and the engine example
 # of this repository, built on the runner. The engine's controller is under test as well: its
 # probe, built on the runner, commissions a matter.js light and the all-clusters-app of the
-# certification image. Everything about it, including the networking findings for this runner,
-# is in tests/interop/README.md.
+# certification image. The service binary is under test in controller mode, through its command
+# line and its management API, against the same devices and against some dozens of simulated
+# ones at once. Everything about it, including the networking findings for this runner, is in
+# tests/interop/README.md.
 name: Interop
 
 on:
@@ -31,9 +33,12 @@ jobs:
     # The certification image is published for linux/arm64 only, so the job runs on GitHub's
     # arm64 runner instead of ubuntu-latest (amd64); see tests/interop/README.md.
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 40
+    timeout-minutes: 60
     env:
       INTEROP_REQUIRE_DOCKER: "1"
+      # The runner has sudo without a password: the scenario that tries the control socket
+      # as another user must run, not skip.
+      INTEROP_REQUIRE_SUDO: "1"
       PYTHONPATH: .
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
@@ -46,6 +51,9 @@ jobs:
       INTEROP_CONTROLLER_PROBE: ${{ github.workspace }}/target/release/examples/controller_probe
       # The controller's node registry under test, an example of the service package.
       INTEROP_REGISTRY_PROBE: ${{ github.workspace }}/target/release/examples/registry_probe
+      # The service binary, built below with the controller and the management API. The
+      # service scenarios in bridge mode run on the same binary.
+      INTEROP_SERVICE_DUT: ${{ github.workspace }}/target/release/matter-rs
     steps:
       - uses: actions/checkout@v7
 
@@ -129,10 +137,12 @@ jobs:
           started=$(date +%s)
           cargo build --release -p matter-rs-engine-rsmatter --features controller \
             --example onoff_node --example controller_probe
-          cargo build --release -p matter-rs --features role-controller --example registry_probe
+          cargo build --release -p matter-rs --features role-controller,mgmt-api \
+            --bin matter-rs --example registry_probe
           ended=$(date +%s)
           echo "ENGINE_BUILD_SECONDS=$((ended - started))" >> "$GITHUB_ENV"
-          ls -l "$INTEROP_ENGINE_DUT" "$INTEROP_CONTROLLER_PROBE" "$INTEROP_REGISTRY_PROBE"
+          ls -l "$INTEROP_ENGINE_DUT" "$INTEROP_CONTROLLER_PROBE" "$INTEROP_REGISTRY_PROBE" "$INTEROP_SERVICE_DUT"
+          "$INTEROP_SERVICE_DUT" features
           "$INTEROP_ENGINE_DUT" --unknown-argument || true
           "$INTEROP_CONTROLLER_PROBE" --unknown-argument || true
           "$INTEROP_REGISTRY_PROBE" --unknown-argument || true
@@ -224,6 +234,10 @@ jobs:
             echo '```'
             echo
             echo "Engine examples build: ${ENGINE_BUILD_SECONDS:-?} s; scenarios: ${SCENARIO_SECONDS:-?} s."
+            echo
+            echo "## The controller with many devices"
+            echo
+            cat logs/controller-scale/measurements.txt 2>/dev/null || echo "not measured"
             echo
             echo "## Runner network"
             echo

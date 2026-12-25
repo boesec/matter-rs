@@ -1,0 +1,921 @@
+//! The requests the running controller takes and the lines of the control socket.
+//!
+//! [`Request`] is the one list of what an operator can ask of the running controller. The
+//! control socket, which `matter-rs nodes` talks to, and the management API both turn what
+//! they receive into a [`Request`] and hand it to the same service, so the two cannot differ
+//! in what they do. An answer is a JSON value or a [`Failure`] with a stable [`ErrorCode`].
+//!
+//! # The lines of the control socket
+//!
+//! One JSON object per line, in both directions; a line is at most [`MAX_LINE`] bytes. The
+//! protocol is an internal contract between the service and the command line of the same
+//! build, not a public interface: every line carries the version [`VERSION`] as `v`, and a
+//! line with another version is refused with [`ErrorCode::UnsupportedVersion`], which is what
+//! a command line of another build gets.
+//!
+//! A request names its operation as `op` and its arguments as further members:
+//!
+//! | `op` | Arguments | Answer |
+//! |---|---|---|
+//! | `state` | – | the controller's state and capacity |
+//! | `nodes` | – | the list of nodes |
+//! | `node` | `node` | one node with its structure and values |
+//! | `discover` | `window_s`, `discriminator`, `vendor_id`, `product_id` (all optional) | the commissionable devices found |
+//! | `commission` | `code`, `label` (optional) | `event` lines while it runs, then its end |
+//! | `commissioning` | `id` | the state of a commissioning |
+//! | `cancel` | `id` (optional: the commissioning this connection started) | the state after the request |
+//! | `label` | `node`, `label` (string or null) | the node's new label |
+//! | `remove` | `node`, `wait_s` (optional) | how the removal ended, or that it still runs |
+//!
+//! An answer is `{"v":1,"ok":<value>}` or `{"v":1,"error":{"code":..,"message":..,..}}`; a
+//! commissioning in progress sends `{"v":1,"event":<its state>}` lines before its answer.
+//!
+//! Nothing here panics on any input: [`parse_request`] and [`parse_reply`] return an error
+//! for every line they cannot use, and a fuzz target feeds both arbitrary bytes. This file
+//! depends on nothing of the service, so that the fuzz crate can include it as it is.
+//!
+//! The pairing code of a `commission` request is a secret: it is kept in a [`Secret`], the
+//! `Debug` output of a request does not show it, and no answer carries it.
+
+use std::fmt;
+use std::time::Duration;
+
+use matter_rs_engine::Secret;
+use serde_json::{Map, Value, json};
+
+/// The version of the socket's lines.
+pub const VERSION: u64 = 1;
+
+/// The longest line the socket reads or writes, in bytes, without its line feed. A node with
+/// several thousand attributes is a few hundred kilobytes.
+pub const MAX_LINE: usize = 4 * 1024 * 1024;
+
+/// The longest request line: what a client may send is small.
+pub const MAX_REQUEST_LINE: usize = 16 * 1024;
+
+/// The longest pairing code taken, in bytes: a QR text with vendor data is far below it.
+pub const MAX_CODE_LEN: usize = 256;
+
+/// The longest label of a node, in characters.
+pub const MAX_LABEL_CHARS: usize = 64;
+
+/// The default time a discovery listens.
+pub const DEFAULT_DISCOVER_WINDOW: Duration = Duration::from_secs(5);
+
+/// The longest time a discovery listens.
+pub const MAX_DISCOVER_WINDOW: Duration = Duration::from_secs(60);
+
+/// The default time a `remove` waits for the removal to end before it answers that it still
+/// runs.
+pub const DEFAULT_REMOVE_WAIT: Duration = Duration::from_secs(30);
+
+/// The longest time a `remove` waits.
+pub const MAX_REMOVE_WAIT: Duration = Duration::from_secs(300);
+
+/// The largest discriminator.
+const MAX_DISCRIMINATOR: u64 = 0x0FFF;
+
+/// What an operator asks of the running controller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Request {
+    /// The controller's state and capacity.
+    State,
+    /// The list of nodes.
+    Nodes,
+    /// One node with its structure and values.
+    Node(u64),
+    /// Look for commissionable devices.
+    Discover {
+        /// How long to listen.
+        window: Duration,
+        /// Only devices with this 12-bit discriminator.
+        discriminator: Option<u16>,
+        /// Only devices of this vendor.
+        vendor_id: Option<u16>,
+        /// Only devices with this product id.
+        product_id: Option<u16>,
+    },
+    /// Commission the device with this pairing code.
+    Commission {
+        /// The manual pairing code or the text of the QR code. A secret.
+        code: Secret<String>,
+        /// The label the node gets in the registry.
+        label: Option<String>,
+    },
+    /// The state of a commissioning.
+    Commissioning(u64),
+    /// Cancel a commissioning: the one with this id, or without an id the one the asking
+    /// connection started.
+    Cancel(Option<u64>),
+    /// Set or clear the label of a node.
+    Label {
+        /// The node.
+        node: u64,
+        /// The new label; `None` clears it.
+        label: Option<String>,
+    },
+    /// Remove a node.
+    Remove {
+        /// The node.
+        node: u64,
+        /// How long to wait for the removal to end.
+        wait: Duration,
+    },
+}
+
+/// Why a request failed, as a stable name for scripts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ErrorCode {
+    /// The request is no request: no JSON object, no known operation, a missing or unusable
+    /// argument.
+    InvalidRequest,
+    /// The line has another version than this build speaks.
+    UnsupportedVersion,
+    /// The caller may not use the control socket: it is neither the service's user nor
+    /// root.
+    Forbidden,
+    /// The service runs in bridge mode, or the build has no controller.
+    NotControllerMode,
+    /// The controller did not start or has failed; the message says why.
+    ControllerUnavailable,
+    /// The service is stopping.
+    Stopping,
+    /// The registry has no such node.
+    UnknownNode,
+    /// There is no commissioning with this id.
+    UnknownCommissioning,
+    /// A commissioning runs already; there is one at a time.
+    CommissioningInProgress,
+    /// The controller holds as many nodes as it is configured for.
+    TooManyNodes,
+    /// Too many discoveries run at the same time.
+    Busy,
+    /// The pairing code is no Matter pairing code.
+    InvalidPairingCode,
+    /// The commissioning failed at a step.
+    CommissioningFailed,
+    /// The device's attestation has findings the policy does not accept.
+    AttestationRejected,
+    /// The commissioning was cancelled.
+    Cancelled,
+    /// The request took longer than the service waits.
+    Timeout,
+    /// The controller could not write its state.
+    Storage,
+    /// Anything else; the message says what.
+    Internal,
+}
+
+impl ErrorCode {
+    /// Every code.
+    pub const ALL: [ErrorCode; 18] = [
+        Self::InvalidRequest,
+        Self::UnsupportedVersion,
+        Self::Forbidden,
+        Self::NotControllerMode,
+        Self::ControllerUnavailable,
+        Self::Stopping,
+        Self::UnknownNode,
+        Self::UnknownCommissioning,
+        Self::CommissioningInProgress,
+        Self::TooManyNodes,
+        Self::Busy,
+        Self::InvalidPairingCode,
+        Self::CommissioningFailed,
+        Self::AttestationRejected,
+        Self::Cancelled,
+        Self::Timeout,
+        Self::Storage,
+        Self::Internal,
+    ];
+
+    /// The code as answers spell it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "invalid_request",
+            Self::UnsupportedVersion => "unsupported_version",
+            Self::Forbidden => "forbidden",
+            Self::NotControllerMode => "not_controller_mode",
+            Self::ControllerUnavailable => "controller_unavailable",
+            Self::Stopping => "stopping",
+            Self::UnknownNode => "unknown_node",
+            Self::UnknownCommissioning => "unknown_commissioning",
+            Self::CommissioningInProgress => "commissioning_in_progress",
+            Self::TooManyNodes => "too_many_nodes",
+            Self::Busy => "busy",
+            Self::InvalidPairingCode => "invalid_pairing_code",
+            Self::CommissioningFailed => "commissioning_failed",
+            Self::AttestationRejected => "attestation_rejected",
+            Self::Cancelled => "cancelled",
+            Self::Timeout => "timeout",
+            Self::Storage => "storage",
+            Self::Internal => "internal",
+        }
+    }
+
+    /// The code with this [`name`](Self::name); `None` for a name this build does not know.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|code| code.name() == name)
+    }
+}
+
+impl fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// A request that failed: the code, a sentence for people, and for some codes further
+/// members of the error object (the step a commissioning failed at, the findings of a
+/// rejected attestation). Nothing in it may hold a secret or an attribute value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Failure {
+    /// The stable name of the failure.
+    pub code: ErrorCode,
+    /// What went wrong, for people.
+    pub message: String,
+    /// Further members of the error object.
+    pub details: Map<String, Value>,
+}
+
+impl Failure {
+    /// A failure without further members.
+    #[must_use]
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            details: Map::new(),
+        }
+    }
+
+    /// Adds a member to the error object. `code` and `message` are the failure's own and
+    /// cannot be replaced.
+    #[must_use]
+    pub fn with(mut self, key: &str, value: Value) -> Self {
+        if key != "code" && key != "message" {
+            self.details.insert(key.to_owned(), value);
+        }
+        self
+    }
+
+    /// The error object: `code`, `message` and the further members.
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        let mut object = Map::new();
+        object.insert(String::from("code"), json!(self.code.name()));
+        object.insert(String::from("message"), json!(self.message));
+        for (key, value) in &self.details {
+            object.insert(key.clone(), value.clone());
+        }
+        Value::Object(object)
+    }
+
+    /// Reads an error object back. An object with a code this build does not know is an
+    /// [`ErrorCode::Internal`] failure that keeps the message.
+    #[must_use]
+    pub fn from_json(value: &Value) -> Option<Self> {
+        let object = value.as_object()?;
+        let code = object.get("code")?.as_str()?;
+        let message = object.get("message")?.as_str()?;
+        let details = object
+            .iter()
+            .filter(|(key, _)| *key != "code" && *key != "message")
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        Some(Self {
+            code: ErrorCode::from_name(code).unwrap_or(ErrorCode::Internal),
+            message: message.to_owned(),
+            details,
+        })
+    }
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+fn invalid(message: impl Into<String>) -> Failure {
+    Failure::new(ErrorCode::InvalidRequest, message)
+}
+
+/// An unsigned member; `Ok(None)` when it is absent or null.
+fn optional_number(
+    object: &Map<String, Value>,
+    key: &str,
+    max: u64,
+) -> Result<Option<u64>, Failure> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .filter(|number| *number <= max)
+            .map(Some)
+            .ok_or_else(|| invalid(format!("`{key}` must be a whole number from 0 to {max}"))),
+    }
+}
+
+/// An unsigned member that must be there.
+fn number(object: &Map<String, Value>, key: &str, max: u64) -> Result<u64, Failure> {
+    optional_number(object, key, max)?.ok_or_else(|| invalid(format!("`{key}` is missing")))
+}
+
+/// A node id: operational node ids are not zero.
+fn node(object: &Map<String, Value>) -> Result<u64, Failure> {
+    match number(object, "node", u64::MAX)? {
+        0 => Err(invalid("`node` must not be 0")),
+        node => Ok(node),
+    }
+}
+
+/// A 16-bit member.
+fn optional_u16(object: &Map<String, Value>, key: &str, max: u64) -> Result<Option<u16>, Failure> {
+    Ok(optional_number(object, key, max.min(u64::from(u16::MAX)))?
+        .and_then(|number| u16::try_from(number).ok()))
+}
+
+/// A number of seconds from `min` to `max`, or `default` when the member is absent.
+fn seconds(
+    object: &Map<String, Value>,
+    key: &str,
+    default: Duration,
+    min: u64,
+    max: Duration,
+) -> Result<Duration, Failure> {
+    match optional_number(object, key, max.as_secs())? {
+        None => Ok(default),
+        Some(seconds) if seconds < min => Err(invalid(format!(
+            "`{key}` must be a whole number from {min} to {}",
+            max.as_secs()
+        ))),
+        Some(seconds) => Ok(Duration::from_secs(seconds)),
+    }
+}
+
+/// Checks a label: 1 to [`MAX_LABEL_CHARS`] characters, none of them a control character.
+///
+/// # Errors
+///
+/// The reason the text is no label.
+pub fn check_label(label: &str) -> Result<(), Failure> {
+    let chars = label.chars().count();
+    if chars == 0 || chars > MAX_LABEL_CHARS {
+        return Err(invalid(format!(
+            "a label has 1 to {MAX_LABEL_CHARS} characters"
+        )));
+    }
+    if label.chars().any(char::is_control) {
+        return Err(invalid("a label has no control characters"));
+    }
+    Ok(())
+}
+
+/// A label member: a string that is a label, or absent or null for none.
+fn label(object: &Map<String, Value>) -> Result<Option<String>, Failure> {
+    match object.get("label") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(label)) => check_label(label).map(|()| Some(label.clone())),
+        Some(_) => Err(invalid("`label` must be a string or null")),
+    }
+}
+
+/// Checks a pairing code as far as its form goes without reading it: not empty, not longer
+/// than [`MAX_CODE_LEN`], printable ASCII. Whether it is a Matter pairing code is the
+/// engine's to say.
+///
+/// # Errors
+///
+/// The reason, which never repeats the code.
+pub fn check_code(code: &str) -> Result<(), Failure> {
+    if code.is_empty() {
+        return Err(Failure::new(
+            ErrorCode::InvalidPairingCode,
+            "the pairing code is empty",
+        ));
+    }
+    if code.len() > MAX_CODE_LEN || !code.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(Failure::new(
+            ErrorCode::InvalidPairingCode,
+            "the pairing code is no Matter pairing code: it is the 11 or 21 digits of the \
+             manual code or the text of the QR code",
+        ));
+    }
+    Ok(())
+}
+
+/// Builds a request from an operation and the object that carries its arguments. The
+/// management API uses it for a request body, the socket for a line.
+///
+/// # Errors
+///
+/// [`ErrorCode::InvalidRequest`] for an unknown operation or an unusable argument,
+/// [`ErrorCode::InvalidPairingCode`] for a code that has not the form of one. No message
+/// repeats the pairing code.
+pub fn request_from(op: &str, arguments: &Map<String, Value>) -> Result<Request, Failure> {
+    match op {
+        "state" => Ok(Request::State),
+        "nodes" => Ok(Request::Nodes),
+        "node" => node(arguments).map(Request::Node),
+        "discover" => Ok(Request::Discover {
+            window: seconds(
+                arguments,
+                "window_s",
+                DEFAULT_DISCOVER_WINDOW,
+                1,
+                MAX_DISCOVER_WINDOW,
+            )?,
+            discriminator: optional_u16(arguments, "discriminator", MAX_DISCRIMINATOR)?,
+            vendor_id: optional_u16(arguments, "vendor_id", u64::from(u16::MAX))?,
+            product_id: optional_u16(arguments, "product_id", u64::from(u16::MAX))?,
+        }),
+        "commission" => {
+            let code = match arguments.get("code") {
+                Some(Value::String(code)) => code.trim(),
+                Some(_) => return Err(invalid("`code` must be a string")),
+                None => return Err(invalid("`code` is missing")),
+            };
+            check_code(code)?;
+            Ok(Request::Commission {
+                code: Secret::new(code.to_owned()),
+                label: label(arguments)?,
+            })
+        }
+        "commissioning" => number(arguments, "id", u64::MAX).map(Request::Commissioning),
+        "cancel" => optional_number(arguments, "id", u64::MAX).map(Request::Cancel),
+        "label" => Ok(Request::Label {
+            node: node(arguments)?,
+            label: label(arguments)?,
+        }),
+        "remove" => Ok(Request::Remove {
+            node: node(arguments)?,
+            // No wait at all is a request that only starts the removal.
+            wait: seconds(arguments, "wait_s", DEFAULT_REMOVE_WAIT, 0, MAX_REMOVE_WAIT)?,
+        }),
+        other => {
+            // The name of an operation is short; what a client sent instead is not echoed
+            // in full.
+            let shown: String = other.chars().take(32).collect();
+            Err(invalid(format!("unknown operation `{shown}`")))
+        }
+    }
+}
+
+/// Reads one line of a client: a JSON object with the version and an operation.
+///
+/// # Errors
+///
+/// [`ErrorCode::InvalidRequest`] for a line that is too long, no UTF-8, no JSON object or no
+/// request, [`ErrorCode::UnsupportedVersion`] for another version, and what
+/// [`request_from`] refuses. The messages never repeat what the line held beyond the name
+/// of its operation.
+pub fn parse_request(line: &[u8]) -> Result<Request, Failure> {
+    if line.len() > MAX_REQUEST_LINE {
+        return Err(invalid(format!(
+            "the request is longer than {MAX_REQUEST_LINE} bytes"
+        )));
+    }
+    let value: Value =
+        serde_json::from_slice(line).map_err(|_| invalid("the request is no JSON object"))?;
+    let Value::Object(object) = value else {
+        return Err(invalid("the request is no JSON object"));
+    };
+    check_version(&object)?;
+    let Some(Value::String(op)) = object.get("op") else {
+        return Err(invalid("`op` is missing"));
+    };
+    request_from(op, &object)
+}
+
+/// Refuses an object whose `v` is not [`VERSION`].
+fn check_version(object: &Map<String, Value>) -> Result<(), Failure> {
+    match object.get("v").and_then(Value::as_u64) {
+        Some(VERSION) => Ok(()),
+        Some(other) => Err(Failure::new(
+            ErrorCode::UnsupportedVersion,
+            format!(
+                "the line has version {other} and this build speaks version {VERSION}: the \
+                 command and the running service are not the same build"
+            ),
+        )),
+        None => Err(Failure::new(
+            ErrorCode::UnsupportedVersion,
+            format!(
+                "the line has no version and this build speaks version {VERSION}: the command \
+                 and the running service are not the same build"
+            ),
+        )),
+    }
+}
+
+/// The line for a request, without its line feed. This is the one place the pairing code of
+/// a `commission` request is written out: into the line that goes to the socket.
+#[must_use]
+pub fn request_line(request: &Request) -> String {
+    let mut object = Map::new();
+    object.insert(String::from("v"), json!(VERSION));
+    let mut put = |key: &str, value: Value| {
+        object.insert(key.to_owned(), value);
+    };
+    match request {
+        Request::State => put("op", json!("state")),
+        Request::Nodes => put("op", json!("nodes")),
+        Request::Node(node) => {
+            put("op", json!("node"));
+            put("node", json!(node));
+        }
+        Request::Discover {
+            window,
+            discriminator,
+            vendor_id,
+            product_id,
+        } => {
+            put("op", json!("discover"));
+            put("window_s", json!(window.as_secs()));
+            put("discriminator", json!(discriminator));
+            put("vendor_id", json!(vendor_id));
+            put("product_id", json!(product_id));
+        }
+        Request::Commission { code, label } => {
+            put("op", json!("commission"));
+            put("code", json!(code.expose()));
+            put("label", json!(label));
+        }
+        Request::Commissioning(id) => {
+            put("op", json!("commissioning"));
+            put("id", json!(id));
+        }
+        Request::Cancel(id) => {
+            put("op", json!("cancel"));
+            put("id", json!(id));
+        }
+        Request::Label { node, label } => {
+            put("op", json!("label"));
+            put("node", json!(node));
+            put("label", json!(label));
+        }
+        Request::Remove { node, wait } => {
+            put("op", json!("remove"));
+            put("node", json!(node));
+            put("wait_s", json!(wait.as_secs()));
+        }
+    }
+    Value::Object(object).to_string()
+}
+
+/// One line of the service to a client.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Reply {
+    /// The request succeeded; its result.
+    Ok(Value),
+    /// The request failed.
+    Error(Failure),
+    /// A commissioning in progress changed; its state. The answer follows.
+    Event(Value),
+}
+
+/// The line for a reply, without its line feed.
+#[must_use]
+pub fn reply_line(reply: &Reply) -> String {
+    match reply {
+        Reply::Ok(value) => json!({ "v": VERSION, "ok": value }),
+        Reply::Error(failure) => json!({ "v": VERSION, "error": failure.to_json() }),
+        Reply::Event(value) => json!({ "v": VERSION, "event": value }),
+    }
+    .to_string()
+}
+
+/// Reads one line of the service.
+///
+/// # Errors
+///
+/// [`ErrorCode::UnsupportedVersion`] for another version, [`ErrorCode::Internal`] for a line
+/// that is none of the three kinds.
+pub fn parse_reply(line: &[u8]) -> Result<Reply, Failure> {
+    let unreadable = || {
+        Failure::new(
+            ErrorCode::Internal,
+            "the service sent a line that is no answer",
+        )
+    };
+    if line.len() > MAX_LINE {
+        return Err(unreadable());
+    }
+    let value: Value = serde_json::from_slice(line).map_err(|_| unreadable())?;
+    let Value::Object(mut object) = value else {
+        return Err(unreadable());
+    };
+    check_version(&object)?;
+    if let Some(value) = object.remove("ok") {
+        return Ok(Reply::Ok(value));
+    }
+    if let Some(value) = object.remove("event") {
+        return Ok(Reply::Event(value));
+    }
+    object
+        .get("error")
+        .and_then(Failure::from_json)
+        .map(Reply::Error)
+        .ok_or_else(unreadable)
+}
+
+/// Feeds arbitrary bytes to the two readers of the socket's lines; for the fuzz target.
+/// Neither may panic, a request that was read is read back the same from its own line, and
+/// a reply as the same kind of reply.
+///
+/// # Panics
+///
+/// When a request or a reply does not survive being written and read again.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "the entry of the fuzz target, which includes this file"
+    )
+)]
+pub fn fuzz_lines(data: &[u8]) {
+    if let Ok(request) = parse_request(data) {
+        let line = request_line(&request);
+        assert_eq!(parse_request(line.as_bytes()).as_ref(), Ok(&request));
+        // A request never shows its pairing code.
+        if let Request::Commission { code, .. } = &request {
+            assert!(code.expose().len() < 4 || !format!("{request:?}").contains(code.expose()));
+        }
+    }
+    if let Ok(reply) = parse_reply(data) {
+        // The kind is compared, not the value: a number with a fraction need not come back
+        // bit for bit from its own text.
+        let again = parse_reply(reply_line(&reply).as_bytes()).expect("a written reply is read");
+        assert_eq!(
+            std::mem::discriminant(&again),
+            std::mem::discriminant(&reply)
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(line: &str) -> Result<Request, Failure> {
+        parse_request(line.as_bytes())
+    }
+
+    fn code_of(line: &str) -> ErrorCode {
+        parse(line).expect_err("the line is refused").code
+    }
+
+    #[test]
+    fn every_request_survives_its_line() {
+        let requests = [
+            Request::State,
+            Request::Nodes,
+            Request::Node(17),
+            Request::Discover {
+                window: Duration::from_secs(5),
+                discriminator: None,
+                vendor_id: None,
+                product_id: None,
+            },
+            Request::Discover {
+                window: Duration::from_secs(60),
+                discriminator: Some(3840),
+                vendor_id: Some(0xFFF1),
+                product_id: Some(0x8001),
+            },
+            Request::Commission {
+                code: Secret::new(String::from("34970112332")),
+                label: Some(String::from("hall light")),
+            },
+            Request::Commission {
+                code: Secret::new(String::from("MT:Y.K9042C00KA0648G00")),
+                label: None,
+            },
+            Request::Commissioning(3),
+            Request::Cancel(None),
+            Request::Cancel(Some(3)),
+            Request::Label {
+                node: 17,
+                label: Some(String::from("Küche")),
+            },
+            Request::Label {
+                node: 17,
+                label: None,
+            },
+            Request::Remove {
+                node: u64::MAX,
+                wait: Duration::from_secs(240),
+            },
+        ];
+        for request in requests {
+            let line = request_line(&request);
+            assert!(!line.contains('\n'), "{line}");
+            assert_eq!(parse(&line), Ok(request), "{line}");
+        }
+    }
+
+    #[test]
+    fn arguments_have_defaults() {
+        assert_eq!(
+            parse(r#"{"v":1,"op":"discover"}"#),
+            Ok(Request::Discover {
+                window: DEFAULT_DISCOVER_WINDOW,
+                discriminator: None,
+                vendor_id: None,
+                product_id: None,
+            })
+        );
+        assert_eq!(
+            parse(r#"{"v":1,"op":"remove","node":4}"#),
+            Ok(Request::Remove {
+                node: 4,
+                wait: DEFAULT_REMOVE_WAIT,
+            })
+        );
+        // The code is taken without the white space around it.
+        assert_eq!(
+            parse(r#"{"v":1,"op":"commission","code":" 34970112332\n"}"#),
+            Ok(Request::Commission {
+                code: Secret::new(String::from("34970112332")),
+                label: None,
+            })
+        );
+    }
+
+    #[test]
+    fn broken_lines_are_refused_without_a_panic() {
+        for line in [
+            "",
+            " ",
+            "nodes",
+            "[]",
+            "null",
+            "17",
+            "\"nodes\"",
+            "{",
+            "{\"v\":1",
+            r#"{"v":1}"#,
+            r#"{"v":1,"op":7}"#,
+            r#"{"v":1,"op":"dance"}"#,
+            r#"{"v":1,"op":"node"}"#,
+            r#"{"v":1,"op":"node","node":0}"#,
+            r#"{"v":1,"op":"node","node":-1}"#,
+            r#"{"v":1,"op":"node","node":1.5}"#,
+            r#"{"v":1,"op":"node","node":"17"}"#,
+            r#"{"v":1,"op":"node","node":18446744073709551616}"#,
+            r#"{"v":1,"op":"discover","window_s":0}"#,
+            r#"{"v":1,"op":"discover","window_s":61}"#,
+            r#"{"v":1,"op":"discover","discriminator":4096}"#,
+            r#"{"v":1,"op":"discover","vendor_id":65536}"#,
+            r#"{"v":1,"op":"commission"}"#,
+            r#"{"v":1,"op":"commission","code":123}"#,
+            r#"{"v":1,"op":"commission","code":"34970112332","label":7}"#,
+            r#"{"v":1,"op":"commission","code":"34970112332","label":""}"#,
+            r#"{"v":1,"op":"commission","code":"34970112332","label":"a\nb"}"#,
+            r#"{"v":1,"op":"commissioning"}"#,
+            r#"{"v":1,"op":"cancel","id":"x"}"#,
+            r#"{"v":1,"op":"label","label":"x"}"#,
+            r#"{"v":1,"op":"remove","node":4,"wait_s":301}"#,
+            r#"{"v":1,"op":"discover","window_s":0}"#,
+        ] {
+            assert_eq!(code_of(line), ErrorCode::InvalidRequest, "{line}");
+        }
+        assert_eq!(
+            parse_request(&[0xFF, 0xFE, b'{']).unwrap_err().code,
+            ErrorCode::InvalidRequest
+        );
+        // A removal may be started without waiting for its end.
+        assert_eq!(
+            parse(r#"{"v":1,"op":"remove","node":4,"wait_s":0}"#),
+            Ok(Request::Remove {
+                node: 4,
+                wait: Duration::ZERO
+            })
+        );
+        let long = format!(
+            r#"{{"v":1,"op":"nodes","pad":"{}"}}"#,
+            "x".repeat(MAX_REQUEST_LINE)
+        );
+        assert_eq!(code_of(&long), ErrorCode::InvalidRequest);
+        let label = "x".repeat(MAX_LABEL_CHARS + 1);
+        assert_eq!(
+            code_of(&format!(
+                r#"{{"v":1,"op":"label","node":1,"label":"{label}"}}"#
+            )),
+            ErrorCode::InvalidRequest
+        );
+    }
+
+    #[test]
+    fn another_version_is_named() {
+        for line in [
+            r#"{"v":2,"op":"nodes"}"#,
+            r#"{"v":0,"op":"nodes"}"#,
+            r#"{"op":"nodes"}"#,
+            r#"{"v":"1","op":"nodes"}"#,
+        ] {
+            let failure = parse(line).unwrap_err();
+            assert_eq!(failure.code, ErrorCode::UnsupportedVersion, "{line}");
+            assert!(failure.message.contains("not the same build"), "{failure}");
+        }
+    }
+
+    #[test]
+    fn a_code_that_has_not_the_form_of_one_is_refused_without_being_repeated() {
+        let long = "1".repeat(MAX_CODE_LEN + 1);
+        for code in [
+            "",
+            "   ",
+            "3497 011 2332",
+            "3497\u{e9}0112332",
+            long.as_str(),
+        ] {
+            let line = json!({ "v": 1, "op": "commission", "code": code }).to_string();
+            let failure = parse(&line).unwrap_err();
+            assert_eq!(failure.code, ErrorCode::InvalidPairingCode, "{code:?}");
+            assert!(!failure.message.contains("3497"), "{failure}");
+            assert!(!failure.to_json().to_string().contains("3497"));
+        }
+    }
+
+    #[test]
+    fn a_request_does_not_show_its_pairing_code() {
+        let request = parse(r#"{"v":1,"op":"commission","code":"34970112332"}"#).unwrap();
+        assert!(!format!("{request:?}").contains("3497"));
+        // The line for the socket is the one place that carries it.
+        assert!(request_line(&request).contains("34970112332"));
+    }
+
+    #[test]
+    fn an_unknown_operation_is_named_in_part() {
+        let op = "x".repeat(500);
+        let failure = parse(&format!(r#"{{"v":1,"op":"{op}"}}"#)).unwrap_err();
+        assert!(failure.message.len() < 100, "{failure}");
+    }
+
+    #[test]
+    fn replies_survive_their_lines() {
+        let failure = Failure::new(
+            ErrorCode::AttestationRejected,
+            "the attestation was rejected",
+        )
+        .with("findings", json!(["unknown-root"]))
+        .with("code", json!("spoofed"));
+        assert_eq!(failure.to_json()["code"], "attestation_rejected");
+        for reply in [
+            Reply::Ok(json!({ "nodes": [] })),
+            Reply::Ok(Value::Null),
+            Reply::Event(json!({ "step": "discovering" })),
+            Reply::Error(failure),
+            Reply::Error(Failure::new(ErrorCode::UnknownNode, "no node 4")),
+        ] {
+            let line = reply_line(&reply);
+            assert!(!line.contains('\n'), "{line}");
+            assert_eq!(parse_reply(line.as_bytes()), Ok(reply), "{line}");
+        }
+    }
+
+    #[test]
+    fn lines_that_are_no_answer_are_refused() {
+        for line in [
+            "",
+            "ok",
+            "[]",
+            r#"{"v":1}"#,
+            r#"{"v":1,"error":7}"#,
+            r#"{"v":1,"error":{"code":"unknown_node"}}"#,
+        ] {
+            let failure = parse_reply(line.as_bytes()).unwrap_err();
+            assert_eq!(failure.code, ErrorCode::Internal, "{line}");
+        }
+        assert_eq!(
+            parse_reply(br#"{"v":9,"ok":1}"#).unwrap_err().code,
+            ErrorCode::UnsupportedVersion
+        );
+        // A code of a newer build keeps its message.
+        let reply = parse_reply(br#"{"v":1,"error":{"code":"brand_new","message":"m"}}"#).unwrap();
+        assert_eq!(reply, Reply::Error(Failure::new(ErrorCode::Internal, "m")));
+    }
+
+    #[test]
+    fn codes_have_distinct_names() {
+        let mut names: Vec<&str> = ErrorCode::ALL.iter().map(|code| code.name()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), ErrorCode::ALL.len());
+        for code in ErrorCode::ALL {
+            assert_eq!(ErrorCode::from_name(code.name()), Some(code));
+        }
+        assert_eq!(ErrorCode::from_name("nope"), None);
+    }
+
+    #[test]
+    fn the_fuzz_entry_takes_requests_and_replies() {
+        fuzz_lines(br#"{"v":1,"op":"commission","code":"34970112332","label":"x"}"#);
+        fuzz_lines(br#"{"v":1,"ok":{"a":[1,2,3]}}"#);
+        fuzz_lines(&[0, 159, 146, 150]);
+    }
+}

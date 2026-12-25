@@ -37,11 +37,12 @@ The devices must fit into the endpoint limit the node started with, or the reloa
 a whole. Every other key keeps the value the service started with; a reload that finds one of
 them changed says that a restart is required and names it:
 
-`node.vendor_id`, `node.product_id`, `node.vendor_name`, `node.product_name`, `node.node_label`,
-`node.serial_number`, `node.passcode`, `node.discriminator`, `node.max_endpoints`,
-`network.interface`, `network.ipv4`, `network.ipv6`, `network.port`, `state.dir`,
-`log.engine_level`, `log.format`, `log.journald`, `bridge.enabled`, `management.enabled`,
-`management.listen`, `management.token`, `controller.attestation`.
+`mode`, `node.vendor_id`, `node.product_id`, `node.vendor_name`, `node.product_name`,
+`node.node_label`, `node.serial_number`, `node.passcode`, `node.discriminator`,
+`node.max_endpoints`, `network.interface`, `network.ipv4`, `network.ipv6`, `network.port`,
+`state.dir`, `log.engine_level`, `log.format`, `log.journald`, `bridge.enabled`,
+`management.enabled`, `management.listen`, `management.token`, `controller.max_nodes`,
+`controller.report_interval`, `controller.attestation`.
 
 ## Top-level keys
 
@@ -50,6 +51,7 @@ these stand before the first `[section]` header.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
+| `mode` | one of `"bridge"`, `"controller"` | `"bridge"` | What the service runs as. `bridge` is the bridge alone. `controller` is the bridge and, on the same node and the same UDP port, a Matter controller with a fabric of its own: it commissions Matter devices, keeps them in its registry and is operated with `matter-rs nodes` and the management API. `controller` needs a build with the Cargo feature `role-controller` and the `[bridge]` section; its settings are in `[controller]`. As a top-level key it has to stand before the first table header. Changing it takes a restart. |
 | `devices_file` | string | – | A second file with more `[devices.<id>]` tables, for a long device list that is kept apart from the settings (`devices_file = "devices.toml"`). A relative path is relative to the directory of this file. The file holds `[devices.<id>]` tables and nothing else; they follow the same rules as the tables of this file, are checked with it, and count towards the endpoint capacity. An id that both files define is an error. As a top-level key it has to stand before the first table header. Needs the bridge role. |
 
 ## `[node]`
@@ -347,12 +349,14 @@ This section is optional.
 
 ## `[controller]`
 
-The controller role: how devices that are commissioned to this node are checked. It needs a build with the Cargo feature `role-controller`; a build without it does not contain the section's types, so that it is not larger for them.
+The controller: how many devices it holds and how devices that are commissioned to this node are checked. The section is used with `mode = "controller"`; in bridge mode it has no effect and the validation says so. It needs a build with the Cargo feature `role-controller`; a build without it does not contain the section's types, so that it is not larger for them.
 
 This section is optional.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
+| `max_nodes` | integer, 1 to 200 | `128` | The most devices the controller holds. A commissioning beyond it is refused before the device is touched. Every device takes a session and a subscription, and after a power cut every device also opens a session of its own while the controller subscribes again: the node has 256 sessions, so beyond about 120 devices such a recovery can need more sessions than there are and then takes longer. Changing it takes a restart. |
+| `report_interval` | integer, 5 to 300 | `300` | The longest time without a report the controller asks its devices for, in seconds. A device that falls silent is noticed after this time plus the engine's allowance, and its values then count as last known. A shorter time notices a dead device sooner and costs battery-powered devices more reports; a device may settle on a longer time. Changing it takes a restart. |
 | `attestation` | a table | – | Device attestation: which devices the controller commissions. |
 
 #### `controller.attestation`

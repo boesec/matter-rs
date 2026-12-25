@@ -199,6 +199,15 @@ impl Controller {
         }
     }
 
+    /// Replaces what a started controller trusts. A commissioning that has read the roots
+    /// already finishes with the ones it read; the next one sees the new ones.
+    pub(crate) fn set_trust(&self, trust: &AttestationTrust) -> Result<(), Error> {
+        let mut active = self.active.borrow_mut();
+        let active = active.as_mut().ok_or(Error::NotRunning)?;
+        active.trust = Rc::new(TrustRoots::new(trust));
+        Ok(())
+    }
+
     /// What a started controller trusts.
     pub(crate) fn trust_roots(&self) -> Result<Rc<TrustRoots>, Error> {
         let active = self.active.borrow();
@@ -884,6 +893,7 @@ where
     }
     match command {
         Command::Start { reply, .. } => reply.complete(Err(Error::AlreadyRunning)),
+        Command::SetTrust(trust, reply) => reply.complete(controller.set_trust(&trust)),
         Command::Fabric(reply) => {
             let info = controller
                 .active
@@ -1389,6 +1399,34 @@ mod tests {
         bench.controller.finish(StopReason::Requested);
         assert!(matches!(
             bench.controller.trust_roots(),
+            Err(Error::NotRunning)
+        ));
+    }
+
+    #[test]
+    fn the_trust_of_a_running_controller_can_be_replaced() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/interop/paa/Chip-Test-PAA-FFF1-Cert.der");
+        let mut trust = AttestationTrust::default();
+        let bench = Bench::trusting(&trust);
+        // What a commissioning in progress holds stays what it read.
+        let before = bench.controller.trust_roots().unwrap();
+        assert_eq!(before.len(), 0);
+
+        trust.additional_roots.push(std::fs::read(path).unwrap());
+        bench.controller.set_trust(&trust).unwrap();
+        assert_eq!(bench.controller.trust_roots().unwrap().len(), 1);
+        assert_eq!(before.len(), 0);
+
+        bench
+            .controller
+            .set_trust(&AttestationTrust::default())
+            .unwrap();
+        assert_eq!(bench.controller.trust_roots().unwrap().len(), 0);
+
+        bench.controller.finish(StopReason::Requested);
+        assert!(matches!(
+            bench.controller.set_trust(&trust),
             Err(Error::NotRunning)
         ));
     }

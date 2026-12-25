@@ -287,10 +287,22 @@ fn absent_broker_url() -> Result<String, String> {
     Ok(format!("mqtt://127.0.0.1:{port}"))
 }
 
+/// What a starter configuration becomes for a profile that is measured in controller mode:
+/// the mode before the first table, and a controller that does not fetch trust roots, so that
+/// a measurement makes no request to the public ledger and does not depend on its answer.
+pub(crate) fn in_controller_mode(config: &str) -> String {
+    format!("mode = \"controller\"\n\n{config}\n[controller.attestation.dcl]\nenabled = false\n")
+}
+
 /// Starts `matter-rs run` with the starter configuration plus `extra` (further tables, or
 /// nothing for no devices) in the scratch directory `dir`, and measures its memory once the
-/// node is running and has settled.
-fn service_memory(binary: &Path, dir: &Path, extra: &str) -> Result<Memory, String> {
+/// node is running and has settled. With `controller` the service runs in controller mode.
+fn service_memory(
+    binary: &Path,
+    dir: &Path,
+    extra: &str,
+    controller: bool,
+) -> Result<Memory, String> {
     let config = dir.join("config.toml");
     let status = Command::new(binary)
         .arg("init")
@@ -304,6 +316,9 @@ fn service_memory(binary: &Path, dir: &Path, extra: &str) -> Result<Memory, Stri
     let text = fs::read_to_string(&config).map_err(|e| format!("{}: {e}", config.display()))?;
     let mut text = with_free_port(&with_state_dir(&text, &dir.join("state")));
     text.push_str(extra);
+    if controller {
+        text = in_controller_mode(&text);
+    }
     fs::write(&config, text).map_err(|e| format!("{}: {e}", config.display()))?;
 
     let mut command = Command::new(binary);
@@ -462,7 +477,7 @@ pub(crate) fn measure_all(
 
     for (profile, binary) in &binaries {
         let dir = workspace.scratch(&format!("run-{}", profile.name))?;
-        let memory = service_memory(binary, &dir, "")?;
+        let memory = service_memory(binary, &dir, "", profile.mode.is_some())?;
         measurements.push(measurement(&profile.name, host, Metric::Rss, memory.rss));
         measurements.push(measurement(
             &profile.name,
@@ -523,7 +538,7 @@ pub(crate) fn measure_all(
         let subject = scale.profile_subject();
         let dir = workspace.scratch(&format!("run-{subject}"))?;
         let tables = scale::service_tables(&devices, &absent_broker_url()?);
-        let memory = service_memory(binary, &dir, &tables)?;
+        let memory = service_memory(binary, &dir, &tables, false)?;
         measurements.push(measurement(&subject, host, Metric::Rss, memory.rss));
         measurements.push(measurement(
             &subject,
@@ -565,8 +580,8 @@ mod tests {
     use std::process::Command;
 
     use super::{
-        ExampleCase, ExampleRun, Memory, example_commands, feature_args, parse_proc_status,
-        run_example, with_free_port, with_state_dir,
+        ExampleCase, ExampleRun, Memory, example_commands, feature_args, in_controller_mode,
+        parse_proc_status, run_example, with_free_port, with_state_dir,
     };
     use crate::config::{Footprint, Profile};
 
@@ -606,6 +621,7 @@ mod tests {
             planned: false,
             default_features,
             features: features.iter().map(|&f| f.to_owned()).collect(),
+            mode: None,
             budget: std::collections::BTreeMap::new(),
         };
         assert_eq!(
@@ -657,6 +673,16 @@ mod tests {
         assert_eq!(value["network"]["ipv4"].as_bool(), Some(true));
         let appended = with_free_port("[node]\n");
         assert!(appended.ends_with("[network]\nport = 0\n"));
+
+        // In controller mode the mode stands before the first table and the ledger is off.
+        let controller = in_controller_mode(&config);
+        let value: toml::Value = toml::from_str(&controller).expect("valid toml");
+        assert_eq!(value["mode"].as_str(), Some("controller"));
+        assert_eq!(
+            value["controller"]["attestation"]["dcl"]["enabled"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(value["network"]["port"].as_integer(), Some(0));
     }
 
     fn profile_dir() -> PathBuf {

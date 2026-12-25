@@ -361,6 +361,9 @@ fn features_matches_cfg() {
     if cfg!(feature = "role-bridge") {
         expected.push("role-bridge");
     }
+    if cfg!(feature = "role-controller") {
+        expected.push("role-controller");
+    }
     if cfg!(feature = "adapter-mqtt") {
         expected.push("adapter-mqtt");
     }
@@ -390,7 +393,12 @@ fn features_matches_cfg() {
 
 #[test]
 #[cfg_attr(
-    not(all(feature = "role-bridge", feature = "adapter-mqtt", feature = "schema")),
+    not(all(
+        feature = "role-bridge",
+        feature = "role-controller",
+        feature = "adapter-mqtt",
+        feature = "schema"
+    )),
     ignore = "the committed documents describe a build with every role and adapter"
 )]
 fn schema_prints_the_committed_documents() {

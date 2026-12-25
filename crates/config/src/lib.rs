@@ -74,11 +74,14 @@ pub use load::{DeviceConfig, DeviceMapping, PartConfig};
 #[cfg(feature = "schema")]
 pub use markdown::reference_markdown;
 #[cfg(feature = "role-controller")]
-pub use model::{AttestationSection, ControllerSection, DEFAULT_DCL_REFRESH, DclSection};
+pub use model::{
+    AttestationSection, ControllerSection, DEFAULT_DCL_REFRESH, DEFAULT_MAX_NODES,
+    DEFAULT_REPORT_INTERVAL, DclSection,
+};
 pub use model::{
     BridgeSection, ConfigFile, DEFAULT_MANAGEMENT_LISTEN, DEFAULT_PORT, DEFAULT_PRODUCT_ID,
     DEFAULT_VENDOR_ID, DeviceLayout, DeviceSection, LogFormat, LogLevel, LogSection,
-    ManagementSection, NetworkSection, NodeSection, PartSection, StateSection,
+    ManagementSection, Mode, NetworkSection, NodeSection, PartSection, StateSection,
 };
 pub use passcode::{
     DISCRIMINATOR_MAX, PASSCODE_MAX, PasscodeError, TEST_PASSCODE, check_passcode,

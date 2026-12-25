@@ -4,7 +4,7 @@
 //! A running service applies adapters and devices that were added, removed or changed, and a new
 //! log level ([`ConfigDiff::log_level`]). Every other setting is fixed when the service starts:
 //! the node's identity and commissioning data, its network, its state directory, the log format
-//! and output, the role and the management API. A reload reports
+//! and output, the mode, the role, the controller's settings and the management API. A reload reports
 //! the keys of those that differ ([`ConfigDiff::restart_required`]) and leaves them as they are.
 //! The endpoint limit is among them, so a reload has to fit into the limit the node started
 //! with ([`check_reload_capacity`]).
@@ -21,6 +21,7 @@ use crate::load::Config;
 /// for `management.token_file` as well, `bridge.enabled` for the presence of the section, and
 /// `controller.attestation` for every key of that table and its `dcl` table.
 pub const RESTART_ONLY_KEYS: &[&str] = &[
+    "mode",
     "node.vendor_id",
     "node.product_id",
     "node.vendor_name",
@@ -42,6 +43,8 @@ pub const RESTART_ONLY_KEYS: &[&str] = &[
     "management.enabled",
     "management.listen",
     "management.token",
+    "controller.max_nodes",
+    "controller.report_interval",
     "controller.attestation",
 ];
 
@@ -143,12 +146,22 @@ fn restart_required(running: &Config, new: &Config) -> Vec<&'static str> {
     // have a value to compare only when both files have the section.
     let (management_a, management_b) = (running.management.as_ref(), new.management.as_ref());
     let both = management_a.zip(management_b);
+    // A section that is absent is the defaults.
     #[cfg(feature = "role-controller")]
-    let attestation = running.controller != new.controller;
+    let (max_nodes, report_interval, attestation) = {
+        let a = running.controller.clone().unwrap_or_default();
+        let b = new.controller.clone().unwrap_or_default();
+        (
+            a.max_nodes != b.max_nodes,
+            a.report_interval != b.report_interval,
+            a.attestation != b.attestation,
+        )
+    };
     // Without the controller role the section is refused, so there is nothing to compare.
     #[cfg(not(feature = "role-controller"))]
-    let attestation = false;
-    let differs: [(&'static str, bool); 22] = [
+    let (max_nodes, report_interval, attestation) = (false, false, false);
+    let differs: [(&'static str, bool); 25] = [
+        ("mode", running.mode != new.mode),
         ("node.vendor_id", a.vendor_id != b.vendor_id),
         ("node.product_id", a.product_id != b.product_id),
         ("node.vendor_name", a.vendor_name != b.vendor_name),
@@ -186,6 +199,8 @@ fn restart_required(running: &Config, new: &Config) -> Vec<&'static str> {
             "management.token",
             both.is_some_and(|(a, b)| a.token != b.token),
         ),
+        ("controller.max_nodes", max_nodes),
+        ("controller.report_interval", report_interval),
         ("controller.attestation", attestation),
     ];
     debug_assert!(
@@ -415,8 +430,14 @@ mod tests {
 
     #[test]
     fn every_restart_only_key_is_reported_by_its_name() {
+        // The mode and the controller's section exist in a build with that role only.
+        let mode = if cfg!(feature = "role-controller") {
+            "mode = \"controller\"\n"
+        } else {
+            ""
+        };
         let running = format!(
-            "{NODE}[network]\nipv4 = true\nipv6 = false\n[bridge]\n\
+            "{mode}{NODE}[network]\nipv4 = true\nipv6 = false\n[bridge]\n\
              [management]\nenabled = true\nlisten = \"127.0.0.1:8080\"\n\
              token = \"a-token-of-sixteen-chars\"\n"
         );
@@ -430,9 +451,11 @@ mod tests {
                    [bridge]\nenabled = false\n\
                    [management]\nenabled = false\nlisten = \"127.0.0.1:8081\"\n\
                    token = \"another-token-of-some-length\"\n";
-        // The controller's section exists in a build with that role only.
         let new = if cfg!(feature = "role-controller") {
-            format!("{new}[controller.attestation]\naccept = [\"unknown-root\"]\n")
+            format!(
+                "{new}[controller]\nmax_nodes = 5\nreport_interval = 60\n\
+                 [controller.attestation]\naccept = [\"unknown-root\"]\n"
+            )
         } else {
             String::from(new)
         };
@@ -440,7 +463,10 @@ mod tests {
         let expected: Vec<&str> = RESTART_ONLY_KEYS
             .iter()
             .copied()
-            .filter(|key| cfg!(feature = "role-controller") || *key != "controller.attestation")
+            .filter(|key| {
+                cfg!(feature = "role-controller")
+                    || !(*key == "mode" || key.starts_with("controller."))
+            })
             .collect();
         assert_eq!(diff.restart_required, expected);
         assert!(!RESTART_ONLY_KEYS.contains(&"log.level"));

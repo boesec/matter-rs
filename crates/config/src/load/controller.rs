@@ -12,7 +12,9 @@ use toml::de::{DeTable, DeValue};
 use super::{span_at, str_at, value_at};
 use crate::diagnostic::Collector;
 use crate::load::ConfigSource;
-use crate::model::{ConfigFile, DEFAULT_DCL_REFRESH};
+use crate::model::{
+    ConfigFile, DEFAULT_DCL_REFRESH, DEFAULT_MAX_NODES, DEFAULT_REPORT_INTERVAL, Mode,
+};
 
 /// The shortest refresh period: the ledger is a shared public service and its roots change
 /// rarely.
@@ -21,10 +23,24 @@ pub const MIN_DCL_REFRESH: Duration = Duration::from_secs(60 * 60);
 pub const MAX_DCL_REFRESH: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// The controller role as configured.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControllerConfig {
+    /// The most devices the controller holds.
+    pub max_nodes: usize,
+    /// The longest time without a report the controller asks its devices for.
+    pub report_interval: Duration,
     /// Device attestation.
     pub attestation: AttestationConfig,
+}
+
+impl Default for ControllerConfig {
+    fn default() -> Self {
+        Self {
+            max_nodes: usize::from(DEFAULT_MAX_NODES),
+            report_interval: Duration::from_secs(u64::from(DEFAULT_REPORT_INTERVAL)),
+            attestation: AttestationConfig::default(),
+        }
+    }
 }
 
 /// Device attestation as configured.
@@ -152,7 +168,16 @@ pub(super) fn resolve_controller(
         },
     };
 
-    let section = &file?.controller.as_ref()?.attestation;
+    let file = file?;
+    let controller = file.controller.as_ref()?;
+    if file.mode == Mode::Bridge {
+        out.warning(
+            &span_at(document, &["controller"]),
+            "the `[controller]` section has no effect in bridge mode; set `mode = \"controller\"` \
+             to run the controller",
+        );
+    }
+    let section = &controller.attestation;
     if section.dcl.testnet {
         if section.dcl.enabled {
             out.warning(
@@ -180,6 +205,8 @@ pub(super) fn resolve_controller(
             _ => dir.clone(),
         });
     Some(Some(ControllerConfig {
+        max_nodes: usize::from(controller.max_nodes),
+        report_interval: Duration::from_secs(u64::from(controller.report_interval)),
         attestation: AttestationConfig {
             trust_dir,
             // Every term was checked above, one by one for its position in the file.

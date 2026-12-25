@@ -1,0 +1,886 @@
+//! The controller of the running service (Cargo feature `role-controller`, `mode =
+//! "controller"`).
+//!
+//! In controller mode the node keeps every bridge function and also holds a fabric of its
+//! own, into which it commissions Matter devices. This module is the service's side of it:
+//!
+//! - [`ControllerService`] is the one interface an operator reaches the controller through.
+//!   [`ControllerService::call`] takes a [`Request`] and answers with a JSON value or a
+//!   [`Failure`]; the control socket (`matter-rs nodes`) and the management API both call
+//!   it, so they do the same.
+//! - The node registry of `matter-rs-controller` (structure and last values of every
+//!   commissioned node, one subscription per node) is owned by one task, the actor
+//!   ([`actor`]), which also runs the one commissioning there is at a time.
+//! - [`trust`] wires in the attestation trust roots: the configured directory, the cache
+//!   and the ledger, fetched without delaying the node.
+//! - [`Host`] starts and stops the lot.
+//!
+//! # Isolation
+//!
+//! Nothing here can take the bridge down. A controller that cannot start (a fabric that
+//! cannot be read, a registry whose list of nodes is corrupt) is reported in the log and in
+//! the state, and every request is answered with
+//! [`ErrorCode::ControllerUnavailable`](crate::control::protocol::ErrorCode) and the reason;
+//! the node, the adapters and the bridged devices run as in bridge mode. A storage that
+//! stops taking writes and a ledger that cannot be reached are reported the same way while
+//! the controller goes on with what it has.
+//!
+//! # Waiting
+//!
+//! The engine bounds how many requests talk to devices at once and lets further ones wait
+//! in order, without a timeout of their own. So everything here that waits for the engine
+//! waits for a bounded time: a discovery for its window and a margin, a commissioning for
+//! [`COMMISSION_TIMEOUT`], a removal for as long as its caller asked. A discovery that is
+//! given up is dropped, which the engine honours while it waits. A commissioning is
+//! cancelled explicitly: once it has begun, dropping its future would not stop it.
+//!
+//! # Secrets
+//!
+//! The pairing code enters as a [`Secret`] and goes to the engine
+//! and nowhere else. Attribute values leave through the answer to a node request only. The
+//! log names nodes, states, steps and counts: an engine event that carries a report is
+//! logged by its kind, never formatted.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use matter_rs_controller::subscription::Timer;
+use matter_rs_engine::{
+    AttestationFinding, AttestationPolicy, BoxFuture, CommissionableFilter, CommissioningStep,
+    ControllerFabricInfo, ControllerRunning, Discriminator, NodeId, ProductId, Secret, Storage,
+    VendorId,
+};
+use serde_json::{Value, json};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+use tracing::{info, warn};
+
+use crate::control::protocol::{ErrorCode, Failure, Request};
+
+mod actor;
+#[cfg(test)]
+mod tests;
+pub(crate) mod trust;
+mod view;
+
+/// The controller's own node id on its fabric.
+pub(crate) const OWN_NODE: NodeId = NodeId::new(1);
+
+/// How long a commissioning may take before the service cancels it. A commissioning on the
+/// IP network takes some tens of seconds; the device's own fail-safe is shorter than this.
+pub(crate) const COMMISSION_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// How long a request waits for the actor: it answers from memory.
+const ACTOR_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What a discovery may take beyond its window before it is given up.
+const DISCOVER_MARGIN: Duration = Duration::from_secs(20);
+
+/// How many discoveries run at the same time. The engine has four places for
+/// commissionings and discoveries; with two discoveries at most, the one commissioning
+/// always finds a place at once.
+const DISCOVERIES: usize = 2;
+
+/// How long the controller gets to stop: to cancel a commissioning, end the removals and
+/// write the registry. Well inside the service's own limit for the whole shutdown.
+const STOP_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// How many ended removals the state lists.
+const RECENT_REMOVALS: usize = 16;
+
+/// What the configuration says about the controller.
+#[derive(Debug, Clone)]
+pub(crate) struct Settings {
+    /// The most nodes the registry holds.
+    pub(crate) max_nodes: usize,
+    /// The longest time without a report the registry asks its devices for.
+    pub(crate) report_interval: Duration,
+    /// Which attestation findings a commissioning accepts.
+    pub(crate) policy: AttestationPolicy,
+}
+
+/// The seconds since the Unix epoch, as answers carry a time.
+fn unix_seconds(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+/// The registry's clock on tokio: the time since the controller started.
+struct TokioTimer {
+    start: tokio::time::Instant,
+}
+
+impl Timer for TokioTimer {
+    fn now(&self) -> Duration {
+        self.start.elapsed()
+    }
+
+    fn sleep_until(&self, moment: Duration) -> BoxFuture<'_, ()> {
+        Box::pin(tokio::time::sleep_until(self.start + moment))
+    }
+}
+
+/// Why a commissioning was cancelled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CancelReason {
+    /// The operator asked for it.
+    Requested,
+    /// The client that follows it over the control socket went away.
+    #[cfg_attr(
+        not(unix),
+        allow(dead_code, reason = "for the control socket, which is Unix only")
+    )]
+    ClientGone,
+    /// The service is stopping.
+    Stopping,
+    /// It took longer than [`COMMISSION_TIMEOUT`].
+    Timeout,
+}
+
+impl CancelReason {
+    /// The reason as answers spell it.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Requested => "requested",
+            Self::ClientGone => "client-gone",
+            Self::Stopping => "stopping",
+            Self::Timeout => "timeout",
+        }
+    }
+}
+
+/// Where a commissioning stands.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Progress {
+    /// It runs.
+    Running,
+    /// The device is a node of the registry.
+    Succeeded {
+        /// The vendor id the device reported.
+        vendor_id: Option<VendorId>,
+        /// The product id the device reported.
+        product_id: Option<ProductId>,
+    },
+    /// It failed or was cancelled; the device is commissionable as before.
+    Ended(Failure),
+}
+
+/// One commissioning: the one that runs, or the last one that ended. Nothing in it is a
+/// secret: it never holds the pairing code.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Commissioning {
+    /// Its id, unique while the service runs.
+    pub(crate) id: u64,
+    /// The node id the device gets.
+    pub(crate) node: NodeId,
+    /// The label the node gets.
+    pub(crate) label: Option<String>,
+    /// The steps taken so far, in order.
+    pub(crate) steps: Vec<CommissioningStep>,
+    /// What the attestation check found, and whether the policy accepts it.
+    pub(crate) findings: Vec<(AttestationFinding, bool)>,
+    /// Where it stands.
+    pub(crate) progress: Progress,
+    /// When it began.
+    pub(crate) started: SystemTime,
+    /// When it ended.
+    pub(crate) ended: Option<SystemTime>,
+}
+
+impl Commissioning {
+    /// Whether it has ended.
+    #[cfg(test)]
+    pub(crate) const fn is_over(&self) -> bool {
+        !matches!(self.progress, Progress::Running)
+    }
+
+    /// The state as answers spell it.
+    fn state(&self) -> &'static str {
+        match &self.progress {
+            Progress::Running => "running",
+            Progress::Succeeded { .. } => "succeeded",
+            Progress::Ended(failure) if failure.code == ErrorCode::Cancelled => "cancelled",
+            Progress::Ended(_) => "failed",
+        }
+    }
+
+    /// The commissioning as answers carry it.
+    pub(crate) fn to_json(&self) -> Value {
+        let findings: Vec<Value> = self
+            .findings
+            .iter()
+            .map(|(finding, accepted)| {
+                json!({
+                    "kind": finding.kind.name(),
+                    "detail": finding.detail,
+                    "accepted": accepted,
+                })
+            })
+            .collect();
+        let mut value = json!({
+            "id": self.id,
+            "state": self.state(),
+            "node": self.node.raw(),
+            "label": self.label,
+            "step": self.steps.last().map(|step| step.name()),
+            "steps": self.steps.iter().map(|step| step.name()).collect::<Vec<_>>(),
+            "findings": findings,
+            "started": unix_seconds(self.started),
+            "ended": self.ended.map(unix_seconds),
+        });
+        match &self.progress {
+            Progress::Running => {}
+            Progress::Succeeded {
+                vendor_id,
+                product_id,
+            } => {
+                value["vendor_id"] = json!(vendor_id.map(VendorId::raw));
+                value["product_id"] = json!(product_id.map(ProductId::raw));
+            }
+            Progress::Ended(failure) => value["error"] = failure.to_json(),
+        }
+        value
+    }
+
+    /// How it ended, for a client that waited for the end: the commissioning, or its failure
+    /// with the id of the commissioning in it.
+    #[cfg_attr(
+        not(unix),
+        allow(dead_code, reason = "for the control socket, which is Unix only")
+    )]
+    pub(crate) fn outcome(&self) -> Option<Result<Value, Failure>> {
+        match &self.progress {
+            Progress::Running => None,
+            Progress::Succeeded { .. } => Some(Ok(self.to_json())),
+            Progress::Ended(failure) => {
+                Some(Err(failure.clone().with("commissioning", json!(self.id))))
+            }
+        }
+    }
+}
+
+/// Where the controller stands as a whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Phase {
+    /// It runs.
+    Running,
+    /// It did not start or has ended on its own; the reason.
+    Failed(String),
+    /// The service is stopping.
+    Stopping,
+    /// It stopped with the service.
+    Stopped,
+}
+
+/// What the actor and the handles share besides the channels: the state for the status.
+#[derive(Debug)]
+struct Health {
+    phase: Phase,
+    /// The controller's fabric, once it started.
+    fabric: Option<ControllerFabricInfo>,
+    /// The last failure to write the registry, with its time.
+    storage_error: Option<(SystemTime, String)>,
+    /// The records that could not be read when the registry was loaded.
+    unreadable_records: Vec<Value>,
+    /// The removals that ended, the latest last.
+    removals: VecDeque<Value>,
+}
+
+/// The state shared by the actor and its handles.
+struct Shared {
+    health: Mutex<Health>,
+    settings: Settings,
+    trust: Option<trust::Status>,
+}
+
+impl Shared {
+    fn health(&self) -> MutexGuard<'_, Health> {
+        self.health.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Marks the controller as failed; the reason is logged by the caller.
+    fn fail(&self, reason: String) {
+        self.health().phase = Phase::Failed(reason);
+    }
+
+    /// Why requests cannot be served, or `None` while the controller runs.
+    fn refusal(&self) -> Option<Failure> {
+        match &self.health().phase {
+            Phase::Running => None,
+            Phase::Failed(reason) => Some(Failure::new(
+                ErrorCode::ControllerUnavailable,
+                format!("the controller is not running: {reason}"),
+            )),
+            Phase::Stopping | Phase::Stopped => Some(stopping()),
+        }
+    }
+}
+
+fn stopping() -> Failure {
+    Failure::new(ErrorCode::Stopping, "the service is stopping")
+}
+
+/// A request to the actor, with the place for its answer.
+enum Op {
+    /// The nodes by state, for the status.
+    Counts(oneshot::Sender<Value>),
+    Nodes(oneshot::Sender<Value>),
+    Node(u64, oneshot::Sender<Result<Value, Failure>>),
+    Commission {
+        code: Secret<String>,
+        label: Option<String>,
+        reply: oneshot::Sender<Result<Arc<Commissioning>, Failure>>,
+    },
+    Cancel {
+        id: u64,
+        reason: CancelReason,
+        reply: oneshot::Sender<Result<Arc<Commissioning>, Failure>>,
+    },
+    Label {
+        node: u64,
+        label: Option<String>,
+        reply: oneshot::Sender<Result<Value, Failure>>,
+    },
+    /// The answer is the place the end of the removal arrives at.
+    Remove {
+        node: u64,
+        reply: oneshot::Sender<Result<oneshot::Receiver<Value>, Failure>>,
+    },
+}
+
+/// The one interface to the running controller. Cheap to clone.
+#[derive(Clone)]
+pub(crate) struct ControllerService {
+    shared: Arc<Shared>,
+    ops: mpsc::Sender<Op>,
+    commissioning: watch::Receiver<Option<Arc<Commissioning>>>,
+    controller: Option<Arc<dyn ControllerRunning>>,
+    discoveries: Arc<Semaphore>,
+}
+
+impl ControllerService {
+    /// Asks the actor and waits for its answer, for a bounded time.
+    async fn ask<T>(&self, make: impl FnOnce(oneshot::Sender<T>) -> Op) -> Result<T, Failure> {
+        if let Some(refusal) = self.shared.refusal() {
+            return Err(refusal);
+        }
+        let (reply, answer) = oneshot::channel();
+        let asked = async {
+            self.ops.send(make(reply)).await.map_err(|_| ())?;
+            answer.await.map_err(|_| ())
+        };
+        match tokio::time::timeout(ACTOR_TIMEOUT, asked).await {
+            Ok(Ok(answer)) => Ok(answer),
+            // The actor is gone: it says why, or the service stops.
+            Ok(Err(())) => Err(self.shared.refusal().unwrap_or_else(stopping)),
+            Err(_) => Err(Failure::new(
+                ErrorCode::Timeout,
+                "the controller did not answer in time",
+            )),
+        }
+    }
+
+    /// Serves one request.
+    ///
+    /// # Errors
+    ///
+    /// The [`Failure`] for the request; see [`ErrorCode`] for what each code means.
+    pub(crate) async fn call(&self, request: Request) -> Result<Value, Failure> {
+        match request {
+            Request::State => Ok(self.state().await),
+            Request::Nodes => self.ask(Op::Nodes).await,
+            Request::Node(node) => self.ask(|reply| Op::Node(node, reply)).await?,
+            Request::Discover {
+                window,
+                discriminator,
+                vendor_id,
+                product_id,
+            } => {
+                let filter = CommissionableFilter {
+                    discriminator: discriminator.map(Discriminator::Long),
+                    vendor_id: vendor_id.map(VendorId::new),
+                    product_id: product_id.map(ProductId::new),
+                };
+                self.discover(filter, window).await
+            }
+            Request::Commission { code, label } => self
+                .commission(code, label)
+                .await
+                .map(|commissioning| commissioning.to_json()),
+            Request::Commissioning(id) => self
+                .commissioning(id)
+                .map(|commissioning| commissioning.to_json()),
+            Request::Cancel(Some(id)) => self
+                .cancel(id, CancelReason::Requested)
+                .await
+                .map(|commissioning| commissioning.to_json()),
+            Request::Cancel(None) => Err(Failure::new(
+                ErrorCode::InvalidRequest,
+                "`id` is missing: name the commissioning to cancel",
+            )),
+            Request::Label { node, label } => {
+                self.ask(|reply| Op::Label { node, label, reply }).await?
+            }
+            Request::Remove { node, wait } => {
+                let ended = self.ask(|reply| Op::Remove { node, reply }).await??;
+                match tokio::time::timeout(wait, ended).await {
+                    Ok(Ok(result)) => Ok(result),
+                    // The actor ended first: the service stops, and the node is deleted
+                    // with it.
+                    Ok(Err(_)) => Err(stopping()),
+                    Err(_) => Ok(json!({
+                        "node": node,
+                        "removed": false,
+                        "state": "removing",
+                    })),
+                }
+            }
+        }
+    }
+
+    /// Starts a commissioning with the pairing code; the answer is its first state.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::CommissioningInProgress`] while another one runs,
+    /// [`ErrorCode::TooManyNodes`] when the registry is full, [`ErrorCode::Storage`] when no
+    /// node id can be recorded; nothing was sent to any device then.
+    pub(crate) async fn commission(
+        &self,
+        code: Secret<String>,
+        label: Option<String>,
+    ) -> Result<Arc<Commissioning>, Failure> {
+        self.ask(|reply| Op::Commission { code, label, reply })
+            .await?
+    }
+
+    /// The commissioning with this id: the one that runs or the last one that ended.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::UnknownCommissioning`] for any other id.
+    pub(crate) fn commissioning(&self, id: u64) -> Result<Arc<Commissioning>, Failure> {
+        self.commissioning
+            .borrow()
+            .clone()
+            .filter(|commissioning| commissioning.id == id)
+            .ok_or_else(|| unknown_commissioning(id))
+    }
+
+    /// Follows the commissionings: the receiver sees every change of the one that runs.
+    #[cfg_attr(
+        not(unix),
+        allow(dead_code, reason = "for the control socket, which is Unix only")
+    )]
+    pub(crate) fn follow(&self) -> watch::Receiver<Option<Arc<Commissioning>>> {
+        self.commissioning.clone()
+    }
+
+    /// Cancels the commissioning with this id; one that has ended stays as it ended.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::UnknownCommissioning`] for an id that is neither the running nor the
+    /// last commissioning.
+    pub(crate) async fn cancel(
+        &self,
+        id: u64,
+        reason: CancelReason,
+    ) -> Result<Arc<Commissioning>, Failure> {
+        self.ask(|reply| Op::Cancel { id, reason, reply }).await?
+    }
+
+    async fn discover(
+        &self,
+        filter: CommissionableFilter,
+        window: Duration,
+    ) -> Result<Value, Failure> {
+        if let Some(refusal) = self.shared.refusal() {
+            return Err(refusal);
+        }
+        let Some(controller) = &self.controller else {
+            return Err(stopping());
+        };
+        let Ok(_permit) = self.discoveries.try_acquire() else {
+            return Err(Failure::new(
+                ErrorCode::Busy,
+                format!(
+                    "{DISCOVERIES} discoveries are running already; try again when one has ended"
+                ),
+            ));
+        };
+        // Given up by dropping it: a discovery that still waits for its turn in the engine
+        // is then never carried out.
+        match tokio::time::timeout(
+            window + DISCOVER_MARGIN,
+            controller.discover(filter, window),
+        )
+        .await
+        {
+            Ok(Ok(found)) => {
+                let devices: Vec<Value> = found.iter().map(view::commissionable).collect();
+                Ok(json!({ "window_s": window.as_secs(), "devices": devices }))
+            }
+            Ok(Err(error)) => Err(actor::engine_failure(&error)),
+            Err(_) => Err(Failure::new(
+                ErrorCode::Timeout,
+                "the discovery did not finish in time; the controller is busy",
+            )),
+        }
+    }
+
+    /// The controller's state and capacity. Always answers, also when the controller is not
+    /// running: then it says why.
+    pub(crate) async fn state(&self) -> Value {
+        // The counts come from the actor; without it there are none.
+        let nodes = self.ask(Op::Counts).await.ok();
+        let commissioning = self
+            .commissioning
+            .borrow()
+            .as_ref()
+            .map(|commissioning| commissioning.to_json());
+        let health = self.shared.health();
+        let (state, reason) = match &health.phase {
+            Phase::Running => ("running", None),
+            Phase::Failed(reason) => ("failed", Some(reason.clone())),
+            Phase::Stopping => ("stopping", None),
+            Phase::Stopped => ("stopped", None),
+        };
+        let settings = &self.shared.settings;
+        json!({
+            "mode": "controller",
+            "state": state,
+            "reason": reason,
+            "fabric": health.fabric.as_ref().map(|fabric| json!({
+                "fabric_id": format!("{:016X}", fabric.fabric_id),
+                "compressed_fabric_id": format!("{:016X}", fabric.compressed_fabric_id),
+                "node_id": fabric.node_id.raw(),
+                "vendor_id": fabric.vendor_id.raw(),
+                "label": fabric.label,
+            })),
+            "max_nodes": settings.max_nodes,
+            "report_interval_s": settings.report_interval.as_secs(),
+            "nodes": nodes,
+            "commissioning": commissioning,
+            "attestation": {
+                "accept": settings.policy.accepted().map(|kind| kind.name()).collect::<Vec<_>>(),
+                "trust": self.shared.trust.as_ref().map(trust::Status::to_json),
+            },
+            "storage": {
+                "last_error": health.storage_error.as_ref().map(|(time, message)| json!({
+                    "time": unix_seconds(*time),
+                    "message": message,
+                })),
+                "unreadable_records": health.unreadable_records,
+            },
+            "removals": health.removals,
+        })
+    }
+
+    /// The controller in one line for the service's status: its state and, when it is not
+    /// running, why.
+    #[cfg(any(feature = "mgmt-api", test))]
+    pub(crate) fn summary(&self) -> (&'static str, Option<String>) {
+        match &self.shared.health().phase {
+            Phase::Running => ("running", None),
+            Phase::Failed(reason) => ("failed", Some(reason.clone())),
+            Phase::Stopping => ("stopping", None),
+            Phase::Stopped => ("stopped", None),
+        }
+    }
+}
+
+fn unknown_commissioning(id: u64) -> Failure {
+    Failure::new(
+        ErrorCode::UnknownCommissioning,
+        format!(
+            "there is no commissioning {id}: the service keeps the one that runs and the last one that ended"
+        ),
+    )
+}
+
+/// The running controller of the service: its handle, its actor and what stops them.
+pub(crate) struct Host {
+    service: ControllerService,
+    stop: Option<oneshot::Sender<()>>,
+    actor: Option<JoinHandle<()>>,
+}
+
+impl Host {
+    /// Starts the actor over a controller the engine has started: it loads the registry
+    /// from `storage` and subscribes to its nodes. A registry that cannot be loaded leaves
+    /// a controller that says so.
+    pub(crate) fn start(
+        controller: Arc<dyn ControllerRunning>,
+        fabric: Option<ControllerFabricInfo>,
+        storage: Arc<dyn Storage>,
+        settings: Settings,
+        trust: Option<trust::Status>,
+    ) -> Self {
+        let shared = Arc::new(Shared {
+            health: Mutex::new(Health {
+                phase: Phase::Running,
+                fabric,
+                storage_error: None,
+                unreadable_records: Vec::new(),
+                removals: VecDeque::new(),
+            }),
+            settings,
+            trust,
+        });
+        let (ops, received) = mpsc::channel(32);
+        let (changes, commissioning) = watch::channel(None);
+        let (stop, stopped) = oneshot::channel();
+        let actor = tokio::spawn(actor::run(actor::Parts {
+            controller: Arc::clone(&controller),
+            storage,
+            shared: Arc::clone(&shared),
+            ops: received,
+            commissioning: changes,
+            stop: stopped,
+        }));
+        Self {
+            service: ControllerService {
+                shared,
+                ops,
+                commissioning,
+                controller: Some(controller),
+                discoveries: Arc::new(Semaphore::new(DISCOVERIES)),
+            },
+            stop: Some(stop),
+            actor: Some(actor),
+        }
+    }
+
+    /// A controller that did not start: it answers every request with the reason, and its
+    /// state says it.
+    pub(crate) fn failed(reason: String, settings: Settings, trust: Option<trust::Status>) -> Self {
+        let (ops, _) = mpsc::channel(1);
+        let (_, commissioning) = watch::channel(None);
+        Self {
+            service: ControllerService {
+                shared: Arc::new(Shared {
+                    health: Mutex::new(Health {
+                        phase: Phase::Failed(reason),
+                        fabric: None,
+                        storage_error: None,
+                        unreadable_records: Vec::new(),
+                        removals: VecDeque::new(),
+                    }),
+                    settings,
+                    trust,
+                }),
+                ops,
+                commissioning,
+                controller: None,
+                discoveries: Arc::new(Semaphore::new(DISCOVERIES)),
+            },
+            stop: None,
+            actor: None,
+        }
+    }
+
+    /// The interface to the controller.
+    pub(crate) fn service(&self) -> ControllerService {
+        self.service.clone()
+    }
+
+    /// Stops the controller before the node stops: a commissioning in progress is
+    /// cancelled, removals in flight are ended (their nodes are deleted), the registry is
+    /// written and the engine's controller stopped. Bounded by [`STOP_TIMEOUT`].
+    pub(crate) async fn stop(mut self) {
+        {
+            let mut health = self.service.shared.health();
+            if health.phase == Phase::Running {
+                health.phase = Phase::Stopping;
+            }
+        }
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(mut actor) = self.actor.take() {
+            match tokio::time::timeout(STOP_TIMEOUT, &mut actor).await {
+                Ok(Ok(())) => info!("controller stopped"),
+                Ok(Err(error)) => warn!(%error, "the controller task failed"),
+                Err(_) => {
+                    warn!(
+                        "the controller did not stop within {} seconds and was aborted; values \
+                         collected since the last write may be lost",
+                        STOP_TIMEOUT.as_secs()
+                    );
+                    actor.abort();
+                }
+            }
+        }
+        let mut health = self.service.shared.health();
+        if matches!(health.phase, Phase::Running | Phase::Stopping) {
+            health.phase = Phase::Stopped;
+        }
+    }
+}
+
+/// The storage key of the fabric id of the controller's fabric.
+pub(crate) const FABRIC_ID_KEY: &str = "service/controller-fabric-id";
+
+/// The longest label of a fabric, in bytes.
+const FABRIC_LABEL_LEN: usize = 32;
+
+/// The fabric id of the controller's fabric: drawn at random at the first start in
+/// controller mode and kept in the state directory, so that two installations do not share
+/// one. A service that goes back to bridge mode keeps it, unused.
+fn fabric_id(storage: &dyn Storage) -> Result<u64, String> {
+    let stored = storage
+        .load(FABRIC_ID_KEY)
+        .map_err(|error| format!("the fabric id cannot be read: {error}"))?;
+    if let Some(bytes) = stored {
+        return std::str::from_utf8(&bytes)
+            .ok()
+            .filter(|text| text.len() == 16)
+            .and_then(|text| u64::from_str_radix(text, 16).ok())
+            .filter(|id| *id != 0)
+            .ok_or_else(|| {
+                // Not replaced: a new id would be another fabric, and the devices of the
+                // old one would be lost to it.
+                format!(
+                    "the stored fabric id `{FABRIC_ID_KEY}` is corrupt; restore the state \
+                     directory from a backup"
+                )
+            });
+    }
+    let mut bytes = [0_u8; 8];
+    let id = loop {
+        getrandom::fill(&mut bytes)
+            .map_err(|error| format!("no fabric id can be drawn: {error}"))?;
+        let id = u64::from_be_bytes(bytes);
+        if id != 0 {
+            break id;
+        }
+    };
+    storage
+        .store(FABRIC_ID_KEY, format!("{id:016X}").as_bytes())
+        .map_err(|error| format!("the fabric id cannot be stored: {error}"))?;
+    Ok(id)
+}
+
+/// The label the controller gives its fabric on the devices it commissions: the node's own
+/// label, as far as a fabric label takes it.
+fn fabric_label(node_label: &str) -> String {
+    let mut end = node_label.len().min(FABRIC_LABEL_LEN);
+    while !node_label.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end == 0 {
+        String::from("matter-rs")
+    } else {
+        String::from(&node_label[..end])
+    }
+}
+
+/// The controller of a running service with what keeps its trust roots current.
+pub(crate) struct Started {
+    host: Host,
+    trust: Option<JoinHandle<()>>,
+}
+
+impl Started {
+    /// The interface to the controller.
+    pub(crate) fn service(&self) -> ControllerService {
+        self.host.service()
+    }
+
+    /// Stops the controller; see [`Host::stop`]. The engine is no longer referred to when
+    /// this returns.
+    pub(crate) async fn stop(self) {
+        if let Some(trust) = self.trust {
+            trust.abort();
+            let _ = trust.await;
+        }
+        self.host.stop().await;
+    }
+}
+
+/// Starts the controller on the running node of `engine`, as the configuration says.
+///
+/// Never fails: a controller that cannot start is one that says why to whoever asks, and
+/// the node runs as a bridge. The start does not wait for the network: the controller
+/// begins with the trust roots on disk and the ledgers are fetched behind it.
+pub(crate) async fn start(
+    engine: Arc<matter_rs_engine_rsmatter::RsMatterEngine>,
+    config: &matter_rs_config::Config,
+    storage: Arc<dyn Storage>,
+    state_dir: &std::path::Path,
+) -> Started {
+    use matter_rs_engine::Engine as _;
+
+    let section = config.controller.clone().unwrap_or_default();
+    let settings = Settings {
+        max_nodes: section.max_nodes,
+        report_interval: section.report_interval,
+        policy: section.attestation.policy.clone(),
+    };
+    let trust = trust::Trust::new(
+        &section.attestation,
+        state_dir,
+        Arc::new(|der: &[u8]| {
+            matter_rs_engine_rsmatter::paa_key_id(der).map_err(|error| error.to_string())
+        }),
+    );
+    let status = trust.status();
+    let failed = |reason: String, settings: Settings| {
+        warn!("the controller did not start: {reason}; the bridge runs without it");
+        Started {
+            host: Host::failed(reason, settings, Some(status.clone())),
+            trust: None,
+        }
+    };
+
+    let fabric_id = match fabric_id(&*storage) {
+        Ok(id) => id,
+        Err(reason) => return failed(reason, settings),
+    };
+    let roots = trust.load().await;
+    let Some(controller_engine) = engine.controller() else {
+        return failed(String::from("the engine has no controller"), settings);
+    };
+    let identity = matter_rs_engine::ControllerIdentity {
+        fabric_id,
+        node_id: OWN_NODE,
+        vendor_id: VendorId::new(config.node.vendor_id),
+        fabric_label: fabric_label(&config.node.node_label),
+    };
+    let controller = match controller_engine.start_controller(identity, roots).await {
+        Ok(controller) => controller,
+        Err(error) => {
+            let mut reason = error.to_string();
+            let mut source = std::error::Error::source(&error);
+            while let Some(cause) = source {
+                reason.push_str(": ");
+                reason.push_str(&cause.to_string());
+                source = cause.source();
+            }
+            return failed(reason, settings);
+        }
+    };
+    let controller: Arc<dyn ControllerRunning> = Arc::from(controller);
+    let fabric = match controller.fabric().await {
+        Ok(fabric) => {
+            tracing::info!(
+                fabric = %format_args!("{:016X}", fabric.compressed_fabric_id),
+                node = fabric.node_id.raw(),
+                "controller fabric"
+            );
+            Some(fabric)
+        }
+        Err(error) => {
+            warn!(%error, "the controller's fabric cannot be read");
+            None
+        }
+    };
+    let host = Host::start(controller, fabric, storage, settings, Some(status));
+    let trust = trust.follow(Arc::new(move |roots| {
+        let engine = Arc::clone(&engine);
+        Box::pin(async move { engine.set_attestation_trust(roots).await })
+    }));
+    Started { host, trust }
+}

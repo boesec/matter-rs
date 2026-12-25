@@ -1,0 +1,667 @@
+"""The service binary in controller mode as the party under test.
+
+``matter-rs run`` with ``mode = "controller"`` is the bridge and, on the same node, a controller
+with a fabric of its own. It is operated in two ways, and both are driven here:
+
+- the command line ``matter-rs nodes``, which talks to the service over the control socket in
+  its state directory (:class:`CliOperator`);
+- the management API under ``/api/v1/controller`` (:class:`ApiOperator`).
+
+Both implement :class:`Operator`, so a scenario runs unchanged through either. A pairing code
+never becomes an argument of a command: the command line reads it from standard input, the API
+takes it in the body of a request. Every output passes the redactor before it is logged.
+
+The binary comes from ``INTEROP_SERVICE_DUT`` when that names a file; otherwise
+:func:`build_controller_binary` builds the service with the features it needs.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import logging
+import os
+import re
+import shutil
+import signal
+import subprocess
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from harness.config import HarnessConfig
+from harness.process import HarnessError
+from harness.redact import Redactor
+from harness.servicedut import (
+    BUILD_TIMEOUT,
+    CONTROLLER_MODE,
+    REPOSITORY_ROOT,
+    SERVICE_READY_PATTERN,
+    STOP_TIMEOUT,
+    ServiceBuild,
+    ServiceProcess,
+    binary_features,
+    cargo_target_dir,
+)
+
+FEATURES = ("role-controller", "mgmt-api")
+# The last line of a start in controller mode: the controller runs and can be reached.
+CONTROLLER_READY_PATTERN = r"control socket listening"
+# The service in controller mode runs next to every other device under test.
+DEFAULT_CONTROLLER_PORT = 5562
+DEFAULT_CONTROLLER_DISCRIMINATOR = 3862
+DEFAULT_CONTROLLER_API_PORT = 5563
+# A second instance that trusts nothing, for the attestation scenario.
+STRICT_CONTROLLER_PORT = 5564
+STRICT_CONTROLLER_DISCRIMINATOR = 3864
+# Every kind of finding a development device may have and the configuration can accept.
+ACCEPT_DEVELOPMENT_DEVICES = (
+    "unknown-root",
+    "certificate-expired",
+    "test-declaration-signer",
+    "unknown-declaration-signer",
+)
+# The service bounds a commissioning to three minutes; a client waits a little longer.
+COMMISSION_TIMEOUT = 200.0
+COMMAND_TIMEOUT = 60.0
+POLL = 0.5
+
+SUBSCRIBED = "subscribed"
+CURRENT = "current"
+LAST_KNOWN = "last-known"
+RUNNING = "running"
+SUCCEEDED = "succeeded"
+CANCELLED = "cancelled"
+FAILED = "failed"
+
+
+class ControllerFailure(Exception):
+    """The controller refused or failed a request, with the stable code of the failure."""
+
+    def __init__(self, code: str, message: str, details: dict[str, Any]) -> None:
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.message = message
+        self.details = details
+
+    @classmethod
+    def from_error(cls, error: dict[str, Any]) -> ControllerFailure:
+        """From the ``error`` object of the control socket and of a commissioning."""
+        details = {key: value for key, value in error.items() if key not in ("code", "message")}
+        return cls(str(error.get("code")), str(error.get("message")), details)
+
+
+def build_controller_binary(logger: logging.Logger, env: dict[str, str] | None = None) -> ServiceBuild:
+    """The service binary with the controller and the management API.
+
+    ``INTEROP_SERVICE_DUT`` names it when it is a file; it must have been built with the
+    features :data:`FEATURES`. Otherwise it is built here. Raises :class:`HarnessError` when
+    neither works.
+    """
+    env = dict(os.environ if env is None else env)
+    given = env.get("INTEROP_SERVICE_DUT")
+    if given:
+        binary = Path(given).resolve()
+        if not binary.is_file():
+            raise HarnessError(f"INTEROP_SERVICE_DUT names {binary}, which is not a file")
+        build = ServiceBuild(binary, 0.0, built=False)
+    else:
+        cargo = shutil.which("cargo")
+        if cargo is None:
+            raise HarnessError("cargo is not on PATH; build matter-rs and name it with INTEROP_SERVICE_DUT")
+        command = [cargo, "build", "--release", "-p", "matter-rs", "--features", ",".join(FEATURES)]
+        logger.info("controller service: building with %s", " ".join(command))
+        started = time.monotonic()
+        result = subprocess.run(
+            command,
+            cwd=REPOSITORY_ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            check=False,
+            timeout=BUILD_TIMEOUT,
+        )
+        seconds = time.monotonic() - started
+        if result.returncode != 0:
+            output = result.stdout.decode("utf-8", errors="replace")
+            raise HarnessError(f"cargo build of matter-rs failed after {seconds:.0f} s:\n{output[-4000:]}")
+        build = ServiceBuild(cargo_target_dir(env) / "release" / "matter-rs", seconds, built=True)
+    missing = [feature for feature in FEATURES if feature not in binary_features(build.binary)]
+    if missing:
+        raise HarnessError(
+            f"{build.binary} was built without {', '.join(missing)}; the controller scenarios need "
+            f"`cargo build --release -p matter-rs --features {','.join(FEATURES)}`"
+        )
+    return build
+
+
+# The text of a QR code, as opposed to the `MT:...` a help text shows.
+ONBOARDING_PAYLOAD = re.compile(r"MT:[A-Z0-9.\-]{8,}")
+
+
+class SecretWatch:
+    """Stands between a process and the redactor and notes the lines in which the process
+    printed a secret: a registered one (passcodes, pairing codes, the API token) or an
+    onboarding payload. Only the numbers of those lines are kept, never their text.
+
+    The redactor also masks anything of the shape of a pairing code, which an id in a log can
+    have by chance; a redaction mark in a stored log therefore does not say that a secret was
+    printed. This does.
+    """
+
+    def __init__(self, redactor: Redactor) -> None:
+        self._redactor = redactor
+        self.lines = 0
+        self.secret_lines: list[int] = []
+
+    def redact(self, text: str) -> str:
+        self.lines += 1
+        if ONBOARDING_PAYLOAD.search(text) or any(secret in text for secret in self._redactor.secrets):
+            self.secret_lines.append(self.lines)
+        return self._redactor.redact(text)
+
+
+@dataclass(frozen=True)
+class ControllerSettings:
+    """What the configuration of one service in controller mode says."""
+
+    port: int = DEFAULT_CONTROLLER_PORT
+    discriminator: int = DEFAULT_CONTROLLER_DISCRIMINATOR
+    # The TCP port of the management API on the loopback address; ``None`` is no API.
+    api_port: int | None = DEFAULT_CONTROLLER_API_PORT
+    max_nodes: int = 128
+    # The longest time without a report the controller asks its devices for, in seconds.
+    report_interval: int = 5
+    trust_dir: Path | None = None
+    accept: tuple[str, ...] = ()
+    log_level: str = "debug"
+
+
+def controller_config_text(config: HarnessConfig, state_dir: Path, settings: ControllerSettings, token: str) -> str:
+    """The configuration file of the service. It holds the passcode and the token: keep it out
+    of ``logs/``. The ledger is off: no scenario talks to the public ledger."""
+    lines = [
+        'mode = "controller"',
+        "",
+        "[node]",
+        f"passcode = {config.passcode}",
+        f"discriminator = {settings.discriminator}",
+        'node_label = "matter-rs-controller"',
+        "",
+        "[network]",
+    ]
+    if config.engine_interface:
+        lines.append(f'interface = "{config.engine_interface}"')
+    lines += [
+        f"port = {settings.port}",
+        "",
+        "[state]",
+        f"dir = '{state_dir}'",
+        "",
+        "[log]",
+        f'level = "{settings.log_level}"',
+        'format = "text"',
+        "",
+        "[bridge]",
+        "",
+    ]
+    if settings.api_port is not None:
+        lines += [
+            "[management]",
+            "enabled = true",
+            f'listen = "127.0.0.1:{settings.api_port}"',
+            f'token = "{token}"',
+            "",
+        ]
+    lines += [
+        "[controller]",
+        f"max_nodes = {settings.max_nodes}",
+        f"report_interval = {settings.report_interval}",
+        "",
+        "[controller.attestation]",
+    ]
+    if settings.trust_dir is not None:
+        lines.append(f"trust_dir = '{settings.trust_dir}'")
+    accepted = ", ".join(f'"{kind}"' for kind in settings.accept)
+    lines += [
+        f"accept = [{accepted}]",
+        "",
+        "[controller.attestation.dcl]",
+        "enabled = false",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+@dataclass
+class CommandResult:
+    """How a ``matter-rs nodes`` command ended; both outputs are redacted."""
+
+    code: int
+    stdout: str
+    stderr: str
+
+    def json(self) -> Any:
+        try:
+            return json.loads(self.stdout)
+        except json.JSONDecodeError as error:
+            raise HarnessError(f"the command printed no JSON ({error}): {self.stdout!r} / {self.stderr!r}") from error
+
+
+class ControllerService:
+    """``matter-rs run`` in controller mode on a configuration in ``work_dir``."""
+
+    def __init__(
+        self,
+        binary: Path,
+        config: HarnessConfig,
+        work_dir: Path,
+        logs_dir: Path,
+        redactor: Redactor,
+        logger: logging.Logger,
+        settings: ControllerSettings,
+        *,
+        name: str = "controller-service",
+    ) -> None:
+        self.binary = binary
+        self.name = name
+        self.settings = settings
+        self.mode = CONTROLLER_MODE
+        self.state_dir = work_dir / "state"
+        self.config_path = work_dir / "config.toml"
+        self.token = f"interop-{config.run_id}-controller-token"
+        self._ready_timeout = config.ready_timeout
+        self._logs_dir = logs_dir
+        self._redactor = redactor
+        self._logger = logger
+        self._watch = SecretWatch(redactor)
+        self._starts = 0
+        self._commands = 0
+        self.process: ServiceProcess | None = None
+        redactor.add_secret(self.token)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(
+            controller_config_text(config, self.state_dir, settings, self.token), encoding="utf-8"
+        )
+        self.config_path.chmod(0o600)
+
+    # -- the service -------------------------------------------------------------------------
+
+    def start(self) -> ControllerService:
+        """Start the service and wait until the node runs and the controller can be reached."""
+        self._starts += 1
+        process = ServiceProcess(
+            self.name,
+            (str(self.binary), "run", "--config", str(self.config_path)),
+            self._logs_dir / f"{self.name}-{self._starts}.log",
+            self._watch,  # type: ignore[arg-type]
+            self._logger,
+        ).start()
+        try:
+            process.wait_for(SERVICE_READY_PATTERN, self._ready_timeout)
+            if self.mode == CONTROLLER_MODE:
+                process.wait_for(CONTROLLER_READY_PATTERN, self._ready_timeout)
+        except HarnessError:
+            process.stop()
+            raise
+        self.process = process
+        return self
+
+    @property
+    def secret_lines(self) -> list[int]:
+        """The numbers of the lines, over all starts, in which the service printed a secret."""
+        return list(self._watch.secret_lines)
+
+    @property
+    def logged_lines(self) -> int:
+        """How many lines the service printed, over all starts."""
+        return self._watch.lines
+
+    def running(self) -> ServiceProcess:
+        if self.process is None:
+            raise HarnessError(f"{self.name} is not running")
+        return self.process
+
+    @property
+    def pid(self) -> int:
+        pid = self.running().pid
+        if pid is None:
+            raise HarnessError(f"{self.name} has no process id")
+        return pid
+
+    def terminate(self, timeout: float = STOP_TIMEOUT) -> tuple[int, float, list[str]]:
+        """Send ``SIGTERM`` and wait for the exit: the exit code, the seconds it took and the
+        (redacted) output lines."""
+        process = self.running()
+        started = time.monotonic()
+        process.send_signal(signal.SIGTERM)
+        try:
+            code = process.wait(timeout)
+            seconds = time.monotonic() - started
+        finally:
+            process.stop()
+            self.process = None
+        return code, seconds, process.lines
+
+    def set_mode(self, mode: str) -> None:
+        """Write ``mode`` into the configuration of the stopped service; the next start runs in
+        it on the same state directory."""
+        if self.process is not None:
+            raise HarnessError(f"{self.name} is running: the mode is read at the start")
+        text = self.config_path.read_text(encoding="utf-8")
+        current = f'mode = "{self.mode}"\n'
+        if not text.startswith(current):
+            raise HarnessError(f"the configuration of {self.name} does not begin with its mode")
+        self.config_path.write_text(f'mode = "{mode}"\n' + text[len(current) :], encoding="utf-8")
+        self.mode = mode
+
+    def restart(self) -> ControllerService:
+        """A clean stop and a start on the same state directory."""
+        code, seconds, lines = self.terminate()
+        if code != 0:
+            raise HarnessError(f"{self.name} exited with {code} after {seconds:.1f} s:\n" + "\n".join(lines[-40:]))
+        return self.start()
+
+    def stop(self) -> None:
+        if self.process is not None:
+            self.process.stop(grace=STOP_TIMEOUT)
+            self.process = None
+
+    def rss_bytes(self) -> int:
+        """The resident set size of the running service, from ``/proc``."""
+        for line in Path(f"/proc/{self.pid}/status").read_text(encoding="utf-8").splitlines():
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) * 1024
+        raise HarnessError(f"/proc/{self.pid}/status has no VmRSS")
+
+    # -- the command line --------------------------------------------------------------------
+
+    def nodes_command(self, *arguments: str) -> list[str]:
+        """The command line of ``matter-rs nodes --json`` with ``arguments``."""
+        return [str(self.binary), "nodes", "--state-dir", str(self.state_dir), "--json", *arguments]
+
+    def nodes(self, *arguments: str, stdin: str | None = None, timeout: float = COMMAND_TIMEOUT) -> CommandResult:
+        """Run ``matter-rs nodes --json`` with ``arguments``; ``stdin`` is what it reads there."""
+        self._commands += 1
+        command = self.nodes_command(*arguments)
+        self._logger.info("%s: nodes %s", self.name, " ".join(arguments))
+        completed = subprocess.run(
+            command,
+            input=(stdin or "").encode(),
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+        result = CommandResult(
+            completed.returncode,
+            self._redactor.redact(completed.stdout.decode("utf-8", errors="replace")),
+            self._redactor.redact(completed.stderr.decode("utf-8", errors="replace")),
+        )
+        log = self._logs_dir / f"{self.name}-nodes.log"
+        with log.open("a", encoding="utf-8") as file:
+            file.write(f"$ nodes {' '.join(arguments)}\n{result.stdout}{result.stderr}exit {result.code}\n")
+        return result
+
+    def start_nodes(self, *arguments: str) -> subprocess.Popen[bytes]:
+        """Start ``matter-rs nodes --json`` and leave it running, with pipes for all three
+        streams; for a command that is followed, interrupted or abandoned."""
+        self._logger.info("%s: nodes %s (left running)", self.name, " ".join(arguments))
+        return subprocess.Popen(
+            self.nodes_command(*arguments),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+    # -- the management API ------------------------------------------------------------------
+
+    def http(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        *,
+        token: bool = True,
+        timeout: float = COMMAND_TIMEOUT,
+    ) -> tuple[int, dict[str, str], Any]:
+        """One request to ``/api/v1<path>``: the status, the headers (lower case) and the JSON."""
+        if self.settings.api_port is None:
+            raise HarnessError(f"{self.name} has no management API")
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.settings.api_port}/api/v1{path}",
+            method=method,
+            data=None if body is None else json.dumps(body).encode(),
+        )
+        if body is not None:
+            request.add_header("Content-Type", "application/json")
+        if token:
+            request.add_header("Authorization", f"Bearer {self.token}")
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                status, headers, raw = response.status, response.headers, response.read()
+        except urllib.error.HTTPError as error:
+            status, headers, raw = error.code, error.headers, error.read()
+        text = self._redactor.redact(raw.decode("utf-8", errors="replace"))
+        self._logger.info("%s: %s %s -> %d", self.name, method, path, status)
+        try:
+            value = json.loads(text) if text else None
+        except json.JSONDecodeError as error:
+            raise HarnessError(f"{method} {path} answered {status} without JSON ({error}): {text!r}") from error
+        return status, {key.lower(): value for key, value in headers.items()}, value
+
+
+class Operator:
+    """What an operator can ask of the running controller, whichever way in is used."""
+
+    name: str
+
+    def state(self) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def discover(self, discriminator: int | None = None, window: int = 5) -> list[dict[str, Any]]:
+        raise NotImplementedError
+
+    def commission(self, code: str, label: str | None = None) -> dict[str, Any]:
+        """Commission the device with ``code`` and wait for the end: the commissioning as it
+        ended. Raises :class:`ControllerFailure` when it did not succeed."""
+        raise NotImplementedError
+
+    def nodes(self) -> list[dict[str, Any]]:
+        raise NotImplementedError
+
+    def node(self, node: int) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def label(self, node: int, label: str | None) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def remove(self, node: int, wait: int = 120) -> dict[str, Any]:
+        raise NotImplementedError
+
+
+class CliOperator(Operator):
+    """The command line ``matter-rs nodes``."""
+
+    name = "cli"
+
+    def __init__(self, service: ControllerService) -> None:
+        self._service = service
+
+    def _ask(self, *arguments: str, stdin: str | None = None, timeout: float = COMMAND_TIMEOUT) -> Any:
+        result = self._service.nodes(*arguments, stdin=stdin, timeout=timeout)
+        answer = result.json()
+        if result.code != 0:
+            if result.code != 1 or not isinstance(answer, dict) or "error" not in answer:
+                raise HarnessError(f"nodes {' '.join(arguments)} exited with {result.code}: {result.stderr}")
+            raise ControllerFailure.from_error(answer["error"])
+        return answer
+
+    def state(self) -> dict[str, Any]:
+        return self._ask("status")
+
+    def discover(self, discriminator: int | None = None, window: int = 5) -> list[dict[str, Any]]:
+        arguments = ["discover", "--window", str(window)]
+        if discriminator is not None:
+            arguments += ["--discriminator", str(discriminator)]
+        return self._ask(*arguments, timeout=window + COMMAND_TIMEOUT)["devices"]
+
+    def commission(self, code: str, label: str | None = None) -> dict[str, Any]:
+        arguments = ["commission"]
+        if label is not None:
+            arguments += ["--label", label]
+        return self._ask(*arguments, stdin=f"{code}\n", timeout=COMMISSION_TIMEOUT)
+
+    def nodes(self) -> list[dict[str, Any]]:
+        return self._ask("list")["nodes"]
+
+    def node(self, node: int) -> dict[str, Any]:
+        return self._ask("show", str(node))
+
+    def label(self, node: int, label: str | None) -> dict[str, Any]:
+        arguments = ["label", str(node)]
+        if label is not None:
+            arguments.append(label)
+        return self._ask(*arguments)
+
+    def remove(self, node: int, wait: int = 120) -> dict[str, Any]:
+        return self._ask("remove", str(node), "--wait", str(wait), timeout=wait + COMMAND_TIMEOUT)
+
+
+class ApiOperator(Operator):
+    """The management API under ``/api/v1/controller``."""
+
+    name = "api"
+
+    def __init__(self, service: ControllerService) -> None:
+        self._service = service
+
+    def _ask(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        *,
+        expect: tuple[int, ...] = (200,),
+        timeout: float = COMMAND_TIMEOUT,
+    ) -> Any:
+        status, _, answer = self._service.http(method, f"/controller{path}", body, timeout=timeout)
+        if status in expect:
+            return answer
+        if isinstance(answer, dict) and "error" in answer:
+            details = {key: value for key, value in answer.items() if key not in ("error", "message")}
+            raise ControllerFailure(str(answer["error"]), str(answer.get("message")), details)
+        raise HarnessError(f"{method} /controller{path} answered {status}: {answer!r}")
+
+    def state(self) -> dict[str, Any]:
+        return self._ask("GET", "")
+
+    def discover(self, discriminator: int | None = None, window: int = 5) -> list[dict[str, Any]]:
+        body: dict[str, Any] = {"window_s": window}
+        if discriminator is not None:
+            body["discriminator"] = discriminator
+        return self._ask("POST", "/discover", body, timeout=window + COMMAND_TIMEOUT)["devices"]
+
+    def begin(self, code: str, label: str | None = None) -> dict[str, Any]:
+        """Start a commissioning and return it as it was accepted."""
+        body: dict[str, Any] = {"code": code}
+        if label is not None:
+            body["label"] = label
+        return self._ask("POST", "/commissioning", body, expect=(202,))
+
+    def commissioning(self, identifier: int) -> dict[str, Any]:
+        return self._ask("GET", f"/commissioning/{identifier}")
+
+    def cancel(self, identifier: int) -> dict[str, Any]:
+        return self._ask("DELETE", f"/commissioning/{identifier}", expect=(200, 202))
+
+    def follow(self, identifier: int, timeout: float = COMMISSION_TIMEOUT) -> dict[str, Any]:
+        """Wait for the commissioning to end, as a client does that polls its address."""
+        deadline = time.monotonic() + timeout
+        while True:
+            commissioning = self.commissioning(identifier)
+            if commissioning["state"] != RUNNING:
+                return commissioning
+            if time.monotonic() > deadline:
+                raise HarnessError(f"commissioning {identifier} did not end within {timeout:.0f} s: {commissioning}")
+            time.sleep(POLL)
+
+    def commission(self, code: str, label: str | None = None) -> dict[str, Any]:
+        end = self.follow(self.begin(code, label)["id"])
+        if end["state"] != SUCCEEDED:
+            raise ControllerFailure.from_error(end["error"])
+        return end
+
+    def nodes(self) -> list[dict[str, Any]]:
+        return self._ask("GET", "/nodes")["nodes"]
+
+    def node(self, node: int) -> dict[str, Any]:
+        return self._ask("GET", f"/nodes/{node}")
+
+    def label(self, node: int, label: str | None) -> dict[str, Any]:
+        return self._ask("PUT", f"/nodes/{node}/label", {"label": label})
+
+    def remove(self, node: int, wait: int = 120) -> dict[str, Any]:
+        return self._ask("DELETE", f"/nodes/{node}?wait_s={wait}", expect=(200, 202), timeout=wait + COMMAND_TIMEOUT)
+
+
+def attribute(node: dict[str, Any], endpoint: int, cluster: int, attribute_id: int) -> Any:
+    """The value the node's answer holds for an attribute; raises when it holds none."""
+    for entry in node["endpoints"]:
+        if entry["endpoint"] != endpoint:
+            continue
+        for held in entry["clusters"]:
+            if held["cluster"] != cluster:
+                continue
+            for item in held["attributes"]:
+                if item["attribute"] == attribute_id and "value" in item:
+                    return item["value"]
+    raise HarnessError(
+        f"node {node.get('node')} holds no value for endpoint {endpoint}, cluster 0x{cluster:04X}, "
+        f"attribute 0x{attribute_id:04X}"
+    )
+
+
+def summary(operator: Operator, node: int) -> dict[str, Any] | None:
+    """The node's entry in the list of nodes; ``None`` when the controller has no such node."""
+    return next((entry for entry in operator.nodes() if entry["node"] == node), None)
+
+
+def wait_for(what: str, condition: Any, timeout: float, poll: float = POLL) -> Any:
+    """Poll ``condition`` until it returns something true and return that; fail with ``what``
+    when it does not in time."""
+    deadline = time.monotonic() + timeout
+    while True:
+        value = condition()
+        if value:
+            return value
+        if time.monotonic() > deadline:
+            raise HarnessError(f"not within {timeout:.0f} s: {what}")
+        time.sleep(poll)
+
+
+def wait_current(operator: Operator, node: int, timeout: float) -> dict[str, Any]:
+    """Wait until the node is subscribed and its values are current; returns its list entry."""
+
+    def current() -> dict[str, Any] | None:
+        entry = summary(operator, node)
+        if entry is not None and (entry["state"], entry["freshness"]) == (SUBSCRIBED, CURRENT):
+            return entry
+        return None
+
+    return wait_for(f"node {node} is subscribed and current", current, timeout)
+
+
+@dataclass
+class Abandoned:
+    """A ``matter-rs nodes`` command that was left running, to be ended by the scenario."""
+
+    process: subprocess.Popen[bytes]
+    stderr: list[str] = field(default_factory=list)
+
+    def kill(self) -> None:
+        """End the command without letting it say goodbye, as a crashed client ends."""
+        self.process.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            self.process.communicate(timeout=30)

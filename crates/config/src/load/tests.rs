@@ -2405,6 +2405,108 @@ mod controller {
         load_with_build(&source(MINIMAL), &environment(), &bridge_only()).unwrap();
     }
 
+    #[test]
+    fn controller_mode_without_the_feature_is_refused() {
+        let text = format!("mode = \"controller\"\n{MINIMAL}[bridge]\n");
+        let errors = errors_with(&text, &environment(), &bridge_only());
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        assert_eq!(errors[0].location, at(1, 8));
+        assert_eq!(
+            errors[0].message,
+            "`mode = \"controller\"` needs the Cargo feature `role-controller`, which is not \
+             compiled into this build"
+        );
+        // Bridge mode is every build's, written out or not.
+        for text in [
+            String::from(MINIMAL),
+            format!("mode = \"bridge\"\n{MINIMAL}"),
+        ] {
+            let loaded = load_with_build(&source(&text), &environment(), &bridge_only()).unwrap();
+            assert_eq!(loaded.config.mode, crate::Mode::Bridge);
+        }
+    }
+
+    #[test]
+    fn an_unknown_mode_is_refused() {
+        let error = single_error(&format!("mode = \"both\"\n{MINIMAL}"));
+        assert!(error.message.contains("`mode`"), "{error}");
+        assert!(error.message.contains("\"bridge\""), "{error}");
+        let error = single_error(&format!("mode = 2\n{MINIMAL}"));
+        assert!(error.message.contains("`mode`"), "{error}");
+    }
+
+    #[cfg(feature = "role-controller")]
+    mod mode {
+        use core::time::Duration;
+
+        use super::super::*;
+        use crate::Mode;
+
+        #[test]
+        fn controller_mode_needs_the_bridge() {
+            for text in [
+                format!("mode = \"controller\"\n{MINIMAL}"),
+                format!("mode = \"controller\"\n{MINIMAL}[bridge]\nenabled = false\n"),
+            ] {
+                let error = single_error(&text);
+                assert_eq!(error.location, at(1, 8), "{text}");
+                assert!(error.message.contains("needs the bridge role"), "{error}");
+            }
+        }
+
+        #[test]
+        fn controller_mode_loads_with_and_without_its_section() {
+            let loaded = loaded(&format!("mode = \"controller\"\n{MINIMAL}[bridge]\n"));
+            assert_eq!(loaded.config.mode, Mode::Controller);
+            assert_eq!(loaded.config.controller, None);
+            assert!(warnings(&loaded).is_empty());
+
+            let loaded = super::super::loaded(&format!(
+                "mode = \"controller\"\n{MINIMAL}[bridge]\n[controller]\nmax_nodes = 50\n\
+                 report_interval = 60\n"
+            ));
+            let controller = loaded.config.controller.clone().expect("the section");
+            assert_eq!(controller.max_nodes, 50);
+            assert_eq!(controller.report_interval, Duration::from_secs(60));
+            assert!(super::super::warnings(&loaded).is_empty());
+        }
+
+        #[test]
+        fn the_section_in_bridge_mode_is_a_warning() {
+            let loaded = loaded(&format!("{MINIMAL}[controller]\nmax_nodes = 50\n"));
+            assert_eq!(loaded.config.mode, Mode::Bridge);
+            let warnings = warnings(&loaded);
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(
+                warnings[0].starts_with(
+                    "config.toml:4:1: warning: the `[controller]` section has no effect in \
+                     bridge mode"
+                ),
+                "{warnings:?}"
+            );
+        }
+
+        #[test]
+        fn the_number_of_nodes_and_the_report_interval_have_ranges() {
+            for (line, good) in [
+                ("max_nodes = 1", true),
+                ("max_nodes = 200", true),
+                ("max_nodes = 0", false),
+                ("max_nodes = 201", false),
+                ("max_nodes = \"many\"", false),
+                ("report_interval = 5", true),
+                ("report_interval = 300", true),
+                ("report_interval = 4", false),
+                ("report_interval = 301", false),
+            ] {
+                let text =
+                    format!("mode = \"controller\"\n{MINIMAL}[bridge]\n[controller]\n{line}\n");
+                let result = load_with_build(&source(&text), &environment(), &build());
+                assert_eq!(result.is_ok(), good, "{line}");
+            }
+        }
+    }
+
     #[cfg(feature = "role-controller")]
     mod attestation {
         use core::time::Duration;
@@ -2414,6 +2516,10 @@ mod controller {
 
         use super::super::*;
         use crate::load::{AttestationConfig, ControllerConfig, DclConfig};
+
+        /// A minimal file in controller mode, where the section is in use.
+        const MINIMAL: &str = "mode = \"controller\"\n[node]\npasscode = 13572468\n\
+                               discriminator = 3840\n[bridge]\n";
 
         fn attestation(text: &str) -> AttestationConfig {
             loaded(&format!("{MINIMAL}{text}"))
@@ -2451,6 +2557,8 @@ mod controller {
                 assert_eq!(
                     loaded.config.controller,
                     Some(ControllerConfig {
+                        max_nodes: 128,
+                        report_interval: Duration::from_secs(300),
                         attestation: expected.clone()
                     }),
                     "{text}"
@@ -2513,7 +2621,7 @@ mod controller {
                     "{MINIMAL}[controller.attestation]\naccept = [\"unknown-root\", \"{}\"]\n",
                     kind.name()
                 ));
-                assert_eq!(error.location, at(5, 27), "{error}");
+                assert_eq!(error.location, at(7, 27), "{error}");
                 assert_eq!(
                     error.message,
                     format!(
@@ -2533,7 +2641,7 @@ mod controller {
                 "{MINIMAL}[controller.attestation]\naccept = [\"Unknown-Root\", \"all\"]\n"
             ));
             assert_eq!(errors.len(), 2, "{errors:#?}");
-            assert_eq!(errors[0].location, at(5, 11));
+            assert_eq!(errors[0].location, at(7, 11));
             assert!(
                 errors[0].message.starts_with(
                     "`controller.attestation.accept`: unknown attestation finding \
@@ -2542,7 +2650,7 @@ mod controller {
                 "{}",
                 errors[0]
             );
-            assert_eq!(errors[1].location, at(5, 27));
+            assert_eq!(errors[1].location, at(7, 27));
             // Not a list of strings: the structure check says so.
             let error = single_error(&format!(
                 "{MINIMAL}[controller.attestation]\naccept = \"unknown-root\"\n"
@@ -2591,7 +2699,7 @@ mod controller {
                 let error = single_error(&format!(
                     "{MINIMAL}[controller.attestation.dcl]\nrefresh = \"{text}\"\n"
                 ));
-                assert_eq!(error.location, at(5, 11), "{text}");
+                assert_eq!(error.location, at(7, 11), "{text}");
                 assert!(
                     error.message.starts_with(
                         "`controller.attestation.dcl.refresh` must be a whole number with a unit"
@@ -2616,7 +2724,7 @@ mod controller {
             assert_eq!(warnings.len(), 1, "{warnings:?}");
             assert!(
                 warnings[0].starts_with(
-                    "config.toml:5:11: warning: `controller.attestation.dcl.testnet` trusts the \
+                    "config.toml:7:11: warning: `controller.attestation.dcl.testnet` trusts the \
                      root certificates of the test ledger"
                 ),
                 "{warnings:?}"

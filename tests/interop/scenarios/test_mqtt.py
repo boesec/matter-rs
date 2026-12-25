@@ -50,7 +50,7 @@ from harness.mqtt import (
 )
 from harness.process import HarnessError
 from harness.redact import Redactor
-from harness.servicedut import ServiceBuild, build_service_binary
+from harness.servicedut import SERVICE_MODES, ServiceBuild, build_service_binary, mode_missing, mode_suffix
 
 # The build of the binary runs inside the first scenario's setup.
 pytestmark = [pytest.mark.docker, pytest.mark.timeout(1800)]
@@ -98,8 +98,11 @@ RELEASE_ONLY = 0x06
 
 
 @pytest.fixture(scope="module")
-def mqtt_broker(config: HarnessConfig, redactor: Redactor, harness_logger: logging.Logger, docker: bool):
-    """Mosquitto on the harness port, anonymous, without persistence."""
+def mqtt_broker(
+    config: HarnessConfig, redactor: Redactor, harness_logger: logging.Logger, docker: bool, mqtt_mode: str
+):
+    """Mosquitto on the harness port, anonymous, without persistence; a new one for every mode
+    of the service, so that nothing a service retained is there for the next."""
     broker = MosquittoBroker(config, config.logs_dir / "mosquitto", redactor, harness_logger, port=mqtt_port())
     try:
         broker.start()
@@ -124,6 +127,19 @@ def mqtt_service_build(config: HarnessConfig, harness_logger: logging.Logger, do
     return build
 
 
+@pytest.fixture(scope="module", params=SERVICE_MODES)
+def mqtt_mode(request: pytest.FixtureRequest, config: HarnessConfig, mqtt_service_build: ServiceBuild) -> str:
+    """The mode the service of this module runs in. Every scenario runs once in each: in
+    controller mode the node is the bridge and a controller, and the bridge must not differ."""
+    mode = request.param
+    missing = mode_missing(mqtt_service_build.binary, mode)
+    if missing:
+        if config.require_docker:
+            pytest.fail(missing)
+        pytest.skip(missing)
+    return mode
+
+
 @pytest.fixture(scope="module")
 def mqtt_service_dut(
     config: HarnessConfig,
@@ -131,6 +147,7 @@ def mqtt_service_dut(
     harness_logger: logging.Logger,
     mqtt_broker: MosquittoBroker,
     mqtt_service_build: ServiceBuild,
+    mqtt_mode: str,
 ):
     """``matter-rs run`` with the MQTT adapter, after the source's retained state is on the broker."""
     # The source adapter is up and the devices have values before the service starts, so that the
@@ -153,6 +170,7 @@ def mqtt_service_dut(
         broker_port=mqtt_broker.port,
         port=mqtt_service_port(),
         discriminator=mqtt_service_discriminator(),
+        mode=mqtt_mode,
     ).start()
     yield dut
     dut.stop()
@@ -164,12 +182,13 @@ def mqtt_chiptool(
     config: HarnessConfig, redactor: Redactor, harness_logger: logging.Logger, mqtt_service_dut: MqttServiceDut
 ):
     """A chip-tool with its own fabric for the MQTT service, filtering on its discriminator."""
+    component = "mqtt-chip-tool" + mode_suffix(mqtt_service_dut.mode)
     tool = ChipTool(
         config,
         redactor,
         harness_logger,
-        config.logs_dir / "mqtt-chip-tool",
-        component="mqtt-chip-tool",
+        config.logs_dir / component,
+        component=component,
         discriminator=mqtt_service_dut.discriminator,
     )
     yield tool

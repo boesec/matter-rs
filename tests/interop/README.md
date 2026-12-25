@@ -38,8 +38,8 @@ uploads `logs/` as an artefact.
 | Path | Purpose |
 |---|---|
 | `conftest.py` | Fixtures: configuration, redactor, harness log, both DUTs, their chip-tools, the commissioned DUTs |
-| `harness/` | The harness: process control with log collection (`process.py`), redaction (`redact.py`), chip-tool with its interactive session (`chiptool.py`), the lookup of bridged devices by id (`devices.py`), the engine DUT driver (`enginedut.py`), the controller probe driver (`controllerprobe.py`), the registry probe driver (`registryprobe.py`), the plan and the DUT of the scale scenario (`scale.py`), the service DUT (`servicedut.py`), the Mosquitto broker (plain, or with TLS and a password on a CA generated at test time) and the service with an MQTT adapter (`mqtt.py`), the shell (`shell.py`), the Python framework runner (`pythontc.py`), pins and configuration (`config.py`), manual pairing code and QR text (`pairing.py`) |
-| `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_scale.py` the scenarios with several hundred bridged devices, `test_controller.py`, `test_controller_attestation.py` and `test_controller_subscriptions.py` the scenarios of the engine's controller, `test_controller_registry.py` those of the controller's node registry, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios |
+| `harness/` | The harness: process control with log collection (`process.py`), redaction (`redact.py`), chip-tool with its interactive session (`chiptool.py`), the lookup of bridged devices by id (`devices.py`), the engine DUT driver (`enginedut.py`), the controller probe driver (`controllerprobe.py`), the registry probe driver (`registryprobe.py`), the plan and the DUT of the scale scenario (`scale.py`), the service DUT (`servicedut.py`), the service in controller mode with its command line and its management API (`controllerservice.py`), the Mosquitto broker (plain, or with TLS and a password on a CA generated at test time) and the service with an MQTT adapter (`mqtt.py`), the shell (`shell.py`), the Python framework runner (`pythontc.py`), pins and configuration (`config.py`), manual pairing code and QR text (`pairing.py`) |
+| `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_scale.py` the scenarios with several hundred bridged devices, `test_controller.py`, `test_controller_attestation.py` and `test_controller_subscriptions.py` the scenarios of the engine's controller, `test_controller_registry.py` those of the controller's node registry, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios, `test_service_controller.py` and `test_service_controller_scale.py` those of the service in controller mode |
 | `selftest/test_*.py` | Tests of the harness itself; run without Docker |
 | `containers/images.toml` | Every image with tag and digest; the harness pulls by digest |
 | `containers/matterjs/` | `Dockerfile`, `package.json`, `package-lock.json` and `device.mjs` of the matter.js image |
@@ -281,6 +281,16 @@ and attribute.
 
 ### The service binary as device under test
 
+**Both modes.** Every scenario of `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` that
+runs the service runs twice, `[bridge]` and `[controller]`: the same scenario with the same
+assertions, the second time on a configuration with `mode = "controller"` (and the ledger off, so
+no scenario talks to a public service). In controller mode the node is the bridge and a
+controller on the same port, and nothing the bridge shows may differ. Each mode has its own
+service state, chip-tool fabric and broker; the logs of the controller pass carry the mode in
+their names (`service-controller-1.log`, `service-chip-tool-controller/`). The pass needs a
+binary with `role-controller` and is skipped without one (a failure with
+`INTEROP_REQUIRE_DOCKER=1`).
+
 `scenarios/test_service.py` runs the service binary `matter-rs run` itself, as a third device
 under test next to the others: port `INTEROP_SERVICE_DUT_PORT` (5542), discriminator
 `INTEROP_SERVICE_DISCRIMINATOR` (3842), the harness passcode, the interface of
@@ -297,6 +307,54 @@ engine's dependencies, so only the binary's own crates are compiled.
 |---|---|
 | `test_service_commission_restart_keeps_fabric` | chip-tool commissions the service; the aggregator's `PartsList` is empty (no adapters yet); `SIGTERM` stops it with exit code 0 within the 20-second stop timeout; restarted on the same state directory, the node reports itself commissioned and chip-tool reads `PartsList` and the configured `NodeLabel` without commissioning again |
 | `test_service_config_text_is_complete` | the generated configuration holds the passcode, discriminator, port, interface, state directory and the bridge role (no Docker needed) |
+
+### The service in controller mode
+
+`scenarios/test_service_controller.py` runs `matter-rs run` with `mode = "controller"` and
+operates its controller the two ways an operator can: with the command line `matter-rs nodes`
+(over the control socket in the state directory) and with the management API under
+`/api/v1/controller`. `harness/controllerservice.py` writes the configuration, starts and stops
+the service and offers both ways behind one interface, so the same steps run through either. A
+pairing code is never an argument of a command: the command line reads it from its standard
+input, the API takes it in a request body.
+
+The service trusts the SDK's test roots in `paa/`, accepts the findings a development device
+may have, asks its devices for a maximum interval of 5 seconds and holds one node at most
+(`max_nodes = 1`), which makes the limit observable with one further device. A second service
+on its own port trusts nothing, for the attestation scenario. The ledger is switched off in
+both: no scenario talks to the public ledger. The binary is `INTEROP_SERVICE_DUT`, which must
+have been built with `--features role-controller,mgmt-api`; without the variable the fixture
+builds it. Ports: 5562 (UDP) and 5563 (API on the loopback address) for the service, 5564 for
+the strict one.
+
+The controller has no command that changes a value on a device. Values change because
+chip-tool changes them (the bridge) or because the device counts on its own: its reboot counter
+or the events of its start after a restart, its uptime after a silence.
+
+| Test | What it proves |
+|---|---|
+| `test_bridge_is_commissioned_shown_and_removed[cli]`, `[api]` | the engine example as a bridge, commissioned by a chip-tool first, is found through a commissioning window, commissioned, listed, shown with its structure and its values, labelled and removed; chip-tool reads the bridge's fabric list with the controller's fabric in it and without it; a value chip-tool changes is shown; a commissioning beyond `max_nodes` is refused at once as `too_many_nodes`, and the device was not touched: its fabric list and its open window are as before |
+| `test_failed_commissionings_leave_the_device_commissionable[matterjs]`, `[all-clusters]` | a wrong pairing code fails as `commissioning_failed` with its step; a text that is no code as `invalid_pairing_code` through both ways in; a controller that does not trust the device's root refuses it as `attestation_rejected` and names `unknown-root`; a second commissioning while one runs is `commissioning_in_progress` with the id of the first; a cancelled one ends as `cancelled` (`requested`), one whose command line was killed as `cancelled` (`client-gone`), Ctrl-C cancels; no node is left, and the next scenario commissions the device without a wait |
+| `test_device_lives_its_whole_life_through_the_command_line[...]` | discover, commission (manual code on standard input), list, show (vendor and product id as the device has them), label, remove; the device confirms that the fabric is gone by announcing itself as commissionable again, or in its log |
+| `test_device_is_commissioned_and_shown_through_the_api[...]` | the same through the API with the QR text: `202` with the address of the commissioning, followed there to its end; both ways in show the same node; nothing is answered without the token |
+| `test_restarted_service_serves_last_known_then_current[...]` | the device is frozen, the service restarted: the node is there at once from disk, marked last known, on the same fabric; when the device goes on, the node is subscribed to again without a step and current |
+| `test_mode_changes_keep_the_controller_and_its_nodes[...]` | the service is stopped and started in bridge mode on the state of the controller, which holds a node: the bridge is not commissioned, counts no fabric and has its window open, no controller answers through the API, the socket or the command line; back in controller mode the fabric is the same, the node is there with what was known of it and becomes current again |
+| `test_subscription_survives_a_restart_of_the_device[...]` | after a restart of the device the node is subscribed and current again under the same subscription handle, and shows what only the restarted device can have reported: a higher reboot count, or the events of its start (the all-clusters app keeps its reboot count in the temporary directory of its container, so it does not grow there) |
+| `test_subscription_survives_a_silence_beyond_the_liveness_window[...]` | a frozen device turns last known with everything still served; when it is back the node is current again under the same handle and shows a later uptime |
+| `test_stopping_during_a_removal_leaves_no_entry[...]` | a removal of a frozen device is answered `202`; the service is stopped while it runs, exits with 0 within the stop timeout, and has neither the node nor a record of it after the restart |
+| `test_control_socket_refuses_another_user` | the command line run as `nobody` (through `sudo -n`) does not reach the controller: with the socket's mode `0600` the kernel refuses the connection, and with the mode loosened to `0666` on purpose the service answers `forbidden` and logs the refusal; the service's own user is served before and after. Skipped where `sudo -n -u nobody` does not work; a failure with `INTEROP_REQUIRE_SUDO=1` |
+| `test_service_logged_no_secret` | nothing either service printed at `debug` during all of the above carries a passcode, a pairing code, an onboarding payload or the API token; checked on the lines as the services printed them, before redaction |
+
+`scenarios/test_service_controller_scale.py` commissions `INTEROP_CONTROLLER_NODES` (50)
+simulated devices, each the engine example as a process of its own on ports from 5600 and
+discriminators from 2048, to one service through its API. All of them are subscribed to at the
+same time; a change on the first and on the last device arrives; after a restart of the service
+every node is served from disk at once and all of them are subscribed to again. It records what
+a node costs: the resident memory of the service with all devices subscribed, less its memory
+before the first one, per device, and the bytes of the records on disk. The numbers are printed,
+logged, written to `logs/controller-scale/measurements.txt` and shown in the step summary of
+the workflow; they are not compared with a budget. Every party is a native process, so the
+scenario needs no Docker.
 
 ### The service with the MQTT adapter
 
@@ -518,6 +576,7 @@ All settings are environment variables with defaults (`harness/config.py`):
 | `INTEROP_LOGS_DIR` | `tests/interop/logs` | Where logs are collected (emptied at session start) |
 | `INTEROP_READY_TIMEOUT` | `90` | Seconds to wait for the DUT's ready pattern |
 | `INTEROP_REQUIRE_DOCKER` | unset | `1`: missing Docker or images fail instead of skip |
+| `INTEROP_REQUIRE_SUDO` | unset | `1`: the scenario that needs a second user fails instead of skips when `sudo -n -u nobody` does not work |
 | `INTEROP_RUN_ID` | random | Suffix of container and volume names (`interop-<id>-<component>`) |
 | `INTEROP_ENGINE_DUT` | unset | Path of the built `onoff_node` example; without it the engine scenarios skip (fail with `INTEROP_REQUIRE_DOCKER=1`) |
 | `INTEROP_ENGINE_INTERFACE` | unset | Network interface the engine example announces on (`--interface`); the engine chooses one when unset |
@@ -527,7 +586,8 @@ All settings are environment variables with defaults (`harness/config.py`):
 | `INTEROP_CONTROLLER_PROBE` | unset | Path of the built `controller_probe` example; without it the controller scenarios skip (fail with `INTEROP_REQUIRE_DOCKER=1`) |
 | `INTEROP_CONTROLLER_PORT`, `INTEROP_CONTROLLER_DISCRIMINATOR` | `5560`, `3860` | UDP port and long discriminator of the probe's own node |
 | `INTEROP_REGISTRY_PROBE` | unset | Path of the built `registry_probe` example; without it the registry scenarios skip (fail with `INTEROP_REQUIRE_DOCKER=1`) |
-| `INTEROP_SERVICE_DUT` | unset | Path of the built `matter-rs` binary; without it the service scenarios build it with `cargo build --release -p matter-rs` |
+| `INTEROP_SERVICE_DUT` | unset | Path of the built `matter-rs` binary; without it the service scenarios build it with `cargo build --release -p matter-rs`. The scenarios of the controller need a build with the features `role-controller` and `mgmt-api` and build one when the variable is unset |
+| `INTEROP_CONTROLLER_NODES` | `50` | Number of simulated devices of the controller's scale scenario |
 | `INTEROP_SERVICE_DUT_PORT`, `INTEROP_SERVICE_DISCRIMINATOR` | `5542`, `3842` | UDP port and long discriminator of the service DUT |
 | `INTEROP_MQTT_PORT` | `1884` | Port of the Mosquitto broker of the MQTT scenarios |
 | `INTEROP_MQTT_TLS_PORT` | `8884` | Port of the TLS-only Mosquitto broker of the MQTT TLS scenarios |

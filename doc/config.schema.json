@@ -2,6 +2,11 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
+    "mode": {
+      "$ref": "#/$defs/Mode",
+      "description": "What the service runs as. `bridge` is the bridge alone. `controller` is the bridge and,\non the same node and the same UDP port, a Matter controller with a fabric of its own:\nit commissions Matter devices, keeps them in its registry and is operated with\n`matter-rs nodes` and the management API. `controller` needs a build with the Cargo\nfeature `role-controller` and the `[bridge]` section; its settings are in\n`[controller]`. As a top-level key it has to stand before the first table header.\nChanging it takes a restart.",
+      "default": "bridge"
+    },
     "node": {
       "$ref": "#/$defs/NodeSection",
       "description": "Identity and commissioning data of the Matter node."
@@ -56,7 +61,7 @@
       "$ref": "#/$defs/ManagementSection"
     },
     "controller": {
-      "description": "The controller role: how devices that are commissioned to this node are checked. It\nneeds a build with the Cargo feature `role-controller`; a build without it does not\ncontain the section's types, so that it is not larger for them.",
+      "description": "The controller: how many devices it holds and how devices that are commissioned to this\nnode are checked. The section is used with `mode = \"controller\"`; in bridge mode it has\nno effect and the validation says so. It needs a build with the Cargo feature\n`role-controller`; a build without it does not contain the section's types, so that it\nis not larger for them.",
       "$ref": "#/$defs/ControllerSection"
     }
   },
@@ -67,6 +72,21 @@
   "description": "The configuration file of matter-rs.\n\nOne TOML file configures the service; it may name one more file that holds devices only.\nConfiguration and state are kept apart: the service never writes to these files, and\neverything it learns at run time lives in the state directory.",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$defs": {
+    "Mode": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "bridge",
+          "description": "The bridge alone."
+        },
+        {
+          "type": "string",
+          "const": "controller",
+          "description": "The bridge and a controller on the same node."
+        }
+      ],
+      "description": "What the service runs as."
+    },
     "NodeSection": {
       "type": "object",
       "additionalProperties": false,
@@ -578,6 +598,22 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "max_nodes": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 1,
+          "maximum": 200,
+          "description": "The most devices the controller holds. A commissioning beyond it is refused before the\ndevice is touched. Every device takes a session and a subscription, and after a power\ncut every device also opens a session of its own while the controller subscribes\nagain: the node has 256 sessions, so beyond about 120 devices such a recovery can\nneed more sessions than there are and then takes longer. Changing it takes a restart.",
+          "default": 128
+        },
+        "report_interval": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 5,
+          "maximum": 300,
+          "description": "The longest time without a report the controller asks its devices for, in seconds. A\ndevice that falls silent is noticed after this time plus the engine's allowance, and\nits values then count as last known. A shorter time notices a dead device sooner and\ncosts battery-powered devices more reports; a device may settle on a longer time.\nChanging it takes a restart.",
+          "default": 300
+        },
         "attestation": {
           "$ref": "#/$defs/AttestationSection",
           "description": "Device attestation: which devices the controller commissions."

@@ -215,6 +215,8 @@ pub(crate) enum Command {
         options: ControllerOptions,
         reply: Reply<Result<(), Error>>,
     },
+    /// Replaces what the running controller trusts when it attests devices.
+    SetTrust(AttestationTrust, Reply<Result<(), Error>>),
     Fabric(Reply<Result<ControllerFabricInfo, Error>>),
     Discover {
         filter: CommissionableFilter,
@@ -263,6 +265,7 @@ impl Command {
     pub(crate) fn fail(self, error: Error) {
         match self {
             Self::Start { reply, .. }
+            | Self::SetTrust(_, reply)
             | Self::CancelCommissioning(_, reply)
             | Self::Decommission(_, reply)
             | Self::Forget(_, reply)

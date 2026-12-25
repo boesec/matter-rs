@@ -34,6 +34,8 @@ use crate::auth::{Refusal, TokenVerifier, check};
 use crate::config_file::{self, Current};
 use crate::source::{ManagementSource, ReloadReport, ReloadResult};
 
+#[cfg(feature = "controller")]
+mod controller;
 mod devices_file;
 
 /// The path prefix of every route.
@@ -84,7 +86,8 @@ fn table() -> Vec<Entry> {
         access,
         handler,
     };
-    vec![
+    #[cfg_attr(not(feature = "controller"), allow(unused_mut))]
+    let mut table = vec![
         entry("/status", Method::GET, Access::Read, get(status)),
         entry("/devices", Method::GET, Access::Read, get(devices)),
         entry("/pairing", Method::GET, Access::Read, get(pairing)),
@@ -127,7 +130,68 @@ fn table() -> Vec<Entry> {
             Access::Read,
             post(devices_file::validate_devices_file),
         ),
-    ]
+    ];
+    // The controller. Its state and the list of its nodes follow the rule of `/devices`;
+    // whatever shows what a device reported, looks for devices or changes something needs
+    // the token.
+    #[cfg(feature = "controller")]
+    table.extend([
+        entry(
+            "/controller",
+            Method::GET,
+            Access::Read,
+            get(controller::state),
+        ),
+        entry(
+            "/controller/nodes",
+            Method::GET,
+            Access::Read,
+            get(controller::nodes),
+        ),
+        entry(
+            "/controller/nodes/{node}",
+            Method::GET,
+            Access::Token,
+            get(controller::node),
+        ),
+        entry(
+            "/controller/nodes/{node}",
+            Method::DELETE,
+            Access::Token,
+            axum::routing::delete(controller::remove),
+        ),
+        entry(
+            "/controller/nodes/{node}/label",
+            Method::PUT,
+            Access::Token,
+            put(controller::label),
+        ),
+        entry(
+            "/controller/discover",
+            Method::POST,
+            Access::Token,
+            post(controller::discover),
+        ),
+        entry(
+            "/controller/commissioning",
+            Method::POST,
+            Access::Token,
+            post(controller::commission),
+        ),
+        entry(
+            "/controller/commissioning/{id}",
+            Method::GET,
+            Access::Token,
+            get(controller::commissioning),
+        ),
+        entry(
+            "/controller/commissioning/{id}",
+            Method::DELETE,
+            Access::Token,
+            axum::routing::delete(controller::cancel),
+        ),
+    ]);
+    table
 }
 
 /// Every route the API serves, in the order of the documentation.
@@ -424,12 +488,27 @@ async fn status(State(state): State<AppState>) -> Json<Value> {
             })
         })
         .collect();
-    Json(json!({
+    #[cfg_attr(not(feature = "controller"), allow(unused_mut))]
+    let mut body = json!({
         "version": status.version,
         "node": node_state_json(status.node),
         "adapters": adapters,
         "reload": status.reload.as_ref().map(reload_json),
-    }))
+    });
+    #[cfg(feature = "controller")]
+    {
+        let controller = state.source.controller_summary();
+        body["mode"] = json!(if controller.is_some() {
+            "controller"
+        } else {
+            "bridge"
+        });
+        body["controller"] = json!(controller.map(|controller| json!({
+            "state": controller.state,
+            "reason": controller.reason,
+        })));
+    }
+    Json(body)
 }
 
 /// A reload report as JSON. The time is in seconds since the Unix epoch.
@@ -866,7 +945,10 @@ mod tests {
     #[test]
     fn every_route_is_under_the_prefix_and_listed_once() {
         let routes = routes();
-        assert_eq!(routes.len(), 12);
+        assert_eq!(
+            routes.len(),
+            if cfg!(feature = "controller") { 21 } else { 12 }
+        );
         for route in &routes {
             assert!(route.path.starts_with(API_PREFIX), "{route:?}");
             let same = routes
@@ -882,6 +964,8 @@ mod tests {
         let needs_token: Vec<String> = routes()
             .into_iter()
             .filter(|route| route.access == Access::Token)
+            // The controller's routes have their own test of this.
+            .filter(|route| !route.path.starts_with("/api/v1/controller"))
             .map(|route| format!("{} {}", route.method, route.path))
             .collect();
         assert_eq!(

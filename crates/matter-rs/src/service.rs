@@ -207,7 +207,18 @@ pub(crate) fn network(config: &Config) -> NetworkConfig {
 /// limit of the configuration counts endpoint 0 and the aggregator; the engine's capacity is
 /// what the bridged devices may take besides the two.
 pub(crate) fn engine(config: &Config) -> RsMatterEngine {
-    RsMatterEngine::new().with_endpoint_capacity(config.node.endpoints.bridged())
+    let engine = RsMatterEngine::new().with_endpoint_capacity(config.node.endpoints.bridged());
+    // In controller mode the engine holds one subscription per node of the controller.
+    #[cfg(feature = "role-controller")]
+    let engine = if config.mode == matter_rs_config::Mode::Controller {
+        engine.with_controller_subscriptions(config.controller.as_ref().map_or(
+            usize::from(matter_rs_config::DEFAULT_MAX_NODES),
+            |controller| controller.max_nodes,
+        ))
+    } else {
+        engine
+    };
+    engine
 }
 
 /// The unique id of the node: generated once (16 random bytes in hexadecimal) and kept in the
@@ -478,7 +489,7 @@ async fn serve_bridge(
         identity,
         network,
         Attestation::Test,
-        storage,
+        Arc::clone(&storage),
         Options {
             timer: Some(Arc::new(TokioTimer)),
             ..Options::default()
@@ -490,6 +501,11 @@ async fn serve_bridge(
     // The handle is released at once, so that the bridge owns the engine alone again and its
     // drop joins the engine thread where the shutdown expects it.
     let port = engine.local_port();
+    // In controller mode the engine is needed once more, to start the controller on the
+    // node; that handle is released before the bridge is dropped, too.
+    #[cfg(feature = "role-controller")]
+    let controller_engine =
+        (config.mode == matter_rs_config::Mode::Controller).then(|| Arc::clone(&engine));
     drop(engine);
     // From here on the service can be found and asked for a commissioning window. The file
     // is removed when this function returns, however it does.
@@ -524,15 +540,55 @@ async fn serve_bridge(
         .set_commissioning_host(commissioning_host);
     if let Err(error) = start_adapters(&adapters.supervisor, &config) {
         let _ = adapters.supervisor.bridge().stop().await;
+        #[cfg(feature = "role-controller")]
+        drop(controller_engine);
         drop_adapters(adapters).await;
         return Err(error);
     }
     adapters.run();
     let mut events = tokio::spawn(pump_events(adapters.supervisor.clone()));
+    // The controller starts on the running node. It cannot stop the start: one that fails
+    // says why to whoever asks, and the bridge runs.
+    #[cfg(feature = "role-controller")]
+    let controller = match controller_engine {
+        Some(engine) => {
+            Some(crate::controller::start(engine, &config, Arc::clone(&storage), &state_dir).await)
+        }
+        None => None,
+    };
+    #[cfg(all(feature = "role-controller", unix))]
+    let control_socket = controller.as_ref().and_then(|controller| {
+        match crate::control::socket::Socket::bind(&state_dir, controller.service()) {
+            Ok(socket) => {
+                info!(
+                    path = %crate::control::socket::path_in(&state_dir).display(),
+                    "control socket listening"
+                );
+                Some(socket)
+            }
+            Err(error) => {
+                warn!(
+                    %error,
+                    state_dir = %state_dir.display(),
+                    "the control socket cannot be created; `matter-rs nodes` will not reach \
+                     the controller"
+                );
+                None
+            }
+        }
+    });
+    drop(storage);
     let reloader = Reloader::new(adapters.supervisor.clone(), config, path, Some(log));
     #[cfg(feature = "mgmt-api")]
     let management = management.map(|server| {
-        crate::management::start(server, adapters.supervisor.clone(), reloader.clone(), path)
+        crate::management::start(
+            server,
+            adapters.supervisor.clone(),
+            reloader.clone(),
+            path,
+            #[cfg(feature = "role-controller")]
+            controller.as_ref().map(crate::controller::Started::service),
+        )
     });
 
     match adapters.supervisor.bridge().commissioning_state().await {
@@ -583,6 +639,14 @@ async fn serve_bridge(
                 if let Some(management) = management {
                     management.stop().await;
                 }
+                #[cfg(feature = "role-controller")]
+                if let Some(controller) = controller {
+                    controller.stop().await;
+                }
+                #[cfg(all(feature = "role-controller", unix))]
+                if let Some(socket) = control_socket {
+                    socket.stop().await;
+                }
                 reloader.close().await;
                 drop(reloader);
                 adapters.stop().await;
@@ -611,6 +675,19 @@ async fn serve_bridge(
         #[cfg(feature = "mgmt-api")]
         if let Some(management) = management {
             management.stop().await;
+        }
+        // The controller stops while the node still runs: a commissioning in progress is
+        // cancelled, removals in flight are ended and the registry is written before the
+        // engine goes. Whoever asks it meanwhile is told that the service is stopping. The
+        // control socket stops after it, so that a command line that follows a commissioning
+        // is told how it ended before its connection is closed.
+        #[cfg(feature = "role-controller")]
+        if let Some(controller) = controller {
+            controller.stop().await;
+        }
+        #[cfg(all(feature = "role-controller", unix))]
+        if let Some(socket) = control_socket {
+            socket.stop().await;
         }
         // The adapters are asked to stop first, so that a reload that is under way ends
         // quickly; it is waited for, and no further one begins.

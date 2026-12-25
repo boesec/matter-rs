@@ -49,3 +49,5 @@ pub use source::{
     AdapterStatus, Device, DevicePart, ManagementSource, Pairing, PairingCode, ReloadFailure,
     ReloadReport, ReloadResult, Status, Unavailable,
 };
+#[cfg(feature = "controller")]
+pub use source::{ControllerFailure, ControllerSummary};

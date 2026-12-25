@@ -53,15 +53,39 @@ fn write_config_on_port(directory: &Path, port: u16, format: &str, level: &str) 
     )
 }
 
+/// Whether the tests of this file run their services in controller mode: with
+/// `MATTER_RS_TEST_MODE=controller` in the environment of a build that has the controller.
+/// Controller mode is the bridge and more, so every scenario here has to pass in it as it
+/// does in bridge mode; the quality gate runs the file both ways.
+fn controller_mode() -> bool {
+    cfg!(feature = "role-controller")
+        && std::env::var("MATTER_RS_TEST_MODE").as_deref() == Ok("controller")
+}
+
+/// What a configuration of these tests begins with, and what it has before its `[bridge]`
+/// section: nothing in bridge mode; in controller mode the mode and a controller that
+/// fetches no trust roots, so that no test talks to the public ledger.
+fn mode_lines() -> (&'static str, &'static str) {
+    if controller_mode() {
+        (
+            "mode = \"controller\"\n\n",
+            "[controller.attestation.dcl]\nenabled = false\n\n",
+        )
+    } else {
+        ("", "")
+    }
+}
+
 /// A configuration with the given Matter port and the given lines of the `[log]` section.
 fn write_config_with_log(directory: &Path, port: u16, log: &str) -> PathBuf {
     let path = directory.join("config.toml");
+    let (mode, controller) = mode_lines();
     let text = format!(
-        "[node]\npasscode = {PASSCODE}\ndiscriminator = 2049\n\n\
+        "{mode}[node]\npasscode = {PASSCODE}\ndiscriminator = 2049\n\n\
          [network]\nipv4 = true\nipv6 = false\nport = {port}\n\n\
          [state]\ndir = \"state\"\n\n\
          [log]\n{log}\n\
-         [bridge]\n"
+         {controller}[bridge]\n"
     );
     write_private(&path, &text);
     path
@@ -120,7 +144,13 @@ struct Service {
 
 impl Service {
     fn start(config: &Path) -> Self {
+        Self::start_with_env(config, &[])
+    }
+
+    /// [`start`](Self::start) with further variables in the environment of the service.
+    fn start_with_env(config: &Path, environment: &[(&str, &str)]) -> Self {
         let mut child = matter_rs()
+            .envs(environment.iter().copied())
             .arg("run")
             .arg("--config")
             .arg(config)
@@ -314,9 +344,18 @@ fn run_starts_and_stops_on_signal() {
         let service = Service::start(&config);
         service.wait_for(READY, START_TIMEOUT);
         service.wait_for("matter-rs pairing-info", START_TIMEOUT);
+        if controller_mode() {
+            // The run in controller mode is one: the same scenario, with the controller up.
+            service.wait_for("controller started", START_TIMEOUT);
+        }
         service.signal(signal);
         let (status, lines, elapsed) = service.wait_exit(STOP_TIMEOUT);
         let output = lines.join("\n");
+        assert_eq!(
+            output.contains("controller stopped"),
+            controller_mode(),
+            "SIG{signal}: {output}"
+        );
         assert_eq!(status.code(), Some(0), "SIG{signal}: {output}");
         assert!(elapsed < STOP_TIMEOUT, "SIG{signal}: took {elapsed:?}");
         for expected in [
@@ -2255,5 +2294,953 @@ mod management {
             );
             drop(service.kill());
         }
+    }
+}
+
+/// The controller of the service as a process: the mode, the control socket, the command
+/// line and the management API over it, without a device. What needs a device is in the
+/// interop harness, which drives the same binary.
+#[cfg(all(unix, feature = "role-controller"))]
+mod controller {
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::net::UnixStream;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    use super::{
+        PASSCODE, READY, START_TIMEOUT, STOP_TIMEOUT, Service, fs, matter_rs, pairing_codes,
+        run_once, scratch, write_private,
+    };
+
+    /// A pairing code in the right form that no device on the test's network answers to: the
+    /// well-known code of the development passcode with discriminator 3840.
+    const DEVICE_CODE: &str = "34970112332";
+    const DEVICE_QR: &str = "MT:Y.K9042C00KA0648G00";
+    /// The last line of a start in controller mode: the controller runs and is reachable.
+    const STARTED: &str = "control socket listening";
+
+    /// A configuration in controller mode that fetches no trust roots, with `extra` appended.
+    fn controller_config(directory: &Path, extra: &str) -> PathBuf {
+        let path = directory.join("config.toml");
+        let text = format!(
+            "mode = \"controller\"\n\n\
+             [node]\npasscode = {PASSCODE}\ndiscriminator = 2049\n\n\
+             [network]\nipv4 = true\nipv6 = false\nport = 0\n\n\
+             [state]\ndir = \"state\"\n\n\
+             [log]\nlevel = \"debug\"\n\n\
+             [bridge]\n\n\
+             [controller.attestation.dcl]\nenabled = false\n{extra}"
+        );
+        write_private(&path, &text);
+        path
+    }
+
+    fn nodes(state: &Path) -> Command {
+        let mut command = matter_rs();
+        command.arg("nodes").arg("--state-dir").arg(state);
+        command
+    }
+
+    fn socket(state: &Path) -> PathBuf {
+        state.join("control.sock")
+    }
+
+    /// The JSON a `nodes --json` command printed on standard output.
+    fn json_of(command: &mut Command) -> (Option<i32>, serde_json::Value) {
+        let output = command.output().expect("run matter-rs");
+        let text = String::from_utf8_lossy(&output.stdout);
+        let json = serde_json::from_str(text.trim())
+            .unwrap_or_else(|error| panic!("no JSON ({error}): {text}"));
+        (output.status.code(), json)
+    }
+
+    #[test]
+    fn controller_mode_runs_the_controller_next_to_the_bridge() {
+        let directory = scratch("controller-mode");
+        let config = controller_config(&directory, "");
+        let state = directory.join("state");
+        let service = Service::start(&config);
+        service.wait_for(READY, START_TIMEOUT);
+        service.wait_for(STARTED, START_TIMEOUT);
+
+        // The socket is for the service's user only.
+        let mode = fs::metadata(socket(&state))
+            .expect("the control socket")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+
+        let (code, text) = run_once(nodes(&state).arg("status"));
+        assert_eq!(code, Some(0), "{text}");
+        assert!(text.contains("controller: running"), "{text}");
+        assert!(
+            text.contains("nodes: 0 of at most 128, 0 subscribed"),
+            "{text}"
+        );
+        assert!(text.contains("ledgers: none"), "{text}");
+        // The state directory is also found through the configuration file.
+        let (code, text) = run_once(
+            matter_rs()
+                .arg("--config")
+                .arg(&config)
+                .args(["nodes", "list"]),
+        );
+        assert_eq!(code, Some(0), "{text}");
+        assert!(text.starts_with("no nodes"), "{text}");
+
+        let (code, state_json) = json_of(nodes(&state).args(["--json", "status"]));
+        assert_eq!(code, Some(0), "{state_json}");
+        assert_eq!(state_json["state"], "running");
+        assert_eq!(state_json["fabric"]["node_id"], 1);
+        let fabric = state_json["fabric"]["fabric_id"]
+            .as_str()
+            .expect("an id")
+            .to_owned();
+
+        let (code, refused) = json_of(nodes(&state).args(["--json", "show", "7"]));
+        assert_eq!(code, Some(1), "{refused}");
+        assert_eq!(refused["error"]["code"], "unknown_node");
+        let (code, text) = run_once(nodes(&state).args(["remove", "7"]));
+        assert_eq!(code, Some(1), "{text}");
+        assert!(text.contains("the controller has no node 7"), "{text}");
+        let (code, text) = run_once(nodes(&state).args(["discover", "--window", "1"]));
+        assert_eq!(code, Some(0), "{text}");
+
+        // A clean stop removes the socket; the next start is the same controller.
+        service.signal("TERM");
+        let (status, output, elapsed) = service.wait_exit(STOP_TIMEOUT);
+        assert!(status.success(), "{}", output.join("\n"));
+        assert!(elapsed < STOP_TIMEOUT);
+        assert!(!socket(&state).exists(), "the socket is left behind");
+        let (code, text) = run_once(nodes(&state).arg("status"));
+        assert_eq!(code, Some(1), "{text}");
+        assert!(text.contains("no matter-rs controller runs"), "{text}");
+
+        let service = Service::start(&config);
+        service.wait_for(STARTED, START_TIMEOUT);
+        let (_, again) = json_of(nodes(&state).args(["--json", "status"]));
+        assert_eq!(again["fabric"]["fabric_id"], fabric.as_str());
+        drop(service.kill());
+
+        // A killed service leaves its socket; the command says so, and the next start
+        // replaces it.
+        assert!(socket(&state).exists());
+        let (code, text) = run_once(nodes(&state).arg("status"));
+        assert_eq!(code, Some(1), "{text}");
+        assert!(
+            text.contains("a service that was killed left behind"),
+            "{text}"
+        );
+        let service = Service::start(&config);
+        service.wait_for(STARTED, START_TIMEOUT);
+        let (code, text) = run_once(nodes(&state).arg("status"));
+        assert_eq!(code, Some(0), "{text}");
+        drop(service.kill());
+    }
+
+    #[test]
+    fn bridge_mode_has_no_controller() {
+        let directory = scratch("controller-bridge-mode");
+        let config = controller_config(&directory, "");
+        let text = fs::read_to_string(&config).expect("read the configuration");
+        write_private(
+            &config,
+            &text.replace("mode = \"controller\"", "mode = \"bridge\""),
+        );
+        let state = directory.join("state");
+        let service = Service::start(&config);
+        service.wait_for(READY, START_TIMEOUT);
+        assert!(!socket(&state).exists());
+        let (code, text) = run_once(nodes(&state).arg("status"));
+        assert_eq!(code, Some(1), "{text}");
+        assert!(text.contains("no matter-rs controller runs"), "{text}");
+        assert!(text.contains("mode = \"controller\""), "{text}");
+        let output = service.kill().join("\n");
+        assert!(!output.contains(STARTED), "{output}");
+        // The section without the mode is a warning, not a controller.
+        assert!(output.contains("has no effect in bridge mode"), "{output}");
+        // No fabric came into being.
+        let stored: Vec<String> = fs::read_dir(&state)
+            .expect("the state directory")
+            .map(|entry| {
+                entry
+                    .expect("an entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert!(
+            !stored.iter().any(|name| name.contains("controller")),
+            "{stored:?}"
+        );
+    }
+
+    #[test]
+    fn the_socket_takes_any_bytes_without_a_panic() {
+        let directory = scratch("controller-socket");
+        let config = controller_config(&directory, "");
+        let state = directory.join("state");
+        let service = Service::start(&config);
+        service.wait_for(STARTED, START_TIMEOUT);
+
+        let mut stream = UnixStream::connect(socket(&state)).expect("the socket answers");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .expect("set the timeout");
+        let mut reader = BufReader::new(stream.try_clone().expect("a second handle"));
+        let mut answer = |line: &[u8]| {
+            stream.write_all(line).expect("written");
+            stream.write_all(b"\n").expect("written");
+            let mut reply = String::new();
+            reader.read_line(&mut reply).expect("an answer");
+            serde_json::from_str::<serde_json::Value>(&reply)
+                .unwrap_or_else(|error| panic!("no JSON ({error}): {reply:?}"))
+        };
+        let long = vec![b'{'; 200_000];
+        for line in [
+            &b"\xFF\xFE\x00\x01"[..],
+            b"",
+            b"}{",
+            b"{\"v\":1,\"op\":\"node\",\"node\":\"1\"}",
+            b"{\"v\":1,\"op\":\"commission\",\"code\":17}",
+            &long,
+        ] {
+            let reply = answer(line);
+            assert_eq!(reply["error"]["code"], "invalid_request", "{reply}");
+        }
+        assert_eq!(
+            answer(b"{\"v\":9,\"op\":\"state\"}")["error"]["code"],
+            "unsupported_version"
+        );
+        assert_eq!(
+            answer(b"{\"v\":1,\"op\":\"state\"}")["ok"]["state"],
+            "running"
+        );
+
+        // A connection that is dropped in the middle of a line does no harm either.
+        let mut half = UnixStream::connect(socket(&state)).expect("the socket answers");
+        half.write_all(b"{\"v\":1,\"op\":").expect("written");
+        drop(half);
+        let (code, text) = run_once(nodes(&state).arg("status"));
+        assert_eq!(code, Some(0), "{text}");
+        let output = service.kill().join("\n");
+        assert!(!output.contains("panicked"), "{output}");
+    }
+
+    /// The command line of a process, as every user of the machine can read it.
+    fn command_line(pid: u32) -> String {
+        let bytes = fs::read(format!("/proc/{pid}/cmdline")).expect("the process runs");
+        String::from_utf8_lossy(&bytes).replace('\0', " ")
+    }
+
+    #[test]
+    fn a_pairing_code_is_in_no_log_line_and_in_no_process_list() {
+        let directory = scratch("controller-secrets");
+        let config = controller_config(&directory, "");
+        let state = directory.join("state");
+        let (manual_code, qr_text) = pairing_codes(&config);
+        let service = Service::start(&config);
+        service.wait_for(STARTED, START_TIMEOUT);
+
+        // The code comes from a file: the command line names the file, not the code.
+        let code_file = directory.join("code");
+        write_private(&code_file, &format!("{DEVICE_CODE}\n"));
+        let mut child = nodes(&state)
+            .arg("commission")
+            .arg("--code-file")
+            .arg(&code_file)
+            .args(["--label", "lamp"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start the command");
+        let mut progress = BufReader::new(child.stderr.take().expect("standard error"));
+        let mut shown = String::new();
+        // The steps arrive as they happen: the first one while the device is looked for.
+        while !shown.contains("discovering") {
+            let mut line = String::new();
+            let read = progress.read_line(&mut line).expect("a line");
+            assert!(read > 0, "the command ended early: {shown}");
+            shown.push_str(&line);
+        }
+        let seen = command_line(child.id());
+        assert!(seen.contains("commission"), "{seen}");
+        assert!(!seen.contains(DEVICE_CODE), "{seen}");
+        assert!(!command_line(service.child.id()).contains(DEVICE_CODE));
+
+        // A second commissioning meanwhile is refused by name; this code comes on standard
+        // input.
+        let mut second = nodes(&state)
+            .args(["--json", "commission"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start the command");
+        second
+            .stdin
+            .take()
+            .expect("standard input")
+            .write_all(format!("{DEVICE_QR}\n").as_bytes())
+            .expect("written");
+        let refused = second.wait_with_output().expect("the command ends");
+        assert_eq!(refused.status.code(), Some(1));
+        let answer: serde_json::Value =
+            serde_json::from_slice(&refused.stdout).expect("a JSON answer");
+        assert_eq!(
+            answer["error"]["code"], "commissioning_in_progress",
+            "{answer}"
+        );
+
+        // Ctrl-C cancels the first one, and the command waits for the service to say so.
+        let status = Command::new("kill")
+            .arg("-INT")
+            .arg(child.id().to_string())
+            .status()
+            .expect("run kill");
+        assert!(status.success());
+        let mut rest = String::new();
+        progress.read_to_string(&mut rest).expect("the rest");
+        let status = child.wait().expect("the command ends");
+        assert_eq!(status.code(), Some(1), "{shown}{rest}");
+        assert!(
+            rest.contains("the commissioning was cancelled (requested)"),
+            "{rest}"
+        );
+        assert!(rest.contains("still commissionable"), "{rest}");
+
+        // A code that has not the form of one is refused before it is sent anywhere.
+        let (code, text) = run_once(
+            nodes(&state)
+                .arg("commission")
+                .arg("--code-file")
+                .arg(&config),
+        );
+        assert_eq!(code, Some(1), "{text}");
+        assert!(!text.contains(&PASSCODE.to_string()), "{text}");
+
+        let (code, status) = json_of(nodes(&state).args(["--json", "status"]));
+        assert_eq!(code, Some(0));
+        assert_eq!(status["commissioning"]["state"], "cancelled");
+        assert_eq!(status["nodes"]["count"], 0);
+
+        service.signal("TERM");
+        let (exit, output, _) = service.wait_exit(STOP_TIMEOUT);
+        assert!(exit.success());
+        let log = output.join("\n");
+        assert!(log.contains("commissioning started"), "{log}");
+        assert!(log.contains("cancelling the commissioning"), "{log}");
+        for (name, secret) in [
+            ("device's manual code", DEVICE_CODE.to_owned()),
+            ("device's QR text", DEVICE_QR.to_owned()),
+            ("passcode", PASSCODE.to_string()),
+            ("manual pairing code", manual_code),
+            ("QR text", qr_text),
+        ] {
+            assert!(!log.contains(&secret), "the log contains the {name}");
+            assert!(
+                !status.to_string().contains(&secret),
+                "the state contains the {name}"
+            );
+        }
+        assert!(
+            !log.contains("MT:"),
+            "the log contains an onboarding payload"
+        );
+    }
+
+    #[test]
+    fn a_registry_that_cannot_be_read_leaves_the_bridge_running() {
+        let directory = scratch("controller-corrupt");
+        let config = controller_config(&directory, "");
+        let state = directory.join("state");
+        // A first run creates the fabric; then the list of nodes is damaged.
+        let service = Service::start(&config);
+        service.wait_for(STARTED, START_TIMEOUT);
+        service.signal("TERM");
+        let (exit, _, _) = service.wait_exit(STOP_TIMEOUT);
+        assert!(exit.success());
+        let index = state.join("controller%2Fnodes%2Findex");
+        write_private(&index, "\u{1}this is no list of nodes");
+
+        let service = Service::start(&config);
+        service.wait_for(READY, START_TIMEOUT);
+        service.wait_for("the node registry cannot be loaded", START_TIMEOUT);
+        let (code, text) = run_once(nodes(&state).arg("status"));
+        assert_eq!(code, Some(0), "{text}");
+        assert!(text.contains("controller: failed"), "{text}");
+        assert!(text.contains("controller/nodes/index"), "{text}");
+        let (code, refused) = json_of(nodes(&state).args(["--json", "list"]));
+        assert_eq!(code, Some(1), "{refused}");
+        assert_eq!(refused["error"]["code"], "controller_unavailable");
+        // The record is left as it is, for a backup to replace.
+        assert_eq!(
+            fs::read(&index).expect("the record"),
+            b"\x01this is no list of nodes"
+        );
+        // The bridge is as commissionable as ever, and stops cleanly.
+        let (code, text) = run_once(
+            matter_rs()
+                .arg("commissioning")
+                .arg("--state-dir")
+                .arg(&state)
+                .arg("open"),
+        );
+        assert_eq!(code, Some(0), "{text}");
+        service.signal("TERM");
+        let (exit, output, _) = service.wait_exit(STOP_TIMEOUT);
+        assert!(exit.success(), "{}", output.join("\n"));
+    }
+
+    #[test]
+    fn a_fabric_id_that_cannot_be_read_leaves_the_bridge_running() {
+        let directory = scratch("controller-fabric-id");
+        let config = controller_config(&directory, "");
+        let state = directory.join("state");
+        fs::create_dir_all(&state).expect("the state directory");
+        write_private(&state.join("service%2Fcontroller-fabric-id"), "not an id");
+        let service = Service::start(&config);
+        service.wait_for(READY, START_TIMEOUT);
+        service.wait_for("the controller did not start", START_TIMEOUT);
+        let (code, text) = run_once(nodes(&state).arg("status"));
+        assert_eq!(code, Some(0), "{text}");
+        assert!(text.contains("controller: failed"), "{text}");
+        assert!(text.contains("service/controller-fabric-id"), "{text}");
+        drop(service.kill());
+    }
+
+    #[test]
+    fn a_ledger_that_cannot_be_reached_delays_nothing() {
+        let directory = scratch("controller-ledger");
+        let config = controller_config(&directory, "");
+        // The ledger is on, and every request to it goes to a proxy nobody listens on: a
+        // machine without a network, and no request leaves the test.
+        let text = fs::read_to_string(&config).expect("read the configuration");
+        write_private(&config, &text.replace("enabled = false", "enabled = true"));
+        let state = directory.join("state");
+        let service = Service::start_with_env(
+            &config,
+            &[
+                ("HTTPS_PROXY", "http://127.0.0.1:1"),
+                ("https_proxy", "http://127.0.0.1:1"),
+                ("NO_PROXY", ""),
+                ("no_proxy", ""),
+            ],
+        );
+        service.wait_for(READY, START_TIMEOUT);
+        service.wait_for(STARTED, START_TIMEOUT);
+        service.wait_for("the cached roots stay in use", START_TIMEOUT);
+        let deadline = Instant::now() + START_TIMEOUT;
+        let status = loop {
+            let (code, status) = json_of(nodes(&state).args(["--json", "status"]));
+            assert_eq!(code, Some(0), "{status}");
+            if !status["attestation"]["trust"]["last_error"].is_null() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "{status}");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(status["state"], "running");
+        assert_eq!(
+            status["attestation"]["trust"]["ledgers"],
+            serde_json::json!(["mainnet"])
+        );
+        assert_eq!(status["attestation"]["trust"]["roots"], 0);
+        assert!(status["attestation"]["trust"]["last_refresh"].is_null());
+        let (code, text) = run_once(nodes(&state).arg("status"));
+        assert_eq!(code, Some(0), "{text}");
+        assert!(text.contains("ledger: last fetch failed"), "{text}");
+        service.signal("TERM");
+        let (exit, output, _) = service.wait_exit(STOP_TIMEOUT);
+        assert!(exit.success(), "{}", output.join("\n"));
+    }
+
+    #[test]
+    fn a_state_directory_that_takes_no_writes_is_reported() {
+        let directory = scratch("controller-read-only");
+        let config = controller_config(&directory, "");
+        let state = directory.join("state");
+        let service = Service::start(&config);
+        service.wait_for(STARTED, START_TIMEOUT);
+
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o500)).expect("set the mode");
+        let restore = || {
+            fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).expect("set the mode");
+        };
+        if fs::write(state.join("probe"), b"").is_ok() {
+            // Root writes wherever it likes: nothing to observe.
+            restore();
+            drop(service.kill());
+            eprintln!("skipped: this user can write into a read-only directory");
+            return;
+        }
+        // A commissioning needs a node id on record before a device is touched.
+        let (code, refused) = {
+            let mut child = nodes(&state)
+                .args(["--json", "commission"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("start the command");
+            child
+                .stdin
+                .take()
+                .expect("standard input")
+                .write_all(DEVICE_CODE.as_bytes())
+                .expect("written");
+            let output = child.wait_with_output().expect("the command ends");
+            let json: serde_json::Value =
+                serde_json::from_slice(&output.stdout).expect("a JSON answer");
+            (output.status.code(), json)
+        };
+        restore();
+        assert_eq!(code, Some(1), "{refused}");
+        assert_eq!(refused["error"]["code"], "storage", "{refused}");
+        let (code, status) = json_of(nodes(&state).args(["--json", "status"]));
+        assert_eq!(code, Some(0), "{status}");
+        assert_eq!(status["state"], "running");
+        assert!(
+            status["storage"]["last_error"]["message"].is_string(),
+            "{status}"
+        );
+        // The bridge was not touched by it.
+        service.signal("TERM");
+        let (exit, output, _) = service.wait_exit(STOP_TIMEOUT);
+        assert!(exit.success(), "{}", output.join("\n"));
+    }
+
+    #[cfg(feature = "mgmt-api")]
+    #[test]
+    fn the_management_api_serves_the_controller() {
+        use std::net::{SocketAddr, TcpStream};
+
+        const TOKEN: &str = "e2e-controller-token-0123456789";
+
+        fn http(
+            address: SocketAddr,
+            method: &str,
+            path: &str,
+            token: Option<&str>,
+            body: &str,
+        ) -> (u16, String, serde_json::Value) {
+            let mut stream = TcpStream::connect(address).expect("connect to the management API");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .expect("set the read timeout");
+            let mut request = format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+                 Content-Length: {}\r\n",
+                body.len()
+            );
+            if let Some(token) = token {
+                request.push_str(&format!("Authorization: Bearer {token}\r\n"));
+            }
+            request.push_str("\r\n");
+            request.push_str(body);
+            stream
+                .write_all(request.as_bytes())
+                .expect("send the request");
+            let mut answer = Vec::new();
+            stream.read_to_end(&mut answer).expect("read the answer");
+            let answer = String::from_utf8_lossy(&answer).into_owned();
+            let (head, body) = answer
+                .split_once("\r\n\r\n")
+                .unwrap_or_else(|| panic!("not an HTTP answer: {answer:?}"));
+            let status = head
+                .split_whitespace()
+                .nth(1)
+                .and_then(|code| code.parse().ok())
+                .unwrap_or_else(|| panic!("no status code in {head:?}"));
+            let json = serde_json::from_str(body)
+                .unwrap_or_else(|error| panic!("{path}: no JSON ({error}): {body}"));
+            (status, head.to_lowercase(), json)
+        }
+
+        let directory = scratch("controller-api");
+        let config = controller_config(
+            &directory,
+            &format!(
+                "\n[management]\nenabled = true\nlisten = \"127.0.0.1:0\"\ntoken = \"{TOKEN}\"\n"
+            ),
+        );
+        let state = directory.join("state");
+        let service = Service::start(&config);
+        let line = service.wait_for("management API listening", START_TIMEOUT);
+        let address: SocketAddr = line
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix("address="))
+            .and_then(|address| address.parse().ok())
+            .unwrap_or_else(|| panic!("no address in {line:?}"));
+        service.wait_for(STARTED, START_TIMEOUT);
+        let get = |path: &str| http(address, "GET", path, Some(TOKEN), "");
+
+        // Nothing without the token.
+        let (code, _, refused) = http(address, "GET", "/api/v1/controller", None, "");
+        assert_eq!(code, 401, "{refused}");
+
+        let (code, _, status) = get("/api/v1/status");
+        assert_eq!(code, 200, "{status}");
+        assert_eq!(status["mode"], "controller");
+        assert_eq!(status["controller"]["state"], "running");
+
+        // The API and the command line show the same controller.
+        let (code, _, controller) = get("/api/v1/controller");
+        assert_eq!(code, 200, "{controller}");
+        let (_, by_socket) = json_of(nodes(&state).args(["--json", "status"]));
+        assert_eq!(controller["fabric"], by_socket["fabric"]);
+        assert_eq!(controller["max_nodes"], 128);
+        let (code, _, list) = get("/api/v1/controller/nodes");
+        assert_eq!(code, 200, "{list}");
+        assert_eq!(list, serde_json::json!({"nodes": [], "max_nodes": 128}));
+        let (code, _, missing) = get("/api/v1/controller/nodes/7");
+        assert_eq!(code, 404, "{missing}");
+        assert_eq!(missing["error"], "unknown_node");
+        let (code, _, found) = http(
+            address,
+            "POST",
+            "/api/v1/controller/discover",
+            Some(TOKEN),
+            "{\"window_s\":1}",
+        );
+        assert_eq!(code, 200, "{found}");
+        assert!(found["devices"].is_array(), "{found}");
+
+        // A commissioning is accepted at once and followed at its own address, also after
+        // the client that started it has gone: every request here is a connection of its own.
+        let body = format!("{{\"code\":\"{DEVICE_CODE}\",\"label\":\"lamp\"}}");
+        let (code, head, started) = http(
+            address,
+            "POST",
+            "/api/v1/controller/commissioning",
+            Some(TOKEN),
+            &body,
+        );
+        assert_eq!(code, 202, "{started}");
+        let id = started["id"].as_u64().expect("an id");
+        let resource = format!("/api/v1/controller/commissioning/{id}");
+        assert!(head.contains(&format!("location: {resource}")), "{head}");
+        assert_eq!(started["state"], "running");
+        let (code, _, busy) = http(
+            address,
+            "POST",
+            "/api/v1/controller/commissioning",
+            Some(TOKEN),
+            &body,
+        );
+        assert_eq!(code, 409, "{busy}");
+        assert_eq!(busy["error"], "commissioning_in_progress");
+        assert_eq!(busy["commissioning"], id);
+        // The command line sees it too, and is refused the same way.
+        let (_, by_socket) = json_of(nodes(&state).args(["--json", "status"]));
+        assert_eq!(by_socket["commissioning"]["id"], id);
+
+        let (code, _, cancelling) = http(address, "DELETE", &resource, Some(TOKEN), "");
+        assert!(code == 202 || code == 200, "{code}: {cancelling}");
+        let deadline = Instant::now() + START_TIMEOUT;
+        let end = loop {
+            let (code, _, commissioning) = get(&resource);
+            assert_eq!(code, 200, "{commissioning}");
+            if commissioning["state"] != "running" {
+                break commissioning;
+            }
+            assert!(Instant::now() < deadline, "{commissioning}");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(end["state"], "cancelled", "{end}");
+        assert_eq!(end["error"]["reason"], "requested");
+        let (code, _, unknown) = get("/api/v1/controller/commissioning/999");
+        assert_eq!(code, 404, "{unknown}");
+        // A code that has not the form of one ends the commissioning by name.
+        let (code, _, invalid) = http(
+            address,
+            "POST",
+            "/api/v1/controller/commissioning",
+            Some(TOKEN),
+            "{\"code\":\"12\"}",
+        );
+        assert_eq!(code, 202, "{invalid}");
+        let resource = format!("/api/v1/controller/commissioning/{}", invalid["id"]);
+        let deadline = Instant::now() + START_TIMEOUT;
+        let invalid = loop {
+            let (_, _, commissioning) = get(&resource);
+            if commissioning["state"] != "running" {
+                break commissioning;
+            }
+            assert!(Instant::now() < deadline, "{commissioning}");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(
+            invalid["error"]["code"], "invalid_pairing_code",
+            "{invalid}"
+        );
+
+        let answers = format!("{started}{busy}{cancelling}{end}{controller}{invalid}");
+        let log = service.kill().join("\n");
+        assert!(
+            log.contains("commissioning requested by 127.0.0.1"),
+            "{log}"
+        );
+        assert!(
+            !answers.contains(DEVICE_CODE),
+            "an answer contains the pairing code"
+        );
+        assert!(
+            !log.contains(DEVICE_CODE),
+            "the log contains the pairing code"
+        );
+        assert!(!log.contains(TOKEN), "the log contains the token");
+    }
+
+    /// One state directory, three starts: controller mode with no ecosystem paired, bridge
+    /// mode, controller mode again. The controller's fabric is the node's own business: in
+    /// neither mode does the bridge count it or take itself for commissioned because of it,
+    /// whatever is asked (the log, the management API, the broker), and the controller that
+    /// comes back is the one that left.
+    #[cfg(all(feature = "mgmt-api", feature = "adapter-mqtt"))]
+    #[test]
+    fn the_mode_changes_on_one_state_directory() {
+        use std::net::{SocketAddr, TcpStream};
+        use std::sync::mpsc;
+
+        use rumqttc::{Client, Event, Incoming, MqttOptions, QoS};
+
+        const WAIT: Duration = Duration::from_secs(60);
+
+        fn get(address: SocketAddr, path: &str) -> (u16, serde_json::Value) {
+            let mut stream = TcpStream::connect(address).expect("connect to the management API");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .expect("set the read timeout");
+            let request =
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            stream
+                .write_all(request.as_bytes())
+                .expect("send the request");
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).expect("read the answer");
+            let (head, body) = answer
+                .split_once("\r\n\r\n")
+                .unwrap_or_else(|| panic!("not an HTTP answer: {answer:?}"));
+            let status = head
+                .split_whitespace()
+                .nth(1)
+                .and_then(|code| code.parse().ok())
+                .unwrap_or_else(|| panic!("no status code in {head:?}"));
+            let json = serde_json::from_str(body)
+                .unwrap_or_else(|error| panic!("{path}: no JSON ({error}): {body}"));
+            (status, json)
+        }
+
+        /// What the instance publishes about its commissioning on a broker that has seen
+        /// nothing else: the values at the moment the window is reported open. A value that
+        /// says the node is part of a fabric fails the test whenever it is seen.
+        fn published(port: u16) {
+            let mut options = MqttOptions::new("mode-test", "127.0.0.1", port);
+            options.set_keep_alive(Duration::from_secs(5));
+            let (client, mut connection) = Client::new(options, 64);
+            let (messages_tx, messages) = mpsc::channel::<(String, String)>();
+            std::thread::spawn(move || {
+                for event in connection.iter() {
+                    match event {
+                        Ok(Event::Incoming(Incoming::Publish(publish))) => {
+                            let payload = String::from_utf8_lossy(&publish.payload).into_owned();
+                            if messages_tx.send((publish.topic, payload)).is_err() {
+                                return;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(_) => return,
+                    }
+                }
+            });
+            client
+                .subscribe("matter/status/commissioning/#", QoS::AtMostOnce)
+                .expect("subscribe to the instance");
+            let deadline = Instant::now() + WAIT;
+            let (mut commissioned, mut fabrics, mut window) = (None, None, None);
+            while (commissioned, fabrics, window) != (Some(false), Some(0), Some(true)) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let (topic, payload) = messages.recv_timeout(remaining).unwrap_or_else(|_| {
+                    panic!(
+                        "the broker has commissioned {commissioned:?}, fabric_count {fabrics:?}, \
+                         window_open {window:?}"
+                    )
+                });
+                let value = serde_json::from_str::<serde_json::Value>(&payload)
+                    .ok()
+                    .and_then(|json| json.get("val").cloned())
+                    .unwrap_or_else(|| panic!("{topic}: no status object: {payload}"));
+                match topic.as_str() {
+                    "matter/status/commissioning/commissioned" => {
+                        assert_eq!(value, false, "{topic} {payload}");
+                        commissioned = value.as_bool();
+                    }
+                    "matter/status/commissioning/fabric_count" => {
+                        assert_eq!(value, 0, "{topic} {payload}");
+                        fabrics = value.as_u64();
+                    }
+                    "matter/status/commissioning/window_open" => window = value.as_bool(),
+                    _ => {}
+                }
+            }
+            let _ = client.disconnect();
+        }
+
+        /// Starts the service in `mode` on a broker of its own and checks what the bridge
+        /// says about its commissioning. The service is returned running.
+        fn start(config: &Path, mode: &str) -> (Service, SocketAddr) {
+            let port = crate::common::broker::start_broker();
+            write_private(
+                config,
+                &format!(
+                    "mode = \"{mode}\"\n\n\
+                     [node]\npasscode = {PASSCODE}\ndiscriminator = 2049\n\n\
+                     [network]\nipv4 = true\nipv6 = false\nport = 0\n\n\
+                     [state]\ndir = \"state\"\n\n\
+                     [log]\nlevel = \"debug\"\n\n\
+                     [bridge]\n\n\
+                     [controller.attestation.dcl]\nenabled = false\n\n\
+                     [management]\nenabled = true\nlisten = \"127.0.0.1:0\"\n\n\
+                     [adapters.home]\nkind = \"mqtt\"\nurl = \"mqtt://127.0.0.1:{port}\"\n{}",
+                    super::device("lamp")
+                ),
+            );
+            let service = Service::start(config);
+            let line = service.wait_for("management API listening", START_TIMEOUT);
+            let address: SocketAddr = line
+                .split_whitespace()
+                .find_map(|word| word.strip_prefix("address="))
+                .and_then(|address| address.parse().ok())
+                .unwrap_or_else(|| panic!("no address in {line:?}"));
+            service.wait_for(READY, START_TIMEOUT);
+            if mode == "controller" {
+                service.wait_for(STARTED, START_TIMEOUT);
+            }
+
+            // The log, the API and the broker agree: nobody has commissioned the bridge.
+            service.wait_for("the node is not commissioned yet", START_TIMEOUT);
+            let deadline = Instant::now() + START_TIMEOUT;
+            loop {
+                let (code, status) = get(address, "/api/v1/status");
+                assert_eq!(code, 200, "{status}");
+                let node = &status["node"];
+                assert_ne!(node["commissioned"], true, "{mode}: {status}");
+                assert!(
+                    node["fabric_count"].is_null() || node["fabric_count"] == 0,
+                    "{mode}: {status}"
+                );
+                if node["running"] == true && node["window_open"] == true {
+                    assert_eq!(node["commissioned"], false, "{mode}: {status}");
+                    assert_eq!(node["fabric_count"], 0, "{mode}: {status}");
+                    assert_eq!(status["mode"], mode, "{status}");
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{mode}: the window never opened: {status}"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let (code, pairing) = get(address, "/api/v1/pairing");
+            assert_eq!(code, 200, "{pairing}");
+            assert_eq!(pairing["commissioned"], false, "{mode}: {pairing}");
+            published(port);
+            (service, address)
+        }
+
+        fn stop(service: Service) -> String {
+            service.signal("TERM");
+            let (status, output, _) = service.wait_exit(STOP_TIMEOUT);
+            let output = output.join("\n");
+            assert!(status.success(), "{output}");
+            output
+        }
+
+        let directory = scratch("controller-mode-change");
+        let config = directory.join("config.toml");
+        let state = directory.join("state");
+
+        // Controller mode on a fresh state directory: the fabric comes into being.
+        let (service, address) = start(&config, "controller");
+        let (code, first) = json_of(nodes(&state).args(["--json", "status"]));
+        assert_eq!(code, Some(0), "{first}");
+        assert_eq!(first["state"], "running");
+        let fabric = first["fabric"].clone();
+        assert!(fabric["fabric_id"].is_string(), "{first}");
+        let (code, status) = get(address, "/api/v1/status");
+        assert_eq!(code, 200, "{status}");
+        assert_eq!(status["controller"]["state"], "running", "{status}");
+        stop(service);
+
+        // Bridge mode on the same state: the fabric is in the node's table and is nobody's
+        // commissioning. No controller answers, by no route.
+        let (service, address) = start(&config, "bridge");
+        let (code, status) = get(address, "/api/v1/status");
+        assert_eq!(code, 200, "{status}");
+        assert!(status["controller"].is_null(), "{status}");
+        let (code, refused) = get(address, "/api/v1/controller");
+        assert_eq!(code, 409, "{refused}");
+        assert_eq!(refused["error"], "not_controller_mode");
+        assert!(!socket(&state).exists(), "a control socket in bridge mode");
+        let (code, text) = run_once(nodes(&state).arg("status"));
+        assert_eq!(code, Some(1), "{text}");
+        assert!(text.contains("no matter-rs controller runs"), "{text}");
+        let log = stop(service);
+        assert!(!log.contains("controller started"), "{log}");
+
+        // Controller mode again: the same fabric, the same controller.
+        let (service, _) = start(&config, "controller");
+        let (code, again) = json_of(nodes(&state).args(["--json", "status"]));
+        assert_eq!(code, Some(0), "{again}");
+        assert_eq!(again["state"], "running");
+        assert_eq!(
+            again["fabric"], fabric,
+            "the controller is on another fabric"
+        );
+        let (code, listed) = json_of(nodes(&state).args(["--json", "list"]));
+        assert_eq!(code, Some(0), "{listed}");
+        assert_eq!(listed["nodes"], serde_json::json!([]));
+        stop(service);
+    }
+
+    #[cfg(feature = "mgmt-api")]
+    #[test]
+    fn the_management_api_names_bridge_mode() {
+        use std::net::{SocketAddr, TcpStream};
+
+        let directory = scratch("controller-api-bridge");
+        let config = controller_config(
+            &directory,
+            "\n[management]\nenabled = true\nlisten = \"127.0.0.1:0\"\n",
+        );
+        let text = fs::read_to_string(&config).expect("read the configuration");
+        write_private(
+            &config,
+            &text.replace("mode = \"controller\"", "mode = \"bridge\""),
+        );
+        let service = Service::start(&config);
+        let line = service.wait_for("management API listening", START_TIMEOUT);
+        let address: SocketAddr = line
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix("address="))
+            .and_then(|address| address.parse().ok())
+            .unwrap_or_else(|| panic!("no address in {line:?}"));
+        service.wait_for(READY, START_TIMEOUT);
+        let mut stream = TcpStream::connect(address).expect("connect");
+        stream
+            .write_all(
+                b"GET /api/v1/controller HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .expect("send");
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).expect("read");
+        assert!(answer.starts_with("HTTP/1.1 409"), "{answer}");
+        assert!(answer.contains("not_controller_mode"), "{answer}");
+        drop(service.kill());
     }
 }

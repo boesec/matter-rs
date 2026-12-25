@@ -48,7 +48,7 @@ pub(crate) fn run(config: Option<PathBuf>, state_dir: Option<PathBuf>, action: A
 }
 
 /// The state directory of the configuration file.
-fn configured_state_dir(config: Option<PathBuf>) -> Result<PathBuf, String> {
+pub(crate) fn configured_state_dir(config: Option<PathBuf>) -> Result<PathBuf, String> {
     let path = config_path(config)?;
     match load(&path, &SystemEnvironment) {
         Ok(loaded) => Ok(loaded.config.state.dir),

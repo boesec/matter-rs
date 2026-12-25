@@ -15,6 +15,12 @@ const METHODS: [&str; 8] = [
     "get", "put", "post", "delete", "options", "head", "patch", "trace",
 ];
 
+/// Whether the document's operation is one this build serves: the routes of the controller
+/// exist with the Cargo feature `controller` only.
+fn served_by_this_build(path: &str) -> bool {
+    cfg!(feature = "controller") || !path.starts_with("/api/v1/controller")
+}
+
 fn document() -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../doc/mgmt-api.openapi.yaml");
     fs::read_to_string(&path)
@@ -91,6 +97,7 @@ fn operations(document: &str) -> Vec<Operation> {
             _ => {}
         }
     }
+    operations.retain(|operation| served_by_this_build(&operation.path));
     operations
 }
 
@@ -149,7 +156,14 @@ fn every_operation_documents_the_authentication_failures() {
     let operations = operations(&document());
     assert_eq!(operations.len(), routes().len());
     for operation in operations {
-        for status in ["200", "401", "403"] {
+        // An operation that only starts something answers 202 and never 200.
+        assert!(
+            operation.responses.contains("200") || operation.responses.contains("202"),
+            "{} {} documents no successful answer",
+            operation.method,
+            operation.path
+        );
+        for status in ["401", "403"] {
             assert!(
                 operation.responses.contains(status),
                 "{} {} does not document the answer {status}",

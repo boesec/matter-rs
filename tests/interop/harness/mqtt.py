@@ -593,8 +593,11 @@ class MqttServiceDut(ServiceDut):
         tls_ca: Path | None = None,
         login: BrokerLogin | None = None,
         wait_connected: bool = True,
+        mode: str = "bridge",
     ) -> None:
-        super().__init__(binary, config, work_dir, logs_dir, redactor, logger, port=port, discriminator=discriminator)
+        super().__init__(
+            binary, config, work_dir, logs_dir, redactor, logger, port=port, discriminator=discriminator, mode=mode
+        )
         self.broker_port = broker_port
         self.tls = tls_ca is not None
         self._wait_connected = wait_connected

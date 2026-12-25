@@ -1,0 +1,781 @@
+//! The task that owns the node registry and runs the one commissioning.
+//!
+//! Everything that reads or changes the registry goes through this task, one request after
+//! the other, so the registry needs no lock and an answer is always one consistent view. The
+//! task never waits for a device: a commissioning runs in a task of its own and reports its
+//! end back, a removal runs inside the registry, and the requests are answered from memory.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, SystemTime};
+
+use matter_rs_controller::{FabricRemoval, Registry, RegistryConfig, RegistryEvent};
+use matter_rs_engine::{
+    AttestationPolicy, CommissionedNode, ControllerEvent, ControllerRunning, Error as EngineError,
+    NodeId, PairingTarget, Secret, Storage,
+};
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot, watch};
+use tracing::{debug, info, warn};
+
+use super::{
+    COMMISSION_TIMEOUT, CancelReason, Commissioning, OWN_NODE, Op, Progress, RECENT_REMOVALS,
+    Shared, TokioTimer, unix_seconds, unknown_commissioning, view,
+};
+use crate::control::protocol::{ErrorCode, Failure};
+
+/// How long a commissioning that was cancelled gets to end before it is given up.
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often the cancellation is repeated while the commissioning has not ended: the engine
+/// answers that there is none as long as the request has not reached it.
+const CANCEL_RETRY: Duration = Duration::from_millis(250);
+
+/// How long the stopping controller waits for a commissioning it cancelled.
+const STOP_COMMISSIONING: Duration = Duration::from_secs(3);
+
+/// How long the engine's controller gets to stop.
+const STOP_ENGINE: Duration = Duration::from_secs(2);
+
+/// How long a best-effort removal of the fabric from a device that could not be recorded
+/// may take.
+const UNDO_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What the actor is started with.
+pub(super) struct Parts {
+    pub(super) controller: Arc<dyn ControllerRunning>,
+    pub(super) storage: Arc<dyn Storage>,
+    pub(super) shared: Arc<Shared>,
+    pub(super) ops: mpsc::Receiver<Op>,
+    pub(super) commissioning: watch::Sender<Option<Arc<Commissioning>>>,
+    pub(super) stop: oneshot::Receiver<()>,
+}
+
+/// An error with what caused it, in one line.
+fn chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
+}
+
+/// The failure for an error of the engine. The engine's messages name nodes, steps and
+/// findings, never a pairing code or a value.
+pub(super) fn engine_failure(error: &EngineError) -> Failure {
+    match error {
+        EngineError::InvalidPairingCode => Failure::new(
+            ErrorCode::InvalidPairingCode,
+            "the pairing code is no Matter pairing code: give the 11 or 21 digits of the manual \
+             code or the text of the QR code",
+        ),
+        EngineError::CommissioningInProgress(_) => {
+            Failure::new(ErrorCode::CommissioningInProgress, error.to_string())
+        }
+        EngineError::CommissioningCancelled(_) => {
+            Failure::new(ErrorCode::Cancelled, "the commissioning was cancelled")
+        }
+        EngineError::CommissioningFailed { step, reason, .. } => Failure::new(
+            ErrorCode::CommissioningFailed,
+            format!("the commissioning failed while {step}: {reason}"),
+        )
+        .with("step", json!(step.name())),
+        EngineError::AttestationRejected { findings, .. } => Failure::new(
+            ErrorCode::AttestationRejected,
+            format!(
+                "the attestation of the device was rejected: {}",
+                findings
+                    .iter()
+                    .map(|kind| kind.name())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        )
+        .with(
+            "findings",
+            json!(findings.iter().map(|kind| kind.name()).collect::<Vec<_>>()),
+        ),
+        EngineError::NotRunning => Failure::new(
+            ErrorCode::ControllerUnavailable,
+            "the controller is not running",
+        ),
+        EngineError::CapacityExceeded { .. } => Failure::new(ErrorCode::Busy, error.to_string()),
+        EngineError::Storage(_) => Failure::new(ErrorCode::Storage, chain(error)),
+        other => Failure::new(ErrorCode::Internal, chain(other)),
+    }
+}
+
+/// The failure for an error of the registry.
+fn registry_failure(error: &matter_rs_controller::Error) -> Failure {
+    use matter_rs_controller::Error;
+    match error {
+        Error::UnknownNode(node) => unknown_node(node.raw()),
+        Error::Engine(error) => engine_failure(error),
+        Error::Storage(_) | Error::CorruptRecord { .. } => {
+            Failure::new(ErrorCode::Storage, chain(error))
+        }
+        Error::NodeIdsExhausted => Failure::new(ErrorCode::TooManyNodes, error.to_string()),
+        other => Failure::new(ErrorCode::Internal, chain(other)),
+    }
+}
+
+fn unknown_node(node: u64) -> Failure {
+    Failure::new(
+        ErrorCode::UnknownNode,
+        format!("the controller has no node {node}"),
+    )
+    .with("node", json!(node))
+}
+
+/// The kind of an engine event, which is all the log says about one: a report carries
+/// attribute values.
+const fn event_kind(event: &ControllerEvent) -> &'static str {
+    match event {
+        ControllerEvent::CommissioningStep { .. } => "commissioning-step",
+        ControllerEvent::AttestationFindings { .. } => "attestation-findings",
+        ControllerEvent::Report { .. } => "report",
+        ControllerEvent::SubscriptionEstablished { .. } => "subscription-established",
+        ControllerEvent::SubscriptionLost { .. } => "subscription-lost",
+        ControllerEvent::NodeAnnounced { .. } => "node-announced",
+        ControllerEvent::Stopped(_) => "stopped",
+        _ => "other",
+    }
+}
+
+/// How a commissioning ended, as its task reports it.
+struct Done {
+    id: u64,
+    result: Result<CommissionedNode, EngineError>,
+    /// Why it was cancelled, when it was.
+    cancelled: Option<CancelReason>,
+}
+
+/// The commissioning that runs.
+struct Current {
+    id: u64,
+    node: NodeId,
+    /// Cancels it; taken with the first cancellation.
+    cancel: Option<oneshot::Sender<CancelReason>>,
+}
+
+/// Runs one commissioning to its end. Dropping the engine's future would not stop a
+/// commissioning that has begun, so a cancellation and the time limit are told to the
+/// engine, and the future is awaited until the engine has ended it.
+async fn commission(
+    controller: Arc<dyn ControllerRunning>,
+    node: NodeId,
+    code: Secret<String>,
+    policy: AttestationPolicy,
+    cancel: oneshot::Receiver<CancelReason>,
+) -> (Result<CommissionedNode, EngineError>, Option<CancelReason>) {
+    let mut call = controller.commission(PairingTarget::Code(code), node, policy);
+    let reason = tokio::select! {
+        result = &mut call => return (result, None),
+        () = tokio::time::sleep(COMMISSION_TIMEOUT) => CancelReason::Timeout,
+        // The sender is dropped when the actor ends: the service stops.
+        reason = cancel => reason.unwrap_or(CancelReason::Stopping),
+    };
+    let deadline = tokio::time::Instant::now() + CANCEL_TIMEOUT;
+    loop {
+        let told = tokio::select! {
+            result = &mut call => return (result, Some(reason)),
+            told = controller.cancel_commissioning(node) => told,
+            () = tokio::time::sleep_until(deadline) => break,
+        };
+        if let Err(error) = &told
+            && !matches!(error, EngineError::NoCommissioning(_))
+        {
+            debug!(node = node.raw(), %error, "the commissioning could not be cancelled");
+        }
+        tokio::select! {
+            result = &mut call => return (result, Some(reason)),
+            () = tokio::time::sleep(CANCEL_RETRY) => {}
+            () = tokio::time::sleep_until(deadline) => break,
+        }
+    }
+    warn!(
+        node = node.raw(),
+        "the cancelled commissioning did not end in time and was given up"
+    );
+    (Err(EngineError::CommissioningCancelled(node)), Some(reason))
+}
+
+/// The state of the actor besides the registry.
+struct Actor {
+    controller: Arc<dyn ControllerRunning>,
+    shared: Arc<Shared>,
+    commissioning: watch::Sender<Option<Arc<Commissioning>>>,
+    current: Option<Current>,
+    next_id: u64,
+    done: mpsc::Sender<Done>,
+    /// Who waits for the end of which removal.
+    removals: BTreeMap<NodeId, Vec<oneshot::Sender<Value>>>,
+}
+
+type Nodes<'a> = Registry<'a, fn() -> u32>;
+
+/// The resubscription schedule needs spread, not secrecy; without entropy it has none.
+fn random() -> u32 {
+    getrandom::u32().unwrap_or(0)
+}
+
+impl Actor {
+    /// Changes the published commissioning.
+    fn update(&self, change: impl FnOnce(&mut Commissioning)) {
+        let Some(mut commissioning) = self.commissioning.borrow().as_deref().cloned() else {
+            return;
+        };
+        change(&mut commissioning);
+        self.commissioning
+            .send_replace(Some(Arc::new(commissioning)));
+    }
+
+    fn published(&self) -> Option<Arc<Commissioning>> {
+        self.commissioning.borrow().clone()
+    }
+
+    fn storage_failed(&self, message: String) {
+        self.shared.health().storage_error = Some((SystemTime::now(), message));
+    }
+
+    /// Handles an event of the registry. The log names nodes, states and counts.
+    fn event(&mut self, event: RegistryEvent) {
+        match event {
+            RegistryEvent::StateChanged { node, state } => {
+                debug!(
+                    node = node.raw(),
+                    state = state.name(),
+                    "node state changed"
+                );
+            }
+            RegistryEvent::StructureChanged {
+                node,
+                added,
+                removed,
+                changed,
+            } => debug!(
+                node = node.raw(),
+                added = added.len(),
+                removed = removed.len(),
+                changed = changed.len(),
+                "node structure changed"
+            ),
+            RegistryEvent::ValuesChanged { node, paths } => {
+                debug!(
+                    node = node.raw(),
+                    attributes = paths.len(),
+                    "node values changed"
+                );
+            }
+            RegistryEvent::Events { node, events } => {
+                debug!(
+                    node = node.raw(),
+                    events = events.len(),
+                    "node reported events"
+                );
+            }
+            RegistryEvent::Removed { node, fabric } => self.removed(node, &fabric),
+            RegistryEvent::StorageFailed { node, error } => {
+                let message = chain(&error);
+                warn!(
+                    node = node.map(NodeId::raw),
+                    error = %message,
+                    "the controller could not write its state; it is kept in memory and written \
+                     with a later attempt"
+                );
+                self.storage_failed(message);
+            }
+            RegistryEvent::Engine(ControllerEvent::CommissioningStep { node, step }) => {
+                debug!(node = node.raw(), step = step.name(), "commissioning step");
+                if self
+                    .current
+                    .as_ref()
+                    .is_some_and(|current| current.node == node)
+                {
+                    self.update(|commissioning| commissioning.steps.push(step));
+                }
+            }
+            RegistryEvent::Engine(ControllerEvent::AttestationFindings { node, findings }) => {
+                let policy = &self.shared.settings.policy;
+                let findings: Vec<_> = findings
+                    .into_iter()
+                    .map(|finding| {
+                        let accepted = policy.accepts(finding.kind);
+                        (finding, accepted)
+                    })
+                    .collect();
+                for (finding, accepted) in &findings {
+                    info!(
+                        node = node.raw(),
+                        finding = finding.kind.name(),
+                        accepted,
+                        "attestation finding"
+                    );
+                }
+                if self
+                    .current
+                    .as_ref()
+                    .is_some_and(|current| current.node == node)
+                {
+                    self.update(|commissioning| commissioning.findings = findings);
+                }
+            }
+            // By its kind only: a report carries attribute values.
+            RegistryEvent::Engine(event) => {
+                debug!(kind = event_kind(&event), "controller engine event");
+            }
+            _ => debug!("controller registry event"),
+        }
+    }
+
+    fn removed(&mut self, node: NodeId, fabric: &FabricRemoval) {
+        let mut result = json!({
+            "node": node.raw(),
+            "removed": true,
+            "state": "removed",
+            "time": unix_seconds(SystemTime::now()),
+        });
+        match fabric {
+            FabricRemoval::Removed => {
+                info!(
+                    node = node.raw(),
+                    "node removed; the device dropped our fabric"
+                );
+                result["fabric"] = json!("removed");
+            }
+            FabricRemoval::MayRemain { reason } => {
+                let reason = chain(reason);
+                warn!(
+                    node = node.raw(),
+                    %reason,
+                    "node removed, but the device could not be told: it may hold our fabric \
+                     until it is reset"
+                );
+                result["fabric"] = json!("may-remain");
+                result["reason"] = json!(reason);
+            }
+        }
+        {
+            let mut health = self.shared.health();
+            if health.removals.len() == RECENT_REMOVALS {
+                health.removals.pop_front();
+            }
+            health.removals.push_back(result.clone());
+        }
+        for waiter in self.removals.remove(&node).unwrap_or_default() {
+            let _ = waiter.send(result.clone());
+        }
+    }
+
+    /// Ends every removal in flight without waiting for its device and answers who waits
+    /// for one.
+    fn end_removals(&mut self, registry: &mut Nodes<'_>) {
+        registry.finish_removals();
+        let mut context = Context::from_waker(Waker::noop());
+        while !self.removals.is_empty()
+            && let Poll::Ready(Ok(event)) = registry.poll_next(&mut context)
+        {
+            self.event(event);
+        }
+    }
+
+    /// Serves one request.
+    fn op(&mut self, op: Op, registry: &mut Nodes<'_>) {
+        match op {
+            Op::Counts(reply) => {
+                let _ = reply.send(view::state_counts(registry.nodes()));
+            }
+            Op::Nodes(reply) => {
+                let nodes: Vec<Value> = registry
+                    .nodes()
+                    .map(|node| view::node_summary(&node))
+                    .collect();
+                let _ = reply.send(json!({
+                    "nodes": nodes,
+                    "max_nodes": self.shared.settings.max_nodes,
+                }));
+            }
+            Op::Node(node, reply) => {
+                let id = NodeId::new(node);
+                let handle = registry.subscription(id).map(|handle| handle.raw());
+                let _ = reply.send(
+                    registry
+                        .node(id)
+                        .map(|view| view::node_detail(&view, handle))
+                        .ok_or_else(|| unknown_node(node)),
+                );
+            }
+            Op::Commission { code, label, reply } => {
+                let _ = reply.send(self.begin(code, label, registry));
+            }
+            Op::Cancel { id, reason, reply } => {
+                let _ = reply.send(self.cancel(id, reason));
+            }
+            Op::Label { node, label, reply } => {
+                let id = NodeId::new(node);
+                let result = registry
+                    .set_label(id, label)
+                    .map_err(|error| {
+                        if matches!(error, matter_rs_controller::Error::Storage(_)) {
+                            self.storage_failed(chain(&error));
+                        }
+                        registry_failure(&error)
+                    })
+                    .and_then(|()| {
+                        registry
+                            .node(id)
+                            .map(|view| view::node_summary(&view))
+                            .ok_or_else(|| unknown_node(node))
+                    });
+                let _ = reply.send(result);
+            }
+            Op::Remove { node, reply } => {
+                let id = NodeId::new(node);
+                let (waiter, ended) = oneshot::channel();
+                let result = if let Some(waiters) = self.removals.get_mut(&id) {
+                    // It is being removed already: this caller waits for the same end.
+                    waiters.push(waiter);
+                    Ok(ended)
+                } else {
+                    match registry.remove(id) {
+                        Ok(()) => {
+                            info!(node, "removing node");
+                            self.removals.insert(id, vec![waiter]);
+                            Ok(ended)
+                        }
+                        Err(error) => Err(registry_failure(&error)),
+                    }
+                };
+                let _ = reply.send(result);
+            }
+        }
+    }
+
+    /// Starts a commissioning. Nothing is sent to a device before every check has passed.
+    fn begin(
+        &mut self,
+        code: Secret<String>,
+        label: Option<String>,
+        registry: &mut Nodes<'_>,
+    ) -> Result<Arc<Commissioning>, Failure> {
+        if let Some(current) = &self.current {
+            return Err(Failure::new(
+                ErrorCode::CommissioningInProgress,
+                format!(
+                    "commissioning {} is in progress: the controller commissions one device at a \
+                     time",
+                    current.id
+                ),
+            )
+            .with("commissioning", json!(current.id)));
+        }
+        let max_nodes = self.shared.settings.max_nodes;
+        let nodes = registry.nodes().count();
+        if nodes >= max_nodes {
+            return Err(Failure::new(
+                ErrorCode::TooManyNodes,
+                format!(
+                    "the controller has {nodes} nodes and `controller.max_nodes` is {max_nodes}: \
+                     remove a node or raise the limit; the device was not contacted"
+                ),
+            )
+            .with("nodes", json!(nodes))
+            .with("max_nodes", json!(max_nodes)));
+        }
+        let node = registry.allocate_node_id().map_err(|error| {
+            let failure = registry_failure(&error);
+            if failure.code == ErrorCode::Storage {
+                self.storage_failed(chain(&error));
+            }
+            failure
+        })?;
+        let id = self.next_id;
+        self.next_id += 1;
+        let (cancel, cancelled) = oneshot::channel();
+        self.current = Some(Current {
+            id,
+            node,
+            cancel: Some(cancel),
+        });
+        let commissioning = Arc::new(Commissioning {
+            id,
+            node,
+            label,
+            steps: Vec::new(),
+            findings: Vec::new(),
+            progress: Progress::Running,
+            started: SystemTime::now(),
+            ended: None,
+        });
+        self.commissioning
+            .send_replace(Some(Arc::clone(&commissioning)));
+        info!(
+            commissioning = id,
+            node = node.raw(),
+            "commissioning started"
+        );
+        let controller = Arc::clone(&self.controller);
+        let policy = self.shared.settings.policy.clone();
+        let done = self.done.clone();
+        tokio::spawn(async move {
+            let (result, cancelled) = commission(controller, node, code, policy, cancelled).await;
+            let _ = done
+                .send(Done {
+                    id,
+                    result,
+                    cancelled,
+                })
+                .await;
+        });
+        Ok(commissioning)
+    }
+
+    fn cancel(&mut self, id: u64, reason: CancelReason) -> Result<Arc<Commissioning>, Failure> {
+        let published = self
+            .published()
+            .filter(|commissioning| commissioning.id == id)
+            .ok_or_else(|| unknown_commissioning(id))?;
+        if let Some(current) = &mut self.current
+            && current.id == id
+            && let Some(cancel) = current.cancel.take()
+        {
+            info!(
+                commissioning = id,
+                reason = reason.name(),
+                "cancelling the commissioning"
+            );
+            let _ = cancel.send(reason);
+        }
+        Ok(published)
+    }
+
+    /// Records the end of a commissioning; on success the device becomes a node.
+    fn finish(&mut self, done: Done, registry: &mut Nodes<'_>) {
+        let Some(current) = self.current.take_if(|current| current.id == done.id) else {
+            return;
+        };
+        let node = current.node;
+        let label = self
+            .published()
+            .and_then(|commissioning| commissioning.label.clone());
+        let progress = match done.result {
+            Ok(commissioned) => match registry.add(node, label) {
+                Ok(()) => Progress::Succeeded {
+                    vendor_id: commissioned.vendor_id,
+                    product_id: commissioned.product_id,
+                },
+                Err(error) => {
+                    // The device holds our fabric and the registry cannot hold the device:
+                    // take the fabric back, as well as that goes.
+                    let message = chain(&error);
+                    self.storage_failed(message.clone());
+                    let controller = Arc::clone(&self.controller);
+                    tokio::spawn(async move {
+                        let undone =
+                            tokio::time::timeout(UNDO_TIMEOUT, controller.decommission(node)).await;
+                        if !matches!(undone, Ok(Ok(()))) {
+                            warn!(
+                                node = node.raw(),
+                                "the device that could not be recorded may hold our fabric until \
+                                 it is reset"
+                            );
+                        }
+                    });
+                    Progress::Ended(Failure::new(
+                        ErrorCode::Storage,
+                        format!(
+                            "the device was commissioned but could not be recorded ({message}); \
+                             the controller asked it to drop the fabric again"
+                        ),
+                    ))
+                }
+            },
+            Err(error) => Progress::Ended(match (&error, done.cancelled) {
+                (EngineError::CommissioningCancelled(_), Some(CancelReason::Timeout)) => {
+                    Failure::new(
+                        ErrorCode::Timeout,
+                        format!(
+                            "the commissioning took longer than {} seconds and was cancelled",
+                            COMMISSION_TIMEOUT.as_secs()
+                        ),
+                    )
+                }
+                (EngineError::CommissioningCancelled(_), Some(reason)) => Failure::new(
+                    ErrorCode::Cancelled,
+                    format!("the commissioning was cancelled ({})", reason.name()),
+                )
+                .with("reason", json!(reason.name())),
+                _ => engine_failure(&error),
+            }),
+        };
+        match &progress {
+            Progress::Ended(failure) => info!(
+                commissioning = done.id,
+                node = node.raw(),
+                error = failure.code.name(),
+                "commissioning ended without a node: {}",
+                failure.message
+            ),
+            _ => info!(
+                commissioning = done.id,
+                node = node.raw(),
+                "commissioning succeeded"
+            ),
+        }
+        self.update(|commissioning| {
+            commissioning.progress = progress;
+            commissioning.ended = Some(SystemTime::now());
+        });
+    }
+}
+
+/// Runs the controller of the service until it is stopped or the engine ends it.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one loop and the shutdown sequence, which read best in one piece"
+)]
+pub(super) async fn run(parts: Parts) {
+    let Parts {
+        controller,
+        storage,
+        shared,
+        mut ops,
+        commissioning,
+        mut stop,
+    } = parts;
+    let timer = TokioTimer {
+        start: tokio::time::Instant::now(),
+    };
+    let config = RegistryConfig {
+        max_interval: shared.settings.report_interval,
+        ..RegistryConfig::default()
+    };
+    let mut registry: Nodes<'_> = match Registry::load(
+        &*controller,
+        &timer,
+        random as fn() -> u32,
+        storage,
+        OWN_NODE,
+        config,
+    ) {
+        Ok(registry) => registry,
+        Err(error) => {
+            let reason = format!("the node registry cannot be loaded: {}", chain(&error));
+            warn!(
+                "{reason}; the controller is off, the bridge runs. The registry is left as it \
+                 is: restore the state directory from a backup"
+            );
+            shared.fail(reason);
+            let _ = tokio::time::timeout(STOP_ENGINE, controller.stop()).await;
+            return;
+        }
+    };
+    {
+        let problems: Vec<Value> = registry
+            .load_problems()
+            .iter()
+            .map(|problem| {
+                warn!(
+                    node = problem.node.raw(),
+                    record = ?problem.record,
+                    problem = %problem.problem,
+                    "a stored record of a node cannot be read; the node is served without it"
+                );
+                json!({
+                    "node": problem.node.raw(),
+                    "record": format!("{:?}", problem.record).to_lowercase(),
+                    "problem": problem.problem.to_string(),
+                })
+            })
+            .collect();
+        shared.health().unreadable_records = problems;
+    }
+    info!(
+        nodes = registry.nodes().count(),
+        max_nodes = shared.settings.max_nodes,
+        "controller started"
+    );
+
+    let (done, mut finished) = mpsc::channel(4);
+    let mut actor = Actor {
+        controller: Arc::clone(&controller),
+        shared: Arc::clone(&shared),
+        commissioning,
+        current: None,
+        next_id: 1,
+        done,
+        removals: BTreeMap::new(),
+    };
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut stop => break,
+            event = registry.next() => match event {
+                Ok(event) => actor.event(event),
+                Err(error) => {
+                    // The engine ended the controller; the registry wrote its state.
+                    let reason = format!("the controller ended: {}", chain(&error));
+                    warn!("{reason}; the bridge runs");
+                    shared.fail(reason);
+                    return;
+                }
+            },
+            Some(done) = finished.recv() => actor.finish(done, &mut registry),
+            op = ops.recv() => match op {
+                Some(op) => actor.op(op, &mut registry),
+                // Every handle is gone: nothing can ask any more.
+                None => break,
+            },
+        }
+    }
+
+    // Stopping. A commissioning in progress is cancelled and awaited for a short time.
+    if let Some(current) = &mut actor.current {
+        if let Some(cancel) = current.cancel.take() {
+            let _ = cancel.send(CancelReason::Stopping);
+        }
+        let deadline = tokio::time::Instant::now() + STOP_COMMISSIONING;
+        while actor.current.is_some() {
+            tokio::select! {
+                Some(done) = finished.recv() => actor.finish(done, &mut registry),
+                event = registry.next() => match event {
+                    Ok(event) => actor.event(event),
+                    Err(_) => break,
+                },
+                () = tokio::time::sleep_until(deadline) => {
+                    warn!("the commissioning in progress did not end in time");
+                    actor.update(|commissioning| {
+                        commissioning.progress = Progress::Ended(
+                            Failure::new(
+                                ErrorCode::Cancelled,
+                                "the commissioning was cancelled (stopping)",
+                            )
+                            .with("reason", json!(CancelReason::Stopping.name())),
+                        );
+                        commissioning.ended = Some(SystemTime::now());
+                    });
+                    break;
+                }
+            }
+        }
+    }
+    // A removal does not outlive the registry: its node is deleted now, so it is not back
+    // after the next start.
+    actor.end_removals(&mut registry);
+    if let Err(error) = registry.flush() {
+        let message = chain(&error);
+        warn!(error = %message, "the controller could not write its state at the stop");
+        actor.storage_failed(message);
+    }
+    drop(registry);
+    match tokio::time::timeout(STOP_ENGINE, controller.stop()).await {
+        Ok(Ok(())) | Ok(Err(EngineError::NotRunning)) => {}
+        Ok(Err(error)) => warn!(%error, "the controller did not stop cleanly"),
+        Err(_) => warn!("the controller did not stop in time"),
+    }
+}

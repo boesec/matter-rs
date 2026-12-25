@@ -502,12 +502,408 @@ paths:
           $ref: "#/components/responses/NoDevicesFile"
         "413":
           $ref: "#/components/responses/BodyTooLarge"
+  /api/v1/controller:
+    get:
+      operationId: getController
+      summary: The controller's state and capacity.
+      description: |
+        Whether the controller runs and, if not, why; its fabric; how many nodes it holds and
+        may hold; the commissioning that runs or the last one that ended; the trust roots of
+        the device attestation; what went wrong with its storage; the removals that ended.
+        No attribute value and no pairing code. Served by a build with the Cargo feature
+        `role-controller`; a service in bridge mode answers 409. Open on loopback when no
+        token is configured.
+      security:
+        - bearerToken: []
+        - {}
+      responses:
+        "200":
+          description: The state.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ControllerState"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/NotControllerMode"
+  /api/v1/controller/nodes:
+    get:
+      operationId: getControllerNodes
+      summary: The nodes of the controller, without anything a device reported.
+      description: |
+        Each node with its label, its state, whether its values are current, and how many
+        endpoints and attributes the controller knows of it. Open on loopback when no token is
+        configured, like the bridged devices.
+      security:
+        - bearerToken: []
+        - {}
+      responses:
+        "200":
+          description: The nodes.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [nodes, max_nodes]
+                properties:
+                  nodes:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ControllerNodeSummary"
+                  max_nodes:
+                    type: integer
+                    description: The most nodes the controller holds (`controller.max_nodes`).
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/NotControllerMode"
+        "503":
+          $ref: "#/components/responses/ControllerUnavailable"
+  /api/v1/controller/nodes/{node}:
+    get:
+      operationId: getControllerNode
+      summary: One node with its structure and the last value of every attribute.
+      description: |
+        What the device reported: endpoints, device types, clusters, and each attribute's last
+        value. Values may be private, so the operation always needs the token.
+      parameters:
+        - $ref: "#/components/parameters/Node"
+      responses:
+        "200":
+          description: The node.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ControllerNode"
+        "400":
+          $ref: "#/components/responses/ControllerInvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/UnknownNode"
+        "409":
+          $ref: "#/components/responses/NotControllerMode"
+        "503":
+          $ref: "#/components/responses/ControllerUnavailable"
+    delete:
+      operationId: removeControllerNode
+      summary: Removes a node.
+      description: |
+        Asks the device to drop the controller's fabric and deletes the node from the
+        controller whether the device answers or not. Answered 200 when the removal has ended
+        within `wait_s`: `fabric` is `removed` when the device dropped the fabric and
+        `may-remain` when it could not be told, in which case it still holds the fabric until
+        it is reset. Answered 202 while the device has not answered yet; the removal goes on
+        and its end is listed in `removals` of the controller's state. Always needs the token.
+      parameters:
+        - $ref: "#/components/parameters/Node"
+        - name: wait_s
+          in: query
+          description: How long the answer may wait for the end, in seconds (default 30, at most 300; 0 only starts the removal).
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 300
+      responses:
+        "200":
+          description: The node is gone.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Removal"
+        "202":
+          description: The node is being removed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Removal"
+        "400":
+          $ref: "#/components/responses/ControllerInvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/UnknownNode"
+        "409":
+          $ref: "#/components/responses/NotControllerMode"
+        "503":
+          $ref: "#/components/responses/ControllerUnavailable"
+  /api/v1/controller/nodes/{node}/label:
+    put:
+      operationId: labelControllerNode
+      summary: Sets or clears the label of a node.
+      description: |
+        The label is the controller's own name for the node; nothing is written to the device.
+        Always needs the token.
+      parameters:
+        - $ref: "#/components/parameters/Node"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [label]
+              properties:
+                label:
+                  description: The new label, up to 64 characters; null clears it.
+                  type: [string, "null"]
+                  maxLength: 64
+      responses:
+        "200":
+          description: The node with its new label.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ControllerNodeSummary"
+        "400":
+          $ref: "#/components/responses/ControllerInvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/UnknownNode"
+        "409":
+          $ref: "#/components/responses/NotControllerMode"
+        "413":
+          $ref: "#/components/responses/BodyTooLarge"
+        "500":
+          description: The label could not be written (`storage`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/ControllerUnavailable"
+  /api/v1/controller/discover:
+    post:
+      operationId: discoverCommissionable
+      summary: Looks for commissionable devices on the network.
+      description: |
+        Listens for `window_s` seconds and answers with the devices that announced themselves
+        as commissionable. At most two discoveries run at a time (`busy`). Always needs the
+        token.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                window_s:
+                  type: integer
+                  minimum: 1
+                  maximum: 60
+                  default: 5
+                discriminator:
+                  type: integer
+                  minimum: 0
+                  maximum: 4095
+                  description: Only devices with this discriminator.
+                vendor_id:
+                  type: integer
+                  minimum: 0
+                  maximum: 65535
+                product_id:
+                  type: integer
+                  minimum: 0
+                  maximum: 65535
+      responses:
+        "200":
+          description: The devices found.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [window_s, devices]
+                properties:
+                  window_s:
+                    type: integer
+                  devices:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Commissionable"
+        "400":
+          $ref: "#/components/responses/ControllerInvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/NotControllerMode"
+        "413":
+          $ref: "#/components/responses/BodyTooLarge"
+        "503":
+          $ref: "#/components/responses/ControllerUnavailable"
+        "504":
+          description: The discovery did not finish in time (`timeout`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/controller/commissioning:
+    post:
+      operationId: startCommissioning
+      summary: Starts the commissioning of a device with its pairing code.
+      description: |
+        Answered 202 at once with the commissioning as it begins; the `Location` header names
+        where its progress and its end are read. The commissioning goes on when the client goes
+        away. The controller commissions one device at a time, and refuses a device beyond
+        `controller.max_nodes` before anything is sent to it. The pairing code is a secret: it
+        is never logged and no answer carries it. Always needs the token.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code]
+              properties:
+                code:
+                  type: string
+                  description: The manual pairing code (11 or 21 digits) or the text of the QR code.
+                  maxLength: 256
+                label:
+                  type: [string, "null"]
+                  description: The label the node gets.
+                  maxLength: 64
+      responses:
+        "202":
+          description: The commissioning has begun.
+          headers:
+            Location:
+              description: The path of the commissioning.
+              schema:
+                type: string
+                examples: [/api/v1/controller/commissioning/1]
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Commissioning"
+        "400":
+          $ref: "#/components/responses/ControllerInvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: |
+            `commissioning_in_progress` (with `commissioning`, the id of the one that runs),
+            `too_many_nodes` (with `nodes` and `max_nodes`), or `not_controller_mode`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/BodyTooLarge"
+        "422":
+          description: The code has not the form of a pairing code (`invalid_pairing_code`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "500":
+          description: No node id could be recorded for the device (`storage`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/ControllerUnavailable"
+  /api/v1/controller/commissioning/{id}:
+    get:
+      operationId: getCommissioning
+      summary: The progress or the end of a commissioning.
+      description: |
+        The service keeps the commissioning that runs and the last one that ended. Always
+        needs the token.
+      parameters:
+        - $ref: "#/components/parameters/CommissioningId"
+      responses:
+        "200":
+          description: The commissioning.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Commissioning"
+        "400":
+          $ref: "#/components/responses/ControllerInvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/UnknownCommissioning"
+        "409":
+          $ref: "#/components/responses/NotControllerMode"
+        "503":
+          $ref: "#/components/responses/ControllerUnavailable"
+    delete:
+      operationId: cancelCommissioning
+      summary: Cancels a commissioning.
+      description: |
+        Answered 202 with the commissioning while it still runs: it ends shortly as
+        `cancelled`, and the device stays commissionable. A commissioning that had ended is
+        answered 200 as it ended. Always needs the token.
+      parameters:
+        - $ref: "#/components/parameters/CommissioningId"
+      responses:
+        "200":
+          description: The commissioning had ended already.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Commissioning"
+        "202":
+          description: The commissioning is being cancelled.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Commissioning"
+        "400":
+          $ref: "#/components/responses/ControllerInvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/UnknownCommissioning"
+        "409":
+          $ref: "#/components/responses/NotControllerMode"
+        "503":
+          $ref: "#/components/responses/ControllerUnavailable"
 components:
   securitySchemes:
     bearerToken:
       type: http
       scheme: bearer
       description: The token of `management.token` or `management.token_file`.
+  parameters:
+    Node:
+      name: node
+      in: path
+      required: true
+      description: The node id, as the list of nodes names it.
+      schema:
+        type: integer
+        minimum: 0
+    CommissioningId:
+      name: id
+      in: path
+      required: true
+      description: The id of the commissioning, as its start answered it.
+      schema:
+        type: integer
+        minimum: 0
   headers:
     ETag:
       description: |
@@ -557,6 +953,45 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/Error"
+    NotControllerMode:
+      description: |
+        `not_controller_mode`: the service runs in bridge mode. Set `mode = "controller"` in
+        the configuration and restart it.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    ControllerUnavailable:
+      description: |
+        `controller_unavailable`: the controller did not start or has failed; the message says
+        why, and the bridge runs. `stopping`: the service is stopping. `busy`: too many
+        discoveries run at the same time.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    ControllerInvalidRequest:
+      description: |
+        `invalid_request`: an id in the path is no decimal number, the body is no JSON object,
+        or a member of it is missing or unusable.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    UnknownNode:
+      description: The controller has no such node (`unknown_node`, with `node`).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    UnknownCommissioning:
+      description: |
+        `unknown_commissioning`: the id is neither the commissioning that runs nor the last one
+        that ended.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
   schemas:
     Error:
       type: object
@@ -573,6 +1008,10 @@ components:
           description: The errors and warnings of a configuration, where the answer is about one.
           items:
             $ref: "#/components/schemas/Diagnostic"
+      additionalProperties:
+        description: |
+          An error of the controller may carry further members that belong to its code, such as
+          `node`, `commissioning`, `step`, `findings` or `reason`.
     Diagnostic:
       type: object
       required: [file, severity, line, column, message]
@@ -617,6 +1056,27 @@ components:
             result; null when there was none.
           oneOf:
             - $ref: "#/components/schemas/Reload"
+            - type: "null"
+        mode:
+          type: string
+          enum: [bridge, controller]
+          description: |
+            What the service runs as. Present in a build with the Cargo feature
+            `role-controller`; a build without it is always a bridge.
+        controller:
+          description: |
+            The controller in short; null in bridge mode. Present in a build with the Cargo
+            feature `role-controller`. `GET /controller` has the whole state.
+          oneOf:
+            - type: object
+              required: [state, reason]
+              properties:
+                state:
+                  type: string
+                  enum: [running, failed, stopping, stopped]
+                reason:
+                  type: [string, "null"]
+                  description: Why the controller is not running, when it failed.
             - type: "null"
     Reload:
       type: object
@@ -940,3 +1400,375 @@ components:
           description: The warnings about the configuration with the written devices file.
           items:
             $ref: "#/components/schemas/Diagnostic"
+    ControllerState:
+      type: object
+      required:
+        - mode
+        - state
+        - reason
+        - fabric
+        - max_nodes
+        - report_interval_s
+        - nodes
+        - commissioning
+        - attestation
+        - storage
+        - removals
+      properties:
+        mode:
+          type: string
+          const: controller
+        state:
+          type: string
+          enum: [running, failed, stopping, stopped]
+          description: |
+            `failed`: the controller did not start or ended on its own; `reason` says why, and
+            the bridge runs.
+        reason:
+          type: [string, "null"]
+        fabric:
+          description: The controller's fabric; null when it could not be started.
+          oneOf:
+            - type: object
+              required: [fabric_id, compressed_fabric_id, node_id, vendor_id, label]
+              properties:
+                fabric_id:
+                  type: string
+                  description: The fabric id, 16 hexadecimal digits.
+                compressed_fabric_id:
+                  type: string
+                  description: The compressed fabric id, 16 hexadecimal digits.
+                node_id:
+                  type: integer
+                  description: The controller's own node id on the fabric.
+                vendor_id:
+                  type: integer
+                label:
+                  type: string
+            - type: "null"
+        max_nodes:
+          type: integer
+          description: The most nodes the controller holds (`controller.max_nodes`).
+        report_interval_s:
+          type: integer
+          description: |
+            The longest time without a report the controller asks its devices for
+            (`controller.report_interval`), in seconds.
+        nodes:
+          description: How many nodes the controller holds; null while it is not running.
+          oneOf:
+            - type: object
+              required: [count, subscribed, by_state]
+              properties:
+                count:
+                  type: integer
+                subscribed:
+                  type: integer
+                by_state:
+                  type: object
+                  description: The number of nodes by state.
+                  additionalProperties:
+                    type: integer
+            - type: "null"
+        commissioning:
+          description: The commissioning that runs, or the last one that ended; null when there was none.
+          oneOf:
+            - $ref: "#/components/schemas/Commissioning"
+            - type: "null"
+        attestation:
+          type: object
+          required: [accept, trust]
+          properties:
+            accept:
+              type: array
+              description: The findings a commissioning accepts (`controller.attestation.accept`).
+              items:
+                type: string
+            trust:
+              description: The trust roots in use.
+              oneOf:
+                - type: object
+                  required: [roots, ledgers, last_refresh, last_error]
+                  properties:
+                    roots:
+                      type: integer
+                      description: How many root certificates the controller trusts.
+                    ledgers:
+                      type: array
+                      description: The ledgers the roots are fetched from.
+                      items:
+                        type: string
+                    last_refresh:
+                      type: [integer, "null"]
+                      description: When the ledgers were last fetched in full, in seconds since the Unix epoch.
+                    last_error:
+                      description: The last failure to fetch, until a fetch succeeds.
+                      oneOf:
+                        - $ref: "#/components/schemas/TimedMessage"
+                        - type: "null"
+                - type: "null"
+        storage:
+          type: object
+          required: [last_error, unreadable_records]
+          properties:
+            last_error:
+              description: The last failure to write the controller's state since the start.
+              oneOf:
+                - $ref: "#/components/schemas/TimedMessage"
+                - type: "null"
+            unreadable_records:
+              type: array
+              description: |
+                The stored records of single nodes that could not be read at the start; each
+                node is served without what the record held.
+              items:
+                type: object
+                required: [node, record, problem]
+                properties:
+                  node:
+                    type: integer
+                  record:
+                    type: string
+                  problem:
+                    type: string
+        removals:
+          type: array
+          description: The removals that ended since the start, the latest last, at most 16.
+          items:
+            $ref: "#/components/schemas/Removal"
+    TimedMessage:
+      type: object
+      required: [time, message]
+      properties:
+        time:
+          type: integer
+          description: Seconds since the Unix epoch.
+        message:
+          type: string
+    ControllerNodeSummary:
+      type: object
+      required: [node, label, state, freshness, endpoints, attributes]
+      properties:
+        node:
+          type: integer
+          description: The node id of the device on the controller's fabric.
+        label:
+          type: [string, "null"]
+        state:
+          type: string
+          enum: [subscribing, subscribed, unreachable, over-capacity, removing, stopped]
+        freshness:
+          type: string
+          enum: [current, last-known]
+          description: |
+            Whether the values are the device's right now (the node is subscribed) or what the
+            device said last.
+        endpoints:
+          type: integer
+          description: How many endpoints the device has.
+        attributes:
+          type: integer
+          description: How many attribute values the controller holds.
+    ControllerNode:
+      description: A node as in the list, with its structure and values.
+      allOf:
+        - $ref: "#/components/schemas/ControllerNodeSummary"
+        - type: object
+          required: [subscription, endpoints]
+          properties:
+            subscription:
+              type: [integer, "null"]
+              description: |
+                The handle of the node's subscription, which stays the same across every loss
+                and re-establishment; null for a node that is not subscribed to.
+            endpoints:
+              type: array
+              description: The endpoints of the device, replaced by the count in the list.
+              items:
+                type: object
+                required: [endpoint, device_types, parts, client_clusters, clusters]
+                properties:
+                  endpoint:
+                    type: integer
+                  device_types:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, revision]
+                      properties:
+                        id:
+                          type: integer
+                        revision:
+                          type: integer
+                  parts:
+                    type: array
+                    items:
+                      type: integer
+                  client_clusters:
+                    type: array
+                    items:
+                      type: integer
+                  clusters:
+                    type: array
+                    items:
+                      type: object
+                      required: [cluster, attributes]
+                      properties:
+                        cluster:
+                          type: integer
+                        revision:
+                          type: [integer, "null"]
+                        feature_map:
+                          type: [integer, "null"]
+                        accepted_commands:
+                          type: array
+                          items:
+                            type: integer
+                        generated_commands:
+                          type: array
+                          items:
+                            type: integer
+                        attributes:
+                          type: array
+                          items:
+                            $ref: "#/components/schemas/AttributeValue"
+            unplaced:
+              type: array
+              description: |
+                Values of clusters the structure does not name yet: the structure of a node is
+                known when its first reports are complete.
+              items:
+                type: object
+                required: [endpoint, cluster, attributes]
+                properties:
+                  endpoint:
+                    type: integer
+                  cluster:
+                    type: integer
+                  attributes:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/AttributeValue"
+    AttributeValue:
+      type: object
+      required: [attribute]
+      properties:
+        attribute:
+          type: integer
+        value:
+          description: |
+            The last value, absent for an attribute the device lists and has not reported.
+            Numbers, booleans, text and null as they are; a list as an array; octets as
+            `{"octets": <hexadecimal>}`; a structure as `{"struct": {<tag>: <value>}}`; a
+            number that is not finite as text.
+        data_version:
+          type: [integer, "null"]
+    Commissionable:
+      type: object
+      required: [instance_name, addresses, discriminator, window]
+      properties:
+        instance_name:
+          type: string
+        addresses:
+          type: array
+          items:
+            type: string
+        discriminator:
+          type: integer
+        vendor_id:
+          type: [integer, "null"]
+        product_id:
+          type: [integer, "null"]
+        device_type:
+          type: [integer, "null"]
+        device_name:
+          type: [string, "null"]
+        window:
+          type: string
+          enum: [basic, enhanced, other]
+    Commissioning:
+      type: object
+      required: [id, state, node, label, step, steps, findings, started, ended]
+      properties:
+        id:
+          type: integer
+          description: Unique while the service runs.
+        state:
+          type: string
+          enum: [running, succeeded, failed, cancelled]
+        node:
+          type: integer
+          description: The node id the device gets.
+        label:
+          type: [string, "null"]
+        step:
+          type: [string, "null"]
+          description: The step that was begun last.
+        steps:
+          type: array
+          description: The steps taken so far, in order.
+          items:
+            type: string
+        findings:
+          type: array
+          description: What the attestation check found; empty for a clean attestation.
+          items:
+            type: object
+            required: [kind, detail, accepted]
+            properties:
+              kind:
+                type: string
+                description: The name of the finding, such as `unknown-root`.
+              detail:
+                type: string
+              accepted:
+                type: boolean
+                description: Whether the configured policy accepts the finding.
+        started:
+          type: integer
+          description: Seconds since the Unix epoch.
+        ended:
+          type: [integer, "null"]
+        vendor_id:
+          type: [integer, "null"]
+          description: The vendor id the device reported; present once it succeeded.
+        product_id:
+          type: [integer, "null"]
+        error:
+          description: |
+            Why it ended without a node; present when `state` is `failed` or `cancelled`. Its
+            `code` is `invalid_pairing_code`, `commissioning_failed` (with `step`),
+            `attestation_rejected` (with `findings`, the names of those not accepted),
+            `cancelled` (with `reason`: `requested`, `client-gone` or `stopping`), `timeout`
+            or `storage`. The device is commissionable as before.
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+    Removal:
+      type: object
+      required: [node, removed]
+      properties:
+        node:
+          type: integer
+        removed:
+          type: boolean
+          description: Whether the node is gone from the controller; false while the device is being told.
+        state:
+          type: string
+          enum: [removing, removed]
+        fabric:
+          type: string
+          enum: [removed, may-remain]
+          description: |
+            `removed`: the device dropped the controller's fabric. `may-remain`: the device
+            could not be told or refused, and still holds the fabric until it is reset.
+        reason:
+          type: string
+          description: Why the device could not be told, with `may-remain`.
+        time:
+          type: integer
+          description: When the removal ended, in seconds since the Unix epoch.

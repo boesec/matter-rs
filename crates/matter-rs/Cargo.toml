@@ -36,16 +36,26 @@ role-bridge = [
     "matter-rs-adapter-api/role-bridge",
     "matter-rs-config/role-bridge",
 ]
-# The controller role. Off by default. So far it only links its crates and reads its config
-# section: the service has no controller function yet, and a build without the feature
-# contains none of them. `matter-rs-paa` brings the only HTTP client of the project (reqwest
-# with rustls), which fetches the attestation root certificates from the Distributed Compliance
-# Ledger; without the feature the validation refuses a `[controller]` section, naming it.
+# The controller role. Off by default. With `mode = "controller"` the node also holds a
+# fabric of its own and commissions Matter devices into it; it is operated through a local
+# control socket (`matter-rs nodes`) and, with `mgmt-api`, through the management API. A
+# build without the feature contains none of it and refuses the mode and the `[controller]`
+# section, naming the feature. `matter-rs-paa` brings the only HTTP client of the project
+# (reqwest with rustls), which fetches the attestation root certificates from the
+# Distributed Compliance Ledger. The control socket speaks JSON lines (`serde_json`, tokio's
+# Unix sockets); the prompt for the pairing code switches the terminal's echo off
+# (`rustix/termios`).
 role-controller = [
+    "role-bridge",
     "dep:matter-rs-controller",
     "dep:matter-rs-paa",
+    "dep:serde_json",
     "matter-rs-engine-rsmatter/controller",
     "matter-rs-config/role-controller",
+    "matter-rs-mgmt-api?/controller",
+    "tokio/net",
+    "tokio/io-util",
+    "rustix/termios",
 ]
 # Adapters: `adapter-<name>`. Each one pulls in its adapter crate and its config section.
 adapter-mqtt = ["dep:matter-rs-adapter-mqtt", "matter-rs-config/adapter-mqtt"]
@@ -91,6 +101,7 @@ matter-rs-adapter-mqtt = { workspace = true, optional = true }
 matter-rs-config = { workspace = true }
 matter-rs-mgmt-api = { workspace = true, optional = true }
 matter-rs-ui = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 clap = { workspace = true }
 getrandom = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "macros", "sync", "time"] }
@@ -111,6 +122,8 @@ tracing-journald = { workspace = true, optional = true }
 matter-rs-engine = { workspace = true, features = ["std", "testing"] }
 toml = { workspace = true }
 serde_json = { workspace = true }
+# The paused clock: the controller's unit tests wait for timeouts without taking the time.
+tokio = { workspace = true, features = ["test-util"] }
 # The client logic of the web UI: the service test of the feature `ui` drives the running
 # service with the requests the browser application sends.
 matter-rs-ui-core = { workspace = true }

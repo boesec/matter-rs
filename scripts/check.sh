@@ -49,6 +49,7 @@ run fuzz-ui-core check --manifest-path crates/ui-core/fuzz/Cargo.toml --bins
 run fuzz-paa check --manifest-path crates/paa/fuzz/Cargo.toml --bins
 run fuzz-engine-rsmatter check --manifest-path crates/engine-rsmatter/fuzz/Cargo.toml --bins
 run fuzz-controller check --manifest-path crates/controller/fuzz/Cargo.toml --bins
+run fuzz-matter-rs check --manifest-path crates/matter-rs/fuzz/Cargo.toml --bins
 # The no_std tier must build without the standard library; the target comes from
 # rust-toolchain.toml and needs no linker for `cargo check`.
 run no_std check -p matter-rs-engine -p matter-rs-adapter-api -p matter-rs-bridge \
@@ -66,6 +67,13 @@ run role-bridge-test test -p matter-rs -p matter-rs-config --no-default-features
 # controller code. The engine's tests run in that build here.
 run engine-bridge-test test -p matter-rs-engine-rsmatter
 run default-build check -p matter-rs
+# The controller is a feature of the binary that the default build leaves out. It is linted on
+# its own, and the scenarios of the service run a second time in controller mode: that mode is
+# the bridge and more, so each of them has to pass in it unchanged.
+run role-controller-clippy clippy -p matter-rs --no-default-features --features role-controller \
+    --all-targets -- -D warnings
+MATTER_RS_TEST_MODE=controller run controller-mode-test test -p matter-rs --all-features \
+    --test service
 run deny deny check
 # The committed bundle of the web UI must be what the sources of the browser application
 # build. Rebuilding it needs the `wasm-bindgen` command, which nothing else here needs: without
