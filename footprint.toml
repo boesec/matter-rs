@@ -52,8 +52,23 @@ max_binary_bytes = 4_784_128
 
 [[profile]]
 name = "controller"
-description = "The controller role; measured once the role exists"
-planned = true
+description = "The default features and the controller role, measured in controller mode with the ledger off (--features role-controller)"
+default_features = true
+features = ["role-controller"]
+mode = "controller"
+
+# The stripped binary, and the resident set size of `matter-rs run` with the starter
+# configuration and no devices, a few seconds after the node is running. Cross targets: the
+# stripped binary only.
+[profile.budget.x86_64-unknown-linux-gnu]
+# max_binary_bytes = (measure only)
+# max_rss_bytes = (measure only)
+
+[profile.budget.aarch64-unknown-linux-musl]
+# max_binary_bytes = (measure only)
+
+[profile.budget.armv7-unknown-linux-musleabihf]
+# max_binary_bytes = (measure only)
 
 # The engine example with bridged devices, the stand-in for a bridge with devices until the
 # service has an adapter that feeds it devices. It is built with `release-small`, started with

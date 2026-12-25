@@ -46,6 +46,9 @@ pub(crate) struct Profile {
     /// The features enabled on top.
     #[serde(default)]
     pub(crate) features: Vec<String>,
+    /// The `mode` the service is measured in; the configuration's default when absent.
+    #[serde(default)]
+    pub(crate) mode: Option<String>,
     /// The budgets by target.
     #[serde(default)]
     pub(crate) budget: BTreeMap<String, Budget>,
@@ -224,6 +227,15 @@ impl Footprint {
             if profile.planned && !profile.budget.is_empty() {
                 return Err(format!("profile {name} is planned and cannot have budgets"));
             }
+            if profile
+                .mode
+                .as_deref()
+                .is_some_and(|mode| mode != "controller")
+            {
+                return Err(format!(
+                    "profile {name}: the mode is \"controller\" or absent (the bridge)"
+                ));
+            }
             for (target, budget) in &profile.budget {
                 if *target != self.host_target && !self.cross_targets.contains(target) {
                     return Err(format!(
@@ -383,6 +395,9 @@ impl Footprint {
             }
             let _ = writeln!(out, "default_features = {}", profile.default_features);
             let _ = writeln!(out, "features = {}", string_array(&profile.features));
+            if let Some(mode) = &profile.mode {
+                let _ = writeln!(out, "mode = {}", quoted(mode));
+            }
             let empty = Budget::default();
             let host = profile.budget.get(&self.host_target).unwrap_or(&empty);
             out.push('\n');
