@@ -639,13 +639,13 @@ async fn serve_bridge(
                 if let Some(management) = management {
                     management.stop().await;
                 }
-                #[cfg(all(feature = "role-controller", unix))]
-                if let Some(socket) = control_socket {
-                    socket.stop().await;
-                }
                 #[cfg(feature = "role-controller")]
                 if let Some(controller) = controller {
                     controller.stop().await;
+                }
+                #[cfg(all(feature = "role-controller", unix))]
+                if let Some(socket) = control_socket {
+                    socket.stop().await;
                 }
                 reloader.close().await;
                 drop(reloader);
@@ -676,16 +676,18 @@ async fn serve_bridge(
         if let Some(management) = management {
             management.stop().await;
         }
-        // The controller stops while the node still runs: nobody can ask it any more, a
-        // commissioning in progress is cancelled, removals in flight are ended and the
-        // registry is written before the engine goes.
-        #[cfg(all(feature = "role-controller", unix))]
-        if let Some(socket) = control_socket {
-            socket.stop().await;
-        }
+        // The controller stops while the node still runs: a commissioning in progress is
+        // cancelled, removals in flight are ended and the registry is written before the
+        // engine goes. Whoever asks it meanwhile is told that the service is stopping. The
+        // control socket stops after it, so that a command line that follows a commissioning
+        // is told how it ended before its connection is closed.
         #[cfg(feature = "role-controller")]
         if let Some(controller) = controller {
             controller.stop().await;
+        }
+        #[cfg(all(feature = "role-controller", unix))]
+        if let Some(socket) = control_socket {
+            socket.stop().await;
         }
         // The adapters are asked to stop first, so that a reload that is under way ends
         // quickly; it is waited for, and no further one begins.

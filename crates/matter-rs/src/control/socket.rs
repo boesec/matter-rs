@@ -14,6 +14,15 @@
 //! request is answered with an event line per change and then with its end. While it runs,
 //! the connection takes `cancel` and nothing else, and a client that goes away cancels the
 //! commissioning: the command line that started it is its only audience.
+//!
+//! # Stopping
+//!
+//! Every connection is a task the accepting task owns. [`Socket::stop`] tells them all to
+//! end: a connection that waits for a request ends at once, one that is answering gets
+//! [`STOP_GRACE`] to finish, and what is left then is aborted, so no connection outlives the
+//! socket. The service stops the controller before the socket: a command line that follows
+//! a commissioning is then answered with how the commissioning ended (cancelled, because
+//! the service stops) before its connection is closed.
 
 use std::io;
 use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
@@ -24,8 +33,8 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::Semaphore;
-use tokio::task::JoinHandle;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, warn};
 
 use super::lines::{Line, Lines};
@@ -46,6 +55,9 @@ const IDLE: Duration = Duration::from_secs(600);
 /// How long an answer may take to be taken by the client.
 const WRITE: Duration = Duration::from_secs(30);
 
+/// How long the connections that are answering get to finish when the socket stops.
+const STOP_GRACE: Duration = Duration::from_secs(2);
+
 /// The path of the socket of a state directory.
 pub(crate) fn path_in(state_dir: &Path) -> PathBuf {
     state_dir.join(SOCKET_NAME)
@@ -60,6 +72,10 @@ pub(crate) const fn allowed(peer: u32, own: u32) -> bool {
 /// The listening control socket.
 pub(crate) struct Socket {
     path: PathBuf,
+    /// Set when the socket stops: no connection is accepted any more and every connection
+    /// ends as soon as it has nothing to answer.
+    closing: watch::Sender<bool>,
+    /// The accepting task, which owns the connections.
     task: JoinHandle<()>,
 }
 
@@ -88,14 +104,28 @@ impl Socket {
             return Err(error);
         }
         let own = rustix::process::geteuid().as_raw();
-        let task = tokio::spawn(accept(listener, service, own));
-        Ok(Self { path, task })
+        let (closing, closed) = watch::channel(false);
+        let task = tokio::spawn(accept(listener, service, own, closed));
+        Ok(Self {
+            path,
+            closing,
+            task,
+        })
     }
 
-    /// Stops serving and removes the socket. Connections that are open end with it.
-    pub(crate) async fn stop(self) {
-        self.task.abort();
-        let _ = self.task.await;
+    /// Stops serving and removes the socket. No connection outlives it: one that waits for a
+    /// request ends at once, one that is answering has [`STOP_GRACE`] to finish and is
+    /// aborted after it.
+    pub(crate) async fn stop(mut self) {
+        let _ = self.closing.send(true);
+        if tokio::time::timeout(STOP_GRACE, &mut self.task)
+            .await
+            .is_err()
+        {
+            // Aborting the accepting task drops the connections it owns, which aborts them.
+            self.task.abort();
+            let _ = (&mut self.task).await;
+        }
         if let Err(error) = std::fs::remove_file(&self.path)
             && error.kind() != io::ErrorKind::NotFound
         {
@@ -134,29 +164,55 @@ fn clear(path: &Path) -> io::Result<()> {
     }
 }
 
-async fn accept(listener: UnixListener, service: ControllerService, own: u32) {
+/// Waits for a free slot and then for a connection.
+async fn next_connection(
+    listener: &UnixListener,
+    slots: &Arc<Semaphore>,
+) -> Option<io::Result<(UnixStream, OwnedSemaphorePermit)>> {
+    let slot = Arc::clone(slots).acquire_owned().await.ok()?;
+    Some(listener.accept().await.map(|(stream, _)| (stream, slot)))
+}
+
+/// Accepts connections until the socket closes, and owns the task of every connection:
+/// when this task ends or is aborted, no connection goes on.
+async fn accept(
+    listener: UnixListener,
+    service: ControllerService,
+    own: u32,
+    mut closing: watch::Receiver<bool>,
+) {
     let slots = Arc::new(Semaphore::new(CONNECTIONS));
+    let mut connections = JoinSet::new();
     loop {
-        let Ok(slot) = Arc::clone(&slots).acquire_owned().await else {
-            return;
+        let accepted = tokio::select! {
+            // Also when the socket was dropped without being stopped.
+            _ = closing.wait_for(|closing| *closing) => break,
+            // Connections that ended are forgotten as they end.
+            Some(_) = connections.join_next() => continue,
+            accepted = next_connection(&listener, &slots) => accepted,
         };
-        let stream = match listener.accept().await {
-            Ok((stream, _)) => stream,
-            Err(error) => {
+        let (stream, slot) = match accepted {
+            Some(Ok(connection)) => connection,
+            Some(Err(error)) => {
                 // Out of file descriptors, say: wait instead of spinning.
                 warn!(%error, "the control socket cannot accept a connection");
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             }
+            None => break,
         };
         let service = service.clone();
-        tokio::spawn(async move {
+        let closing = closing.clone();
+        connections.spawn(async move {
             let _slot = slot;
-            if let Err(error) = serve(stream, service, own).await {
+            if let Err(error) = serve(stream, service, own, closing).await {
                 debug!(%error, "a control connection ended with an error");
             }
         });
     }
+    // Nobody connects any more; the connections end by themselves or with this task.
+    drop(listener);
+    while connections.join_next().await.is_some() {}
 }
 
 async fn send(writer: &mut OwnedWriteHalf, reply: &Reply) -> io::Result<()> {
@@ -174,7 +230,12 @@ fn answer(result: Result<serde_json::Value, Failure>) -> Reply {
     }
 }
 
-async fn serve(stream: UnixStream, service: ControllerService, own: u32) -> io::Result<()> {
+async fn serve(
+    stream: UnixStream,
+    service: ControllerService,
+    own: u32,
+    mut closing: watch::Receiver<bool>,
+) -> io::Result<()> {
     let peer = stream.peer_cred()?.uid();
     let (reader, mut writer) = stream.into_split();
     if !allowed(peer, own) {
@@ -187,9 +248,13 @@ async fn serve(stream: UnixStream, service: ControllerService, own: u32) -> io::
     }
     let mut lines = Lines::new(reader, MAX_REQUEST_LINE);
     loop {
-        let line = match tokio::time::timeout(IDLE, lines.next()).await {
-            Ok(line) => line?,
-            Err(_) => return Ok(()),
+        let line = tokio::select! {
+            line = tokio::time::timeout(IDLE, lines.next()) => match line {
+                Ok(line) => line?,
+                Err(_) => return Ok(()),
+            },
+            // The socket stops and nothing is being answered: the connection ends.
+            _ = closing.wait_for(|closing| *closing) => return Ok(()),
         };
         let request = match line {
             Line::End => return Ok(()),
@@ -637,6 +702,95 @@ mod tests {
         assert_eq!(end["error"]["reason"], "client-gone");
         assert!(device.is_commissionable());
         assert_eq!(device.node_ids(), []);
+        world.stop().await;
+    }
+
+    /// Whether the connection has ended: the next read finds its end.
+    async fn ended(client: &mut Client) -> bool {
+        let mut line = String::new();
+        let read =
+            tokio::time::timeout(Duration::from_secs(10), client.reader.read_line(&mut line))
+                .await
+                .expect("the connection is still open");
+        matches!(read, Ok(0) | Err(_))
+    }
+
+    #[tokio::test]
+    async fn no_connection_outlives_the_socket() {
+        let mut world = World::start("outlive").await;
+        // One connection that never asked, one that asked and waits for its next request.
+        let mut silent = world.connect().await;
+        let mut idle = world.connect().await;
+        assert!(matches!(
+            idle.ask(&json!({"v": 1, "op": "state"})).await,
+            Reply::Ok(_)
+        ));
+
+        world.socket.take().expect("the socket").stop().await;
+
+        assert!(ended(&mut silent).await, "a silent connection went on");
+        assert!(ended(&mut idle).await, "an idle connection went on");
+        // And nothing answers a request that was written into the closing connection.
+        let _ = idle.writer.write_all(b"{\"v\":1,\"op\":\"state\"}\n").await;
+        assert!(ended(&mut idle).await);
+        world.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_is_answering_is_ended_with_the_socket() {
+        let mut world = World::start("abort").await;
+        let device = world.light(1);
+        device.set_step_delay(Duration::from_secs(3600));
+        let mut client = world.connect().await;
+        client
+            .send(
+                json!({"v": 1, "op": "commission", "code": device.manual_code().expose()})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .await;
+        first_step(&mut client).await;
+
+        // The socket alone stops; the controller goes on, so the commissioning has no end
+        // to tell. The connection is given its time and then ended.
+        world.socket.take().expect("the socket").stop().await;
+        // Events that were written before the end may still be read.
+        while !ended(&mut client).await {}
+        // Nothing was said to the controller; its own stop cancels the commissioning.
+        world.stop().await;
+        assert!(device.is_commissionable());
+    }
+
+    #[tokio::test]
+    async fn a_commissioning_is_answered_when_the_service_stops() {
+        let mut world = World::start("stopping").await;
+        let device = world.light(1);
+        device.set_step_delay(Duration::from_secs(1));
+        let mut client = world.connect().await;
+        client
+            .send(
+                json!({"v": 1, "op": "commission", "code": device.manual_code().expose()})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .await;
+        first_step(&mut client).await;
+
+        // The order of the service: the controller first, then the socket.
+        world.host.take().expect("the host").stop().await;
+        world.socket.take().expect("the socket").stop().await;
+
+        let failure = loop {
+            match client.reply().await {
+                Reply::Event(_) => {}
+                Reply::Error(failure) => break failure,
+                Reply::Ok(end) => panic!("the commissioning succeeded: {end}"),
+            }
+        };
+        assert_eq!(failure.code.name(), "cancelled");
+        assert_eq!(failure.details["reason"], "stopping");
+        assert!(ended(&mut client).await, "the connection went on");
+        assert!(device.is_commissionable());
         world.stop().await;
     }
 
