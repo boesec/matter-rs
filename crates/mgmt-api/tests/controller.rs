@@ -72,6 +72,9 @@ impl ManagementSource for ControllerSource {
 }
 
 const PAIRING_CODE: &str = "34970112332";
+/// The pairing codes of a window the fake controller opened on a device.
+const WINDOW_CODE: &str = "21987604431";
+const WINDOW_QR: &str = "MT:W0GU2OTB00KA0648G00";
 
 /// The operations the fake controller was asked for, with their arguments.
 type Asked = Arc<Mutex<Vec<(String, Value)>>>;
@@ -115,6 +118,37 @@ fn controller_app(name: &str, with_token: bool) -> (Router, Asked) {
                 Ok(json!({"node": 2, "removed": true, "fabric": "removed"}))
             }
             "remove" => Ok(json!({"node": arguments["node"], "removed": false})),
+            "window_open" if arguments["node"] == 3 => Err(failure("window_already_open")),
+            "window_open" if arguments["node"] == 4 => Err(failure("node_unreachable")),
+            "window_open" if arguments["node"] == 5 => Err(failure("device_refused")),
+            "window_open" => Ok(json!({
+                "node": arguments["node"],
+                "manual_code": WINDOW_CODE,
+                "qr_text": WINDOW_QR,
+                "minutes": arguments.get("minutes").cloned().unwrap_or(json!(15)),
+            })),
+            "window_close" if arguments["node"] == 3 => Err(failure("no_window_open")),
+            "window_close" => Ok(json!({"node": arguments["node"], "closed": true})),
+            "admins" => Ok(json!({"node": arguments["node"], "admins": [
+                {"fabric_index": 1, "vendor_id": 65521, "fabric_id": "0000000000000FAB",
+                 "ours": true},
+                {"fabric_index": 2, "vendor_id": 24582, "fabric_id": "00000000000011AA",
+                 "ours": false},
+            ]})),
+            "admin_remove" if arguments["fabric_index"] == 1 => Err(failure("own_fabric")),
+            "admin_remove" if arguments["fabric_index"] == 9 => Err(failure("unknown_admin")),
+            "admin_remove"
+                if arguments.get("vendor_id").is_none() || arguments.get("fabric_id").is_none() =>
+            {
+                Err(failure("confirmation_missing"))
+            }
+            "admin_remove" if arguments["fabric_id"] != "00000000000011AA" => {
+                Err(failure("admin_changed"))
+            }
+            "admin_remove" => Ok(json!({
+                "node": arguments["node"],
+                "removed": {"fabric_index": arguments["fabric_index"]},
+            })),
             other => panic!("unknown operation {other}"),
         }
     });
@@ -170,6 +204,10 @@ async fn everything_else_needs_the_token() {
         (Method::GET, "/api/v1/controller/nodes/2"),
         (Method::DELETE, "/api/v1/controller/nodes/2"),
         (Method::PUT, "/api/v1/controller/nodes/2/label"),
+        (Method::POST, "/api/v1/controller/nodes/2/window"),
+        (Method::DELETE, "/api/v1/controller/nodes/2/window"),
+        (Method::GET, "/api/v1/controller/nodes/2/admins"),
+        (Method::DELETE, "/api/v1/controller/nodes/2/admins/2"),
         (Method::POST, "/api/v1/controller/discover"),
         (Method::POST, "/api/v1/controller/commissioning"),
         (Method::GET, "/api/v1/controller/commissioning/7"),
@@ -187,7 +225,11 @@ async fn everything_else_needs_the_token() {
         .into_iter()
         .filter(|route| route.path.starts_with("/api/v1/controller"))
     {
-        let path = route.path.replace("{node}", "2").replace("{id}", "7");
+        let path = route
+            .path
+            .replace("{node}", "2")
+            .replace("{id}", "7")
+            .replace("{fabric_index}", "2");
         let answer = call(route.method.clone(), &path).send(&app).await;
         assert_eq!(
             answer.status,
@@ -425,6 +467,178 @@ async fn a_commissioning_is_accepted_followed_and_cancelled() {
 }
 
 #[tokio::test]
+async fn a_window_is_opened_with_its_codes_once_and_closed() {
+    capture_log();
+    let (app, asked) = controller_app("controller-window", true);
+    // Without a body the window stays open for the controller's default.
+    let answer = call(Method::POST, "/api/v1/controller/nodes/2/window")
+        .authorized()
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    assert_eq!(
+        answer.json(),
+        json!({"node": 2, "manual_code": WINDOW_CODE, "qr_text": WINDOW_QR, "minutes": 15})
+    );
+    // The codes are not for a cache.
+    assert_eq!(answer.header("cache-control"), Some("no-store"));
+    assert_eq!(
+        last(&asked),
+        (String::from("window_open"), json!({"node": 2}))
+    );
+    let answer = call(Method::POST, "/api/v1/controller/nodes/2/window")
+        .authorized()
+        .body(r#"{"minutes": 3}"#)
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    assert_eq!(answer.json()["minutes"], 3);
+    assert_eq!(
+        last(&asked),
+        (
+            String::from("window_open"),
+            json!({"node": 2, "minutes": 3})
+        )
+    );
+    // The node of the path wins over one in the body.
+    let answer = call(Method::POST, "/api/v1/controller/nodes/2/window")
+        .authorized()
+        .body(r#"{"node": 77}"#)
+        .send(&app)
+        .await;
+    assert_eq!(answer.json()["node"], 2, "{}", answer.text);
+
+    // Each failure has its own name and status.
+    for (node, status, code) in [
+        (3, StatusCode::CONFLICT, "window_already_open"),
+        (4, StatusCode::GATEWAY_TIMEOUT, "node_unreachable"),
+        (5, StatusCode::BAD_GATEWAY, "device_refused"),
+    ] {
+        let answer = call(
+            Method::POST,
+            &format!("/api/v1/controller/nodes/{node}/window"),
+        )
+        .authorized()
+        .send(&app)
+        .await;
+        assert_eq!(answer.status, status, "{}", answer.text);
+        assert_eq!(answer.json()["error"], code);
+    }
+    for body in ["[]", "15", "{\"minutes\":"] {
+        let before = count(&asked);
+        let answer = call(Method::POST, "/api/v1/controller/nodes/2/window")
+            .authorized()
+            .body(body)
+            .send(&app)
+            .await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{body:?}");
+        assert_eq!(count(&asked), before);
+    }
+
+    let answer = call(Method::DELETE, "/api/v1/controller/nodes/2/window")
+        .authorized()
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    assert_eq!(answer.json(), json!({"node": 2, "closed": true}));
+    assert_eq!(
+        last(&asked),
+        (String::from("window_close"), json!({"node": 2}))
+    );
+    let answer = call(Method::DELETE, "/api/v1/controller/nodes/3/window")
+        .authorized()
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.text);
+    assert_eq!(answer.json()["error"], "no_window_open");
+
+    // Who asked is logged; the codes and the token never are.
+    let records = log_records();
+    assert!(
+        records
+            .iter()
+            .any(|record| record
+                .contains("commissioning window on a node requested by 127.0.0.1:50000")),
+        "{records:?}"
+    );
+    for record in &records {
+        assert!(!record.contains(WINDOW_CODE), "{record}");
+        assert!(!record.contains(WINDOW_QR), "{record}");
+        assert!(!record.contains(TOKEN), "{record}");
+    }
+}
+
+#[tokio::test]
+async fn administrators_are_listed_and_removed_with_their_confirmation() {
+    let (app, asked) = controller_app("controller-admins", true);
+    let answer = get("/api/v1/controller/nodes/2/admins")
+        .authorized()
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    assert_eq!(answer.json()["admins"][0]["ours"], true);
+    assert_eq!(last(&asked), (String::from("admins"), json!({"node": 2})));
+
+    let remove = |path: &'static str| {
+        let app = app.clone();
+        async move { call(Method::DELETE, path).authorized().send(&app).await }
+    };
+    let answer =
+        remove("/api/v1/controller/nodes/2/admins/2?vendor_id=24582&fabric_id=00000000000011AA")
+            .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    assert_eq!(answer.json()["removed"]["fabric_index"], 2);
+    assert_eq!(
+        last(&asked),
+        (
+            String::from("admin_remove"),
+            json!({"node": 2, "fabric_index": 2, "vendor_id": 24582,
+                   "fabric_id": "00000000000011AA"})
+        )
+    );
+
+    // Without the confirmation, or with a part of it, nothing is removed.
+    for path in [
+        "/api/v1/controller/nodes/2/admins/2",
+        "/api/v1/controller/nodes/2/admins/2?vendor_id=24582",
+        "/api/v1/controller/nodes/2/admins/2?fabric_id=00000000000011AA",
+    ] {
+        let answer = remove(path).await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{path}");
+        assert_eq!(answer.json()["error"], "confirmation_missing", "{path}");
+    }
+    // The entry is another one by now.
+    let answer =
+        remove("/api/v1/controller/nodes/2/admins/2?vendor_id=24582&fabric_id=00000000000022BB")
+            .await;
+    assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.text);
+    assert_eq!(answer.json()["error"], "admin_changed");
+    // The controller's own fabric, and an entry the device does not have.
+    let answer =
+        remove("/api/v1/controller/nodes/2/admins/1?vendor_id=65521&fabric_id=0000000000000FAB")
+            .await;
+    assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.text);
+    assert_eq!(answer.json()["error"], "own_fabric");
+    let answer = remove("/api/v1/controller/nodes/2/admins/9?vendor_id=1&fabric_id=1").await;
+    assert_eq!(answer.status, StatusCode::NOT_FOUND, "{}", answer.text);
+    assert_eq!(answer.json()["error"], "unknown_admin");
+
+    // What is no request never reaches the controller.
+    for path in [
+        "/api/v1/controller/nodes/2/admins/two",
+        "/api/v1/controller/nodes/x/admins/2",
+        "/api/v1/controller/nodes/2/admins/2?vendor_id=google",
+        "/api/v1/controller/nodes/2/admins/2?force=1",
+    ] {
+        let before = count(&asked);
+        let answer = remove(path).await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{path}");
+        assert_eq!(answer.json()["error"], "invalid_request", "{path}");
+        assert_eq!(count(&asked), before, "{path}");
+    }
+}
+
+#[tokio::test]
 async fn a_service_in_bridge_mode_answers_by_name() {
     let source = FakeSource::new(&scratch("controller-bridge-mode"));
     let app = app_over(source, true);
@@ -432,7 +646,11 @@ async fn a_service_in_bridge_mode_answers_by_name() {
         .into_iter()
         .filter(|route| route.path.starts_with("/api/v1/controller"))
     {
-        let path = route.path.replace("{node}", "2").replace("{id}", "7");
+        let path = route
+            .path
+            .replace("{node}", "2")
+            .replace("{id}", "7")
+            .replace("{fabric_index}", "2");
         let answer = call(route.method.clone(), &path)
             .authorized()
             .body(r#"{"code": "34970112332", "label": null}"#)

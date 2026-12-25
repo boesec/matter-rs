@@ -167,6 +167,30 @@ fn table() -> Vec<Entry> {
             put(controller::label),
         ),
         entry(
+            "/controller/nodes/{node}/window",
+            Method::POST,
+            Access::Token,
+            post(controller::open_window),
+        ),
+        entry(
+            "/controller/nodes/{node}/window",
+            Method::DELETE,
+            Access::Token,
+            axum::routing::delete(controller::close_window),
+        ),
+        entry(
+            "/controller/nodes/{node}/admins",
+            Method::GET,
+            Access::Token,
+            get(controller::admins),
+        ),
+        entry(
+            "/controller/nodes/{node}/admins/{fabric_index}",
+            Method::DELETE,
+            Access::Token,
+            axum::routing::delete(controller::remove_admin),
+        ),
+        entry(
             "/controller/discover",
             Method::POST,
             Access::Token,
@@ -947,7 +971,7 @@ mod tests {
         let routes = routes();
         assert_eq!(
             routes.len(),
-            if cfg!(feature = "controller") { 21 } else { 12 }
+            if cfg!(feature = "controller") { 25 } else { 12 }
         );
         for route in &routes {
             assert!(route.path.starts_with(API_PREFIX), "{route:?}");

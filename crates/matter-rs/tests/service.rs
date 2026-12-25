@@ -2408,6 +2408,36 @@ mod controller {
         let (code, text) = run_once(nodes(&state).args(["discover", "--window", "1"]));
         assert_eq!(code, Some(0), "{text}");
 
+        // Windows and administrators are of a node the controller has.
+        let (code, text) = run_once(nodes(&state).args(["window", "open", "7"]));
+        assert_eq!(code, Some(1), "{text}");
+        assert!(text.contains("the controller has no node 7"), "{text}");
+        let (code, refused) = json_of(nodes(&state).args(["--json", "window", "close", "7"]));
+        assert_eq!(code, Some(1), "{refused}");
+        assert_eq!(refused["error"]["code"], "unknown_node");
+        let (code, refused) = json_of(nodes(&state).args(["--json", "admins", "list", "7"]));
+        assert_eq!(code, Some(1), "{refused}");
+        assert_eq!(refused["error"]["code"], "unknown_node");
+        let (code, text) = run_once(nodes(&state).args(["admins", "remove", "7", "2", "--yes"]));
+        assert_eq!(code, Some(1), "{text}");
+        assert!(text.contains("the controller has no node 7"), "{text}");
+        // A window stays open for 3 to 15 minutes; anything else is wrong usage and never
+        // reaches the service.
+        for minutes in ["0", "2", "16", "900", "x"] {
+            let (code, text) =
+                run_once(nodes(&state).args(["window", "open", "7", "--minutes", minutes]));
+            assert_eq!(code, Some(2), "{minutes}: {text}");
+        }
+        for arguments in [
+            &["admins", "remove", "7", "0", "--yes"][..],
+            &["admins", "remove", "7", "255", "--yes"],
+            &["admins", "remove", "7", "2", "--fabric-id", "xyz"],
+            &["admins", "remove", "7"],
+        ] {
+            let (code, text) = run_once(nodes(&state).args(arguments));
+            assert_eq!(code, Some(2), "{arguments:?}: {text}");
+        }
+
         // A clean stop removes the socket; the next start is the same controller.
         service.signal("TERM");
         let (status, output, elapsed) = service.wait_exit(STOP_TIMEOUT);
@@ -2900,6 +2930,52 @@ mod controller {
         let (code, _, missing) = get("/api/v1/controller/nodes/7");
         assert_eq!(code, 404, "{missing}");
         assert_eq!(missing["error"], "unknown_node");
+        // Windows and administrators: the same operations as on the command line.
+        for (method, path, body) in [
+            ("POST", "/api/v1/controller/nodes/7/window", ""),
+            (
+                "POST",
+                "/api/v1/controller/nodes/7/window",
+                "{\"minutes\":3}",
+            ),
+            ("DELETE", "/api/v1/controller/nodes/7/window", ""),
+            ("GET", "/api/v1/controller/nodes/7/admins", ""),
+            (
+                "DELETE",
+                "/api/v1/controller/nodes/7/admins/2?vendor_id=1&fabric_id=0B",
+                "",
+            ),
+        ] {
+            let (code, _, missing) = http(address, method, path, Some(TOKEN), body);
+            assert_eq!(code, 404, "{method} {path}: {missing}");
+            assert_eq!(missing["error"], "unknown_node", "{method} {path}");
+            let (code, _, refused) = http(address, method, path, None, body);
+            assert_eq!(code, 401, "{method} {path}: {refused}");
+        }
+        for body in [
+            "{\"minutes\":2}",
+            "{\"minutes\":16}",
+            "{\"minutes\":\"15\"}",
+        ] {
+            let (code, _, refused) = http(
+                address,
+                "POST",
+                "/api/v1/controller/nodes/7/window",
+                Some(TOKEN),
+                body,
+            );
+            assert_eq!(code, 400, "{body}: {refused}");
+            assert_eq!(refused["error"], "invalid_request", "{body}");
+        }
+        for path in [
+            "/api/v1/controller/nodes/7/admins/0?vendor_id=1&fabric_id=0B",
+            "/api/v1/controller/nodes/7/admins/255?vendor_id=1&fabric_id=0B",
+            "/api/v1/controller/nodes/7/admins/2?vendor_id=1&fabric_id=xyz",
+        ] {
+            let (code, _, refused) = http(address, "DELETE", path, Some(TOKEN), "");
+            assert_eq!(code, 400, "{path}: {refused}");
+            assert_eq!(refused["error"], "invalid_request", "{path}");
+        }
         let (code, _, found) = http(
             address,
             "POST",

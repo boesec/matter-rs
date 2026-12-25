@@ -115,18 +115,19 @@ Every error has the same shape; `error` is a stable code, `message` is for peopl
 
 | Status | Codes |
 |---|---|
-| `400` | `bad_request` (the body is not UTF-8 text or cannot be read), `invalid_request` (controller: an id in the path, the body or a member of it is unusable) |
+| `400` | `bad_request` (the body is not UTF-8 text or cannot be read), `invalid_request` (controller: an id in the path, the body or a member of it is unusable), `confirmation_missing` (the removal of an administrator without its vendor id and fabric id) |
 | `401` | `unauthorized` |
 | `403` | `token_required`, `not_local`, `host_not_allowed` |
-| `404`, `405` | `not_found`, `no_devices_file` (the configuration names none), `method_not_allowed`, `unknown_node`, `unknown_commissioning` |
-| `409` | `reload_refused` (the reloaded file needs more endpoints than the node runs with), `not_controller_mode`, `commissioning_in_progress`, `too_many_nodes` |
+| `404`, `405` | `not_found`, `no_devices_file` (the configuration names none), `method_not_allowed`, `unknown_node`, `unknown_commissioning`, `unknown_admin` |
+| `409` | `reload_refused` (the reloaded file needs more endpoints than the node runs with), `not_controller_mode`, `commissioning_in_progress`, `too_many_nodes`, `window_already_open`, `no_window_open`, `own_fabric`, `admin_changed` |
 | `412` | `config_changed`, `devices_file_changed` (the answer carries the current `ETag`) |
 | `413` | `body_too_large` |
 | `422` | `invalid_config`, `invalid_devices_file` (with `diagnostics`), `invalid_pairing_code` |
 | `428` | `if_match_required` |
 | `500` | `config_unreadable`, `config_not_shown`, `config_not_written`, `devices_file_unreadable`, `devices_file_not_shown`, `devices_file_not_written`, `internal`, `storage` (the controller could not write its state) |
+| `502` | `device_refused` (a device of the controller answered and refused) |
 | `503` | `pairing_code_unavailable`, `reload_unavailable`, `controller_unavailable`, `stopping`, `busy` |
-| `504` | `timeout` (the controller did not answer in time) |
+| `504` | `timeout` (the controller did not answer in time), `node_unreachable` (a device of the controller did not answer) |
 
 Error messages and diagnostics never contain a secret.
 
@@ -346,6 +347,10 @@ build without the feature has no such routes (`404`).
 | `GET /controller/nodes/{node}` | One node with its endpoints, device types, clusters and the last value of every attribute. Always needs the token |
 | `PUT /controller/nodes/{node}/label` | Body: `{"label": <text or null>}`. Sets or clears the controller's own name for the node. Always needs the token |
 | `DELETE /controller/nodes/{node}` | Removes the node; the query `wait_s` (default 30, 0 to 300) says how many seconds the answer may wait; `0` only starts the removal. `200` when it is gone, `202` while the device is still being told. Always needs the token |
+| `POST /controller/nodes/{node}/window` | Body (optional): `{"minutes": 15}` (3 to 15). Opens a commissioning window on the device and answers its pairing codes, `manual_code` and `qr_text`, this once. Always needs the token |
+| `DELETE /controller/nodes/{node}/window` | Closes the window that is open on the device. Always needs the token |
+| `GET /controller/nodes/{node}/admins` | The administrators the device has now: `fabric_index`, `vendor_id`, `fabric_id`, `node_id`, `label`, `root_public_key`, and `ours` for the controller's own entry. Always needs the token |
+| `DELETE /controller/nodes/{node}/admins/{fabric_index}?vendor_id=..&fabric_id=..` | Removes another administrator from the device; the query repeats the entry's vendor id and fabric id as the confirmation. Always needs the token |
 | `POST /controller/discover` | Body (optional): `{"window_s": 5, "discriminator": ..., "vendor_id": ..., "product_id": ...}`. The commissionable devices that announced themselves within the window. Always needs the token |
 | `POST /controller/commissioning` | Body: `{"code": <pairing code>, "label": <text, optional>}`. Starts a commissioning: `202` with the commissioning and a `Location` header. Always needs the token |
 | `GET /controller/commissioning/{id}` | The commissioning: `state` (`running`, `succeeded`, `failed`, `cancelled`), the `steps` so far, the attestation `findings`, and at the end the `error` or the device's ids. Always needs the token |
@@ -372,6 +377,23 @@ build without the feature has no such routes (`404`).
 - **Removing** always removes the node from the controller. `fabric` says what happened on the
   device: `removed`, or `may-remain` with the `reason` when the device could not be told. In the
   second case the device still holds the controller's fabric until it is reset.
+- **A window for another ecosystem.** `POST .../window` opens an enhanced commissioning window
+  on a device of the controller, with a passcode drawn for that window alone; the device's own
+  setup code is not used. The answer is the only place its pairing codes ever appear: they are
+  not kept, not logged, not published over MQTT and not answered a second time. Whoever holds
+  them can commission the device until the window closes: after `minutes`, after a commissioning
+  through it, or with the `DELETE`. A device has one window at a time
+  (`409 window_already_open`, also for a window another administrator opened); closing where
+  none is open is `409 no_window_open`. A device that does not answer is
+  `504 node_unreachable`, one that refuses `502 device_refused`.
+- **Other administrators.** The list is read from the device for every request. `fabric_id` and
+  `node_id` are 16 hexadecimal digits, because they are 64-bit numbers; what a device does not
+  say is `null`. A removal names the entry by its `fabric_index` and must repeat its `vendor_id`
+  and `fabric_id` in the query (`400 confirmation_missing` otherwise). The controller reads the
+  list again and removes the entry only when it is still that one (`409 admin_changed`
+  otherwise, `404 unknown_admin` when the index is gone); an index alone is no name, since a
+  device hands a freed index out again. The controller's own entry is refused
+  (`409 own_fabric`): `DELETE /controller/nodes/{node}` takes the controller off a device.
 - **A controller that is not running** (`state` is `failed`) answers every other route
   `503 controller_unavailable` with the reason. The bridge and the rest of the API are not
   affected.
