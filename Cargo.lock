@@ -2452,6 +2452,7 @@ dependencies = [
  "if-addrs",
  "log",
  "matter-rs-engine",
+ "pinned-init",
  "rand 0.10.3",
  "rs-matter",
  "rs-matter-macros",

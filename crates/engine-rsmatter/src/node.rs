@@ -3,6 +3,8 @@
 //!
 //! Everything rs-matter owns lives on this thread's stack for the life of the node: the
 //! `Matter` object, the interaction model, the responder, the sockets and the endpoint table.
+//! With the feature `controller` the `Matter` object, and with it the larger session table, is
+//! on the heap instead.
 //! The product side reaches them only through the request queue in [`Shared`], which the
 //! service loop below drains next to rs-matter's own jobs (transport, mDNS, responders,
 //! interaction model).
@@ -63,6 +65,7 @@ use crate::controller::state::{
 use crate::error::facade_error;
 use crate::events::EVENT_BUFFER_SIZE;
 use crate::handler::{DynamicHandler, TableMetadata};
+use crate::matter::new_matter;
 use crate::network;
 use crate::pairing;
 use crate::receive::SocketReceive;
@@ -203,17 +206,18 @@ fn run_node(
         .local_addr()
         .map_err(|e| io_error("reading the Matter socket's address", &e))?
         .port();
-    let matter = Matter::new(
+    let matter = new_matter(
         &basic_info,
         DevCommData::Passcode(pairing::commissioning_data(&identity)),
         attestation.as_dyn(),
         port,
     );
+    let matter: &Matter<'_> = &matter;
 
     let index = Arc::new(KeyIndex::load(Arc::clone(&storage)).map_err(Error::Storage)?);
     let kv = matter.kv(FacadeKvStore::new(Arc::clone(&storage), Arc::clone(&index)));
     matter.startup(&kv).map_err(|e| facade_error(&e))?;
-    apply_node_label(&matter, &identity.node_label);
+    apply_node_label(matter, &identity.node_label);
 
     let crypto = default_crypto(rand::rng(), attestation.private_key());
     let buffers: MatterBuffers = MatterBuffers::new();
@@ -227,7 +231,7 @@ fn run_node(
         TableMetadata(Rc::clone(&table)),
         EthSysHandlerBuilder::new()
             .netif_diag(&SysNetifs)
-            .build(&matter, rand)
+            .build(matter, rand)
             .chain(|endpoint, _| endpoint != ROOT_ENDPOINT_ID, handler),
     );
     let (mdns_socket, ipv6_joined) = network::bind_mdns_socket(&network, &interface)
@@ -236,13 +240,13 @@ fn run_node(
     // the table is the controller's, and it takes the reports devices send.
     #[cfg(feature = "controller")]
     let controller = Controller::new(
-        &matter,
+        matter,
         Arc::clone(&storage),
         ipv6_joined.then_some(interface.index),
     );
     #[cfg(feature = "controller")]
     let im = InteractionModel::new_with_reports(
-        &matter,
+        matter,
         &crypto,
         &buffers,
         data_model,
@@ -251,7 +255,7 @@ fn run_node(
         &im_state,
     );
     #[cfg(not(feature = "controller"))]
-    let im = InteractionModel::new(&matter, &crypto, &buffers, data_model, &kv, &im_state);
+    let im = InteractionModel::new(matter, &crypto, &buffers, data_model, &kv, &im_state);
     block_on(im.startup()).map_err(|e| facade_error(&e))?;
     let responder = DefaultResponder::new(&im);
 
@@ -264,7 +268,7 @@ fn run_node(
     #[cfg(feature = "controller")]
     let side = ControllerContext {
         link: Link {
-            matter: &matter,
+            matter,
             crypto: &crypto,
             controller: &controller,
         },
@@ -283,11 +287,11 @@ fn run_node(
 
     // Uncommissioned is a node nobody else has commissioned: the fabric of its own
     // controller does not count.
-    if own_fabrics(&matter, side.hidden_fabric()) == 0 {
+    if own_fabrics(matter, side.hidden_fabric()) == 0 {
         im.open_basic_comm_window(MAX_COMM_WINDOW_TIMEOUT_SECS)
             .map_err(|e| facade_error(&e))?;
     }
-    check_advertised_port(&matter, port)?;
+    check_advertised_port(matter, port)?;
     log::info!(
         "node started on interface {} (IPv4 {}, IPv6 {}), port {}, {} fabric(s)",
         interface.name,
@@ -300,7 +304,7 @@ fn run_node(
             format!("{} address(es)", interface.ipv6.len())
         },
         port,
-        own_fabrics(&matter, side.hidden_fabric()),
+        own_fabrics(matter, side.hidden_fabric()),
     );
     if let Some(started) = started.take() {
         started.complete(Ok(port));
@@ -319,7 +323,7 @@ fn run_node(
         inner: SocketReceive::new(&mdns_socket)
             .on_interface(ipv6_joined.then_some(interface.index)),
         controller: &controller,
-        matter: &matter,
+        matter,
     };
     #[cfg(not(feature = "controller"))]
     let mdns_receive =
@@ -330,19 +334,19 @@ fn run_node(
         &host,
         interface.ipv4,
         ipv6_joined.then_some(interface.index),
-        &matter,
+        matter,
         &crypto,
     ));
     let mut respond = pin!(responder.run::<4, 4>());
     let mut im_job = pin!(im.run());
-    let keep = KeepCommissionable::new(&matter, side.hidden_fabric());
+    let keep = KeepCommissionable::new(matter, side.hidden_fabric());
     let changes = ChangeWatch::new(shared, || {
         let hidden = side.hidden_fabric();
-        keep.check(&im, &matter, hidden);
-        snapshot(&matter, hidden)
+        keep.check(&im, matter, hidden);
+        snapshot(matter, hidden)
     });
     let mut service = pin!(service_loop(
-        shared, &im, &matter, &kv, &table, &index, &identity, &changes, &side, stop_reply
+        shared, &im, matter, &kv, &table, &index, &identity, &changes, &side, stop_reply
     ));
     let mut side_jobs = pin!(side.run());
     let jobs = select4(&mut transport, &mut mdns_job, &mut respond, &mut im_job).coalesce();
@@ -880,7 +884,6 @@ mod tests {
         AttributeId, ClusterDescription, ClusterId, CommandId, DeviceType, DeviceTypeId,
         EndpointDescription, EndpointId, MemoryStorage, Storage, Value,
     };
-    use rs_matter::Matter;
     use rs_matter::crypto::{Crypto, test_only_crypto};
     use rs_matter::dm::devices::test::{TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
     use rs_matter::dm::endpoints::{EthSysHandlerBuilder, ROOT_ENDPOINT_ID};
@@ -894,6 +897,7 @@ mod tests {
 
     use crate::channel::Shared;
     use crate::handler::{DynamicHandler, TableMetadata};
+    use crate::matter::new_matter;
     use crate::store::{FacadeKvStore, KeyIndex};
     use crate::table::{Changed, DESCRIPTOR, PARTS_LIST, Table};
 
@@ -1066,7 +1070,7 @@ mod tests {
     #[test]
     fn interaction_model_bumps_only_the_descriptor_on_ancestors_and_root() {
         let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
-        let matter = Matter::new(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, 5540);
+        let matter = new_matter(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, 5540);
         let index = Arc::new(KeyIndex::load(Arc::clone(&storage)).unwrap());
         let kv = matter.kv(FacadeKvStore::new(storage, index));
         matter.startup(&kv).unwrap();

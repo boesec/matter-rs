@@ -36,9 +36,11 @@
 //!
 //! # The rs-matter pin and how to upgrade it
 //!
-//! The workspace manifest pins `rs-matter` and `rs-matter-macros` to one git revision of
-//! <https://github.com/project-chip/rs-matter>: `a6785099f09055d57bb6185b69c4f67f34b3daf3` of
-//! 2026-12-22, which is 0.5.1 plus the unreleased changes up to that commit. Since the split of
+//! The workspace manifest pins `rs-matter` and `rs-matter-macros` to one git revision of the
+//! fork <https://github.com/boesec/rs-matter>: `f2b61449a59bf2407c32eb2cc1b8fc4fb404258a`, one
+//! commit on top of `a6785099f09055d57bb6185b69c4f67f34b3daf3` of 2026-12-22 of
+//! <https://github.com/project-chip/rs-matter>, which is 0.5.1 plus the unreleased changes up to
+//! that commit. "Why a fork" below says what the one commit is for. Since the split of
 //! rs-matter into micro crates (`rs-matter-tlv`, `rs-matter-dm-core`, `rs-matter-im`,
 //! `rs-matter-node`, `rs-matter-stack` and the others), the `rs-matter` crate is a facade that
 //! re-exports them under the paths this crate has always used; the micro crates are not named
@@ -46,13 +48,28 @@
 //! can never be at another revision. The default features `os`, `rustcrypto` and `log` are
 //! enabled and nothing else: in particular not `send-sync`, which upstream marks as work in
 //! progress, and not `groups`, `persistent-subscriptions` or a `large-buffers-*` feature.
-//! `cargo deny` allows that git source.
+//! The feature `controller` of this crate adds `max-sessions-256`. `cargo deny` allows the
+//! fork as the only git source.
+//!
+//! **Why a fork.** rs-matter keeps all sessions of a node in one table: 16 by default and 64
+//! with its largest feature. A controller needs a session with every device for its
+//! subscription, and for a moment two when both sides open one, as after a power cut; the
+//! node's other fabrics share the table, and when it is full, live sessions are evicted and
+//! their subscriptions lost (reported upstream with 50 devices:
+//! <https://github.com/project-chip/rs-matter/issues/721>). The fork's one commit adds the
+//! Cargo features `max-sessions-128` and `max-sessions-256` and changes nothing for a build
+//! that does not select them. A build with `controller` has 256 sessions, one without keeps 16;
+//! the module `matter` asserts both at compile time. The pin goes back to upstream with the
+//! first upgrade to a revision that has the two features.
 //!
 //! To upgrade:
 //!
 //! 1. Read upstream's `CHANGELOG.md` from the pinned revision to the new one and note every
 //!    line marked breaking; the APIs this crate uses are listed under "What this crate uses"
 //!    below. Read the description of every pull request that moves code as well.
+//!    As long as upstream has no `max-sessions-256`, move the fork's commit onto the new
+//!    revision, on a new branch of the fork; as soon as it has, change the URL of both crates
+//!    and of `allow-git` in `deny.toml` back to upstream and delete "Why a fork".
 //! 2. Change the `rev` of both crates in the workspace manifest and run `cargo update -p
 //!    rs-matter -p rs-matter-macros`: the lockfile entries of the micro crates follow (or
 //!    delete every `rs-matter*` lockfile entry and let cargo resolve).
@@ -192,6 +209,15 @@
 //! the code generator still on `nom-supreme`, which brings `brownstone` and `indent_write`.
 //! No new exception was needed; `mutex-traits` (MIT or Apache-2.0) is the one new crate, and
 //! `x509-cert`, `spki`, `flagset` and `base64ct` left the dependency graph.
+//!
+//! **`a678509` (2026-12-22) to the fork's `f2b6144` (2026-12-25).** No upstream change, only the
+//! two features (see "Why a fork"). With 256 sessions the `Matter` object takes 142 656 bytes
+//! instead of 27 456, so a build with `controller` creates it in place on the heap: two of
+//! them, with the copies a debug build makes of a value, overflowed the 2 MiB stack of a test
+//! thread. `pinned-init`, which rs-matter's initializers come from, is named in the manifest
+//! for that. What rs-matter derives from the table size: the CASE sessions a fabric is
+//! guaranteed (`CapabilityMinima` in Basic Information, 51 instead of 3) and the handshakes that
+//! initiators can share at once.
 //!
 //! # Node bring-up
 //!
@@ -446,6 +472,13 @@
 //! and their sessions. The controller's state lives on the engine thread like rs-matter's
 //! own; a subscription costs heap only while it exists.
 //!
+//! The session table takes 464 bytes a session, whether it is used or not, but a page of it
+//! becomes resident only when a session is first put there. The idle example node with
+//! `--controller`, built with 16, 64 and 256 sessions (median of five runs each, five seconds
+//! after its start): resident set 5 944, 5 868 and 5 956 kB, so no difference beyond the
+//! scatter between runs; heap peak, with the whole table counted, 106 125, 129 165 and 221 325
+//! bytes. A full table of 256 adds at most 111 KiB to the resident set over a full one of 16.
+//!
 //! # Limits of this implementation
 //!
 //! - An enhanced commissioning window cannot be opened locally; rs-matter offers no API for a
@@ -458,7 +491,8 @@
 //!   not be described, the engine serves it.
 //! - Writes of single list elements (chunked list writes) are refused with `InvalidAction`;
 //!   whole-list writes reach the product.
-//! - 5 fabrics and 15 subscriptions are compile-time limits of rs-matter's defaults. The
+//! - 5 fabrics and 15 subscriptions are compile-time limits of rs-matter's defaults, and so are
+//!   16 sessions, or 256 with the feature `controller`. The
 //!   endpoint capacity is a run-time number ([`RsMatterEngine::with_endpoint_capacity`],
 //!   [`DEFAULT_ENDPOINT_CAPACITY`] when it is not set): it bounds what the product may add and
 //!   reserves no memory, an endpoint costs memory only once it exists. An add beyond it fails
@@ -576,6 +610,7 @@ mod engine;
 mod error;
 mod events;
 mod handler;
+mod matter;
 mod network;
 mod node;
 mod pairing;

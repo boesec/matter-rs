@@ -11,8 +11,9 @@ publish = false
 [features]
 # The controller side of the engine: one more fabric on the node, which the product
 # commissions devices into and reaches them on. Off by default, so that a bridge-only build
-# links nothing of it; the controller role of the service binary turns it on.
-controller = ["matter-rs-engine/controller", "dep:domain"]
+# links nothing of it; the controller role of the service binary turns it on. It also raises the
+# node's session table from 16 to 256: a controller keeps sessions with every device.
+controller = ["matter-rs-engine/controller", "dep:domain", "dep:pinned-init", "rs-matter/max-sessions-256"]
 
 [dependencies]
 matter-rs-engine = { workspace = true, features = ["std"] }
@@ -29,6 +30,10 @@ thiserror = { workspace = true, features = ["std"] }
 # Reads the TTL of DNS-SD records the controller sees, to tell a goodbye from an announcement.
 # The same crate and version rs-matter's mDNS responder is built on, so nothing new is linked.
 domain = { version = "0.12", default-features = false, features = ["heapless"], optional = true }
+# Builds rs-matter's `Matter` object in place on the heap (`Box::init`): with the controller's
+# session table it is too large for a thread's stack. The same crate and version rs-matter's own
+# initializers come from; named here only for its feature `std`, which adds `Box`.
+pinned-init = { version = "0.0.10", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]
 # The facade's `block_on` and fake engine for the tests and the example.

@@ -58,7 +58,6 @@ mod tests {
         ClusterDescription, ClusterId, DeviceType, DeviceTypeId, EndpointDescription, EndpointId,
         EventId, MemoryStorage, Storage, Value,
     };
-    use rs_matter::Matter;
     use rs_matter::crypto::{Crypto, test_only_crypto};
     use rs_matter::dm::EVENT_DATA_TAG;
     use rs_matter::dm::devices::test::{TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
@@ -77,6 +76,7 @@ mod tests {
 
     use crate::channel::Shared;
     use crate::handler::{DynamicHandler, TableMetadata};
+    use crate::matter::new_matter;
     use crate::node::{block_on, emit};
     use crate::store::{FacadeKvStore, KeyIndex};
     use crate::table::Table;
@@ -247,7 +247,7 @@ mod tests {
                 .unwrap();
         }
 
-        let matter = Matter::new(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, 5540);
+        let matter = new_matter(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, 5540);
         let kv = matter.kv(FacadeKvStore::new(storage, index));
         matter.startup(&kv).unwrap();
         let crypto = test_only_crypto();

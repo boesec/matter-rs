@@ -1,0 +1,134 @@
+//! The node's `Matter` object: how many sessions its table holds, and where it is built.
+//!
+//! rs-matter keeps every session of a node in one table of a fixed size inside the `Matter`
+//! object. A bridge has rs-matter's default of 16. A controller holds a session with every
+//! device it subscribes to, and for a moment two when both sides open one, so the feature
+//! `controller` selects the largest table the pinned rs-matter has, 256.
+
+use rs_matter::Matter;
+use rs_matter::dm::clusters::basic_info::BasicInfoConfig;
+use rs_matter::dm::clusters::dev_att::DeviceAttestation;
+use rs_matter::pairing::DevCommData;
+use rs_matter::transport::session::MAX_SESSIONS;
+
+/// How many sessions a node of this build holds at once.
+const SESSION_CAPACITY: usize = if cfg!(feature = "controller") {
+    256
+} else {
+    16
+};
+
+// Checked by every build, not only by the tests: the size comes from a Cargo feature of
+// rs-matter, so a feature that got lost, or one enabled for a bridge by something else in the
+// dependency graph, would change it silently.
+const _: () = assert!(
+    MAX_SESSIONS == SESSION_CAPACITY,
+    "rs-matter's session table has not the size this build needs"
+);
+
+/// The node's `Matter` object as its owner holds it: on the heap, because the controller's
+/// session table makes it about five times as large as a bridge's.
+#[cfg(feature = "controller")]
+pub(crate) type OwnedMatter<'a> = Box<Matter<'a>>;
+/// The node's `Matter` object as its owner holds it.
+#[cfg(not(feature = "controller"))]
+pub(crate) type OwnedMatter<'a> = Matter<'a>;
+
+/// Creates the node's `Matter` object, in place on the heap: it never exists on the stack.
+#[cfg(feature = "controller")]
+pub(crate) fn new_matter<'a>(
+    info: &'a BasicInfoConfig<'a>,
+    commissioning: DevCommData<'a>,
+    attestation: &'a dyn DeviceAttestation,
+    port: u16,
+) -> OwnedMatter<'a> {
+    use rs_matter::utils::init::InPlaceInit;
+
+    let Ok(matter) = Box::init(Matter::init(info, commissioning, attestation, port));
+    matter
+}
+
+/// Creates the node's `Matter` object.
+#[cfg(not(feature = "controller"))]
+#[inline(always)]
+pub(crate) fn new_matter<'a>(
+    info: &'a BasicInfoConfig<'a>,
+    commissioning: DevCommData<'a>,
+    attestation: &'a dyn DeviceAttestation,
+    port: u16,
+) -> OwnedMatter<'a> {
+    Matter::new(info, commissioning, attestation, port)
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(feature = "controller")]
+    use std::thread;
+
+    use rs_matter::Matter;
+    use rs_matter::crypto::test_only_crypto;
+    use rs_matter::dm::clusters::basic_info::CapabilityMinima;
+    use rs_matter::dm::devices::test::{TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
+    use rs_matter::error::ErrorCode;
+    use rs_matter::transport::session::ReservedSession;
+
+    use super::{OwnedMatter, new_matter};
+
+    /// The sessions a node must hold at once: 256 with the controller, 16 without. Written out
+    /// here and not taken from the constant under test.
+    #[cfg(feature = "controller")]
+    const EXPECTED: usize = 256;
+    #[cfg(not(feature = "controller"))]
+    const EXPECTED: usize = 16;
+
+    fn node() -> OwnedMatter<'static> {
+        new_matter(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, 5540)
+    }
+
+    /// Opens sessions, none of which may give way to another, until the table refuses one, and
+    /// returns how many it took.
+    fn fill(matter: &Matter<'_>) -> usize {
+        let mut held = Vec::new();
+        loop {
+            match ReservedSession::reserve_now(matter.transport(), test_only_crypto()) {
+                Ok(session) => held.push(session),
+                Err(error) => {
+                    assert_eq!(error.code(), ErrorCode::NoSpaceSessions);
+                    let counted = matter.with_state(|state| state.sessions.iter().count());
+                    assert_eq!(counted, held.len());
+                    return counted;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_node_holds_as_many_sessions_as_its_build_is_meant_to() {
+        assert_eq!(fill(&node()), EXPECTED);
+    }
+
+    /// Every fabric is told its share of the session table, over rs-matter's five fabrics.
+    #[test]
+    fn the_share_of_a_fabric_follows_the_capacity() {
+        assert_eq!(
+            usize::from(CapabilityMinima::new().case_sessions_per_fabric),
+            EXPECTED / 5
+        );
+    }
+
+    /// The object is built and its table filled on a stack that is smaller than the object
+    /// itself, in every build of the controller, debug builds included.
+    #[cfg(feature = "controller")]
+    #[test]
+    fn the_session_table_is_never_on_the_stack() {
+        const STACK: usize = 128 * 1024;
+        const { assert!(size_of::<Matter<'static>>() > STACK) };
+        let filled = thread::Builder::new()
+            .stack_size(STACK)
+            .spawn(|| fill(&node()))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(filled, EXPECTED);
+    }
+}
