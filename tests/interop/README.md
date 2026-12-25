@@ -202,12 +202,13 @@ lost; that logic is tested against the fake engine in `crates/controller`. These
 check what it relies on with a real device. **The harness plays the resubscriber**: the probe
 speaks the engine facade only (`subscribe <node> <endpoint> <cluster> <attribute> <max
 interval>`, one attempt, and `unsubscribe <id>`), and the scenario sends the second
-`subscribe` itself. The subscriptions ask for a maximum interval of 5 s; the liveness window
+`subscribe` itself. The subscriptions ask for a maximum interval of 5 s (the restart scenario 30 s, so that a slow
+container restart cannot end the subscription by liveness); the liveness window
 is computed from the interval the device agreed to plus the engine's allowance of 10 s.
 
 | Test | What it proves |
 |---|---|
-| `test_restarted_device_reports_again` | the device's container is stopped and started on the same state volume (`Device.restart`). The harness reads until the device answers again, then toggles the light. Either the subscription goes on (matter.js and the all-clusters app resume their subscriptions themselves) and reports the toggle without any loss; or it is reported lost exactly once (also when the engine gave up its sessions to the device because a request on the session from before the restart timed out), a new `subscribe` primes and is established, and a toggle is reported on it |
+| `test_restarted_device_reports_again` | the device's container is stopped and started on the same state volume (`Device.restart`). The harness reads until the device answers again, then toggles the light twice. The subscription must go on without any loss: matter.js and the all-clusters app resume their subscriptions themselves over a new session, and a request that times out on the session from before the restart drops that session only |
 | `test_frozen_device_is_lost_once_unreachable_and_subscribed_again` | the device's process is stopped with `SIGSTOP` (`harness.docker.signal_container`) for longer than the liveness window: the subscription is reported lost once, by `LivenessTimeout`; a `subscribe` while the device is frozen ends as `unreachable`; after `SIGCONT` the harness reads until the device answers (the first attempt may still end as `unreachable`), then a new `subscribe` primes, is established and reports a toggle, and the first subscription was lost exactly once |
 | `test_restarted_device_is_announced` | a restarted device is announced (`NodeAnnounced`). The engine takes announcements of one node less than three seconds apart for one, so the restart comes after a scenario that ends without one |
 

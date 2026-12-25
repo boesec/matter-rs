@@ -5,8 +5,11 @@
 //! rs-matter establishes that session when there is none, which resolves the node over DNS-SD
 //! first. A session the controller still holds may be dead on the other side, because the node
 //! restarted: when the node does not acknowledge a request on a session that was there before,
-//! the session is dropped and the request is sent once more over a fresh one. Only a request
-//! that was never acknowledged is sent again, so a command is not carried out twice.
+//! that session is dropped and the request is sent once more, over another session the node
+//! opened meanwhile or a fresh one. Only a request that was never acknowledged is sent again,
+//! so a command is not carried out twice. Dropping a session loses only the subscriptions that
+//! report over it: a restarted device that resumed its subscriptions over a session of its own
+//! keeps them.
 //!
 //! What a device answers is passed on as it came: a value with its data version, or the status
 //! of the path. A status rs-matter has no name for cannot be decoded by its parser; such an
@@ -349,15 +352,23 @@ impl<'t, C: Crypto> Link<'t, C> {
         }
     }
 
-    /// Drops the session with `node` and what depends on it.
-    pub(crate) fn drop_session(self, node: NodeId) {
-        if let Ok(index) = self.controller.fabric_index() {
-            self.matter.with_state(|state| {
-                state.sessions.remove_case_for_peer(index, node.raw());
+    /// Drops the session `session` with `node` and the subscriptions that report over it.
+    /// Other sessions with the node stay, and so do the subscriptions on them: a device that
+    /// restarted may have resumed its subscriptions over a session of its own while a request
+    /// was still waiting for an answer on the one from before.
+    pub(crate) fn drop_session(self, node: NodeId, session: u32) {
+        let removed = self.matter.with_state(|state| {
+            let owned = state.sessions.iter().any(|candidate| {
+                candidate.id() == session
+                    && !candidate.is_reserved()
+                    && candidate.get_peer_node_id() == Some(node.raw())
             });
+            owned && state.sessions.remove(session).is_some()
+        });
+        if removed {
             self.matter.transport().notify_session_removed();
         }
-        self.controller.lose_subscriptions_of(node);
+        self.controller.lose_subscriptions_over(node, session);
     }
 
     /// Runs one interaction with `node`: `op` gets the exchange. A request the node never
@@ -367,11 +378,23 @@ impl<'t, C: Crypto> Link<'t, C> {
         node: NodeId,
         op: impl AsyncFn(Exchange<'t>) -> Result<T, RsError>,
     ) -> Result<T, Error> {
+        self.with_node_on_session(node, op)
+            .await
+            .map(|(value, _)| value)
+    }
+
+    /// [`Self::with_node`], with the session the interaction succeeded on.
+    async fn with_node_on_session<T>(
+        self,
+        node: NodeId,
+        op: impl AsyncFn(Exchange<'t>) -> Result<T, RsError>,
+    ) -> Result<(T, u32), Error> {
         let mut retried = false;
         loop {
             let (exchange, reused) = self.exchange(node).await?;
+            let session = exchange.id().session_id();
             let error = match op(exchange).await {
-                Ok(value) => return Ok(value),
+                Ok(value) => return Ok((value, session)),
                 Err(error) => error,
             };
             log::debug!(
@@ -382,10 +405,11 @@ impl<'t, C: Crypto> Link<'t, C> {
                 matches!(error.code(), ErrorCode::TxTimeout | ErrorCode::NoSession);
             if error.is_peer_unresponsive() || unacknowledged {
                 // Whatever is on the other side of this session, it does not answer on it.
-                self.drop_session(node);
+                // Only this session is given up; another one with the node may be fine.
+                self.drop_session(node, session);
             }
             if reused && unacknowledged && !retried {
-                log::debug!("node {node} did not answer on its session; trying a new one");
+                log::debug!("node {node} did not answer on its session; trying another one");
                 retried = true;
                 continue;
             }
@@ -454,7 +478,7 @@ impl<'t, C: Crypto> Link<'t, C> {
             .into_iter()
             .collect();
         let controller = self.controller;
-        let attempt = self.with_node(node, async |exchange| {
+        let attempt = self.with_node_on_session(node, async |exchange| {
             let (gathered, peer_id, max_interval) =
                 subscribe_on(exchange, request, &attributes, &events, &filters).await?;
             Ok((gathered, peer_id, max_interval))
@@ -465,7 +489,7 @@ impl<'t, C: Crypto> Link<'t, C> {
             // node. Whoever ended it has taken the subscription out already.
             Either::Second(()) => return,
         };
-        let (gathered, peer_id, max_interval) = match outcome {
+        let ((gathered, peer_id, max_interval), session) = match outcome {
             Ok(established) => established,
             Err(error) => {
                 controller.release_subscription(id);
@@ -473,7 +497,7 @@ impl<'t, C: Crypto> Link<'t, C> {
                 return;
             }
         };
-        if !controller.establish_subscription(id, peer_id, max_interval, gathered) {
+        if !controller.establish_subscription(id, peer_id, session, max_interval, gathered) {
             // Taken out while the device answered; nothing to report to anyone.
             return;
         }
