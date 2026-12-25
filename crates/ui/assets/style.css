@@ -70,7 +70,7 @@ nav {
 }
 
 nav a {
-  padding: 0.3rem 0.7rem;
+  padding: 0.3rem 0.5rem;
   border-radius: 6px;
   color: var(--text);
   text-decoration: none;
@@ -94,6 +94,10 @@ form.token {
   display: flex;
   align-items: center;
   gap: 0.4rem;
+}
+
+form.token input {
+  width: 8rem;
 }
 
 form.token label {
@@ -145,6 +149,21 @@ dd {
   margin: 0;
 }
 
+@media (max-width: 40rem) {
+  dl {
+    grid-template-columns: fit-content(40%) minmax(0, 1fr);
+  }
+
+  dd {
+    overflow-wrap: anywhere;
+  }
+}
+
+/* A table that is wider than a narrow window scrolls on its own, not the page. */
+.scroll {
+  overflow-x: auto;
+}
+
 table {
   width: 100%;
   border-collapse: collapse;
@@ -175,7 +194,7 @@ tr.part td:nth-child(2) {
 .badge {
   display: inline-block;
   padding: 0 0.55rem;
-  border-radius: 999px;
+  border-radius: 0.8rem;
   background: var(--neutral-bg);
   font-size: 0.9rem;
 }
@@ -338,6 +357,56 @@ svg.qr {
   font: 1.1rem ui-monospace, "Cascadia Mono", Consolas, monospace;
   letter-spacing: 0.05em;
   user-select: all;
+}
+
+/* The controller page. */
+
+.value {
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 0.9rem;
+  overflow-wrap: anywhere;
+}
+
+td.whole {
+  white-space: nowrap;
+}
+
+td.label {
+  min-width: 8rem;
+}
+
+details.cluster td:first-child {
+  width: 8rem;
+}
+
+form.fields {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.3rem;
+}
+
+form.fields input {
+  width: 100%;
+  max-width: 24rem;
+  margin-bottom: 0.4rem;
+}
+
+form.actions {
+  align-items: center;
+}
+
+ol.steps {
+  margin: 0.5rem 0;
+  padding-left: 1.6rem;
+}
+
+ol.steps li.current {
+  font-weight: 600;
+}
+
+details.cluster {
+  background: var(--bg);
 }
 
 /* The forms for adapters, devices and mappings. */

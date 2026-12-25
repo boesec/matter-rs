@@ -3,8 +3,9 @@
 In controller mode the service is the bridge and, on the same Matter node and the same UDP port,
 a Matter controller: it holds a fabric of its own, commissions Matter devices into it, keeps
 their structure and their last values, and follows them through one subscription per device.
-It is operated with `matter-rs nodes` on the machine of the service and with the
-[management API](mgmt-api.md#the-controller).
+It is operated with `matter-rs nodes` on the machine of the service, with the
+[management API](mgmt-api.md#the-controller) and, in a build with the web UI, on its
+[controller page](ui.md#the-controller-page).
 
 What it does not do yet: it sends no commands and writes no attributes to its devices, it does
 not offer them to the ecosystems the bridge is paired with, and it does not publish them over

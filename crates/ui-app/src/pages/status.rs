@@ -53,12 +53,14 @@ fn status_view(status: Status) -> impl IntoView {
             })
             .collect_view();
         view! {
-            <table>
-                <thead>
-                    <tr><th>"Adapter"</th><th>"Kind"</th><th>"Health"</th></tr>
-                </thead>
-                <tbody>{rows}</tbody>
-            </table>
+            <div class="scroll">
+                <table>
+                    <thead>
+                        <tr><th>"Adapter"</th><th>"Kind"</th><th>"Health"</th></tr>
+                    </thead>
+                    <tbody>{rows}</tbody>
+                </table>
+            </div>
         }
         .into_any()
     };

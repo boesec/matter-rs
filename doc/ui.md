@@ -1,8 +1,8 @@
 # Web UI
 
 A web UI for a running matter-rs service: the state of the node and its adapters, the bridged
-devices, the pairing QR code, and an editor for the configuration file. It is a page the
-service itself serves, and it is optional twice: a build needs the Cargo feature `ui` (off by
+devices, the pairing QR code, an editor for the configuration file and, in controller mode,
+the controller with its nodes. It is a page the service itself serves, and it is optional twice: a build needs the Cargo feature `ui` (off by
 default), and the configuration has to enable the management API. It is never required:
 everything it does can be done with the configuration file and the command line, and it reads
 and writes the same file.
@@ -46,8 +46,8 @@ The UI follows the rules of the management API (see
 |---|---|---|
 | Where the service may listen | loopback addresses only | any address |
 | Loading the page | browsers on the same machine, addressed as `localhost` or by a loopback address | anyone who reaches the address; the page holds no secret |
-| Status, devices, pairing data, reading and validating the configuration and the devices file, the forms | open in that browser | after entering the token |
-| Pairing QR code and manual code, saving the configuration or the devices file, reloading the service | closed (`403 token_required`); the UI says so | after entering the token |
+| Status, devices, pairing data, the state of the controller and the list of its nodes, reading and validating the configuration and the devices file, the forms | open in that browser | after entering the token |
+| Pairing QR code and manual code, saving the configuration or the devices file, reloading the service; on the controller page looking at a node, finding, commissioning, labelling and removing devices | closed (`403 token_required`); the UI says so | after entering the token |
 
 - Enter the token in the field at the top right. It is kept in the browser's session storage:
   for this tab, until the tab is closed. It is not stored anywhere else, not in a cookie and
@@ -55,7 +55,8 @@ The UI follows the rules of the management API (see
 - The token is sent to the service the page came from as an `Authorization: Bearer` header and
   to nobody else. There is no cookie, so another web page cannot make the browser act on the
   service in your name.
-- The UI never writes the token or a pairing code to the browser's console.
+- The UI never writes the token or a pairing code to the browser's console, its storage (but
+  for the token as said above) or the address of the page.
 - The API has no TLS. Outside the loopback interface the token and the pairing codes travel in
   clear text unless a reverse proxy in front of the service adds TLS; use one on any network
   you do not trust. The UI addresses the API relative to its own address, so it also works
@@ -67,6 +68,7 @@ The UI follows the rules of the management API (see
 |---|---|
 | Status | The node (running, commissioned, commissioning window, fabrics), every adapter with its health, and the last reload of the configuration with what it changed. Refreshed every five seconds. |
 | Devices | The bridged devices of the running configuration: id, name, kind, adapter, and whether each is reachable, one entry per configured device. A split device (`layout = "split"` and several parts) is marked as split and lists below it the devices its parts are, with their names. Refreshed every five seconds. |
+| Controller | Only in controller mode: the state of the controller, its nodes, and [what can be done with them](#the-controller-page). |
 | Pairing | Discriminator, vendor and product id, commissioning state. "Show the pairing code" fetches the codes with the token and draws the QR code in the browser from the payload; they are gone when the page is left or "Hide" is pressed. The service logs every time they are read. |
 | Adapters | A form per adapter instance (`[adapters.<id>]`): add, change and remove adapters. |
 | Device setup | A form per bridged device (`[devices.<id>]`) with its mapping: add, change and remove devices, their parts and the keys of their mappings. |
@@ -135,6 +137,42 @@ Validate, Save, Reload and "Load the current version" with the same rules.
 - **Checked by the service.** The forms check only what was typed against the type of the
   field (a number is a number). Everything else is the loader's: Validate and Save show its
   diagnostics with line and column in the file.
+
+### The controller page
+
+A service in [controller mode](controller.md) has one page more, "Controller". It does what
+`matter-rs nodes` does, through the same operations. The page is in the navigation only when
+the service says that it runs in controller mode; its address (`#/controller`) opened on a
+service that is a bridge says so. A page that is open while the service restarts shows what the
+service said last until it answers again. The UI asks for the mode when it is loaded, when a token is
+entered and whenever a page is opened.
+
+- **State:** whether the controller runs and, if not, why; how many nodes it holds and may
+  hold, by state; its fabric, its trust roots and the attestation findings it accepts; and what
+  went wrong with the ledger or with its stored state. Refreshed every five seconds.
+- **Nodes:** id, label, state, and whether what is known of a node is current or the last
+  known. "Show" opens a node with its endpoints, device types, clusters and the last value of
+  every attribute. Clusters, attributes and device types are shown by their ids as Matter
+  writes them (`0x0006`), and a value as the API gives it (see
+  [the API](mgmt-api.md#the-controller)): text in quotes, octets and structures as JSON. An
+  attribute the device has not reported is "not reported", which is not the same as `null`.
+- **Label:** sets or clears the controller's own name of the node.
+- **Remove** asks first. Then it says what became of the controller's fabric on the device:
+  dropped, or possibly still there because the device could not be told, in which case it has
+  to be reset to factory settings. "Removed nodes" lists the removals since the start of the
+  service.
+- **Commission a device:** the pairing code goes into a masked field that is emptied when the
+  code is sent; the page keeps no copy. While the commissioning runs the page asks for its
+  progress every second and shows the steps, what the attestation check found and, at the end,
+  the new node or the reason why there is none. It can be cancelled. It goes on when the page is
+  closed, and a page that is opened or loaded again finds it, also one that was started on the
+  command line.
+- **Find devices** lists the devices in pairing mode that announce themselves on the network,
+  with the discriminator, vendor and product they announce.
+
+What a later service adds (a state, a step, a finding, an error code) is shown by its name, and
+what a service does not say is shown as unknown. Offering nodes to other ecosystems is not on the
+page.
 
 ## What the browser is allowed to do
 

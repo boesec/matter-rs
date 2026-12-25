@@ -193,6 +193,50 @@ fn the_generated_files_are_a_module_and_its_glue() {
     }
 }
 
+#[test]
+fn the_pairing_code_of_a_device_is_masked_and_kept_nowhere() {
+    let sources = application_sources();
+    let page = &sources
+        .iter()
+        .find(|(path, _)| path.ends_with("pages/controller.rs"))
+        .expect("the controller page")
+        .1;
+    let field = page
+        .split("<input")
+        .find(|tag| tag.contains("id=\"device-code\""))
+        .expect("the field of the code");
+    let field = &field[..field.find("/>").expect("the tag ends")];
+    assert!(field.contains("type=\"password\""), "{field}");
+    assert!(field.contains("autocomplete=\"off\""), "{field}");
+    // Read once, when it is sent, and emptied with the next statement: no signal follows it.
+    assert!(
+        !field.contains("on:") && !field.contains("prop:"),
+        "{field}"
+    );
+    assert_eq!(page.matches("code.value()").count(), 1);
+    let read = page.find("code.value()").expect("the field is read");
+    let rest = page[read..].split(';').nth(1).expect("a next statement");
+    assert_eq!(rest.trim(), "code.set_value(\"\")");
+    // The code is made into a request there and nowhere else, and the address and the
+    // storage are not written by any page.
+    for (path, text) in &sources {
+        let is_page = path.ends_with("pages/controller.rs");
+        assert_eq!(text.contains("DeviceCode"), is_page, "{}", path.display());
+        for forbidden in [
+            "set_hash",
+            "set_href",
+            "push_state",
+            "replace_state",
+            "history(",
+        ] {
+            assert!(!text.contains(forbidden), "{}: {forbidden}", path.display());
+        }
+        if !path.ends_with("session.rs") {
+            assert!(!text.contains("storage"), "{}", path.display());
+        }
+    }
+}
+
 /// The code of every Rust source file of the browser application, without its comments.
 fn application_sources() -> Vec<(PathBuf, String)> {
     fn walk(directory: &Path, found: &mut Vec<(PathBuf, String)>) {
