@@ -41,6 +41,24 @@ before="$(sha256sum "$cfg")"
 dpkg -i /pkg/matter-rs.deb >/dev/null
 [ "$before" = "$(sha256sum "$cfg")" ] || fail "configuration changed by the second install"
 
+step "upgrade and reinstall keep a configuration directory that was opened for saving"
+chmod 0770 /etc/matter-rs
+dpkg -i /pkg/matter-rs.deb >/dev/null
+[ "$(stat -c '%a %U %G' /etc/matter-rs)" = "770 root matter-rs" ] ||
+    fail "upgrade changed the config dir: $(stat -c '%a %U %G' /etc/matter-rs)"
+
+step "a missing configuration is written again, a symbolic link in its place is left alone"
+mv "$cfg" /root/config.toml.kept
+dpkg -i /pkg/matter-rs.deb >/dev/null
+[ "$(stat -c '%a %U %G' "$cfg")" = "640 root matter-rs" ] || fail "new config mode/owner"
+matter-rs validate "$cfg" || fail "new configuration does not validate"
+ln -sfn /root/does-not-exist "$cfg"
+dpkg -i /pkg/matter-rs.deb >/dev/null
+[ -L "$cfg" ] && [ ! -e /root/does-not-exist ] || fail "the link in place of the config was used"
+rm "$cfg"
+mv /root/config.toml.kept "$cfg"
+[ -z "$(find /etc -maxdepth 1 -name 'matter-rs.new.*')" ] || fail "staging directory left behind"
+
 step "remove keeps state and configuration"
 mkdir -p /var/lib/matter-rs
 echo state >/var/lib/matter-rs/marker
@@ -50,9 +68,27 @@ apt-get remove -y -qq matter-rs >/dev/null
 [ -f /var/lib/matter-rs/marker ] || fail "state gone after remove"
 [ ! -e /etc/systemd/system/multi-user.target.wants/matter-rs.service ] || fail "unit still enabled after remove"
 
-step "reinstall keeps the configuration"
+step "reinstall keeps the configuration and the opened directory"
 apt-get install -y -qq /pkg/matter-rs.deb
 [ "$before" = "$(sha256sum "$cfg")" ] || fail "configuration changed by the reinstall"
+[ "$(stat -c '%a %U %G' /etc/matter-rs)" = "770 root matter-rs" ] ||
+    fail "reinstall changed the config dir: $(stat -c '%a %U %G' /etc/matter-rs)"
+
+# What a purge and a reinstall can meet: the configuration as the service saved it (its own user
+# and group), a file and a subdirectory of its group, a file of an account that stays, and links
+# that lead out of the directory.
+chown matter-rs:matter-rs "$cfg"
+install -m 0640 -g matter-rs /dev/null /etc/matter-rs/secret
+install -d -m 0750 -g matter-rs /etc/matter-rs/sub
+install -m 0640 -o matter-rs /dev/null /etc/matter-rs/sub/nested
+install -m 0600 -o nobody -g nogroup /dev/null /etc/matter-rs/foreign
+install -d /srv/outside
+install -m 0600 -o matter-rs -g matter-rs /dev/null /srv/outside/file
+ln -s /srv/outside/file /etc/matter-rs/link-to-file
+ln -s /srv/outside /etc/matter-rs/link-to-dir
+chown -h matter-rs:matter-rs /etc/matter-rs/link-to-file /etc/matter-rs/link-to-dir
+old_uid="$(id -u matter-rs)"
+old_gid="$(id -g matter-rs)"
 
 step "purge keeps state and configuration, removes the user"
 apt-get purge -y -qq matter-rs >/dev/null
@@ -60,6 +96,31 @@ apt-get purge -y -qq matter-rs >/dev/null
 [ -f /var/lib/matter-rs/marker ] || fail "state gone after purge"
 if getent passwd matter-rs >/dev/null; then fail "user still exists after purge"; fi
 if getent group matter-rs >/dev/null; then fail "group still exists after purge"; fi
+
+step "reinstall after the purge with other user and group numbers"
+# The numbers are made to differ by creating the group and the user beforehand with other ones
+# (the package keeps what exists); the old numbers then belong to nobody.
+new_uid=$((old_uid - 100))
+new_gid=$((old_gid - 100))
+if getent passwd "$old_uid" "$new_uid" >/dev/null || getent group "$old_gid" "$new_gid" >/dev/null; then
+    fail "the numbers for this test are taken"
+fi
+groupadd --system --gid "$new_gid" matter-rs
+useradd --system --uid "$new_uid" --gid matter-rs --home-dir /var/lib/matter-rs --no-create-home \
+    --shell /usr/sbin/nologin matter-rs
+apt-get install -y -qq /pkg/matter-rs.deb
+owner() { stat -c '%u %g' "$1"; }
+[ "$(stat -c '%a %U %G' /etc/matter-rs)" = "770 root matter-rs" ] ||
+    fail "config dir: $(stat -c '%a %u %g' /etc/matter-rs)"
+[ "$(stat -c '%a %U %G' "$cfg")" = "640 matter-rs matter-rs" ] || fail "config: $(owner "$cfg")"
+[ "$(stat -c '%U %G' /etc/matter-rs/secret)" = "root matter-rs" ] || fail "file of the old group"
+[ "$(stat -c '%U %G' /etc/matter-rs/sub)" = "root matter-rs" ] || fail "subdirectory"
+[ "$(stat -c '%U' /etc/matter-rs/sub/nested)" = "matter-rs" ] || fail "file of the old user"
+[ "$(stat -c '%U %G' /etc/matter-rs/foreign)" = "nobody nogroup" ] || fail "foreign file changed"
+[ "$(owner /etc/matter-rs/link-to-file)" = "$new_uid $new_gid" ] || fail "link itself not changed"
+[ "$(owner /srv/outside/file)" = "$old_uid $old_gid" ] || fail "a link was followed out of the directory"
+runuser -u matter-rs -- matter-rs validate "$cfg" || fail "the service user cannot read the configuration"
+[ "$before" = "$(sha256sum "$cfg")" ] || fail "configuration changed by the reinstall"
 
 echo "OK: install test passed"
 INNER
