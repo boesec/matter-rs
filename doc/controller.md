@@ -9,8 +9,13 @@ It is operated with `matter-rs nodes` on the machine of the service, with the
 
 What it does not do yet: it sends no commands and writes no attributes to its devices, it does
 not offer them to the ecosystems the bridge is paired with, and it does not publish them over
-MQTT. It also cannot join a device that another controller already commissioned. Devices are
-found on the IP network only (no Bluetooth), and devices that sleep (ICD) are not supported.
+MQTT. Devices are found on the IP network only (no Bluetooth), and devices that sleep (ICD) are
+not supported.
+
+A device can have several controllers at once. The controller joins a device that another
+ecosystem already has, lets another ecosystem join a device of its own, and shows and removes
+the other administrators of a device: see
+[Sharing a device with another ecosystem](#sharing-a-device-with-another-ecosystem).
 
 The controller is experimental: its interfaces may change.
 
@@ -85,6 +90,10 @@ The commands talk to the running service. Run them as the user of the service or
 | `matter-rs nodes show <node>` | One node: endpoints, device types, clusters and the last value of every attribute |
 | `matter-rs nodes label <node> [text]` | Sets the controller's own name of the node, or clears it without a text |
 | `matter-rs nodes remove <node>` | Removes the node; `--wait` says how many seconds to wait for the device (default 30, up to 300, `0` only starts the removal) |
+| `matter-rs nodes window open <node>` | Opens a commissioning window on the device and prints its pairing codes, once; `--minutes` says how long it stays open (default 15, 3 to 15) |
+| `matter-rs nodes window close <node>` | Closes the commissioning window that is open on the device |
+| `matter-rs nodes admins list <node>` | The administrators the device has now, this controller among them |
+| `matter-rs nodes admins remove <node> <index>` | Removes another administrator from the device after a confirmation; `--yes` skips the question |
 
 Every command takes `--config` or `--state-dir` to find the service, and `--json` to print its
 answer as one JSON object; a failure is then `{"error": {"code": ..., "message": ...}}`. The
@@ -140,6 +149,92 @@ told. In the second case the device still holds the controller's fabric until it
 factory settings; the controller has forgotten the node all the same. A service that is stopped
 during a removal ends the removal first and keeps no entry of the node.
 
+## Sharing a device with another ecosystem
+
+A Matter device keeps a list of its administrators: every controller that commissioned it has a
+fabric of its own on the device, and all of them control it side by side. The device, not any
+controller, is where that list lives, so the controller reads it from the device every time.
+
+### Joining a device another ecosystem already has
+
+Open the device for a further controller in the ecosystem that has it (Google Home, Apple Home,
+Alexa and Home Assistant call it sharing the device, pairing mode or "add to another app"). The
+ecosystem shows a pairing code for the window it opened. Commission the device with that code
+like any other device:
+
+```sh
+matter-rs nodes commission --label "Hall light"      # asks for the code the ecosystem showed
+```
+
+Nothing is different from a first commissioning: the device's attestation is checked against
+the same policy, the node counts towards `controller.max_nodes`, and the ecosystem keeps the
+device. Removing the node here later takes only this controller off the device.
+
+### Letting another ecosystem join a device of the controller
+
+```sh
+matter-rs nodes window open 2                # prints the manual code and the QR text
+matter-rs nodes window open 2 --minutes 5
+matter-rs nodes window close 2
+```
+
+`window open` opens a commissioning window on the device and prints two forms of one pairing
+code: the 11 digits to type and the text of a QR code. Enter one of them in the other
+ecosystem.
+
+- **The code is made for this one window.** The controller draws a new passcode every time and
+  hands the device only what it needs to check that passcode. The setup code printed on the
+  device is not used and need not be known; a window opened with it is not offered.
+- **The code is shown once**, to whoever ran the command or sent the request, and nowhere else:
+  it is not stored, not logged at any level, not published over MQTT, and no later command
+  prints it again. If it is lost, close the window and open a new one.
+- **The window closes by itself** after 15 minutes, or after `--minutes` (3 to 15; anything
+  else is refused), and as soon as a controller has commissioned the device through it.
+  `window close` closes it early.
+- **One window at a time.** While a window is open on the device, whoever opened it, another
+  `window open` is refused (`window_already_open`) and changes nothing; `window close` closes
+  also a window of another administrator. `window close` without a window is `no_window_open`.
+- A device that does not answer is `node_unreachable`; one that answers and refuses is
+  `device_refused`, with the status it gave. A node the controller does not have is
+  `unknown_node`.
+
+### The administrators of a device
+
+```sh
+matter-rs nodes admins list 2
+matter-rs nodes admins remove 2 3            # asks before it removes
+```
+
+```text
+INDEX  VENDOR  FABRIC            NODE ID           OURS  LABEL
+1      65521   5A1C0F3E9B2D4471  0000000000000001  yes   matter-rs
+3      24582   00000000000011AA  89ABCDEF01234567  -     Google Home
+```
+
+`INDEX` is the device's own number for the entry (its fabric index), `VENDOR` the vendor id of
+the administrator, `FABRIC` its fabric id, `NODE ID` the id the device has there and `LABEL`
+what the administrator called its fabric, which many leave empty. The entry marked `OURS` is
+this controller. What a device does not say is shown as `-`, never guessed.
+
+`admins remove` takes another administrator off the device: that ecosystem loses the device,
+and only commissioning it there again brings it back. So the removal is confirmed.
+
+- The command reads the list, shows the entry and asks; only `y` or `yes` removes. `--yes`
+  skips the question, for scripts; without a terminal and without `--yes` nothing is removed.
+- The request carries the vendor id and the fabric id of the entry next to its index. The
+  controller reads the list from the device again right before it removes, and removes only an
+  entry that still has all three (`admin_changed` otherwise). An index alone is no name: a
+  device hands a freed index out again. `--vendor-id` and `--fabric-id` pin the entry in a
+  script that already knows which administrator it means.
+- A request without the two is refused (`confirmation_missing`), and one for an index the
+  device does not have is `unknown_admin`. An entry whose vendor id or fabric id the device
+  does not say cannot be confirmed from the list.
+- **The controller's own entry is never removed this way** (`own_fabric`): `matter-rs nodes
+  remove` takes the controller off a device and forgets the node.
+
+Windows and administrators are operated on the command line and through the management API
+only; there is no MQTT topic for either.
+
 ## Device attestation
 
 Before a device is commissioned it proves its origin with a certificate chain up to the root
@@ -185,7 +280,10 @@ the controller goes on with what it has.
 ## What is logged
 
 The log names nodes, states, steps and counts. It never contains a pairing code, a passcode, a
-key or a value a device reported, at any level of `log.level`. (`log.engine_level` at `debug`
+key or a value a device reported, at any level of `log.level`. That holds for the pairing codes
+of a commissioning window the controller opened as well: the log says that a window was opened
+on a node and for how long, and that an administrator was removed with its fabric index and
+vendor id. (`log.engine_level` at `debug`
 or `trace` is a different matter: the Matter engine then logs key material, as the
 [configuration reference](config.md) warns.)
 
