@@ -5,7 +5,7 @@
 //! as a bearer header only (no cookie, so no other page can make the browser send it).
 
 use leptos::prelude::*;
-use matter_rs_ui_core::api::{Failure, Request, Token, parse};
+use matter_rs_ui_core::api::{Failure, Request, Token};
 use serde::de::DeserializeOwned;
 
 use crate::http::send;
@@ -54,12 +54,12 @@ impl Session {
     }
 
     /// Sends `request` with the token and reads the answer. An answer that says the token is
-    /// missing or wrong makes the page ask for it.
+    /// missing or wrong says so in words, and the pages stop asking until the token changes.
     pub(crate) async fn call<T: DeserializeOwned>(self, request: Request) -> Result<T, Failure> {
         let token = self.token.get_untracked();
         let request = request.with_token(token.as_ref());
         let result = match send(&request).await {
-            Ok(response) => parse(&response),
+            Ok(response) => request.answer(&response),
             Err(failure) => Err(failure),
         };
         if let Err(failure) = &result

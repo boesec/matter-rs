@@ -353,13 +353,6 @@ pub fn value(value: Option<&Value>) -> Option<String> {
 /// Why the service refused something on this page: what it said, and what to do about it.
 #[must_use]
 pub fn failure(failure: &Failure) -> String {
-    if failure.is_unauthorized() {
-        // The service words this for programs.
-        return String::from(
-            "The service answers this with its management token only. Enter the token at the \
-             top right.",
-        );
-    }
     let said = if failure.message.trim().is_empty() {
         format!("The service refused it with `{}`.", failure.code)
     } else {
@@ -400,7 +393,7 @@ mod tests {
         freshness, id, node_name, node_state, number, problems, removal, removal_question, step,
         trust_roots, value,
     };
-    use crate::api::{Failure, Response, Status, parse};
+    use crate::api::{Failure, Request, Response, Status, TOKEN_MISSING, parse};
     use crate::controller::{Commissioning, Controller, Removal};
     use crate::text::Tone;
 
@@ -659,8 +652,15 @@ mod tests {
             assert!(text.contains(hint), "{code}: {text}");
             assert_eq!(hint.is_empty(), text == "The message.", "{code}: {text}");
         }
-        // This one the service words for programs.
-        assert!(refused(401, "unauthorized").contains("Enter the token at the top right"));
+        // The service words this one for programs; the answer to a request says it for
+        // people, and the page says that.
+        let unauthorized = Request::controller()
+            .answer::<Status>(&Response {
+                status: 401,
+                body: json!({"error": "unauthorized", "message": "for programs"}).to_string(),
+            })
+            .unwrap_err();
+        assert_eq!(super::failure(&unauthorized), TOKEN_MISSING);
         let silent = Failure {
             message: String::new(),
             ..Failure::unreachable("")
