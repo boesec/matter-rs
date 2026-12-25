@@ -162,9 +162,10 @@ impl<'a> Future for Acquire<'a> {
         let gate = self.gate;
         let mut state = gate.state.borrow_mut();
         let Some(ticket) = self.ticket else {
-            if state.queue.is_empty()
-                && let Some(slot) = state.free.pop()
-            {
+            // Whoever still waits without a slot goes first. Those in the queue who were
+            // given theirs and have not picked it up yet are no reason to wait.
+            let ahead = state.queue.iter().any(|waiting| waiting.granted.is_none());
+            if !ahead && let Some(slot) = state.free.pop() {
                 return Poll::Ready(Permit { gate, slot });
             }
             let ticket = state.next_ticket;
@@ -308,6 +309,27 @@ mod tests {
         // The slot is on its way to the one who waits, not free for whoever asks now.
         let mut newcomer = pin!(gate.acquire());
         assert!(poll(newcomer.as_mut()).is_pending());
+        assert!(poll(waiting.as_mut()).is_ready());
+    }
+
+    /// A slot that is free is given out even while someone who was given another slot has
+    /// not picked it up yet.
+    #[test]
+    fn a_free_slot_is_given_out_while_another_is_on_its_way() {
+        let gate = Gate::new(2);
+        let (Poll::Ready(first), Poll::Ready(second)) =
+            (poll(pin!(gate.acquire())), poll(pin!(gate.acquire())))
+        else {
+            panic!("two free slots are given out at once");
+        };
+        let mut waiting = pin!(gate.acquire());
+        assert!(poll(waiting.as_mut()).is_pending());
+        // One slot goes to the one who waits, the other is free.
+        drop(first);
+        drop(second);
+        assert_eq!((gate.in_use(), gate.waiting()), (1, 1));
+        let newcomer = poll(pin!(gate.acquire()));
+        assert!(newcomer.is_ready(), "the free slot is given out");
         assert!(poll(waiting.as_mut()).is_ready());
     }
 
