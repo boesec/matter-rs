@@ -34,6 +34,7 @@ use matter_rs_engine::{
 
 use crate::channel::{Reply, Request, Shared};
 
+pub(crate) mod attestation;
 pub(crate) mod commission;
 pub(crate) mod discovery;
 pub(crate) mod fabric;

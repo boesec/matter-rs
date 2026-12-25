@@ -85,9 +85,7 @@
 //! signature and appears in no finding, log line or error; [`Evidence`] has no `Debug`.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
 use std::fmt::Write as _;
-use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use matter_rs_engine::{AttestationFinding, AttestationFindingKind, AttestationTrust};
@@ -191,25 +189,6 @@ impl TrustRoots {
     pub(crate) fn len(&self) -> usize {
         self.roots.len()
     }
-}
-
-thread_local! {
-    /// The roots the controller on this engine thread trusts.
-    ///
-    /// An engine thread runs one node and one controller, and every commissioning of that
-    /// controller runs on it, so the thread is exactly the scope of the trust.
-    static TRUST: RefCell<Rc<TrustRoots>> = RefCell::new(Rc::new(TrustRoots::default()));
-}
-
-/// Sets what the controller on this engine thread trusts, when the controller is started.
-pub(crate) fn set_trust(trust: &AttestationTrust) {
-    let roots = Rc::new(TrustRoots::new(trust));
-    TRUST.with(|slot| *slot.borrow_mut() = roots);
-}
-
-/// What the controller on this engine thread trusts.
-pub(crate) fn trust() -> Rc<TrustRoots> {
-    TRUST.with(|slot| Rc::clone(&slot.borrow()))
 }
 
 /// Why a certificate is no product attestation authority certificate a controller can trust.

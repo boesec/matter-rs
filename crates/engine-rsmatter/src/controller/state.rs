@@ -29,6 +29,7 @@ use rs_matter::im::{ImStatusErrorCode, ReportContext, ReportDataHandler, ReportD
 use rs_matter::persist::KvBlobStoreAccess;
 use rs_matter::transport::network::MatterLocalService;
 
+use super::attestation::TrustRoots;
 use super::commission::{self, Pairing};
 use super::discovery::Discovery;
 use super::fabric::{self, Authority, is_operational_node_id};
@@ -65,11 +66,19 @@ struct Subscription {
     arriving: Gathered,
 }
 
+/// Who a controller that starts is and what it trusts.
+pub(crate) struct Settings<'a> {
+    pub(crate) identity: &'a ControllerIdentity,
+    pub(crate) trust: &'a AttestationTrust,
+}
+
 /// The controller while it is started.
 struct Active {
     shared: Arc<ControllerShared>,
     options: ControllerOptions,
     authority: Authority,
+    /// The roots device attestations are checked against.
+    trust: Rc<TrustRoots>,
     info: ControllerFabricInfo,
     /// The commissionings in progress by the node id the device is to get, each with the
     /// signal that cancels it.
@@ -140,6 +149,13 @@ impl Controller {
         }
     }
 
+    /// What a started controller trusts.
+    pub(crate) fn trust_roots(&self) -> Result<Rc<TrustRoots>, Error> {
+        let active = self.active.borrow();
+        let active = active.as_ref().ok_or(Error::NotRunning)?;
+        Ok(Rc::clone(&active.trust))
+    }
+
     /// Queues an event for the product.
     pub(crate) fn emit(&self, event: ControllerEvent) {
         if let Some(active) = &*self.active.borrow() {
@@ -204,7 +220,7 @@ impl Controller {
         matter: &Matter<'_>,
         crypto: &C,
         kv: K,
-        identity: &ControllerIdentity,
+        settings: Settings<'_>,
         shared: Arc<ControllerShared>,
         options: ControllerOptions,
     ) -> Result<(), Error>
@@ -215,6 +231,8 @@ impl Controller {
         if self.is_active() {
             return Err(Error::AlreadyRunning);
         }
+        let Settings { identity, trust } = settings;
+        let trust = Rc::new(TrustRoots::new(trust));
         fabric::validate(identity)?;
         let authority = Authority::load_or_create(crypto, &*self.storage, identity)?;
         let index = match authority.find(matter) {
@@ -233,6 +251,7 @@ impl Controller {
             shared,
             options,
             authority,
+            trust,
             info,
             commissionings: BTreeMap::new(),
             subscriptions: BTreeMap::new(),
@@ -632,8 +651,7 @@ where
     let command = match command {
         Command::Start {
             identity,
-            // Nothing is verified against trust roots yet, so there is nothing to trust.
-            trust: AttestationTrust { .. },
+            trust,
             shared,
             options,
             reply,
@@ -642,7 +660,10 @@ where
                 link.matter,
                 link.crypto,
                 kv,
-                &identity,
+                Settings {
+                    identity: &identity,
+                    trust: &trust,
+                },
                 Arc::clone(&shared),
                 options,
             );
@@ -812,8 +833,8 @@ mod tests {
     use std::time::Duration;
 
     use matter_rs_engine::{
-        ControllerEvent, ControllerIdentity, MemoryStorage, NodeId, Storage, SubscriptionId,
-        SubscriptionLossCause, VendorId,
+        AttestationTrust, ControllerEvent, ControllerIdentity, Error, MemoryStorage, NodeId,
+        StopReason, Storage, SubscriptionId, SubscriptionLossCause, VendorId,
     };
     use rs_matter::Matter;
     use rs_matter::crypto::test_only_crypto;
@@ -824,7 +845,7 @@ mod tests {
 
     use super::super::interact::{Gathered, Link};
     use super::super::{ControllerOptions, ControllerShared};
-    use super::Controller;
+    use super::{Controller, Settings};
     use crate::store::{FacadeKvStore, KeyIndex};
 
     const DEVICE: NodeId = NodeId::new(0x4001);
@@ -840,6 +861,10 @@ mod tests {
 
     impl Bench {
         fn new() -> Self {
+            Self::trusting(&AttestationTrust::default())
+        }
+
+        fn trusting(trust: &AttestationTrust) -> Self {
             let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
             let matter = Matter::new(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, 5540);
             let index = Arc::new(KeyIndex::load(Arc::clone(&storage)).unwrap());
@@ -858,7 +883,10 @@ mod tests {
                     &matter,
                     &test_only_crypto(),
                     &kv,
-                    &identity,
+                    Settings {
+                        identity: &identity,
+                        trust,
+                    },
                     Arc::clone(&shared),
                     ControllerOptions {
                         max_subscriptions: 4,
@@ -1086,5 +1114,21 @@ mod tests {
         assert_eq!(bench.losses(), vec![]);
         assert_eq!(bench.sessions(), vec![other]);
         assert!(bench.controller.subscription_deadline(theirs).is_some());
+    }
+
+    #[test]
+    fn the_trust_of_a_started_controller_is_the_one_it_was_started_with() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/interop/paa/Chip-Test-PAA-FFF1-Cert.der");
+        let mut trust = AttestationTrust::default();
+        trust.additional_roots.push(std::fs::read(path).unwrap());
+        let bench = Bench::trusting(&trust);
+        assert_eq!(bench.controller.trust_roots().unwrap().len(), 1);
+
+        bench.controller.finish(StopReason::Requested);
+        assert!(matches!(
+            bench.controller.trust_roots(),
+            Err(Error::NotRunning)
+        ));
     }
 }

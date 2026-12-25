@@ -43,6 +43,7 @@
 use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::net::SocketAddr;
+use std::rc::Rc;
 
 use embassy_time::{Duration, Timer};
 
@@ -63,15 +64,10 @@ use rs_matter::transport::exchange::Exchange;
 use rs_matter::transport::network::Address;
 use rs_matter::utils::futures::{Either, select};
 
-use self::attestation::DeviceIds;
+use super::attestation::{self, DeviceIds, TrustRoots};
 use super::interact::Link;
 use super::signal::Signal;
 use super::state::Controller;
-
-// Declared here and not next to this module: the attestation check is a step of the
-// commissioning and nothing else uses it.
-#[path = "attestation.rs"]
-pub(crate) mod attestation;
 
 /// How long the device keeps what a commissioning installed without the commissioning being
 /// completed.
@@ -146,6 +142,8 @@ struct Progress<'a> {
     controller: &'a Controller,
     node: NodeId,
     policy: &'a AttestationPolicy,
+    /// What the controller trusts.
+    roots: Rc<TrustRoots>,
     cancel: &'a Signal,
     /// Whether the device is being set up over the passcode session, where a cancel waits.
     over_pase: Cell<bool>,
@@ -296,8 +294,13 @@ async fn attest<C: Crypto>(
     let evidence = attestation::request(link.matter, link.crypto, session).await?;
 
     progress.reach(CommissioningStep::VerifyingAttestation);
-    let roots = attestation::trust();
-    let findings = attestation::verify(link.crypto, &evidence, device, &roots, attestation::now());
+    let findings = attestation::verify(
+        link.crypto,
+        &evidence,
+        device,
+        &progress.roots,
+        attestation::now(),
+    );
     for finding in &findings {
         let node = progress.node;
         if progress.policy.accepts(finding.kind) {
@@ -340,6 +343,7 @@ pub(crate) async fn commission<C: Crypto>(
         controller,
         node,
         policy,
+        roots: controller.trust_roots()?,
         cancel,
         over_pase: Cell::new(false),
         last: Cell::new(None),

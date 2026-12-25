@@ -418,12 +418,14 @@
 //!   this crate was built, so a board without a clock does not find every device's
 //!   certificate not yet valid. Revocation is not checked. The certificate and declaration
 //!   parsers, the declaration signing keys of the Connectivity Standards Alliance and the
-//!   signature primitives are rs-matter's (`rs_matter::cert::x509`, `rs_matter::attest`);
-//!   two limits follow from its certificate parser: a certificate that carries its vendor
-//!   and product id only in the text of its common name (the fallback encoding of the
-//!   specification) is refused as `invalid-certificate-chain`, and so is one with a critical
-//!   extension the parser does not know. `paa_key_id` is the check a product applies to a
-//!   root certificate before it hands it to the controller.
+//!   signature primitives are rs-matter's (`rs_matter::cert::x509`, `rs_matter::attest`).
+//!   Where its parser judges differently from the reference SDK, the check adjusts: a device
+//!   or intermediate certificate with its vendor and product id only in the text of its
+//!   common name (the fallback encoding of the specification), or with an extended key
+//!   usage, is read from a copy in the form the parser knows, while every signature is
+//!   checked over the bytes the device sent; and a few requirements the parser does not
+//!   enforce are checked on top. `paa_key_id` is the check a product applies to a root
+//!   certificate before it hands it to the controller.
 //! - **Interaction.** Read, write, invoke and subscribe open a CASE session to the device on
 //!   demand, at the address DNS-SD gives for its operational name, and reuse it. The reports
 //!   of the controller's subscriptions arrive through rs-matter's report handler of the
@@ -588,7 +590,7 @@ mod tlv;
 #[cfg(feature = "controller")]
 pub use controller::DEFAULT_CONTROLLER_SUBSCRIPTIONS;
 #[cfg(feature = "controller")]
-pub use controller::commission::attestation::{
+pub use controller::attestation::{
     KEY_ID_LEN, NotATrustRoot, fuzz_attestation_response, paa_key_id,
 };
 pub use engine::{DEFAULT_ENDPOINT_CAPACITY, DEFAULT_RESPONSE_TIMEOUT, RsMatterEngine};
