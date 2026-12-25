@@ -34,6 +34,37 @@
 //! second so that subscribers receive it and deferred persistence can flush, then ends the
 //! thread; [`Event::Stopped`] is the last event.
 //!
+//! # Timers
+//!
+//! rs-matter sleeps on embassy's timers, and so does this crate. Under std all timers of a
+//! process are kept in one queue of a fixed size (`embassy-time-queue-utils`): 64 entries by
+//! default and 128 in a build with the feature `controller`, which selects the queue's Cargo
+//! feature `generic-queue-128`. The queue has one entry for every waker that sleeps on a
+//! timer, and an entry stays until its time has come, even when whoever asked for it is
+//! gone. A queue that is full does not refuse a timer: it pushes another entry out and wakes
+//! its task early, which asks again and pushes out the next, so the tasks wake each other
+//! without end and their threads spin. The number of wakers that sleep on timers therefore
+//! has a fixed bound here, which does not depend on what the product asks for:
+//!
+//! - **A node needs one entry.** Everything the engine thread runs for the node (transport,
+//!   mDNS, responders, interaction model, the service loop) is polled with the thread's one
+//!   waker, and the queue keeps the earliest time for a waker.
+//! - **A controller needs at most 20 more, 21 in all.** The liveness of all subscriptions is
+//!   watched by one job on the thread's waker, which sleeps until the earliest deadline: a
+//!   subscription has no timer of its own. What talks to a device runs in one of a fixed
+//!   number of slots, each with one waker for its whole life: 16 for interactions (reads,
+//!   writes, commands, subscribe requests, removing the fabric from a device; subscribe
+//!   requests take at most 12 of them, so that a command never waits behind subscriptions
+//!   only) and 4 for commissionings and discoveries. A request beyond that waits for its
+//!   turn in the order of arrival, without a timer; it can be given up while it waits, by
+//!   dropping its future, and is then never carried out. A device that does not answer
+//!   holds its slot until its own timeout and no longer.
+//!
+//! So 200 subscriptions, or 200 requests at the same moment after a power cut, need the same
+//! 21 entries as one. That is a sixth of the queue of a controller build, and a bridge build
+//! needs one entry of its 64; the rest is room for further nodes in the same process, as in
+//! this crate's tests.
+//!
 //! # The rs-matter pin and how to upgrade it
 //!
 //! The workspace manifest pins `rs-matter` and `rs-matter-macros` to one git revision of the

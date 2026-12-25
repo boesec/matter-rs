@@ -8,6 +8,20 @@
 //!
 //! Everything here runs on the engine thread. The cells are borrowed for single statements
 //! only and never across an await.
+//!
+//! **Turns.** What talks to a device does not start when the product asks for it but when its
+//! turn comes: the controller has a fixed number of slots for interactions
+//! ([`EXCHANGE_SLOTS`]) and for commissionings and discoveries ([`SETUP_SLOTS`]), and whatever
+//! exceeds them waits in the order of arrival (see [`super::gate`]). Subscriptions being
+//! established take at most [`SUBSCRIBE_SLOTS`] of the interaction slots, so that a read, a
+//! write or a command never waits behind subscriptions only. A request that waits can still
+//! be given up: its future is dropped, its node is forgotten or its commissioning cancelled,
+//! and its place is free again at once. A node that does not answer holds its slot for no
+//! longer than its own timeout.
+//!
+//! **Liveness.** One job, [`Controller::watch`], sleeps until the earliest deadline of all
+//! subscriptions and reports those whose reports stayed away. A subscription that is
+//! established has no task and no timer of its own.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -28,14 +42,19 @@ use rs_matter::crypto::{CanonPkcSecretKey, Crypto};
 use rs_matter::im::{ImStatusErrorCode, ReportContext, ReportDataHandler, ReportDataResp};
 use rs_matter::persist::KvBlobStoreAccess;
 use rs_matter::transport::network::MatterLocalService;
+use rs_matter::utils::futures::{Either, select};
 
 use super::attestation::TrustRoots;
 use super::commission::{self, Pairing};
 use super::discovery::Discovery;
 use super::fabric::{self, Authority, is_operational_node_id};
-use super::interact::{Gathered, LIVENESS_ALLOWANCE, Link, report_event};
-use super::signal::Signal;
-use super::{Command, ControllerOptions, ControllerShared, MAX_PATHS_PER_REQUEST};
+use super::gate::Gate;
+use super::interact::{Gathered, LIVENESS_ALLOWANCE, Link, Primed, report_event};
+use super::signal::{Notice, Signal};
+use super::{
+    Command, ControllerOptions, ControllerShared, EXCHANGE_SLOTS, MAX_PATHS_PER_REQUEST,
+    SETUP_SLOTS, SUBSCRIBE_SLOTS,
+};
 use crate::channel::{Reply, Shared};
 use crate::tasks::LocalTasks;
 
@@ -56,7 +75,9 @@ struct Subscription {
     /// one its latest report came over. A device that restarted resumes its subscriptions
     /// over a session it opens itself.
     session: Option<u32>,
-    /// Raised to end the task that watches the subscription.
+    /// Whether the device was asked: `false` while the request waits for its turn.
+    asked: bool,
+    /// Raised to end the task that establishes the subscription.
     end: Rc<Signal>,
     /// When the subscription counts as lost unless a report arrives before.
     deadline: Instant,
@@ -98,6 +119,30 @@ pub(crate) struct Controller {
     stopping: RefCell<Option<Reply<Result<(), Error>>>>,
     supervisor: RefCell<Option<Waker>>,
     pub(crate) discovery: Discovery,
+    /// The slots of the interactions with devices: reads, writes, commands, subscribe
+    /// requests and the removal of the fabric from a device.
+    exchanges: Gate,
+    /// How many of those slots subscriptions being established may hold together.
+    subscribing: Gate,
+    /// The slots of commissionings and discoveries.
+    setup: Gate,
+    /// Given when a subscription got a deadline the watch may not know yet.
+    deadlines: Notice,
+    /// How long after its maximum interval a subscription's report may still arrive.
+    allowance: Duration,
+}
+
+/// A commissioning in progress, waiting for its turn included: taken off the controller's
+/// list when it is dropped.
+struct Commissioning<'a> {
+    controller: &'a Controller,
+    node: NodeId,
+}
+
+impl Drop for Commissioning<'_> {
+    fn drop(&mut self) {
+        self.controller.end_commissioning(self.node);
+    }
 }
 
 /// Marks a node as being looked for on the network for as long as it lives.
@@ -127,6 +172,11 @@ impl Controller {
             stopping: RefCell::new(None),
             supervisor: RefCell::new(None),
             discovery: Discovery::new(ipv6_scope),
+            exchanges: Gate::new(EXCHANGE_SLOTS),
+            subscribing: Gate::new(SUBSCRIBE_SLOTS),
+            setup: Gate::new(SETUP_SLOTS),
+            deadlines: Notice::new(),
+            allowance: LIVENESS_ALLOWANCE,
         }
     }
 
@@ -364,6 +414,7 @@ impl Controller {
                 node,
                 peer_id: None,
                 session: None,
+                asked: false,
                 end: Rc::clone(&end),
                 deadline: Instant::MAX,
                 max_interval: Duration::ZERO,
@@ -371,6 +422,16 @@ impl Controller {
             },
         );
         Ok((SubscriptionId::new(id), end))
+    }
+
+    /// Notes that the device is being asked for the subscription `id`: from now on a report
+    /// of the device may belong to it.
+    fn ask_for_subscription(&self, id: SubscriptionId) {
+        if let Some(active) = self.active.borrow_mut().as_mut()
+            && let Some(subscription) = active.subscriptions.get_mut(&id.raw())
+        {
+            subscription.asked = true;
+        }
     }
 
     /// Gives up the place of a subscription that was not established.
@@ -383,14 +444,13 @@ impl Controller {
     /// Records that the device established the subscription over the session `session` and
     /// queues the primed report and the established event. `false` when the subscription was
     /// taken out meanwhile.
-    pub(crate) fn establish_subscription(
-        &self,
-        id: SubscriptionId,
-        peer_id: u32,
-        session: u32,
-        max_interval: Duration,
-        primed: Gathered,
-    ) -> bool {
+    pub(crate) fn establish_subscription(&self, id: SubscriptionId, primed: Primed) -> bool {
+        let Primed {
+            gathered: primed,
+            peer_id,
+            max_interval,
+            session,
+        } = primed;
         let mut active = self.active.borrow_mut();
         let Some(active) = active.as_mut() else {
             return false;
@@ -401,7 +461,9 @@ impl Controller {
         subscription.peer_id = Some(peer_id);
         subscription.session = Some(session);
         subscription.max_interval = max_interval;
-        subscription.deadline = deadline_after(max_interval);
+        subscription.deadline = deadline_after(max_interval + self.allowance);
+        // The watch may be asleep until a later deadline than this one.
+        self.deadlines.notify();
         let node = subscription.node;
         if let Some(report) = report_event(id, node, primed) {
             active.shared.push_event(report);
@@ -417,6 +479,7 @@ impl Controller {
     }
 
     /// When the subscription counts as lost; `None` when it is over.
+    #[cfg(test)]
     pub(crate) fn subscription_deadline(&self, id: SubscriptionId) -> Option<Instant> {
         self.active
             .borrow()
@@ -453,9 +516,149 @@ impl Controller {
         true
     }
 
-    /// Reports the subscription lost because no report arrived in time.
-    pub(crate) fn lose_subscription(&self, id: SubscriptionId) {
-        self.end_subscription(id, Some(SubscriptionLossCause::LivenessTimeout));
+    /// The established subscriptions whose deadline has passed at `now`, and the earliest
+    /// deadline of the others.
+    fn deadlines_at(&self, now: Instant) -> (Vec<SubscriptionId>, Option<Instant>) {
+        let mut overdue = Vec::new();
+        let mut next: Option<Instant> = None;
+        if let Some(active) = &*self.active.borrow() {
+            for (id, subscription) in &active.subscriptions {
+                if subscription.peer_id.is_none() {
+                    continue;
+                }
+                if subscription.deadline <= now {
+                    overdue.push(SubscriptionId::new(*id));
+                } else if next.is_none_or(|earliest| subscription.deadline < earliest) {
+                    next = Some(subscription.deadline);
+                }
+            }
+        }
+        (overdue, next)
+    }
+
+    /// Watches the liveness of all subscriptions; never completes. A subscription is lost
+    /// when no report arrived by its deadline, and each report moves the deadline.
+    ///
+    /// This is the one timer all subscriptions share: the job sleeps until the earliest
+    /// deadline. A report only ever moves a deadline away, so the job then wakes once for
+    /// nothing and sleeps again; a subscription that is established while it sleeps may be
+    /// due earlier and gives it notice.
+    pub(crate) async fn watch(&self) {
+        loop {
+            let (overdue, next) = self.deadlines_at(Instant::now());
+            for id in overdue {
+                // Only this subscription is given up. The session may be fine, and when it is
+                // not, the next request to the node finds that out and replaces it.
+                self.end_subscription(id, Some(SubscriptionLossCause::LivenessTimeout));
+            }
+            match next {
+                Some(deadline) if deadline < Instant::MAX => {
+                    select(Timer::at(deadline), self.deadlines.wait()).await;
+                }
+                _ => self.deadlines.wait().await,
+            }
+        }
+    }
+
+    /// Runs one interaction with a device when its turn comes and completes `reply` with
+    /// what it gave. Nothing is done for a reply nobody waits for any more by then.
+    pub(crate) async fn interact<T>(
+        &self,
+        reply: Reply<Result<T, Error>>,
+        work: impl Future<Output = Result<T, Error>>,
+    ) {
+        // Whether the request was given up is looked at first: a request that is given up
+        // in the moment its turn comes does not begin.
+        let turn = select(reply.abandoned(), self.exchanges.acquire()).await;
+        let Either::Second(slot) = turn else {
+            return;
+        };
+        let result = slot.run(work).await;
+        drop(slot);
+        reply.complete(result);
+    }
+
+    /// Runs a commissioning or a discovery when its turn comes and completes `reply` with
+    /// what it gave. `cancelled` resolves with the answer of work that is cancelled while it
+    /// waits; nothing is done for a reply nobody waits for any more by then.
+    pub(crate) async fn set_up<T>(
+        &self,
+        reply: Reply<Result<T, Error>>,
+        cancelled: impl Future<Output = Error>,
+        work: impl Future<Output = Result<T, Error>>,
+    ) {
+        let given_up = select(cancelled, reply.abandoned());
+        let turn = select(given_up, self.setup.acquire()).await;
+        let slot = match turn {
+            Either::Second(slot) => slot,
+            Either::First(Either::First(error)) => {
+                reply.complete(Err(error));
+                return;
+            }
+            Either::First(Either::Second(())) => return,
+        };
+        let result = slot.run(work).await;
+        drop(slot);
+        reply.complete(result);
+    }
+
+    /// Establishes the subscription `id` on `node` when its turn comes: `attempt` is the one
+    /// attempt on the wire, and `reply` gets its result.
+    ///
+    /// The subscription can end before it is established: its node is forgotten, which
+    /// answers the request as for a node that is not reached, or the request is given up
+    /// while it waits for its turn. Its place among the subscriptions is free again then.
+    pub(crate) async fn subscribe(
+        &self,
+        node: NodeId,
+        id: SubscriptionId,
+        end: &Signal,
+        reply: Reply<Result<SubscriptionId, Error>>,
+        attempt: impl Future<Output = Result<Primed, Error>>,
+    ) {
+        // Ended before it was established. Whoever ended it has taken the subscription out
+        // already; a controller that ended altogether answers its requests itself.
+        let ended = |reply: Reply<Result<SubscriptionId, Error>>| {
+            if self.is_active() {
+                reply.complete(Err(Error::NodeUnreachable(node)));
+            }
+        };
+        let turn = async {
+            let place = self.subscribing.acquire().await;
+            let slot = self.exchanges.acquire().await;
+            (place, slot)
+        };
+        let given_up = select(end.wait(), reply.abandoned());
+        // Looked at before the turn: a subscription that ended in the moment its turn
+        // comes does not ask its device.
+        let waited = select(given_up, turn).await;
+        let (place, slot) = match waited {
+            Either::Second(turn) => turn,
+            Either::First(Either::First(())) => return ended(reply),
+            Either::First(Either::Second(())) => {
+                self.release_subscription(id);
+                return;
+            }
+        };
+        self.ask_for_subscription(id);
+        let attempted = select(end.wait(), slot.run(attempt)).await;
+        drop(slot);
+        drop(place);
+        let primed = match attempted {
+            Either::Second(Ok(primed)) => primed,
+            Either::Second(Err(error)) => {
+                self.release_subscription(id);
+                reply.complete(Err(error));
+                return;
+            }
+            Either::First(()) => return ended(reply),
+        };
+        if self.establish_subscription(id, primed) {
+            reply.complete(Ok(id));
+        } else {
+            // Taken out while the device answered.
+            ended(reply);
+        }
     }
 
     fn subscriptions_of(&self, node: NodeId) -> Vec<SubscriptionId> {
@@ -519,12 +722,13 @@ impl Controller {
             .map(|(id, _)| SubscriptionId::new(*id))
     }
 
+    /// Whether a device is just being asked for a subscription on `node`. One that waits
+    /// for its turn does not count: its device knows nothing of it yet.
     fn is_establishing_on(&self, node: NodeId) -> bool {
         self.active.borrow().as_ref().is_some_and(|active| {
-            active
-                .subscriptions
-                .values()
-                .any(|subscription| subscription.node == node && subscription.peer_id.is_none())
+            active.subscriptions.values().any(|subscription| {
+                subscription.node == node && subscription.asked && subscription.peer_id.is_none()
+            })
         })
     }
 
@@ -542,7 +746,7 @@ impl Controller {
         let subscription = active.subscriptions.get_mut(&id.raw()).ok_or(())?;
         // Any report shows that the device and the subscription are alive, and over which
         // session the subscription goes on.
-        subscription.deadline = deadline_after(subscription.max_interval);
+        subscription.deadline = deadline_after(subscription.max_interval + self.allowance);
         subscription.session = Some(session);
         if let Err(error) = subscription.arriving.add(report) {
             log::warn!(
@@ -563,8 +767,7 @@ impl Controller {
     }
 }
 
-fn deadline_after(max_interval: Duration) -> Instant {
-    let wait = max_interval + LIVENESS_ALLOWANCE;
+fn deadline_after(wait: Duration) -> Instant {
     Instant::now()
         .checked_add(embassy_time::Duration::from_millis(
             u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
@@ -694,7 +897,10 @@ where
             window,
             reply,
         } => ctx.tasks.spawn(0, async move {
-            reply.complete(Ok(link.discover(filter, window).await));
+            let discovery = async { Ok(link.discover(filter, window).await) };
+            controller
+                .set_up(reply, std::future::pending(), discovery)
+                .await;
         }),
         Command::Commission {
             target,
@@ -711,10 +917,14 @@ where
             match prepared {
                 Err(error) => reply.complete(Err(error)),
                 Ok((pairing, cancel)) => ctx.tasks.spawn(0, async move {
-                    let result =
-                        commission::commission(link, pairing, node, &policy, &cancel).await;
-                    controller.end_commissioning(node);
-                    reply.complete(result);
+                    // Gone from the commissionings in progress however the task ends.
+                    let _in_progress = Commissioning { controller, node };
+                    let cancelled = async {
+                        cancel.wait().await;
+                        Error::CommissioningCancelled(node)
+                    };
+                    let work = commission::commission(link, pairing, node, &policy, &cancel);
+                    controller.set_up(reply, cancelled, work).await;
                 }),
             }
         }
@@ -722,11 +932,14 @@ where
             reply.complete(controller.cancel_commissioning(node));
         }
         Command::Decommission(node, reply) => ctx.tasks.spawn(0, async move {
-            let result = commission::decommission(link, node).await;
-            if result.is_ok() {
-                controller.forget(link.matter, node);
-            }
-            reply.complete(result);
+            let work = async {
+                let result = commission::decommission(link, node).await;
+                if result.is_ok() {
+                    controller.forget(link.matter, node);
+                }
+                result
+            };
+            controller.interact(reply, work).await;
         }),
         Command::Forget(node, reply) => {
             controller.forget(link.matter, node);
@@ -739,7 +952,9 @@ where
         } => match check_paths(attributes.len()) {
             Err(error) => reply.complete(Err(error)),
             Ok(()) => ctx.tasks.spawn(0, async move {
-                reply.complete(link.read(node, &attributes).await);
+                controller
+                    .interact(reply, link.read(node, &attributes))
+                    .await;
             }),
         },
         Command::Write {
@@ -750,7 +965,9 @@ where
         } => match check_paths(writes.len()) {
             Err(error) => reply.complete(Err(error)),
             Ok(()) => ctx.tasks.spawn(0, async move {
-                reply.complete(link.write(node, &writes, timed).await);
+                controller
+                    .interact(reply, link.write(node, &writes, timed))
+                    .await;
             }),
         },
         Command::Invoke {
@@ -760,7 +977,9 @@ where
             timed,
             reply,
         } => ctx.tasks.spawn(0, async move {
-            reply.complete(link.invoke(node, command, &fields, timed).await);
+            controller
+                .interact(reply, link.invoke(node, command, &fields, timed))
+                .await;
         }),
         Command::Subscribe {
             node,
@@ -778,8 +997,8 @@ where
             match reserved {
                 Err(error) => reply.complete(Err(error)),
                 Ok((id, end)) => ctx.tasks.spawn(0, async move {
-                    link.subscribe(node, id, &request, &end, |result| reply.complete(result))
-                        .await;
+                    let attempt = link.subscribe_attempt(node, &request);
+                    controller.subscribe(node, id, &end, reply, attempt).await;
                 }),
             }
         }
@@ -794,10 +1013,15 @@ where
     }
 }
 
+/// The controller's jobs next to its tasks; never completes.
+pub(crate) async fn run<C>(ctx: &Context<'_, '_, C>) {
+    select(supervise(ctx), ctx.link.controller.watch()).await;
+}
+
 /// Carries out the stops the product asks for; never completes. A stop gives the
 /// commissionings in progress the time to leave their devices commissionable; whatever else
 /// is in flight ends where it stands.
-pub(crate) async fn supervise<C>(ctx: &Context<'_, '_, C>) {
+async fn supervise<C>(ctx: &Context<'_, '_, C>) {
     let controller = ctx.link.controller;
     loop {
         poll_fn(|cx| {
@@ -827,6 +1051,10 @@ pub(crate) async fn supervise<C>(ctx: &Context<'_, '_, C>) {
 }
 
 #[cfg(test)]
+#[path = "load_tests.rs"]
+mod load_tests;
+
+#[cfg(test)]
 mod tests {
     use std::sync::Arc;
     use std::task::{Context, Poll, Waker};
@@ -842,7 +1070,7 @@ mod tests {
     use rs_matter::transport::network::Address;
     use rs_matter::transport::session::{ReservedSession, SessionMode};
 
-    use super::super::interact::{Gathered, Link};
+    use super::super::interact::{Gathered, Link, Primed};
     use super::super::{ControllerOptions, ControllerShared};
     use super::{Controller, Settings};
     use crate::matter::{OwnedMatter, new_matter};
@@ -853,9 +1081,9 @@ mod tests {
 
     /// A controller started on a node that runs nothing: the session table is filled by hand,
     /// as the handshakes with a device would fill it.
-    struct Bench {
-        matter: OwnedMatter<'static>,
-        controller: Controller,
+    pub(crate) struct Bench {
+        pub(crate) matter: OwnedMatter<'static>,
+        pub(crate) controller: Controller,
         shared: Arc<ControllerShared>,
     }
 
@@ -865,12 +1093,29 @@ mod tests {
         }
 
         fn trusting(trust: &AttestationTrust) -> Self {
+            Self::with(trust, 4, None)
+        }
+
+        /// A controller that holds `subscriptions` subscriptions and gives a report
+        /// `allowance` after its maximum interval, where that is not the engine's own time.
+        pub(crate) fn holding(subscriptions: usize, allowance: Option<Duration>) -> Self {
+            Self::with(&AttestationTrust::default(), subscriptions, allowance)
+        }
+
+        fn with(
+            trust: &AttestationTrust,
+            max_subscriptions: usize,
+            allowance: Option<Duration>,
+        ) -> Self {
             let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
             let matter = new_matter(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, 5540);
             let index = Arc::new(KeyIndex::load(Arc::clone(&storage)).unwrap());
             let kv = matter.kv(FacadeKvStore::new(Arc::clone(&storage), index));
             matter.startup(&kv).unwrap();
-            let controller = Controller::new(&matter, storage, None);
+            let mut controller = Controller::new(&matter, storage, None);
+            if let Some(allowance) = allowance {
+                controller.allowance = allowance;
+            }
             let shared = Arc::new(ControllerShared::new());
             let identity = ControllerIdentity {
                 fabric_id: 0x2A,
@@ -888,9 +1133,7 @@ mod tests {
                         trust,
                     },
                     Arc::clone(&shared),
-                    ControllerOptions {
-                        max_subscriptions: 4,
-                    },
+                    ControllerOptions { max_subscriptions },
                 )
                 .unwrap();
             Self {
@@ -937,20 +1180,38 @@ mod tests {
 
         /// Establishes a subscription on `node` over `session`, as an answered subscribe
         /// request does.
-        fn subscribe_over(&self, node: NodeId, peer_id: u32, session: u32) -> SubscriptionId {
+        pub(crate) fn subscribe_over(
+            &self,
+            node: NodeId,
+            peer_id: u32,
+            session: u32,
+        ) -> SubscriptionId {
+            self.subscribe_for(node, peer_id, session, MAX_INTERVAL)
+        }
+
+        /// [`Self::subscribe_over`] with the maximum interval the device agreed to.
+        pub(crate) fn subscribe_for(
+            &self,
+            node: NodeId,
+            peer_id: u32,
+            session: u32,
+            max_interval: Duration,
+        ) -> SubscriptionId {
             let (id, _end) = self.controller.reserve_subscription(node).unwrap();
             assert!(self.controller.establish_subscription(
                 id,
-                peer_id,
-                session,
-                MAX_INTERVAL,
-                Gathered::default()
+                Primed {
+                    gathered: Gathered::default(),
+                    peer_id,
+                    max_interval,
+                    session,
+                }
             ));
             id
         }
 
         /// A report without data of the subscription `id`, arriving over `session`.
-        fn report_over(&self, id: SubscriptionId, session: u32) {
+        pub(crate) fn report_over(&self, id: SubscriptionId, session: u32) {
             let empty = ReportDataResp {
                 subscription_id: None,
                 attr_reports: None,
@@ -963,7 +1224,7 @@ mod tests {
         }
 
         /// The events queued for the product so far.
-        fn events(&self) -> Vec<ControllerEvent> {
+        pub(crate) fn events(&self) -> Vec<ControllerEvent> {
             let mut context = Context::from_waker(Waker::noop());
             let mut events = Vec::new();
             while let Poll::Ready(Ok(event)) = self.shared.poll_event(&mut context) {
@@ -972,7 +1233,7 @@ mod tests {
             events
         }
 
-        fn losses(&self) -> Vec<(SubscriptionId, SubscriptionLossCause)> {
+        pub(crate) fn losses(&self) -> Vec<(SubscriptionId, SubscriptionLossCause)> {
             self.events()
                 .into_iter()
                 .filter_map(|event| match event {

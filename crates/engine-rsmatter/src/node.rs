@@ -60,7 +60,7 @@ use crate::controller::discovery::Tee;
 use crate::controller::interact::Link;
 #[cfg(feature = "controller")]
 use crate::controller::state::{
-    Context as ControllerContext, Controller, handle_command, supervise,
+    Context as ControllerContext, Controller, handle_command, run as run_controller,
 };
 use crate::error::facade_error;
 use crate::events::EVENT_BUFFER_SIZE;
@@ -452,7 +452,7 @@ impl<C: Crypto> ControllerSide for ControllerContext<'_, '_, C> {
     }
 
     async fn run(&self) -> Result<(), rs_matter::error::Error> {
-        select(self.tasks.run(), supervise(self)).await;
+        select(self.tasks.run(), run_controller(self)).await;
         Ok(())
     }
 

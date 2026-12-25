@@ -61,6 +61,10 @@ run role-bridge-clippy clippy -p matter-rs -p matter-rs-config --no-default-feat
     --features role-bridge --all-targets -- -D warnings
 run role-bridge-test test -p matter-rs -p matter-rs-config --no-default-features \
     --features role-bridge
+# The workspace test run builds the engine with its controller, because it turns every
+# feature on. A bridge build has none: fewer sessions, a smaller timer queue and no
+# controller code. The engine's tests run in that build here.
+run engine-bridge-test test -p matter-rs-engine-rsmatter
 run default-build check -p matter-rs
 run deny deny check
 # The committed bundle of the web UI must be what the sources of the browser application

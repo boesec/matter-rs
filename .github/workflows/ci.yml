@@ -93,6 +93,9 @@ jobs:
         run: cargo clippy -p matter-rs -p matter-rs-config --no-default-features --features role-bridge --all-targets -- -D warnings
       - name: cargo test (minimal build)
         run: cargo test -p matter-rs -p matter-rs-config --no-default-features --features role-bridge
+      # The workspace test run builds the engine with its controller; a bridge build has none.
+      - name: cargo test (engine without the controller)
+        run: cargo test -p matter-rs-engine-rsmatter
       - name: cargo check (default features)
         run: cargo check -p matter-rs
 

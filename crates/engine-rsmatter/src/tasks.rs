@@ -10,6 +10,11 @@
 //! A task is polled when it was woken, not on every turn of the thread: every task has a waker
 //! of its own that notes the wake-up and passes it on to the thread's waker.
 //!
+//! A task's waker is its own, and embassy's timer queue has one entry for every waker that
+//! sleeps on a timer; the queue is small and overruns badly. A task therefore never sleeps
+//! on a timer itself: what needs timers runs in a slot of a gate (see the controller's
+//! module `gate`), whose few wakers stand in for the wakers of all tasks.
+//!
 //! Tasks belong to a group, a number the spawner chooses. [`LocalTasks::abort`] drops every
 //! task of a group; what a dropped task was doing ends where it stood, and whoever waits for
 //! its answer learns that from the dropped reply.
@@ -79,6 +84,9 @@ pub(crate) struct LocalTasks<'a> {
     aborted: RefCell<Vec<u64>>,
     /// The waker of the future that runs the set, to pick up a spawned task.
     runner: RefCell<Option<Waker>>,
+    /// How often a task was polled.
+    #[cfg(test)]
+    polls: std::cell::Cell<u64>,
 }
 
 impl<'a> LocalTasks<'a> {
@@ -89,6 +97,8 @@ impl<'a> LocalTasks<'a> {
             spawned: RefCell::new(Vec::new()),
             aborted: RefCell::new(Vec::new()),
             runner: RefCell::new(None),
+            #[cfg(test)]
+            polls: std::cell::Cell::new(0),
         }
     }
 
@@ -123,6 +133,12 @@ impl<'a> LocalTasks<'a> {
         self.tasks.borrow().len() + self.spawned.borrow().len()
     }
 
+    /// How often a task of the set was polled so far.
+    #[cfg(test)]
+    pub(crate) fn polls(&self) -> u64 {
+        self.polls.get()
+    }
+
     /// Runs the tasks; never completes. Every poll polls the tasks that were woken since the
     /// last one, and the tasks spawned meanwhile.
     pub(crate) async fn run(&self) {
@@ -144,6 +160,8 @@ impl<'a> LocalTasks<'a> {
             if !task.state.woken.swap(false, Ordering::AcqRel) {
                 return true;
             }
+            #[cfg(test)]
+            self.polls.set(self.polls.get() + 1);
             let mut context = Context::from_waker(&task.waker);
             task.future.as_mut().poll(&mut context).is_pending()
         });

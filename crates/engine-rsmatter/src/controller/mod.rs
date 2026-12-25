@@ -12,7 +12,10 @@
 //!   storage and finds them again.
 //! - [`commission`], [`interact`] and [`discovery`] are what the controller does on the wire.
 //!   Each request of the product runs as a task of its own (see [`crate::tasks`]), so a device
-//!   that does not answer holds up nobody else.
+//!   that does not answer holds up nobody else for longer than its own timeout.
+//! - [`gate`] bounds how many of those tasks talk to devices at the same time; the others
+//!   wait for their turn. It is also what keeps the engine's timers within embassy's timer
+//!   queue, see [`MAX_TIMERS`].
 //!
 //! This module is the product side: the [`ControllerHandle`] turns every call into a
 //! [`Command`] for the engine thread, and [`ControllerShared`] is the queue the thread fills
@@ -38,6 +41,7 @@ pub(crate) mod attestation;
 pub(crate) mod commission;
 pub(crate) mod discovery;
 pub(crate) mod fabric;
+pub(crate) mod gate;
 pub(crate) mod interact;
 pub(crate) mod signal;
 pub(crate) mod state;
@@ -45,6 +49,66 @@ pub(crate) mod state;
 /// How many paths one read, write or subscribe request may name: what fits one request
 /// message with room to spare. rs-matter sends a request in one message.
 pub(crate) const MAX_PATHS_PER_REQUEST: usize = 32;
+
+/// How many interactions with devices the controller has in progress at the same time: reads,
+/// writes, commands, subscribe requests and removals of its fabric from a device. Further
+/// ones wait for their turn in the order they were asked for.
+///
+/// Why 16. Each interaction in progress is an exchange the controller opened, most of them on
+/// a session it has to establish first after a start. The node has one receive and one send
+/// buffer and four responders for what devices open themselves, and after a power cut every
+/// device does open a session of its own to resume its subscription while the controller
+/// subscribes to all of them again
+/// (<https://github.com/project-chip/rs-matter/issues/721>). Devices that answer are served
+/// in milliseconds each, so the number of slots hardly matters for them: the report above has
+/// 50 devices subscribed again in under six seconds one after the other. The slots are there
+/// for the devices that do not answer, each of which holds one until its timeout: with 16 a
+/// dozen dead devices at the head of the queue delay nobody else. At the same time 16
+/// handshakes in flight take 16 of the 256 sessions of a controller build while they last,
+/// and leave the thread, the buffers and the timer queue (see [`MAX_TIMERS`]) to the
+/// sessions and reports that come in.
+pub(crate) const EXCHANGE_SLOTS: usize = 16;
+
+/// How many of the [`EXCHANGE_SLOTS`] the subscriptions being established hold at most. The
+/// rest is left to reads, writes and commands, which therefore never wait behind
+/// subscriptions only: a command to a lamp is not held up by two hundred subscriptions that
+/// are being renewed.
+pub(crate) const SUBSCRIBE_SLOTS: usize = 12;
+
+/// How many commissionings and discoveries are in progress at the same time; further ones
+/// wait for their turn. They have slots of their own, so that pairing a device never waits
+/// behind the interactions with the devices there are. rs-matter browses and resolves over
+/// DNS-SD one request at a time anyway, and a commissioning takes its device tens of seconds.
+pub(crate) const SETUP_SLOTS: usize = 4;
+
+/// How many entries of embassy's timer queue one engine thread needs at most.
+///
+/// The queue has one entry for every waker that sleeps on a timer, and an entry stays until
+/// its time has come. The wakers of an engine thread that ever sleep on a timer are:
+///
+/// - the thread's own, with which the node's jobs, the responders, the liveness watch of all
+///   subscriptions ([`state::Controller::watch`]) and the supervision of a stop are polled:
+///   one entry, whatever the number of jobs, because they share the waker;
+/// - one for each slot of the interactions ([`EXCHANGE_SLOTS`]);
+/// - one for each slot of the commissionings and discoveries ([`SETUP_SLOTS`]).
+///
+/// The tasks of the controller have wakers of their own, but none of them sleeps on a timer
+/// outside a slot: a task that waits for its turn waits for the slot, and an established
+/// subscription has no task. A node without a controller needs the first entry only.
+///
+/// That is 21 entries of the 128 a build with the feature `controller` has
+/// ([`TIMER_QUEUE`]), and it does not grow with the number of devices, subscriptions or
+/// requests. The queue is one for the process: the rest is room for further nodes in the
+/// same process, as in this crate's tests.
+pub(crate) const MAX_TIMERS: usize = 1 + EXCHANGE_SLOTS + SETUP_SLOTS;
+
+/// The size of embassy's timer queue in a build with the feature `controller`: the Cargo
+/// feature `generic-queue-128` of `embassy-time-queue-utils`, which this crate's feature
+/// selects. A build without it keeps the queue's default of 64.
+pub(crate) const TIMER_QUEUE: usize = 128;
+
+// One engine must leave most of the queue free.
+const _: () = assert!(SUBSCRIBE_SLOTS < EXCHANGE_SLOTS && MAX_TIMERS * 4 <= TIMER_QUEUE);
 
 /// The default number of subscriptions the controller holds at once.
 pub const DEFAULT_CONTROLLER_SUBSCRIPTIONS: usize = 64;
