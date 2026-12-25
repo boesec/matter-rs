@@ -53,6 +53,8 @@ behind a reverse proxy that adds TLS. The token travels in clear text.
 | `GET /pairing/code` | `403 token_required` | token |
 | `PUT /config`, `PUT /config/devices-file` | `403 token_required` | token |
 | `POST /config/reload` | `403 token_required` | token |
+| `GET /controller`, `/controller/nodes` | open to clients on the same machine | token |
+| Everything else under `/controller` | `403 token_required` | token |
 
 - The token is sent as `Authorization: Bearer <token>` and compared in constant time. A wrong or
   missing token is answered with `401` and logged with the client's address, never with the value
@@ -93,6 +95,10 @@ body may be at most 256 KiB (`413 body_too_large`).
 | `POST /config/devices-file/validate` | Body: the TOML text of a devices file. Checks the configuration with it; `valid` and the `diagnostics` of both files |
 | `PUT /config/devices-file` | Body: the TOML text; header `If-Match` with the entity tag. Validates, then replaces or creates the file. Always needs the token |
 
+In a build with the Cargo feature `role-controller`, `GET /status` also has `mode` (`bridge` or
+`controller`) and `controller`: `null` in bridge mode, else its `state` and, when it is not
+running, the `reason`. The routes of the controller are described [below](#the-controller).
+
 Status and devices describe the configuration the service runs with: the one it was started
 with, changed by every reload since. A written configuration takes effect with a reload, as far
 as a running service can apply it, and at the next start as a whole.
@@ -109,17 +115,18 @@ Every error has the same shape; `error` is a stable code, `message` is for peopl
 
 | Status | Codes |
 |---|---|
-| `400` | `bad_request` (the body is not UTF-8 text or cannot be read) |
+| `400` | `bad_request` (the body is not UTF-8 text or cannot be read), `invalid_request` (controller: an id in the path, the body or a member of it is unusable) |
 | `401` | `unauthorized` |
 | `403` | `token_required`, `not_local`, `host_not_allowed` |
-| `404`, `405` | `not_found`, `no_devices_file` (the configuration names none), `method_not_allowed` |
-| `409` | `reload_refused` (the reloaded file needs more endpoints than the node runs with) |
+| `404`, `405` | `not_found`, `no_devices_file` (the configuration names none), `method_not_allowed`, `unknown_node`, `unknown_commissioning` |
+| `409` | `reload_refused` (the reloaded file needs more endpoints than the node runs with), `not_controller_mode`, `commissioning_in_progress`, `too_many_nodes` |
 | `412` | `config_changed`, `devices_file_changed` (the answer carries the current `ETag`) |
 | `413` | `body_too_large` |
-| `422` | `invalid_config`, `invalid_devices_file` (with `diagnostics`) |
+| `422` | `invalid_config`, `invalid_devices_file` (with `diagnostics`), `invalid_pairing_code` |
 | `428` | `if_match_required` |
-| `500` | `config_unreadable`, `config_not_shown`, `config_not_written`, `devices_file_unreadable`, `devices_file_not_shown`, `devices_file_not_written`, `internal` |
-| `503` | `pairing_code_unavailable`, `reload_unavailable` |
+| `500` | `config_unreadable`, `config_not_shown`, `config_not_written`, `devices_file_unreadable`, `devices_file_not_shown`, `devices_file_not_written`, `internal`, `storage` (the controller could not write its state) |
+| `503` | `pairing_code_unavailable`, `reload_unavailable`, `controller_unavailable`, `stopping`, `busy` |
+| `504` | `timeout` (the controller did not answer in time) |
 
 Error messages and diagnostics never contain a secret.
 
@@ -323,3 +330,48 @@ The report, which is also the answer to a successful `POST /config/reload`:
 `GET /status` shows the last reload under `reload`, whatever its result and whoever asked for
 it, so a reload by signal can be checked there (or in the log). The report never contains a
 secret: it names ids and keys, not values.
+
+## The controller
+
+A build with the Cargo feature `role-controller` serves the controller under `/controller`: the
+same operations as `matter-rs nodes` on the command line, carried out by the same code. The
+[controller guide](controller.md) says what the controller is and how it is configured. A
+service that runs in bridge mode answers every one of these routes `409 not_controller_mode`; a
+build without the feature has no such routes (`404`).
+
+| Method and path | Answer |
+|---|---|
+| `GET /controller` | The controller's `state` (`running`, `failed` with a `reason`, `stopping`, `stopped`), its `fabric`, `max_nodes`, the `nodes` by state, the `commissioning` that runs or ended last, the `attestation` policy and trust roots, what went wrong with its `storage`, and the `removals` that ended |
+| `GET /controller/nodes` | The nodes: `node` (the id), `label`, `state`, `freshness` (`current` or `last-known`), and how many `endpoints` and `attributes` the controller knows. Nothing a device reported |
+| `GET /controller/nodes/{node}` | One node with its endpoints, device types, clusters and the last value of every attribute. Always needs the token |
+| `PUT /controller/nodes/{node}/label` | Body: `{"label": <text or null>}`. Sets or clears the controller's own name for the node. Always needs the token |
+| `DELETE /controller/nodes/{node}` | Removes the node; the query `wait_s` (default 30) says how long the answer may wait. `200` when it is gone, `202` while the device is still being told. Always needs the token |
+| `POST /controller/discover` | Body (optional): `{"window_s": 5, "discriminator": ..., "vendor_id": ..., "product_id": ...}`. The commissionable devices that announced themselves within the window. Always needs the token |
+| `POST /controller/commissioning` | Body: `{"code": <pairing code>, "label": <text, optional>}`. Starts a commissioning: `202` with the commissioning and a `Location` header. Always needs the token |
+| `GET /controller/commissioning/{id}` | The commissioning: `state` (`running`, `succeeded`, `failed`, `cancelled`), the `steps` so far, the attestation `findings`, and at the end the `error` or the device's ids. Always needs the token |
+| `DELETE /controller/commissioning/{id}` | Cancels it: `202` while it runs, `200` with its end when it had ended. Always needs the token |
+
+- **Who may read what.** The state and the list of nodes follow the rule of `/devices`: they
+  name nodes, states and counts. Everything a device reported (`GET /controller/nodes/{node}`)
+  may be private and needs the token, as does everything that looks for devices or changes
+  something.
+- **Commissioning** takes time and is a resource of its own: the `POST` answers at once, and the
+  commissioning goes on when the client goes away. Poll its address until `state` is no longer
+  `running`. The service keeps the commissioning that runs and the last one that ended. There is
+  one at a time (`409 commissioning_in_progress`, with the id of the one that runs), and a
+  device beyond `controller.max_nodes` is refused before anything is sent to it
+  (`409 too_many_nodes`). A commissioning that takes longer than three minutes is cancelled.
+- **How a commissioning fails.** Its `error` has a `code`: `invalid_pairing_code`;
+  `commissioning_failed` with the `step` it failed at (a wrong code shows as a device that is not
+  found or refuses the session); `attestation_rejected` with `findings`, the names of those the
+  policy does not accept, while the commissioning's own `findings` list every finding with its
+  detail and whether it is accepted; `cancelled` with a `reason`; `timeout`. In every case the
+  device is left commissionable.
+- **The pairing code** is a secret like the bridge's own: it is taken from the request body,
+  handed to the engine, never logged and never part of an answer.
+- **Removing** always removes the node from the controller. `fabric` says what happened on the
+  device: `removed`, or `may-remain` with the `reason` when the device could not be told. In the
+  second case the device still holds the controller's fabric until it is reset.
+- **A controller that is not running** (`state` is `failed`) answers every other route
+  `503 controller_unavailable` with the reason. The bridge and the rest of the API are not
+  affected.

@@ -13,6 +13,9 @@ default = []
 # Serving a static site next to the API (`Site`, `Server::with_site`): how the web UI is
 # delivered. Selected by the UI crate; without it nothing of it is compiled.
 site = []
+# The routes of the controller under `/controller`. Selected by the binary's `role-controller`
+# feature; without it none of them is compiled and the paths answer 404.
+controller = []
 
 [dependencies]
 # The configuration file is read, checked and redacted by the config crate; a build with this

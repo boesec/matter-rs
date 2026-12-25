@@ -196,6 +196,30 @@ impl Environment for WithDevices<'_> {
     }
 }
 
+/// A request to the controller that failed: a stable code, a sentence for people, and for
+/// some codes further members of the error object. Nothing in it may hold a secret or an
+/// attribute value.
+#[cfg(feature = "controller")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct ControllerFailure {
+    /// The stable name of the failure, such as `unknown_node`.
+    pub code: String,
+    /// What went wrong, for people.
+    pub message: String,
+    /// Further members of the error object.
+    pub details: serde_json::Map<String, serde_json::Value>,
+}
+
+/// The controller in the status of the service.
+#[cfg(feature = "controller")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControllerSummary {
+    /// `running`, `failed`, `stopping` or `stopped`.
+    pub state: String,
+    /// Why the controller is not running, when it failed.
+    pub reason: Option<String>,
+}
+
 /// What the management API serves. The service implements it over its supervisor and its
 /// configuration file; tests implement it with fixed data.
 ///
@@ -228,6 +252,46 @@ pub trait ManagementSource: Send + Sync + 'static {
             Err(Unavailable(String::from(
                 "this service does not reload its configuration",
             )))
+        })
+    }
+
+    /// The controller in one line; `None` for a service that runs in bridge mode, which is
+    /// the default.
+    #[cfg(feature = "controller")]
+    fn controller_summary(&self) -> Option<ControllerSummary> {
+        None
+    }
+
+    /// Asks the running controller for the operation `op` with `arguments`, the members of
+    /// a JSON object. The operations and their arguments are those of the service's control
+    /// socket: `state`, `nodes`, `node` (`node`), `discover` (`window_s`, `discriminator`,
+    /// `vendor_id`, `product_id`), `commission` (`code`, `label`; answers at once with the
+    /// commissioning as it begins), `commissioning` (`id`), `cancel` (`id`), `label` (`node`,
+    /// `label`) and `remove` (`node`, `wait_s`). The API calls the ones that show what
+    /// devices reported or change something for clients that presented the token only.
+    ///
+    /// The default is a service without a controller.
+    ///
+    /// # Errors
+    ///
+    /// The failure of the operation; `not_controller_mode` from a service that runs in
+    /// bridge mode.
+    #[cfg(feature = "controller")]
+    fn controller(
+        &self,
+        op: &'static str,
+        arguments: serde_json::Map<String, serde_json::Value>,
+    ) -> BoxFuture<'_, Result<serde_json::Value, ControllerFailure>> {
+        let _ = (op, arguments);
+        Box::pin(async {
+            Err(ControllerFailure {
+                code: String::from("not_controller_mode"),
+                message: String::from(
+                    "the service runs in bridge mode: set `mode = \"controller\"` in the \
+                     configuration and restart it to run the controller",
+                ),
+                details: serde_json::Map::new(),
+            })
         })
     }
 
