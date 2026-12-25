@@ -281,6 +281,16 @@ and attribute.
 
 ### The service binary as device under test
 
+**Both modes.** Every scenario of `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` that
+runs the service runs twice, `[bridge]` and `[controller]`: the same scenario with the same
+assertions, the second time on a configuration with `mode = "controller"` (and the ledger off, so
+no scenario talks to a public service). In controller mode the node is the bridge and a
+controller on the same port, and nothing the bridge shows may differ. Each mode has its own
+service state, chip-tool fabric and broker; the logs of the controller pass carry the mode in
+their names (`service-controller-1.log`, `service-chip-tool-controller/`). The pass needs a
+binary with `role-controller` and is skipped without one (a failure with
+`INTEROP_REQUIRE_DOCKER=1`).
+
 `scenarios/test_service.py` runs the service binary `matter-rs run` itself, as a third device
 under test next to the others: port `INTEROP_SERVICE_DUT_PORT` (5542), discriminator
 `INTEROP_SERVICE_DISCRIMINATOR` (3842), the harness passcode, the interface of
@@ -328,9 +338,11 @@ or the events of its start after a restart, its uptime after a silence.
 | `test_device_lives_its_whole_life_through_the_command_line[...]` | discover, commission (manual code on standard input), list, show (vendor and product id as the device has them), label, remove; the device confirms that the fabric is gone by announcing itself as commissionable again, or in its log |
 | `test_device_is_commissioned_and_shown_through_the_api[...]` | the same through the API with the QR text: `202` with the address of the commissioning, followed there to its end; both ways in show the same node; nothing is answered without the token |
 | `test_restarted_service_serves_last_known_then_current[...]` | the device is frozen, the service restarted: the node is there at once from disk, marked last known, on the same fabric; when the device goes on, the node is subscribed to again without a step and current |
+| `test_mode_changes_keep_the_controller_and_its_nodes[...]` | the service is stopped and started in bridge mode on the state of the controller, which holds a node: the bridge is not commissioned, counts no fabric and has its window open, no controller answers through the API, the socket or the command line; back in controller mode the fabric is the same, the node is there with what was known of it and becomes current again |
 | `test_subscription_survives_a_restart_of_the_device[...]` | after a restart of the device the node is subscribed and current again under the same subscription handle, and shows what only the restarted device can have reported: a higher reboot count, or the events of its start (the all-clusters app keeps its reboot count in the temporary directory of its container, so it does not grow there) |
 | `test_subscription_survives_a_silence_beyond_the_liveness_window[...]` | a frozen device turns last known with everything still served; when it is back the node is current again under the same handle and shows a later uptime |
 | `test_stopping_during_a_removal_leaves_no_entry[...]` | a removal of a frozen device is answered `202`; the service is stopped while it runs, exits with 0 within the stop timeout, and has neither the node nor a record of it after the restart |
+| `test_control_socket_refuses_another_user` | the command line run as `nobody` (through `sudo -n`) does not reach the controller: with the socket's mode `0600` the kernel refuses the connection, and with the mode loosened to `0666` on purpose the service answers `forbidden` and logs the refusal; the service's own user is served before and after. Skipped where `sudo -n -u nobody` does not work; a failure with `INTEROP_REQUIRE_SUDO=1` |
 | `test_service_logged_no_secret` | nothing either service printed at `debug` during all of the above carries a passcode, a pairing code, an onboarding payload or the API token; checked on the lines as the services printed them, before redaction |
 
 `scenarios/test_service_controller_scale.py` commissions `INTEROP_CONTROLLER_NODES` (50)
@@ -564,6 +576,7 @@ All settings are environment variables with defaults (`harness/config.py`):
 | `INTEROP_LOGS_DIR` | `tests/interop/logs` | Where logs are collected (emptied at session start) |
 | `INTEROP_READY_TIMEOUT` | `90` | Seconds to wait for the DUT's ready pattern |
 | `INTEROP_REQUIRE_DOCKER` | unset | `1`: missing Docker or images fail instead of skip |
+| `INTEROP_REQUIRE_SUDO` | unset | `1`: the scenario that needs a second user fails instead of skips when `sudo -n -u nobody` does not work |
 | `INTEROP_RUN_ID` | random | Suffix of container and volume names (`interop-<id>-<component>`) |
 | `INTEROP_ENGINE_DUT` | unset | Path of the built `onoff_node` example; without it the engine scenarios skip (fail with `INTEROP_REQUIRE_DOCKER=1`) |
 | `INTEROP_ENGINE_INTERFACE` | unset | Network interface the engine example announces on (`--interface`); the engine chooses one when unset |

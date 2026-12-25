@@ -37,11 +37,13 @@ from harness.process import HarnessError
 from harness.redact import Redactor
 from harness.servicedut import (
     BUILD_TIMEOUT,
+    CONTROLLER_MODE,
     REPOSITORY_ROOT,
     SERVICE_READY_PATTERN,
     STOP_TIMEOUT,
     ServiceBuild,
     ServiceProcess,
+    binary_features,
     cargo_target_dir,
 )
 
@@ -90,14 +92,6 @@ class ControllerFailure(Exception):
         """From the ``error`` object of the control socket and of a commissioning."""
         details = {key: value for key, value in error.items() if key not in ("code", "message")}
         return cls(str(error.get("code")), str(error.get("message")), details)
-
-
-def binary_features(binary: Path) -> list[str]:
-    """What ``matter-rs features`` lists for the binary."""
-    result = subprocess.run([str(binary), "features"], capture_output=True, text=True, timeout=30, check=False)
-    if result.returncode != 0:
-        raise HarnessError(f"{binary} features exited with {result.returncode}: {result.stderr.strip()}")
-    return result.stdout.split()
 
 
 def build_controller_binary(logger: logging.Logger, env: dict[str, str] | None = None) -> ServiceBuild:
@@ -274,6 +268,7 @@ class ControllerService:
         self.binary = binary
         self.name = name
         self.settings = settings
+        self.mode = CONTROLLER_MODE
         self.state_dir = work_dir / "state"
         self.config_path = work_dir / "config.toml"
         self.token = f"interop-{config.run_id}-controller-token"
@@ -306,7 +301,8 @@ class ControllerService:
         ).start()
         try:
             process.wait_for(SERVICE_READY_PATTERN, self._ready_timeout)
-            process.wait_for(CONTROLLER_READY_PATTERN, self._ready_timeout)
+            if self.mode == CONTROLLER_MODE:
+                process.wait_for(CONTROLLER_READY_PATTERN, self._ready_timeout)
         except HarnessError:
             process.stop()
             raise
@@ -348,6 +344,18 @@ class ControllerService:
             process.stop()
             self.process = None
         return code, seconds, process.lines
+
+    def set_mode(self, mode: str) -> None:
+        """Write ``mode`` into the configuration of the stopped service; the next start runs in
+        it on the same state directory."""
+        if self.process is not None:
+            raise HarnessError(f"{self.name} is running: the mode is read at the start")
+        text = self.config_path.read_text(encoding="utf-8")
+        current = f'mode = "{self.mode}"\n'
+        if not text.startswith(current):
+            raise HarnessError(f"the configuration of {self.name} does not begin with its mode")
+        self.config_path.write_text(f'mode = "{mode}"\n' + text[len(current) :], encoding="utf-8")
+        self.mode = mode
 
     def restart(self) -> ControllerService:
         """A clean stop and a start on the same state directory."""

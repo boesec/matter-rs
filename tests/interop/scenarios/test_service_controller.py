@@ -29,10 +29,14 @@ them (the bridge) or because the device counts on its own (its uptime and its re
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
+import os
 import re
 import shutil
 import signal
+import stat
+import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
@@ -53,6 +57,7 @@ from harness.config import (
 from harness.controllerservice import (
     ACCEPT_DEVELOPMENT_DEVICES,
     CANCELLED,
+    COMMAND_TIMEOUT,
     COMMISSION_TIMEOUT,
     CURRENT,
     FAILED,
@@ -117,6 +122,8 @@ REBOOT_COUNT_ATTRIBUTE = 0x0001
 UP_TIME_ATTRIBUTE = 0x0002
 # The node id of the bridge on its chip-tool's fabric.
 BRIDGE_CHIPTOOL_NODE_ID = 61
+# The user that is not the service's: present on every Linux, owner of nothing.
+OTHER_USER = "nobody"
 
 
 def unavailable(config: HarnessConfig, message: str) -> None:
@@ -650,6 +657,63 @@ def test_restarted_service_serves_last_known_then_current(service: ControllerSer
     assert on_off(CliOperator(service), node, device.light) is value
 
 
+def test_mode_changes_keep_the_controller_and_its_nodes(service: ControllerService, device: Device) -> None:
+    """The service runs in bridge mode on the state of the controller and then in controller
+    mode again. As a bridge it is commissioned by nobody, whatever the controller holds, and
+    serves no controller; the controller that comes back has its fabric and its node."""
+    node, api = commissioned(device), ApiOperator(service)
+    wait_current(api, node, RESUBSCRIBED_TIMEOUT)
+    before = summary(api, node)
+    assert before is not None
+    fabric = api.state()["fabric"]
+
+    def bridge_state() -> dict[str, Any]:
+        code, _, status = service.http("GET", "/status")
+        assert code == 200, status
+        return status
+
+    code, seconds, lines = service.terminate()
+    assert code == 0, f"the service exited with {code} after {seconds:.1f} s:\n" + "\n".join(lines[-40:])
+    service.set_mode("bridge")
+    try:
+        service.start()
+        # The controller's fabric is in the node's table; the bridge does not count it.
+        status = wait_for(
+            "the bridge on the controller's state reports its node as running",
+            lambda: current if (current := bridge_state())["node"]["running"] else None,
+            REPORT_TIMEOUT,
+        )
+        assert status["mode"] == "bridge", status
+        assert status["controller"] is None, status
+        assert status["node"]["commissioned"] is False, status
+        assert status["node"]["fabric_count"] == 0, status
+        wait_for(
+            "the bridge that nobody commissioned has its window open",
+            lambda: bridge_state()["node"]["window_open"],
+            REPORT_TIMEOUT,
+        )
+        code, _, refused = service.http("GET", "/controller/nodes")
+        assert (code, refused["error"]) == (409, "not_controller_mode"), refused
+        assert not (service.state_dir / "control.sock").exists(), "a control socket in bridge mode"
+        assert service.nodes("list").code == 1, "the command line reached a controller in bridge mode"
+        code, seconds, lines = service.terminate()
+        assert code == 0, f"the bridge exited with {code} after {seconds:.1f} s:\n" + "\n".join(lines[-40:])
+    finally:
+        service.stop()
+        service.set_mode("controller")
+        service.start()
+
+    assert api.state()["fabric"] == fabric, "the controller is on another fabric after bridge mode"
+    after = summary(api, node)
+    assert after is not None, "the controller lost its node in bridge mode"
+    assert (after["endpoints"], after["attributes"], after["label"]) == (
+        before["endpoints"],
+        before["attributes"],
+        before["label"],
+    )
+    wait_current(api, node, RESUBSCRIBED_TIMEOUT)
+
+
 def test_subscription_survives_a_restart_of_the_device(service: ControllerService, device: Device) -> None:
     """A device that restarts is subscribed to as before, and what it then reports arrives."""
     node, api = commissioned(device), ApiOperator(service)
@@ -736,6 +800,75 @@ def test_stopping_during_a_removal_leaves_no_entry(service: ControllerService, d
     finally:
         device.thaw()
     device.node = None
+
+
+def other_user() -> str:
+    """The user the socket is tried as: ``nobody``, reached with ``sudo`` without a password.
+    Skips where that is not possible; ``INTEROP_REQUIRE_SUDO=1`` makes it a failure."""
+    try:
+        probe = subprocess.run(["sudo", "-n", "-u", OTHER_USER, "true"], capture_output=True, timeout=30, check=False)
+        reason = "" if probe.returncode == 0 else probe.stderr.decode("utf-8", errors="replace").strip()
+    except (OSError, subprocess.TimeoutExpired) as error:
+        reason = str(error)
+    if reason:
+        message = f"no command can be run as {OTHER_USER} with `sudo -n` ({reason})"
+        if os.environ.get("INTEROP_REQUIRE_SUDO", "") not in ("", "0", "false"):
+            pytest.fail(f"{message}, and INTEROP_REQUIRE_SUDO is set")
+        pytest.skip(f"{message}; set INTEROP_REQUIRE_SUDO=1 to make this a failure")
+    return OTHER_USER
+
+
+def test_control_socket_refuses_another_user(strict_service: ControllerService) -> None:
+    """Another user of the machine does not reach the controller: the socket's mode keeps
+    them out, and a socket whose mode was loosened by hand still answers them with a refusal,
+    because the service asks the kernel who is on the other end."""
+    user = other_user()
+    state = strict_service.state_dir
+    work = state.parent
+    socket_path = state / "control.sock"
+    own = strict_service.nodes("status")
+    assert own.code == 0, own.stderr
+
+    # The other user needs a program it can run and a way to the socket: a copy of the binary
+    # in a directory open to all, and the two directories above the socket opened for the
+    # time of the test. The files in the state directory keep their mode.
+    stage = Path(tempfile.mkdtemp(prefix="interop-controller-other-user-"))
+    modes = {path: stat.S_IMODE(path.stat().st_mode) for path in (work, state, socket_path)}
+    assert modes[socket_path] == 0o600, f"the socket has mode {modes[socket_path]:o}"
+    try:
+        stage.chmod(0o755)
+        client = stage / "matter-rs"
+        shutil.copy2(strict_service.binary, client)
+        client.chmod(0o755)
+        work.chmod(0o755)
+        state.chmod(0o755)
+
+        def as_other() -> subprocess.CompletedProcess[str]:
+            command = ["sudo", "-n", "-u", user, str(client), "nodes", "--state-dir", str(state), "--json", "status"]
+            return subprocess.run(command, capture_output=True, text=True, timeout=COMMAND_TIMEOUT, check=False)
+
+        # Mode 0600: the kernel does not let the other user connect.
+        closed = as_other()
+        assert closed.returncode == 1, f"{closed.stdout} / {closed.stderr}"
+        assert "is for the user of the service and for root" in closed.stderr, closed.stderr
+        assert "running" not in closed.stdout, closed.stdout
+
+        # The mode loosened on purpose: the connection comes about and the service refuses it.
+        socket_path.chmod(0o666)
+        refused = as_other()
+        assert refused.returncode == 1, f"{refused.stdout} / {refused.stderr}"
+        answer = json.loads(refused.stdout)
+        assert answer["error"]["code"] == "forbidden", answer
+        assert "fabric" not in refused.stdout, refused.stdout
+        strict_service.running().wait_for(r"a connection to the control socket was refused", COMMAND_TIMEOUT)
+    finally:
+        for path, mode in modes.items():
+            path.chmod(mode)
+        shutil.rmtree(stage, ignore_errors=True)
+
+    # The service's own user is served as before.
+    again = strict_service.nodes("status")
+    assert again.code == 0, again.stderr
 
 
 def test_service_logged_no_secret(service: ControllerService, strict_service: ControllerService) -> None:

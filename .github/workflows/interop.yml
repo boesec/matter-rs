@@ -36,6 +36,9 @@ jobs:
     timeout-minutes: 60
     env:
       INTEROP_REQUIRE_DOCKER: "1"
+      # The runner has sudo without a password: the scenario that tries the control socket
+      # as another user must run, not skip.
+      INTEROP_REQUIRE_SUDO: "1"
       PYTHONPATH: .
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
