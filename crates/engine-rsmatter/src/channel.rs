@@ -29,9 +29,12 @@ struct ReplyInner<T> {
     value: Option<T>,
     closed: bool,
     waker: Option<Waker>,
-    /// Whether the future was dropped: nobody waits for the reply any more.
+    /// Whether the future was dropped: nobody waits for the reply any more. Only the
+    /// controller's requests can wait long enough on the engine thread for that to matter.
+    #[cfg(feature = "controller")]
     abandoned: bool,
     /// The waker of the engine-side task that waits to learn that.
+    #[cfg(feature = "controller")]
     engine: Option<Waker>,
 }
 
@@ -42,7 +45,9 @@ impl<T> Reply<T> {
             value: None,
             closed: false,
             waker: None,
+            #[cfg(feature = "controller")]
             abandoned: false,
+            #[cfg(feature = "controller")]
             engine: None,
         }));
         (
@@ -113,6 +118,7 @@ impl<T> Future for ReplyFuture<T> {
     }
 }
 
+#[cfg(feature = "controller")]
 impl<T> Drop for ReplyFuture<T> {
     /// Tells the engine thread that nobody waits for the reply any more.
     fn drop(&mut self) {
