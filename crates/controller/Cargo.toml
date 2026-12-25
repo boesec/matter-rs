@@ -17,6 +17,9 @@ std = ["matter-rs-engine/std", "thiserror/std"]
 # The controller contract of the facade is a feature of the facade, off by default.
 matter-rs-engine = { workspace = true, features = ["controller"] }
 thiserror = { workspace = true }
+# The log facade the registry writes to: node ids, paths and record keys, never values. It is
+# `no_std` and already in the dependency graph through the engine implementation.
+log = { workspace = true }
 
 [dev-dependencies]
 matter-rs-engine = { workspace = true, features = ["testing"] }

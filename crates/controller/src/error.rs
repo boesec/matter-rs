@@ -45,6 +45,12 @@ pub enum Error {
     /// unsubscribed, or ended with the engine.
     #[error("unknown subscription handle {0}")]
     UnknownSubscriptionHandle(SubscriptionHandle),
+    /// The registry has the node already.
+    #[error("node {0} is in the registry already")]
+    NodeAlreadyKnown(NodeId),
+    /// The registry does not have the node, or is removing it.
+    #[error("node {0} is not in the registry")]
+    UnknownNode(NodeId),
 }
 
 #[cfg(test)]
@@ -75,6 +81,14 @@ mod tests {
             "0x0000000000000000 is no operational node id"
         );
         assert_eq!(Error::NodeIdsExhausted.to_string(), "no node id is left");
+        assert_eq!(
+            Error::NodeAlreadyKnown(NodeId::new(2)).to_string(),
+            "node 0x0000000000000002 is in the registry already"
+        );
+        assert_eq!(
+            Error::UnknownNode(NodeId::new(2)).to_string(),
+            "node 0x0000000000000002 is not in the registry"
+        );
         assert_eq!(
             Error::UnknownFinding {
                 term: String::from("unknown-paa")

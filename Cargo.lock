@@ -2424,6 +2424,7 @@ dependencies = [
 name = "matter-rs-controller"
 version = "0.0.0"
 dependencies = [
+ "log",
  "matter-rs-engine",
  "proptest",
  "thiserror 2.0.21",

@@ -26,8 +26,11 @@
 //!   when a subscription is lost, at once when the node announces itself, and delivers no
 //!   event of a device twice. Time and sleeping are injected through its [`Timer`]; the state
 //!   machine underneath ([`SubscriptionMachine`]) does no input or output at all.
-//!
-//! The registry of commissioned nodes is not here yet.
+//! - **The registry of commissioned nodes** ([`registry`]): for every node its structure and
+//!   the last value of every attribute, from one subscription per node to everything it has.
+//!   The [`Registry`] writes both to the storage, serves them after a restart before any
+//!   device has answered, says of every value whether it is current or last known, follows
+//!   changes of structure, and removes a node also when its device is gone.
 //!
 //! # Example
 //!
@@ -70,10 +73,15 @@ pub mod attestation;
 pub mod backoff;
 mod error;
 mod node_id;
+pub mod registry;
 pub mod subscription;
 
 pub use error::Error;
 pub use node_id::{NODE_ID_KEY, NodeIdAllocator};
+pub use registry::{
+    FabricRemoval, Freshness, NodeState, NodeStructure, NodeView, Registry, RegistryConfig,
+    RegistryEvent,
+};
 pub use subscription::{
     ManagerEvent, SubscriptionEvent, SubscriptionHandle, SubscriptionMachine, SubscriptionManager,
     Timer,
