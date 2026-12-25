@@ -62,6 +62,11 @@ CONTROLLED_MATTERJS_DISCRIMINATOR = 0x555
 CONTROLLED_MATTERJS_PRODUCT_ID = 0x8002
 CONTROLLED_ALL_CLUSTERS_PORT = 5551
 CONTROLLED_ALL_CLUSTERS_DISCRIMINATOR = 0xAAA
+# A second all-clusters app, which the controller shares with chip-tool as a further
+# administrator, and the discriminator of the windows that are opened on it.
+SHARED_ALL_CLUSTERS_PORT = 5552
+SHARED_ALL_CLUSTERS_DISCRIMINATOR = 0xBBB
+SHARED_WINDOW_DISCRIMINATOR = 0x444
 ALL_CLUSTERS_APP = "/root/chip-all-clusters-app"
 # What the all-clusters-app of the certification image says about itself (its example
 # configuration); the QR text carries both ids.
@@ -274,7 +279,18 @@ class HarnessConfig:
             product_id=CONTROLLED_MATTERJS_PRODUCT_ID,
         )
 
-    def controlled_all_clusters(self) -> ControlledDevice:
+    def shared_all_clusters(self) -> ControlledDevice:
+        """A ``chip-all-clusters-app`` of its own for the scenarios with two administrators."""
+        return self.controlled_all_clusters(
+            "shared-all-clusters", SHARED_ALL_CLUSTERS_PORT, SHARED_ALL_CLUSTERS_DISCRIMINATOR
+        )
+
+    def controlled_all_clusters(
+        self,
+        component: str = "controlled-all-clusters",
+        port: int = CONTROLLED_ALL_CLUSTERS_PORT,
+        discriminator: int = CONTROLLED_ALL_CLUSTERS_DISCRIMINATOR,
+    ) -> ControlledDevice:
         """The ``chip-all-clusters-app`` of the certification image, for the controller under test.
 
         It runs on the host network like every counterpart. The D-Bus socket is mounted as for
@@ -282,18 +298,18 @@ class HarnessConfig:
         Avahi daemon; a build with its own mDNS responder does not use it. Its state lives in a
         named volume; its on/off light is endpoint 1.
         """
-        container = self.container_name("controlled-all-clusters")
-        volume = self.volume_name("controlled-all-clusters")
+        container = self.container_name(component)
+        volume = self.volume_name(component)
         command = run_command(
             self.chip_image,
             (
                 ALL_CLUSTERS_APP,
                 "--discriminator",
-                str(CONTROLLED_ALL_CLUSTERS_DISCRIMINATOR),
+                str(discriminator),
                 "--passcode",
                 str(self.passcode),
                 "--secured-device-port",
-                str(CONTROLLED_ALL_CLUSTERS_PORT),
+                str(port),
                 "--KVS",
                 "/state/kvs",
             ),
@@ -305,7 +321,7 @@ class HarnessConfig:
             security_opts=DBUS_CLIENT_SECURITY_OPTS,
         )
         spec = DutSpec(
-            name="controlled-all-clusters-app",
+            name=f"{component}-app",
             command=command,
             ready_pattern=ALL_CLUSTERS_READY_PATTERN,
             ready_timeout=self.ready_timeout,
@@ -316,7 +332,7 @@ class HarnessConfig:
         return ControlledDevice(
             spec=spec,
             passcode=self.passcode,
-            discriminator=CONTROLLED_ALL_CLUSTERS_DISCRIMINATOR,
+            discriminator=discriminator,
             vendor_id=ALL_CLUSTERS_VENDOR_ID,
             product_id=ALL_CLUSTERS_PRODUCT_ID,
         )

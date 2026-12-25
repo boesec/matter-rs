@@ -18,6 +18,7 @@ The binary comes from ``INTEROP_SERVICE_DUT`` when that names a file; otherwise
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -139,6 +140,8 @@ def build_controller_binary(logger: logging.Logger, env: dict[str, str] | None =
 
 # The text of a QR code, as opposed to the `MT:...` a help text shows.
 ONBOARDING_PAYLOAD = re.compile(r"MT:[A-Z0-9.\-]{8,}")
+# A number of the shape of a manual pairing code.
+MANUAL_CODE_SHAPE = re.compile(r"(?<![0-9])(?:[0-9]{11}|[0-9]{21})(?![0-9])")
 
 
 class SecretWatch:
@@ -149,18 +152,36 @@ class SecretWatch:
     The redactor also masks anything of the shape of a pairing code, which an id in a log can
     have by chance; a redaction mark in a stored log therefore does not say that a secret was
     printed. This does.
+
+    A pairing code that the process made itself (the code of a commissioning window it opened
+    on a device) is not known when the process could have printed it: the harness learns it
+    from the answer, after the lines of the request. So a digest of every number of the shape
+    of a manual pairing code is kept, never the number, and :meth:`printed` says afterwards
+    whether a code was among them.
     """
 
     def __init__(self, redactor: Redactor) -> None:
         self._redactor = redactor
         self.lines = 0
         self.secret_lines: list[int] = []
+        self._digests: set[bytes] = set()
+
+    @staticmethod
+    def _digest(text: str) -> bytes:
+        return hashlib.sha256(text.encode()).digest()
 
     def redact(self, text: str) -> str:
         self.lines += 1
         if ONBOARDING_PAYLOAD.search(text) or any(secret in text for secret in self._redactor.secrets):
             self.secret_lines.append(self.lines)
+        for match in MANUAL_CODE_SHAPE.finditer(text):
+            self._digests.add(self._digest(match.group(0)))
         return self._redactor.redact(text)
+
+    def printed(self, manual_code: str) -> bool:
+        """Whether the process ever printed this manual pairing code, also before the harness
+        knew it."""
+        return self._digest(manual_code) in self._digests
 
 
 @dataclass(frozen=True)
@@ -235,6 +256,17 @@ def controller_config_text(config: HarnessConfig, state_dir: Path, settings: Con
     return "\n".join(lines)
 
 
+# The members of an answer that are pairing codes: those of a window the controller opened.
+WINDOW_CODES = ("manual_code", "qr_text")
+
+
+def window_codes(answer: Any) -> list[str]:
+    """The pairing codes an answer carries, if it is the answer to an opened window."""
+    if not isinstance(answer, dict):
+        return []
+    return [answer[key] for key in WINDOW_CODES if isinstance(answer.get(key), str)]
+
+
 @dataclass
 class CommandResult:
     """How a ``matter-rs nodes`` command ended; both outputs are redacted."""
@@ -242,6 +274,9 @@ class CommandResult:
     code: int
     stdout: str
     stderr: str
+    # The answer as the command printed it, when the caller asked for it: the one answer that
+    # carries pairing codes, which the redacted output no longer has.
+    revealed: Any = None
 
     def json(self) -> Any:
         try:
@@ -319,6 +354,26 @@ class ControllerService:
         """How many lines the service printed, over all starts."""
         return self._watch.lines
 
+    @property
+    def logs_root(self) -> Path:
+        """The directory of everything the harness stores of this run."""
+        return self._logs_dir.parent
+
+    def printed(self, manual_code: str) -> bool:
+        """Whether the service ever printed this manual pairing code, over all starts."""
+        return self._watch.printed(manual_code)
+
+    def _reveal(self, raw: str) -> Any:
+        """The answer in ``raw`` as it is, with its pairing codes, which become secrets of the
+        redactor before anything of the answer is logged. ``None`` when ``raw`` is no JSON."""
+        try:
+            answer = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+        for code in window_codes(answer):
+            self._redactor.add_secret(code)
+        return answer
+
     def running(self) -> ServiceProcess:
         if self.process is None:
             raise HarnessError(f"{self.name} is not running")
@@ -382,8 +437,17 @@ class ControllerService:
         """The command line of ``matter-rs nodes --json`` with ``arguments``."""
         return [str(self.binary), "nodes", "--state-dir", str(self.state_dir), "--json", *arguments]
 
-    def nodes(self, *arguments: str, stdin: str | None = None, timeout: float = COMMAND_TIMEOUT) -> CommandResult:
-        """Run ``matter-rs nodes --json`` with ``arguments``; ``stdin`` is what it reads there."""
+    def nodes(
+        self,
+        *arguments: str,
+        stdin: str | None = None,
+        timeout: float = COMMAND_TIMEOUT,
+        reveal: bool = False,
+    ) -> CommandResult:
+        """Run ``matter-rs nodes --json`` with ``arguments``; ``stdin`` is what it reads there.
+
+        With ``reveal`` the result also holds the answer before redaction, for the command
+        whose answer is a pairing code; what is logged is redacted all the same."""
         self._commands += 1
         command = self.nodes_command(*arguments)
         self._logger.info("%s: nodes %s", self.name, " ".join(arguments))
@@ -394,10 +458,14 @@ class ControllerService:
             timeout=timeout,
             check=False,
         )
+        raw = completed.stdout.decode("utf-8", errors="replace")
+        # Before the redaction below, so that the codes are masked as secrets there.
+        revealed = self._reveal(raw) if reveal else None
         result = CommandResult(
             completed.returncode,
-            self._redactor.redact(completed.stdout.decode("utf-8", errors="replace")),
+            self._redactor.redact(raw),
             self._redactor.redact(completed.stderr.decode("utf-8", errors="replace")),
+            revealed,
         )
         log = self._logs_dir / f"{self.name}-nodes.log"
         with log.open("a", encoding="utf-8") as file:
@@ -425,8 +493,12 @@ class ControllerService:
         *,
         token: bool = True,
         timeout: float = COMMAND_TIMEOUT,
+        reveal: bool = False,
     ) -> tuple[int, dict[str, str], Any]:
-        """One request to ``/api/v1<path>``: the status, the headers (lower case) and the JSON."""
+        """One request to ``/api/v1<path>``: the status, the headers (lower case) and the JSON.
+
+        The JSON is redacted, unless ``reveal`` asks for the answer as it is: the one answer
+        that carries pairing codes."""
         if self.settings.api_port is None:
             raise HarnessError(f"{self.name} has no management API")
         request = urllib.request.Request(
@@ -443,8 +515,12 @@ class ControllerService:
                 status, headers, raw = response.status, response.headers, response.read()
         except urllib.error.HTTPError as error:
             status, headers, raw = error.code, error.headers, error.read()
-        text = self._redactor.redact(raw.decode("utf-8", errors="replace"))
+        decoded = raw.decode("utf-8", errors="replace")
+        revealed = self._reveal(decoded) if reveal else None
+        text = self._redactor.redact(decoded)
         self._logger.info("%s: %s %s -> %d", self.name, method, path, status)
+        if revealed is not None:
+            return status, {key.lower(): value for key, value in headers.items()}, revealed
         try:
             value = json.loads(text) if text else None
         except json.JSONDecodeError as error:
@@ -480,6 +556,26 @@ class Operator:
     def remove(self, node: int, wait: int = 120) -> dict[str, Any]:
         raise NotImplementedError
 
+    def open_window(self, node: int, minutes: int | None = None) -> dict[str, Any]:
+        """Open a commissioning window on the node's device. The answer carries the window's
+        pairing codes as they are; they are secrets of the redactor from here on."""
+        raise NotImplementedError
+
+    def close_window(self, node: int) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def admins(self, node: int) -> list[dict[str, Any]]:
+        """The administrators the node's device has now."""
+        raise NotImplementedError
+
+    def remove_admin(
+        self, node: int, fabric_index: int, vendor_id: int | None = None, fabric_id: str | None = None
+    ) -> dict[str, Any]:
+        """Remove another administrator; ``vendor_id`` and ``fabric_id`` are the confirmation.
+        Without them the command line confirms with what the device lists and the API sends
+        no confirmation at all."""
+        raise NotImplementedError
+
 
 class CliOperator(Operator):
     """The command line ``matter-rs nodes``."""
@@ -489,9 +585,11 @@ class CliOperator(Operator):
     def __init__(self, service: ControllerService) -> None:
         self._service = service
 
-    def _ask(self, *arguments: str, stdin: str | None = None, timeout: float = COMMAND_TIMEOUT) -> Any:
-        result = self._service.nodes(*arguments, stdin=stdin, timeout=timeout)
-        answer = result.json()
+    def _ask(
+        self, *arguments: str, stdin: str | None = None, timeout: float = COMMAND_TIMEOUT, reveal: bool = False
+    ) -> Any:
+        result = self._service.nodes(*arguments, stdin=stdin, timeout=timeout, reveal=reveal)
+        answer = result.revealed if reveal and result.revealed is not None else result.json()
         if result.code != 0:
             if result.code != 1 or not isinstance(answer, dict) or "error" not in answer:
                 raise HarnessError(f"nodes {' '.join(arguments)} exited with {result.code}: {result.stderr}")
@@ -528,6 +626,29 @@ class CliOperator(Operator):
     def remove(self, node: int, wait: int = 120) -> dict[str, Any]:
         return self._ask("remove", str(node), "--wait", str(wait), timeout=wait + COMMAND_TIMEOUT)
 
+    def open_window(self, node: int, minutes: int | None = None) -> dict[str, Any]:
+        arguments = ["window", "open", str(node)]
+        if minutes is not None:
+            arguments += ["--minutes", str(minutes)]
+        return self._ask(*arguments, timeout=2 * COMMAND_TIMEOUT, reveal=True)
+
+    def close_window(self, node: int) -> dict[str, Any]:
+        return self._ask("window", "close", str(node), timeout=2 * COMMAND_TIMEOUT)
+
+    def admins(self, node: int) -> list[dict[str, Any]]:
+        return self._ask("admins", "list", str(node), timeout=2 * COMMAND_TIMEOUT)["admins"]
+
+    def remove_admin(
+        self, node: int, fabric_index: int, vendor_id: int | None = None, fabric_id: str | None = None
+    ) -> dict[str, Any]:
+        # Standard input is no terminal here, so nothing is asked: `--yes` is the confirmation.
+        arguments = ["admins", "remove", str(node), str(fabric_index), "--yes"]
+        if vendor_id is not None:
+            arguments += ["--vendor-id", str(vendor_id)]
+        if fabric_id is not None:
+            arguments += ["--fabric-id", fabric_id]
+        return self._ask(*arguments, timeout=3 * COMMAND_TIMEOUT)
+
 
 class ApiOperator(Operator):
     """The management API under ``/api/v1/controller``."""
@@ -545,8 +666,9 @@ class ApiOperator(Operator):
         *,
         expect: tuple[int, ...] = (200,),
         timeout: float = COMMAND_TIMEOUT,
+        reveal: bool = False,
     ) -> Any:
-        status, _, answer = self._service.http(method, f"/controller{path}", body, timeout=timeout)
+        status, _, answer = self._service.http(method, f"/controller{path}", body, timeout=timeout, reveal=reveal)
         if status in expect:
             return answer
         if isinstance(answer, dict) and "error" in answer:
@@ -604,6 +726,25 @@ class ApiOperator(Operator):
 
     def remove(self, node: int, wait: int = 120) -> dict[str, Any]:
         return self._ask("DELETE", f"/nodes/{node}?wait_s={wait}", expect=(200, 202), timeout=wait + COMMAND_TIMEOUT)
+
+    def open_window(self, node: int, minutes: int | None = None) -> dict[str, Any]:
+        body = None if minutes is None else {"minutes": minutes}
+        return self._ask("POST", f"/nodes/{node}/window", body, timeout=2 * COMMAND_TIMEOUT, reveal=True)
+
+    def close_window(self, node: int) -> dict[str, Any]:
+        return self._ask("DELETE", f"/nodes/{node}/window", timeout=2 * COMMAND_TIMEOUT)
+
+    def admins(self, node: int) -> list[dict[str, Any]]:
+        return self._ask("GET", f"/nodes/{node}/admins", timeout=2 * COMMAND_TIMEOUT)["admins"]
+
+    def remove_admin(
+        self, node: int, fabric_index: int, vendor_id: int | None = None, fabric_id: str | None = None
+    ) -> dict[str, Any]:
+        confirmation = [
+            f"{key}={value}" for key, value in (("vendor_id", vendor_id), ("fabric_id", fabric_id)) if value is not None
+        ]
+        query = "?" + "&".join(confirmation) if confirmation else ""
+        return self._ask("DELETE", f"/nodes/{node}/admins/{fabric_index}{query}", timeout=3 * COMMAND_TIMEOUT)
 
 
 def attribute(node: dict[str, Any], endpoint: int, cluster: int, attribute_id: int) -> Any:
