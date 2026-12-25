@@ -50,6 +50,10 @@ $steps = @(
     # schema export), which must be refused clearly. Tests that need an optional feature are gated on it.
     @{ Name = 'role-bridge-clippy'; Args = @('clippy', '-p', 'matter-rs', '-p', 'matter-rs-config', '--no-default-features', '--features', 'role-bridge', '--all-targets', '--', '-D', 'warnings') },
     @{ Name = 'role-bridge-test';   Args = @('test', '-p', 'matter-rs', '-p', 'matter-rs-config', '--no-default-features', '--features', 'role-bridge') },
+    # The workspace test run builds the engine with its controller, because it turns every
+    # feature on. A bridge build has none: fewer sessions, a smaller timer queue and no
+    # controller code. The engine's tests run in that build here.
+    @{ Name = 'engine-bridge-test'; Args = @('test', '-p', 'matter-rs-engine-rsmatter') },
     @{ Name = 'default-build'; Args = @('check', '-p', 'matter-rs') },
     @{ Name = 'deny';          Args = @('deny', 'check') }
 )
