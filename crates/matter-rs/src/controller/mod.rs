@@ -127,6 +127,10 @@ pub(crate) enum CancelReason {
     /// The operator asked for it.
     Requested,
     /// The client that follows it over the control socket went away.
+    #[cfg_attr(
+        not(unix),
+        allow(dead_code, reason = "for the control socket, which is Unix only")
+    )]
     ClientGone,
     /// The service is stopping.
     Stopping,
@@ -241,6 +245,10 @@ impl Commissioning {
 
     /// How it ended, for a client that waited for the end: the commissioning, or its failure
     /// with the id of the commissioning in it.
+    #[cfg_attr(
+        not(unix),
+        allow(dead_code, reason = "for the control socket, which is Unix only")
+    )]
     pub(crate) fn outcome(&self) -> Option<Result<Value, Failure>> {
         match &self.progress {
             Progress::Running => None,
@@ -461,6 +469,10 @@ impl ControllerService {
     }
 
     /// Follows the commissionings: the receiver sees every change of the one that runs.
+    #[cfg_attr(
+        not(unix),
+        allow(dead_code, reason = "for the control socket, which is Unix only")
+    )]
     pub(crate) fn follow(&self) -> watch::Receiver<Option<Arc<Commissioning>>> {
         self.commissioning.clone()
     }

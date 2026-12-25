@@ -57,8 +57,16 @@ async fn status_reports_version_node_and_adapters() {
         "{:?}",
         answer.headers
     );
+    let mut status = answer.json();
+    // A build with the controller's routes also says what the service runs as: this source is
+    // a service in bridge mode.
+    if cfg!(feature = "controller") {
+        let object = status.as_object_mut().expect("an object");
+        assert_eq!(object.remove("mode"), Some(json!("bridge")));
+        assert_eq!(object.remove("controller"), Some(Value::Null));
+    }
     assert_eq!(
-        answer.json(),
+        status,
         json!({
             "version": "1.2.3",
             "node": {
@@ -313,6 +321,9 @@ async fn without_a_token_reads_are_open_to_local_clients_only() {
                 // shows as well that the request passed the gate.
                 let passed = if route.path.contains("/devices-file") {
                     StatusCode::NOT_FOUND
+                } else if route.path.contains("/controller") {
+                    // Likewise for a service in bridge mode, which this source is.
+                    StatusCode::CONFLICT
                 } else {
                     StatusCode::OK
                 };
