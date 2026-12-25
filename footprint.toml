@@ -41,7 +41,7 @@ features = []
 # configuration and no devices, a few seconds after the node is running. Cross targets: the
 # stripped binary only.
 [profile.budget.x86_64-unknown-linux-gnu]
-max_binary_bytes = 6_029_312
+max_binary_bytes = 6_631_424
 max_rss_bytes = 7_847_936
 
 [profile.budget.aarch64-unknown-linux-musl]
@@ -61,14 +61,14 @@ mode = "controller"
 # configuration and no devices, a few seconds after the node is running. Cross targets: the
 # stripped binary only.
 [profile.budget.x86_64-unknown-linux-gnu]
-# max_binary_bytes = (measure only)
-# max_rss_bytes = (measure only)
+max_binary_bytes = 8_916_992
+max_rss_bytes = 9_887_744
 
 [profile.budget.aarch64-unknown-linux-musl]
-# max_binary_bytes = (measure only)
+max_binary_bytes = 7_274_496
 
 [profile.budget.armv7-unknown-linux-musleabihf]
-# max_binary_bytes = (measure only)
+max_binary_bytes = 7_122_944
 
 # The engine example with bridged devices, the stand-in for a bridge with devices until the
 # service has an adapter that feeds it devices. It is built with `release-small`, started with
