@@ -588,7 +588,7 @@ mod tlv;
 #[cfg(feature = "controller")]
 pub use controller::DEFAULT_CONTROLLER_SUBSCRIPTIONS;
 #[cfg(feature = "controller")]
-pub use controller::commission::attestation::{
+pub use controller::attestation::{
     KEY_ID_LEN, NotATrustRoot, fuzz_attestation_response, paa_key_id,
 };
 pub use engine::{DEFAULT_ENDPOINT_CAPACITY, DEFAULT_RESPONSE_TIMEOUT, RsMatterEngine};

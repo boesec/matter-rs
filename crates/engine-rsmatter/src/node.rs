@@ -463,13 +463,6 @@ impl<C: Crypto> ControllerSide for ControllerContext<'_, '_, C> {
     }
 
     async fn handle<K: KvBlobStoreAccess>(&self, command: crate::controller::Command, kv: K) {
-        // What a controller that is started trusts is kept by the attestation check, which
-        // runs on this thread; a start while one runs is refused and changes nothing.
-        if let crate::controller::Command::Start { trust, .. } = &command
-            && !self.link.controller.is_active()
-        {
-            crate::controller::commission::attestation::set_trust(trust);
-        }
         handle_command(command, self, kv).await;
     }
 }
