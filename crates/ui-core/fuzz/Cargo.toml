@@ -1,6 +1,6 @@
 [package]
 name = "matter-rs-ui-core-fuzz"
-description = "Fuzz targets of the web UI's forms, run with cargo-fuzz."
+description = "Fuzz targets of the web UI's forms and of its controller page, run with cargo-fuzz."
 version = "0.0.0"
 edition = "2024"
 license = "Apache-2.0"
@@ -19,6 +19,13 @@ serde_json = "1.0"
 # `crates/config/fuzz/README.md` for how the fuzz crates are run, locally and in CI.
 [workspace]
 members = ["."]
+
+[[bin]]
+name = "controller_answers"
+path = "fuzz_targets/controller_answers.rs"
+test = false
+doc = false
+bench = false
 
 [[bin]]
 name = "form_edit"

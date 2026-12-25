@@ -3243,4 +3243,209 @@ mod controller {
         assert!(answer.contains("not_controller_mode"), "{answer}");
         drop(service.kill());
     }
+
+    /// The controller page of the web UI against the running service: the requests it sends,
+    /// and what it makes of the answers.
+    #[cfg(feature = "ui")]
+    mod ui {
+        use std::net::{SocketAddr, TcpStream};
+
+        use matter_rs_ui_core::api::{DeviceCode, Request, Response, Status, Token, parse};
+        use matter_rs_ui_core::controller::{
+            Board, Commissioning, Controller, Discovery, NodeDetail, NodeSummary, Nodes, Presence,
+            Removal, words,
+        };
+        use matter_rs_ui_core::route::Page;
+
+        use super::*;
+
+        const TOKEN: &str = "e2e-controller-ui-token-0123456789";
+
+        /// What `fetch` does in the browser: carries a request of the UI to the service.
+        fn send(address: SocketAddr, request: &Request) -> Response {
+            let mut stream = TcpStream::connect(address).expect("connect to the management API");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(60)))
+                .expect("set the read timeout");
+            let body = request.body.as_deref().unwrap_or("");
+            let mut text = format!(
+                "{} {} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n",
+                request.method.name(),
+                request.path,
+                body.len()
+            );
+            for (name, value) in request.headers() {
+                text.push_str(&format!("{name}: {value}\r\n"));
+            }
+            text.push_str("\r\n");
+            text.push_str(body);
+            stream.write_all(text.as_bytes()).expect("send the request");
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).expect("read the answer");
+            let (head, body) = answer.split_once("\r\n\r\n").expect("an HTTP answer");
+            let status = head
+                .split_whitespace()
+                .nth(1)
+                .and_then(|code| code.parse().ok());
+            Response {
+                status: status.unwrap_or_else(|| panic!("no status code in {head:?}")),
+                body: body.to_owned(),
+            }
+        }
+
+        fn address(service: &Service) -> SocketAddr {
+            let line = service.wait_for("management API listening", START_TIMEOUT);
+            line.split_whitespace()
+                .find_map(|word| word.strip_prefix("address="))
+                .and_then(|address| address.parse().ok())
+                .unwrap_or_else(|| panic!("no address in {line:?}"))
+        }
+
+        /// Asks for the state as the page does until the commissioning it follows has ended.
+        fn follow(board: &mut Board, call: &dyn Fn(Request) -> Response) -> Commissioning {
+            let deadline = Instant::now() + START_TIMEOUT;
+            while board.is_following() {
+                assert!(Instant::now() < deadline, "{board:?}");
+                let number = board.ask();
+                board.answered(number, parse(&call(Request::controller())));
+                assert_eq!(board.failure(), None);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(!board.is_lost());
+            board
+                .commissioning()
+                .cloned()
+                .expect("the last commissioning")
+        }
+
+        #[test]
+        fn the_controller_page_works_with_the_running_service() {
+            let directory = scratch("controller-ui");
+            let config = controller_config(
+                &directory,
+                &format!(
+                    "\n[management]\nenabled = true\nlisten = \"127.0.0.1:0\"\ntoken = \"{TOKEN}\"\n"
+                ),
+            );
+            let service = Service::start(&config);
+            let address = address(&service);
+            service.wait_for(STARTED, START_TIMEOUT);
+            let token = Token::new(TOKEN);
+            let call = |request: Request| send(address, &request.with_token(token.as_ref()));
+
+            // Without the token the page is not known to exist; with it, it is offered.
+            let presence = Presence::default().after(&parse(&send(address, &Request::status())));
+            assert!(matches!(&presence, Presence::Unknown(why) if why.is_unauthorized()));
+            let presence = presence.after(&parse(&call(Request::status())));
+            assert!(Page::Controller.is_offered(presence.is_controller()));
+
+            // The state and the empty list.
+            let mut board = Board::default();
+            let number = board.ask();
+            board.answered(number, parse(&call(Request::controller())));
+            assert!(board.is_operable() && !board.is_following());
+            let state: &Controller = board.controller().expect("the state");
+            assert_eq!(state.state.as_deref(), Some("running"));
+            assert_eq!(words::capacity(state), "0 of at most 128");
+            assert_eq!(words::trust_roots(state), "0 (no ledger)");
+            let nodes: Nodes = parse(&call(Request::controller_nodes())).expect("the nodes");
+            assert_eq!(nodes.nodes, Some(Vec::new()));
+
+            let found: Discovery = parse(&call(Request::discover(1))).expect("the discovery");
+            assert_eq!(found.window_s, Some(1));
+            assert!(found.devices.is_some());
+
+            // A node the controller does not have.
+            let unknown = [
+                parse::<NodeDetail>(&call(Request::controller_node(7))).unwrap_err(),
+                parse::<NodeSummary>(&call(Request::label_node(7, "Hall"))).unwrap_err(),
+                parse::<NodeSummary>(&call(Request::label_node(7, ""))).unwrap_err(),
+                parse::<Removal>(&call(Request::remove_node(7))).unwrap_err(),
+            ];
+            for failure in unknown {
+                assert_eq!(failure.code, "unknown_node", "{failure:?}");
+                assert!(words::failure(&failure).contains("node 7"), "{failure:?}");
+            }
+
+            // A text that is no pairing code ends the commissioning, and the page says why.
+            let wrong = DeviceCode::new("12").expect("something typed");
+            let begun = parse(&call(Request::commission(&wrong, ""))).expect("it begins");
+            board.commissioning_answered(begun);
+            let end = follow(&mut board, &call);
+            assert_eq!(end.state.as_deref(), Some("failed"));
+            assert_eq!(
+                end.error.as_ref().and_then(|error| error.code.as_deref()),
+                Some("invalid_pairing_code")
+            );
+            assert!(words::commissioning(&end).0.contains("pairing code"));
+
+            // The code of a device that is not there: it is looked for until it is cancelled.
+            let code = DeviceCode::new(DEVICE_CODE).expect("a code");
+            let begun = call(Request::commission(&code, "lamp"));
+            assert_eq!(begun.status, 202, "{}", begun.body);
+            board.commissioning_answered(parse(&begun).expect("it begins"));
+            assert!(board.is_following());
+            let busy = parse::<Commissioning>(&call(Request::commission(&code, ""))).unwrap_err();
+            assert_eq!(busy.code, "commissioning_in_progress");
+
+            // A page that is loaded meanwhile finds it.
+            let mut again = Board::default();
+            let number = again.ask();
+            again.answered(number, parse(&call(Request::controller())));
+            assert!(again.is_following());
+            let running = again.commissioning().expect("the running one");
+            assert_eq!(running.label.as_deref(), Some("lamp"));
+            let id = running.id.expect("an id");
+
+            let cancelled = call(Request::cancel_commissioning(id));
+            board.commissioning_answered(parse(&cancelled).expect("it is being cancelled"));
+            let end = follow(&mut board, &call);
+            assert_eq!(
+                (end.id, end.state.as_deref()),
+                (Some(id), Some("cancelled"))
+            );
+            assert!(words::commissioning(&end).0.contains("was cancelled"));
+            let gone = parse::<Commissioning>(&call(Request::cancel_commissioning(999)));
+            assert_eq!(gone.unwrap_err().code, "unknown_commissioning");
+
+            let log = service.kill().join("\n");
+            assert!(log.contains("commissioning requested by"), "{log}");
+            assert!(!log.contains(DEVICE_CODE), "the log contains the code");
+            assert!(!log.contains(TOKEN), "the log contains the token");
+            for (what, text) in [("page", format!("{board:?}")), ("answer", begun.body)] {
+                assert!(!text.contains(DEVICE_CODE), "the {what} holds the code");
+            }
+        }
+
+        #[test]
+        fn the_controller_page_is_not_offered_in_bridge_mode() {
+            let directory = scratch("controller-ui-bridge");
+            let config = controller_config(
+                &directory,
+                "\n[management]\nenabled = true\nlisten = \"127.0.0.1:0\"\n",
+            );
+            let text = fs::read_to_string(&config).expect("read the configuration");
+            write_private(
+                &config,
+                &text.replace("mode = \"controller\"", "mode = \"bridge\""),
+            );
+            let service = Service::start(&config);
+            let address = address(&service);
+            service.wait_for(READY, START_TIMEOUT);
+
+            let status = parse::<Status>(&send(address, &Request::status()));
+            let presence = Presence::default().after(&status);
+            assert_eq!(presence, Presence::Bridge);
+            assert!(!Page::Controller.is_offered(presence.is_controller()));
+            // A page that was open before the service was restarted as a bridge.
+            let mut board = Board::default();
+            let number = board.ask();
+            board.answered(number, parse(&send(address, &Request::controller())));
+            assert!(!board.is_operable());
+            let failure = board.failure().expect("a refusal");
+            assert!(failure.is_not_controller_mode(), "{failure:?}");
+            assert!(words::failure(failure).contains("bridge mode"));
+            drop(service.kill());
+        }
+    }
 }

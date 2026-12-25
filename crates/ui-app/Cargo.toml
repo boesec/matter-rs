@@ -26,6 +26,7 @@ web-sys = { workspace = true, features = [
     "HtmlDetailsElement",
     "HtmlElement",
     "HtmlInputElement",
+    "HtmlSelectElement",
     "HtmlTextAreaElement",
     "Location",
     "Request",

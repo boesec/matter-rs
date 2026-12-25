@@ -1,6 +1,7 @@
 //! The pages of the application and what they share.
 
 mod config;
+mod controller;
 mod devices;
 mod forms;
 mod pairing;
@@ -16,6 +17,7 @@ use matter_rs_ui_core::text::Tone;
 use serde::de::DeserializeOwned;
 
 pub(crate) use config::ConfigPage;
+pub(crate) use controller::ControllerPage;
 pub(crate) use devices::DevicesPage;
 pub(crate) use forms::FormsPage;
 pub(crate) use pairing::PairingPage;
@@ -31,16 +33,21 @@ const REFRESH: Duration = Duration::from_secs(5);
 type Loaded<T> = RwSignal<Option<Result<T, Failure>>>;
 
 /// Keeps `target` current with the answer to `request`: asks once now, again whenever the
-/// token changes, and every few seconds while the page is shown. While the service waits for
+/// token or a signal that `request` reads changes, and every few seconds while the page is
+/// shown. While the service waits for
 /// the token nothing is asked, so that a page left open does not fill the service's log with
 /// refusals.
-fn keep_current<T>(session: Session, target: Loaded<T>, request: fn() -> Request)
-where
+fn keep_current<T>(
+    session: Session,
+    target: Loaded<T>,
+    request: impl Fn() -> Request + Copy + 'static,
+) where
     T: DeserializeOwned + Send + Sync + 'static,
 {
     let load = move || {
+        let request = request();
         spawn_local(async move {
-            let answer = session.call(request()).await;
+            let answer = session.call(request).await;
             target.set(Some(answer));
         });
     };

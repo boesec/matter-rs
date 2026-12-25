@@ -2,12 +2,14 @@
 
 use leptos::ev;
 use leptos::prelude::*;
-use matter_rs_ui_core::api::Token;
+use leptos::task::spawn_local;
+use matter_rs_ui_core::api::{Request, Token};
+use matter_rs_ui_core::controller::Presence;
 use matter_rs_ui_core::route::Page;
 
 use matter_rs_ui_core::form::Section;
 
-use crate::pages::{ConfigPage, DevicesPage, FormsPage, PairingPage, StatusPage};
+use crate::pages::{ConfigPage, ControllerPage, DevicesPage, FormsPage, PairingPage, StatusPage};
 use crate::session::Session;
 
 /// The fragment of the page's address (`#/status`).
@@ -27,6 +29,20 @@ pub(crate) fn App() -> impl IntoView {
         page.set(Page::from_fragment(&fragment()));
     });
 
+    // Whether the service has a controller: asked when the application starts, with every new
+    // token and whenever another page is opened. The mode changes with a restart only.
+    let presence = RwSignal::new(Presence::default());
+    provide_context(presence);
+    Effect::new(move |_| {
+        session.token.track();
+        page.track();
+        spawn_local(async move {
+            let answer = session.call(Request::status()).await;
+            presence.update(|presence| *presence = std::mem::take(presence).after(&answer));
+        });
+    });
+    let has_controller = Memo::new(move |_| presence.with(Presence::is_controller));
+
     view! {
         <header>
             <h1>"matter-rs"</h1>
@@ -34,9 +50,14 @@ pub(crate) fn App() -> impl IntoView {
                 {Page::ALL
                     .map(|target| {
                         view! {
-                            <a href=target.fragment() class:current=move || page.get() == target>
-                                {target.title()}
-                            </a>
+                            <Show when=move || target.is_offered(has_controller.get())>
+                                <a
+                                    href=target.fragment()
+                                    class:current=move || page.get() == target
+                                >
+                                    {target.title()}
+                                </a>
+                            </Show>
                         }
                     })
                     .collect_view()}
@@ -47,6 +68,7 @@ pub(crate) fn App() -> impl IntoView {
             {move || match page.get() {
                 Page::Status => view! { <StatusPage /> }.into_any(),
                 Page::Devices => view! { <DevicesPage /> }.into_any(),
+                Page::Controller => view! { <ControllerPage /> }.into_any(),
                 Page::Pairing => view! { <PairingPage /> }.into_any(),
                 Page::Adapters => view! { <FormsPage section=Section::Adapters /> }.into_any(),
                 Page::DeviceSetup => view! { <FormsPage section=Section::Devices /> }.into_any(),

@@ -11,6 +11,8 @@ pub enum Page {
     Status,
     /// The bridged devices and whether they are reachable.
     Devices,
+    /// The controller and its nodes; only a service in controller mode has it.
+    Controller,
     /// The pairing data and, on request, the pairing codes.
     Pairing,
     /// The adapter instances, as forms.
@@ -23,9 +25,10 @@ pub enum Page {
 
 impl Page {
     /// Every page, in the order of the navigation.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Status,
         Self::Devices,
+        Self::Controller,
         Self::Pairing,
         Self::Adapters,
         Self::DeviceSetup,
@@ -38,6 +41,7 @@ impl Page {
         match self {
             Self::Status => "#/status",
             Self::Devices => "#/devices",
+            Self::Controller => "#/controller",
             Self::Pairing => "#/pairing",
             Self::Adapters => "#/adapters",
             Self::DeviceSetup => "#/device-setup",
@@ -51,11 +55,19 @@ impl Page {
         match self {
             Self::Status => "Status",
             Self::Devices => "Devices",
+            Self::Controller => "Controller",
             Self::Pairing => "Pairing",
             Self::Adapters => "Adapters",
             Self::DeviceSetup => "Device setup",
             Self::Config => "Configuration",
         }
+    }
+
+    /// Whether the navigation offers the page: the controller's only while the service has a
+    /// controller. Its address stays what it is, and the page then says why it is empty.
+    #[must_use]
+    pub const fn is_offered(self, has_controller: bool) -> bool {
+        has_controller || !matches!(self, Self::Controller)
     }
 
     /// The page a fragment addresses; the status page for none or an unknown one.
@@ -79,6 +91,21 @@ mod tests {
             assert!(page.fragment().starts_with("#/"));
             assert!(!page.title().is_empty());
         }
+    }
+
+    #[test]
+    fn the_controller_is_offered_only_where_there_is_one() {
+        let titles = |has_controller: bool| -> Vec<&str> {
+            Page::ALL
+                .into_iter()
+                .filter(|page| page.is_offered(has_controller))
+                .map(Page::title)
+                .collect()
+        };
+        assert_eq!(titles(true)[1..4], ["Devices", "Controller", "Pairing"]);
+        assert_eq!(titles(false).len(), Page::ALL.len() - 1);
+        assert!(!titles(false).contains(&"Controller"));
+        assert_eq!(Page::from_fragment("#/controller"), Page::Controller);
     }
 
     #[test]

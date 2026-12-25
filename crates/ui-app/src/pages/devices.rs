@@ -25,18 +25,20 @@ pub(crate) fn DevicesPage() -> impl IntoView {
             Some(Ok(devices)) => {
                 let rows = devices.devices.into_iter().map(device_row).collect_view();
                 view! {
-                    <table>
-                        <thead>
-                            <tr>
-                                <th>"Device"</th>
-                                <th>"Name"</th>
-                                <th>"Kind"</th>
-                                <th>"Adapter"</th>
-                                <th>"Reachable"</th>
-                            </tr>
-                        </thead>
-                        <tbody>{rows}</tbody>
-                    </table>
+                    <div class="scroll">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>"Device"</th>
+                                    <th>"Name"</th>
+                                    <th>"Kind"</th>
+                                    <th>"Adapter"</th>
+                                    <th>"Reachable"</th>
+                                </tr>
+                            </thead>
+                            <tbody>{rows}</tbody>
+                        </table>
+                    </div>
                 }
                     .into_any()
             }
