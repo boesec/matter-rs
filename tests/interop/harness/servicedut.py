@@ -99,9 +99,22 @@ def build_service_binary(logger: logging.Logger, env: dict[str, str] | None = No
     return ServiceBuild(binary, seconds, built=True)
 
 
-def service_config_text(config: HarnessConfig, state_dir: Path, port: int, discriminator: int) -> str:
-    """The configuration file of the service DUT. It holds the passcode: keep it out of ``logs/``."""
-    lines = [
+# The modes the service scenarios run in: the bridge alone, and the bridge with the controller
+# on the same node, which has to pass every bridge scenario unchanged.
+SERVICE_MODES = ("bridge", "controller")
+CONTROLLER_MODE = "controller"
+
+
+def service_config_text(
+    config: HarnessConfig, state_dir: Path, port: int, discriminator: int, mode: str = "bridge"
+) -> str:
+    """The configuration file of the service DUT. It holds the passcode: keep it out of ``logs/``.
+
+    ``mode`` is written only when it is not the default, so the bridge runs on the file it
+    always ran on. In controller mode the controller fetches no trust roots: a scenario makes
+    no request to a public service."""
+    lines = [f'mode = "{mode}"', ""] if mode != "bridge" else []
+    lines += [
         "[node]",
         f"passcode = {config.passcode}",
         f"discriminator = {discriminator}",
@@ -124,7 +137,30 @@ def service_config_text(config: HarnessConfig, state_dir: Path, port: int, discr
         "[bridge]",
         "",
     ]
+    if mode == CONTROLLER_MODE:
+        lines += ["[controller.attestation.dcl]", "enabled = false", ""]
     return "\n".join(lines)
+
+
+def binary_features(binary: Path) -> list[str]:
+    """What ``matter-rs features`` lists for the binary."""
+    result = subprocess.run([str(binary), "features"], capture_output=True, text=True, timeout=30, check=False)
+    if result.returncode != 0:
+        raise HarnessError(f"{binary} features exited with {result.returncode}: {result.stderr.strip()}")
+    return result.stdout.split()
+
+
+def mode_suffix(mode: str) -> str:
+    """What the names of logs and volumes carry in ``mode``: nothing for the bridge, whose
+    names stay as they were."""
+    return "" if mode == "bridge" else f"-{mode}"
+
+
+def mode_missing(binary: Path, mode: str) -> str | None:
+    """Why ``binary`` cannot run in ``mode``, or ``None`` when it can."""
+    if mode == CONTROLLER_MODE and "role-controller" not in binary_features(binary):
+        return f"{binary} is built without `role-controller`: the scenarios in controller mode need it"
+    return None
 
 
 class ServiceProcess(ManagedProcess):
@@ -151,18 +187,24 @@ class ServiceDut:
         *,
         port: int = DEFAULT_SERVICE_PORT,
         discriminator: int = DEFAULT_SERVICE_DISCRIMINATOR,
+        mode: str = "bridge",
     ) -> None:
         self.state_dir = work_dir / "state"
         self.config_path = work_dir / "config.toml"
         self.port = port
         self.discriminator = discriminator
+        self.mode = mode
+        # The logs of the two modes lie side by side; the bridge's keep the name they had.
+        self._log_name = "service" if mode == "bridge" else f"service-{mode}"
         self._logs_dir = logs_dir
         self._redactor = redactor
         self._logger = logger
         self._starts = 0
         self.process: ServiceProcess | None = None
         work_dir.mkdir(parents=True, exist_ok=True)
-        self.config_path.write_text(service_config_text(config, self.state_dir, port, discriminator), encoding="utf-8")
+        self.config_path.write_text(
+            service_config_text(config, self.state_dir, port, discriminator, mode), encoding="utf-8"
+        )
         if os.name != "nt":
             self.config_path.chmod(0o600)
         self.spec = DutSpec(
@@ -179,7 +221,7 @@ class ServiceDut:
         process = ServiceProcess(
             f"dut {self.spec.name}",
             self.spec.command,
-            self._logs_dir / f"service-{self._starts}.log",
+            self._logs_dir / f"{self._log_name}-{self._starts}.log",
             self._redactor,
             self._logger,
         ).start()

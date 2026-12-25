@@ -37,7 +37,7 @@ from harness.mqtt import (
 )
 from harness.process import HarnessError
 from harness.redact import Redactor
-from harness.servicedut import ServiceBuild, build_service_binary
+from harness.servicedut import SERVICE_MODES, ServiceBuild, build_service_binary, mode_missing
 
 pytestmark = [pytest.mark.docker, pytest.mark.timeout(1800)]
 
@@ -73,8 +73,15 @@ def tls_material(docker_daemon: bool):
 
 
 @pytest.fixture(scope="module")
-def tls_broker(config: HarnessConfig, redactor: Redactor, harness_logger: logging.Logger, tls_material: TlsMaterial):
-    """Mosquitto with a TLS listener only, a certificate for ``localhost`` and a required password."""
+def tls_broker(
+    config: HarnessConfig,
+    redactor: Redactor,
+    harness_logger: logging.Logger,
+    tls_material: TlsMaterial,
+    tls_mode: str,
+):
+    """Mosquitto with a TLS listener only, a certificate for ``localhost`` and a required password;
+    a new one for every mode of the service."""
     broker = MosquittoBroker(
         config,
         config.logs_dir / "mosquitto-tls",
@@ -105,6 +112,19 @@ def tls_service_build(config: HarnessConfig, harness_logger: logging.Logger, doc
         pytest.skip(str(error))
 
 
+@pytest.fixture(scope="module", params=SERVICE_MODES)
+def tls_mode(request: pytest.FixtureRequest, config: HarnessConfig, tls_service_build: ServiceBuild) -> str:
+    """The mode the service of this module runs in. Every scenario runs once in each: in
+    controller mode the node is the bridge and a controller, and the bridge must not differ."""
+    mode = request.param
+    missing = mode_missing(tls_service_build.binary, mode)
+    if missing:
+        if config.require_docker:
+            pytest.fail(missing)
+        pytest.skip(missing)
+    return mode
+
+
 def start_service(
     build: ServiceBuild,
     config: HarnessConfig,
@@ -117,6 +137,7 @@ def start_service(
     port: int,
     discriminator: int,
     wait_connected: bool,
+    mode: str,
 ) -> tuple[MqttServiceDut, Path]:
     """The service with an `mqtts://` adapter trusting ``ca``; its logs go to ``logs/<label>/``."""
     work_dir = Path(tempfile.mkdtemp(prefix="interop-mqtt-tls-service-"))
@@ -133,6 +154,7 @@ def start_service(
         tls_ca=ca,
         login=LOGIN,
         wait_connected=wait_connected,
+        mode=mode,
     ).start()
     return dut, work_dir
 
@@ -144,6 +166,7 @@ def test_mqtt_tls_round_trip(
     tls_broker: MosquittoBroker,
     tls_material: TlsMaterial,
     tls_service_build: ServiceBuild,
+    tls_mode: str,
 ) -> None:
     """Over `mqtts://` with the right CA the bridge publishes its state and reads the source's."""
     tls_broker.publish(f"{SOURCE}/connected", "2", retain=True)
@@ -161,6 +184,7 @@ def test_mqtt_tls_round_trip(
         port=TLS_SERVICE_PORT,
         discriminator=TLS_SERVICE_DISCRIMINATOR,
         wait_connected=True,
+        mode=tls_mode,
     )
     try:
         # Bridge to broker: the instance's own items arrive over TLS.
@@ -193,6 +217,7 @@ def test_mqtt_tls_wrong_ca_is_refused(
     tls_broker: MosquittoBroker,
     tls_material: TlsMaterial,
     tls_service_build: ServiceBuild,
+    tls_mode: str,
 ) -> None:
     """With a CA that did not sign the broker's certificate the adapter never connects and says why."""
     dut, work_dir = start_service(
@@ -206,6 +231,7 @@ def test_mqtt_tls_wrong_ca_is_refused(
         port=WRONG_CA_SERVICE_PORT,
         discriminator=WRONG_CA_SERVICE_DISCRIMINATOR,
         wait_connected=False,
+        mode=tls_mode,
     )
     try:
         service = dut.running()

@@ -22,10 +22,13 @@ from harness.docker import remove_volume
 from harness.process import HarnessError
 from harness.redact import Redactor
 from harness.servicedut import (
+    SERVICE_MODES,
     STOP_TIMEOUT,
     ServiceBuild,
     ServiceDut,
     build_service_binary,
+    mode_missing,
+    mode_suffix,
     service_config_text,
     service_discriminator,
     service_port,
@@ -52,8 +55,27 @@ def service_build(config: HarnessConfig, harness_logger: logging.Logger, docker:
     return build
 
 
+@pytest.fixture(scope="module", params=SERVICE_MODES)
+def service_mode(request: pytest.FixtureRequest, config: HarnessConfig, service_build: ServiceBuild) -> str:
+    """The mode the service of this module runs in. Every scenario runs once in each: in
+    controller mode the node is the bridge and a controller, and the bridge must not differ."""
+    mode = request.param
+    missing = mode_missing(service_build.binary, mode)
+    if missing:
+        if config.require_docker:
+            pytest.fail(missing)
+        pytest.skip(missing)
+    return mode
+
+
 @pytest.fixture(scope="module")
-def service_dut(config: HarnessConfig, redactor: Redactor, harness_logger: logging.Logger, service_build: ServiceBuild):
+def service_dut(
+    config: HarnessConfig,
+    redactor: Redactor,
+    harness_logger: logging.Logger,
+    service_build: ServiceBuild,
+    service_mode: str,
+):
     """``matter-rs run`` on a fresh configuration and state directory (outside ``logs/``)."""
     work_dir = Path(tempfile.mkdtemp(prefix="interop-service-"))
     dut = ServiceDut(
@@ -65,6 +87,7 @@ def service_dut(config: HarnessConfig, redactor: Redactor, harness_logger: loggi
         harness_logger,
         port=service_port(),
         discriminator=service_discriminator(),
+        mode=service_mode,
     ).start()
     yield dut
     dut.stop()
@@ -76,12 +99,13 @@ def service_chiptool(
     config: HarnessConfig, redactor: Redactor, harness_logger: logging.Logger, service_dut: ServiceDut
 ):
     """A chip-tool with its own fabric for the service DUT, filtering on its discriminator."""
+    component = "service-chip-tool" + mode_suffix(service_dut.mode)
     tool = ChipTool(
         config,
         redactor,
         harness_logger,
-        config.logs_dir / "service-chip-tool",
-        component="service-chip-tool",
+        config.logs_dir / component,
+        component=component,
         discriminator=service_dut.discriminator,
     )
     yield tool
@@ -129,6 +153,21 @@ def test_service_config_text_is_complete() -> None:
     assert Path(parsed["state"]["dir"]) == state_dir
     assert parsed["log"] == {"level": "info", "format": "text"}
     assert parsed["bridge"] == {}
+
+
+def test_service_config_text_differs_by_the_mode_only() -> None:
+    """In controller mode the configuration is the bridge's with the mode and a controller
+    that fetches nothing; the bridge's own file names no mode."""
+    config = HarnessConfig.from_env({"INTEROP_ENGINE_INTERFACE": "eth0"})
+    state_dir = Path(tempfile.gettempdir()) / "interop-service-state"
+    bridge = tomllib.loads(service_config_text(config, state_dir, 5542, 3842))
+    assert "mode" not in bridge and "controller" not in bridge
+    assert tomllib.loads(service_config_text(config, state_dir, 5542, 3842, "bridge")) == bridge
+    controller = tomllib.loads(service_config_text(config, state_dir, 5542, 3842, "controller"))
+    assert controller.pop("mode") == "controller"
+    assert controller.pop("controller") == {"attestation": {"dcl": {"enabled": False}}}
+    assert controller == bridge
+    assert SERVICE_MODES == ("bridge", "controller")
 
 
 def test_service_port_and_discriminator_defaults_and_overrides() -> None:
