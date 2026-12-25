@@ -71,7 +71,7 @@ pub(super) fn engine_failure(error: &EngineError) -> Failure {
         EngineError::InvalidPairingCode => Failure::new(
             ErrorCode::InvalidPairingCode,
             "the pairing code is no Matter pairing code: give the 11 or 21 digits of the manual \
-             code or the text of the QR code (MT:...)",
+             code or the text of the QR code",
         ),
         EngineError::CommissioningInProgress(_) => {
             Failure::new(ErrorCode::CommissioningInProgress, error.to_string())

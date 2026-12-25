@@ -656,17 +656,22 @@ def test_subscription_survives_a_restart_of_the_device(service: ControllerServic
     shown = api.node(node)
     subscription = shown["subscription"]
     reboots = attribute(shown, ROOT, GENERAL_DIAGNOSTICS_CLUSTER, REBOOT_COUNT_ATTRIBUTE)
+    events = shown["event_watermark"] or 0
 
     device.restart()
 
-    # The device counts its starts; the new count can only have come from the restarted device.
-    def counted() -> bool:
+    # What only the restarted device can have sent: a higher count of its starts, or the events
+    # of a start, which carry numbers beyond the last one seen. The all-clusters app keeps its
+    # count of starts in the temporary directory of its container, which the restarted
+    # container does not have, so its count stays; its event numbers go on.
+    def started_again() -> bool:
         current = api.node(node)
-        return (current["state"], current["freshness"]) == (SUBSCRIBED, CURRENT) and attribute(
-            current, ROOT, GENERAL_DIAGNOSTICS_CLUSTER, REBOOT_COUNT_ATTRIBUTE
-        ) > reboots
+        if (current["state"], current["freshness"]) != (SUBSCRIBED, CURRENT):
+            return False
+        counted = attribute(current, ROOT, GENERAL_DIAGNOSTICS_CLUSTER, REBOOT_COUNT_ATTRIBUTE) > reboots
+        return counted or (current["event_watermark"] or 0) > events
 
-    wait_for("the controller shows the reboot count of the restarted device, as current", counted, RESUBSCRIBED_TIMEOUT)
+    wait_for("the controller shows what the restarted device reported, as current", started_again, RESUBSCRIBED_TIMEOUT)
     assert api.node(node)["subscription"] == subscription, "the subscription changed its handle"
 
 

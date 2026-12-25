@@ -401,7 +401,7 @@ pub fn check_code(code: &str) -> Result<(), Failure> {
         return Err(Failure::new(
             ErrorCode::InvalidPairingCode,
             "the pairing code is no Matter pairing code: it is the 11 or 21 digits of the \
-             manual code or the text of the QR code (`MT:...`)",
+             manual code or the text of the QR code",
         ));
     }
     Ok(())

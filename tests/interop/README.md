@@ -319,7 +319,7 @@ the strict one.
 
 The controller has no command that changes a value on a device. Values change because
 chip-tool changes them (the bridge) or because the device counts on its own: its reboot counter
-after a restart, its uptime after a silence.
+or the events of its start after a restart, its uptime after a silence.
 
 | Test | What it proves |
 |---|---|
@@ -328,7 +328,7 @@ after a restart, its uptime after a silence.
 | `test_device_lives_its_whole_life_through_the_command_line[...]` | discover, commission (manual code on standard input), list, show (vendor and product id as the device has them), label, remove; the device confirms that the fabric is gone by announcing itself as commissionable again, or in its log |
 | `test_device_is_commissioned_and_shown_through_the_api[...]` | the same through the API with the QR text: `202` with the address of the commissioning, followed there to its end; both ways in show the same node; nothing is answered without the token |
 | `test_restarted_service_serves_last_known_then_current[...]` | the device is frozen, the service restarted: the node is there at once from disk, marked last known, on the same fabric; when the device goes on, the node is subscribed to again without a step and current |
-| `test_subscription_survives_a_restart_of_the_device[...]` | after a restart of the device the node is subscribed and current again under the same subscription handle, and shows the device's new reboot count |
+| `test_subscription_survives_a_restart_of_the_device[...]` | after a restart of the device the node is subscribed and current again under the same subscription handle, and shows what only the restarted device can have reported: a higher reboot count, or the events of its start (the all-clusters app keeps its reboot count in the temporary directory of its container, so it does not grow there) |
 | `test_subscription_survives_a_silence_beyond_the_liveness_window[...]` | a frozen device turns last known with everything still served; when it is back the node is current again under the same handle and shows a later uptime |
 | `test_stopping_during_a_removal_leaves_no_entry[...]` | a removal of a frozen device is answered `202`; the service is stopped while it runs, exits with 0 within the stop timeout, and has neither the node nor a record of it after the restart |
 | `test_service_logged_no_secret` | nothing either service printed at `debug` during all of the above carries a passcode, a pairing code, an onboarding payload or the API token; checked on the lines as the services printed them, before redaction |
