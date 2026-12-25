@@ -19,6 +19,15 @@ use crate::secret::SecretValue;
 #[serde(deny_unknown_fields)]
 #[schemars(title = "matter-rs configuration")]
 pub struct ConfigFile {
+    /// What the service runs as. `bridge` is the bridge alone. `controller` is the bridge and,
+    /// on the same node and the same UDP port, a Matter controller with a fabric of its own:
+    /// it commissions Matter devices, keeps them in its registry and is operated with
+    /// `matter-rs nodes` and the management API. `controller` needs a build with the Cargo
+    /// feature `role-controller` and the `[bridge]` section; its settings are in
+    /// `[controller]`. As a top-level key it has to stand before the first table header.
+    /// Changing it takes a restart.
+    #[serde(default)]
+    pub mode: Mode,
     /// Identity and commissioning data of the Matter node.
     pub node: NodeSection,
     /// How the node is reached on the network.
@@ -67,9 +76,11 @@ pub struct ConfigFile {
     /// with the Cargo feature `mgmt-api`; the API itself is described in `doc/mgmt-api.md`.
     #[serde(default)]
     pub management: Option<ManagementSection>,
-    /// The controller role: how devices that are commissioned to this node are checked. It
-    /// needs a build with the Cargo feature `role-controller`; a build without it does not
-    /// contain the section's types, so that it is not larger for them.
+    /// The controller: how many devices it holds and how devices that are commissioned to this
+    /// node are checked. The section is used with `mode = "controller"`; in bridge mode it has
+    /// no effect and the validation says so. It needs a build with the Cargo feature
+    /// `role-controller`; a build without it does not contain the section's types, so that it
+    /// is not larger for them.
     #[cfg(feature = "role-controller")]
     #[serde(default)]
     pub controller: Option<ControllerSection>,
@@ -77,12 +88,58 @@ pub struct ConfigFile {
 
 /// The controller role.
 #[cfg(feature = "role-controller")]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ControllerSection {
+    /// The most devices the controller holds. A commissioning beyond it is refused before the
+    /// device is touched. Every device takes a session and a subscription, and after a power
+    /// cut every device also opens a session of its own while the controller subscribes
+    /// again: the node has 256 sessions, so beyond about 120 devices such a recovery can
+    /// need more sessions than there are and then takes longer. Changing it takes a restart.
+    #[serde(default = "default_max_nodes")]
+    #[schemars(range(min = 1, max = 200))]
+    pub max_nodes: u16,
+    /// The longest time without a report the controller asks its devices for, in seconds. A
+    /// device that falls silent is noticed after this time plus the engine's allowance, and
+    /// its values then count as last known. A shorter time notices a dead device sooner and
+    /// costs battery-powered devices more reports; a device may settle on a longer time.
+    /// Changing it takes a restart.
+    #[serde(default = "default_report_interval")]
+    #[schemars(range(min = 5, max = 300))]
+    pub report_interval: u16,
     /// Device attestation: which devices the controller commissions.
     #[serde(default)]
     pub attestation: AttestationSection,
+}
+
+#[cfg(feature = "role-controller")]
+impl Default for ControllerSection {
+    fn default() -> Self {
+        Self {
+            max_nodes: DEFAULT_MAX_NODES,
+            report_interval: DEFAULT_REPORT_INTERVAL,
+            attestation: AttestationSection::default(),
+        }
+    }
+}
+
+/// The default of `controller.max_nodes`.
+#[cfg(feature = "role-controller")]
+pub const DEFAULT_MAX_NODES: u16 = 128;
+
+/// The default of `controller.report_interval`, in seconds: five minutes, the longest the
+/// controller's subscription manager asks for.
+#[cfg(feature = "role-controller")]
+pub const DEFAULT_REPORT_INTERVAL: u16 = 300;
+
+#[cfg(feature = "role-controller")]
+const fn default_max_nodes() -> u16 {
+    DEFAULT_MAX_NODES
+}
+
+#[cfg(feature = "role-controller")]
+const fn default_report_interval() -> u16 {
+    DEFAULT_REPORT_INTERVAL
 }
 
 /// Device attestation.
@@ -391,6 +448,28 @@ pub enum LogLevel {
     Debug,
     /// Everything.
     Trace,
+}
+
+/// What the service runs as.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// The bridge alone.
+    #[default]
+    Bridge,
+    /// The bridge and a controller on the same node.
+    Controller,
+}
+
+impl Mode {
+    /// The mode as the configuration spells it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Bridge => "bridge",
+            Self::Controller => "controller",
+        }
+    }
 }
 
 /// Format of log lines.

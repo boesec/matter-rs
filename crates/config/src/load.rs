@@ -16,7 +16,7 @@ use crate::capacity::{EndpointCapacity, alexa_size_warning, endpoints_needed};
 use crate::diagnostic::{Collector, Report};
 use crate::environment::Environment;
 use crate::error::Error;
-use crate::model::{BridgeSection, ConfigFile, LogSection, NetworkSection};
+use crate::model::{BridgeSection, ConfigFile, LogSection, Mode, NetworkSection};
 use crate::passcode::{TEST_PASSCODE, check_passcode};
 use crate::paths::default_state_dir;
 use crate::schema::config_schema;
@@ -58,6 +58,9 @@ pub struct ConfigSource<'a> {
 /// Its [`Debug`](core::fmt::Debug) output contains no secret.
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// What the service runs as: the bridge alone, or the bridge with the controller. Never
+    /// [`Mode::Controller`] in a build without the Cargo feature `role-controller`.
+    pub mode: Mode,
     /// Identity and commissioning data of the node.
     pub node: NodeConfig,
     /// Network settings.
@@ -616,6 +619,24 @@ fn check_rules(
         );
     }
 
+    if str_at(document, &["mode"]) == Some("controller") {
+        if !build.role_controller {
+            out.error(
+                &span_of(&["mode"]),
+                "`mode = \"controller\"` needs the Cargo feature `role-controller`, which is not \
+                 compiled into this build",
+            );
+        } else if value_at(document, &["bridge"]).is_none()
+            || bool_at(document, &["bridge", "enabled"], true) == Some(false)
+        {
+            out.error(
+                &span_of(&["mode"]),
+                "`mode = \"controller\"` runs the controller on the bridge's node and needs the \
+                 bridge role: add a `[bridge]` section (or set `bridge.enabled = true`)",
+            );
+        }
+    }
+
     if !build.log_json && str_at(document, &["log", "format"]) == Some("json") {
         out.error(
             &span_of(&["log", "format"]),
@@ -850,6 +871,7 @@ fn build_config(
 ) -> Config {
     let node = file.node;
     Config {
+        mode: file.mode,
         node: NodeConfig {
             vendor_id: node.vendor_id,
             product_id: node.product_id,

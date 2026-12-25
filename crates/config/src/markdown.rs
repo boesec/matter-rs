@@ -33,13 +33,17 @@ pub fn reference_markdown() -> String {
 
     // Keys of the file itself (plain values, not tables) come first, in one table.
     let is_plain = |name: &str| {
+        let resolved = validator.resolve(&properties[name]);
         matches!(
-            validator
-                .resolve(&properties[name])
-                .get("type")
-                .and_then(Value::as_str),
+            resolved.get("type").and_then(Value::as_str),
             Some("string" | "integer" | "boolean" | "number")
-        )
+        ) || resolved
+            .get("oneOf")
+            .and_then(Value::as_array)
+            .is_some_and(|choices| {
+                // A choice of fixed strings, as an enumeration is described.
+                !choices.is_empty() && choices.iter().all(|choice| choice.get("const").is_some())
+            })
     };
     let plain: serde_json::Map<String, Value> = properties
         .iter()
