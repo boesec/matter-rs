@@ -455,6 +455,94 @@ fn the_split_layout_is_written_for_devices_with_several_parts_only() {
     assert!(again.report.differing.is_empty(), "{}", again.report);
 }
 
+/// A table that stays in the file with another layout than the run asks for is noted; one
+/// that agrees, and a device with one part, are not. The file is never changed for it.
+#[test]
+fn a_reimport_notes_tables_whose_layout_differs() {
+    let split = ImportOptions {
+        layout: matter_rs_bridge::Layout::Split,
+        ..OPTIONS
+    };
+    let devices = fixture();
+    let plan_with = |existing: &str, options: &ImportOptions<'_>| {
+        plan_import(&devices, Some(existing), &BTreeSet::new(), options).expect("the import plans")
+    };
+    let composed_file = plan(&devices, None).append;
+    let split_file = plan_import(&devices, None, &BTreeSet::new(), &split)
+        .expect("the import plans")
+        .append;
+    let multi_part = tables(&composed_file)
+        .values()
+        .filter(|table| table.get("parts").is_some())
+        .count();
+    assert!(multi_part > 0);
+
+    for (file, options) in [(&composed_file, &OPTIONS), (&split_file, &split)] {
+        let again = plan_with(file, options);
+        assert!(again.report.other_layout.is_empty(), "{}", again.report);
+        assert!(!again.report.to_string().contains("another layout"));
+    }
+
+    for (file, options, asked, found) in [
+        (
+            &composed_file,
+            &split,
+            "`--layout split`",
+            "no `layout`, which is `composed`",
+        ),
+        (
+            &split_file,
+            &OPTIONS,
+            "`--layout composed`",
+            "layout = \"split\"",
+        ),
+    ] {
+        let again = plan_with(file, options);
+        assert!(again.append.is_empty());
+        assert_eq!(again.report.other_layout.len(), multi_part);
+        assert!(again.report.other_layout.iter().all(|e| e.detail == found));
+        assert!(again.report.differing.is_empty(), "{}", again.report);
+        let text = again.report.to_string();
+        assert!(
+            text.contains("Note: in the file with another layout than"),
+            "{text}"
+        );
+        assert!(text.contains(asked) && text.contains(found), "{text}");
+    }
+
+    // The note alone is nothing that needs attention.
+    let only: Vec<Json> = fixture_json()
+        .into_iter()
+        .filter(|device| device["friendly_name"] == "Double switch")
+        .collect();
+    let only = devices_of(&only);
+    let file = plan(&only, None).append;
+    let noted =
+        plan_import(&only, Some(&file), &BTreeSet::new(), &split).expect("the import plans");
+    assert_eq!(noted.report.other_layout.len(), 1, "{}", noted.report);
+    assert!(!noted.report.needs_attention(), "{}", noted.report);
+
+    // A device the import would no longer write keeps its table, and the note with it.
+    let mut json = fixture_json();
+    for device in &mut json {
+        if device["friendly_name"] == "Double switch" {
+            device["disabled"] = json!(true);
+        }
+    }
+    let disabled = devices_of(&json);
+    let again = plan_import(&disabled, Some(&composed_file), &BTreeSet::new(), &split)
+        .expect("the import plans");
+    assert!(
+        again
+            .report
+            .other_layout
+            .iter()
+            .any(|entry| entry.name == "Double switch"),
+        "{}",
+        again.report
+    );
+}
+
 #[test]
 fn names_follow_the_friendly_name_within_the_label_limit() {
     let slash = imported("Küche/Unterschrank");

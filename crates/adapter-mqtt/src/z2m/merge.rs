@@ -11,6 +11,8 @@
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 
+use matter_rs_bridge::Layout;
+
 use super::info::{AvailabilitySetting, bridge_info_topic};
 use super::map::{
     ID_PREFIX, ImportOptions, ImportedDevice, Mapped, availability_lines, availability_topic,
@@ -93,6 +95,12 @@ pub struct ImportReport {
     /// unchanged or differing, and is nothing that needs attention: it works as before, and
     /// only learns its state from the device's next report. The file is not changed.
     pub without_query: Vec<Entry>,
+    /// The layout the run was asked for.
+    pub layout: Layout,
+    /// Devices that are in the file already with several parts in another layout than the run
+    /// asked for; the detail says which the table has. A note, nothing that needs attention.
+    /// The file is not changed.
+    pub other_layout: Vec<Entry>,
     /// Imported devices of the file that `Zigbee2MQTT` no longer lists. The file is not changed.
     pub gone: Vec<String>,
     /// Devices whose id is defined elsewhere in the configuration, not in the devices file.
@@ -136,6 +144,7 @@ pub fn plan_import(
     let mut report = ImportReport {
         base_topic: options.base_topic.to_owned(),
         availability: options.availability,
+        layout: options.layout,
         ..ImportReport::default()
     };
     let mut new_tables = String::new();
@@ -151,7 +160,14 @@ pub fn plan_import(
                 report.listed += 1;
                 if let Some(id) = &not_imported.id {
                     seen.insert(id.clone());
-                    if tables.contains_key(id) {
+                    if let Some(table) = tables.get(id) {
+                        if let Some(detail) = other_layout(table, options.layout) {
+                            report.other_layout.push(Entry {
+                                id: id.clone(),
+                                name: device.friendly_name.clone().unwrap_or_default(),
+                                detail,
+                            });
+                        }
                         report.differing.push(Entry {
                             id: id.clone(),
                             name: device.friendly_name.clone().unwrap_or_default(),
@@ -204,6 +220,9 @@ pub fn plan_import(
                 report
                     .without_query
                     .push(entry(format!("query = {}", query_table(query))));
+            }
+            if let Some(detail) = other_layout(table, options.layout) {
+                report.other_layout.push(entry(detail));
             }
             let differences = differences(table, &imported);
             if differences.is_empty() {
@@ -404,6 +423,23 @@ fn missing_availability(
             _ => "`availability`",
         })
         .collect()
+}
+
+/// What a table of several parts has for a layout when that is not the `wanted` one. A table
+/// without the key is composed. A value that is no layout is left to the configuration.
+fn other_layout(table: &toml::Value, wanted: Layout) -> Option<String> {
+    if kinds_of(table).len() < 2 {
+        return None;
+    }
+    let written = table.get("layout");
+    let layout = match written {
+        Some(value) => Layout::from_name(value.as_str()?)?,
+        None => Layout::Composed,
+    };
+    (layout != wanted).then(|| match written {
+        Some(_) => format!("layout = \"{}\"", layout.name()),
+        None => format!("no `layout`, which is `{}`", layout.name()),
+    })
 }
 
 /// The kinds of a device table: its `kind`, or the kinds of its `parts`.
@@ -615,6 +651,18 @@ impl fmt::Display for ImportReport {
                 self.without_query.len()
             )?;
             for entry in &self.without_query {
+                writeln!(f, "  {}: {}", named(entry), entry.detail)?;
+            }
+        }
+        if !self.other_layout.is_empty() {
+            writeln!(
+                f,
+                "\nNote: in the file with another layout than `--layout {}` asks for; the file \
+                 is not changed ({}):",
+                self.layout.name(),
+                self.other_layout.len()
+            )?;
+            for entry in &self.other_layout {
                 writeln!(f, "  {}: {}", named(entry), entry.detail)?;
             }
         }
