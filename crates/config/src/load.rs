@@ -619,6 +619,14 @@ fn check_rules(
         );
     }
 
+    // A build with the controller checks the key against its schema.
+    #[cfg(not(feature = "role-controller"))]
+    if str_at(document, &["mode"]).is_some_and(|mode| mode != "bridge" && mode != "controller") {
+        out.error(
+            &span_of(&["mode"]),
+            "`mode` must be \"bridge\" or \"controller\"",
+        );
+    }
     if str_at(document, &["mode"]) == Some("controller") {
         if !build.role_controller {
             out.error(
@@ -626,8 +634,9 @@ fn check_rules(
                 "`mode = \"controller\"` needs the Cargo feature `role-controller`, which is not \
                  compiled into this build",
             );
-        } else if value_at(document, &["bridge"]).is_none()
-            || bool_at(document, &["bridge", "enabled"], true) == Some(false)
+        } else if cfg!(feature = "role-controller")
+            && (value_at(document, &["bridge"]).is_none()
+                || bool_at(document, &["bridge", "enabled"], true) == Some(false))
         {
             out.error(
                 &span_of(&["mode"]),
@@ -871,7 +880,11 @@ fn build_config(
 ) -> Config {
     let node = file.node;
     Config {
+        #[cfg(feature = "role-controller")]
         mode: file.mode,
+        // The rules refused every other mode.
+        #[cfg(not(feature = "role-controller"))]
+        mode: Mode::Bridge,
         node: NodeConfig {
             vendor_id: node.vendor_id,
             product_id: node.product_id,

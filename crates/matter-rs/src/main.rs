@@ -155,6 +155,7 @@ enum Command {
     },
     /// Operate the controller of the running service (Cargo feature `role-controller`,
     /// Unix): find, commission, list, show, label and remove Matter devices; see --help.
+    #[cfg(feature = "role-controller")]
     #[command(long_about = NODES_ABOUT)]
     Nodes {
         /// The state directory of the running service. Without it, the state directory of
@@ -170,6 +171,7 @@ enum Command {
 }
 
 /// The long help of `nodes`.
+#[cfg(feature = "role-controller")]
 const NODES_ABOUT: &str = "Operate the controller of the running service.
 
 With `mode = \"controller\"` in the configuration the node also holds a fabric of its own and commissions Matter devices into it. These commands talk to the running service: `discover` looks for commissionable devices on the network, `commission` adds one with its pairing code, `list` and `show` print what the controller knows about its nodes, `label` names one, `remove` takes one out again, `status` prints the controller's state and capacity.
@@ -188,6 +190,7 @@ Not available on Windows, which has no such socket, and in a build without the C
 
 Exit codes: 0 when the service did it; 1 when no controller runs on the state directory or the request failed; 2 on wrong usage, on Windows and in a build without the feature; 130 after Ctrl-C at the prompt for the pairing code.";
 
+#[cfg(feature = "role-controller")]
 #[derive(Debug, Subcommand)]
 enum NodesCommand {
     /// Print the controller's state: whether it runs, its fabric, how many nodes it holds,
@@ -326,7 +329,23 @@ enum ImportLayout {
 }
 
 fn main() -> ExitCode {
+    #[cfg(feature = "role-controller")]
     let cli = Cli::parse();
+    // A build without the controller has nothing of the command that operates it, not even
+    // its name; it still answers with the reason instead of as an unknown command.
+    #[cfg(not(feature = "role-controller"))]
+    let cli = Cli::try_parse().unwrap_or_else(|error| {
+        if error.kind() == ErrorKind::InvalidSubcommand
+            && std::env::args().any(|argument| argument == "nodes")
+        {
+            eprintln!(
+                "error: this build has no controller (feature `role-controller`); `matter-rs \
+                 nodes` needs a build that has it"
+            );
+            std::process::exit(i32::from(EXIT_USAGE));
+        }
+        error.exit()
+    });
     match cli.command {
         Command::Init { output, force } => init(output.or(cli.config), force),
         Command::Validate { path } => {
@@ -379,6 +398,7 @@ fn main() -> ExitCode {
             };
             commissioning_window(cli.config, state_dir, action)
         }
+        #[cfg(feature = "role-controller")]
         Command::Nodes {
             state_dir,
             json,
@@ -441,21 +461,15 @@ fn nodes(
     control::client::run(config, state_dir, action, json)
 }
 
-/// A build without the controller, and Windows, keep the subcommand, so that it answers with
-/// the reason instead of as an unknown command.
-#[cfg(not(all(feature = "role-controller", unix)))]
+/// Windows keeps the subcommand, so that it answers with the reason instead of as an unknown
+/// command.
+#[cfg(all(feature = "role-controller", not(unix)))]
 fn nodes(
     _config: Option<PathBuf>,
     _state_dir: Option<PathBuf>,
     _json: bool,
     _command: NodesCommand,
 ) -> ExitCode {
-    #[cfg(not(feature = "role-controller"))]
-    eprintln!(
-        "error: this build has no controller (feature `role-controller`); `matter-rs nodes` \
-         needs a build that has it"
-    );
-    #[cfg(feature = "role-controller")]
     eprintln!(
         "error: `matter-rs nodes` is not supported on Windows: it talks to the running \
          service over a Unix socket. The management API offers the same operations under \

@@ -26,8 +26,16 @@ pub struct ConfigFile {
     /// feature `role-controller` and the `[bridge]` section; its settings are in
     /// `[controller]`. As a top-level key it has to stand before the first table header.
     /// Changing it takes a restart.
+    #[cfg(feature = "role-controller")]
     #[serde(default)]
     pub mode: Mode,
+    /// What the service runs as: `bridge`. This build has no controller (Cargo feature
+    /// `role-controller`) and refuses `controller`.
+    // The rules check the key; nothing reads the field. A build without the controller
+    // carries neither the code to read a mode nor its description.
+    #[cfg(not(feature = "role-controller"))]
+    #[serde(default)]
+    pub mode: String,
     /// Identity and commissioning data of the Matter node.
     pub node: NodeSection,
     /// How the node is reached on the network.
@@ -451,8 +459,12 @@ pub enum LogLevel {
 }
 
 /// What the service runs as.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "role-controller",
+    derive(Deserialize, Serialize, JsonSchema)
+)]
+#[cfg_attr(feature = "role-controller", serde(rename_all = "lowercase"))]
 pub enum Mode {
     /// The bridge alone.
     #[default]

@@ -6,9 +6,7 @@
 # Configuration and state are kept apart: the service never writes to this file. What it learns
 # at run time (fabrics, keys, counters) lives in the state directory.
 
-# What the service runs as: "bridge", or "controller" for the bridge and a Matter controller on
-# the same node (needs a build with the Cargo feature `role-controller`; see doc/controller.md
-# of the repository).
+# "controller" adds a Matter controller to the bridge (Cargo feature `role-controller`).
 # mode = "bridge"
 
 [node]

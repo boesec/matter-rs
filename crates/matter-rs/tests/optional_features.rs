@@ -325,3 +325,87 @@ fn import_z2m_is_listed_with_the_feature() {
         describe(&help)
     );
 }
+
+/// A starter configuration in controller mode.
+fn controller_mode_config(directory: &Path) -> PathBuf {
+    let path = directory.join("config.toml");
+    let output = run(matter_rs().arg("init").arg("--output").arg(&path));
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let text = fs::read_to_string(&path).expect("read the starter configuration");
+    fs::write(&path, format!("mode = \"controller\"\n\n{text}")).expect("write the configuration");
+    path
+}
+
+/// A build without the controller refuses the mode with the name of the feature, and keeps
+/// the name of the command that operates the controller, which answers the same.
+#[cfg(not(feature = "role-controller"))]
+#[test]
+fn controller_mode_and_its_command_need_the_feature() {
+    let directory = scratch("controller-refused");
+    let path = controller_mode_config(&directory);
+
+    for command in ["validate", "run"] {
+        let output = if command == "validate" {
+            run(matter_rs().arg("validate").arg(&path))
+        } else {
+            run(matter_rs().arg("--config").arg(&path).arg("run"))
+        };
+        assert_eq!(output.status.code(), Some(1), "{}", describe(&output));
+        let stderr = text(&output.stderr);
+        assert!(
+            stderr.contains("`mode = \"controller\"`") && stderr.contains("`role-controller`"),
+            "{command}: {}",
+            describe(&output)
+        );
+    }
+
+    for arguments in [
+        &["nodes"][..],
+        &["nodes", "list"],
+        &["nodes", "--json", "show", "7"],
+    ] {
+        let output = run(matter_rs().current_dir(&directory).args(arguments));
+        assert_eq!(output.status.code(), Some(2), "{}", describe(&output));
+        assert!(
+            text(&output.stderr)
+                .contains("this build has no controller (feature `role-controller`)"),
+            "{}",
+            describe(&output)
+        );
+        assert!(output.stdout.is_empty(), "{}", describe(&output));
+    }
+    let listed = text(&run(matter_rs().arg("features")).stdout);
+    assert!(!listed.contains("role-controller"), "{listed}");
+    let _ = fs::remove_dir_all(&directory);
+}
+
+/// With the feature the mode is accepted and the command exists; what they do is in
+/// `service.rs`.
+#[cfg(feature = "role-controller")]
+#[test]
+fn controller_mode_is_accepted_with_the_feature() {
+    let directory = scratch("controller-accepted");
+    let path = controller_mode_config(&directory);
+    let output = run(matter_rs().arg("validate").arg(&path));
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let listed = text(&run(matter_rs().arg("features")).stdout);
+    assert!(
+        listed.lines().any(|line| line == "role-controller"),
+        "{listed}"
+    );
+    let help = run(matter_rs().args(["nodes", "--help"]));
+    assert_eq!(help.status.code(), Some(0), "{}", describe(&help));
+    let help = text(&help.stdout);
+    for command in [
+        "status",
+        "discover",
+        "commission",
+        "list",
+        "show",
+        "label",
+        "remove",
+    ] {
+        assert!(help.contains(command), "{command}: {help}");
+    }
+    let _ = fs::remove_dir_all(&directory);
+}
