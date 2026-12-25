@@ -276,6 +276,8 @@ fn a_lost_node_turns_last_known_as_a_whole_and_current_again() {
     let mut registry = world.registry(&*controller);
     let (node, device) = world.commission(&*controller, &mut registry, bridge(0x100, &[1, 2]));
     world.drain(&mut registry);
+    let handle = registry.subscription(node);
+    assert!(handle.is_some());
 
     device.go_offline();
     let events = world.advance(&mut registry, MAX_INTERVAL + LIVENESS_ALLOWANCE);
@@ -283,6 +285,7 @@ fn a_lost_node_turns_last_known_as_a_whole_and_current_again() {
         states(&events, node),
         [NodeState::Subscribing, NodeState::Unreachable]
     );
+    assert_eq!(registry.subscription(node), handle);
     let view = registry.node(node).unwrap();
     assert_eq!(view.freshness(), Freshness::LastKnown);
     assert!(view.attribute_count() > 0);
@@ -298,6 +301,8 @@ fn a_lost_node_turns_last_known_as_a_whole_and_current_again() {
     device.go_online();
     let events = world.drain(&mut registry);
     assert_eq!(states(&events, node), [NodeState::Subscribed]);
+    // The subscription is the same one for the manager, across the loss.
+    assert_eq!(registry.subscription(node), handle);
     assert!(events.contains(&RegistryEvent::StructureChanged {
         node,
         added: Vec::new(),

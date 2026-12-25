@@ -295,6 +295,15 @@ impl<'a, R: RandomSource> Registry<'a, R> {
             .map(|entry| NodeView { id: node, entry })
     }
 
+    /// The handle of the node's subscription at the subscription manager, for logs and
+    /// diagnosis. It stays the same for as long as the node is subscribed to, across every
+    /// loss and re-establishment. `None` for a node that has no subscription: one over the
+    /// engine's capacity, one that is being removed, and every node once the engine stopped.
+    #[must_use]
+    pub fn subscription(&self, node: NodeId) -> Option<SubscriptionHandle> {
+        self.subscribed.get(&node).copied()
+    }
+
     /// Writes everything that is unsaved. Call it when the product stops cleanly; the
     /// registry does it itself when the engine reports its stop.
     ///
