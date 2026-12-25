@@ -757,7 +757,7 @@ components:
           description: The delay before the restart attempt, for `restarting`.
     Device:
       type: object
-      required: [key, name, parts, adapter, reachable]
+      required: [key, name, parts, layout, adapter, reachable]
       properties:
         key:
           type: string
@@ -777,6 +777,17 @@ components:
                 examples: [dimmable-light]
               label:
                 type: [string, "null"]
+              name:
+                type: string
+                description: >-
+                  The name controllers show for the part. Present only when the device really is
+                  split: several parts and `layout` `split`.
+        layout:
+          type: string
+          enum: [composed, split]
+          description: >-
+            How the device is configured to be shown: `composed` is one device with a part per
+            kind, `split` one device per part. It means nothing for a device with one part.
         adapter:
           type: string
           description: The id of the adapter instance that feeds the device.

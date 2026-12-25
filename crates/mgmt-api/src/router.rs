@@ -514,12 +514,19 @@ async fn devices(State(state): State<AppState>) -> Json<Value> {
             let parts: Vec<Value> = device
                 .parts
                 .into_iter()
-                .map(|part| json!({ "kind": part.kind, "label": part.label }))
+                .map(|part| {
+                    let mut entry = json!({ "kind": part.kind, "label": part.label });
+                    if let Some(name) = part.name {
+                        entry["name"] = Value::String(name);
+                    }
+                    entry
+                })
                 .collect();
             json!({
                 "key": device.key,
                 "name": device.name,
                 "parts": parts,
+                "layout": device.layout,
                 "adapter": device.adapter,
                 "reachable": device.reachable,
             })

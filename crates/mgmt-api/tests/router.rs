@@ -113,6 +113,7 @@ async fn devices_list_key_name_parts_adapter_and_reachability() {
                     "key": "lamp",
                     "name": "Desk lamp",
                     "parts": [{ "kind": "dimmable-light", "label": null }],
+                    "layout": "composed",
                     "adapter": "home",
                     "reachable": true,
                 },
@@ -123,8 +124,20 @@ async fn devices_list_key_name_parts_adapter_and_reachability() {
                         { "kind": "on-off-plug-in-unit", "label": "left" },
                         { "kind": "on-off-plug-in-unit", "label": "right" },
                     ],
+                    "layout": "composed",
                     "adapter": "second",
                     "reachable": null,
+                },
+                {
+                    "key": "remote",
+                    "name": "Remote",
+                    "parts": [
+                        { "kind": "generic-switch", "label": "up", "name": "Remote up" },
+                        { "kind": "generic-switch", "label": null, "name": "Hall dimmer" },
+                    ],
+                    "layout": "split",
+                    "adapter": "home",
+                    "reachable": false,
                 },
             ],
         })

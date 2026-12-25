@@ -491,6 +491,9 @@ pub struct Device {
     /// Its parts; one for a single device.
     #[serde(default)]
     pub parts: Vec<DevicePart>,
+    /// `composed` or `split`; absent from a service that does not say.
+    #[serde(default)]
+    pub layout: Option<String>,
     /// The adapter instance that feeds it.
     #[serde(default)]
     pub adapter: String,
@@ -508,6 +511,9 @@ pub struct DevicePart {
     /// The label of the part.
     #[serde(default)]
     pub label: Option<String>,
+    /// The name controllers show for the part of a split device.
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 /// `GET /pairing`: what identifies the node to a commissioner.

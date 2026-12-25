@@ -116,6 +116,8 @@ pub struct Device {
     pub name: String,
     /// The parts, in order; one for a single device.
     pub parts: Vec<DevicePart>,
+    /// The layout the device is configured with: `composed` or `split`.
+    pub layout: &'static str,
     /// The name of the adapter instance that feeds the device.
     pub adapter: String,
     /// Whether the device is reachable; `None` while its adapter has not added it to the node.
@@ -129,6 +131,9 @@ pub struct DevicePart {
     pub kind: String,
     /// The label of the part, for composed devices.
     pub label: Option<String>,
+    /// The name controllers show for the part when the device really is split (several parts
+    /// in the split layout); `None` otherwise.
+    pub name: Option<String>,
 }
 
 /// What identifies the node to a commissioner, without anything that lets one commission it.

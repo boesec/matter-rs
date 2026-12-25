@@ -180,7 +180,9 @@ impl ManagementSource for FakeSource {
                     parts: vec![DevicePart {
                         kind: String::from("dimmable-light"),
                         label: None,
+                        name: None,
                     }],
+                    layout: "composed",
                     adapter: String::from("home"),
                     reachable: Some(true),
                 },
@@ -191,14 +193,36 @@ impl ManagementSource for FakeSource {
                         DevicePart {
                             kind: String::from("on-off-plug-in-unit"),
                             label: Some(String::from("left")),
+                            name: None,
                         },
                         DevicePart {
                             kind: String::from("on-off-plug-in-unit"),
                             label: Some(String::from("right")),
+                            name: None,
                         },
                     ],
+                    layout: "composed",
                     adapter: String::from("second"),
                     reachable: None,
+                },
+                Device {
+                    key: String::from("remote"),
+                    name: String::from("Remote"),
+                    parts: vec![
+                        DevicePart {
+                            kind: String::from("generic-switch"),
+                            label: Some(String::from("up")),
+                            name: Some(String::from("Remote up")),
+                        },
+                        DevicePart {
+                            kind: String::from("generic-switch"),
+                            label: None,
+                            name: Some(String::from("Hall dimmer")),
+                        },
+                    ],
+                    layout: "split",
+                    adapter: String::from("home"),
+                    reachable: Some(false),
                 },
             ]
         })
