@@ -29,6 +29,10 @@ struct ReplyInner<T> {
     value: Option<T>,
     closed: bool,
     waker: Option<Waker>,
+    /// Whether the future was dropped: nobody waits for the reply any more.
+    abandoned: bool,
+    /// The waker of the engine-side task that waits to learn that.
+    engine: Option<Waker>,
 }
 
 impl<T> Reply<T> {
@@ -38,6 +42,8 @@ impl<T> Reply<T> {
             value: None,
             closed: false,
             waker: None,
+            abandoned: false,
+            engine: None,
         }));
         (
             Self {
@@ -57,6 +63,20 @@ impl<T> Reply<T> {
         if let Some(waker) = inner.waker.take() {
             waker.wake();
         }
+    }
+
+    /// Resolves when the waiting side has dropped its future: the request was given up, and
+    /// work for it that has not begun need not begin.
+    #[cfg(feature = "controller")]
+    pub(crate) fn abandoned(&self) -> impl Future<Output = ()> + '_ {
+        std::future::poll_fn(move |cx| {
+            let mut inner = lock(&self.inner);
+            if inner.abandoned {
+                return Poll::Ready(());
+            }
+            inner.engine = Some(cx.waker().clone());
+            Poll::Pending
+        })
     }
 }
 
@@ -90,6 +110,20 @@ impl<T> Future for ReplyFuture<T> {
         }
         inner.waker = Some(cx.waker().clone());
         Poll::Pending
+    }
+}
+
+impl<T> Drop for ReplyFuture<T> {
+    /// Tells the engine thread that nobody waits for the reply any more.
+    fn drop(&mut self) {
+        let waker = {
+            let mut inner = lock(&self.0);
+            inner.abandoned = true;
+            inner.engine.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
     }
 }
 
@@ -411,6 +445,35 @@ mod tests {
         let (reply, mut future) = Reply::<u8>::new();
         drop(reply);
         assert_eq!(poll_once(&mut future), Poll::Ready(None));
+    }
+
+    #[cfg(feature = "controller")]
+    #[test]
+    fn a_dropped_future_tells_the_engine_side() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::Wake;
+
+        struct CountingWaker(AtomicUsize);
+        impl Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let woken = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&woken));
+        let mut cx = Context::from_waker(&waker);
+        let (reply, future) = Reply::<u8>::new();
+        {
+            let mut abandoned = std::pin::pin!(reply.abandoned());
+            assert!(abandoned.as_mut().poll(&mut cx).is_pending());
+            drop(future);
+            assert_eq!(woken.0.load(Ordering::SeqCst), 1);
+            assert!(abandoned.as_mut().poll(&mut cx).is_ready());
+        }
+        // Completing a reply nobody waits for is harmless.
+        reply.complete(1);
     }
 
     #[test]

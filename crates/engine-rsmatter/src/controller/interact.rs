@@ -19,7 +19,6 @@
 use std::num::NonZeroU8;
 use std::time::Duration;
 
-use embassy_time::Instant;
 use matter_rs_engine::{AttributeId, ClusterId, EndpointId, EventId};
 use matter_rs_engine::{
     AttributeOutcome, AttributePath, AttributeReport, AttributeWrite, CommandId, CommandPath,
@@ -37,9 +36,7 @@ use rs_matter::im::{
 use rs_matter::sc::ExchangeInitiator;
 use rs_matter::tlv::{TLVTag, TLVWrite, TlvError};
 use rs_matter::transport::exchange::Exchange;
-use rs_matter::utils::futures::{Either, select};
 
-use super::signal::Signal;
 use super::state::Controller;
 use crate::tlv::{value_from_tlv, write_value};
 
@@ -48,6 +45,18 @@ type RsError = rs_matter::error::Error;
 /// How long after the agreed maximum interval a report may still arrive before the
 /// subscription counts as lost: the time a device's retransmissions of one report take.
 pub(crate) const LIVENESS_ALLOWANCE: Duration = Duration::from_secs(10);
+
+/// What a device answered to a subscribe request.
+pub(crate) struct Primed {
+    /// What the priming reports carried.
+    pub(crate) gathered: Gathered,
+    /// The id the device gave the subscription.
+    pub(crate) peer_id: u32,
+    /// The maximum interval the device agreed to.
+    pub(crate) max_interval: Duration,
+    /// The session the device answered on.
+    pub(crate) session: u32,
+}
 
 /// What a task needs to talk to devices: the node, its crypto back-end and the controller's
 /// state. All three live on the engine thread's stack for the life of the node.
@@ -455,17 +464,13 @@ impl<'t, C: Crypto> Link<'t, C> {
         .await
     }
 
-    /// Establishes the subscription `id` on `node` and watches its liveness until it ends.
-    /// `established` is called with the result of the one attempt; the future goes on as the
-    /// watch of the subscription and returns when the subscription is over.
-    pub(crate) async fn subscribe(
+    /// Makes the one attempt to establish a subscription on `node`: the subscribe request
+    /// and its priming reports.
+    pub(crate) async fn subscribe_attempt(
         self,
         node: NodeId,
-        id: SubscriptionId,
         request: &SubscribeRequest,
-        end: &Signal,
-        established: impl FnOnce(Result<SubscriptionId, Error>),
-    ) {
+    ) -> Result<Primed, Error> {
         let attributes: Vec<AttrPath> = request.attributes.iter().map(attr_path).collect();
         let events: Vec<rs_matter::im::EventPath> = request.events.iter().map(event_path).collect();
         let filters: Vec<EventFilter> = request
@@ -477,49 +482,17 @@ impl<'t, C: Crypto> Link<'t, C> {
             })
             .into_iter()
             .collect();
-        let controller = self.controller;
-        let attempt = self.with_node_on_session(node, async |exchange| {
-            let (gathered, peer_id, max_interval) =
-                subscribe_on(exchange, request, &attributes, &events, &filters).await?;
-            Ok((gathered, peer_id, max_interval))
-        });
-        let outcome = match select(attempt, end.wait()).await {
-            Either::First(outcome) => outcome,
-            // Ended while it was being established: the controller stopped or forgot the
-            // node. Whoever ended it has taken the subscription out already.
-            Either::Second(()) => return,
-        };
-        let ((gathered, peer_id, max_interval), session) = match outcome {
-            Ok(established) => established,
-            Err(error) => {
-                controller.release_subscription(id);
-                established(Err(error));
-                return;
-            }
-        };
-        if !controller.establish_subscription(id, peer_id, session, max_interval, gathered) {
-            // Taken out while the device answered; nothing to report to anyone.
-            return;
-        }
-        established(Ok(id));
-
-        // The watch: the subscription is lost when no report arrives in time.
-        loop {
-            let Some(deadline) = controller.subscription_deadline(id) else {
-                return;
-            };
-            let now = Instant::now();
-            if deadline <= now {
-                // Only this subscription is given up. The session may be fine, and when it is
-                // not, the next request to the node finds that out and replaces it.
-                controller.lose_subscription(id);
-                return;
-            }
-            let sleep = embassy_time::Timer::at(deadline);
-            if let Either::Second(()) = select(sleep, end.wait()).await {
-                return;
-            }
-        }
+        let ((gathered, peer_id, max_interval), session) = self
+            .with_node_on_session(node, async |exchange| {
+                subscribe_on(exchange, request, &attributes, &events, &filters).await
+            })
+            .await?;
+        Ok(Primed {
+            gathered,
+            peer_id,
+            max_interval,
+            session,
+        })
     }
 
     /// Reads one attribute of `node` over the session `session`, for the commissioner: the
