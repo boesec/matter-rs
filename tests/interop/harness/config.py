@@ -47,6 +47,16 @@ ENGINE_ENDPOINT = 2
 DEFAULT_CONTROLLER_PORT = 5560
 DEFAULT_CONTROLLER_DISCRIMINATOR = 3860
 CONTROLLER_READY_PATTERN = r"controller_probe: ready fabric=(?P<fabric>\S+)"
+# The registry probe is the same kind of node with the controller's node registry on it. It
+# takes the devices of the controller probe, at another time, and a bridge of its own: the
+# engine example, which chip-tool commissions first and opens a window on. The window's
+# discriminator differs from every other one of the run in its upper four bits.
+DEFAULT_REGISTRY_PORT = 5561
+DEFAULT_REGISTRY_DISCRIMINATOR = 3861
+REGISTRY_READY_PATTERN = r"registry_probe: ready fabric=(?P<fabric>\S+) .*\bnodes=(?P<nodes>\d+)"
+REGISTRY_BRIDGE_PORT = 5547
+REGISTRY_BRIDGE_DISCRIMINATOR = 3847
+REGISTRY_WINDOW_DISCRIMINATOR = 0x333
 CONTROLLED_MATTERJS_PORT = 5550
 CONTROLLED_MATTERJS_DISCRIMINATOR = 0x555
 CONTROLLED_MATTERJS_PRODUCT_ID = 0x8002
@@ -155,6 +165,7 @@ class HarnessConfig:
     controller_probe_binary: Path | None
     controller_port: int
     controller_discriminator: int
+    registry_probe_binary: Path | None
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> HarnessConfig:
@@ -189,6 +200,9 @@ class HarnessConfig:
             controller_port=_int(env.get("INTEROP_CONTROLLER_PORT"), DEFAULT_CONTROLLER_PORT),
             controller_discriminator=_int(
                 env.get("INTEROP_CONTROLLER_DISCRIMINATOR"), DEFAULT_CONTROLLER_DISCRIMINATOR
+            ),
+            registry_probe_binary=(
+                Path(env["INTEROP_REGISTRY_PROBE"]).resolve() if env.get("INTEROP_REGISTRY_PROBE") else None
             ),
         )
 
@@ -337,6 +351,69 @@ class HarnessConfig:
             ready_pattern=CONTROLLER_READY_PATTERN,
             ready_timeout=self.ready_timeout,
             endpoint=0,
+            stdin=True,
+        )
+
+    def registry_probe(self, state_dir: Path, max_interval: int | None = None) -> DutSpec:
+        """The probe of the controller's node registry as a native process on ``state_dir``.
+
+        ``INTEROP_REGISTRY_PROBE`` names the built binary; without it there is no registry
+        under test. ``max_interval`` is the longest time without a report the registry asks
+        its devices for, in seconds; without it the registry's default applies.
+        """
+        if self.registry_probe_binary is None:
+            raise ValueError("INTEROP_REGISTRY_PROBE names the built registry_probe binary; it is not set")
+        command: list[str] = [
+            str(self.registry_probe_binary),
+            "--state-dir",
+            str(state_dir),
+            "--port",
+            str(DEFAULT_REGISTRY_PORT),
+            "--discriminator",
+            str(DEFAULT_REGISTRY_DISCRIMINATOR),
+            "--passcode",
+            str(self.passcode),
+        ]
+        if max_interval is not None:
+            command += ["--max-interval", str(max_interval)]
+        if self.engine_interface:
+            command += ["--interface", self.engine_interface]
+        return DutSpec(
+            name="registry-probe",
+            command=tuple(command),
+            ready_pattern=REGISTRY_READY_PATTERN,
+            ready_timeout=self.ready_timeout,
+            endpoint=0,
+            stdin=True,
+        )
+
+    def registry_bridge(self, state_dir: Path) -> DutSpec:
+        """The engine example ``onoff_node`` as the bridge the registry probe takes under control.
+
+        It is a node of its own next to the engine DUT, so that a second fabric and endpoints
+        that come and go change nothing the engine scenarios look at.
+        """
+        if self.engine_dut_binary is None:
+            raise ValueError("INTEROP_ENGINE_DUT names the built onoff_node binary; it is not set")
+        command: list[str] = [
+            str(self.engine_dut_binary),
+            "--state-dir",
+            str(state_dir),
+            "--port",
+            str(REGISTRY_BRIDGE_PORT),
+            "--discriminator",
+            str(REGISTRY_BRIDGE_DISCRIMINATOR),
+            "--passcode",
+            str(self.passcode),
+        ]
+        if self.engine_interface:
+            command += ["--interface", self.engine_interface]
+        return DutSpec(
+            name="registry-bridge",
+            command=tuple(command),
+            ready_pattern=ENGINE_READY_PATTERN,
+            ready_timeout=self.ready_timeout,
+            endpoint=ENGINE_ENDPOINT,
             stdin=True,
         )
 

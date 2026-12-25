@@ -8,7 +8,7 @@
 //! and subscribed to. The test keeps the device handle and plays the device and the network
 //! through it: change a value, emit an event, take the device off the network, restart it, drop
 //! its sessions, make a commissioning step fail or take time, give it attestation findings,
-//! let it report on a schedule.
+//! let it report on a schedule, add and remove endpoints, let it refuse to be decommissioned.
 //!
 //! # The node
 //!
@@ -449,6 +449,8 @@ struct Device {
     /// Whether the device primes a subscription with its whole event log, whatever event
     /// number the request starts at.
     repeats_events: bool,
+    /// The status the device refuses to be decommissioned with, when it refuses.
+    decommission_refusal: Option<PeerStatus>,
 }
 
 #[derive(Debug)]
@@ -457,6 +459,26 @@ struct Cluster {
     attributes: BTreeMap<AttributeId, FakeAttribute>,
     commands: BTreeMap<CommandId, FakeCommand>,
     events: BTreeSet<EventId>,
+}
+
+impl Cluster {
+    /// The cluster a configuration describes, at its first data version.
+    fn new(cluster: FakeCluster) -> Self {
+        Self {
+            data_version: 1,
+            attributes: cluster
+                .attributes
+                .into_iter()
+                .map(|attribute| (attribute.id, attribute))
+                .collect(),
+            commands: cluster
+                .commands
+                .into_iter()
+                .map(|command| (command.id, command))
+                .collect(),
+            events: cluster.events.into_iter().collect(),
+        }
+    }
 }
 
 /// A commissioning in progress.
@@ -594,23 +616,7 @@ impl FakeControllerEngine {
             for endpoint in config.endpoints {
                 endpoints.insert(endpoint.id);
                 for cluster in endpoint.clusters {
-                    clusters.insert(
-                        (endpoint.id, cluster.id),
-                        Cluster {
-                            data_version: 1,
-                            attributes: cluster
-                                .attributes
-                                .into_iter()
-                                .map(|attribute| (attribute.id, attribute))
-                                .collect(),
-                            commands: cluster
-                                .commands
-                                .into_iter()
-                                .map(|command| (command.id, command))
-                                .collect(),
-                            events: cluster.events.into_iter().collect(),
-                        },
-                    );
+                    clusters.insert((endpoint.id, cluster.id), Cluster::new(cluster));
                 }
             }
             state.devices.push(Device {
@@ -640,6 +646,7 @@ impl FakeControllerEngine {
                 invocations: Vec::new(),
                 started: state.now,
                 repeats_events: false,
+                decommission_refusal: None,
             });
             index
         });
@@ -733,6 +740,39 @@ impl FakeDevice {
     pub fn set_attribute(&self, path: ConcreteAttributePath, value: Value) -> Result<(), Error> {
         self.shared
             .change(|state| state.set_attribute(self.index, path, value))
+    }
+
+    /// Adds an endpoint to the device, or replaces the one with the same id. The device
+    /// reports nothing by itself, as a device does that only reports the lists naming the
+    /// endpoint: the test changes those with [`set_attribute`](Self::set_attribute).
+    pub fn add_endpoint(&self, endpoint: FakeEndpoint) {
+        self.shared.change(|state| {
+            let device = &mut state.devices[self.index];
+            device.clusters.retain(|(id, _), _| *id != endpoint.id);
+            device.endpoints.insert(endpoint.id);
+            for cluster in endpoint.clusters {
+                device
+                    .clusters
+                    .insert((endpoint.id, cluster.id), Cluster::new(cluster));
+            }
+        });
+    }
+
+    /// Removes an endpoint and everything on it from the device. The device reports nothing
+    /// by itself; see [`add_endpoint`](Self::add_endpoint).
+    pub fn remove_endpoint(&self, endpoint: EndpointId) {
+        self.shared.change(|state| {
+            let device = &mut state.devices[self.index];
+            device.endpoints.remove(&endpoint);
+            device.clusters.retain(|(id, _), _| *id != endpoint);
+        });
+    }
+
+    /// Makes the device refuse to be decommissioned with `status`
+    /// ([`Error::InteractionRefused`]); `None` lets it comply again.
+    pub fn refuse_decommission(&self, status: Option<PeerStatus>) {
+        self.shared
+            .change(|state| state.devices[self.index].decommission_refusal = status);
     }
 
     /// Emits an event on the device and returns its event number. Subscriptions that cover it
@@ -2021,6 +2061,9 @@ impl ControllerRunning for FakeControllerRunning {
             node,
             |_| Ok(()),
             move |state, device| {
+                if let Some(status) = state.devices[device].decommission_refusal {
+                    return Err(Error::InteractionRefused { node, status });
+                }
                 state.decommission(node, device);
                 Ok(())
             },

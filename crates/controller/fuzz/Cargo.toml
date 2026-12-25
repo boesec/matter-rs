@@ -1,0 +1,27 @@
+[package]
+name = "matter-rs-controller-fuzz"
+description = "Fuzz targets of the readers of the node registry's stored records, run with cargo-fuzz."
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+matter-rs-controller = { path = ".." }
+
+# A workspace of its own: the fuzz crate needs a nightly toolchain and libFuzzer, so it stays
+# out of the main workspace (which also lists it under `exclude`). See
+# `crates/config/fuzz/README.md` for how the fuzz crates are run, locally and in CI.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "registry_records"
+path = "fuzz_targets/registry_records.rs"
+test = false
+doc = false
+bench = false

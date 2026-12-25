@@ -12,6 +12,13 @@ publish = false
 name = "matter-rs"
 path = "src/main.rs"
 
+# The probe of the interop harness for the controller's node registry: the registry on the
+# real engine, driven line by line. It names the controller role and the engine, which only
+# this package may do together.
+[[example]]
+name = "registry_probe"
+required-features = ["role-controller"]
+
 [features]
 default = [
     "role-bridge",
@@ -109,6 +116,8 @@ serde_json = { workspace = true }
 matter-rs-ui-core = { workspace = true }
 # Log records in the shape rs-matter writes them, for the logging unit tests.
 log = { workspace = true }
+# The log of the example `registry_probe`, on standard error.
+env_logger = { workspace = true }
 # An in-process MQTT broker and a client that plays Zigbee2MQTT, for the import's command-line
 # test. The same pair the MQTT adapter's integration tests use.
 rumqttd = { workspace = true }

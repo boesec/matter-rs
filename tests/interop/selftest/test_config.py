@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from harness.config import INTEROP_ROOT, HarnessConfig, load_images
+from harness.config import INTEROP_ROOT, REGISTRY_WINDOW_DISCRIMINATOR, HarnessConfig, load_images
 
 DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 COMMIT = re.compile(r"^[0-9a-f]{40}$")
@@ -153,6 +153,53 @@ def test_controller_probe_runs_natively_on_its_own_port_and_discriminator(tmp_pa
     assert trusting.command == (*probe.command, "--paa-dir", str(tmp_path / "paa"))
     with pytest.raises(ValueError, match="INTEROP_CONTROLLER_PROBE"):
         HarnessConfig.from_env({}).controller_probe(tmp_path)
+
+
+def test_registry_probe_and_its_bridge_are_nodes_of_their_own(tmp_path: Path) -> None:
+    config = HarnessConfig.from_env(
+        {
+            "INTEROP_REGISTRY_PROBE": str(tmp_path / "registry_probe"),
+            "INTEROP_ENGINE_DUT": str(tmp_path / "onoff_node"),
+            "INTEROP_ENGINE_INTERFACE": "eth0",
+        }
+    )
+    probe = config.registry_probe(tmp_path / "state", 5)
+    assert probe.command == (
+        str((tmp_path / "registry_probe").resolve()),
+        "--state-dir",
+        str(tmp_path / "state"),
+        "--port",
+        "5561",
+        "--discriminator",
+        "3861",
+        "--passcode",
+        "20202021",
+        "--max-interval",
+        "5",
+        "--interface",
+        "eth0",
+    )
+    assert probe.stdin is True
+    assert "--max-interval" not in config.registry_probe(tmp_path / "state").command
+    ready = re.search(probe.ready_pattern, "registry_probe: ready fabric=0A1B node=0xC1 port=5561 nodes=2 problems=0")
+    assert (ready.group("fabric"), ready.group("nodes")) == ("0A1B", "2")
+
+    bridge = config.registry_bridge(tmp_path / "bridge")
+    engine = config.engine_dut(tmp_path / "engine")
+    port = bridge.command[bridge.command.index("--port") + 1]
+    assert port == "5547" and port != engine.command[engine.command.index("--port") + 1]
+    assert bridge.command[bridge.command.index("--discriminator") + 1] == "3847"
+    assert (bridge.stdin, bridge.endpoint) == (True, engine.endpoint)
+    # The window the registry probe commissions through is found by a manual pairing code,
+    # which carries the upper four bits of the discriminator only.
+    others = (config.discriminator, config.engine_discriminator, config.controller_discriminator, 3847, 3861)
+    devices = (config.controlled_matterjs().discriminator, config.controlled_all_clusters().discriminator)
+    assert REGISTRY_WINDOW_DISCRIMINATOR >> 8 not in {value >> 8 for value in (*others, *devices)}
+
+    with pytest.raises(ValueError, match="INTEROP_REGISTRY_PROBE"):
+        HarnessConfig.from_env({}).registry_probe(tmp_path)
+    with pytest.raises(ValueError, match="INTEROP_ENGINE_DUT"):
+        HarnessConfig.from_env({}).registry_bridge(tmp_path)
 
 
 def test_controlled_devices_are_told_apart_by_a_manual_pairing_code() -> None:

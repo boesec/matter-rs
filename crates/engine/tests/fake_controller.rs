@@ -862,6 +862,74 @@ fn dropped_sessions_and_ended_subscriptions_are_lost_at_once_with_their_cause() 
 }
 
 #[test]
+fn endpoints_come_and_go_without_a_report_of_their_own() {
+    let (_fake, controller, device) = world();
+    let everything =
+        block_on(controller.subscribe(NODE, request(vec![AttributePath::ALL], Vec::new(), 10)))
+            .expect("the subscription is established");
+    drain(&*controller);
+    let level = ConcreteAttributePath::new(
+        EndpointId::new(7),
+        ClusterId::new(0x0008),
+        AttributeId::new(0),
+    );
+
+    device.add_endpoint(FakeEndpoint {
+        id: level.endpoint,
+        clusters: vec![FakeCluster {
+            id: level.cluster,
+            attributes: vec![FakeAttribute::read_only(level.attribute, Value::U8(9))],
+            commands: Vec::new(),
+            events: Vec::new(),
+        }],
+    });
+    assert!(
+        drain(&*controller).is_empty(),
+        "a new endpoint is reported by the lists that name it, which the test changes"
+    );
+    assert_eq!(device.read(level), Some(Value::U8(9)));
+    let read = block_on(controller.read(NODE, vec![level.into()])).expect("the device answers");
+    assert_eq!(read[0].value(), Some(&Value::U8(9)));
+    // Once it is there, its changes are reported to a subscription that covers it.
+    device.set_attribute(level, Value::U8(10)).unwrap();
+    assert!(matches!(
+        drain(&*controller).as_slice(),
+        [ControllerEvent::Report { subscription, attributes, .. }]
+            if *subscription == everything && attributes[0].path == level
+    ));
+
+    device.remove_endpoint(level.endpoint);
+    assert!(drain(&*controller).is_empty());
+    assert_eq!(device.read(level), None);
+    let read = block_on(controller.read(NODE, vec![level.into()])).expect("the device answers");
+    assert_eq!(
+        read[0].outcome,
+        AttributeOutcome::Status(Status::UnsupportedEndpoint.into())
+    );
+    assert!(matches!(
+        device.set_attribute(level, Value::U8(1)),
+        Err(Error::UnknownAttribute { .. })
+    ));
+}
+
+#[test]
+fn a_device_can_refuse_to_be_decommissioned() {
+    let (_fake, controller, device) = world();
+    device.refuse_decommission(Some(Status::Busy.into()));
+    assert_eq!(
+        block_on(controller.decommission(NODE)),
+        Err(Error::InteractionRefused {
+            node: NODE,
+            status: Status::Busy.into(),
+        })
+    );
+    assert_eq!(device.node_ids(), [NODE], "the device keeps the fabric");
+    device.refuse_decommission(None);
+    block_on(controller.decommission(NODE)).expect("the device complies again");
+    assert!(device.node_ids().is_empty());
+}
+
+#[test]
 fn subscribing_without_keeping_drops_the_earlier_subscription_on_the_device() {
     let (fake, controller, device) = world();
     let first = subscribe(&*controller, 10);
