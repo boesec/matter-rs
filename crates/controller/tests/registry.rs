@@ -10,14 +10,22 @@ use std::time::Duration;
 
 use matter_rs_controller::registry::VALUE_SAVE_INTERVAL;
 use matter_rs_controller::registry::record::{INDEX_KEY, RecordKind};
+use matter_rs_controller::subscription::MAX_INTERVAL_CEILING;
 use matter_rs_controller::{
-    Error, FabricRemoval, Freshness, NODE_ID_KEY, NodeState, RegistryEvent,
+    Error, FabricRemoval, Freshness, NODE_ID_KEY, NodeState, Registry, RegistryConfig,
+    RegistryEvent,
 };
 use matter_rs_engine::testing::{FakeControllerEngine, FakeDevice, LIVENESS_ALLOWANCE, block_on};
 use matter_rs_engine::{
-    ConcreteAttributePath, ConcreteEventPath, ControllerCapabilities, ControllerEvent, EndpointId,
-    EventOutcome, EventPriority, NodeId, Status, StopReason, Storage, Value,
+    AttestationPolicy, AttributePath, AttributeReport, AttributeWrite, BoxFuture, CommandPath,
+    Commissionable, CommissionableFilter, CommissionedNode, ConcreteAttributePath,
+    ConcreteEventPath, ControllerCapabilities, ControllerEvent, ControllerFabricInfo,
+    ControllerRunning, EndpointId, EventOutcome, EventPriority, InvokeResult, NodeId,
+    PairingTarget, Status, StopReason, Storage, SubscribeRequest, SubscriptionId, Value,
+    WriteResult,
 };
+
+type EngineError = matter_rs_engine::Error;
 
 use common::{
     BASIC, MAX_INTERVAL, NODE_LABEL, ON_OFF, PRESSED, ROOT_PARTS, Reg, SECOND, SWITCH, World,
@@ -672,6 +680,257 @@ fn a_removal_that_takes_time_delays_no_other_node() {
     assert_eq!(state(&registry, first), NodeState::Removing);
     let events = world.advance(&mut registry, Duration::from_secs(20));
     assert_eq!(removed(&events), [(first, FabricRemoval::Removed)]);
+}
+
+/// Everything the registry hands out until its stream ends with the engine's.
+fn until_the_end(registry: &mut Reg<'_>) -> Vec<RegistryEvent> {
+    let mut events = Vec::new();
+    let mut context = Context::from_waker(Waker::noop());
+    loop {
+        match registry.poll_next(&mut context) {
+            Poll::Ready(Ok(event)) => events.push(event),
+            Poll::Ready(Err(error)) => {
+                assert_eq!(error, Error::Engine(matter_rs_engine::Error::NotRunning));
+                return events;
+            }
+            Poll::Pending => panic!("the stream of a stopped engine ends"),
+        }
+    }
+}
+
+#[test]
+fn a_stop_during_a_removal_ends_it_and_leaves_no_record() {
+    let world = World::new();
+    let (first, hall, second, _attic) = two_bridges(&world);
+    let controller = world.start();
+    let mut registry = world.registry(&*controller);
+    world.drain(&mut registry);
+
+    // The device takes longer to answer than the controller runs.
+    hall.set_response_delay(Duration::from_secs(3600));
+    registry.remove(first).expect("the removal starts");
+    let events = world.drain(&mut registry);
+    assert!(removed(&events).is_empty());
+    assert_eq!(state(&registry, first), NodeState::Removing);
+    assert_eq!(world.storage.keys_of(first).len(), 3);
+
+    block_on(controller.stop()).expect("the controller stops");
+    let events = until_the_end(&mut registry);
+    // The node is gone as it was asked, and the consumer hears of it before the stop.
+    let not_told = FabricRemoval::MayRemain {
+        reason: matter_rs_engine::Error::NotRunning,
+    };
+    assert_eq!(removed(&events), [(first, not_told.clone())]);
+    let position = |wanted: &RegistryEvent| events.iter().position(|event| event == wanted);
+    let gone = position(&RegistryEvent::Removed {
+        node: first,
+        fabric: not_told,
+    });
+    let stop = position(&RegistryEvent::Engine(ControllerEvent::Stopped(
+        StopReason::Requested,
+    )));
+    assert!(gone.is_some() && gone < stop, "{events:?}");
+    assert_eq!(stop, Some(events.len() - 1), "the stop is the last event");
+    assert!(registry.node(first).is_none());
+    assert_eq!(world.storage.keys_of(first), [] as [String; 0]);
+    assert_eq!(state(&registry, second), NodeState::Stopped);
+
+    // A registry loaded afterwards does not list it, and its id stays used.
+    drop(registry);
+    let controller = world.start();
+    let mut registry = world.registry(&*controller);
+    let nodes: Vec<NodeId> = registry.nodes().map(|node| node.id()).collect();
+    assert_eq!(nodes, [second]);
+    assert_eq!(registry.remove(first), Err(Error::UnknownNode(first)));
+    assert_eq!(registry.allocate_node_id(), Ok(NodeId::new(3)));
+}
+
+/// An engine that never gets to forgetting a node: everything else is the wrapped engine's.
+struct NeverForgets<'a>(&'a dyn ControllerRunning);
+
+impl ControllerRunning for NeverForgets<'_> {
+    fn fabric(&self) -> BoxFuture<'_, Result<ControllerFabricInfo, EngineError>> {
+        self.0.fabric()
+    }
+
+    fn discover(
+        &self,
+        filter: CommissionableFilter,
+        window: Duration,
+    ) -> BoxFuture<'_, Result<Vec<Commissionable>, EngineError>> {
+        self.0.discover(filter, window)
+    }
+
+    fn commission(
+        &self,
+        target: PairingTarget,
+        node: NodeId,
+        policy: AttestationPolicy,
+    ) -> BoxFuture<'_, Result<CommissionedNode, EngineError>> {
+        self.0.commission(target, node, policy)
+    }
+
+    fn cancel_commissioning(&self, node: NodeId) -> BoxFuture<'_, Result<(), EngineError>> {
+        self.0.cancel_commissioning(node)
+    }
+
+    fn decommission(&self, node: NodeId) -> BoxFuture<'_, Result<(), EngineError>> {
+        self.0.decommission(node)
+    }
+
+    fn forget(&self, _node: NodeId) -> BoxFuture<'_, Result<(), EngineError>> {
+        Box::pin(std::future::pending())
+    }
+
+    fn read(
+        &self,
+        node: NodeId,
+        attributes: Vec<AttributePath>,
+    ) -> BoxFuture<'_, Result<Vec<AttributeReport>, EngineError>> {
+        self.0.read(node, attributes)
+    }
+
+    fn write(
+        &self,
+        node: NodeId,
+        writes: Vec<AttributeWrite>,
+        timed: Option<Duration>,
+    ) -> BoxFuture<'_, Result<Vec<WriteResult>, EngineError>> {
+        self.0.write(node, writes, timed)
+    }
+
+    fn invoke(
+        &self,
+        node: NodeId,
+        command: CommandPath,
+        fields: Value,
+        timed: Option<Duration>,
+    ) -> BoxFuture<'_, Result<InvokeResult, EngineError>> {
+        self.0.invoke(node, command, fields, timed)
+    }
+
+    fn subscribe(
+        &self,
+        node: NodeId,
+        request: SubscribeRequest,
+    ) -> BoxFuture<'_, Result<SubscriptionId, EngineError>> {
+        self.0.subscribe(node, request)
+    }
+
+    fn unsubscribe(&self, subscription: SubscriptionId) -> BoxFuture<'_, Result<(), EngineError>> {
+        self.0.unsubscribe(subscription)
+    }
+
+    fn capabilities(&self) -> ControllerCapabilities {
+        self.0.capabilities()
+    }
+
+    fn next_event(&self) -> BoxFuture<'_, Result<ControllerEvent, EngineError>> {
+        self.0.next_event()
+    }
+
+    fn stop(&self) -> BoxFuture<'_, Result<(), EngineError>> {
+        self.0.stop()
+    }
+}
+
+#[test]
+fn a_removal_whose_device_had_answered_when_the_engine_stopped_is_reported_as_it_ended() {
+    let world = World::new();
+    let (first, hall, _second, _attic) = two_bridges(&world);
+    let controller = world.start();
+    let slow = NeverForgets(&*controller);
+    let mut registry = world.registry(&slow);
+    world.drain(&mut registry);
+
+    // The device drops the fabric; the engine is still busy with the node when it stops.
+    registry.remove(first).expect("the removal starts");
+    assert!(removed(&world.drain(&mut registry)).is_empty());
+    assert!(hall.node_ids().is_empty(), "the device dropped our fabric");
+    assert_eq!(state(&registry, first), NodeState::Removing);
+
+    block_on(controller.stop()).expect("the controller stops");
+    let events = until_the_end(&mut registry);
+    assert_eq!(removed(&events), [(first, FabricRemoval::Removed)]);
+    assert!(matches!(
+        events.last(),
+        Some(RegistryEvent::Engine(ControllerEvent::Stopped(_)))
+    ));
+    assert_eq!(world.storage.keys_of(first), [] as [String; 0]);
+}
+
+#[test]
+fn a_product_that_stops_without_the_engines_stop_event_finishes_its_removals() {
+    let world = World::new();
+    let (first, hall, second, _attic) = two_bridges(&world);
+    let controller = world.start();
+    let mut registry = world.registry(&*controller);
+    world.drain(&mut registry);
+
+    hall.set_response_delay(Duration::from_secs(3600));
+    registry.remove(first).expect("the removal starts");
+    world.drain(&mut registry);
+
+    // Writing what is unsaved does not end a removal.
+    registry.flush().expect("the registry is written");
+    assert_eq!(world.storage.keys_of(first).len(), 3);
+    assert_eq!(state(&registry, first), NodeState::Removing);
+
+    registry.finish_removals();
+    assert!(registry.node(first).is_none());
+    assert_eq!(world.storage.keys_of(first), [] as [String; 0]);
+    let events = world.drain(&mut registry);
+    assert_eq!(
+        removed(&events),
+        [(
+            first,
+            FabricRemoval::MayRemain {
+                reason: matter_rs_engine::Error::NotRunning
+            }
+        )]
+    );
+    // Nothing is left to finish.
+    registry.finish_removals();
+    assert!(removed(&world.drain(&mut registry)).is_empty());
+
+    drop(registry);
+    let controller = world.start();
+    let registry = world.registry(&*controller);
+    let nodes: Vec<NodeId> = registry.nodes().map(|node| node.id()).collect();
+    assert_eq!(nodes, [second]);
+}
+
+#[test]
+fn by_default_devices_are_asked_for_the_longest_interval_the_manager_allows() {
+    let config = RegistryConfig::default();
+    assert_eq!(config.max_interval, MAX_INTERVAL_CEILING);
+    assert_eq!(config.max_interval, Duration::from_secs(300));
+    assert_eq!(config.min_interval, Duration::from_secs(1));
+
+    // That is what a device is asked for.
+    let world = World::new();
+    let controller = world.start();
+    let mut registry = Registry::load(
+        &*controller,
+        &world.clock,
+        common::Sequence(0x5EED),
+        std::sync::Arc::clone(&world.storage) as std::sync::Arc<dyn Storage>,
+        common::OWN,
+        config,
+    )
+    .expect("the registry loads");
+    let (node, device) = world.commission(&*controller, &mut registry, bridge(0x100, &[1]));
+    let events = world.drain(&mut registry);
+    assert_eq!(states(&events, node), [NodeState::Subscribed]);
+
+    // A device that falls silent is given up after that interval and the engine's
+    // allowance, not earlier.
+    device.go_offline();
+    let events = world.advance(&mut registry, MAX_INTERVAL_CEILING);
+    assert_eq!(states(&events, node), [] as [NodeState; 0]);
+    assert_eq!(state(&registry, node), NodeState::Subscribed);
+    let events = world.advance(&mut registry, LIVENESS_ALLOWANCE);
+    assert_eq!(states(&events, node).first(), Some(&NodeState::Subscribing));
 }
 
 #[test]

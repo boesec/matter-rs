@@ -87,6 +87,15 @@
 //! ([`FabricRemoval::MayRemain`], with the engine's error) until the device is reset. A node
 //! id is never handed out again.
 //!
+//! A removal does not outlive the controller. When the engine stops while a device is still
+//! being asked, the node is deleted at once and reported with
+//! [`FabricRemoval::MayRemain`] (the reason is the engine's `NotRunning`, or what the device
+//! answered if it had), before the engine's stop event. A product that stops without waiting
+//! for that event calls [`Registry::finish_removals`] before it drops the registry;
+//! [`Registry::flush`] alone writes values and leaves such a node stored. The same holds for
+//! a process that is killed during a removal: the node is in the registry again after the
+//! next start and can be removed again.
+//!
 //! # More nodes than subscriptions
 //!
 //! An engine holds a limited number of subscriptions

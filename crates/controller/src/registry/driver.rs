@@ -1,14 +1,13 @@
 //! The registry for an async product: the model driven by the subscription manager, the
 //! engine and the injected timer.
 
-use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::future::poll_fn;
-use core::task::{Context, Poll};
+use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 
 use matter_rs_engine::{
@@ -22,7 +21,9 @@ use super::{AttributeView, FabricRemoval, Freshness, NodeState, RecordProblem, R
 use crate::backoff::RandomSource;
 use crate::error::Error;
 use crate::node_id::NodeIdAllocator;
-use crate::subscription::{ManagerEvent, SubscriptionHandle, SubscriptionManager, Timer};
+use crate::subscription::{
+    MAX_INTERVAL_CEILING, ManagerEvent, SubscriptionHandle, SubscriptionManager, Timer,
+};
 
 type EngineError = matter_rs_engine::Error;
 
@@ -33,6 +34,39 @@ struct PendingRead<'a> {
     call: BoxFuture<'a, Result<Vec<AttributeReport>, EngineError>>,
 }
 
+/// A removal in flight: the device is asked to drop the fabric, then the engine forgets the
+/// node.
+struct Removal<'a> {
+    node: NodeId,
+    /// What the device answered, once it has: the rest is the engine forgetting the node.
+    told: Option<Result<(), EngineError>>,
+    call: BoxFuture<'a, Result<(), EngineError>>,
+}
+
+impl<'a> Removal<'a> {
+    /// Drives the removal; the device's answer once the engine has forgotten the node.
+    fn poll(
+        &mut self,
+        engine: &'a dyn ControllerRunning,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), EngineError>> {
+        loop {
+            let Poll::Ready(result) = self.call.as_mut().poll(cx) else {
+                return Poll::Pending;
+            };
+            match self.told.take() {
+                // Whatever the engine said to forgetting: it holds nothing for the node
+                // that will outlive it.
+                Some(told) => return Poll::Ready(told),
+                None => {
+                    self.told = Some(result);
+                    self.call = engine.forget(self.node);
+                }
+            }
+        }
+    }
+}
+
 /// How the registry subscribes to its nodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RegistryConfig {
@@ -40,17 +74,21 @@ pub struct RegistryConfig {
     pub min_interval: Duration,
     /// The longest time without a report the registry asks a device for. A device that
     /// stops answering is noticed after this time plus the engine's allowance. The
-    /// subscription manager lowers it to its ceiling
+    /// subscription manager lowers a longer one to its ceiling
     /// ([`MAX_INTERVAL_CEILING`](crate::subscription::MAX_INTERVAL_CEILING)).
     pub max_interval: Duration,
 }
 
 impl Default for RegistryConfig {
-    /// At most one report per second, and one at least every minute.
+    /// At most one report per second, and one at least every five minutes: the ceiling of
+    /// the subscription manager
+    /// ([`MAX_INTERVAL_CEILING`](crate::subscription::MAX_INTERVAL_CEILING)), which is
+    /// gentle on battery-powered devices. A device that falls silent is noticed that much
+    /// later.
     fn default() -> Self {
         Self {
             min_interval: Duration::from_secs(1),
-            max_interval: Duration::from_secs(60),
+            max_interval: MAX_INTERVAL_CEILING,
         }
     }
 }
@@ -140,7 +178,7 @@ pub struct Registry<'a, R> {
     subscribed: BTreeMap<NodeId, SubscriptionHandle>,
     /// Removals in flight: the device is asked to drop the fabric, then the engine forgets
     /// the node.
-    removals: Vec<(NodeId, BoxFuture<'a, Result<(), EngineError>>)>,
+    removals: Vec<Removal<'a>>,
     /// Reads of endpoints that appeared without their content.
     reads: Vec<PendingRead<'a>>,
     sleep: Option<(Duration, BoxFuture<'a, ()>)>,
@@ -258,6 +296,11 @@ impl<'a, R: RandomSource> Registry<'a, R> {
     /// [`NodeState::Removing`]. The removal runs inside [`next`](Self::next) and delays no
     /// other node.
     ///
+    /// A removal that is in flight when the engine stops is ended at once: the node is
+    /// deleted and reported with [`FabricRemoval::MayRemain`] before the engine's stop event.
+    /// A product that stops without waiting for that event calls
+    /// [`finish_removals`](Self::finish_removals) before it drops the registry.
+    ///
     /// # Errors
     ///
     /// [`Error::UnknownNode`] for a node the registry does not have or is removing already.
@@ -269,16 +312,11 @@ impl<'a, R: RandomSource> Registry<'a, R> {
             let _ = self.manager.unsubscribe(handle);
         }
         self.reads.retain(|read| read.node != node);
-        let engine = self.engine;
-        self.removals.push((
+        self.removals.push(Removal {
             node,
-            Box::pin(async move {
-                let told = engine.decommission(node).await;
-                // Whatever the device said: the engine holds nothing for the node afterwards.
-                let _ = engine.forget(node).await;
-                told
-            }),
-        ));
+            told: None,
+            call: self.engine.decommission(node),
+        });
         Ok(())
     }
 
@@ -304,8 +342,24 @@ impl<'a, R: RandomSource> Registry<'a, R> {
         self.subscribed.get(&node).copied()
     }
 
+    /// Ends every removal in flight without waiting for its device: the nodes are deleted
+    /// from the registry and from the storage now. Call it when the product stops cleanly
+    /// and does not wait for the engine's stop event, before the registry is dropped;
+    /// otherwise a node whose removal was in flight is still stored and is back after the
+    /// next start. The registry does it itself when the engine reports its stop.
+    ///
+    /// Each node is reported with [`RegistryEvent::Removed`] by a later
+    /// [`next`](Self::next): with what its device answered if it had answered, else with
+    /// [`FabricRemoval::MayRemain`] and the engine's `NotRunning` as the reason, because the
+    /// device was not told in time. The engine is not asked to forget such a node; what it
+    /// holds for it ends with the engine.
+    pub fn finish_removals(&mut self) {
+        self.end_removals(&mut Context::from_waker(Waker::noop()));
+    }
+
     /// Writes everything that is unsaved. Call it when the product stops cleanly; the
-    /// registry does it itself when the engine reports its stop.
+    /// registry does it itself when the engine reports its stop. It does not end a removal
+    /// in flight: see [`finish_removals`](Self::finish_removals).
     ///
     /// # Errors
     ///
@@ -405,11 +459,12 @@ impl<'a, R: RandomSource> Registry<'a, R> {
     /// Takes in the removals that ended. `true` when one did.
     fn poll_removals(&mut self, cx: &mut Context<'_>) -> bool {
         let mut ended = Vec::new();
-        self.removals.retain_mut(|(node, removal)| {
-            let Poll::Ready(told) = removal.as_mut().poll(cx) else {
+        let engine = self.engine;
+        self.removals.retain_mut(|removal| {
+            let Poll::Ready(told) = removal.poll(engine, cx) else {
                 return true;
             };
-            ended.push((*node, told));
+            ended.push((removal.node, told));
             false
         });
         let progressed = !ended.is_empty();
@@ -424,6 +479,23 @@ impl<'a, R: RandomSource> Registry<'a, R> {
             self.fill_slots();
         }
         progressed
+    }
+
+    /// Ends every removal in flight now. One that has ended, or whose device has answered,
+    /// is reported with its result; the others were not told in time.
+    fn end_removals(&mut self, cx: &mut Context<'_>) {
+        let engine = self.engine;
+        for mut removal in core::mem::take(&mut self.removals) {
+            let told = match removal.poll(engine, cx) {
+                Poll::Ready(told) => told,
+                Poll::Pending => removal.told.take().unwrap_or(Err(EngineError::NotRunning)),
+            };
+            let fabric = match told {
+                Ok(()) => FabricRemoval::Removed,
+                Err(reason) => FabricRemoval::MayRemain { reason },
+            };
+            self.model.finish_removal(removal.node, fabric);
+        }
     }
 
     /// Starts the reads the model asked for. `true` when one was started.
@@ -498,7 +570,7 @@ impl<'a, R: RandomSource> Registry<'a, R> {
             }
             Ok(ManagerEvent::Engine(event)) => {
                 if matches!(event, ControllerEvent::Stopped(_)) {
-                    self.stopped(now);
+                    self.stopped(now, cx);
                 }
                 self.model.push_event(RegistryEvent::Engine(event));
             }
@@ -507,12 +579,13 @@ impl<'a, R: RandomSource> Registry<'a, R> {
         true
     }
 
-    /// The engine stopped: its subscriptions and requests ended with it. What is unsaved is
+    /// The engine stopped: its subscriptions and requests ended with it. A removal in flight
+    /// is ended here, so that its node is gone as it was asked, and what is unsaved is
     /// written now, because nothing more will change it.
-    fn stopped(&mut self, now: Duration) {
+    fn stopped(&mut self, now: Duration, cx: &mut Context<'_>) {
         self.handles.clear();
         self.subscribed.clear();
-        self.removals.clear();
+        self.end_removals(cx);
         self.reads.clear();
         self.sleep = None;
         self.model.engine_stopped(now);

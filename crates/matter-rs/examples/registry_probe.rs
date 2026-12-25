@@ -17,8 +17,8 @@
 //!
 //! The node is a bridge without bridged devices; port, discriminator and passcode are its own
 //! as a commissionable device. Fabric id and node id are the controller's. `--max-interval`
-//! is the longest time without a report the registry asks its devices for (60 seconds when
-//! it is not given). The state directory keeps the controller's fabric and the registry, so a
+//! is the longest time without a report the registry asks its devices for (the registry's
+//! default, five minutes, when it is not given). The state directory keeps the controller's fabric and the registry, so a
 //! second start on the same directory is the same controller with the same nodes. The line
 //! `registry_probe: ready ...` marks the registry as loaded; it is printed before any device
 //! was contacted.
@@ -47,7 +47,7 @@
 //! | `remove <node>` | Removes the node. Answered when it is gone: `fabric=removed`, or `fabric=may-remain reason=<error>` when the device could not be told |
 //! | `problems` | The records that could not be read at the start: `count=<n> records=<node>:<record>,...` |
 //! | `flush` | Writes what is unsaved |
-//! | `quit` | Writes what is unsaved, stops the controller and the node; the process exits |
+//! | `quit` | Ends every removal in flight (answered `fabric=may-remain` when its device had not answered), writes what is unsaved, stops the controller and the node; the process exits |
 //!
 //! Ids are decimal or `0x` hex. A state is `subscribing`, `subscribed`, `unreachable`,
 //! `over-capacity`, `removing` or `stopped`; a freshness is `current` or `last-known`. A list
@@ -78,6 +78,7 @@ use std::collections::BTreeMap;
 use std::io::BufRead as _;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::Duration;
 
@@ -597,20 +598,7 @@ async fn run(options: &Options) -> Result<bool, String> {
             input = received.recv() => Woke::Input(input),
         };
         match woke {
-            Woke::Registry(Ok(event)) => {
-                println!("event {}", describe_event(&event));
-                if let RegistryEvent::Removed { node, fabric } = event {
-                    let result = match fabric {
-                        FabricRemoval::Removed => String::from("fabric=removed"),
-                        FabricRemoval::MayRemain { reason } => {
-                            format!("fabric=may-remain reason={reason}")
-                        }
-                    };
-                    for tag in removals.remove(&node).unwrap_or_default() {
-                        answer(&tag, Ok(result.clone()));
-                    }
-                }
-            }
+            Woke::Registry(Ok(event)) => report(event, &mut removals),
             Woke::Registry(Err(error)) => return Err(format!("the registry ended: {error}")),
             // The sender lives in this function, so the channel does not close.
             Woke::Input(None) => return Ok(false),
@@ -630,6 +618,14 @@ async fn run(options: &Options) -> Result<bool, String> {
             }
             Woke::Input(Some(Input::Line(tag, Ok(command)))) => match command {
                 Command::Quit => {
+                    // A removal does not outlive the registry: its node is deleted now.
+                    registry.finish_removals();
+                    let mut context = Context::from_waker(Waker::noop());
+                    while !removals.is_empty()
+                        && let Poll::Ready(Ok(event)) = registry.poll_next(&mut context)
+                    {
+                        report(event, &mut removals);
+                    }
                     let flushed = registry.flush();
                     drop(registry);
                     let stopped = match controller.stop().await {
@@ -777,6 +773,22 @@ async fn run(options: &Options) -> Result<bool, String> {
     }
 }
 
+/// Prints an event of the registry and answers the removals it ends.
+fn report(event: RegistryEvent, removals: &mut BTreeMap<NodeId, Vec<String>>) {
+    println!("event {}", describe_event(&event));
+    if let RegistryEvent::Removed { node, fabric } = event {
+        let result = match fabric {
+            FabricRemoval::Removed => String::from("fabric=removed"),
+            FabricRemoval::MayRemain { reason } => {
+                format!("fabric=may-remain reason={reason}")
+            }
+        };
+        for tag in removals.remove(&node).unwrap_or_default() {
+            answer(&tag, Ok(result.clone()));
+        }
+    }
+}
+
 fn unknown_node(node: NodeId) -> (&'static str, String) {
     (
         "unknown-node",
@@ -856,7 +868,7 @@ mod tests {
     fn options_have_defaults_and_take_hex() {
         let options = parse_options(args(&[])).unwrap();
         assert_eq!((options.port, options.discriminator), (5560, 3860));
-        assert_eq!(options.max_interval, Duration::from_secs(60));
+        assert_eq!(options.max_interval, Duration::from_secs(300));
         let options = parse_options(args(&[
             "--port",
             "5570",
