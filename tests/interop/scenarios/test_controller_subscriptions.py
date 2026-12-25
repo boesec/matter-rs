@@ -8,16 +8,17 @@ those are checked here, with the probe ``controller_probe`` and a device in a co
 - a subscription whose device was stopped for longer than the liveness window is reported
   lost exactly once;
 - the subscription of a restarted device either goes on (a device that keeps its
-  subscriptions over a restart resumes them itself, as matter.js does) or is reported lost
-  exactly once;
+  subscriptions over a restart resumes them itself, as matter.js and the all-clusters app
+  do) or is reported lost exactly once;
 - a restarted device is announced;
 - while the device does not answer, a new subscription fails as unreachable instead of hanging;
 - once the device is back, a new subscription is established, primes and reports changes.
 
 **The harness plays the resubscriber here**: it sends the second ``subscribe`` itself when it
-has seen the loss. The probe is an example of the engine crate and speaks the engine facade
-only, so it does not run the controller role's subscription manager; that end-to-end check
-belongs to the binary that carries both.
+has seen the loss, and it tries again while the device cannot be reached. The probe is an
+example of the engine crate and speaks the engine facade only, so it does not run the
+controller role's subscription manager; that end-to-end check belongs to the binary that
+carries both.
 
 The scenarios run once per device, in file order: a matter.js light and the
 ``chip-all-clusters-app`` of the certification image, each commissioned once by a probe of
@@ -32,6 +33,7 @@ import contextlib
 import logging
 import shutil
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -58,6 +60,8 @@ LIVENESS_ALLOWANCE = 10
 MARGIN = 60.0
 REPORT_TIMEOUT = 30.0
 ANNOUNCEMENT_TIMEOUT = 30.0
+# The pause between two attempts to reach a device that did not answer, in seconds.
+RETRY_PAUSE = 1.0
 
 
 def unavailable(config: HarnessConfig, message: str) -> None:
@@ -199,6 +203,25 @@ def toggle_and_expect_report(probe: ControllerProbe, device: Device, subscriptio
     probe.wait_report(subscription.id, subscription.on, REPORT_TIMEOUT, since)
 
 
+def wait_reachable(probe: ControllerProbe, device: Device) -> bool:
+    """Read the light until the device answers, and return its value.
+
+    This is the resubscriber's patience, played by the harness: the first attempts after a
+    restart or a stop may end as unreachable. The device may not be up yet, the session the
+    controller held is dead and is replaced only when a request on it timed out, and a device
+    that answered a lookup a moment ago does not answer the next one at once.
+    """
+    deadline = time.monotonic() + MARGIN
+    while True:
+        try:
+            return probe.read_on_off(device.node, device.endpoint)
+        except ProbeRefusal as refusal:
+            if refusal.kind != "unreachable" or time.monotonic() >= deadline:
+                raise
+        # An attempt that fails takes seconds by itself; this only bounds the rate if not.
+        time.sleep(RETRY_PAUSE)
+
+
 def test_restarted_device_reports_again(probe: ControllerProbe, device: Device) -> None:
     """After a restart the device reports again: on the subscription it resumed, or on a new one
     after exactly one loss."""
@@ -207,26 +230,31 @@ def test_restarted_device_reports_again(probe: ControllerProbe, device: Device) 
 
     since = probe.mark()
     device.restart()
+    assert wait_reachable(probe, device) is first.on, "the device lost its state over the restart"
 
-    # What happens to the subscription is the device's choice. One that keeps its
-    # subscriptions over a restart resumes this one with a report. One that forgot it stays
-    # silent, and the engine gives the subscription up when its liveness window has passed.
+    # What happened to the subscription is the device's and the engine's affair. A device
+    # that keeps its subscriptions over a restart resumes this one on a session of its own.
+    # The engine either goes on with it, or, when its request on the session from before the
+    # restart timed out, gives up every session to the device and the subscription with them.
+    # A device that forgot the subscription leaves it to the same end. So change the light:
+    # the subscription reports the change, or it was reported lost.
+    probe.toggle(device.node, device.endpoint)
+    first.on = not first.on
     report = REPORT.format(subscription=first.id, value="true" if first.on else "false")
     lost = LOST.format(subscription=first.id)
     outcome = probe.wait_event(f"(?P<report>{report})|{lost}", first.liveness_window + MARGIN, since)
 
     if outcome.group("report"):
-        # Resumed by the device: the same subscription goes on, without a loss.
+        # The same subscription goes on, without a loss.
         toggle_and_expect_report(probe, device, first)
         assert probe.losses(first.id) == [], f"a resumed subscription was lost: {probe.losses(first.id)}"
         probe.unsubscribe(first.id)
         return
 
-    # The resubscriber's part, played by the harness: subscribe again. The session the
-    # controller still holds is dead on the device's side; the engine replaces it.
+    # The resubscriber's part, played by the harness: subscribe again.
     second = subscribe(probe, device)
     assert second.id != first.id, "the engine handed out the id of the lost subscription again"
-    assert second.on is first.on, "the device lost its state over the restart"
+    assert second.on is first.on, "the new subscription primed with another value than the light has"
     toggle_and_expect_report(probe, device, second)
 
     assert len(probe.losses(first.id)) == 1, f"lost more than once: {probe.losses(first.id)}"
@@ -252,6 +280,7 @@ def test_frozen_device_is_lost_once_unreachable_and_subscribed_again(probe: Cont
     device.thaw()
 
     # The device goes on with the sessions it had; the controller starts over.
+    assert wait_reachable(probe, device) is first.on
     second = subscribe(probe, device)
     assert second.on is first.on
     toggle_and_expect_report(probe, device, second)
