@@ -12,6 +12,7 @@ use core::fmt;
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde_json::json;
 
 /// The path prefix of every route of the management API.
 pub const API_PREFIX: &str = "/api/v1";
@@ -44,6 +45,26 @@ impl fmt::Debug for Token {
     }
 }
 
+/// The pairing code of a device, as the user typed it. Its `Debug` output does not show it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DeviceCode(String);
+
+impl DeviceCode {
+    /// A code from what the user typed: surrounding white space is dropped, and an empty input
+    /// is no code. Whether it is a pairing code is for the service to say.
+    #[must_use]
+    pub fn new(text: &str) -> Option<Self> {
+        let text = text.trim();
+        (!text.is_empty()).then(|| Self(text.to_owned()))
+    }
+}
+
+impl fmt::Debug for DeviceCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DeviceCode(<redacted>)")
+    }
+}
+
 /// The HTTP method of a [`Request`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
@@ -53,6 +74,8 @@ pub enum Method {
     Post,
     /// `PUT`.
     Put,
+    /// `DELETE`.
+    Delete,
 }
 
 impl Method {
@@ -63,11 +86,13 @@ impl Method {
             Self::Get => "GET",
             Self::Post => "POST",
             Self::Put => "PUT",
+            Self::Delete => "DELETE",
         }
     }
 }
 
-/// A request to the management API. Its `Debug` output does not show the token.
+/// A request to the management API. Its `Debug` output does not show the token, nor the body,
+/// which may hold a pairing code.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Request {
     /// The method.
@@ -76,8 +101,11 @@ pub struct Request {
     pub path: String,
     /// The entity tag for the `If-Match` header, for a request that replaces a file.
     pub if_match: Option<String>,
-    /// The body: TOML text. `None` for a request without one.
+    /// The body: the TOML text of a file, or the JSON of a request to the controller. `None`
+    /// for a request without one.
     pub body: Option<String>,
+    /// The media type of the body.
+    pub content_type: &'static str,
     /// The token for the `Authorization` header.
     pub token: Option<Token>,
 }
@@ -101,8 +129,16 @@ impl Request {
             path: format!("{API_PREFIX}{path}"),
             if_match: None,
             body: None,
+            content_type: "application/toml",
             token: None,
         }
+    }
+
+    /// The same request with a JSON body.
+    fn with_json(mut self, body: &serde_json::Value) -> Self {
+        self.body = Some(body.to_string());
+        self.content_type = "application/json";
+        self
     }
 
     /// The same request presenting `token`, if there is one.
@@ -123,7 +159,7 @@ impl Request {
             headers.push(("If-Match", etag.clone()));
         }
         if self.body.is_some() {
-            headers.push(("Content-Type", String::from("application/toml")));
+            headers.push(("Content-Type", self.content_type.to_owned()));
         }
         headers
     }
@@ -164,6 +200,59 @@ impl Request {
         Self::new(Method::Get, "/config/schema")
     }
 
+    /// `GET /controller`.
+    #[must_use]
+    pub fn controller() -> Self {
+        Self::new(Method::Get, "/controller")
+    }
+
+    /// `GET /controller/nodes`.
+    #[must_use]
+    pub fn controller_nodes() -> Self {
+        Self::new(Method::Get, "/controller/nodes")
+    }
+
+    /// `GET /controller/nodes/{node}`.
+    #[must_use]
+    pub fn controller_node(node: u64) -> Self {
+        Self::new(Method::Get, &format!("/controller/nodes/{node}"))
+    }
+
+    /// `PUT /controller/nodes/{node}/label`: names the node as typed, without surrounding
+    /// white space; an empty text clears the label.
+    #[must_use]
+    pub fn label_node(node: u64, label: &str) -> Self {
+        Self::new(Method::Put, &format!("/controller/nodes/{node}/label"))
+            .with_json(&json!({ "label": typed_label(label) }))
+    }
+
+    /// `DELETE /controller/nodes/{node}`: removes the node and waits for the device for as
+    /// long as the service does unasked.
+    #[must_use]
+    pub fn remove_node(node: u64) -> Self {
+        Self::new(Method::Delete, &format!("/controller/nodes/{node}"))
+    }
+
+    /// `POST /controller/discover`: what announces itself within `seconds`.
+    #[must_use]
+    pub fn discover(seconds: u32) -> Self {
+        Self::new(Method::Post, "/controller/discover").with_json(&json!({ "window_s": seconds }))
+    }
+
+    /// `POST /controller/commissioning`: commissions the device with this code, under `label`
+    /// as typed; an empty text is no label. The body holds the code.
+    #[must_use]
+    pub fn commission(code: &DeviceCode, label: &str) -> Self {
+        Self::new(Method::Post, "/controller/commissioning")
+            .with_json(&json!({ "code": code.0, "label": typed_label(label) }))
+    }
+
+    /// `DELETE /controller/commissioning/{id}`: cancels it.
+    #[must_use]
+    pub fn cancel_commissioning(id: u64) -> Self {
+        Self::new(Method::Delete, &format!("/controller/commissioning/{id}"))
+    }
+
     /// Reads `file`.
     #[must_use]
     pub fn read(file: File) -> Self {
@@ -186,6 +275,11 @@ impl Request {
         request.if_match = Some(etag.to_owned());
         request
     }
+}
+
+/// The label a user typed: without surrounding white space, and none for an empty one.
+fn typed_label(text: &str) -> Option<&str> {
+    Some(text.trim()).filter(|label| !label.is_empty())
 }
 
 /// A file the management API reads, checks and writes.
@@ -284,6 +378,12 @@ impl Failure {
         self.status == 404 && self.code == "no_devices_file"
     }
 
+    /// The service runs in bridge mode and has no controller.
+    #[must_use]
+    pub fn is_not_controller_mode(&self) -> bool {
+        self.status == 409 && self.code == "not_controller_mode"
+    }
+
     /// The file changed on the server since it was read.
     #[must_use]
     pub fn is_conflict(&self) -> bool {
@@ -349,6 +449,9 @@ pub struct Status {
     /// The last reload of the configuration since the service started.
     #[serde(default)]
     pub reload: Option<ReloadReport>,
+    /// `bridge` or `controller`; absent from a service without the controller.
+    #[serde(default)]
+    pub mode: Option<String>,
 }
 
 /// The state of the Matter node. Everything but `running` is unknown while it does not run.
@@ -644,8 +747,8 @@ impl Diagnostic {
 #[cfg(test)]
 mod tests {
     use super::{
-        Diagnostic, Document, Failure, File, Method, PairingCode, Request, Response, Status, Token,
-        parse,
+        DeviceCode, Diagnostic, Document, Failure, File, Method, PairingCode, Request, Response,
+        Status, Token, parse,
     };
 
     const TOKEN: &str = "t0ken-SECRET-0123456789";
@@ -674,8 +777,15 @@ mod tests {
             qr_payload: String::from("MT:Y.K9042C00KA0648G00"),
             manual_code: String::from("34970112332"),
         };
-        let shown = format!("{token:?} {request:?} {code:?}");
-        for secret in [TOKEN, "MT:Y.K9042C00KA0648G00", "34970112332"] {
+        let typed = DeviceCode::new(" 12345678901 ").unwrap();
+        let commission = Request::commission(&typed, "Hall").with_token(Some(&token));
+        let shown = format!("{token:?} {request:?} {code:?} {typed:?} {commission:?}");
+        for secret in [
+            TOKEN,
+            "MT:Y.K9042C00KA0648G00",
+            "34970112332",
+            "12345678901",
+        ] {
             assert!(!shown.contains(secret), "{shown}");
         }
         // The request still says that it carries one.
@@ -729,6 +839,69 @@ mod tests {
     }
 
     #[test]
+    fn the_controller_has_its_requests() {
+        let shown = |request: Request| {
+            (
+                format!("{} {}", request.method.name(), request.path),
+                request.body.clone(),
+            )
+        };
+        let plain = |line: &str| (String::from(line), None);
+        assert_eq!(
+            shown(Request::controller()),
+            plain("GET /api/v1/controller")
+        );
+        assert_eq!(
+            shown(Request::controller_nodes()),
+            plain("GET /api/v1/controller/nodes")
+        );
+        assert_eq!(
+            shown(Request::controller_node(u64::MAX)),
+            plain("GET /api/v1/controller/nodes/18446744073709551615")
+        );
+        assert_eq!(
+            shown(Request::remove_node(7)),
+            plain("DELETE /api/v1/controller/nodes/7")
+        );
+        assert_eq!(
+            shown(Request::cancel_commissioning(3)),
+            plain("DELETE /api/v1/controller/commissioning/3")
+        );
+        let with = |line: &str, body: &str| (String::from(line), Some(String::from(body)));
+        assert_eq!(
+            shown(Request::label_node(7, " Hall \"1\" ")),
+            with(
+                "PUT /api/v1/controller/nodes/7/label",
+                r#"{"label":"Hall \"1\""}"#
+            )
+        );
+        assert_eq!(
+            shown(Request::label_node(7, "  ")),
+            with("PUT /api/v1/controller/nodes/7/label", r#"{"label":null}"#)
+        );
+        assert_eq!(
+            shown(Request::discover(15)),
+            with("POST /api/v1/controller/discover", r#"{"window_s":15}"#)
+        );
+
+        // The code goes into the body and nowhere else; without one there is no request.
+        assert_eq!(DeviceCode::new(" \n"), None);
+        let code = DeviceCode::new(" MT:Y.K9042C00KA0648G00\n").unwrap();
+        let request = Request::commission(&code, "");
+        assert_eq!(request.path, "/api/v1/controller/commissioning");
+        assert_eq!(
+            request.headers(),
+            [("Content-Type", String::from("application/json"))]
+        );
+        let body: serde_json::Value =
+            serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({ "code": "MT:Y.K9042C00KA0648G00", "label": null })
+        );
+    }
+
+    #[test]
     fn a_status_is_read_tolerantly() {
         let status: Status = parse(&response(
             200,
@@ -747,7 +920,7 @@ mod tests {
         assert_eq!(status.node.fabric_count, Some(0));
         assert_eq!(status.adapters[0].health.attempt, Some(2));
         assert_eq!(status.adapters[1].health.state, "");
-        assert_eq!(status.reload, None);
+        assert_eq!((status.reload, status.mode), (None, None));
 
         // A node that does not run knows nothing else.
         let stopped: Status = parse(&response(

@@ -175,7 +175,8 @@ pub fn reload_summary(report: &ReloadReport) -> String {
     text
 }
 
-fn sentence(text: &str) -> String {
+/// The text with a capital at the front.
+pub(crate) fn sentence(text: &str) -> String {
     let mut text = text.to_owned();
     if let Some(first) = text.get(..1) {
         let upper = first.to_uppercase();
