@@ -338,17 +338,18 @@ fn optional_u16(object: &Map<String, Value>, key: &str, max: u64) -> Result<Opti
         .and_then(|number| u16::try_from(number).ok()))
 }
 
-/// A number of seconds from 1 to `max`, or `default` when the member is absent.
+/// A number of seconds from `min` to `max`, or `default` when the member is absent.
 fn seconds(
     object: &Map<String, Value>,
     key: &str,
     default: Duration,
+    min: u64,
     max: Duration,
 ) -> Result<Duration, Failure> {
     match optional_number(object, key, max.as_secs())? {
         None => Ok(default),
-        Some(0) => Err(invalid(format!(
-            "`{key}` must be a whole number from 1 to {}",
+        Some(seconds) if seconds < min => Err(invalid(format!(
+            "`{key}` must be a whole number from {min} to {}",
             max.as_secs()
         ))),
         Some(seconds) => Ok(Duration::from_secs(seconds)),
@@ -424,6 +425,7 @@ pub fn request_from(op: &str, arguments: &Map<String, Value>) -> Result<Request,
                 arguments,
                 "window_s",
                 DEFAULT_DISCOVER_WINDOW,
+                1,
                 MAX_DISCOVER_WINDOW,
             )?,
             discriminator: optional_u16(arguments, "discriminator", MAX_DISCRIMINATOR)?,
@@ -450,7 +452,8 @@ pub fn request_from(op: &str, arguments: &Map<String, Value>) -> Result<Request,
         }),
         "remove" => Ok(Request::Remove {
             node: node(arguments)?,
-            wait: seconds(arguments, "wait_s", DEFAULT_REMOVE_WAIT, MAX_REMOVE_WAIT)?,
+            // No wait at all is a request that only starts the removal.
+            wait: seconds(arguments, "wait_s", DEFAULT_REMOVE_WAIT, 0, MAX_REMOVE_WAIT)?,
         }),
         other => {
             // The name of an operation is short; what a client sent instead is not echoed
@@ -776,12 +779,21 @@ mod tests {
             r#"{"v":1,"op":"cancel","id":"x"}"#,
             r#"{"v":1,"op":"label","label":"x"}"#,
             r#"{"v":1,"op":"remove","node":4,"wait_s":301}"#,
+            r#"{"v":1,"op":"discover","window_s":0}"#,
         ] {
             assert_eq!(code_of(line), ErrorCode::InvalidRequest, "{line}");
         }
         assert_eq!(
             parse_request(&[0xFF, 0xFE, b'{']).unwrap_err().code,
             ErrorCode::InvalidRequest
+        );
+        // A removal may be started without waiting for its end.
+        assert_eq!(
+            parse(r#"{"v":1,"op":"remove","node":4,"wait_s":0}"#),
+            Ok(Request::Remove {
+                node: 4,
+                wait: Duration::ZERO
+            })
         );
         let long = format!(
             r#"{{"v":1,"op":"nodes","pad":"{}"}}"#,
