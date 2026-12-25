@@ -150,6 +150,19 @@ pub enum Error {
         /// The status it answered with.
         status: PeerStatus,
     },
+    /// The node has a commissioning window open already and keeps it.
+    #[cfg(feature = "controller")]
+    #[error("node {0} has a commissioning window open already")]
+    WindowAlreadyOpen(NodeId),
+    /// The node has no commissioning window open.
+    #[cfg(feature = "controller")]
+    #[error("node {0} has no commissioning window open")]
+    NoWindowOpen(NodeId),
+    /// The fabric is the controller's own on the node; it is not removed as another
+    /// administrator's is.
+    #[cfg(feature = "controller")]
+    #[error("the fabric is the controller's own on node {0}")]
+    OwnFabric(NodeId),
     /// No live subscription has this id.
     #[cfg(feature = "controller")]
     #[error("unknown subscription {0}")]
@@ -277,6 +290,18 @@ mod tests {
         assert_eq!(
             Error::InvalidPairingCode.to_string(),
             "the pairing code is not a valid Matter pairing code"
+        );
+        assert_eq!(
+            Error::WindowAlreadyOpen(node).to_string(),
+            "node 0x0000000000000011 has a commissioning window open already"
+        );
+        assert_eq!(
+            Error::NoWindowOpen(node).to_string(),
+            "node 0x0000000000000011 has no commissioning window open"
+        );
+        assert_eq!(
+            Error::OwnFabric(node).to_string(),
+            "the fabric is the controller's own on node 0x0000000000000011"
         );
         assert_eq!(
             Error::InteractionRefused {

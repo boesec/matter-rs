@@ -10,7 +10,8 @@
 //!   send for subscriptions, as the report handler of the node's interaction model.
 //! - [`fabric`] creates the fabric with its certificate authority, keeps both in the node's
 //!   storage and finds them again.
-//! - [`commission`], [`interact`] and [`discovery`] are what the controller does on the wire.
+//! - [`commission`], [`interact`], [`admin`] and [`discovery`] are what the controller does on
+//!   the wire.
 //!   Each request of the product runs as a task of its own (see [`crate::tasks`]), so a device
 //!   that does not answer holds up nobody else for longer than its own timeout.
 //! - [`gate`] bounds how many of those tasks talk to devices at the same time; the others
@@ -31,12 +32,13 @@ use matter_rs_engine::{
     AttestationPolicy, AttestationTrust, AttributePath, AttributeReport, AttributeWrite, BoxFuture,
     CommandPath, Commissionable, CommissionableFilter, CommissionedNode, ControllerCapabilities,
     ControllerEvent, ControllerFabricInfo, ControllerIdentity, ControllerRunning, Error,
-    InvokeResult, NodeId, PairingTarget, StopReason, SubscribeRequest, SubscriptionId, Value,
-    WriteResult,
+    FabricIndex, InvokeResult, NodeFabric, NodeId, OpenedWindow, PairingTarget, StopReason,
+    SubscribeRequest, SubscriptionId, Value, WriteResult,
 };
 
 use crate::channel::{Reply, Request, Shared};
 
+pub(crate) mod admin;
 pub(crate) mod attestation;
 pub(crate) mod commission;
 pub(crate) mod discovery;
@@ -232,6 +234,18 @@ pub(crate) enum Command {
     CancelCommissioning(NodeId, Reply<Result<(), Error>>),
     Decommission(NodeId, Reply<Result<(), Error>>),
     Forget(NodeId, Reply<Result<(), Error>>),
+    OpenWindow {
+        node: NodeId,
+        timeout: Duration,
+        reply: Reply<Result<OpenedWindow, Error>>,
+    },
+    CloseWindow(NodeId, Reply<Result<(), Error>>),
+    Fabrics(NodeId, Reply<Result<Vec<NodeFabric>, Error>>),
+    RemoveFabric {
+        node: NodeId,
+        fabric: FabricIndex,
+        reply: Reply<Result<(), Error>>,
+    },
     Read {
         node: NodeId,
         attributes: Vec<AttributePath>,
@@ -269,9 +283,13 @@ impl Command {
             | Self::CancelCommissioning(_, reply)
             | Self::Decommission(_, reply)
             | Self::Forget(_, reply)
+            | Self::CloseWindow(_, reply)
+            | Self::RemoveFabric { reply, .. }
             | Self::Unsubscribe(_, reply)
             | Self::Stop(reply) => reply.complete(Err(error)),
             Self::Fabric(reply) => reply.complete(Err(error)),
+            Self::OpenWindow { reply, .. } => reply.complete(Err(error)),
+            Self::Fabrics(_, reply) => reply.complete(Err(error)),
             Self::Discover { reply, .. } => reply.complete(Err(error)),
             Self::Commission { reply, .. } => reply.complete(Err(error)),
             Self::Read { reply, .. } => reply.complete(Err(error)),
@@ -367,6 +385,34 @@ impl ControllerRunning for ControllerHandle {
 
     fn forget(&self, node: NodeId) -> BoxFuture<'_, Result<(), Error>> {
         self.command(|reply| Command::Forget(node, reply))
+    }
+
+    fn open_commissioning_window(
+        &self,
+        node: NodeId,
+        timeout: Duration,
+    ) -> BoxFuture<'_, Result<OpenedWindow, Error>> {
+        self.command(|reply| Command::OpenWindow {
+            node,
+            timeout,
+            reply,
+        })
+    }
+
+    fn close_commissioning_window(&self, node: NodeId) -> BoxFuture<'_, Result<(), Error>> {
+        self.command(|reply| Command::CloseWindow(node, reply))
+    }
+
+    fn fabrics(&self, node: NodeId) -> BoxFuture<'_, Result<Vec<NodeFabric>, Error>> {
+        self.command(|reply| Command::Fabrics(node, reply))
+    }
+
+    fn remove_fabric(&self, node: NodeId, fabric: FabricIndex) -> BoxFuture<'_, Result<(), Error>> {
+        self.command(|reply| Command::RemoveFabric {
+            node,
+            fabric,
+            reply,
+        })
     }
 
     fn read(

@@ -433,8 +433,22 @@ impl<'t, C: Crypto> Link<'t, C> {
         attributes: &[AttributePath],
     ) -> Result<Vec<AttributeReport>, Error> {
         let paths: Vec<AttrPath> = attributes.iter().map(attr_path).collect();
-        self.with_node(node, async |exchange| read_on(exchange, &paths).await)
+        self.with_node(node, async |exchange| read_on(exchange, &paths, true).await)
             .await
+    }
+
+    /// Reads `attributes` of `node` without fabric filtering: a list whose entries belong to
+    /// fabrics is reported with the entries of every fabric, not only with the controller's.
+    pub(crate) async fn read_unfiltered(
+        self,
+        node: NodeId,
+        attributes: &[AttributePath],
+    ) -> Result<Vec<AttributeReport>, Error> {
+        let paths: Vec<AttrPath> = attributes.iter().map(attr_path).collect();
+        self.with_node(node, async |exchange| {
+            read_on(exchange, &paths, false).await
+        })
+        .await
     }
 
     /// Writes `writes` to `node`.
@@ -504,7 +518,7 @@ impl<'t, C: Crypto> Link<'t, C> {
     ) -> Result<Option<Value>, RsError> {
         let exchange =
             Exchange::initiate_for_session(self.matter.transport(), self.crypto, session)?;
-        let reports = read_on(exchange, &[attr_path(&path.into())]).await?;
+        let reports = read_on(exchange, &[attr_path(&path.into())], true).await?;
         Ok(reports
             .into_iter()
             .find(|report| report.path == path)
@@ -518,12 +532,13 @@ impl<'t, C: Crypto> Link<'t, C> {
 async fn read_on(
     exchange: Exchange<'_>,
     paths: &[AttrPath],
+    fabric_filtered: bool,
 ) -> Result<Vec<AttributeReport>, RsError> {
     let mut chunk = exchange
         .read_with(|builder| {
             builder
                 .attr_requests_from(paths)?
-                .fabric_filtered(true)?
+                .fabric_filtered(fabric_filtered)?
                 .end()
         })
         .await?;

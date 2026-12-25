@@ -33,6 +33,9 @@
 //!   (`0x0005`, a string) and Administrator Commissioning (`0x003C`) whose command
 //!   `OpenCommissioningWindow` (`0x00`) needs a timed interaction. Both are mandatory on every
 //!   Matter node.
+//! - The root endpoint also carries Operational Credentials (`0x003E`) with the list of
+//!   fabrics, and Administrator Commissioning opens and revokes an enhanced window. Both are
+//!   mandatory on every Matter node too.
 //! - The device has no cluster `0xFFF1_FC00` (a manufacturer-specific id of the test vendor), no
 //!   endpoint `0xFFF0`, and no attribute or command `0x3FFF` in On/Off.
 //!
@@ -64,20 +67,24 @@ use std::time::Instant;
 
 use super::block_on_within;
 pub use super::controller_cases::{
-    accepted_findings_are_reported, attestation_findings_are_rejected_by_default_and_named,
+    accepted_findings_are_reported, another_administrator_joins_through_the_window_and_is_removed,
+    attestation_findings_are_rejected_by_default_and_named,
     cancelled_commissioning_leaves_the_device_commissionable,
     commissioning_failure_names_the_step_and_hides_the_code, commissioning_reports_steps_in_order,
     contradicting_identity_is_refused, controller_capacity_matches_capabilities,
     controller_keys_are_namespaced, controller_lives_and_ends_with_its_node,
     controller_start_stop_restart_keeps_the_fabric, controller_stop_ends_event_stream,
-    decommission_removes_the_controller_from_the_device, discovery_finds_commissionable_devices,
-    forget_drops_subscriptions_silently, invalid_pairing_code_is_refused_without_leaking_it,
+    decommission_removes_the_controller_from_the_device,
+    device_of_another_administrator_is_joined_through_its_window,
+    discovery_finds_commissionable_devices, forget_drops_subscriptions_silently,
+    invalid_pairing_code_is_refused_without_leaking_it,
     invoke_changes_the_device_and_reports_statuses, malformed_requests_are_refused,
     read_reports_values_and_statuses_per_path, restarted_device_is_announced,
     second_controller_start_is_already_running, subscription_primes_then_follows_changes,
     timed_invoke_is_honoured, unreachable_node_does_not_block_others,
     unsubscribe_ends_reports_without_a_loss, vanished_device_loses_the_subscription_once,
-    wildcard_read_reports_only_what_exists, write_reports_a_status_per_path,
+    wildcard_read_reports_only_what_exists, window_opens_with_fresh_codes_and_closes,
+    write_reports_a_status_per_path,
 };
 use crate::controller::{
     AttestationFindingKind, AttestationPolicy, AttestationTrust, CommissionedNode,
@@ -160,6 +167,11 @@ pub trait ControllerFixture {
         self.light()
     }
 
+    /// Another administrator on the fixture's network: a controller with a fabric of its own,
+    /// which is not the engine under test's and whose vendor id and fabric id differ from
+    /// those of [`identity`](ControllerFixture::identity). It administers no device yet.
+    fn other_admin(&self) -> Box<dyn OtherAdmin>;
+
     /// Lets `duration` pass for the engine and the devices. The default sleeps.
     fn pass_time(&self, duration: Duration) {
         thread::sleep(duration);
@@ -228,6 +240,34 @@ pub trait DeviceUnderControl {
 
     /// Restarts the device; it comes back on the network and announces itself.
     fn restart(&self);
+}
+
+/// Another administrator of a fixture: the suite's hand on a second controller with its own
+/// fabric, with which it shares a device with the controller under test. It administers one
+/// device at most, the one it joined.
+pub trait OtherAdmin {
+    /// The vendor id it names as the administrator of its fabric.
+    fn vendor_id(&self) -> VendorId;
+
+    /// The fabric id of its fabric.
+    fn fabric_id(&self) -> u64;
+
+    /// Commissions the device `target` names into its fabric and returns once the device is
+    /// on it.
+    ///
+    /// # Errors
+    ///
+    /// What went wrong, when the device was not commissioned.
+    fn join(&self, target: PairingTarget) -> Result<(), String>;
+
+    /// Opens an enhanced commissioning window on the device it joined and returns how a
+    /// controller finds and authenticates the device through it.
+    fn open_window(&self) -> PairingTarget;
+
+    /// Switches the light on `endpoint` of the device it joined on or off over its own
+    /// fabric. `false` when the device does not serve it, for example because its fabric was
+    /// taken off the device.
+    fn set_on_off(&self, endpoint: EndpointId, on: bool) -> bool;
 }
 
 /// One case of the suite: a function that panics when the engine breaks the rule it pins.
@@ -341,6 +381,18 @@ pub const CONTROLLER_CASES: &[(&str, ControllerCase)] = &[
         "controller_capacity_matches_capabilities",
         controller_capacity_matches_capabilities,
     ),
+    (
+        "window_opens_with_fresh_codes_and_closes",
+        window_opens_with_fresh_codes_and_closes,
+    ),
+    (
+        "another_administrator_joins_through_the_window_and_is_removed",
+        another_administrator_joins_through_the_window_and_is_removed,
+    ),
+    (
+        "device_of_another_administrator_is_joined_through_its_window",
+        device_of_another_administrator_is_joined_through_its_window,
+    ),
 ];
 
 /// Expands to one `#[test]` function per case of the controller contract suite.
@@ -383,6 +435,9 @@ macro_rules! controller_contract_tests {
             decommission_removes_the_controller_from_the_device,
             forget_drops_subscriptions_silently,
             controller_capacity_matches_capabilities,
+            window_opens_with_fresh_codes_and_closes,
+            another_administrator_joins_through_the_window_and_is_removed,
+            device_of_another_administrator_is_joined_through_its_window,
         }
     };
     (@cases $eut:expr; $($case:ident),* $(,)?) => {
@@ -575,7 +630,7 @@ mod tests {
             CONTROLLER_CASES.len(),
             "every case is listed once"
         );
-        assert_eq!(CONTROLLER_CASES.len(), 27);
+        assert_eq!(CONTROLLER_CASES.len(), 30);
     }
 
     #[test]
