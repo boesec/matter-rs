@@ -1,0 +1,13 @@
+# Drop-in for matter-rs.service: lets the service save its configuration from the web UI or the
+# management API. Without it /etc/matter-rs is read-only for the service.
+#
+#   install -D -m 0644 config-write.conf.example \
+#       /etc/systemd/system/matter-rs.service.d/config-write.conf
+#   chmod 0770 /etc/matter-rs
+#   systemctl daemon-reload && systemctl restart matter-rs
+#
+# With this the service can rewrite its own configuration and replace any file in that
+# directory. What it takes and what it changes: doc/mgmt-api.md, "Saving under systemd".
+
+[Service]
+ReadWritePaths=/etc/matter-rs

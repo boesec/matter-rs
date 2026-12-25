@@ -92,6 +92,12 @@ The configuration editor:
 Comments, order and formatting of the file are the user's: the editor sends the text as it
 stands.
 
+**Saving needs a writable directory.** The service replaces the file with a new one, so its user
+needs write access to the directory the file is in. Under the shipped systemd unit
+`/etc/matter-rs` is read-only and a save is refused until that is changed; the steps, the owner
+and mode of the saved files and what it means for security are in
+[saving under systemd](mgmt-api.md#saving-under-systemd).
+
 ### The forms
 
 The two form pages edit the same files as the text editor, key by key, and have the same
