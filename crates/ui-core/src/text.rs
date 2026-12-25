@@ -1,6 +1,6 @@
 //! Words for states and times.
 
-use crate::api::{Health, Node, ReloadReport};
+use crate::api::{Device, DevicePart, Health, Node, ReloadReport};
 
 /// How good a state is, for the colour of its badge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +26,35 @@ impl Tone {
             Self::Neutral => "neutral",
         }
     }
+}
+
+/// The kind of a part with its label: `on-off-plug-in-unit (left)`.
+#[must_use]
+pub fn part_kind(part: &DevicePart) -> String {
+    match &part.label {
+        Some(label) => format!("{} ({label})", part.kind),
+        None => part.kind.clone(),
+    }
+}
+
+/// The kinds of a device's parts in one line.
+#[must_use]
+pub fn kinds(parts: &[DevicePart]) -> String {
+    parts.iter().map(part_kind).collect::<Vec<_>>().join(", ")
+}
+
+/// The devices a split device is shown as: the name and the kind of each part. `None` for any
+/// other device, also when the service gives no names.
+#[must_use]
+pub fn split_parts(device: &Device) -> Option<Vec<(String, String)>> {
+    if device.layout.as_deref() != Some("split") || device.parts.len() < 2 {
+        return None;
+    }
+    device
+        .parts
+        .iter()
+        .map(|part| Some((part.name.clone()?, part_kind(part))))
+        .collect()
 }
 
 /// `yes`, `no` or `unknown`.
@@ -218,10 +247,70 @@ fn civil_from_days(days: u64) -> (u64, u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Tone, health, node_state, reachability, reload_summary, reload_tone, utc, utf16_offset,
-        yes_no,
+        Tone, health, kinds, node_state, reachability, reload_summary, reload_tone, split_parts,
+        utc, utf16_offset, yes_no,
     };
-    use crate::api::{AdapterChanges, DeviceChanges, Health, Node, ReloadFailure, ReloadReport};
+    use crate::api::{
+        AdapterChanges, DeviceChanges, Devices, Health, Node, ReloadFailure, ReloadReport,
+        Response, parse,
+    };
+
+    /// The devices of an answer of `GET /devices` with this body.
+    fn devices(body: &str) -> Devices {
+        parse(&Response {
+            status: 200,
+            body: body.to_owned(),
+        })
+        .expect("an answer of the API")
+    }
+
+    #[test]
+    fn a_split_device_lists_its_parts_with_their_names() {
+        let answer = devices(
+            r#"{"devices":[
+                {"key":"remote","layout":"split","parts":[
+                    {"kind":"generic-switch","label":"up","name":"Remote up"},
+                    {"kind":"generic-switch","label":null,"name":"Hall dimmer"}]},
+                {"key":"strip","layout":"composed","parts":[
+                    {"kind":"on-off-plug-in-unit","label":"left"},
+                    {"kind":"on-off-plug-in-unit","label":"right"}]},
+                {"key":"lamp","layout":"split","parts":[{"kind":"on-off-light","label":null}]}
+            ]}"#,
+        );
+        let [remote, strip, lamp] = answer.devices.as_slice() else {
+            panic!("three devices");
+        };
+        assert_eq!(
+            split_parts(remote),
+            Some(vec![
+                (
+                    String::from("Remote up"),
+                    String::from("generic-switch (up)")
+                ),
+                (String::from("Hall dimmer"), String::from("generic-switch")),
+            ])
+        );
+        assert_eq!(split_parts(strip), None);
+        assert_eq!(
+            kinds(&strip.parts),
+            "on-off-plug-in-unit (left), on-off-plug-in-unit (right)"
+        );
+        assert_eq!(split_parts(lamp), None);
+        assert_eq!(kinds(&lamp.parts), "on-off-light");
+    }
+
+    #[test]
+    fn an_answer_without_layout_and_part_names_still_reads() {
+        let answer = devices(
+            r#"{"devices":[{"key":"strip","name":"Strip","adapter":"home","reachable":true,
+                "parts":[{"kind":"on-off-plug-in-unit","label":"left"},
+                         {"kind":"on-off-plug-in-unit","label":"right"}]}]}"#,
+        );
+        let strip = &answer.devices[0];
+        assert_eq!(strip.layout, None);
+        assert_eq!(strip.parts[0].name, None);
+        assert_eq!(split_parts(strip), None);
+    }
 
     #[test]
     fn times_are_utc_dates() {

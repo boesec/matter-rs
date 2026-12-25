@@ -858,7 +858,7 @@ command with exit code 2 and the name of the feature. Reading a devices file nee
 | `--output <path>` | the `devices_file` of the configuration, else `devices.toml` next to the configuration file | The file to write, or to append to. |
 | `--adapter <id>` | the only MQTT adapter | The adapter whose broker Zigbee2MQTT is on, when the configuration has several. |
 | `--timeout <seconds>` | `10` | How long to wait for the device list. |
-| `--layout <layout>` | `composed` | How controllers see the devices with several parts (a double switch, a remote with several buttons) that the import adds: `composed` writes no `layout` key, `split` writes `layout = "split"` into their tables, so that every part is a device of its own, named after the device and the part's label. Devices with one part get no `layout`. Tables already in the file keep theirs: the import never changes them, and does not report a table whose layout differs. |
+| `--layout <layout>` | `composed` | How controllers see the devices with several parts (a double switch, a remote with several buttons) that the import adds: `composed` writes no `layout` key, `split` writes `layout = "split"` into their tables, so that every part is a device of its own, named after the device and the part's label. Devices with one part get no `layout`. Tables already in the file keep theirs: the import never changes them. A table with several parts whose layout (no `layout` key means `composed`) differs from `--layout` is named in the report as a note; the exit code stays. |
 
 The report goes to standard output: the devices added, those left as they are, and those not
 imported with the reason. When the configuration does not include the written file yet, the

@@ -66,7 +66,7 @@ The UI follows the rules of the management API (see
 | Page | Content |
 |---|---|
 | Status | The node (running, commissioned, commissioning window, fabrics), every adapter with its health, and the last reload of the configuration with what it changed. Refreshed every five seconds. |
-| Devices | The bridged devices of the running configuration: id, name, kind, adapter, and whether each is reachable. Refreshed every five seconds. |
+| Devices | The bridged devices of the running configuration: id, name, kind, adapter, and whether each is reachable, one entry per configured device. A split device (`layout = "split"` and several parts) is marked as split and lists below it the devices its parts are, with their names. Refreshed every five seconds. |
 | Pairing | Discriminator, vendor and product id, commissioning state. "Show the pairing code" fetches the codes with the token and draws the QR code in the browser from the payload; they are gone when the page is left or "Hide" is pressed. The service logs every time they are read. |
 | Adapters | A form per adapter instance (`[adapters.<id>]`): add, change and remove adapters. |
 | Device setup | A form per bridged device (`[devices.<id>]`) with its mapping: add, change and remove devices, their parts and the keys of their mappings. |

@@ -81,7 +81,7 @@ body may be at most 256 KiB (`413 body_too_large`).
 | Method and path | Answer |
 |---|---|
 | `GET /status` | `version`, the `node` state (`running`, `commissioned`, `window_open`, `fabric_count`; the last three are `null` while the node is not running), the health of every adapter, and `reload`: the last reload of the configuration since the start, `null` when there was none |
-| `GET /devices` | The configured devices: key, name, parts with kind and label, adapter, and `reachable` (`null` until the adapter has added the device) |
+| `GET /devices` | The configured devices: key, name, parts with kind and label, `layout` (`composed` or `split`), adapter, and `reachable` (`null` until the adapter has added the device). The parts of a split device (several parts and `layout = "split"`) also have `name`, what controllers show for each of them (the configured name, not a later rename by a controller); they share the device's `reachable` |
 | `GET /pairing` | `discriminator`, `vendor_id`, `product_id`, `commissioned`, `window_open`. Never the passcode or a pairing code |
 | `GET /pairing/code` | `qr_payload` and `manual_code`. Always needs the token |
 | `GET /config` | The configuration file as `toml` text and as `config` JSON, with every secret replaced by `"<redacted>"`, and its entity tag (`etag`, also the `ETag` header) |

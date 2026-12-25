@@ -14,8 +14,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use matter_rs_adapter_api::Supervisor;
-use matter_rs_bridge::DeviceKey;
-use matter_rs_config::Config;
+use matter_rs_bridge::{DeviceKey, DeviceSpec, PartSpec};
+use matter_rs_config::{Config, DeviceConfig};
 use matter_rs_engine::BoxFuture;
 use matter_rs_mgmt_api::{
     AdapterStatus, Device, DevicePart, ManagementSource, Pairing, PairingCode, ReloadFailure,
@@ -31,6 +31,36 @@ use crate::service::StartError;
 
 /// How long the API gets to finish the requests in flight when the service stops.
 const STOP_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The parts of a configured device as the API lists them. Those of a split device carry the
+/// name controllers show, as the bridge itself derives it ([`DeviceSpec::part_name`]).
+fn device_parts(id: &str, device: &DeviceConfig) -> Vec<DevicePart> {
+    // The configuration accepts valid keys only; were one not, its parts would have no name.
+    let spec = DeviceKey::new(id).ok().map(|key| DeviceSpec {
+        key,
+        name: device.name.clone(),
+        parts: device
+            .parts
+            .iter()
+            .map(|part| {
+                let mut spec = PartSpec::new(part.kind);
+                spec.label.clone_from(&part.label);
+                spec.name.clone_from(&part.name);
+                spec
+            })
+            .collect(),
+        layout: device.layout,
+    });
+    let split = spec.filter(DeviceSpec::is_split);
+    (0..)
+        .zip(&device.parts)
+        .map(|(index, part)| DevicePart {
+            kind: String::from(part.kind.name()),
+            label: part.label.clone(),
+            name: split.as_ref().and_then(|spec| spec.part_name(index)),
+        })
+        .collect()
+}
 
 /// Binds the management API's address if the configuration enables the API.
 ///
@@ -186,14 +216,8 @@ impl ManagementSource for ServiceSource {
                 .map(|(id, device)| Device {
                     key: id.clone(),
                     name: device.name.clone(),
-                    parts: device
-                        .parts
-                        .iter()
-                        .map(|part| DevicePart {
-                            kind: String::from(part.kind.name()),
-                            label: part.label.clone(),
-                        })
-                        .collect(),
+                    parts: device_parts(id, device),
+                    layout: device.layout.name(),
                     adapter: device.adapter.clone(),
                     // A device is on the bridge once its adapter has added it; until then
                     // nothing is known about its reachability.

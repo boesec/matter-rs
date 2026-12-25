@@ -24,6 +24,7 @@ use matter_rs_ui_core::api::{
 };
 use matter_rs_ui_core::editor::{Editor, Level};
 use matter_rs_ui_core::qr::Modules;
+use matter_rs_ui_core::text::split_parts;
 use serde::de::DeserializeOwned;
 use tower::ServiceExt as _;
 
@@ -131,8 +132,28 @@ async fn the_pages_read_what_the_service_answers() {
         .iter()
         .map(|device| (device.key.as_str(), device.reachable))
         .collect();
-    assert_eq!(reachable, [("lamp", Some(true)), ("strip", None)]);
+    assert_eq!(
+        reachable,
+        [
+            ("lamp", Some(true)),
+            ("strip", None),
+            ("remote", Some(false))
+        ]
+    );
     assert_eq!(devices.devices[1].parts[1].label.as_deref(), Some("right"));
+    assert_eq!(devices.devices[1].layout.as_deref(), Some("composed"));
+    assert_eq!(split_parts(&devices.devices[1]), None);
+    assert_eq!(devices.devices[2].layout.as_deref(), Some("split"));
+    assert_eq!(
+        split_parts(&devices.devices[2]),
+        Some(vec![
+            (
+                String::from("Remote up"),
+                String::from("generic-switch (up)")
+            ),
+            (String::from("Hall dimmer"), String::from("generic-switch")),
+        ])
+    );
 
     let pairing: Pairing = service
         .call(Request::pairing(), Some(&token))

@@ -210,3 +210,30 @@ components:
         assert_eq!(found.3, expected.3);
     }
 }
+
+/// The members of a device that controllers' views depend on are in the `Device` schema.
+#[test]
+fn openapi_documents_the_layout_and_the_part_names_of_a_device() {
+    let document = document();
+    let schema = document
+        .split_once("\n    Device:\n")
+        .and_then(|(_, rest)| rest.split_once("\n    Pairing:\n"))
+        .expect("the schema of a device")
+        .0;
+    assert!(
+        schema.contains(
+            "\n        layout:\n          type: string\n          enum: [composed, split]\n"
+        ),
+        "{schema}"
+    );
+    assert!(
+        schema.contains("\n              name:\n                type: string\n"),
+        "{schema}"
+    );
+    assert!(
+        schema.contains("required: [key, name, parts, layout, adapter, reachable]"),
+        "{schema}"
+    );
+    // A part's name is absent unless the device is split.
+    assert!(schema.contains("required: [kind, label]\n"), "{schema}");
+}

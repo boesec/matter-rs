@@ -1610,6 +1610,65 @@ mod management {
         }
     }
 
+    /// The API says each device's layout, and names the parts of a device that really is
+    /// split as the bridge does: the part's own name, or the device's and the part's label.
+    #[cfg(feature = "adapter-mqtt")]
+    #[test]
+    fn management_api_serves_the_layout_and_the_part_names() {
+        let directory = scratch("management-layout");
+        let table = |id: &str, extra: &str, parts: &str| {
+            format!(
+                "\n[devices.{id}]\nadapter = \"home\"\n{parts}{extra}\
+                 mapping = {{ source = \"lights/{id}\" }}\n"
+            )
+        };
+        let two = "parts = [{ kind = \"on-off-light\", label = \"left\" }, \
+                   { kind = \"on-off-light\", name = \"Hall\" }]\n";
+        let devices = [
+            table("strip", "name = \"Strip\"\n", two),
+            table("twin", "name = \"Twin\"\nlayout = \"split\"\n", two),
+            table("lone", "layout = \"split\"\n", "kind = \"on-off-light\"\n"),
+        ]
+        .concat();
+        let config = config_with(
+            &directory,
+            &format!(
+                "\n[management]\nenabled = true\nlisten = \"127.0.0.1:0\"\n{ADAPTER_HOME}{devices}"
+            ),
+        );
+        let service = Service::start(&config);
+        let address = listen_address(&service);
+        let (code, answer) = get(address, "/api/v1/devices", None);
+        assert_eq!(code, 200, "{answer}");
+        let listed: Vec<(&str, &str, Vec<Option<&str>>)> = answer["devices"]
+            .as_array()
+            .expect("the device list")
+            .iter()
+            .map(|device| {
+                let names = device["parts"]
+                    .as_array()
+                    .expect("the parts")
+                    .iter()
+                    .map(|part| part.get("name").map(|name| name.as_str().expect("a name")))
+                    .collect();
+                (
+                    device["key"].as_str().expect("a key"),
+                    device["layout"].as_str().expect("a layout"),
+                    names,
+                )
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("lone", "split", vec![None]),
+                ("strip", "composed", vec![None, None]),
+                ("twin", "split", vec![Some("Twin left"), Some("Hall")]),
+            ]
+        );
+        service.kill();
+    }
+
     /// The keys of the devices the API lists.
     #[cfg(feature = "adapter-mqtt")]
     fn device_keys(address: SocketAddr, token: Option<&str>) -> Vec<String> {

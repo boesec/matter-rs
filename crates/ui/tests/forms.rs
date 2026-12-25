@@ -434,3 +434,62 @@ async fn the_forms_show_exactly_the_keys_of_the_schemas_the_service_hands_out() 
         }
     }
 }
+
+/// The device form has the layout of a device and the name of a part, from the service's
+/// schema, and what is chosen there is written and accepted.
+#[tokio::test]
+async fn the_device_form_offers_the_layout_and_the_name_of_a_part() {
+    let service = service("forms-split", true);
+    let mut form = service.open(Section::Devices).await;
+    form.add(&["devices"], "strip");
+    form.set(&["devices", "strip", "adapter"], "home");
+    form.set(&["devices", "strip", "mapping", "source"], "hue/strip");
+    form.create(&["devices", "strip", "parts"]);
+    for _ in 0..2 {
+        form.edit(&Edit::AddItem {
+            path: keys(&["devices", "strip", "parts"]),
+        });
+    }
+    let parts = keys(&["devices", "strip", "parts"]);
+    let devices = entries(&form.context, &form.text, Section::Devices).unwrap();
+    let strip = devices.iter().find(|field| field.label == "strip").unwrap();
+    let member = |field: &Field, label: &str| -> Field {
+        let Control::Group { fields, .. } = &field.control else {
+            panic!("{}: a table", field.label);
+        };
+        fields
+            .iter()
+            .find(|field| field.label == label)
+            .unwrap_or_else(|| panic!("{}: no field `{label}`", field.label))
+            .clone()
+    };
+    let Control::Select { options, .. } = member(strip, "layout").control else {
+        panic!("the layout is a choice of its values");
+    };
+    assert_eq!(options, ["composed", "split"]);
+    let Control::List { items } = member(strip, "parts").control else {
+        panic!("the parts are a list");
+    };
+    assert_eq!(items.len(), 2);
+    for item in &items {
+        assert!(matches!(
+            member(item, "name").control,
+            Control::Input { .. }
+        ));
+    }
+
+    form.set(&["devices", "strip", "layout"], "split");
+    for (index, name) in [(0, "Strip left"), (1, "Strip right")] {
+        for (key, text) in [("kind", "on-off-light"), ("name", name)] {
+            form.edit(&Edit::Set {
+                path: parts.index(index).key(key),
+                text: text.to_owned(),
+            });
+        }
+    }
+    service.save(&form).await;
+
+    let written = fs::read_to_string(&service.devices).unwrap();
+    assert!(written.contains("layout = \"split\""), "{written}");
+    assert!(written.contains("name = \"Strip right\""), "{written}");
+}

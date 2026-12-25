@@ -2,7 +2,7 @@
 
 use leptos::prelude::*;
 use matter_rs_ui_core::api::{Device, Devices, Request};
-use matter_rs_ui_core::text::reachability;
+use matter_rs_ui_core::text::{Tone, kinds, reachability, split_parts};
 
 use super::{Badge, FailureNote, Loaded, keep_current};
 use crate::session::Session;
@@ -44,24 +44,41 @@ pub(crate) fn DevicesPage() -> impl IntoView {
     }
 }
 
+/// The rows of one configured device: the device itself, and below a split one the devices
+/// its parts are shown as. Those share the device's adapter and reachability.
 fn device_row(device: Device) -> impl IntoView {
-    let kinds = device
-        .parts
-        .iter()
-        .map(|part| match &part.label {
-            Some(label) => format!("{} ({label})", part.kind),
-            None => part.kind.clone(),
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
+    let parts = split_parts(&device);
+    let (kind, split) = match &parts {
+        Some(parts) => (format!("{} devices", parts.len()), true),
+        None => (kinds(&device.parts), false),
+    };
     let (text, tone) = reachability(device.reachable);
+    let part_rows = parts
+        .into_iter()
+        .flatten()
+        .map(|(name, kind)| {
+            view! {
+                <tr class="part">
+                    <td></td>
+                    <td>{name}</td>
+                    <td>{kind}</td>
+                    <td></td>
+                    <td></td>
+                </tr>
+            }
+        })
+        .collect_view();
     view! {
         <tr>
             <td>{device.key}</td>
-            <td>{device.name}</td>
-            <td>{kinds}</td>
+            <td>
+                {device.name}
+                {split.then(|| view! { " " <Badge text="split" tone=Tone::Neutral /> })}
+            </td>
+            <td>{kind}</td>
             <td>{device.adapter}</td>
             <td><Badge text tone /></td>
         </tr>
+        {part_rows}
     }
 }
