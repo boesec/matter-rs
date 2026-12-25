@@ -364,8 +364,10 @@ def test_chip_tool_joins_through_a_window_of_the_controller(service: ControllerS
     assert second_code != first_code, "two windows have the same manual pairing code"
     assert second["qr_text"] != first["qr_text"], "two windows have the same QR text"
 
-    # chip-tool joins with the code the controller gave out.
-    shared.chiptool.pair_code(CHIPTOOL_SECOND_NODE_ID, second_code)
+    # chip-tool joins with the code the controller gave out. It takes the QR text: that names
+    # the window by its whole discriminator, while the manual code carries four bits of it,
+    # which another node of this run that waits to be commissioned may share.
+    shared.chiptool.pair_code(CHIPTOOL_SECOND_NODE_ID, second["qr_text"])
     assert sorted(shared.chiptool_nodes(CHIPTOOL_SECOND_NODE_ID)) == sorted([CHIPTOOL_SECOND_NODE_ID, node])
     ours, others = ours_and_others(cli.admins(node))
     assert [admin["node_id"] for admin in others] == [hex_id(CHIPTOOL_SECOND_NODE_ID)], f"{others}"
@@ -382,10 +384,9 @@ def test_chip_tool_joins_through_a_window_of_the_controller(service: ControllerS
         REPORT_TIMEOUT,
     )
 
-    # The code of the window that was closed early lets nobody in, and neither does the used
-    # one: both windows are gone.
+    # The code of the window that was closed early lets nobody in.
     with pytest.raises((HarnessError, AssertionError)):
-        shared.chiptool.pair_code(CHIPTOOL_SECOND_NODE_ID + 1, first_code, timeout=90.0)
+        shared.chiptool.pair_code(CHIPTOOL_SECOND_NODE_ID + 1, first["qr_text"], timeout=90.0)
     assert len(cli.admins(node)) == 2
 
     # The API removes the administrator that joined, with the confirmation in its query.
