@@ -158,8 +158,8 @@ curl -s -H "$auth" -H "If-Match: $etag" -X PUT --data-binary @edited.toml $api/c
   unchanged.
 - **Owner and permissions of what is written.** The new file and the `.bak` are both new files:
   they belong to the user and group the service runs as, whoever owned the file before. On Unix
-  they get the permission bits of the replaced file, less what the umask of the service takes
-  away; see [saving under systemd](#saving-under-systemd) for what that means there.
+  they get the permission bits of the replaced file, whatever the umask of the service is; see
+  [saving under systemd](#saving-under-systemd) for what that means there.
 - **Not applied by the write.** The answer says `"restart_required": true`: writing the file
   changes nothing in the running node. A reload (below) applies what a running service can
   apply; a restart applies everything.
@@ -202,17 +202,19 @@ A `devices_file` in another directory needs the same two steps for that director
 drop-in stays. Saving then fails as above until the `chmod` is run again; no restart is needed
 for it.
 
-What a save leaves behind under this unit, which sets `UMask=0077`:
+What a save leaves behind under this unit:
 
 | File | Owner and group | Mode |
 |---|---|---|
-| The saved file | `matter-rs:matter-rs` | `0600` |
-| Its backup `<name>.bak` | `matter-rs:matter-rs` | `0600` |
+| The saved file | `matter-rs:matter-rs` | that of the replaced file |
+| Its backup `<name>.bak` | `matter-rs:matter-rs` | that of the replaced file |
 | A devices file that the first save creates | `matter-rs:matter-rs` | `0600` |
 
-The umask also takes the group's read access from a file that had it: the configuration that was
-`root:matter-rs` `0640` is `matter-rs:matter-rs` `0600` after the first save. The service reads
-it as its owner; other members of the group `matter-rs` cannot read it any more.
+The permission bits are kept, although the unit sets `UMask=0077`; owner and group are not, as
+the service cannot give a new file away. A configuration that was `root:matter-rs` `0640` is
+`matter-rs:matter-rs` `0640` after the first save: `root` is no longer its owner, the service
+reads it as its owner and now has the owner's write permission on it, and the other members of
+the group `matter-rs` can still read it.
 
 **Security.** With saving on, the service can rewrite its own configuration, including the file
 that holds the broker password, and whoever can make it do so (with the management token, or

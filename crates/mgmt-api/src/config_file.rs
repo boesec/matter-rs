@@ -55,20 +55,30 @@ fn temporary_path(path: &Path, purpose: &str) -> PathBuf {
 }
 
 /// Creates `path` with `bytes` and flushes it to the disk. The file must not exist. On Unix it
-/// gets the permission bits `mode`, owner-only when there are none to copy, because it holds
-/// secrets.
+/// ends up with exactly the permission bits `mode`, owner-only when there are none to copy,
+/// because it holds secrets.
 fn write_new(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result<()> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
+    let bits = mode.map_or(0o600, |mode| mode & 0o777);
+    #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(mode.map_or(0o600, |mode| mode & 0o777));
+        // Never more than the owner's share of the final bits while the content is written.
+        options.mode(bits & 0o600);
     }
     #[cfg(not(unix))]
     let _ = mode;
     let mut file = options.open(path)?;
     file.write_all(bytes)?;
+    // The mode given at creation is masked by the umask of the process, so the bits are set
+    // on the open file.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(bits))?;
+    }
     file.sync_all()
 }
 
