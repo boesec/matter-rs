@@ -8,6 +8,11 @@
 //! The pairing code is never a command-line argument, where every user of the machine could
 //! read it in the process list: it is read from a prompt without echo, from standard input
 //! or from a file.
+//!
+//! The pairing codes of a commissioning window the controller opened on a device are the
+//! answer to `nodes window open` and are printed once, on standard output, for whoever ran
+//! the command. Removing another administrator from a device asks for a confirmation that
+//! names the entry, unless `--yes` is given.
 
 use matter_rs_engine::Secret;
 use serde_json::Value;
@@ -20,8 +25,8 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 use super::lines::{Line, Lines};
 use super::protocol::{
-    ErrorCode, Failure, MAX_CODE_LEN, MAX_LINE, Reply, Request, check_code, parse_reply,
-    request_line,
+    ErrorCode, Failure, MAX_CODE_LEN, MAX_LINE, Reply, Request, check_code, fabric_id_text,
+    parse_fabric_id, parse_reply, request_line,
 };
 use super::socket::{SOCKET_NAME, path_in};
 use crate::commissioning::cli::configured_state_dir;
@@ -41,6 +46,19 @@ pub(crate) enum Action {
         code_file: Option<PathBuf>,
         /// The label the node gets.
         label: Option<String>,
+    },
+    /// The removal of another administrator from a node; it is still to be confirmed.
+    RemoveAdmin {
+        /// The node.
+        node: u64,
+        /// The index of the administrator's entry on the device.
+        fabric_index: u8,
+        /// The vendor id the entry must have; without it, the one the device lists now.
+        vendor_id: Option<u16>,
+        /// The fabric id the entry must have; without it, the one the device lists now.
+        fabric_id: Option<u64>,
+        /// Do not ask.
+        yes: bool,
     },
 }
 
@@ -64,14 +82,40 @@ pub(crate) fn run(
         Err(error) => return fail(&format!("cannot start the runtime: {error}")),
     };
     let result = runtime.block_on(async {
+        let mut connection = None;
         let request = match action {
             Action::Ask(request) => request,
             Action::Commission { code_file, label } => Request::Commission {
                 code: pairing_code(code_file.as_deref()).await?,
                 label,
             },
+            Action::RemoveAdmin {
+                node,
+                fabric_index,
+                vendor_id,
+                fabric_id,
+                yes,
+            } => {
+                // The list the device has now: the removal names the entry as it is shown
+                // here, and the service refuses when the device has another one by then.
+                let mut open = Connection::open(&state_dir).await?;
+                let listed = match open.ask(&Request::Admins(node), json).await {
+                    Ok(listed) => listed,
+                    Err(failure) => return Ok((Request::Admins(node), Err(failure))),
+                };
+                let (request, question) =
+                    removal(&listed, node, fabric_index, vendor_id, fabric_id)?;
+                if !yes && !confirmed(&question).await? {
+                    return Err(String::from("nothing was removed"));
+                }
+                connection = Some(open);
+                request
+            }
         };
-        let mut connection = Connection::open(&state_dir).await?;
+        let mut connection = match connection {
+            Some(connection) => connection,
+            None => Connection::open(&state_dir).await?,
+        };
         let answer = connection.ask(&request, json).await;
         Ok::<_, String>((request, answer))
     });
@@ -108,12 +152,108 @@ fn explain(failure: &Failure) -> String {
              meant for development devices; `matter-rs nodes status` shows the trust roots in \
              use",
         ),
-        ErrorCode::CommissioningFailed | ErrorCode::Cancelled | ErrorCode::Timeout => {
+        ErrorCode::CommissioningFailed | ErrorCode::Cancelled => {
             text.push_str("\nThe device was not commissioned and is still commissionable");
+        }
+        ErrorCode::WindowAlreadyOpen => text.push_str(
+            "\n`matter-rs nodes window close` closes a window that is open; a window that \
+             another administrator opened has pairing codes only that one knows",
+        ),
+        ErrorCode::ConfirmationMissing | ErrorCode::AdminChanged => {
+            text.push_str(
+                "\n`matter-rs nodes admins list` shows the administrators as they are now",
+            );
         }
         _ => {}
     }
     text
+}
+
+/// The request that removes the administrator with `fabric_index` from the node, and the
+/// question to confirm it with, from the list the device gave just now.
+///
+/// The vendor id and the fabric id of the request are the ones given on the command line
+/// or, without them, the ones the list shows for the entry: the question names them, and
+/// the service removes only an entry that still has them.
+fn removal(
+    listed: &Value,
+    node: u64,
+    fabric_index: u8,
+    vendor_id: Option<u16>,
+    fabric_id: Option<u64>,
+) -> Result<(Request, String), String> {
+    let admins = listed["admins"].as_array().map_or(&[][..], Vec::as_slice);
+    let Some(entry) = admins
+        .iter()
+        .find(|entry| entry["fabric_index"].as_u64() == Some(u64::from(fabric_index)))
+    else {
+        return Err(format!(
+            "node {node} has no administrator with fabric index {fabric_index}; `matter-rs \
+             nodes admins list {node}` shows the ones it has"
+        ));
+    };
+    if entry["ours"] == true {
+        return Err(format!(
+            "fabric index {fabric_index} is this controller's own fabric on node {node}; \
+             `matter-rs nodes remove {node}` takes the controller off the device"
+        ));
+    }
+    let listed_vendor = entry["vendor_id"]
+        .as_u64()
+        .and_then(|vendor| u16::try_from(vendor).ok());
+    let listed_fabric = entry["fabric_id"].as_str().and_then(parse_fabric_id);
+    let (Some(vendor_id), Some(fabric_id)) =
+        (vendor_id.or(listed_vendor), fabric_id.or(listed_fabric))
+    else {
+        return Err(format!(
+            "the device of node {node} does not name the vendor id and the fabric id of the \
+             administrator with fabric index {fabric_index}, so the removal cannot be \
+             confirmed. Give them with --vendor-id and --fabric-id when you know them"
+        ));
+    };
+    let question = format!(
+        "Remove the administrator with fabric index {fabric_index} (vendor {vendor_id}, fabric \
+         {}, label {}) from node {node}? It loses the device and this cannot be undone here. \
+         [y/N] ",
+        fabric_id_text(fabric_id),
+        text(&entry["label"]),
+    );
+    Ok((
+        Request::AdminRemove {
+            node,
+            fabric_index,
+            vendor_id: Some(vendor_id),
+            fabric_id: Some(fabric_id),
+        },
+        question,
+    ))
+}
+
+/// Whether an answer to a yes-or-no question is a yes.
+fn is_yes(answer: &str) -> bool {
+    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+/// Asks the question on the terminal; anything but a yes is a no. Without a terminal there
+/// is nobody to ask, and nothing is taken as a yes.
+async fn confirmed(question: &str) -> Result<bool, String> {
+    if !io::stdin().is_terminal() {
+        return Err(String::from(
+            "the removal needs a confirmation and standard input is no terminal: give --yes \
+             to remove without being asked",
+        ));
+    }
+    eprint!("{question}");
+    let _ = io::stderr().flush();
+    let read = tokio::task::spawn_blocking(|| {
+        let mut line = String::new();
+        io::stdin().read_line(&mut line).map(|_| line)
+    });
+    match read.await {
+        Ok(Ok(line)) => Ok(is_yes(&line)),
+        Ok(Err(error)) => Err(format!("cannot read the terminal: {error}")),
+        Err(error) => Err(format!("cannot read the terminal: {error}")),
+    }
 }
 
 /// Reads the pairing code: from the file, from standard input when that is no terminal, and
@@ -384,7 +524,59 @@ fn render(request: &Request, answer: &Value) -> String {
             label => format!("node {}: label set to {label}\n", answer["node"]),
         },
         Request::Remove { .. } => render_removal(answer),
+        Request::WindowOpen { .. } => render_window(answer),
+        Request::WindowClose(_) => {
+            format!("commissioning window of node {} closed\n", answer["node"])
+        }
+        Request::Admins(_) => render_admins(answer),
+        Request::AdminRemove { .. } => {
+            let removed = &answer["removed"];
+            format!(
+                "administrator with fabric index {} (vendor {}, fabric {}) removed from node {}\n",
+                removed["fabric_index"],
+                text(&removed["vendor_id"]),
+                text(&removed["fabric_id"]),
+                answer["node"]
+            )
+        }
     }
+}
+
+/// The pairing codes of a window the controller opened: this is where they are shown.
+fn render_window(answer: &Value) -> String {
+    format!(
+        "commissioning window open on node {node} for {minutes} minutes\n\
+         manual pairing code: {manual}\n\
+         QR code text:        {qr}\n\
+         Enter one of the two in the other ecosystem to add the device there. They are for \
+         this window only and are shown this once. `matter-rs nodes window close {node}` \
+         closes the window early\n",
+        node = answer["node"],
+        minutes = answer["minutes"],
+        manual = text(&answer["manual_code"]),
+        qr = text(&answer["qr_text"]),
+    )
+}
+
+fn render_admins(answer: &Value) -> String {
+    let admins = answer["admins"].as_array().map_or(&[][..], Vec::as_slice);
+    let rows: Vec<Vec<String>> = admins
+        .iter()
+        .map(|admin| {
+            vec![
+                text(&admin["fabric_index"]),
+                text(&admin["vendor_id"]),
+                text(&admin["fabric_id"]),
+                text(&admin["node_id"]),
+                String::from(if admin["ours"] == true { "yes" } else { "-" }),
+                text(&admin["label"]),
+            ]
+        })
+        .collect();
+    table(
+        &["INDEX", "VENDOR", "FABRIC", "NODE ID", "OURS", "LABEL"],
+        &rows,
+    )
 }
 
 fn render_removal(answer: &Value) -> String {
@@ -628,7 +820,7 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{explain, read_limited, render, table};
+    use super::{explain, is_yes, read_limited, removal, render, table};
     use crate::control::protocol::{ErrorCode, Failure, Request};
 
     #[test]
@@ -754,6 +946,138 @@ mod tests {
         assert!(
             text.contains("ledger: last fetch failed: ledger mainnet: no route\n"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn an_opened_window_shows_both_codes_and_how_to_close_it() {
+        let text = render(
+            &Request::WindowOpen {
+                node: 2,
+                minutes: 15,
+            },
+            &json!({"node": 2, "manual_code": "34970112332",
+                    "qr_text": "MT:Y.K9042C00KA0648G00", "minutes": 15}),
+        );
+        assert!(
+            text.starts_with(
+                "commissioning window open on node 2 for 15 minutes\n\
+                 manual pairing code: 34970112332\n\
+                 QR code text:        MT:Y.K9042C00KA0648G00\n"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("shown this once"), "{text}");
+        assert!(text.contains("matter-rs nodes window close 2"), "{text}");
+        assert_eq!(
+            render(
+                &Request::WindowClose(2),
+                &json!({"node": 2, "closed": true})
+            ),
+            "commissioning window of node 2 closed\n"
+        );
+    }
+
+    fn two_admins() -> serde_json::Value {
+        json!({"node": 2, "admins": [
+            {"fabric_index": 1, "vendor_id": 65521, "fabric_id": "0000000000000FAB",
+             "node_id": "0000000000000001", "label": "matter-rs", "ours": true,
+             "root_public_key": "04aa"},
+            {"fabric_index": 2, "vendor_id": 24582, "fabric_id": "00000000000011AA",
+             "node_id": "89ABCDEF01234567", "label": "Google Home", "ours": false,
+             "root_public_key": "04bb"},
+            {"fabric_index": 3, "vendor_id": null, "fabric_id": null,
+             "node_id": null, "label": null, "ours": false, "root_public_key": null},
+        ]})
+    }
+
+    #[test]
+    fn the_administrators_are_listed_with_ours_marked() {
+        assert_eq!(
+            render(&Request::Admins(2), &two_admins()),
+            "INDEX  VENDOR  FABRIC            NODE ID           OURS  LABEL\n\
+             1      65521   0000000000000FAB  0000000000000001  yes   matter-rs\n\
+             2      24582   00000000000011AA  89ABCDEF01234567  -     Google Home\n\
+             3      -       -                 -                 -     -\n"
+        );
+    }
+
+    #[test]
+    fn a_removal_is_confirmed_with_the_entry_the_list_shows() {
+        let (request, question) = removal(&two_admins(), 2, 2, None, None).expect("a request");
+        assert_eq!(
+            request,
+            Request::AdminRemove {
+                node: 2,
+                fabric_index: 2,
+                vendor_id: Some(24582),
+                fabric_id: Some(0x11AA),
+            }
+        );
+        assert!(
+            question.starts_with(
+                "Remove the administrator with fabric index 2 (vendor 24582, fabric \
+                 00000000000011AA, label Google Home) from node 2?"
+            ),
+            "{question}"
+        );
+        assert!(question.ends_with("[y/N] "), "{question}");
+        // What the command line names wins over the list: the service compares it with the
+        // device and refuses when the two differ.
+        let (request, _) = removal(&two_admins(), 2, 2, Some(1), Some(7)).expect("a request");
+        assert_eq!(
+            request,
+            Request::AdminRemove {
+                node: 2,
+                fabric_index: 2,
+                vendor_id: Some(1),
+                fabric_id: Some(7),
+            }
+        );
+    }
+
+    #[test]
+    fn a_removal_that_cannot_be_confirmed_is_not_asked_for() {
+        let own = removal(&two_admins(), 2, 1, None, None).unwrap_err();
+        assert!(own.contains("this controller's own fabric"), "{own}");
+        assert!(own.contains("matter-rs nodes remove 2"), "{own}");
+        let unknown = removal(&two_admins(), 2, 9, None, None).unwrap_err();
+        assert!(
+            unknown.contains("no administrator with fabric index 9"),
+            "{unknown}"
+        );
+        let unnamed = removal(&two_admins(), 2, 3, None, None).unwrap_err();
+        assert!(unnamed.contains("cannot be confirmed"), "{unnamed}");
+        // With both given by hand, an entry the device does not describe can be named.
+        assert!(removal(&two_admins(), 2, 3, Some(5), Some(6)).is_ok());
+        assert!(removal(&json!({}), 2, 1, None, None).is_err());
+    }
+
+    #[test]
+    fn only_a_yes_is_a_yes() {
+        for answer in ["y", "Y", "yes", "YES\n", " y \n"] {
+            assert!(is_yes(answer), "{answer:?}");
+        }
+        for answer in ["", "\n", "n", "no", "j", "ja", "yes please", "1"] {
+            assert!(!is_yes(answer), "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn a_removed_administrator_is_named() {
+        let text = render(
+            &Request::AdminRemove {
+                node: 2,
+                fabric_index: 2,
+                vendor_id: Some(24582),
+                fabric_id: Some(0x11AA),
+            },
+            &json!({"node": 2, "removed": two_admins()["admins"][1]}),
+        );
+        assert_eq!(
+            text,
+            "administrator with fabric index 2 (vendor 24582, fabric 00000000000011AA) removed \
+             from node 2\n"
         );
     }
 

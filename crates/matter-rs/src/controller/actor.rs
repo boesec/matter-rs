@@ -105,12 +105,60 @@ pub(super) fn engine_failure(error: &EngineError) -> Failure {
         ),
         EngineError::CapacityExceeded { .. } => Failure::new(ErrorCode::Busy, error.to_string()),
         EngineError::Storage(_) => Failure::new(ErrorCode::Storage, chain(error)),
+        EngineError::NodeUnreachable(node) => Failure::new(
+            ErrorCode::NodeUnreachable,
+            format!(
+                "node {} cannot be reached: the device is off the network or no longer knows \
+                 the controller",
+                node.raw()
+            ),
+        )
+        .with("node", json!(node.raw())),
+        EngineError::InteractionRefused { node, status } => Failure::new(
+            ErrorCode::DeviceRefused,
+            format!("the device of node {} refused: {status}", node.raw()),
+        )
+        .with("node", json!(node.raw())),
+        EngineError::WindowAlreadyOpen(node) => Failure::new(
+            ErrorCode::WindowAlreadyOpen,
+            format!(
+                "the device of node {} has a commissioning window open already, or is being \
+                 commissioned: close the window first or wait until it has ended",
+                node.raw()
+            ),
+        )
+        .with("node", json!(node.raw())),
+        EngineError::NoWindowOpen(node) => Failure::new(
+            ErrorCode::NoWindowOpen,
+            format!(
+                "the device of node {} has no commissioning window open",
+                node.raw()
+            ),
+        )
+        .with("node", json!(node.raw())),
+        EngineError::UnknownFabric(index) => Failure::new(
+            ErrorCode::UnknownAdmin,
+            format!(
+                "the device has no administrator with fabric index {}",
+                index.raw()
+            ),
+        )
+        .with("fabric_index", json!(index.raw())),
+        EngineError::OwnFabric(node) => Failure::new(
+            ErrorCode::OwnFabric,
+            format!(
+                "the entry is the controller's own fabric on node {0}: removing node {0} takes \
+                 the controller off the device",
+                node.raw()
+            ),
+        )
+        .with("node", json!(node.raw())),
         other => Failure::new(ErrorCode::Internal, chain(other)),
     }
 }
 
-/// The failure for an error of the registry.
-fn registry_failure(error: &matter_rs_controller::Error) -> Failure {
+/// The failure for an error of the controller role.
+pub(super) fn registry_failure(error: &matter_rs_controller::Error) -> Failure {
     use matter_rs_controller::Error;
     match error {
         Error::UnknownNode(node) => unknown_node(node.raw()),
@@ -119,11 +167,34 @@ fn registry_failure(error: &matter_rs_controller::Error) -> Failure {
             Failure::new(ErrorCode::Storage, chain(error))
         }
         Error::NodeIdsExhausted => Failure::new(ErrorCode::TooManyNodes, error.to_string()),
+        Error::ConfirmationMissing { node, fabric } => Failure::new(
+            ErrorCode::ConfirmationMissing,
+            format!(
+                "removing administrator {} of node {} needs a confirmation: repeat the \
+                 vendor id and the fabric id of the entry as the list shows them",
+                fabric.raw(),
+                node.raw()
+            ),
+        )
+        .with("node", json!(node.raw()))
+        .with("fabric_index", json!(fabric.raw())),
+        Error::AdminChanged { node, fabric } => Failure::new(
+            ErrorCode::AdminChanged,
+            format!(
+                "the administrator with fabric index {} of node {} is not the confirmed one: \
+                 the device's list has changed, or it does not name the entry's vendor id and \
+                 fabric id. Nothing was removed; read the list again",
+                fabric.raw(),
+                node.raw()
+            ),
+        )
+        .with("node", json!(node.raw()))
+        .with("fabric_index", json!(fabric.raw())),
         other => Failure::new(ErrorCode::Internal, chain(other)),
     }
 }
 
-fn unknown_node(node: u64) -> Failure {
+pub(super) fn unknown_node(node: u64) -> Failure {
     Failure::new(
         ErrorCode::UnknownNode,
         format!("the controller has no node {node}"),
@@ -408,6 +479,9 @@ impl Actor {
                         .map(|view| view::node_detail(&view, handle))
                         .ok_or_else(|| unknown_node(node)),
                 );
+            }
+            Op::Known(node, reply) => {
+                let _ = reply.send(registry.node(NodeId::new(node)).is_some());
             }
             Op::Commission { code, label, reply } => {
                 let _ = reply.send(self.begin(code, label, registry));

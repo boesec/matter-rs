@@ -910,3 +910,479 @@ async fn the_log_names_nodes_and_steps_and_never_a_code_or_a_value() {
         assert!(!text.contains(secret), "the log shows {secret:?}:\n{text}");
     }
 }
+
+const GOOGLE: VendorId = VendorId::new(0x6006);
+
+/// A commissioned light whose registry entry is subscribed; its node id.
+async fn node_of(service: &ControllerService, device: &FakeDevice) -> u64 {
+    let node = commissioned(service, device).await["node"]
+        .as_u64()
+        .expect("a node id");
+    until(service, || Request::Node(node), subscribed).await;
+    node
+}
+
+fn target(code: &Value) -> matter_rs_engine::PairingTarget {
+    matter_rs_engine::PairingTarget::Code(Secret::new(String::from(
+        code.as_str().expect("a pairing code"),
+    )))
+}
+
+fn open(node: u64, minutes: u64) -> Request {
+    Request::WindowOpen { node, minutes }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_window_is_opened_with_codes_of_its_own_and_closed_early() {
+    let world = World::new();
+    let host = world.start().await;
+    let service = host.service();
+    let device = world.light(1);
+    let node = node_of(&service, &device).await;
+    assert_eq!(device.window(), None, "commissioned: the window is closed");
+
+    let first = service.call(open(node, 15)).await.expect("a window");
+    assert_eq!(first["node"], node);
+    assert_eq!(first["minutes"], 15);
+    assert_eq!(
+        device.window(),
+        Some(matter_rs_engine::Window::Enhanced),
+        "an enhanced window, never the device's own code"
+    );
+    let manual = first["manual_code"].as_str().expect("a manual code");
+    assert!(
+        manual.len() == 11 && manual.bytes().all(|byte| byte.is_ascii_digit()),
+        "eleven digits"
+    );
+    assert!(
+        first["qr_text"]
+            .as_str()
+            .is_some_and(|qr| qr.starts_with("MT:"))
+    );
+    // Another administrator gets in with either code of the window, and not with the code
+    // the device was commissioned with.
+    assert!(device.answers_to(&target(&first["manual_code"])));
+    assert!(device.answers_to(&target(&first["qr_text"])));
+    assert!(!device.answers_to(&matter_rs_engine::PairingTarget::Code(device.manual_code())));
+
+    // Closed early: nobody gets in any more.
+    assert_eq!(
+        service.call(Request::WindowClose(node)).await,
+        Ok(json!({ "node": node, "closed": true }))
+    );
+    assert_eq!(device.window(), None);
+    assert!(!device.answers_to(&target(&first["manual_code"])));
+
+    // The next window has other codes and its own duration.
+    let second = service.call(open(node, 3)).await.expect("a window");
+    assert_eq!(second["minutes"], 3);
+    assert_ne!(second["manual_code"], first["manual_code"]);
+    assert_ne!(second["qr_text"], first["qr_text"]);
+    assert!(device.answers_to(&target(&second["qr_text"])));
+    assert!(!device.answers_to(&target(&first["qr_text"])));
+    // It ends by itself.
+    world.fake.advance(Duration::from_secs(3 * 60));
+    assert_eq!(device.window(), None);
+    host.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_administrator_joins_through_the_window_and_is_listed() {
+    let world = World::new();
+    let host = world.start().await;
+    let service = host.service();
+    let device = world.light(1);
+    let node = node_of(&service, &device).await;
+
+    let before = service.call(Request::Admins(node)).await.expect("the list");
+    let admins = before["admins"].as_array().expect("an array");
+    assert_eq!(admins.len(), 1);
+    assert_eq!(admins[0]["ours"], true);
+    assert_eq!(admins[0]["fabric_id"], "0000000000000FAB");
+    assert_eq!(admins[0]["vendor_id"], 0xFFF1);
+
+    let window = service.call(open(node, 15)).await.expect("a window");
+    assert!(device.answers_to(&target(&window["manual_code"])));
+    // The other ecosystem commissions the device through the window.
+    let index = device.add_fabric(
+        GOOGLE,
+        0x1122_3344_5566_7788,
+        matter_rs_engine::NodeId::new(0x89AB_CDEF_0123_4567),
+        "Google Home",
+    );
+    assert_eq!(
+        device.window(),
+        None,
+        "the window closed with the commissioning"
+    );
+
+    let after = service.call(Request::Admins(node)).await.expect("the list");
+    let admins = after["admins"].as_array().expect("an array");
+    assert_eq!(admins.len(), 2);
+    assert_eq!(
+        admins.iter().filter(|admin| admin["ours"] == true).count(),
+        1
+    );
+    let other = admins
+        .iter()
+        .find(|admin| admin["ours"] == false)
+        .expect("the other administrator");
+    assert_eq!(other["fabric_index"], index.raw());
+    assert_eq!(other["vendor_id"], 0x6006);
+    // 64-bit ids as text: every reader keeps them exact.
+    assert_eq!(other["fabric_id"], "1122334455667788");
+    assert_eq!(other["node_id"], "89ABCDEF01234567");
+    assert_eq!(other["label"], "Google Home");
+    assert!(other["root_public_key"].is_string());
+    // Our node is as it was: both control the device.
+    assert_eq!(
+        until(&service, || Request::Node(node), subscribed).await["node"],
+        node
+    );
+    host.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_window_that_is_open_an_absent_node_and_a_refusing_device_fail_each_by_name() {
+    let world = World::new();
+    let host = world.start().await;
+    let service = host.service();
+    let device = world.light(1);
+    let node = node_of(&service, &device).await;
+
+    // Anything but 3 to 15 minutes never reaches the device.
+    for minutes in [0, 2, 16, 900] {
+        let line = format!(r#"{{"v":1,"op":"window_open","node":{node},"minutes":{minutes}}}"#);
+        assert_eq!(
+            crate::control::protocol::parse_request(line.as_bytes())
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidRequest
+        );
+        // And a caller that builds the request itself is refused by the service.
+        assert_eq!(
+            code_of(service.call(open(node, minutes)).await),
+            ErrorCode::InvalidRequest
+        );
+        assert_eq!(device.window(), None);
+    }
+
+    // A node the controller does not have.
+    let failure = service.call(open(node + 100, 15)).await.unwrap_err();
+    assert_eq!(failure.code, ErrorCode::UnknownNode);
+    assert_eq!(
+        code_of(service.call(Request::WindowClose(node + 100)).await),
+        ErrorCode::UnknownNode
+    );
+    assert_eq!(
+        code_of(service.call(Request::Admins(node + 100)).await),
+        ErrorCode::UnknownNode
+    );
+
+    // No window to close.
+    let failure = service.call(Request::WindowClose(node)).await.unwrap_err();
+    assert_eq!(failure.code, ErrorCode::NoWindowOpen);
+    assert_eq!(failure.details["node"], node);
+
+    // A window that is open already: the codes of the first one stay valid, no second one
+    // is made.
+    let window = service.call(open(node, 15)).await.expect("a window");
+    let failure = service.call(open(node, 15)).await.unwrap_err();
+    assert_eq!(failure.code, ErrorCode::WindowAlreadyOpen);
+    assert!(failure.message.contains("open already"), "{failure}");
+    assert!(device.answers_to(&target(&window["manual_code"])));
+    // Also when another administrator opened it.
+    service
+        .call(Request::WindowClose(node))
+        .await
+        .expect("closed");
+    let _theirs = device.open_enhanced_window(Duration::from_secs(600));
+    assert_eq!(
+        code_of(service.call(open(node, 15)).await),
+        ErrorCode::WindowAlreadyOpen
+    );
+    service
+        .call(Request::WindowClose(node))
+        .await
+        .expect("a window of another administrator is closed as well");
+
+    // A device that refuses.
+    device.refuse_window(Some(matter_rs_engine::PeerStatus::new(0x7E)));
+    let failure = service.call(open(node, 15)).await.unwrap_err();
+    assert_eq!(failure.code, ErrorCode::DeviceRefused);
+    assert_eq!(failure.details["node"], node);
+    assert_eq!(device.window(), None);
+    device.refuse_window(None);
+
+    // A device that is gone.
+    device.go_offline();
+    for request in [
+        open(node, 15),
+        Request::WindowClose(node),
+        Request::Admins(node),
+        Request::AdminRemove {
+            node,
+            fabric_index: 2,
+            vendor_id: Some(1),
+            fabric_id: Some(1),
+        },
+    ] {
+        let failure = service.call(request).await.unwrap_err();
+        assert_eq!(failure.code, ErrorCode::NodeUnreachable, "{failure}");
+        assert_eq!(failure.details["node"], node);
+    }
+    // The node is still the controller's: nothing was forgotten.
+    assert_eq!(node_count(&service).await, 1);
+    host.stop().await;
+}
+
+/// A node with a second and a third administrator on its device; the node id and their
+/// fabric indices.
+async fn administered(world: &World, service: &ControllerService) -> (FakeDevice, u64, u8, u8) {
+    let device = world.light(1);
+    let node = node_of(service, &device).await;
+    let google = device.add_fabric(
+        GOOGLE,
+        0x1111,
+        matter_rs_engine::NodeId::new(0x51),
+        "Google Home",
+    );
+    let amazon = device.add_fabric(
+        VendorId::new(0x1217),
+        0x2222,
+        matter_rs_engine::NodeId::new(0x52),
+        "Alexa",
+    );
+    (device, node, google.raw(), amazon.raw())
+}
+
+fn remove_admin(node: u64, index: u8, vendor: Option<u16>, fabric: Option<u64>) -> Request {
+    Request::AdminRemove {
+        node,
+        fabric_index: index,
+        vendor_id: vendor,
+        fabric_id: fabric,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_confirmed_administrator_is_removed_and_nobody_else() {
+    let world = World::new();
+    let host = world.start().await;
+    let service = host.service();
+    let (device, node, google, amazon) = administered(&world, &service).await;
+
+    let answer = service
+        .call(remove_admin(node, google, Some(0x6006), Some(0x1111)))
+        .await
+        .expect("the confirmed administrator is removed");
+    assert_eq!(answer["node"], node);
+    assert_eq!(answer["removed"]["fabric_index"], google);
+    assert_eq!(answer["removed"]["label"], "Google Home");
+    assert_eq!(answer["removed"]["ours"], false);
+
+    let left = service.call(Request::Admins(node)).await.expect("the list");
+    let indices: Vec<u64> = left["admins"]
+        .as_array()
+        .expect("an array")
+        .iter()
+        .filter_map(|admin| admin["fabric_index"].as_u64())
+        .collect();
+    assert_eq!(indices.len(), 2);
+    assert!(indices.contains(&u64::from(amazon)));
+    assert!(!indices.contains(&u64::from(google)));
+    assert_eq!(device.fabric_indices().len(), 2);
+    // The node stays ours and in the registry.
+    assert_eq!(node_count(&service).await, 1);
+    assert_eq!(
+        until(&service, || Request::Node(node), subscribed).await["node"],
+        node
+    );
+    host.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_controllers_own_fabric_is_not_removed_as_an_administrator() {
+    let world = World::new();
+    let host = world.start().await;
+    let service = host.service();
+    let (device, node, _, _) = administered(&world, &service).await;
+    let listed = service.call(Request::Admins(node)).await.expect("the list");
+    let ours = listed["admins"]
+        .as_array()
+        .expect("an array")
+        .iter()
+        .find(|admin| admin["ours"] == true)
+        .expect("our entry")
+        .clone();
+    let index = u8::try_from(ours["fabric_index"].as_u64().expect("an index")).expect("small");
+
+    // Even with the right confirmation.
+    let failure = service
+        .call(remove_admin(node, index, Some(0xFFF1), Some(0xFAB)))
+        .await
+        .unwrap_err();
+    assert_eq!(failure.code, ErrorCode::OwnFabric);
+    assert!(failure.message.contains("removing node"), "{failure}");
+    assert_eq!(device.fabric_indices().len(), 3, "nothing was removed");
+    assert_eq!(node_count(&service).await, 1);
+    host.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_removal_without_its_confirmation_is_refused() {
+    let world = World::new();
+    let host = world.start().await;
+    let service = host.service();
+    let (device, node, google, _) = administered(&world, &service).await;
+    for (vendor, fabric) in [(None, None), (Some(0x6006), None), (None, Some(0x1111))] {
+        let failure = service
+            .call(remove_admin(node, google, vendor, fabric))
+            .await
+            .unwrap_err();
+        assert_eq!(failure.code, ErrorCode::ConfirmationMissing);
+        assert_eq!(failure.details["fabric_index"], google);
+    }
+    assert_eq!(device.fabric_indices().len(), 3, "nothing was removed");
+    host.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_administrator_that_changed_meanwhile_is_not_removed() {
+    let world = World::new();
+    let host = world.start().await;
+    let service = host.service();
+    let (device, node, google, amazon) = administered(&world, &service).await;
+
+    // The requester confirms what an earlier list showed at an index; the device has
+    // another administrator there.
+    for request in [
+        remove_admin(node, amazon, Some(0x6006), Some(0x1111)),
+        remove_admin(node, google, Some(0x6006), Some(0x2222)),
+        remove_admin(node, google, Some(0x1217), Some(0x1111)),
+    ] {
+        let failure = service.call(request).await.unwrap_err();
+        assert_eq!(failure.code, ErrorCode::AdminChanged);
+        assert!(failure.message.contains("Nothing was removed"), "{failure}");
+    }
+    assert_eq!(device.fabric_indices().len(), 3, "nothing was removed");
+
+    // An entry that is gone by now has its own name.
+    service
+        .call(remove_admin(node, google, Some(0x6006), Some(0x1111)))
+        .await
+        .expect("removed");
+    let failure = service
+        .call(remove_admin(node, google, Some(0x6006), Some(0x1111)))
+        .await
+        .unwrap_err();
+    assert_eq!(failure.code, ErrorCode::UnknownAdmin);
+    assert_eq!(failure.details["fabric_index"], google);
+    assert_eq!(device.fabric_indices().len(), 2);
+    host.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_codes_of_a_window_are_in_its_answer_and_nowhere_else() {
+    let lines = Lines::default();
+    let subscriber = {
+        let lines = lines.clone();
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || lines.clone())
+            .finish()
+    };
+    let _guard = tracing::subscriber::set_default(subscriber);
+    // See the other log test: a second subscriber makes every statement ask per call.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+
+    let world = World::new();
+    let host = world.start().await;
+    let service = host.service();
+    let device = world.light(1);
+    let node = node_of(&service, &device).await;
+
+    let mut secrets = Vec::new();
+    let mut answers = Vec::new();
+    for minutes in [15, 3] {
+        let window = service.call(open(node, minutes)).await.expect("a window");
+        secrets.push(String::from(
+            window["manual_code"].as_str().expect("a code"),
+        ));
+        secrets.push(String::from(window["qr_text"].as_str().expect("a code")));
+        // What the service answers afterwards, to anybody.
+        for request in [
+            Request::State,
+            Request::Nodes,
+            Request::Node(node),
+            Request::Admins(node),
+        ] {
+            answers.push(service.call(request).await.expect("an answer").to_string());
+        }
+        // Failures as well.
+        answers.push(
+            service
+                .call(open(node, minutes))
+                .await
+                .unwrap_err()
+                .to_json()
+                .to_string(),
+        );
+        answers.push(
+            service
+                .call(Request::WindowClose(node))
+                .await
+                .expect("closed")
+                .to_string(),
+        );
+    }
+    // The request itself names a node and a duration.
+    answers.push(format!("{:?}", open(node, 15)));
+    // The registry writes its values when the controller stops.
+    host.stop().await;
+
+    let text = String::from_utf8(
+        lines
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone(),
+    )
+    .expect("the log is text");
+    assert!(
+        text.contains("commissioning window opened on a node"),
+        "{text}"
+    );
+    assert!(
+        text.contains("commissioning window closed on a node"),
+        "{text}"
+    );
+    assert_eq!(secrets.len(), 4);
+    for secret in &secrets {
+        assert!(!text.contains(secret), "the log shows a code:\n{text}");
+        for answer in &answers {
+            assert!(!answer.contains(secret), "an answer shows a code: {answer}");
+        }
+    }
+    // Nothing of a window is in the state.
+    let keys = world.storage.inner.keys();
+    assert!(!keys.is_empty(), "the controller has state");
+    for key in keys {
+        let value = world
+            .storage
+            .inner
+            .load(&key)
+            .expect("readable")
+            .expect("stored");
+        for secret in &secrets {
+            assert!(!key.contains(secret));
+            assert!(
+                !value
+                    .windows(secret.len())
+                    .any(|part| part == secret.as_bytes()),
+                "{key} holds a code"
+            );
+        }
+    }
+}

@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use matter_rs_controller::{Freshness, NodeState, NodeView};
-use matter_rs_engine::{ClusterId, Commissionable, EndpointId, Value, Window};
+use matter_rs_engine::{ClusterId, Commissionable, EndpointId, NodeFabric, Value, Window};
 use serde_json::{Map, Value as Json, json};
 
 /// A freshness as answers spell it.
@@ -53,6 +53,24 @@ pub(crate) fn value(value: &Value) -> Json {
             json!({ "struct": fields })
         }
     }
+}
+
+/// An administrator of a device: one of the fabrics the device is on.
+///
+/// The fabric id and the administrator's node id are 64-bit numbers that other ecosystems
+/// draw at random, so they are their 16 hexadecimal digits, which every JSON reader keeps
+/// exact. What the device did not say is null, never a default.
+pub(crate) fn admin(fabric: &NodeFabric) -> Json {
+    let hex = |bytes: &[u8]| -> String { bytes.iter().map(|byte| format!("{byte:02x}")).collect() };
+    json!({
+        "fabric_index": fabric.index.raw(),
+        "vendor_id": fabric.vendor_id.map(matter_rs_engine::VendorId::raw),
+        "fabric_id": fabric.fabric_id.map(crate::control::protocol::fabric_id_text),
+        "node_id": fabric.node_id.map(|node| format!("{:016X}", node.raw())),
+        "label": fabric.label,
+        "root_public_key": fabric.root_public_key.as_deref().map(hex),
+        "ours": fabric.ours,
+    })
 }
 
 fn float(number: f64) -> Json {

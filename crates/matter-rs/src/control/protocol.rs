@@ -26,6 +26,10 @@
 //! | `cancel` | `id` (optional: the commissioning this connection started) | the state after the request |
 //! | `label` | `node`, `label` (string or null) | the node's new label |
 //! | `remove` | `node`, `wait_s` (optional) | how the removal ended, or that it still runs |
+//! | `window_open` | `node`, `minutes` (optional, 3 to 15) | the pairing codes of the window, once |
+//! | `window_close` | `node` | that the window is closed |
+//! | `admins` | `node` | the administrators the device has, read from it now |
+//! | `admin_remove` | `node`, `fabric_index`, `vendor_id`, `fabric_id` | the administrator that was removed |
 //!
 //! An answer is `{"v":1,"ok":<value>}` or `{"v":1,"error":{"code":..,"message":..,..}}`; a
 //! commissioning in progress sends `{"v":1,"event":<its state>}` lines before its answer.
@@ -36,6 +40,14 @@
 //!
 //! The pairing code of a `commission` request is a secret: it is kept in a [`Secret`], the
 //! `Debug` output of a request does not show it, and no answer carries it.
+//!
+//! The answer to `window_open` is the one answer that carries a secret: the pairing codes of
+//! the window the controller opened on a device, which exist for that window alone. They go
+//! to whoever asked, once, and are kept nowhere; no later answer repeats them.
+//!
+//! `admin_remove` takes the vendor id and the fabric id of the administrator next to its
+//! index as the confirmation of the removal: the index alone names whatever the device has
+//! at it now, which need not be what the requester saw.
 
 use std::fmt;
 use std::time::Duration;
@@ -71,6 +83,16 @@ pub const DEFAULT_REMOVE_WAIT: Duration = Duration::from_secs(30);
 
 /// The longest time a `remove` waits.
 pub const MAX_REMOVE_WAIT: Duration = Duration::from_secs(300);
+
+/// The shortest time a commissioning window on a device stays open, in minutes.
+pub const MIN_WINDOW_MINUTES: u64 = 3;
+
+/// The longest time a commissioning window on a device stays open, in minutes, and the
+/// default.
+pub const MAX_WINDOW_MINUTES: u64 = 15;
+
+/// The largest fabric index a device hands out.
+pub const MAX_FABRIC_INDEX: u64 = 254;
 
 /// The largest discriminator.
 const MAX_DISCRIMINATOR: u64 = 0x0FFF;
@@ -121,6 +143,30 @@ pub enum Request {
         /// How long to wait for the removal to end.
         wait: Duration,
     },
+    /// Open a commissioning window on a node, so that another administrator can join the
+    /// device. The answer carries the window's pairing codes.
+    WindowOpen {
+        /// The node.
+        node: u64,
+        /// How long the window stays open: [`MIN_WINDOW_MINUTES`] to
+        /// [`MAX_WINDOW_MINUTES`].
+        minutes: u64,
+    },
+    /// Close the commissioning window that is open on a node.
+    WindowClose(u64),
+    /// The administrators a node has: the fabrics the device is on.
+    Admins(u64),
+    /// Remove another administrator from a node.
+    AdminRemove {
+        /// The node.
+        node: u64,
+        /// The index of the administrator's entry on the device.
+        fabric_index: u8,
+        /// The vendor id of the entry, as the confirmation.
+        vendor_id: Option<u16>,
+        /// The fabric id of the entry, as the confirmation.
+        fabric_id: Option<u64>,
+    },
 }
 
 /// Why a request failed, as a stable name for scripts.
@@ -162,13 +208,32 @@ pub enum ErrorCode {
     Timeout,
     /// The controller could not write its state.
     Storage,
+    /// The device did not answer: it is off the network or no longer knows the controller.
+    NodeUnreachable,
+    /// The device answered and refused what was asked; the message carries its status.
+    DeviceRefused,
+    /// The device has a commissioning window open already, or is being commissioned.
+    WindowAlreadyOpen,
+    /// The device has no commissioning window open.
+    NoWindowOpen,
+    /// The device has no administrator with this fabric index.
+    UnknownAdmin,
+    /// The entry is the controller's own fabric, which is not removed as an administrator:
+    /// removing the node does that.
+    OwnFabric,
+    /// The removal of an administrator came without its confirmation: the vendor id and the
+    /// fabric id of the entry.
+    ConfirmationMissing,
+    /// The device's entry with this fabric index is not the administrator that was
+    /// confirmed: the list changed.
+    AdminChanged,
     /// Anything else; the message says what.
     Internal,
 }
 
 impl ErrorCode {
     /// Every code.
-    pub const ALL: [ErrorCode; 18] = [
+    pub const ALL: [ErrorCode; 26] = [
         Self::InvalidRequest,
         Self::UnsupportedVersion,
         Self::Forbidden,
@@ -186,6 +251,14 @@ impl ErrorCode {
         Self::Cancelled,
         Self::Timeout,
         Self::Storage,
+        Self::NodeUnreachable,
+        Self::DeviceRefused,
+        Self::WindowAlreadyOpen,
+        Self::NoWindowOpen,
+        Self::UnknownAdmin,
+        Self::OwnFabric,
+        Self::ConfirmationMissing,
+        Self::AdminChanged,
         Self::Internal,
     ];
 
@@ -210,6 +283,14 @@ impl ErrorCode {
             Self::Cancelled => "cancelled",
             Self::Timeout => "timeout",
             Self::Storage => "storage",
+            Self::NodeUnreachable => "node_unreachable",
+            Self::DeviceRefused => "device_refused",
+            Self::WindowAlreadyOpen => "window_already_open",
+            Self::NoWindowOpen => "no_window_open",
+            Self::UnknownAdmin => "unknown_admin",
+            Self::OwnFabric => "own_fabric",
+            Self::ConfirmationMissing => "confirmation_missing",
+            Self::AdminChanged => "admin_changed",
             Self::Internal => "internal",
         }
     }
@@ -407,6 +488,39 @@ pub fn check_code(code: &str) -> Result<(), Failure> {
     Ok(())
 }
 
+/// The text of a fabric id as answers carry it: its 16 hexadecimal digits. A fabric id is a
+/// 64-bit number, which JSON numbers do not carry safely everywhere.
+#[must_use]
+pub fn fabric_id_text(fabric_id: u64) -> String {
+    format!("{fabric_id:016X}")
+}
+
+/// Reads a fabric id from its text: 1 to 16 hexadecimal digits, with or without `0x`.
+#[must_use]
+pub fn parse_fabric_id(text: &str) -> Option<u64> {
+    let digits = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
+    if digits.is_empty() || digits.len() > 16 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(digits, 16).ok()
+}
+
+/// The fabric id member of a removal: its text, or absent or null for none.
+fn optional_fabric_id(object: &Map<String, Value>) -> Result<Option<u64>, Failure> {
+    match object.get("fabric_id") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => parse_fabric_id(text).map(Some).ok_or_else(|| {
+            invalid("`fabric_id` must be the 1 to 16 hexadecimal digits of a fabric id")
+        }),
+        Some(_) => Err(invalid(
+            "`fabric_id` must be a string: the hexadecimal digits of the fabric id",
+        )),
+    }
+}
+
 /// Builds a request from an operation and the object that carries its arguments. The
 /// management API uses it for a request body, the socket for a line.
 ///
@@ -455,6 +569,37 @@ pub fn request_from(op: &str, arguments: &Map<String, Value>) -> Result<Request,
             // No wait at all is a request that only starts the removal.
             wait: seconds(arguments, "wait_s", DEFAULT_REMOVE_WAIT, 0, MAX_REMOVE_WAIT)?,
         }),
+        "window_open" => Ok(Request::WindowOpen {
+            node: node(arguments)?,
+            minutes: match arguments.get("minutes") {
+                None | Some(Value::Null) => MAX_WINDOW_MINUTES,
+                Some(value) => value
+                    .as_u64()
+                    .filter(|minutes| (MIN_WINDOW_MINUTES..=MAX_WINDOW_MINUTES).contains(minutes))
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "`minutes` must be a whole number from {MIN_WINDOW_MINUTES} to \
+                             {MAX_WINDOW_MINUTES}"
+                        ))
+                    })?,
+            },
+        }),
+        "window_close" => node(arguments).map(Request::WindowClose),
+        "admins" => node(arguments).map(Request::Admins),
+        "admin_remove" => {
+            let node = node(arguments)?;
+            let fabric_index = match number(arguments, "fabric_index", MAX_FABRIC_INDEX)? {
+                0 => return Err(invalid("`fabric_index` must not be 0")),
+                index => u8::try_from(index)
+                    .map_err(|_| invalid("`fabric_index` must be a whole number up to 254"))?,
+            };
+            Ok(Request::AdminRemove {
+                node,
+                fabric_index,
+                vendor_id: optional_u16(arguments, "vendor_id", u64::from(u16::MAX))?,
+                fabric_id: optional_fabric_id(arguments)?,
+            })
+        }
         other => {
             // The name of an operation is short; what a client sent instead is not echoed
             // in full.
@@ -561,6 +706,31 @@ pub fn request_line(request: &Request) -> String {
             put("op", json!("remove"));
             put("node", json!(node));
             put("wait_s", json!(wait.as_secs()));
+        }
+        Request::WindowOpen { node, minutes } => {
+            put("op", json!("window_open"));
+            put("node", json!(node));
+            put("minutes", json!(minutes));
+        }
+        Request::WindowClose(node) => {
+            put("op", json!("window_close"));
+            put("node", json!(node));
+        }
+        Request::Admins(node) => {
+            put("op", json!("admins"));
+            put("node", json!(node));
+        }
+        Request::AdminRemove {
+            node,
+            fabric_index,
+            vendor_id,
+            fabric_id,
+        } => {
+            put("op", json!("admin_remove"));
+            put("node", json!(node));
+            put("fabric_index", json!(fabric_index));
+            put("vendor_id", json!(vendor_id));
+            put("fabric_id", json!(fabric_id.map(fabric_id_text)));
         }
     }
     Value::Object(object).to_string()
@@ -709,6 +879,24 @@ mod tests {
                 node: u64::MAX,
                 wait: Duration::from_secs(240),
             },
+            Request::WindowOpen {
+                node: 17,
+                minutes: 3,
+            },
+            Request::WindowClose(17),
+            Request::Admins(u64::MAX),
+            Request::AdminRemove {
+                node: 17,
+                fabric_index: 254,
+                vendor_id: Some(0xFFF2),
+                fabric_id: Some(u64::MAX),
+            },
+            Request::AdminRemove {
+                node: 17,
+                fabric_index: 1,
+                vendor_id: None,
+                fabric_id: None,
+            },
         ];
         for request in requests {
             let line = request_line(&request);
@@ -733,6 +921,13 @@ mod tests {
             Ok(Request::Remove {
                 node: 4,
                 wait: DEFAULT_REMOVE_WAIT,
+            })
+        );
+        assert_eq!(
+            parse(r#"{"v":1,"op":"window_open","node":4}"#),
+            Ok(Request::WindowOpen {
+                node: 4,
+                minutes: 15,
             })
         );
         // The code is taken without the white space around it.
@@ -779,6 +974,23 @@ mod tests {
             r#"{"v":1,"op":"cancel","id":"x"}"#,
             r#"{"v":1,"op":"label","label":"x"}"#,
             r#"{"v":1,"op":"remove","node":4,"wait_s":301}"#,
+            r#"{"v":1,"op":"window_open"}"#,
+            r#"{"v":1,"op":"window_open","node":0}"#,
+            r#"{"v":1,"op":"window_open","node":4,"minutes":0}"#,
+            r#"{"v":1,"op":"window_open","node":4,"minutes":2}"#,
+            r#"{"v":1,"op":"window_open","node":4,"minutes":16}"#,
+            r#"{"v":1,"op":"window_open","node":4,"minutes":7.5}"#,
+            r#"{"v":1,"op":"window_open","node":4,"minutes":"15"}"#,
+            r#"{"v":1,"op":"window_close"}"#,
+            r#"{"v":1,"op":"admins"}"#,
+            r#"{"v":1,"op":"admin_remove","node":4}"#,
+            r#"{"v":1,"op":"admin_remove","node":4,"fabric_index":0}"#,
+            r#"{"v":1,"op":"admin_remove","node":4,"fabric_index":255}"#,
+            r#"{"v":1,"op":"admin_remove","node":4,"fabric_index":2,"vendor_id":65536}"#,
+            r#"{"v":1,"op":"admin_remove","node":4,"fabric_index":2,"fabric_id":11}"#,
+            r#"{"v":1,"op":"admin_remove","node":4,"fabric_index":2,"fabric_id":""}"#,
+            r#"{"v":1,"op":"admin_remove","node":4,"fabric_index":2,"fabric_id":"xyz"}"#,
+            r#"{"v":1,"op":"admin_remove","node":4,"fabric_index":2,"fabric_id":"11112222333344445"}"#,
             r#"{"v":1,"op":"discover","window_s":0}"#,
         ] {
             assert_eq!(code_of(line), ErrorCode::InvalidRequest, "{line}");
@@ -807,6 +1019,64 @@ mod tests {
             )),
             ErrorCode::InvalidRequest
         );
+    }
+
+    #[test]
+    fn a_window_stays_open_for_three_to_fifteen_minutes() {
+        for minutes in MIN_WINDOW_MINUTES..=MAX_WINDOW_MINUTES {
+            assert_eq!(
+                parse(&format!(
+                    r#"{{"v":1,"op":"window_open","node":4,"minutes":{minutes}}}"#
+                )),
+                Ok(Request::WindowOpen { node: 4, minutes })
+            );
+        }
+        for minutes in [0, 1, 2, 16, 60, 900] {
+            let failure = parse(&format!(
+                r#"{{"v":1,"op":"window_open","node":4,"minutes":{minutes}}}"#
+            ))
+            .unwrap_err();
+            assert_eq!(failure.code, ErrorCode::InvalidRequest, "{minutes}");
+            assert!(failure.message.contains("from 3 to 15"), "{failure}");
+        }
+    }
+
+    #[test]
+    fn a_removal_without_its_confirmation_is_a_request_that_the_service_refuses() {
+        // Read as a request, so that the service can say what is missing by name.
+        assert_eq!(
+            parse(r#"{"v":1,"op":"admin_remove","node":4,"fabric_index":2}"#),
+            Ok(Request::AdminRemove {
+                node: 4,
+                fabric_index: 2,
+                vendor_id: None,
+                fabric_id: None,
+            })
+        );
+        assert_eq!(
+            parse(
+                r#"{"v":1,"op":"admin_remove","node":4,"fabric_index":2,"vendor_id":24582,"fabric_id":"0x1F"}"#
+            ),
+            Ok(Request::AdminRemove {
+                node: 4,
+                fabric_index: 2,
+                vendor_id: Some(24582),
+                fabric_id: Some(0x1F),
+            })
+        );
+    }
+
+    #[test]
+    fn a_fabric_id_is_written_and_read_as_hexadecimal_digits() {
+        assert_eq!(fabric_id_text(0xB), "000000000000000B");
+        for id in [0, 1, 0xB, 0xFFF1_0000_0000_0001, u64::MAX] {
+            assert_eq!(parse_fabric_id(&fabric_id_text(id)), Some(id));
+        }
+        assert_eq!(parse_fabric_id("b"), Some(0xB));
+        assert_eq!(parse_fabric_id("0xb"), Some(0xB));
+        for text in ["", "0x", "+1", "-1", " 1", "1 ", "g", "11112222333344445"] {
+            assert_eq!(parse_fabric_id(text), None, "{text:?}");
+        }
     }
 
     #[test]
@@ -915,6 +1185,10 @@ mod tests {
     #[test]
     fn the_fuzz_entry_takes_requests_and_replies() {
         fuzz_lines(br#"{"v":1,"op":"commission","code":"34970112332","label":"x"}"#);
+        fuzz_lines(br#"{"v":1,"op":"window_open","node":3,"minutes":5}"#);
+        fuzz_lines(
+            br#"{"v":1,"op":"admin_remove","node":3,"fabric_index":2,"vendor_id":1,"fabric_id":"0B"}"#,
+        );
         fuzz_lines(br#"{"v":1,"ok":{"a":[1,2,3]}}"#);
         fuzz_lines(&[0, 159, 146, 150]);
     }

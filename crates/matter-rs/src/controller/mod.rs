@@ -30,7 +30,8 @@
 //! The engine bounds how many requests talk to devices at once and lets further ones wait
 //! in order, without a timeout of their own. So everything here that waits for the engine
 //! waits for a bounded time: a discovery for its window and a margin, a commissioning for
-//! [`COMMISSION_TIMEOUT`], a removal for as long as its caller asked. A discovery that is
+//! [`COMMISSION_TIMEOUT`], a removal for as long as its caller asked, a request about a
+//! device's commissioning window or its administrators for [`DEVICE_TIMEOUT`]. A discovery that is
 //! given up is dropped, which the engine honours while it waits. A commissioning is
 //! cancelled explicitly: once it has begun, dropping its future would not stop it.
 //!
@@ -40,23 +41,31 @@
 //! and nowhere else. Attribute values leave through the answer to a node request only. The
 //! log names nodes, states, steps and counts: an engine event that carries a report is
 //! logged by its kind, never formatted.
+//!
+//! The pairing codes of a commissioning window the controller opens on a device come from
+//! the engine as secrets and leave in the answer to the request that opened the window,
+//! once. They are not kept, not logged and not in the state; the log says that a window was
+//! opened, on which node and for how long.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use matter_rs_controller::AdminConfirmation;
 use matter_rs_controller::subscription::Timer;
 use matter_rs_engine::{
     AttestationFinding, AttestationPolicy, BoxFuture, CommissionableFilter, CommissioningStep,
-    ControllerFabricInfo, ControllerRunning, Discriminator, NodeId, ProductId, Secret, Storage,
-    VendorId,
+    ControllerFabricInfo, ControllerRunning, Discriminator, FabricIndex, NodeId, ProductId, Secret,
+    Storage, VendorId,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-use crate::control::protocol::{ErrorCode, Failure, Request};
+use crate::control::protocol::{
+    ErrorCode, Failure, MAX_WINDOW_MINUTES, MIN_WINDOW_MINUTES, Request,
+};
 
 mod actor;
 #[cfg(test)]
@@ -73,6 +82,11 @@ pub(crate) const COMMISSION_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// How long a request waits for the actor: it answers from memory.
 const ACTOR_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a request about a device's commissioning window or its administrators waits for
+/// the device. The engine gives an absent device up earlier and says that it is unreachable;
+/// this bounds the wait for a turn in the engine as well.
+pub(crate) const DEVICE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// What a discovery may take beyond its window before it is given up.
 const DISCOVER_MARGIN: Duration = Duration::from_secs(20);
@@ -327,6 +341,8 @@ enum Op {
     Counts(oneshot::Sender<Value>),
     Nodes(oneshot::Sender<Value>),
     Node(u64, oneshot::Sender<Result<Value, Failure>>),
+    /// Whether the registry has the node.
+    Known(u64, oneshot::Sender<bool>),
     Commission {
         code: Secret<String>,
         label: Option<String>,
@@ -436,7 +452,137 @@ impl ControllerService {
                     })),
                 }
             }
+            Request::WindowOpen { node, minutes } => self.open_window(node, minutes).await,
+            Request::WindowClose(node) => self.close_window(node).await,
+            Request::Admins(node) => self.admins(node).await,
+            Request::AdminRemove {
+                node,
+                fabric_index,
+                vendor_id,
+                fabric_id,
+            } => {
+                let confirmation = AdminConfirmation {
+                    fabric_index: FabricIndex::new(fabric_index),
+                    vendor_id: vendor_id.map(VendorId::new),
+                    fabric_id,
+                };
+                self.remove_admin(node, confirmation).await
+            }
         }
+    }
+
+    /// Runs a request to the device of a node of the registry, for [`DEVICE_TIMEOUT`] at
+    /// most. A request that is given up is dropped.
+    async fn with_device<'a, T>(
+        &'a self,
+        node: u64,
+        run: impl FnOnce(&'a dyn ControllerRunning, NodeId) -> BoxFuture<'a, Result<T, Failure>>,
+    ) -> Result<T, Failure> {
+        if let Some(refusal) = self.shared.refusal() {
+            return Err(refusal);
+        }
+        let Some(controller) = &self.controller else {
+            return Err(stopping());
+        };
+        // Only nodes of the registry: the engine knows no others, but it says of a node it
+        // does not know that it cannot be reached, which is another matter.
+        if !self.ask(|reply| Op::Known(node, reply)).await? {
+            return Err(actor::unknown_node(node));
+        }
+        match tokio::time::timeout(DEVICE_TIMEOUT, run(&**controller, NodeId::new(node))).await {
+            Ok(result) => result,
+            Err(_) => Err(Failure::new(
+                ErrorCode::Timeout,
+                format!(
+                    "node {node} did not answer within {} seconds",
+                    DEVICE_TIMEOUT.as_secs()
+                ),
+            )
+            .with("node", json!(node))),
+        }
+    }
+
+    /// Opens a commissioning window on the node's device. The answer carries the pairing
+    /// codes of the window: this is the only time they are given out.
+    async fn open_window(&self, node: u64, minutes: u64) -> Result<Value, Failure> {
+        if !(MIN_WINDOW_MINUTES..=MAX_WINDOW_MINUTES).contains(&minutes) {
+            return Err(Failure::new(
+                ErrorCode::InvalidRequest,
+                format!(
+                    "a commissioning window stays open for {MIN_WINDOW_MINUTES} to \
+                     {MAX_WINDOW_MINUTES} minutes"
+                ),
+            ));
+        }
+        let timeout = Duration::from_secs(minutes * 60);
+        let window = self
+            .with_device(node, |controller, id| {
+                Box::pin(async move {
+                    controller
+                        .open_commissioning_window(id, timeout)
+                        .await
+                        .map_err(|error| actor::engine_failure(&error))
+                })
+            })
+            .await?;
+        info!(node, minutes, "commissioning window opened on a node");
+        Ok(json!({
+            "node": node,
+            "manual_code": window.manual_code.expose(),
+            "qr_text": window.qr_text.expose(),
+            "minutes": window.timeout.as_secs() / 60,
+        }))
+    }
+
+    async fn close_window(&self, node: u64) -> Result<Value, Failure> {
+        self.with_device(node, |controller, id| {
+            Box::pin(async move {
+                controller
+                    .close_commissioning_window(id)
+                    .await
+                    .map_err(|error| actor::engine_failure(&error))
+            })
+        })
+        .await?;
+        info!(node, "commissioning window closed on a node");
+        Ok(json!({ "node": node, "closed": true }))
+    }
+
+    async fn admins(&self, node: u64) -> Result<Value, Failure> {
+        let admins = self
+            .with_device(node, |controller, id| {
+                Box::pin(async move {
+                    matter_rs_controller::admin::admins(controller, id)
+                        .await
+                        .map_err(|error| actor::registry_failure(&error))
+                })
+            })
+            .await?;
+        let admins: Vec<Value> = admins.iter().map(view::admin).collect();
+        Ok(json!({ "node": node, "admins": admins }))
+    }
+
+    async fn remove_admin(
+        &self,
+        node: u64,
+        confirmation: AdminConfirmation,
+    ) -> Result<Value, Failure> {
+        let removed = self
+            .with_device(node, |controller, id| {
+                Box::pin(async move {
+                    matter_rs_controller::admin::remove_admin(controller, id, confirmation)
+                        .await
+                        .map_err(|error| actor::registry_failure(&error))
+                })
+            })
+            .await?;
+        info!(
+            node,
+            fabric_index = removed.index.raw(),
+            vendor_id = removed.vendor_id.map(VendorId::raw),
+            "administrator removed from a node"
+        );
+        Ok(json!({ "node": node, "removed": view::admin(&removed) }))
     }
 
     /// Starts a commissioning with the pairing code; the answer is its first state.
