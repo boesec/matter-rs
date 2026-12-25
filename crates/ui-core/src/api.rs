@@ -14,6 +14,15 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 
+/// What every page says when the service asks for the management token and none was sent.
+pub const TOKEN_MISSING: &str = "This service answers with its management token only. Enter \
+    the token (`management.token` in the configuration of the service) at the top right; it \
+    is kept for this tab until it is closed.";
+
+/// What every page says when the service refused the token that was sent.
+pub const TOKEN_WRONG: &str = "The service refused this management token. Enter the one of \
+    this service (`management.token` in its configuration) at the top right.";
+
 /// The path prefix of every route of the management API.
 pub const API_PREFIX: &str = "/api/v1";
 
@@ -146,6 +155,27 @@ impl Request {
     pub fn with_token(mut self, token: Option<&Token>) -> Self {
         self.token = token.cloned();
         self
+    }
+
+    /// Reads the answer to this request, as [`parse`] does. A refusal for want of the right
+    /// token is worded for people, by whether this request carried one: [`TOKEN_MISSING`] or
+    /// [`TOKEN_WRONG`] in place of the API's message, which is meant for programs.
+    ///
+    /// # Errors
+    ///
+    /// The failure of [`parse`].
+    pub fn answer<T: DeserializeOwned>(&self, response: &Response) -> Result<T, Failure> {
+        parse(response).map_err(|mut failure| {
+            if failure.is_unauthorized() {
+                let words = if self.token.is_some() {
+                    TOKEN_WRONG
+                } else {
+                    TOKEN_MISSING
+                };
+                words.clone_into(&mut failure.message);
+            }
+            failure
+        })
     }
 
     /// The headers of the request, in the order they are sent.
@@ -748,7 +778,7 @@ impl Diagnostic {
 mod tests {
     use super::{
         DeviceCode, Diagnostic, Document, Failure, File, Method, PairingCode, Request, Response,
-        Status, Token, parse,
+        Status, TOKEN_MISSING, TOKEN_WRONG, Token, parse,
     };
 
     const TOKEN: &str = "t0ken-SECRET-0123456789";
@@ -945,6 +975,41 @@ mod tests {
 
         let failure = parse::<Document>(&response(200, r#"{ "path": "x" }"#)).unwrap_err();
         assert_eq!(failure.code, "unexpected");
+    }
+
+    #[test]
+    fn a_missing_and_a_wrong_token_are_said_in_words_of_their_own() {
+        let refused = response(
+            401,
+            r#"{ "error": "unauthorized", "message": "for programs" }"#,
+        );
+        let token = Token::new(TOKEN).unwrap();
+        // Whatever page asks, the words depend only on whether a token went with it.
+        for request in [
+            Request::status(),
+            Request::devices(),
+            Request::pairing(),
+            Request::pairing_code(),
+            Request::controller(),
+            Request::read(File::Config),
+            Request::reload(),
+        ] {
+            let missing = request.answer::<Status>(&refused).unwrap_err();
+            assert_eq!(missing.message, TOKEN_MISSING);
+            assert!(missing.is_unauthorized());
+            let wrong = request.with_token(Some(&token));
+            let wrong = wrong.answer::<Status>(&refused).unwrap_err();
+            assert_eq!(wrong.message, TOKEN_WRONG);
+            assert!(wrong.is_unauthorized());
+            assert!(!wrong.message.contains(TOKEN));
+        }
+        assert_ne!(TOKEN_MISSING, TOKEN_WRONG);
+        // Every other answer reads as `parse` reads it.
+        let closed = response(403, r#"{ "error": "token_required", "message": "m" }"#);
+        assert_eq!(
+            Request::pairing_code().answer::<Status>(&closed),
+            parse::<Status>(&closed)
+        );
     }
 
     #[test]

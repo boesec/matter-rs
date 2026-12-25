@@ -121,19 +121,5 @@ fn TokenBox() -> impl IntoView {
                 "That is not a token the service can have: a token is printable ASCII text."
             </p>
         </Show>
-        <Show when=move || session.token_wanted.get()>
-            <p class="notice bad">
-                {move || {
-                    if session.token.with(Option::is_some) {
-                        "The service refused the token. Enter the management token of this \
-                         service (`management.token` in its configuration)."
-                    } else {
-                        "This service answers with its management token only. Enter the token \
-                         (`management.token` in its configuration); it is kept for this tab \
-                         until it is closed."
-                    }
-                }}
-            </p>
-        </Show>
     }
 }
