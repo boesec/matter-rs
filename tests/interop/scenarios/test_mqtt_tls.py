@@ -61,7 +61,9 @@ def docker_daemon(config: HarnessConfig) -> bool:
 
 
 @pytest.fixture(scope="module")
-def tls_material(docker_daemon: bool):
+def tls_material(docker_daemon: bool, tls_mode: str):
+    """Throw-away certificates in a directory of their own, which is also the broker's and goes
+    with it: new ones for every mode of the service."""
     directory = Path(tempfile.mkdtemp(prefix="interop-mqtt-tls-"))
     try:
         material = generate_tls_material(directory)
