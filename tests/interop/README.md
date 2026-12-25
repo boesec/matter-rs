@@ -39,7 +39,7 @@ uploads `logs/` as an artefact.
 |---|---|
 | `conftest.py` | Fixtures: configuration, redactor, harness log, both DUTs, their chip-tools, the commissioned DUTs |
 | `harness/` | The harness: process control with log collection (`process.py`), redaction (`redact.py`), chip-tool with its interactive session (`chiptool.py`), the lookup of bridged devices by id (`devices.py`), the engine DUT driver (`enginedut.py`), the controller probe driver (`controllerprobe.py`), the plan and the DUT of the scale scenario (`scale.py`), the service DUT (`servicedut.py`), the Mosquitto broker (plain, or with TLS and a password on a CA generated at test time) and the service with an MQTT adapter (`mqtt.py`), the shell (`shell.py`), the Python framework runner (`pythontc.py`), pins and configuration (`config.py`), manual pairing code and QR text (`pairing.py`) |
-| `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_scale.py` the scenarios with several hundred bridged devices, `test_controller.py` and `test_controller_attestation.py` the scenarios of the engine's controller, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios |
+| `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_scale.py` the scenarios with several hundred bridged devices, `test_controller.py`, `test_controller_attestation.py` and `test_controller_subscriptions.py` the scenarios of the engine's controller, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios |
 | `selftest/test_*.py` | Tests of the harness itself; run without Docker |
 | `containers/images.toml` | Every image with tag and digest; the harness pulls by digest |
 | `containers/matterjs/` | `Dockerfile`, `package.json`, `package-lock.json` and `device.mjs` of the matter.js image |
@@ -192,6 +192,24 @@ with the example credentials of the SDK, whose chain ends at the test root
 |---|---|
 | `test_trusted_root_commissions_without_findings` | with `paa/` as the controller's trust directory the default policy (`strict`) commissions the device: the steps `RequestingAttestation` and `VerifyingAttestation` are reported, no findings event is, and the device is toggled and read back |
 | `test_untrusted_root_is_refused_and_the_device_stays_commissionable` | without a trust directory the default policy refuses the same device as `attestation-rejected`, the refusal and the findings event name exactly `unknown-root`, and no step after the attestation was reported; right after, without a wait, the device is commissioned with the accepting policy, toggled and read back |
+
+### What keeping a subscription alive relies on
+
+`scenarios/test_controller_subscriptions.py` uses the same probe and the same two devices,
+commissioned once per device by a probe of its own, with the logs in `logs/subscriptions/`.
+The controller role keeps subscriptions alive by subscribing again when the engine reports one
+lost; that logic is tested against the fake engine in `crates/controller`. These scenarios
+check what it relies on with a real device. **The harness plays the resubscriber**: the probe
+speaks the engine facade only (`subscribe <node> <endpoint> <cluster> <attribute> <max
+interval>`, one attempt, and `unsubscribe <id>`), and the scenario sends the second
+`subscribe` itself. The subscriptions ask for a maximum interval of 5 s; the liveness window
+is computed from the interval the device agreed to plus the engine's allowance of 10 s.
+
+| Test | What it proves |
+|---|---|
+| `test_restarted_device_reports_again` | the device's container is stopped and started on the same state volume (`Device.restart`). The harness reads until the device answers again, then toggles the light. Either the subscription goes on (matter.js and the all-clusters app resume their subscriptions themselves) and reports the toggle without any loss; or it is reported lost exactly once (also when the engine gave up its sessions to the device because a request on the session from before the restart timed out), a new `subscribe` primes and is established, and a toggle is reported on it |
+| `test_frozen_device_is_lost_once_unreachable_and_subscribed_again` | the device's process is stopped with `SIGSTOP` (`harness.docker.signal_container`) for longer than the liveness window: the subscription is reported lost once, by `LivenessTimeout`; a `subscribe` while the device is frozen ends as `unreachable`; after `SIGCONT` the harness reads until the device answers (the first attempt may still end as `unreachable`), then a new `subscribe` primes, is established and reports a toggle, and the first subscription was lost exactly once |
+| `test_restarted_device_is_announced` | a restarted device is announced (`NodeAnnounced`). The engine takes announcements of one node less than three seconds apart for one, so the restart comes after a scenario that ends without one |
 
 ### A node with several hundred bridged devices
 

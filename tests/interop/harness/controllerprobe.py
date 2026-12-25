@@ -28,6 +28,17 @@ ON_OFF_CLUSTER = 0x0006
 ON_OFF_ATTRIBUTE = 0x0000
 TOGGLE_COMMAND = 0x02
 SUCCESS = "status=0x00"
+# A subscribe that meets a dead session waits for its retransmissions, drops the session and
+# establishes a new one, which looks the device up first.
+SUBSCRIBE_TIMEOUT = 120.0
+# The events of a subscription as the probe prints them (Rust's debug form).
+REPORT = r"^event Report \{{ subscription: SubscriptionId\({subscription}\), .*Bool\({value}\)"
+ESTABLISHED = (
+    r"^event SubscriptionEstablished \{{ subscription: SubscriptionId\({subscription}\), "
+    r".*max_interval: (?P<seconds>\d+)s \}}"
+)
+LOST = r"^event SubscriptionLost \{{ subscription: SubscriptionId\({subscription}\), .*cause: (?P<cause>.*) \}}"
+ANNOUNCED = r"^event NodeAnnounced \{{ node: NodeId\({node}\) \}}"
 
 
 class ProbeRefusal(HarnessError):
@@ -186,3 +197,36 @@ class ControllerProbe:
         result = self.command(f"invoke {node} {endpoint} 0x{ON_OFF_CLUSTER:04X} 0x{TOGGLE_COMMAND:02X}")
         if result != SUCCESS:
             raise HarnessError(f"Toggle on node {node}, endpoint {endpoint} was answered {result!r}")
+
+    def subscribe_on_off(self, node: int, endpoint: int, max_interval: int) -> int:
+        """Subscribe to ``OnOff`` of the endpoint, one attempt; returns the subscription id."""
+        result = self.command(
+            f"subscribe {node} {endpoint} 0x{ON_OFF_CLUSTER:04X} 0x{ON_OFF_ATTRIBUTE:04X} {max_interval}",
+            SUBSCRIBE_TIMEOUT,
+        )
+        match = re.fullmatch(r"subscription=(\d+)", result)
+        if match is None:
+            raise HarnessError(f"the subscribe on node {node} was answered {result!r}")
+        return int(match.group(1))
+
+    def unsubscribe(self, subscription: int) -> None:
+        self.command(f"unsubscribe {subscription}")
+
+    def wait_report(self, subscription: int, value: bool, timeout: float, since: int = 0) -> None:
+        """Wait for a report of the subscription that carries ``OnOff`` as ``value``."""
+        pattern = REPORT.format(subscription=subscription, value="true" if value else "false")
+        self.wait_event(pattern, timeout, since)
+
+    def wait_established(self, subscription: int, timeout: float, since: int = 0) -> int:
+        """Wait for the subscription to be established; returns the agreed maximum interval."""
+        match = self.wait_event(ESTABLISHED.format(subscription=subscription), timeout, since)
+        return int(match.group("seconds"))
+
+    def wait_lost(self, subscription: int, timeout: float, since: int = 0) -> str:
+        """Wait for the loss of the subscription; returns its cause as the probe prints it."""
+        return self.wait_event(LOST.format(subscription=subscription), timeout, since).group("cause")
+
+    def losses(self, subscription: int) -> list[str]:
+        """Every loss of the subscription the probe has printed so far."""
+        pattern = re.compile(LOST.format(subscription=subscription))
+        return [line for line in self._running().lines if pattern.search(line)]

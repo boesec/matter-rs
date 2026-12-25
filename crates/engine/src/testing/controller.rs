@@ -446,6 +446,9 @@ struct Device {
     invocations: Vec<FakeInvocation>,
     /// When the device started, on the fake's clock; the base of its event timestamps.
     started: Duration,
+    /// Whether the device primes a subscription with its whole event log, whatever event
+    /// number the request starts at.
+    repeats_events: bool,
 }
 
 #[derive(Debug)]
@@ -636,6 +639,7 @@ impl FakeControllerEngine {
                 event_log: Vec::new(),
                 invocations: Vec::new(),
                 started: state.now,
+                repeats_events: false,
             });
             index
         });
@@ -915,6 +919,15 @@ impl FakeDevice {
     pub fn set_max_interval(&self, max_interval: Option<Duration>) {
         self.shared
             .change(|state| state.devices[self.index].max_interval = max_interval);
+    }
+
+    /// Makes the device ignore the event number a subscribe request starts at
+    /// ([`SubscribeRequest::event_min`]): it primes every new subscription with all the events
+    /// it still has, as a device does that does not honour the filter. `false` restores the
+    /// filter.
+    pub fn set_repeats_events(&self, repeats: bool) {
+        self.shared
+            .change(|state| state.devices[self.index].repeats_events = repeats);
     }
 
     /// Lets the device change an attribute on a schedule: every `every` on the fake's clock
@@ -1790,7 +1803,12 @@ impl State {
         let content = &self.devices[device];
         let max_interval = content.max_interval.unwrap_or(request.max_interval);
         let attributes = content.read(&request.attributes);
-        let events = content.events_from(&request.events, request.event_min.unwrap_or(0));
+        let first_event = if content.repeats_events {
+            0
+        } else {
+            request.event_min.unwrap_or(0)
+        };
+        let events = content.events_from(&request.events, first_event);
         let next_event = content.next_event_number;
         if !attributes.is_empty() || !events.is_empty() {
             self.push(ControllerEvent::Report {

@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from harness.config import CONTROLLER_READY_PATTERN, DutSpec
-from harness.controllerprobe import ControllerProbe, ProbeRefusal
+from harness.controllerprobe import ANNOUNCED, ControllerProbe, ProbeRefusal
 from harness.process import HarnessError, HarnessTimeout
 from harness.redact import MASK, Redactor
 
@@ -45,6 +45,22 @@ for line in sys.stdin:
     elif words[0] == 'read':
         on = state.exists() and state.read_text() == 'on'
         print(f'{tag} ok value=Bool({"true" if on else "false"})', flush=True)
+    elif words[0] == 'subscribe' and words[1] == '9':
+        print(f'{tag} err unreachable node 0x0000000000000009 cannot be reached', flush=True)
+    elif words[0] == 'subscribe':
+        node = int(words[1], 0)
+        print(f'event Report {{ subscription: SubscriptionId(3), node: NodeId({node}), attributes: '
+              '[AttributeReport { path: ConcreteAttributePath { endpoint: EndpointId(1), cluster: '
+              'ClusterId(6), attribute: AttributeId(0) }, outcome: Value { value: Bool(false), '
+              'data_version: 7 } }], events: [] }', flush=True)
+        print(f'event SubscriptionEstablished {{ subscription: SubscriptionId(3), node: NodeId({node}), '
+              f'max_interval: {words[5]}s }}', flush=True)
+        print(f'{tag} ok subscription=3', flush=True)
+    elif words[0] == 'unsubscribe':
+        print(f'event NodeAnnounced {{ node: NodeId(5) }}', flush=True)
+        print(f'event SubscriptionLost {{ subscription: SubscriptionId({words[1]}), node: NodeId(5), '
+              'cause: LivenessTimeout }', flush=True)
+        print(f'{tag} ok', flush=True)
     elif words[0] == 'quit':
         print(f'{tag} ok', flush=True)
         break
@@ -107,6 +123,28 @@ def test_the_pairing_code_reaches_neither_log_nor_message(probe: ControllerProbe
     log = (tmp_path / "fake-controller-probe.log").read_text(encoding="utf-8")
     assert QR_TEXT not in log
     assert f"commissioning with {MASK}" in log
+
+
+def test_a_subscription_is_followed_by_its_events(probe: ControllerProbe) -> None:
+    since = probe.mark()
+    subscription = probe.subscribe_on_off(5, 1, 30)
+    assert subscription == 3
+    probe.wait_report(subscription, False, 30.0, since)
+    assert probe.wait_established(subscription, 30.0, since) == 30
+    with pytest.raises(HarnessTimeout):
+        probe.wait_report(subscription, True, 0.2, since)
+    assert probe.losses(subscription) == []
+
+    # The stand-in prints an announcement and a loss when it is asked to unsubscribe.
+    probe.unsubscribe(subscription)
+    probe.wait_event(ANNOUNCED.format(node=5), 30.0, since)
+    assert probe.wait_lost(subscription, 30.0, since) == "LivenessTimeout"
+    assert len(probe.losses(subscription)) == 1
+    assert probe.losses(4) == []
+
+    with pytest.raises(ProbeRefusal) as refused:
+        probe.subscribe_on_off(9, 1, 30)
+    assert refused.value.kind == "unreachable"
 
 
 def test_a_value_that_is_no_boolean_is_an_error(probe: ControllerProbe) -> None:
