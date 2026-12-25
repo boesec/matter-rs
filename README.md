@@ -2,11 +2,11 @@
 
 A Matter bridge and controller written in Rust.
 
-> **Status: pre-release.** The bridge (release 1) is usable for testing and in pre-release; live acceptance with the smart-home ecosystems is still ongoing. Interfaces, including the config schema and the MQTT contract, may still change before the first release; the controller is planned, not built yet.
+> **Status: pre-release.** The bridge (release 1) is usable for testing and in pre-release; live acceptance with the smart-home ecosystems is still ongoing. Interfaces, including the config schema and the MQTT contract, may still change before the first release; the controller (release 2) is experimental: it commissions Matter devices and keeps their state, see [`doc/controller.md`](doc/controller.md).
 
 ## What it is
 
-matter-rs is a Matter product in Rust from which a **bridge** and, later, a **controller** are
+matter-rs is a Matter product in Rust from which a **bridge** and a **controller** are
 built. It aims to be universal:
 
 - **Adapters.** Data enters and leaves through adapters. MQTT comes first and is the universal
@@ -226,6 +226,15 @@ that is off by default.
 Which ecosystems were tried with the bridge, and what each one showed, is in
 [`doc/controllers.md`](doc/controllers.md).
 
+**The controller (experimental).** A build with the Cargo feature `role-controller` and
+`mode = "controller"` in the configuration is the bridge and, on the same node, a Matter
+controller with a fabric of its own. `matter-rs nodes discover|commission|list|show|label|remove`
+operates it through a local socket in the state directory, the management API offers the same
+under `/api/v1/controller`. The pairing code of a device is asked for or read from standard
+input, never given as an argument. The state directory then also holds the keys of the
+controller's fabric: [`doc/controller.md`](doc/controller.md) says what to back up, how device
+attestation is configured and what the controller does not do yet.
+
 **Stopping.** SIGTERM and SIGINT (Unix), Ctrl-C, Ctrl-Break and closing the console (Windows)
 stop the node cleanly: the adapters stop, then the bridge, then the engine, which writes its
 remaining state before the process exits with code 0. A second signal during the shutdown, or a
@@ -275,7 +284,8 @@ check of the fuzz crates, the `no_std` check above, a build of the binary with i
 role, and a dependency check with [cargo-deny](https://github.com/EmbarkStudios/cargo-deny)
 (licences, advisories, duplicate crates, sources).
 The parsers we write have fuzz targets that run in a separate workflow, briefly on every push and
-for longer every night; see [crates/config/fuzz](crates/config/fuzz/README.md).
+for longer every night; see [crates/config/fuzz](crates/config/fuzz/README.md). The lines of the
+controller's control socket are fuzzed from `crates/matter-rs/fuzz` (target `control_lines`).
 
 ```sh
 cargo install --locked cargo-deny   # once
@@ -291,8 +301,9 @@ cargo install --locked cargo-deny   # once
 The binary is measured against budgets so that it keeps fitting small Linux boards. Two build
 profiles of the binary are measured: `minimal-bridge` (`--no-default-features --features
 role-bridge`: no MQTT adapter, no journald, no JSON logging, no schema export; under 4 MB on
-armv7 and aarch64) and `full-bridge` (the default features); a `controller` profile follows with
-the controller role. `cargo xtask footprint` builds them with the Cargo profile `release-small`
+armv7 and aarch64) and `full-bridge` (the default features), both with budgets, and `controller` (the
+default features and `role-controller`, run in controller mode), which is measured without a
+budget yet. `cargo xtask footprint` builds them with the Cargo profile `release-small`
 (optimised for size, stripped, fat LTO, one codegen unit), measures the binary
 size, the idle memory of `matter-rs run`, and the memory and heap peak of the engine example
 with 20 bridged devices, and compares the numbers with the budgets in

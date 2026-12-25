@@ -345,7 +345,7 @@ build without the feature has no such routes (`404`).
 | `GET /controller/nodes` | The nodes: `node` (the id), `label`, `state`, `freshness` (`current` or `last-known`), and how many `endpoints` and `attributes` the controller knows. Nothing a device reported |
 | `GET /controller/nodes/{node}` | One node with its endpoints, device types, clusters and the last value of every attribute. Always needs the token |
 | `PUT /controller/nodes/{node}/label` | Body: `{"label": <text or null>}`. Sets or clears the controller's own name for the node. Always needs the token |
-| `DELETE /controller/nodes/{node}` | Removes the node; the query `wait_s` (default 30) says how long the answer may wait. `200` when it is gone, `202` while the device is still being told. Always needs the token |
+| `DELETE /controller/nodes/{node}` | Removes the node; the query `wait_s` (default 30, 0 to 300) says how many seconds the answer may wait; `0` only starts the removal. `200` when it is gone, `202` while the device is still being told. Always needs the token |
 | `POST /controller/discover` | Body (optional): `{"window_s": 5, "discriminator": ..., "vendor_id": ..., "product_id": ...}`. The commissionable devices that announced themselves within the window. Always needs the token |
 | `POST /controller/commissioning` | Body: `{"code": <pairing code>, "label": <text, optional>}`. Starts a commissioning: `202` with the commissioning and a `Location` header. Always needs the token |
 | `GET /controller/commissioning/{id}` | The commissioning: `state` (`running`, `succeeded`, `failed`, `cancelled`), the `steps` so far, the attestation `findings`, and at the end the `error` or the device's ids. Always needs the token |

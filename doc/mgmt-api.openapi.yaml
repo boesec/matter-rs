@@ -606,7 +606,7 @@ paths:
         - $ref: "#/components/parameters/Node"
         - name: wait_s
           in: query
-          description: How long the answer may wait for the end, in seconds (default 30, at most 300).
+          description: How long the answer may wait for the end, in seconds (default 30, at most 300; 0 only starts the removal).
           schema:
             type: integer
             minimum: 0
