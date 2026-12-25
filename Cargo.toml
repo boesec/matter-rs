@@ -66,14 +66,18 @@ rumqttd = { version = "0.20.0", default-features = false }
 # rs-matter.
 critical-section = { version = "1.2", default-features = false }
 
-# The Matter engine. Pinned to one git revision of rs-matter: `a678509` of 2026-12-22 (0.5.1
-# plus the unreleased changes up to that commit; rs-matter is a set of `rs-matter-*` micro
-# crates, which the `rs-matter` crate re-exports under the old paths). `rs-matter-macros` comes
+# The Matter engine. Pinned to one git revision of a fork of rs-matter: upstream's `a678509` of
+# 2026-12-22 (0.5.1 plus the unreleased changes up to that commit) and one commit on top, which
+# adds the features `max-sessions-128` and `max-sessions-256`. Upstream ends at 64 sessions, too
+# few for a controller with many devices (https://github.com/project-chip/rs-matter/issues/721);
+# the pin goes back to https://github.com/project-chip/rs-matter with the first upgrade to a
+# revision that has the features. rs-matter is a set of `rs-matter-*` micro crates, which the
+# `rs-matter` crate re-exports under the old paths. `rs-matter-macros` comes
 # from the same revision so that the two never drift apart; the micro crates follow the
 # `rs-matter` entry of the lockfile. The upgrade procedure is in the rustdoc of the
 # `matter-rs-engine-rsmatter` crate. Only that crate may depend on rs-matter and its crates.
-rs-matter = { git = "https://github.com/project-chip/rs-matter", rev = "a6785099f09055d57bb6185b69c4f67f34b3daf3", default-features = false, features = ["os", "rustcrypto", "log"] }
-rs-matter-macros = { git = "https://github.com/project-chip/rs-matter", rev = "a6785099f09055d57bb6185b69c4f67f34b3daf3" }
+rs-matter = { git = "https://github.com/boesec/rs-matter", rev = "f2b61449a59bf2407c32eb2cc1b8fc4fb404258a", default-features = false, features = ["os", "rustcrypto", "log"] }
+rs-matter-macros = { git = "https://github.com/boesec/rs-matter", rev = "f2b61449a59bf2407c32eb2cc1b8fc4fb404258a" }
 # What the rs-matter engine implementation needs around rs-matter: the embassy time driver and
 # timer queue that rs-matter's timers run on under std, the async-io reactor for its UDP
 # sockets, socket2 for the explicit dual-stack bind, if-addrs for interface selection (with
