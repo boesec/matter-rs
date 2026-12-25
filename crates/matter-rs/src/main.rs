@@ -37,6 +37,10 @@ use std::process::ExitCode;
 
 #[cfg(feature = "role-bridge")]
 mod commissioning;
+#[cfg(feature = "role-controller")]
+mod control;
+#[cfg(feature = "role-controller")]
+mod controller;
 #[cfg(feature = "z2m-import")]
 mod import;
 mod logging;
@@ -59,7 +63,12 @@ use matter_rs_engine_rsmatter::pairing_info_for;
 const EXIT_FAILURE: u8 = 1;
 
 /// Exit code of wrong usage, also of a command this build or this platform does not have.
-#[cfg(not(all(feature = "schema", feature = "z2m-import", unix)))]
+#[cfg(not(all(
+    feature = "schema",
+    feature = "z2m-import",
+    feature = "role-controller",
+    unix
+)))]
 const EXIT_USAGE: u8 = 2;
 
 /// The long help of `run`: what stops it, where its log goes and its exit codes.
@@ -143,6 +152,98 @@ enum Command {
         state_dir: Option<PathBuf>,
         #[command(subcommand)]
         command: CommissioningCommand,
+    },
+    /// Operate the controller of the running service (Cargo feature `role-controller`,
+    /// Unix): find, commission, list, show, label and remove Matter devices; see --help.
+    #[command(long_about = NODES_ABOUT)]
+    Nodes {
+        /// The state directory of the running service. Without it, the state directory of
+        /// the configuration file is used.
+        #[arg(long, global = true, value_name = "PATH")]
+        state_dir: Option<PathBuf>,
+        /// Print the answer as JSON instead of text.
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        command: NodesCommand,
+    },
+}
+
+/// The long help of `nodes`.
+const NODES_ABOUT: &str = "Operate the controller of the running service.
+
+With `mode = \"controller\"` in the configuration the node also holds a fabric of its own and commissions Matter devices into it. These commands talk to the running service: `discover` looks for commissionable devices on the network, `commission` adds one with its pairing code, `list` and `show` print what the controller knows about its nodes, `label` names one, `remove` takes one out again, `status` prints the controller's state and capacity.
+
+The pairing code is never an argument, where every user of the machine could read it in the process list. `commission` asks for it on the terminal without showing it; when standard input is no terminal it reads the code from there, and `--code-file` reads it from a file (`-` is standard input). It takes the 11 or 21 digits of the manual code or the text of the QR code (MT:...). The steps are printed as they happen; Ctrl-C cancels the commissioning and leaves the device commissionable. The controller commissions one device at a time.
+
+A device whose attestation is not accepted is not commissioned; the answer names the findings. `controller.attestation` in the configuration says which roots are trusted and which findings a development device may have.
+
+`remove` asks the device to drop the controller's fabric and deletes the node in any case. When the device cannot be told, it says so: the device then still holds the fabric until it is reset.
+
+How it works: `matter-rs run` in controller mode listens on the Unix socket control.sock in its state directory, which only the user of the service and root can open. Run the command as one of them. The state directory is taken from the configuration file; name it with --state-dir when the command's environment differs from the service's. The management API offers the same operations under /api/v1/controller.
+
+With --json the answer is printed as one JSON object on standard output; a failure is `{\"error\": {\"code\": ..., \"message\": ...}}` and the message also goes to standard error.
+
+Not available on Windows, which has no such socket, and in a build without the Cargo feature `role-controller`.
+
+Exit codes: 0 when the service did it; 1 when no controller runs on the state directory or the request failed; 2 on wrong usage, on Windows and in a build without the feature; 130 after Ctrl-C at the prompt for the pairing code.";
+
+#[derive(Debug, Subcommand)]
+enum NodesCommand {
+    /// Print the controller's state: whether it runs, its fabric, how many nodes it holds,
+    /// the trust roots and what went wrong.
+    Status,
+    /// Look for commissionable devices on the network.
+    Discover {
+        /// How many seconds to listen, up to 60.
+        #[arg(long, value_name = "SECONDS", default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..=60))]
+        window: u64,
+        /// Only devices with this discriminator (0 to 4095).
+        #[arg(long, value_name = "NUMBER", value_parser = clap::value_parser!(u16).range(0..=4095))]
+        discriminator: Option<u16>,
+        /// Only devices of this vendor.
+        #[arg(long, value_name = "ID")]
+        vendor_id: Option<u16>,
+        /// Only devices with this product id.
+        #[arg(long, value_name = "ID")]
+        product_id: Option<u16>,
+    },
+    /// Commission a device with its pairing code, which is asked for or read from standard
+    /// input or a file, never given as an argument.
+    Commission {
+        /// Read the pairing code from this file; `-` is standard input.
+        #[arg(long, value_name = "PATH")]
+        code_file: Option<PathBuf>,
+        /// The label the node gets, up to 64 characters.
+        #[arg(long, value_name = "TEXT")]
+        label: Option<String>,
+    },
+    /// List the nodes of the controller.
+    List,
+    /// Print one node: its structure and the last value of every attribute.
+    Show {
+        /// The node id, as `list` prints it.
+        #[arg(value_name = "NODE")]
+        node: u64,
+    },
+    /// Set the label of a node, or clear it when no text is given.
+    Label {
+        /// The node id.
+        #[arg(value_name = "NODE")]
+        node: u64,
+        /// The new label, up to 64 characters.
+        #[arg(value_name = "TEXT")]
+        label: Option<String>,
+    },
+    /// Remove a node: the device is asked to drop the controller's fabric, and the node is
+    /// deleted whether it answers or not.
+    Remove {
+        /// The node id.
+        #[arg(value_name = "NODE")]
+        node: u64,
+        /// How many seconds to wait for the device, up to 300.
+        #[arg(long, value_name = "SECONDS", default_value_t = 30, value_parser = clap::value_parser!(u64).range(0..=300))]
+        wait: u64,
     },
 }
 
@@ -278,7 +379,89 @@ fn main() -> ExitCode {
             };
             commissioning_window(cli.config, state_dir, action)
         }
+        Command::Nodes {
+            state_dir,
+            json,
+            command,
+        } => nodes(cli.config, state_dir, json, command),
     }
+}
+
+/// Asks the controller of the running service.
+#[cfg(all(feature = "role-controller", unix))]
+fn nodes(
+    config: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
+    json: bool,
+    command: NodesCommand,
+) -> ExitCode {
+    use std::time::Duration;
+
+    use control::client::Action;
+    use control::protocol::{Request, check_label};
+
+    let checked = |label: Option<String>| {
+        if let Some(label) = &label
+            && let Err(failure) = check_label(label)
+        {
+            Cli::command()
+                .error(ErrorKind::ValueValidation, failure.message)
+                .exit();
+        }
+        label
+    };
+    let action = match command {
+        NodesCommand::Status => Action::Ask(Request::State),
+        NodesCommand::Discover {
+            window,
+            discriminator,
+            vendor_id,
+            product_id,
+        } => Action::Ask(Request::Discover {
+            window: Duration::from_secs(window),
+            discriminator,
+            vendor_id,
+            product_id,
+        }),
+        NodesCommand::Commission { code_file, label } => Action::Commission {
+            code_file,
+            label: checked(label),
+        },
+        NodesCommand::List => Action::Ask(Request::Nodes),
+        NodesCommand::Show { node } => Action::Ask(Request::Node(node)),
+        NodesCommand::Label { node, label } => Action::Ask(Request::Label {
+            node,
+            label: checked(label),
+        }),
+        NodesCommand::Remove { node, wait } => Action::Ask(Request::Remove {
+            node,
+            wait: Duration::from_secs(wait),
+        }),
+    };
+    control::client::run(config, state_dir, action, json)
+}
+
+/// A build without the controller, and Windows, keep the subcommand, so that it answers with
+/// the reason instead of as an unknown command.
+#[cfg(not(all(feature = "role-controller", unix)))]
+fn nodes(
+    _config: Option<PathBuf>,
+    _state_dir: Option<PathBuf>,
+    _json: bool,
+    _command: NodesCommand,
+) -> ExitCode {
+    #[cfg(not(feature = "role-controller"))]
+    eprintln!(
+        "error: this build has no controller (feature `role-controller`); `matter-rs nodes` \
+         needs a build that has it"
+    );
+    #[cfg(feature = "role-controller")]
+    eprintln!(
+        "error: `matter-rs nodes` is not supported on Windows: it talks to the running \
+         service over a Unix socket. The management API offers the same operations under \
+         /api/v1/controller"
+    );
+    ExitCode::from(EXIT_USAGE)
 }
 
 /// Asks the running service to open or close its commissioning window.
@@ -353,6 +536,9 @@ fn enabled_features() -> Vec<&'static str> {
     let mut features = Vec::new();
     if cfg!(feature = "role-bridge") {
         features.push("role-bridge");
+    }
+    if cfg!(feature = "role-controller") {
+        features.push("role-controller");
     }
     if cfg!(feature = "adapter-mqtt") {
         features.push("adapter-mqtt");

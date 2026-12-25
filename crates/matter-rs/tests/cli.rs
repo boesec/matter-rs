@@ -361,6 +361,9 @@ fn features_matches_cfg() {
     if cfg!(feature = "role-bridge") {
         expected.push("role-bridge");
     }
+    if cfg!(feature = "role-controller") {
+        expected.push("role-controller");
+    }
     if cfg!(feature = "adapter-mqtt") {
         expected.push("adapter-mqtt");
     }
