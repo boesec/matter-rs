@@ -153,12 +153,73 @@ curl -s -H "$auth" -H "If-Match: $etag" -X PUT --data-binary @edited.toml $api/c
   left alone. Warnings of a valid configuration are returned in `diagnostics`.
 - **Written atomically.** The new text goes to a temporary file in the same directory, is synced
   and renamed over the configuration file; the previous version is kept beside it as
-  `<name>.bak` with the same permissions. The service therefore needs write access to the
-  directory of the configuration file; without it the answer is `500 config_not_written` and the
-  file is unchanged.
+  `<name>.bak`. The service therefore needs write access to the directory of the configuration
+  file, not only to the file; without it the answer is `500 config_not_written` and the file is
+  unchanged.
+- **Owner and permissions of what is written.** The new file and the `.bak` are both new files:
+  they belong to the user and group the service runs as, whoever owned the file before. On Unix
+  they get the permission bits of the replaced file, less what the umask of the service takes
+  away; see [saving under systemd](#saving-under-systemd) for what that means there.
 - **Not applied by the write.** The answer says `"restart_required": true`: writing the file
   changes nothing in the running node. A reload (below) applies what a running service can
   apply; a restart applies everything.
+
+### Saving under systemd
+
+The [shipped unit](../packaging/systemd/matter-rs.service) runs the service as the user
+`matter-rs` with `ProtectSystem=strict`, and only the state directory is writable. The
+configuration directory `/etc/matter-rs` is read-only for the service: reading, validating and
+reloading work, and saving is answered with `500 config_not_written`
+(`500 devices_file_not_written` for the devices file), with every file left as it was. That is
+the default, and nothing has to be done to keep it.
+
+To let the web UI and the API save, two things are needed, as root:
+
+1. The directory has to be writable by the service's group. The package and the steps in the
+   unit create it as `root:matter-rs` with mode `0750`:
+
+   ```sh
+   chmod 0770 /etc/matter-rs
+   ```
+
+2. The unit has to open the directory, with the drop-in
+   [`config-write.conf.example`](../packaging/systemd/config-write.conf.example). The package
+   does not install it; its whole effect is these two lines:
+
+   ```ini
+   # /etc/systemd/system/matter-rs.service.d/config-write.conf
+   [Service]
+   ReadWritePaths=/etc/matter-rs
+   ```
+
+   ```sh
+   systemctl daemon-reload && systemctl restart matter-rs
+   ```
+
+A `devices_file` in another directory needs the same two steps for that directory.
+
+**Upgrading the Debian package sets `/etc/matter-rs` back to `root:matter-rs` `0750`**, while the
+drop-in stays. Saving then fails as above until the `chmod` is run again; no restart is needed
+for it.
+
+What a save leaves behind under this unit, which sets `UMask=0077`:
+
+| File | Owner and group | Mode |
+|---|---|---|
+| The saved file | `matter-rs:matter-rs` | `0600` |
+| Its backup `<name>.bak` | `matter-rs:matter-rs` | `0600` |
+| A devices file that the first save creates | `matter-rs:matter-rs` | `0600` |
+
+The umask also takes the group's read access from a file that had it: the configuration that was
+`root:matter-rs` `0640` is `matter-rs:matter-rs` `0600` after the first save. The service reads
+it as its owner; other members of the group `matter-rs` cannot read it any more.
+
+**Security.** With saving on, the service can rewrite its own configuration, including the file
+that holds the broker password, and whoever can make it do so (with the management token, or
+through a flaw in the service) can change that password, the adapters and the token. Write access
+to the directory also lets the service replace or delete every file in it, also one it cannot
+read or one that belongs to root, such as a password or token file kept there. Switch it on only
+if saving from the UI is wanted.
 
 ## The devices file and the schemas
 
