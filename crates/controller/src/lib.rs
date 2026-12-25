@@ -31,6 +31,9 @@
 //!   The [`Registry`] writes both to the storage, serves them after a restart before any
 //!   device has answered, says of every value whether it is current or last known, follows
 //!   changes of structure, and removes a node also when its device is gone.
+//! - **Other administrators** ([`admin`]): what removing another administrator from a device
+//!   needs before the device is told: a confirmation that names the entry by more than its
+//!   index, a list read just now, and that the entry is not the controller's own.
 //!
 //! # Example
 //!
@@ -69,6 +72,7 @@
 
 extern crate alloc;
 
+pub mod admin;
 pub mod attestation;
 pub mod backoff;
 mod error;
@@ -76,6 +80,7 @@ mod node_id;
 pub mod registry;
 pub mod subscription;
 
+pub use admin::AdminConfirmation;
 pub use error::Error;
 pub use node_id::{NODE_ID_KEY, NodeIdAllocator};
 pub use registry::{

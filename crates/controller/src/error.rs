@@ -2,7 +2,7 @@
 
 use alloc::string::String;
 
-use matter_rs_engine::{AttestationFindingKind, NodeId};
+use matter_rs_engine::{AttestationFindingKind, FabricIndex, NodeId};
 
 use crate::subscription::SubscriptionHandle;
 
@@ -51,13 +51,34 @@ pub enum Error {
     /// The registry does not have the node, or is removing it.
     #[error("node {0} is not in the registry")]
     UnknownNode(NodeId),
+    /// An administrator was to be removed from a device without the confirmation: the vendor
+    /// id and the fabric id of the entry, repeated next to its index.
+    #[error(
+        "removing administrator {fabric} of node {node} needs its vendor id and fabric id as confirmation"
+    )]
+    ConfirmationMissing {
+        /// The device.
+        node: NodeId,
+        /// The index of the entry that was to be removed.
+        fabric: FabricIndex,
+    },
+    /// The entry of the device with that index is not the administrator that was confirmed:
+    /// it has another vendor id or fabric id, or the device does not say them. The list has
+    /// changed since the requester read it.
+    #[error("administrator {fabric} of node {node} is not the confirmed one: read the list again")]
+    AdminChanged {
+        /// The device.
+        node: NodeId,
+        /// The index of the entry that was to be removed.
+        fabric: FabricIndex,
+    },
 }
 
 #[cfg(test)]
 mod tests {
     use alloc::string::{String, ToString};
 
-    use matter_rs_engine::{AttestationFindingKind, NodeId, StorageError};
+    use matter_rs_engine::{AttestationFindingKind, FabricIndex, NodeId, StorageError};
 
     use super::Error;
 
@@ -88,6 +109,22 @@ mod tests {
         assert_eq!(
             Error::UnknownNode(NodeId::new(2)).to_string(),
             "node 0x0000000000000002 is not in the registry"
+        );
+        assert_eq!(
+            Error::ConfirmationMissing {
+                node: NodeId::new(2),
+                fabric: FabricIndex::new(3)
+            }
+            .to_string(),
+            "removing administrator 3 of node 0x0000000000000002 needs its vendor id and fabric id as confirmation"
+        );
+        assert_eq!(
+            Error::AdminChanged {
+                node: NodeId::new(2),
+                fabric: FabricIndex::new(3)
+            }
+            .to_string(),
+            "administrator 3 of node 0x0000000000000002 is not the confirmed one: read the list again"
         );
         assert_eq!(
             Error::UnknownFinding {
