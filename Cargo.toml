@@ -2,14 +2,15 @@
 resolver = "3"
 members = ["crates/*"]
 # The fuzz crates of the config parser, the MQTT adapter, the web UI's forms, the readers of
-# attestation roots and the device attestation check are built by `cargo fuzz` on their own
-# (nightly, Linux) and are not part of the normal build.
+# attestation roots, the device attestation check and the records of the node registry are
+# built by `cargo fuzz` on their own (nightly, Linux) and are not part of the normal build.
 exclude = [
     "crates/config/fuzz",
     "crates/adapter-mqtt/fuzz",
     "crates/ui-core/fuzz",
     "crates/paa/fuzz",
     "crates/engine-rsmatter/fuzz",
+    "crates/controller/fuzz",
 ]
 
 [workspace.package]
