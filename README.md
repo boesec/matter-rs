@@ -135,7 +135,9 @@ upgrade keeps the configuration and the mode and owner of `/etc/matter-rs`. Remo
 package keeps `/etc/matter-rs` and the state in `/var/lib/matter-rs` (fabrics and keys). Removing
 also leaves the unit enabled or disabled as it was, so a reinstall finds it that way. Purge disables
 the unit and removes the service user and group, and a later install enables it again and gives what
-belonged to a user or group that no longer exists to `matter-rs`.
+belonged to a user or group that no longer exists to `matter-rs`. If the old group number has been
+given to another group in the meantime, the package changes nothing there;
+`sudo chgrp -R matter-rs /etc/matter-rs` gives the configuration back to the service.
 
 **Tarball (any Linux).** It holds the binary, the systemd unit, the example drop-in
 `config-write.conf.example`, the licence and this README.
