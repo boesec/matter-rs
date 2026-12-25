@@ -51,6 +51,10 @@ struct Subscription {
     node: NodeId,
     /// The id the device gave the subscription; `None` while it is being established.
     peer_id: Option<u32>,
+    /// The session the subscription reports over: the one it was established on, then the
+    /// one its latest report came over. A device that restarted resumes its subscriptions
+    /// over a session it opens itself.
+    session: Option<u32>,
     /// Raised to end the task that watches the subscription.
     end: Rc<Signal>,
     /// When the subscription counts as lost unless a report arrives before.
@@ -340,6 +344,7 @@ impl Controller {
             Subscription {
                 node,
                 peer_id: None,
+                session: None,
                 end: Rc::clone(&end),
                 deadline: Instant::MAX,
                 max_interval: Duration::ZERO,
@@ -356,12 +361,14 @@ impl Controller {
         }
     }
 
-    /// Records that the device established the subscription and queues the primed report and
-    /// the established event. `false` when the subscription was taken out meanwhile.
+    /// Records that the device established the subscription over the session `session` and
+    /// queues the primed report and the established event. `false` when the subscription was
+    /// taken out meanwhile.
     pub(crate) fn establish_subscription(
         &self,
         id: SubscriptionId,
         peer_id: u32,
+        session: u32,
         max_interval: Duration,
         primed: Gathered,
     ) -> bool {
@@ -373,6 +380,7 @@ impl Controller {
             return false;
         };
         subscription.peer_id = Some(peer_id);
+        subscription.session = Some(session);
         subscription.max_interval = max_interval;
         subscription.deadline = deadline_after(max_interval);
         let node = subscription.node;
@@ -446,17 +454,20 @@ impl Controller {
             .unwrap_or_default()
     }
 
-    /// Reports the established subscriptions on `node` lost with its session. A subscription
-    /// that is being established is left to its own attempt.
-    pub(crate) fn lose_subscriptions_of(&self, node: NodeId) {
+    /// Reports the established subscriptions on `node` that report over the session `session`
+    /// lost with it. A subscription that reports over another session stays, and one that is
+    /// being established is left to its own attempt.
+    pub(crate) fn lose_subscriptions_over(&self, node: NodeId, session: u32) {
         for id in self.subscriptions_of(node) {
-            let established = self
+            let over = self
                 .active
                 .borrow()
                 .as_ref()
                 .and_then(|active| active.subscriptions.get(&id.raw()))
-                .is_some_and(|subscription| subscription.peer_id.is_some());
-            if established {
+                .is_some_and(|subscription| {
+                    subscription.peer_id.is_some() && subscription.session == Some(session)
+                });
+            if over {
                 self.end_subscription(id, Some(SubscriptionLossCause::SessionLost));
             }
         }
@@ -500,12 +511,20 @@ impl Controller {
 
     /// Takes in one chunk of a report of the subscription `id`; the report is queued for the
     /// product when its last chunk is in.
-    fn take_report(&self, id: SubscriptionId, report: &ReportDataResp<'_>) -> Result<(), ()> {
+    /// `session` is the session the chunk came over.
+    fn take_report(
+        &self,
+        id: SubscriptionId,
+        session: u32,
+        report: &ReportDataResp<'_>,
+    ) -> Result<(), ()> {
         let mut active = self.active.borrow_mut();
         let active = active.as_mut().ok_or(())?;
         let subscription = active.subscriptions.get_mut(&id.raw()).ok_or(())?;
-        // Any report shows that the device and the subscription are alive.
+        // Any report shows that the device and the subscription are alive, and over which
+        // session the subscription goes on.
         subscription.deadline = deadline_after(subscription.max_interval);
+        subscription.session = Some(session);
         if let Err(error) = subscription.arriving.add(report) {
             log::warn!(
                 "report of subscription {id} on node {} not decoded: {:?}",
@@ -552,6 +571,7 @@ impl ReportDataHandler for Controller {
             return unknown;
         };
         let node = NodeId::new(origin.peer_node_id);
+        let session = ctx.exchange().id().session_id();
         // The first report after the priming may overtake the registration of a subscription
         // whose establishment this thread has not finished handling yet.
         let waited = Instant::now();
@@ -570,7 +590,7 @@ impl ReportDataHandler for Controller {
             ))
             .await;
         };
-        self.take_report(id, report)
+        self.take_report(id, session, report)
             .or(Err(ImStatusErrorCode::InvalidSubscription))
     }
 }
@@ -782,5 +802,289 @@ pub(crate) async fn supervise<C>(ctx: &Context<'_, '_, C>) {
         if let Some(reply) = controller.stopping.borrow_mut().take() {
             reply.complete(Ok(()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Waker};
+    use std::time::Duration;
+
+    use matter_rs_engine::{
+        ControllerEvent, ControllerIdentity, MemoryStorage, NodeId, Storage, SubscriptionId,
+        SubscriptionLossCause, VendorId,
+    };
+    use rs_matter::Matter;
+    use rs_matter::crypto::test_only_crypto;
+    use rs_matter::dm::devices::test::{TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
+    use rs_matter::im::ReportDataResp;
+    use rs_matter::transport::network::Address;
+    use rs_matter::transport::session::{ReservedSession, SessionMode};
+
+    use super::super::interact::{Gathered, Link};
+    use super::super::{ControllerOptions, ControllerShared};
+    use super::Controller;
+    use crate::store::{FacadeKvStore, KeyIndex};
+
+    const DEVICE: NodeId = NodeId::new(0x4001);
+    const MAX_INTERVAL: Duration = Duration::from_secs(60);
+
+    /// A controller started on a node that runs nothing: the session table is filled by hand,
+    /// as the handshakes with a device would fill it.
+    struct Bench {
+        matter: Matter<'static>,
+        controller: Controller,
+        shared: Arc<ControllerShared>,
+    }
+
+    impl Bench {
+        fn new() -> Self {
+            let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+            let matter = Matter::new(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, 5540);
+            let index = Arc::new(KeyIndex::load(Arc::clone(&storage)).unwrap());
+            let kv = matter.kv(FacadeKvStore::new(Arc::clone(&storage), index));
+            matter.startup(&kv).unwrap();
+            let controller = Controller::new(&matter, storage, None);
+            let shared = Arc::new(ControllerShared::new());
+            let identity = ControllerIdentity {
+                fabric_id: 0x2A,
+                node_id: NodeId::new(0x1_B669),
+                vendor_id: VendorId::new(0xFFF1),
+                fabric_label: String::from("home"),
+            };
+            controller
+                .start(
+                    &matter,
+                    &test_only_crypto(),
+                    &kv,
+                    &identity,
+                    Arc::clone(&shared),
+                    ControllerOptions {
+                        max_subscriptions: 4,
+                    },
+                )
+                .unwrap();
+            Self {
+                matter,
+                controller,
+                shared,
+            }
+        }
+
+        /// Adds an established CASE session with `node` on the controller's fabric, as the
+        /// controller's or the device's handshake leaves it, and returns its id.
+        fn open_session(&self, node: NodeId) -> u32 {
+            let crypto = test_only_crypto();
+            let fabric = self.controller.fabric_index().unwrap();
+            let mut reserved = ReservedSession::reserve_now(self.matter.transport(), &crypto)
+                .expect("the session table has room");
+            let id = reserved.id();
+            let local = u16::try_from(id % 0xFFFF).unwrap() + 1;
+            reserved
+                .update(
+                    0x1_B669,
+                    node.raw(),
+                    local,
+                    local,
+                    Address::default(),
+                    SessionMode::Case {
+                        fab_idx: fabric,
+                        cat_ids: Default::default(),
+                    },
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+            reserved.complete();
+            id
+        }
+
+        fn sessions(&self) -> Vec<u32> {
+            self.matter
+                .with_state(|state| state.sessions.iter().map(|session| session.id()).collect())
+        }
+
+        /// Establishes a subscription on `node` over `session`, as an answered subscribe
+        /// request does.
+        fn subscribe_over(&self, node: NodeId, peer_id: u32, session: u32) -> SubscriptionId {
+            let (id, _end) = self.controller.reserve_subscription(node).unwrap();
+            assert!(self.controller.establish_subscription(
+                id,
+                peer_id,
+                session,
+                MAX_INTERVAL,
+                Gathered::default()
+            ));
+            id
+        }
+
+        /// A report without data of the subscription `id`, arriving over `session`.
+        fn report_over(&self, id: SubscriptionId, session: u32) {
+            let empty = ReportDataResp {
+                subscription_id: None,
+                attr_reports: None,
+                event_reports: None,
+                more_chunks: None,
+                suppress_response: Some(true),
+                interaction_model_revision: None,
+            };
+            self.controller.take_report(id, session, &empty).unwrap();
+        }
+
+        /// The events queued for the product so far.
+        fn events(&self) -> Vec<ControllerEvent> {
+            let mut context = Context::from_waker(Waker::noop());
+            let mut events = Vec::new();
+            while let Poll::Ready(Ok(event)) = self.shared.poll_event(&mut context) {
+                events.push(event);
+            }
+            events
+        }
+
+        fn losses(&self) -> Vec<(SubscriptionId, SubscriptionLossCause)> {
+            self.events()
+                .into_iter()
+                .filter_map(|event| match event {
+                    ControllerEvent::SubscriptionLost {
+                        subscription,
+                        cause,
+                        ..
+                    } => Some((subscription, cause)),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    /// A device that restarted resumes its subscription over a session it opens itself; the
+    /// request still waiting on the session from before the restart then times out. Only that
+    /// session goes: the newer one and the subscription on it stay, without a loss.
+    #[test]
+    fn a_timeout_on_an_older_session_keeps_the_newer_session_and_its_subscription() {
+        let bench = Bench::new();
+        let crypto = test_only_crypto();
+        let link = Link {
+            matter: &bench.matter,
+            crypto: &crypto,
+            controller: &bench.controller,
+        };
+        let older = bench.open_session(DEVICE);
+        let subscription = bench.subscribe_over(DEVICE, 7, older);
+        // The restart: the device opens a session of its own and resumes the subscription
+        // over it with a report.
+        let newer = bench.open_session(DEVICE);
+        bench.report_over(subscription, newer);
+        let _ = bench.events();
+
+        link.drop_session(DEVICE, older);
+
+        let sessions = bench.sessions();
+        assert!(!sessions.contains(&older), "the stale session was dropped");
+        assert!(sessions.contains(&newer), "the newer session stays");
+        assert_eq!(
+            bench.losses(),
+            vec![],
+            "the resumed subscription was not lost"
+        );
+        assert!(
+            bench
+                .controller
+                .subscription_deadline(subscription)
+                .is_some(),
+            "the resumed subscription is still held"
+        );
+        // It goes on: the next report over the newer session is taken.
+        bench.report_over(subscription, newer);
+        assert!(
+            bench
+                .controller
+                .subscription_deadline(subscription)
+                .is_some()
+        );
+    }
+
+    /// Of two subscriptions on one device, the one that reports over the session that timed
+    /// out is lost, once; the one on the other session stays.
+    #[test]
+    fn a_timeout_loses_only_the_subscriptions_over_that_session() {
+        let bench = Bench::new();
+        let crypto = test_only_crypto();
+        let link = Link {
+            matter: &bench.matter,
+            crypto: &crypto,
+            controller: &bench.controller,
+        };
+        let older = bench.open_session(DEVICE);
+        let newer = bench.open_session(DEVICE);
+        let stale = bench.subscribe_over(DEVICE, 1, older);
+        let alive = bench.subscribe_over(DEVICE, 2, newer);
+        let _ = bench.events();
+
+        link.drop_session(DEVICE, older);
+
+        assert_eq!(
+            bench.losses(),
+            vec![(stale, SubscriptionLossCause::SessionLost)]
+        );
+        assert!(bench.controller.subscription_deadline(stale).is_none());
+        assert!(bench.controller.subscription_deadline(alive).is_some());
+        assert_eq!(bench.sessions(), vec![newer]);
+    }
+
+    /// A timeout on the only session with the device loses its subscriptions, each exactly
+    /// once: a second failure on the session that is gone reports nothing more.
+    #[test]
+    fn a_timeout_on_the_only_session_loses_its_subscriptions_once() {
+        let bench = Bench::new();
+        let crypto = test_only_crypto();
+        let link = Link {
+            matter: &bench.matter,
+            crypto: &crypto,
+            controller: &bench.controller,
+        };
+        let only = bench.open_session(DEVICE);
+        let first = bench.subscribe_over(DEVICE, 1, only);
+        let second = bench.subscribe_over(DEVICE, 2, only);
+        let _ = bench.events();
+
+        link.drop_session(DEVICE, only);
+        link.drop_session(DEVICE, only);
+
+        let mut losses = bench.losses();
+        losses.sort_by_key(|(id, _)| id.raw());
+        assert_eq!(
+            losses,
+            vec![
+                (first, SubscriptionLossCause::SessionLost),
+                (second, SubscriptionLossCause::SessionLost),
+            ]
+        );
+        assert_eq!(bench.sessions(), Vec::<u32>::new());
+    }
+
+    /// A failure on this device never takes another node's session or subscriptions with it,
+    /// not even when it names a session that is not the device's.
+    #[test]
+    fn a_timeout_leaves_other_nodes_alone() {
+        let bench = Bench::new();
+        let crypto = test_only_crypto();
+        let link = Link {
+            matter: &bench.matter,
+            crypto: &crypto,
+            controller: &bench.controller,
+        };
+        let other_node = NodeId::new(0x3001);
+        let other = bench.open_session(other_node);
+        let theirs = bench.subscribe_over(other_node, 1, other);
+        let _ = bench.events();
+
+        link.drop_session(DEVICE, other);
+
+        assert_eq!(bench.losses(), vec![]);
+        assert_eq!(bench.sessions(), vec![other]);
+        assert!(bench.controller.subscription_deadline(theirs).is_some());
     }
 }
