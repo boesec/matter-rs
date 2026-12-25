@@ -127,14 +127,15 @@ sudo apt install ./matter-rs_VERSION_amd64.deb
 ```
 
 The package installs `/usr/bin/matter-rs` and the systemd unit, creates the system user and group
-`matter-rs`, and on the first install writes a starter configuration to
-`/etc/matter-rs/config.toml` (mode 0640, group `matter-rs`; it holds the setup passcode and is
-generated on the machine, never shipped). The unit is enabled but not started: edit the
-configuration, check it with `matter-rs validate /etc/matter-rs/config.toml`, then
-`sudo systemctl start matter-rs`. An upgrade keeps the configuration and the mode and owner of
-`/etc/matter-rs`. Removing or purging the package keeps `/etc/matter-rs` and the state in
-`/var/lib/matter-rs` (fabrics and keys); purge removes the service user and group only, and a
-later install gives what belonged to a user or group that no longer exists to `matter-rs`.
+`matter-rs`, and on the first install writes a starter configuration to `/etc/matter-rs/config.toml`
+(mode 0640, group `matter-rs`; it holds the setup passcode and is generated on the machine, never
+shipped). The first install enables the unit but does not start it: edit the configuration, check it
+with `matter-rs validate /etc/matter-rs/config.toml`, then `sudo systemctl start matter-rs`. An
+upgrade keeps the configuration and the mode and owner of `/etc/matter-rs`. Removing or purging the
+package keeps `/etc/matter-rs` and the state in `/var/lib/matter-rs` (fabrics and keys). Removing
+also leaves the unit enabled or disabled as it was, so a reinstall finds it that way. Purge disables
+the unit and removes the service user and group, and a later install enables it again and gives what
+belonged to a user or group that no longer exists to `matter-rs`.
 
 **Tarball (any Linux).** It holds the binary, the systemd unit, the example drop-in
 `config-write.conf.example`, the licence and this README.

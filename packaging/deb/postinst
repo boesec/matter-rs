@@ -3,7 +3,8 @@
 # starter configuration (it holds a fresh passcode, so it is generated here and never shipped).
 # An existing directory keeps its mode, owner and group: the administrator may have opened it so
 # that the service can save its configuration.
-# Enables the unit on first install but does not start it: the configuration is to be edited first.
+# Enables the unit on first install (also the first one after a purge) but does not start it: the
+# configuration is to be edited first. A reinstall after a removal leaves it enabled or disabled.
 set -e
 
 case "$1" in
@@ -51,7 +52,8 @@ case "$1" in
                 # First install: enable, never start.
                 systemctl enable matter-rs.service >/dev/null 2>&1 || true
             elif [ -d /run/systemd/system ]; then
-                # Upgrade: the new binary takes over if the service was running.
+                # Upgrade: the new binary takes over if the service was running. (A reinstall
+                # after a removal also gets here; the service is stopped then and stays so.)
                 systemctl try-restart matter-rs.service || true
             fi
         fi

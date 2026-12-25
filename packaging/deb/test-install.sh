@@ -16,6 +16,9 @@ set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 fail() { echo "FAIL: $*" >&2; exit 1; }
 step() { echo "== $*"; }
+# Works without a running systemd: it reads the links below /etc/systemd/system.
+enabled() { [ "$(systemctl is-enabled matter-rs.service 2>/dev/null)" = enabled ]; }
+no_enablement_link() { [ -z "$(find /etc/systemd/system -name matter-rs.service)" ]; }
 
 step "prepare: systemd (for systemd-analyze and systemctl) in the container"
 apt-get update -qq >/dev/null
@@ -31,7 +34,7 @@ cfg=/etc/matter-rs/config.toml
 [ "$(stat -c '%a %U %G' "$cfg")" = "640 root matter-rs" ] || fail "config mode/owner: $(stat -c '%a %U %G' "$cfg")"
 [ "$(stat -c '%a %U %G' /etc/matter-rs)" = "750 root matter-rs" ] || fail "config dir mode/owner"
 matter-rs validate "$cfg" || fail "generated configuration does not validate"
-[ -L /etc/systemd/system/multi-user.target.wants/matter-rs.service ] || fail "unit is not enabled"
+enabled || fail "unit is not enabled"
 systemd-analyze verify /lib/systemd/system/matter-rs.service || fail "unit does not verify"
 if systemctl is-active --quiet matter-rs 2>/dev/null; then fail "unit must not be started"; fi
 dpkg-query -W -f='${Conffiles}' matter-rs | grep -q . && fail "package has conffiles"
@@ -66,13 +69,23 @@ apt-get remove -y -qq matter-rs >/dev/null
 [ ! -e /usr/bin/matter-rs ] || fail "binary still there after remove"
 [ -f "$cfg" ] || fail "configuration gone after remove"
 [ -f /var/lib/matter-rs/marker ] || fail "state gone after remove"
-[ ! -e /etc/systemd/system/multi-user.target.wants/matter-rs.service ] || fail "unit still enabled after remove"
 
 step "reinstall keeps the configuration and the opened directory"
 apt-get install -y -qq /pkg/matter-rs.deb
 [ "$before" = "$(sha256sum "$cfg")" ] || fail "configuration changed by the reinstall"
 [ "$(stat -c '%a %U %G' /etc/matter-rs)" = "770 root matter-rs" ] ||
     fail "reinstall changed the config dir: $(stat -c '%a %U %G' /etc/matter-rs)"
+enabled || fail "the unit was enabled before the remove but is not after the reinstall"
+
+step "a unit the administrator disabled stays disabled over remove and reinstall"
+systemctl disable matter-rs.service >/dev/null 2>&1
+if enabled; then fail "the unit could not be disabled for this test"; fi
+apt-get remove -y -qq matter-rs >/dev/null
+apt-get install -y -qq /pkg/matter-rs.deb
+if enabled; then fail "the reinstall enabled a unit the administrator had disabled"; fi
+no_enablement_link || fail "enablement link of a disabled unit"
+systemctl enable matter-rs.service >/dev/null 2>&1
+enabled || fail "the unit could not be enabled again"
 
 # What a purge and a reinstall can meet: the configuration as the service saved it (its own user
 # and group), a file and a subdirectory of its group, a file of an account that stays, and links
@@ -92,6 +105,7 @@ old_gid="$(id -g matter-rs)"
 
 step "purge keeps state and configuration, removes the user"
 apt-get purge -y -qq matter-rs >/dev/null
+no_enablement_link || fail "enablement link left after purge"
 [ -f "$cfg" ] || fail "configuration gone after purge"
 [ -f /var/lib/matter-rs/marker ] || fail "state gone after purge"
 if getent passwd matter-rs >/dev/null; then fail "user still exists after purge"; fi
@@ -121,6 +135,12 @@ owner() { stat -c '%u %g' "$1"; }
 [ "$(owner /srv/outside/file)" = "$old_uid $old_gid" ] || fail "a link was followed out of the directory"
 runuser -u matter-rs -- matter-rs validate "$cfg" || fail "the service user cannot read the configuration"
 [ "$before" = "$(sha256sum "$cfg")" ] || fail "configuration changed by the reinstall"
+enabled || fail "a fresh install after a purge did not enable the unit"
+
+step "purge of an already removed package leaves no enablement link"
+apt-get remove -y -qq matter-rs >/dev/null
+apt-get purge -y -qq matter-rs >/dev/null
+no_enablement_link || fail "enablement link left after remove and purge"
 
 echo "OK: install test passed"
 INNER
