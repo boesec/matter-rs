@@ -1,6 +1,7 @@
 //! Pins the systemd packaging: the shipped unit leaves the configuration directory read-only,
 //! and the example drop-in, which switches saving the configuration on, opens exactly that
-//! directory and changes nothing else.
+//! directory and changes nothing else. Both release packages carry the example, and the files that
+//! point to it name where the Debian package puts it.
 
 mod common;
 
@@ -87,4 +88,45 @@ fn the_drop_in_opens_exactly_the_configuration_directory() {
             configuration_directory()
         )]
     );
+}
+
+#[test]
+fn both_packages_carry_the_example_drop_in() {
+    let file = "config-write.conf.example";
+    for path in [
+        "packaging/deb/build-deb.sh",
+        ".github/workflows/release.yml",
+    ] {
+        let text = read(&workspace_root().join(path));
+        assert!(
+            text.contains(&format!("packaging/systemd/{file}")),
+            "{path} does not pack {file}"
+        );
+    }
+    let installed = format!("usr/share/doc/matter-rs/examples/{file}");
+    for path in [
+        "packaging/deb/build-deb.sh",
+        "packaging/deb/check-package.sh",
+    ] {
+        let text = read(&workspace_root().join(path));
+        assert!(
+            text.contains(&installed),
+            "{path} does not name {installed}"
+        );
+    }
+}
+
+#[test]
+fn the_unit_and_the_documentation_say_where_the_example_is() {
+    for path in [
+        "packaging/systemd/matter-rs.service",
+        "packaging/systemd/config-write.conf.example",
+        "doc/mgmt-api.md",
+    ] {
+        let text = read(&workspace_root().join(path));
+        assert!(
+            text.contains("/usr/share/doc/matter-rs/examples/"),
+            "{path} does not say where the package puts the example"
+        );
+    }
 }

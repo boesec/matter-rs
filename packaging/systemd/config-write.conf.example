@@ -1,5 +1,7 @@
 # Drop-in for matter-rs.service: lets the service save its configuration from the web UI or the
-# management API. Without it /etc/matter-rs is read-only for the service.
+# management API. Without it /etc/matter-rs is read-only for the service. The package ships this
+# file in /usr/share/doc/matter-rs/examples/ and does not install it; the tarball holds it next to
+# the unit.
 #
 #   install -D -m 0644 config-write.conf.example \
 #       /etc/systemd/system/matter-rs.service.d/config-write.conf

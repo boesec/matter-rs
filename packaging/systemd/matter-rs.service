@@ -57,7 +57,8 @@ AmbientCapabilities=
 ProtectSystem=strict
 # Only the state directory is writable; /etc/matter-rs is read-only, so the service cannot save
 # its configuration (web UI, management API). To allow that, add the drop-in of
-# config-write.conf.example, which is kept next to this unit in the repository.
+# config-write.conf.example: the package ships it in /usr/share/doc/matter-rs/examples/, the
+# tarball next to this unit.
 ReadWritePaths=/var/lib/matter-rs
 ProtectHome=yes
 PrivateTmp=yes

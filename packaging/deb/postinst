@@ -1,6 +1,8 @@
 #!/bin/sh
-# Creates the service user, the configuration directory and, only when it does not exist yet, a
+# Creates the service user and, only when they do not exist yet, the configuration directory and a
 # starter configuration (it holds a fresh passcode, so it is generated here and never shipped).
+# An existing directory keeps its mode, owner and group: the administrator may have opened it so
+# that the service can save its configuration.
 # Enables the unit on first install but does not start it: the configuration is to be edited first.
 set -e
 
@@ -14,12 +16,31 @@ case "$1" in
                 --shell /usr/sbin/nologin --comment "matter-rs service" matter-rs
         fi
 
-        install -d -m 0750 -o root -g matter-rs /etc/matter-rs
+        if [ ! -e /etc/matter-rs ] && [ ! -L /etc/matter-rs ]; then
+            install -d -m 0750 -o root -g matter-rs /etc/matter-rs
+        else
+            # A purge removes the user and the group but keeps the configuration, and a reinstall
+            # may give them other numbers. Whatever is owned by a user or group that no longer
+            # exists goes to matter-rs; everything else stays. The service may be able to write
+            # here, so no symbolic link is followed (find does not by default, -h changes the link
+            # itself) and -execdir keeps a swapped directory from redirecting the change.
+            find /etc/matter-rs -xdev -nouser -execdir chown -h matter-rs {} +
+            find /etc/matter-rs -xdev -nogroup -execdir chgrp -h matter-rs {} +
+        fi
 
-        if [ ! -e /etc/matter-rs/config.toml ]; then
-            (umask 0027 && /usr/bin/matter-rs init --output /etc/matter-rs/config.toml)
-            chgrp matter-rs /etc/matter-rs/config.toml
-            chmod 0640 /etc/matter-rs/config.toml
+        if [ ! -e /etc/matter-rs/config.toml ] && [ ! -L /etc/matter-rs/config.toml ]; then
+            # Written in a directory only root can enter and then moved into place: where the
+            # service may write to /etc/matter-rs, it could otherwise swap the new file for a
+            # symbolic link before its group and mode are set.
+            staging="$(mktemp -d /etc/matter-rs.new.XXXXXX)"
+            trap 'rm -rf "$staging"' EXIT
+            /usr/bin/matter-rs init --output "$staging/config.toml" >/dev/null
+            chgrp matter-rs "$staging/config.toml"
+            chmod 0640 "$staging/config.toml"
+            mv -n -T "$staging/config.toml" /etc/matter-rs/config.toml
+            rm -rf "$staging"
+            trap - EXIT
+            echo "wrote a starter configuration to /etc/matter-rs/config.toml"
         fi
 
         if [ -d /run/systemd/system ]; then

@@ -24,6 +24,9 @@ chmod 0755 "$stage"
 install -D -m 0755 "$binary" "$stage/usr/bin/matter-rs"
 install -D -m 0644 "$root/packaging/systemd/matter-rs.service" \
     "$stage/lib/systemd/system/matter-rs.service"
+# The drop-in that allows saving the configuration is an example only, never installed below /etc.
+install -D -m 0644 "$root/packaging/systemd/config-write.conf.example" \
+    "$stage/usr/share/doc/matter-rs/examples/config-write.conf.example"
 install -D -m 0644 "$root/LICENSE" "$stage/usr/share/doc/matter-rs/copyright"
 install -D -m 0644 "$root/README.md" "$stage/usr/share/doc/matter-rs/README.md"
 

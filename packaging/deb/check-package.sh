@@ -25,7 +25,8 @@ grep -q "^ Package: matter-rs\$" <<<"$info" || fail "package name"
 
 contents="$(dpkg-deb --contents "$deb")"
 echo "$contents"
-for path in ./usr/bin/matter-rs ./lib/systemd/system/matter-rs.service; do
+for path in ./usr/bin/matter-rs ./lib/systemd/system/matter-rs.service \
+    ./usr/share/doc/matter-rs/examples/config-write.conf.example; do
     grep -q " $path\$" <<<"$contents" || fail "missing $path"
 done
 if grep -q " ./etc/" <<<"$contents"; then fail "the package must not ship anything below /etc"; fi

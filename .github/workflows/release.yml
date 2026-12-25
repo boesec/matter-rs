@@ -127,8 +127,15 @@ jobs:
           name="matter-rs-${VERSION}-${TARGET}"
           mkdir -p "dist/$name"
           install -m 0755 "target/$TARGET/release/matter-rs" "dist/$name/"
-          install -m 0644 packaging/systemd/matter-rs.service LICENSE README.md "dist/$name/"
+          install -m 0644 packaging/systemd/matter-rs.service \
+            packaging/systemd/config-write.conf.example LICENSE README.md "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
+          contents="$(tar -tzf "dist/$name.tar.gz")"
+          grep -qx "$name/config-write.conf.example" <<<"$contents"
+          if grep -qE "^$name/etc(/|$)" <<<"$contents"; then
+            echo "::error::the tarball must not ship anything below etc"
+            exit 1
+          fi
           rm -rf "dist/$name"
 
       - name: Build the .deb

@@ -176,15 +176,18 @@ the default, and nothing has to be done to keep it.
 To let the web UI and the API save, two things are needed, as root:
 
 1. The directory has to be writable by the service's group. The package and the steps in the
-   unit create it as `root:matter-rs` with mode `0750`:
+   unit create it as `root:matter-rs` with mode `0750`, and an upgrade of the package leaves an
+   existing directory as it is:
 
    ```sh
    chmod 0770 /etc/matter-rs
    ```
 
 2. The unit has to open the directory, with the drop-in
-   [`config-write.conf.example`](../packaging/systemd/config-write.conf.example). The package
-   does not install it; its whole effect is these two lines:
+   [`config-write.conf.example`](../packaging/systemd/config-write.conf.example). The Debian
+   package ships it as `/usr/share/doc/matter-rs/examples/config-write.conf.example` (a system
+   set up to drop documentation, such as a minimal container image, leaves it out), the tarball
+   next to the unit. Neither installs it; its whole effect is these two lines:
 
    ```ini
    # /etc/systemd/system/matter-rs.service.d/config-write.conf
@@ -197,10 +200,6 @@ To let the web UI and the API save, two things are needed, as root:
    ```
 
 A `devices_file` in another directory needs the same two steps for that directory.
-
-**Upgrading the Debian package sets `/etc/matter-rs` back to `root:matter-rs` `0750`**, while the
-drop-in stays. Saving then fails as above until the `chmod` is run again; no restart is needed
-for it.
 
 What a save leaves behind under this unit:
 
