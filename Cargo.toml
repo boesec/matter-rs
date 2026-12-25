@@ -11,6 +11,7 @@ exclude = [
     "crates/paa/fuzz",
     "crates/engine-rsmatter/fuzz",
     "crates/controller/fuzz",
+    "crates/matter-rs/fuzz",
 ]
 
 [workspace.package]

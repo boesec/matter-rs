@@ -98,6 +98,14 @@ jobs:
         run: cargo test -p matter-rs-engine-rsmatter
       - name: cargo check (default features)
         run: cargo check -p matter-rs
+      # The controller is a feature the default build leaves out. Controller mode is the bridge
+      # and more: the scenarios of the service run a second time in it.
+      - name: cargo clippy (controller role only)
+        run: cargo clippy -p matter-rs --no-default-features --features role-controller --all-targets -- -D warnings
+      - name: cargo test (service scenarios in controller mode)
+        run: cargo test -p matter-rs --all-features --test service
+        env:
+          MATTER_RS_TEST_MODE: controller
 
   deny:
     name: cargo-deny

@@ -41,6 +41,7 @@ $steps = @(
     @{ Name = 'fuzz-paa';          Args = @('check', '--manifest-path', 'crates/paa/fuzz/Cargo.toml', '--bins') },
     @{ Name = 'fuzz-engine-rsmatter'; Args = @('check', '--manifest-path', 'crates/engine-rsmatter/fuzz/Cargo.toml', '--bins') },
     @{ Name = 'fuzz-controller';   Args = @('check', '--manifest-path', 'crates/controller/fuzz/Cargo.toml', '--bins') },
+    @{ Name = 'fuzz-matter-rs';    Args = @('check', '--manifest-path', 'crates/matter-rs/fuzz/Cargo.toml', '--bins') },
     # The no_std tier must build without the standard library; the target comes from
     # rust-toolchain.toml and needs no linker for `cargo check`.
     @{ Name = 'no_std';        Args = @('check', '-p', 'matter-rs-engine', '-p', 'matter-rs-adapter-api', '-p', 'matter-rs-bridge', '-p', 'matter-rs-controller', '--no-default-features', '--target', 'thumbv7em-none-eabihf') },
@@ -55,6 +56,11 @@ $steps = @(
     # controller code. The engine's tests run in that build here.
     @{ Name = 'engine-bridge-test'; Args = @('test', '-p', 'matter-rs-engine-rsmatter') },
     @{ Name = 'default-build'; Args = @('check', '-p', 'matter-rs') },
+    # The controller is a feature of the binary that the default build leaves out. It is linted
+    # on its own, and the scenarios of the service run a second time in controller mode: that
+    # mode is the bridge and more, so each of them has to pass in it unchanged.
+    @{ Name = 'role-controller-clippy'; Args = @('clippy', '-p', 'matter-rs', '--no-default-features', '--features', 'role-controller', '--all-targets', '--', '-D', 'warnings') },
+    @{ Name = 'controller-mode-test'; Args = @('test', '-p', 'matter-rs', '--all-features', '--test', 'service'); TestMode = 'controller' },
     @{ Name = 'deny';          Args = @('deny', 'check') }
 )
 
@@ -77,8 +83,11 @@ foreach ($step in $steps) {
     Write-Host "==> cargo $($step.Args -join ' ')"
     # RUSTDOCFLAGS applies to the doc step only and is removed again afterwards.
     if ($step.ContainsKey('RustdocFlags')) { $env:RUSTDOCFLAGS = $step.RustdocFlags }
+    # MATTER_RS_TEST_MODE likewise applies to the one step that names it.
+    if ($step.ContainsKey('TestMode')) { $env:MATTER_RS_TEST_MODE = $step.TestMode }
     & $cargo @($step.Args)
     $exitCode = $LASTEXITCODE
+    if ($step.ContainsKey('TestMode')) { Remove-Item Env:MATTER_RS_TEST_MODE -ErrorAction SilentlyContinue }
     if ($step.ContainsKey('RustdocFlags')) { Remove-Item Env:RUSTDOCFLAGS -ErrorAction SilentlyContinue }
     if ($exitCode -ne 0) {
         Write-Host "FAILED: $($step.Name) (exit code $exitCode)"
