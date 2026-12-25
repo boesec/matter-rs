@@ -7,9 +7,10 @@ those are checked here, with the probe ``controller_probe`` and a device in a co
 
 - a subscription whose device was stopped for longer than the liveness window is reported
   lost exactly once;
-- the subscription of a restarted device either goes on (a device that keeps its
-  subscriptions over a restart resumes them itself, as matter.js and the all-clusters app
-  do) or is reported lost exactly once;
+- the subscription of a restarted device goes on without a loss: matter.js and the
+  all-clusters app keep their subscriptions over a restart and resume them over a session they
+  open themselves, and the request the engine still has on the session from before the restart
+  times out without taking the resumed subscription with it;
 - a restarted device is announced;
 - while the device does not answer, a new subscription fails as unreachable instead of hanging;
 - once the device is back, a new subscription is established, primes and reports changes.
@@ -41,7 +42,7 @@ import pytest
 
 from conftest import start_dut
 from harness.config import ControlledDevice, HarnessConfig
-from harness.controllerprobe import ANNOUNCED, LOST, REPORT, ControllerProbe, ProbeRefusal
+from harness.controllerprobe import ANNOUNCED, ControllerProbe, ProbeRefusal
 from harness.docker import docker_available, image_present, remove_volume, signal_container
 from harness.pairing import manual_pairing_code
 from harness.process import ManagedProcess
@@ -53,6 +54,10 @@ pytestmark = [pytest.mark.docker, pytest.mark.timeout(900)]
 NODE_IDS = {"matterjs": 0x3001, "all-clusters": 0x4001}
 # The maximum interval the subscriptions ask for, in seconds.
 MAX_INTERVAL = 5
+# The maximum interval the subscription of the restart scenario asks for, in seconds: its
+# liveness window outlasts a container restart on a slow runner by far, so that a loss there
+# can only come from the sessions.
+RESTART_MAX_INTERVAL = 30
 # How long after the agreed maximum interval the engine gives a subscription up
 # (`LIVENESS_ALLOWANCE` of the engine), in seconds.
 LIVENESS_ALLOWANCE = 10
@@ -184,11 +189,11 @@ class Subscription:
         return float(self.max_interval + LIVENESS_ALLOWANCE)
 
 
-def subscribe(probe: ControllerProbe, device: Device) -> Subscription:
+def subscribe(probe: ControllerProbe, device: Device, max_interval: int = MAX_INTERVAL) -> Subscription:
     """Subscribe to the light and require the primed report and the establishment."""
     since = probe.mark()
     on = probe.read_on_off(device.node, device.endpoint)
-    subscription = probe.subscribe_on_off(device.node, device.endpoint, MAX_INTERVAL)
+    subscription = probe.subscribe_on_off(device.node, device.endpoint, max_interval)
     # Both are printed before the answer to the command.
     probe.wait_report(subscription, on, REPORT_TIMEOUT, since)
     max_interval = probe.wait_established(subscription, REPORT_TIMEOUT, since)
@@ -223,43 +228,24 @@ def wait_reachable(probe: ControllerProbe, device: Device) -> bool:
 
 
 def test_restarted_device_reports_again(probe: ControllerProbe, device: Device) -> None:
-    """After a restart the device reports again: on the subscription it resumed, or on a new one
-    after exactly one loss."""
-    first = subscribe(probe, device)
+    """After a restart the device goes on with the subscription it resumed, without a loss."""
+    first = subscribe(probe, device, RESTART_MAX_INTERVAL)
     toggle_and_expect_report(probe, device, first)
 
-    since = probe.mark()
     device.restart()
+    # The read goes over the session from before the restart, which the device no longer
+    # knows, and times out; it is sent again over the session the device opened to resume the
+    # subscription, or over a new one. Only the dead session is given up: the subscription
+    # reports over the device's new session and stays.
     assert wait_reachable(probe, device) is first.on, "the device lost its state over the restart"
 
-    # What happened to the subscription is the device's and the engine's affair. A device
-    # that keeps its subscriptions over a restart resumes this one on a session of its own.
-    # The engine either goes on with it, or, when its request on the session from before the
-    # restart timed out, gives up every session to the device and the subscription with them.
-    # A device that forgot the subscription leaves it to the same end. So change the light:
-    # the subscription reports the change, or it was reported lost.
-    probe.toggle(device.node, device.endpoint)
-    first.on = not first.on
-    report = REPORT.format(subscription=first.id, value="true" if first.on else "false")
-    lost = LOST.format(subscription=first.id)
-    outcome = probe.wait_event(f"(?P<report>{report})|{lost}", first.liveness_window + MARGIN, since)
-
-    if outcome.group("report"):
-        # The same subscription goes on, without a loss.
-        toggle_and_expect_report(probe, device, first)
-        assert probe.losses(first.id) == [], f"a resumed subscription was lost: {probe.losses(first.id)}"
-        probe.unsubscribe(first.id)
-        return
-
-    # The resubscriber's part, played by the harness: subscribe again.
-    second = subscribe(probe, device)
-    assert second.id != first.id, "the engine handed out the id of the lost subscription again"
-    assert second.on is first.on, "the new subscription primed with another value than the light has"
-    toggle_and_expect_report(probe, device, second)
-
-    assert len(probe.losses(first.id)) == 1, f"lost more than once: {probe.losses(first.id)}"
-    assert probe.losses(second.id) == [], "the new subscription was lost"
-    probe.unsubscribe(second.id)
+    # The same subscription reports the changes, and it was never lost: the engine reports a
+    # loss when it drops the session, before it sends the read again, so a loss would be in
+    # the probe's output long before the second change is reported.
+    toggle_and_expect_report(probe, device, first)
+    toggle_and_expect_report(probe, device, first)
+    assert probe.losses(first.id) == [], f"the resumed subscription was lost: {probe.losses(first.id)}"
+    probe.unsubscribe(first.id)
 
 
 def test_frozen_device_is_lost_once_unreachable_and_subscribed_again(probe: ControllerProbe, device: Device) -> None:
