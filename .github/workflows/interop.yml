@@ -44,6 +44,8 @@ jobs:
       INTEROP_ENGINE_CONTROLLER: "1"
       # The controller under test, built below and started natively by the harness.
       INTEROP_CONTROLLER_PROBE: ${{ github.workspace }}/target/release/examples/controller_probe
+      # The controller's node registry under test, an example of the service package.
+      INTEROP_REGISTRY_PROBE: ${{ github.workspace }}/target/release/examples/registry_probe
     steps:
       - uses: actions/checkout@v7
 
@@ -120,18 +122,20 @@ jobs:
             interop-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
             interop-cargo-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Build the engine example and the controller probe (release)
+      - name: Build the engine example and the probes (release)
         working-directory: .
         run: |
           set -euxo pipefail
           started=$(date +%s)
           cargo build --release -p matter-rs-engine-rsmatter --features controller \
             --example onoff_node --example controller_probe
+          cargo build --release -p matter-rs --features role-controller --example registry_probe
           ended=$(date +%s)
           echo "ENGINE_BUILD_SECONDS=$((ended - started))" >> "$GITHUB_ENV"
-          ls -l "$INTEROP_ENGINE_DUT" "$INTEROP_CONTROLLER_PROBE"
+          ls -l "$INTEROP_ENGINE_DUT" "$INTEROP_CONTROLLER_PROBE" "$INTEROP_REGISTRY_PROBE"
           "$INTEROP_ENGINE_DUT" --unknown-argument || true
           "$INTEROP_CONTROLLER_PROBE" --unknown-argument || true
+          "$INTEROP_REGISTRY_PROBE" --unknown-argument || true
 
       - name: Save the cargo registry, git sources and the release build
         if: always() && steps.cargo-cache.outputs.cache-hit != 'true'

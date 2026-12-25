@@ -38,8 +38,8 @@ uploads `logs/` as an artefact.
 | Path | Purpose |
 |---|---|
 | `conftest.py` | Fixtures: configuration, redactor, harness log, both DUTs, their chip-tools, the commissioned DUTs |
-| `harness/` | The harness: process control with log collection (`process.py`), redaction (`redact.py`), chip-tool with its interactive session (`chiptool.py`), the lookup of bridged devices by id (`devices.py`), the engine DUT driver (`enginedut.py`), the controller probe driver (`controllerprobe.py`), the plan and the DUT of the scale scenario (`scale.py`), the service DUT (`servicedut.py`), the Mosquitto broker (plain, or with TLS and a password on a CA generated at test time) and the service with an MQTT adapter (`mqtt.py`), the shell (`shell.py`), the Python framework runner (`pythontc.py`), pins and configuration (`config.py`), manual pairing code and QR text (`pairing.py`) |
-| `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_scale.py` the scenarios with several hundred bridged devices, `test_controller.py`, `test_controller_attestation.py` and `test_controller_subscriptions.py` the scenarios of the engine's controller, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios |
+| `harness/` | The harness: process control with log collection (`process.py`), redaction (`redact.py`), chip-tool with its interactive session (`chiptool.py`), the lookup of bridged devices by id (`devices.py`), the engine DUT driver (`enginedut.py`), the controller probe driver (`controllerprobe.py`), the registry probe driver (`registryprobe.py`), the plan and the DUT of the scale scenario (`scale.py`), the service DUT (`servicedut.py`), the Mosquitto broker (plain, or with TLS and a password on a CA generated at test time) and the service with an MQTT adapter (`mqtt.py`), the shell (`shell.py`), the Python framework runner (`pythontc.py`), pins and configuration (`config.py`), manual pairing code and QR text (`pairing.py`) |
+| `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_scale.py` the scenarios with several hundred bridged devices, `test_controller.py`, `test_controller_attestation.py` and `test_controller_subscriptions.py` the scenarios of the engine's controller, `test_controller_registry.py` those of the controller's node registry, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios |
 | `selftest/test_*.py` | Tests of the harness itself; run without Docker |
 | `containers/images.toml` | Every image with tag and digest; the harness pulls by digest |
 | `containers/matterjs/` | `Dockerfile`, `package.json`, `package-lock.json` and `device.mjs` of the matter.js image |
@@ -212,6 +212,48 @@ is computed from the interval the device agreed to plus the engine's allowance o
 | `test_frozen_device_is_lost_once_unreachable_and_subscribed_again` | the device's process is stopped with `SIGSTOP` (`harness.docker.signal_container`) for longer than the liveness window: the subscription is reported lost once, by `LivenessTimeout`; a `subscribe` while the device is frozen ends as `unreachable`; after `SIGCONT` the harness reads until the device answers (the first attempt may still end as `unreachable`), then a new `subscribe` primes, is established and reports a toggle, and the first subscription was lost exactly once |
 | `test_restarted_device_is_announced` | a restarted device is announced (`NodeAnnounced`). The engine takes announcements of one node less than three seconds apart for one, so the restart comes after a scenario that ends without one |
 
+### The controller's node registry under test
+
+`scenarios/test_controller_registry.py` runs the registry of commissioned nodes on the real
+engine. The registry keeps the structure and the last values of every node, on disk and
+current through one subscription per node that the controller's subscription manager keeps
+alive; its logic is tested against the fake engine in `crates/controller`. The probe is
+`registry_probe`, an example of the service package (`crates/matter-rs/examples`, built with
+the feature `role-controller`), started natively from the binary `INTEROP_REGISTRY_PROBE`
+names: a node like the controller probe (port 5561, discriminator 3861) that loads the
+registry from its state directory and speaks the same tagged line protocol with the
+registry's commands (`commission`, `nodes`, `node`, `endpoint`, `get`, `remove`, documented in
+the probe's source). Its events name nodes, endpoints and paths, never a value.
+`harness/registryprobe.py` drives it. The registry asks its devices for a maximum interval of
+5 s. Logs are in `logs/registry/`.
+
+Here nobody plays the resubscriber: the probe runs the subscription manager, and the scenarios
+only watch. A device is made silent with `SIGSTOP`, the engine example with the same signal to
+its process.
+
+A bridge under control is the engine example `onoff_node` as a node of its own (port 5547,
+discriminator 3847), commissioned by a chip-tool of its own first (node id 51). The probe
+joins as a second administrator through a commissioning window whose discriminator (`0x333`)
+differs from every other one of the run in the upper four bits.
+
+| Test | What it proves |
+|---|---|
+| `test_registry_holds_the_structure_and_the_values_of_a_bridge` | after the commissioning the node is subscribed without a further step; the registry lists the root, the aggregator and the light, the aggregator's parts, the light's device type and clusters; the `OnOff` it holds is what the device answers to a read, and a toggle arrives |
+| `test_registry_follows_a_bridge_that_adds_and_removes_an_endpoint` | the bridge adds an on/off light: the registry reports a structure change that names the new endpoint, then serves its device type, clusters and `OnOff`, and a toggle of the new endpoint arrives over the node's one subscription; the bridge removes it: the change names it as removed, and the endpoint and its values are gone |
+| `test_restarted_registry_serves_the_bridge_as_last_known_then_current` | the bridge is stopped where it stands and the probe restarted: the registry has its node, the same endpoints and attributes and the `OnOff` from before, all marked last known, although the bridge cannot have answered; when the bridge goes on, the node is subscribed again without a step and the values are current |
+| `test_removing_a_reachable_bridge_removes_the_fabric_from_it` | chip-tool reads the bridge's fabric list with both fabrics; the removal is answered `fabric=removed`; chip-tool then reads its own fabric only; the registry has no node and no record of it on disk, also after a restart; the bridge is commissioned again and gets another node id |
+
+The matter.js light and the `chip-all-clusters-app` of the controller scenarios are started
+factory-new and commissioned by the probe, one after the other:
+
+| Test | What it proves |
+|---|---|
+| `test_registry_serves_a_commissioned_device` | the whole device is in the registry and current; the root's parts are the node's other endpoints; a toggle arrives. The test logs the number of attributes and the size of the node's records on disk |
+| `test_restarted_registry_serves_last_known_then_current` | as for the bridge, with the device frozen during the restart |
+| `test_subscription_keeps_its_handle_over_a_device_restart` | the device's container is restarted on its state: without a step of the harness the node is subscribed, a change made after the restart arrives and is current, and the node's subscription has the handle it had before |
+| `test_subscription_keeps_its_handle_over_a_silence_beyond_the_liveness_window` | the device is frozen until the registry reports the node as no longer subscribed: everything is still served, as last known, under the same handle; after `SIGCONT` the node is subscribed again by the manager's own retry, current, under the same handle, and a toggle arrives |
+| `test_removing_a_silent_device_forgets_it_and_says_the_fabric_may_remain` | the frozen device is removed: the answer is `fabric=may-remain` with the engine's reason, the registry has no node and no record of it, also after a restart |
+
 ### A node with several hundred bridged devices
 
 `scenarios/test_scale.py` starts the engine example a second time as its own device under test
@@ -376,7 +418,8 @@ scenarios to pass, each found by a red run before it:
 `rust-toolchain.toml` (rustup is on the image), restores the cargo registry, git and
 `target/release` caches keyed on `Cargo.lock` and the toolchain (the sources as a secondary key),
 builds `onoff_node` and `controller_probe` with `cargo build --release --features controller`
-and hands their paths (`INTEROP_ENGINE_DUT`, `INTEROP_CONTROLLER_PROBE`) and the default-route
+and `registry_probe` of the service package with the feature `role-controller`,
+and hands their paths (`INTEROP_ENGINE_DUT`, `INTEROP_CONTROLLER_PROBE`, `INTEROP_REGISTRY_PROBE`) and the default-route
 interface (`INTEROP_ENGINE_INTERFACE`) to the harness; `INTEROP_ENGINE_CONTROLLER=1` makes the
 engine example start the controller too. The example runs
 natively with host networking next to Avahi; its built-in mDNS responder shares port 5353 through
@@ -443,6 +486,15 @@ INTEROP_CONTROLLER_PROBE=../../target/release/examples/controller_probe INTEROP_
 python -m pytest -v scenarios/test_controller.py -k matterjs
 ```
 
+The registry scenarios take their own probe; the bridge half also needs the engine example and
+the certification image (chip-tool):
+
+```sh
+cargo build --release -p matter-rs --features role-controller --example registry_probe
+INTEROP_REGISTRY_PROBE=../../target/release/examples/registry_probe INTEROP_ENGINE_INTERFACE=eth0 \
+python -m pytest -v scenarios/test_controller_registry.py -k matterjs
+```
+
 Without Docker (or without the images) the Docker scenarios are skipped; `INTEROP_REQUIRE_DOCKER=1`
 turns that into a failure, which is what the workflow sets.
 
@@ -474,6 +526,7 @@ All settings are environment variables with defaults (`harness/config.py`):
 | `INTEROP_ENGINE_CONTROLLER` | unset | `1`: the engine example is started with `--controller` (needs a build with the feature `controller`) |
 | `INTEROP_CONTROLLER_PROBE` | unset | Path of the built `controller_probe` example; without it the controller scenarios skip (fail with `INTEROP_REQUIRE_DOCKER=1`) |
 | `INTEROP_CONTROLLER_PORT`, `INTEROP_CONTROLLER_DISCRIMINATOR` | `5560`, `3860` | UDP port and long discriminator of the probe's own node |
+| `INTEROP_REGISTRY_PROBE` | unset | Path of the built `registry_probe` example; without it the registry scenarios skip (fail with `INTEROP_REQUIRE_DOCKER=1`) |
 | `INTEROP_SERVICE_DUT` | unset | Path of the built `matter-rs` binary; without it the service scenarios build it with `cargo build --release -p matter-rs` |
 | `INTEROP_SERVICE_DUT_PORT`, `INTEROP_SERVICE_DISCRIMINATOR` | `5542`, `3842` | UDP port and long discriminator of the service DUT |
 | `INTEROP_MQTT_PORT` | `1884` | Port of the Mosquitto broker of the MQTT scenarios |
