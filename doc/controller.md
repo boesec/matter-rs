@@ -207,14 +207,15 @@ matter-rs nodes admins remove 2 3            # asks before it removes
 
 ```text
 INDEX  VENDOR  FABRIC            NODE ID           OURS  LABEL
-1      65521   5A1C0F3E9B2D4471  0000000000000001  yes   matter-rs
+1      65521   5A1C0F3E9B2D4471  0000000000000002  yes   -
 3      24582   00000000000011AA  89ABCDEF01234567  -     Google Home
 ```
 
 `INDEX` is the device's own number for the entry (its fabric index), `VENDOR` the vendor id of
 the administrator, `FABRIC` its fabric id, `NODE ID` the id the device has there and `LABEL`
-what the administrator called its fabric, which many leave empty. The entry marked `OURS` is
-this controller. What a device does not say is shown as `-`, never guessed.
+what the administrator called its fabric, which many leave empty (this controller does). The
+entry marked `OURS` is this controller. What a device does not say, and an empty label, is shown
+as `-`; nothing is guessed.
 
 `admins remove` takes another administrator off the device: that ecosystem loses the device,
 and only commissioning it there again brings it back. So the removal is confirmed.

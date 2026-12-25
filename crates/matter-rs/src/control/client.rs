@@ -103,10 +103,19 @@ pub(crate) fn run(
                     Ok(listed) => listed,
                     Err(failure) => return Ok((Request::Admins(node), Err(failure))),
                 };
+                // What can be said from the list is said here, by the name the service would
+                // give it, before anybody is asked to confirm.
                 let (request, question) =
-                    removal(&listed, node, fabric_index, vendor_id, fabric_id)?;
-                if !yes && !confirmed(&question).await? {
-                    return Err(String::from("nothing was removed"));
+                    match removal(&listed, node, fabric_index, vendor_id, fabric_id) {
+                        Ok(removal) => removal,
+                        Err(failure) => return Ok((Request::Admins(node), Err(failure))),
+                    };
+                if !yes {
+                    match confirmed(&question).await {
+                        Ok(true) => {}
+                        Ok(false) => return Err(String::from("nothing was removed")),
+                        Err(failure) => return Ok((request, Err(failure))),
+                    }
                 }
                 connection = Some(open);
                 request
@@ -181,21 +190,32 @@ fn removal(
     fabric_index: u8,
     vendor_id: Option<u16>,
     fabric_id: Option<u64>,
-) -> Result<(Request, String), String> {
+) -> Result<(Request, String), Failure> {
+    let refused = |code: ErrorCode, message: String| {
+        Failure::new(code, message)
+            .with("node", serde_json::json!(node))
+            .with("fabric_index", serde_json::json!(fabric_index))
+    };
     let admins = listed["admins"].as_array().map_or(&[][..], Vec::as_slice);
     let Some(entry) = admins
         .iter()
         .find(|entry| entry["fabric_index"].as_u64() == Some(u64::from(fabric_index)))
     else {
-        return Err(format!(
-            "node {node} has no administrator with fabric index {fabric_index}; `matter-rs \
-             nodes admins list {node}` shows the ones it has"
+        return Err(refused(
+            ErrorCode::UnknownAdmin,
+            format!(
+                "node {node} has no administrator with fabric index {fabric_index}; `matter-rs \
+                 nodes admins list {node}` shows the ones it has"
+            ),
         ));
     };
     if entry["ours"] == true {
-        return Err(format!(
-            "fabric index {fabric_index} is this controller's own fabric on node {node}; \
-             `matter-rs nodes remove {node}` takes the controller off the device"
+        return Err(refused(
+            ErrorCode::OwnFabric,
+            format!(
+                "fabric index {fabric_index} is this controller's own fabric on node {node}; \
+                 `matter-rs nodes remove {node}` takes the controller off the device"
+            ),
         ));
     }
     let listed_vendor = entry["vendor_id"]
@@ -205,10 +225,13 @@ fn removal(
     let (Some(vendor_id), Some(fabric_id)) =
         (vendor_id.or(listed_vendor), fabric_id.or(listed_fabric))
     else {
-        return Err(format!(
-            "the device of node {node} does not name the vendor id and the fabric id of the \
-             administrator with fabric index {fabric_index}, so the removal cannot be \
-             confirmed. Give them with --vendor-id and --fabric-id when you know them"
+        return Err(refused(
+            ErrorCode::ConfirmationMissing,
+            format!(
+                "the device of node {node} does not name the vendor id and the fabric id of \
+                 the administrator with fabric index {fabric_index}, so the removal cannot be \
+                 confirmed. Give them with --vendor-id and --fabric-id when you know them"
+            ),
         ));
     };
     let question = format!(
@@ -236,9 +259,10 @@ fn is_yes(answer: &str) -> bool {
 
 /// Asks the question on the terminal; anything but a yes is a no. Without a terminal there
 /// is nobody to ask, and nothing is taken as a yes.
-async fn confirmed(question: &str) -> Result<bool, String> {
+async fn confirmed(question: &str) -> Result<bool, Failure> {
     if !io::stdin().is_terminal() {
-        return Err(String::from(
+        return Err(Failure::new(
+            ErrorCode::ConfirmationMissing,
             "the removal needs a confirmation and standard input is no terminal: give --yes \
              to remove without being asked",
         ));
@@ -251,8 +275,14 @@ async fn confirmed(question: &str) -> Result<bool, String> {
     });
     match read.await {
         Ok(Ok(line)) => Ok(is_yes(&line)),
-        Ok(Err(error)) => Err(format!("cannot read the terminal: {error}")),
-        Err(error) => Err(format!("cannot read the terminal: {error}")),
+        Ok(Err(error)) => Err(Failure::new(
+            ErrorCode::Internal,
+            format!("cannot read the terminal: {error}"),
+        )),
+        Err(error) => Err(Failure::new(
+            ErrorCode::Internal,
+            format!("cannot read the terminal: {error}"),
+        )),
     }
 }
 
@@ -569,7 +599,11 @@ fn render_admins(answer: &Value) -> String {
                 text(&admin["fabric_id"]),
                 text(&admin["node_id"]),
                 String::from(if admin["ours"] == true { "yes" } else { "-" }),
-                text(&admin["label"]),
+                // Many administrators leave the label of their fabric empty.
+                match admin["label"].as_str() {
+                    Some("") => String::from("-"),
+                    _ => text(&admin["label"]),
+                },
             ]
         })
         .collect();
@@ -981,7 +1015,7 @@ mod tests {
     fn two_admins() -> serde_json::Value {
         json!({"node": 2, "admins": [
             {"fabric_index": 1, "vendor_id": 65521, "fabric_id": "0000000000000FAB",
-             "node_id": "0000000000000001", "label": "matter-rs", "ours": true,
+             "node_id": "0000000000000001", "label": "", "ours": true,
              "root_public_key": "04aa"},
             {"fabric_index": 2, "vendor_id": 24582, "fabric_id": "00000000000011AA",
              "node_id": "89ABCDEF01234567", "label": "Google Home", "ours": false,
@@ -996,7 +1030,7 @@ mod tests {
         assert_eq!(
             render(&Request::Admins(2), &two_admins()),
             "INDEX  VENDOR  FABRIC            NODE ID           OURS  LABEL\n\
-             1      65521   0000000000000FAB  0000000000000001  yes   matter-rs\n\
+             1      65521   0000000000000FAB  0000000000000001  yes   -\n\
              2      24582   00000000000011AA  89ABCDEF01234567  -     Google Home\n\
              3      -       -                 -                 -     -\n"
         );
@@ -1038,16 +1072,27 @@ mod tests {
 
     #[test]
     fn a_removal_that_cannot_be_confirmed_is_not_asked_for() {
+        // Each by the name the service gives the same refusal.
         let own = removal(&two_admins(), 2, 1, None, None).unwrap_err();
-        assert!(own.contains("this controller's own fabric"), "{own}");
-        assert!(own.contains("matter-rs nodes remove 2"), "{own}");
-        let unknown = removal(&two_admins(), 2, 9, None, None).unwrap_err();
+        assert_eq!(own.code, ErrorCode::OwnFabric);
         assert!(
-            unknown.contains("no administrator with fabric index 9"),
-            "{unknown}"
+            own.message.contains("this controller's own fabric"),
+            "{own}"
         );
+        assert!(own.message.contains("matter-rs nodes remove 2"), "{own}");
+        // Also when the command line names it.
+        assert_eq!(
+            removal(&two_admins(), 2, 1, Some(65521), Some(0xFAB))
+                .unwrap_err()
+                .code,
+            ErrorCode::OwnFabric
+        );
+        let unknown = removal(&two_admins(), 2, 9, None, None).unwrap_err();
+        assert_eq!(unknown.code, ErrorCode::UnknownAdmin);
+        assert_eq!(unknown.details["fabric_index"], 9);
         let unnamed = removal(&two_admins(), 2, 3, None, None).unwrap_err();
-        assert!(unnamed.contains("cannot be confirmed"), "{unnamed}");
+        assert_eq!(unnamed.code, ErrorCode::ConfirmationMissing);
+        assert!(unnamed.message.contains("cannot be confirmed"), "{unnamed}");
         // With both given by hand, an entry the device does not describe can be named.
         assert!(removal(&two_admins(), 2, 3, Some(5), Some(6)).is_ok());
         assert!(removal(&json!({}), 2, 1, None, None).is_err());
