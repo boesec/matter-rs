@@ -282,7 +282,7 @@ const CASES: &[(&str, &[Kind])] = &[
     ),
     (
         "struct_cd_cms_digest_algo_sha1",
-        &[TEST_SIGNER, Kind::InvalidDeclarationSignature],
+        &[Kind::InvalidDeclarationSignature],
     ),
     ("struct_cd_cms_v2", &[Kind::MalformedAttestation]),
     (
@@ -810,8 +810,8 @@ fn details(name: &str, change: impl FnOnce(&mut Evidence)) -> Vec<String> {
     .collect()
 }
 
-/// A declaration with a list of authorized roots that is there but empty authorizes no root;
-/// rs-matter reads such a list as no list at all.
+/// A declaration with a list of authorized roots that is there but empty authorizes no root,
+/// unlike no list at all.
 #[test]
 fn empty_list_of_authorized_roots_is_refused() {
     assert_eq!(
@@ -833,32 +833,53 @@ fn empty_list_of_authorized_roots_is_refused() {
     assert_eq!(check("struct_dac_cert_version_v3"), [TEST_SIGNER]);
 }
 
-/// A declaration whose signed data names SHA-1 as its digest algorithm is refused; rs-matter
-/// only looks at the digest algorithm of the signer.
+/// A declaration names its roots, and the chain ends at none this controller trusts: the
+/// unknown root is the one finding, because there is no root to compare the list with.
+#[test]
+fn list_of_authorized_roots_is_not_compared_with_an_unknown_root() {
+    let vector = Vector::load("struct_cd_authorized_paa_list_count1_valid");
+    let mut kinds: Vec<Kind> = verify(
+        &test_only_crypto(),
+        &vector.evidence(),
+        vector.device(),
+        &TrustRoots::default(),
+        NOW,
+    )
+    .into_iter()
+    .map(|finding| finding.kind)
+    .collect();
+    kinds.sort();
+    assert_eq!(kinds, [Kind::UnknownRoot, TEST_SIGNER]);
+}
+
+/// A declaration whose signed data names SHA-1 as its digest algorithm is refused with a
+/// finding that says so, not as one that cannot be read.
 #[test]
 fn declaration_signed_over_sha1_is_refused() {
     assert_eq!(
         check("struct_cd_cms_digest_algo_sha1"),
-        [TEST_SIGNER, Kind::InvalidDeclarationSignature]
+        [Kind::InvalidDeclarationSignature]
     );
     let found = details("struct_cd_cms_digest_algo_sha1", |_| {});
     assert!(
         found.iter().any(|detail| detail.contains("SHA-256")),
         "{found:?}"
     );
-    assert!(!digest_is_sha256(
-        &Vector::load("struct_cd_cms_digest_algo_sha1").declaration
-    ));
-    assert!(digest_is_sha256(
-        &Vector::load("struct_dac_cert_version_v3").declaration
-    ));
+    assert_eq!(
+        digest_is_sha256(&Vector::load("struct_cd_cms_digest_algo_sha1").declaration),
+        Some(false)
+    );
+    assert_eq!(
+        digest_is_sha256(&Vector::load("struct_dac_cert_version_v3").declaration),
+        Some(true)
+    );
     for garbage in [&[][..], &[0x30, 0x00][..], &[0xDE, 0xAD, 0xBE, 0xEF][..]] {
-        assert!(!digest_is_sha256(garbage));
+        assert_eq!(digest_is_sha256(garbage), None);
     }
 }
 
 /// The basic constraints of a device's certificate must not limit a path length, whether
-/// they say it is no authority explicitly or by default; rs-matter does not look at it.
+/// they say it is no authority explicitly or by default.
 #[test]
 fn dac_with_a_path_length_is_refused() {
     for name in [
@@ -996,7 +1017,7 @@ fn malformed_fallback_beside_matter_attributes_is_refused() {
     );
 }
 
-/// An extended key usage extension, which rs-matter refuses when it is critical, is ignored as
+/// An extended key usage extension, even a critical one, is ignored as
 /// by the reference SDK; the signature still covers it.
 #[test]
 fn extended_key_usage_is_accepted() {

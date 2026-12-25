@@ -52,20 +52,20 @@
 //! # Where the check differs from rs-matter's parsers
 //!
 //! The verdicts follow the reference SDK's commissioner, proven against all of its commissioner
-//! test vectors (`credentials/development/commissioner_dut` of connectedhomeip). Where
-//! rs-matter's parsers judge a case differently, this module adjusts around them, never inside
-//! them:
+//! test vectors (`credentials/development/commissioner_dut` of connectedhomeip). The parsers of
+//! the pinned rs-matter judge the cases below the same way; upstream's do not yet, and none
+//! says why it refuses something. The checks here therefore stay, around the parsers and
+//! never inside them:
 //!
-//! - rs-matter refuses a certificate with a critical extended key usage extension, and one
-//!   whose vendor and product ids are only in the fallback encoding of its common name
-//!   (`Mvid:FFF1 Mpid:8000`, Matter Core Specification, "Encoding of Vendor ID and Product ID
-//!   in subject and issuer fields"). The reference SDK accepts both. The parsers are therefore
-//!   given a copy of the certificate without that extension and with the fallback ids written
-//!   as Matter attributes ([`readable`]); the signature is always checked over the bytes the
-//!   device sent.
-//! - rs-matter accepts a DAC whose basic constraints carry a path length, ignores the digest
-//!   algorithms of the signed declaration, and does not tell an empty list of authorized roots
-//!   from a missing one. Each has a check of its own here.
+//! - A critical extended key usage extension, and vendor and product ids that are only in the
+//!   fallback encoding of the common name (`Mvid:FFF1 Mpid:8000`, Matter Core Specification,
+//!   "Encoding of Vendor ID and Product ID in subject and issuer fields"), are accepted. The
+//!   parsers are given a copy of the certificate without that extension and with the fallback
+//!   ids written as Matter attributes ([`readable`]); the signature is always checked over the
+//!   bytes the device sent.
+//! - A DAC whose basic constraints carry a path length, a declaration signed over another
+//!   digest than SHA-256, and an empty list of authorized roots are refused, each with a
+//!   finding that says so.
 //!
 //! # Trust roots
 //!
@@ -434,12 +434,22 @@ fn check_chain<C: Crypto>(
     now: u64,
     findings: &mut Findings,
 ) -> Option<Chain> {
+    // Requirements with a finding of their own. rs-matter's parser refuses such a certificate
+    // too, but does not say why.
+    let dac_explained = check_requirements(
+        dac_der,
+        "device attestation certificate",
+        limits_path_length(dac_der),
+        findings,
+    );
+    let pai_explained = check_requirements(pai_der, "intermediate certificate", false, findings);
     let dac_readable = readable(dac_der);
     let pai_readable = readable(pai_der);
     let dac = parse(
         dac_der,
         &dac_readable,
         "device attestation certificate",
+        dac_explained,
         findings,
         DacCert::new,
     );
@@ -447,34 +457,13 @@ fn check_chain<C: Crypto>(
         pai_der,
         &pai_readable,
         "product attestation intermediate certificate",
+        pai_explained,
         findings,
         PaiCert::new,
     );
     let (Some((dac, dac_outer)), Some((pai, pai_outer))) = (dac, pai) else {
         return None;
     };
-    // Requirements of the kind that rs-matter's parser does not enforce.
-    if limits_path_length(dac_der) {
-        findings.add(
-            AttestationFindingKind::InvalidCertificateChain,
-            "the basic constraints of the device attestation certificate limit a path length, \
-             which only a certificate authority may",
-        );
-    }
-    for (der, what) in [
-        (dac_der, "device attestation certificate"),
-        (pai_der, "intermediate certificate"),
-    ] {
-        if Outer::split(der).is_some_and(|outer| fallback_ids(outer.subject).is_err()) {
-            findings.add(
-                AttestationFindingKind::InvalidCertificateChain,
-                format!(
-                    "the common name of the {what} names a vendor or product id that is not \
-                     four uppercase hexadecimal digits"
-                ),
-            );
-        }
-    }
     // A certificate that parsed has every field its kind requires.
     let (
         Ok(dac_vendor),
@@ -664,15 +653,41 @@ fn check_validity_of_issuer<E>(valid: Result<bool, E>, what: &str, findings: &mu
     }
 }
 
+/// Checks the requirements of a certificate that have a finding of their own, and returns
+/// whether it breaks one. `path_length` is whether it limits a path length and must not.
+fn check_requirements(der: &[u8], what: &str, path_length: bool, findings: &mut Findings) -> bool {
+    if path_length {
+        findings.add(
+            AttestationFindingKind::InvalidCertificateChain,
+            format!(
+                "the basic constraints of the {what} limit a path length, which only a \
+                 certificate authority may"
+            ),
+        );
+    }
+    let common_name = Outer::split(der).is_some_and(|outer| fallback_ids(outer.subject).is_err());
+    if common_name {
+        findings.add(
+            AttestationFindingKind::InvalidCertificateChain,
+            format!(
+                "the common name of the {what} names a vendor or product id that is not four \
+                 uppercase hexadecimal digits"
+            ),
+        );
+    }
+    path_length || common_name
+}
+
 /// Reads one certificate of the device with rs-matter's parser for its kind, which also
 /// enforces the requirements of the kind. The parser reads `readable`, the certificate as
 /// [`readable`] gives it; the parts its signature is about come from `der`, the bytes the
 /// device sent. A certificate the parser refuses is looked at once more only to name the
-/// finding.
+/// finding; one that is `explained` has a finding that says why already.
 fn parse<'a, 'b, T>(
     der: &'a [u8],
     readable: &'b [u8],
     what: &str,
+    explained: bool,
     findings: &mut Findings,
     parser: impl FnOnce(&'b [u8]) -> Result<T, rs_matter::cert::CertError>,
 ) -> Option<(T, Outer<'a>)> {
@@ -696,7 +711,7 @@ fn parse<'a, 'b, T>(
                         "the {what} is for {subject}, its issuer is named as being for {issuer}"
                     ),
                 );
-            } else {
+            } else if !explained {
                 findings.add(
                     AttestationFindingKind::InvalidCertificateChain,
                     format!("the {what} does not meet the requirements for its kind"),
@@ -791,19 +806,23 @@ fn check_declaration<C: Crypto>(
     chain: Option<&Chain>,
     findings: &mut Findings,
 ) {
-    let Ok(signed) = CmsSignedData::parse(declaration) else {
-        findings.add(
-            AttestationFindingKind::MalformedAttestation,
-            "the certification declaration cannot be read",
-        );
-        return;
-    };
-    if !digest_is_sha256(declaration) {
+    // rs-matter's parser refuses another digest too, but does not say why.
+    let other_digest = digest_is_sha256(declaration) == Some(false);
+    if other_digest {
         findings.add(
             AttestationFindingKind::InvalidDeclarationSignature,
             "the certification declaration is signed over another digest than SHA-256 alone",
         );
     }
+    let Ok(signed) = CmsSignedData::parse(declaration) else {
+        if !other_digest {
+            findings.add(
+                AttestationFindingKind::MalformedAttestation,
+                "the certification declaration cannot be read",
+            );
+        }
+        return;
+    };
 
     match lookup_cd_signing_key(signed.signer_key_id) {
         None => findings.add(
@@ -838,8 +857,7 @@ fn check_declaration<C: Crypto>(
         );
         return;
     };
-    // A list of authorized roots that is there but empty authorizes no root at all; rs-matter
-    // reads it as no list.
+    // A list of authorized roots that is there but empty authorizes no root at all.
     if content.authorized_paa_list_count == 0 && lists_authorized_roots(signed.cd_content) {
         findings.add(
             AttestationFindingKind::DeclarationIdMismatch,
@@ -879,10 +897,12 @@ fn check_declaration<C: Crypto>(
         pai_product_id: chain.pai_product.unwrap_or(0),
         paa_skid: chain.root.unwrap_or([0; KEY_ID_LEN]),
     };
-    // The list of authorized roots can only be compared when the root is known.
+    // The list of authorized roots can only be compared when the root is known, and an empty
+    // one has its finding above.
     let mut content = content;
-    if chain.root.is_none() {
+    if chain.root.is_none() || content.authorized_paa_list_count == 0 {
         content.authorized_paa_list_count = 0;
+        content.authorized_paa_list_present = false;
     }
     if content.validate(&info).is_err() {
         findings.add(
@@ -907,26 +927,23 @@ fn lists_authorized_roots(content: &[u8]) -> bool {
 
 /// Whether the digest algorithms of a signed certification declaration are SHA-256 alone, as
 /// the Matter specification requires ("Certification Declaration", CMS format): the
-/// `digestAlgorithms` of its `SignedData`. `false` for anything that is not shaped like one.
-fn digest_is_sha256(cms: &[u8]) -> bool {
-    let algorithms = || -> Option<bool> {
-        let mut input = cms;
-        let info = expect(&mut input, TAG_SEQUENCE)?;
-        let mut info = info.value;
-        let _content_type = expect(&mut info, TAG_OBJECT_ID)?;
-        let content = expect(&mut info, TAG_CONTEXT_0)?;
-        let mut content = content.value;
-        let signed_data = expect(&mut content, TAG_SEQUENCE)?;
-        let mut signed_data = signed_data.value;
-        let _version = expect(&mut signed_data, TAG_INTEGER)?;
-        let algorithms = expect(&mut signed_data, TAG_SET)?;
-        let mut algorithms = algorithms.value;
-        let algorithm = expect(&mut algorithms, TAG_SEQUENCE)?;
-        let mut algorithm = algorithm.value;
-        let id = expect(&mut algorithm, TAG_OBJECT_ID)?;
-        Some(algorithms.is_empty() && id.value == OID_SHA256)
-    };
-    algorithms().unwrap_or(false)
+/// `digestAlgorithms` of its `SignedData`. `None` for anything that is not shaped like one.
+fn digest_is_sha256(cms: &[u8]) -> Option<bool> {
+    let mut input = cms;
+    let info = expect(&mut input, TAG_SEQUENCE)?;
+    let mut info = info.value;
+    let _content_type = expect(&mut info, TAG_OBJECT_ID)?;
+    let content = expect(&mut info, TAG_CONTEXT_0)?;
+    let mut content = content.value;
+    let signed_data = expect(&mut content, TAG_SEQUENCE)?;
+    let mut signed_data = signed_data.value;
+    let _version = expect(&mut signed_data, TAG_INTEGER)?;
+    let algorithms = expect(&mut signed_data, TAG_SET)?;
+    let mut algorithms = algorithms.value;
+    let algorithm = expect(&mut algorithms, TAG_SEQUENCE)?;
+    let mut algorithm = algorithm.value;
+    let id = expect(&mut algorithm, TAG_OBJECT_ID)?;
+    Some(algorithms.is_empty() && id.value == OID_SHA256)
 }
 
 /// Whether `signature` is the signature of the key `key` over `signed`.

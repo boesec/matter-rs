@@ -68,10 +68,10 @@
 //! # The rs-matter pin and how to upgrade it
 //!
 //! The workspace manifest pins `rs-matter` and `rs-matter-macros` to one git revision of the
-//! fork <https://github.com/boesec/rs-matter>: `f2b61449a59bf2407c32eb2cc1b8fc4fb404258a`, one
-//! commit on top of `a6785099f09055d57bb6185b69c4f67f34b3daf3` of 2026-12-22 of
-//! <https://github.com/project-chip/rs-matter>, which is 0.5.1 plus the unreleased changes up to
-//! that commit. "Why a fork" below says what the one commit is for. Since the split of
+//! fork <https://github.com/boesec/rs-matter>: `f5ab82fcc1e8e581602aee5fe693034b7e876b7e`, the
+//! head of its branch `matter-rs`. That is `a6785099f09055d57bb6185b69c4f67f34b3daf3` of
+//! 2026-12-22 of <https://github.com/project-chip/rs-matter>, 0.5.1 plus the unreleased changes
+//! up to that commit, with the fork's own changes merged on top. "Why a fork" below lists them. Since the split of
 //! rs-matter into micro crates (`rs-matter-tlv`, `rs-matter-dm-core`, `rs-matter-im`,
 //! `rs-matter-node`, `rs-matter-stack` and the others), the `rs-matter` crate is a facade that
 //! re-exports them under the paths this crate has always used; the micro crates are not named
@@ -87,20 +87,36 @@
 //! subscription, and for a moment two when both sides open one, as after a power cut; the
 //! node's other fabrics share the table, and when it is full, live sessions are evicted and
 //! their subscriptions lost (reported upstream with 50 devices:
-//! <https://github.com/project-chip/rs-matter/issues/721>). The fork's one commit adds the
+//! <https://github.com/project-chip/rs-matter/issues/721>). The branch
+//! `feat/max-sessions-256` adds the
 //! Cargo features `max-sessions-128` and `max-sessions-256` and changes nothing for a build
 //! that does not select them. A build with `controller` has 256 sessions, one without keeps 16;
-//! the module `matter` asserts both at compile time. The pin goes back to upstream with the
-//! first upgrade to a revision that has the two features.
+//! the module `matter` asserts both at compile time.
+//!
+//! The fork carries fixes besides. Every change is one branch from the upstream revision with one
+//! commit, ready to be offered upstream on its own, and `matter-rs` merges them all:
+//!
+//! | Branch | Change |
+//! |---|---|
+//! | `feat/max-sessions-256` | The Cargo features `max-sessions-128` and `max-sessions-256` |
+//! | `fix/redact-secret-command-fields` | Payloads that can contain secrets are logged only with the feature `log-tlv-payload` |
+//! | `fix/cd-empty-authorized-paa-list` | An empty list of authorized roots in a certification declaration authorizes no root |
+//! | `fix/cd-digest-algorithms` | A certification declaration must name SHA-256 as its one digest algorithm |
+//! | `fix/dac-path-length` | A device attestation certificate must not limit a path length |
+//! | `fix/dac-pai-extended-key-usage` | A critical extended key usage extension is no reason to refuse a certificate |
+//! | `feat/vid-pid-common-name-fallback` | Vendor and product ids are also read from the common name of a certificate |
+//!
+//! The pin goes back to upstream with the first upgrade to a revision that has all of them.
 //!
 //! To upgrade:
 //!
 //! 1. Read upstream's `CHANGELOG.md` from the pinned revision to the new one and note every
 //!    line marked breaking; the APIs this crate uses are listed under "What this crate uses"
 //!    below. Read the description of every pull request that moves code as well.
-//!    As long as upstream has no `max-sessions-256`, move the fork's commit onto the new
-//!    revision, on a new branch of the fork; as soon as it has, change the URL of both crates
-//!    and of `allow-git` in `deny.toml` back to upstream and delete "Why a fork".
+//!    Move the commit of every fork branch that upstream does not have yet onto the new
+//!    revision and merge them into a new collecting branch; no pinned commit is ever
+//!    rewritten. As soon as upstream has all of them, change the URL of both crates and of
+//!    `allow-git` in `deny.toml` back to upstream and delete "Why a fork".
 //! 2. Change the `rev` of both crates in the workspace manifest and run `cargo update -p
 //!    rs-matter -p rs-matter-macros`: the lockfile entries of the micro crates follow (or
 //!    delete every `rs-matter*` lockfile entry and let cargo resolve).
@@ -249,6 +265,20 @@
 //! for that. What rs-matter derives from the table size: the CASE sessions a fabric is
 //! guaranteed (`CapabilityMinima` in Basic Information, 51 instead of 3) and the handshakes that
 //! initiators can share at once.
+//!
+//! **`f2b6144` (2026-12-25) to the fork's `f5ab82f` (2026-12-26).** No upstream change; the pin
+//! moved from the branch of the session features to the collecting branch with the fork's six
+//! other changes (see "Why a fork"). What they meant here:
+//!
+//! - rs-matter's parsers now refuse a certificate that limits a path length or has a malformed
+//!   id in its common name, and a declaration over another digest, before this crate looks at
+//!   them. The attestation check names the reason first and then parses, so that the finding
+//!   still says why; the findings about the declaration's signer no longer come with it.
+//! - `CertificationElements` has a field `authorized_paa_list_present`. The check clears it
+//!   together with the count when the root of the chain is unknown; otherwise a device whose
+//!   only finding is the unknown root would also count as one its declaration does not cover.
+//! - The identity protection key is no longer in rs-matter's `debug` and `trace` lines (see
+//!   "Secrets").
 //!
 //! # Node bring-up
 //!
@@ -569,19 +599,19 @@
 //! # Secrets
 //!
 //! No log line of this crate contains the passcode, the pairing code or key material. rs-matter's
-//! log statements are audited at every pinned revision (last at `a678509`): the only ones that
+//! log statements are audited at every pinned revision (last at `f5ab82f`): the only ones that
 //! print the pairing code or the QR text are `Matter::print_standard_qr_text`,
 //! `print_standard_qr_code` and `print_standard_nfc_ndef`, which this crate never calls; the
 //! commissioning data's `Debug` output is rs-matter's redacting `CryptoSensitive` wrapper.
 //!
-//! One exception, at the levels `debug` and `trace` only: rs-matter logs the fields of every
-//! command it sends or receives at `debug` and the unencrypted content of messages at `trace`.
-//! The `AddNOC` command carries a fabric's identity protection key, so that key appears in such
-//! a line when the node is commissioned into a fabric and when the controller commissions a
-//! device into its own. Nothing of it is logged at `info` and above, and the pairing code of a
-//! device, its passcode and the private keys of the controller's certificate authority appear
-//! at no level (a test over the captured log of a commissioning checks all of this). A product
-//! that must not have the key in its log keeps rs-matter's log targets at `info`.
+//! Upstream logs the fields of every command at `debug` and the unencrypted content of messages
+//! at `trace`, among them a fabric's identity protection key in `AddNOC`. The pinned revision
+//! hides such payloads at every level, unless its feature `log-tlv-payload` is enabled, which
+//! this crate never does. Cargo unifies features, so another crate of a build could still
+//! enable it: a product that must not have the key in its log keeps rs-matter's log targets at
+//! `info` all the same. The pairing code of a device, its passcode and the private keys of the
+//! controller's certificate authority are never logged. A test over the captured log of a
+//! commissioning, all levels included, checks this and the identity protection key.
 //!
 //! [`Running::pairing_info`] and
 //! [`pairing_info_for`] compute the codes with rs-matter's own payload and manual-code
