@@ -50,8 +50,26 @@ trust_dir = "paa"        # optional: more trusted root certificates
 At the first start in controller mode the controller creates its fabric: a random fabric id, its
 own certificate authority (a root and an intermediate certificate) and the controller as node
 `1`. The fabric is one more fabric of the node; the bridge does not count it as "commissioned",
-so the bridge stays commissionable until an ecosystem joins it. A service that goes back to
-bridge mode keeps the fabric and the nodes in its state directory and does not use them.
+so the bridge stays commissionable until an ecosystem joins it.
+
+### Changing the mode on a state directory
+
+A service that goes back to `mode = "bridge"` keeps the fabric and the nodes in its state
+directory and does not use them: no controller runs, the bridge does not count the fabric, and
+a bridge that no ecosystem has joined is not commissioned and has its window open. Back in
+controller mode the controller is the one that left, on the same fabric with the same nodes.
+This holds for a build with `role-controller`.
+
+**A build without `role-controller` on such a state directory** does not know the controller's
+fabric from the fabric of an ecosystem. It counts it: the bridge takes itself for commissioned
+(`commissioned` is true and `fabric_count` is one too high, in the management API and on the
+broker), keeps its commissioning window closed after a start and does not log that it waits to
+be commissioned. Nothing is lost by it, and the ecosystems that were paired go on working. To
+pair an ecosystem with such a bridge, open the window by hand with
+`matter-rs commissioning open`; the count stays one too high. Running a build with
+`role-controller` on the state directory again, in either mode, puts it right. So keep a state
+directory that has seen controller mode with builds that have the role, or start a bridge-only
+build on a state directory of its own.
 
 ## Operating it: `matter-rs nodes`
 

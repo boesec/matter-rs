@@ -2996,6 +2996,218 @@ mod controller {
         assert!(!log.contains(TOKEN), "the log contains the token");
     }
 
+    /// One state directory, three starts: controller mode with no ecosystem paired, bridge
+    /// mode, controller mode again. The controller's fabric is the node's own business: in
+    /// neither mode does the bridge count it or take itself for commissioned because of it,
+    /// whatever is asked (the log, the management API, the broker), and the controller that
+    /// comes back is the one that left.
+    #[cfg(all(feature = "mgmt-api", feature = "adapter-mqtt"))]
+    #[test]
+    fn the_mode_changes_on_one_state_directory() {
+        use std::net::{SocketAddr, TcpStream};
+        use std::sync::mpsc;
+
+        use rumqttc::{Client, Event, Incoming, MqttOptions, QoS};
+
+        const WAIT: Duration = Duration::from_secs(60);
+
+        fn get(address: SocketAddr, path: &str) -> (u16, serde_json::Value) {
+            let mut stream = TcpStream::connect(address).expect("connect to the management API");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .expect("set the read timeout");
+            let request =
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            stream
+                .write_all(request.as_bytes())
+                .expect("send the request");
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).expect("read the answer");
+            let (head, body) = answer
+                .split_once("\r\n\r\n")
+                .unwrap_or_else(|| panic!("not an HTTP answer: {answer:?}"));
+            let status = head
+                .split_whitespace()
+                .nth(1)
+                .and_then(|code| code.parse().ok())
+                .unwrap_or_else(|| panic!("no status code in {head:?}"));
+            let json = serde_json::from_str(body)
+                .unwrap_or_else(|error| panic!("{path}: no JSON ({error}): {body}"));
+            (status, json)
+        }
+
+        /// What the instance publishes about its commissioning on a broker that has seen
+        /// nothing else: the values at the moment the window is reported open. A value that
+        /// says the node is part of a fabric fails the test whenever it is seen.
+        fn published(port: u16) {
+            let mut options = MqttOptions::new("mode-test", "127.0.0.1", port);
+            options.set_keep_alive(Duration::from_secs(5));
+            let (client, mut connection) = Client::new(options, 64);
+            let (messages_tx, messages) = mpsc::channel::<(String, String)>();
+            std::thread::spawn(move || {
+                for event in connection.iter() {
+                    match event {
+                        Ok(Event::Incoming(Incoming::Publish(publish))) => {
+                            let payload = String::from_utf8_lossy(&publish.payload).into_owned();
+                            if messages_tx.send((publish.topic, payload)).is_err() {
+                                return;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(_) => return,
+                    }
+                }
+            });
+            client
+                .subscribe("matter/status/commissioning/#", QoS::AtMostOnce)
+                .expect("subscribe to the instance");
+            let deadline = Instant::now() + WAIT;
+            let (mut commissioned, mut fabrics, mut window) = (None, None, None);
+            while (commissioned, fabrics, window) != (Some(false), Some(0), Some(true)) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let (topic, payload) = messages.recv_timeout(remaining).unwrap_or_else(|_| {
+                    panic!(
+                        "the broker has commissioned {commissioned:?}, fabric_count {fabrics:?}, \
+                         window_open {window:?}"
+                    )
+                });
+                let value = serde_json::from_str::<serde_json::Value>(&payload)
+                    .ok()
+                    .and_then(|json| json.get("val").cloned())
+                    .unwrap_or_else(|| panic!("{topic}: no status object: {payload}"));
+                match topic.as_str() {
+                    "matter/status/commissioning/commissioned" => {
+                        assert_eq!(value, false, "{topic} {payload}");
+                        commissioned = value.as_bool();
+                    }
+                    "matter/status/commissioning/fabric_count" => {
+                        assert_eq!(value, 0, "{topic} {payload}");
+                        fabrics = value.as_u64();
+                    }
+                    "matter/status/commissioning/window_open" => window = value.as_bool(),
+                    _ => {}
+                }
+            }
+            let _ = client.disconnect();
+        }
+
+        /// Starts the service in `mode` on a broker of its own and checks what the bridge
+        /// says about its commissioning. The service is returned running.
+        fn start(config: &Path, mode: &str) -> (Service, SocketAddr) {
+            let port = crate::common::broker::start_broker();
+            write_private(
+                config,
+                &format!(
+                    "mode = \"{mode}\"\n\n\
+                     [node]\npasscode = {PASSCODE}\ndiscriminator = 2049\n\n\
+                     [network]\nipv4 = true\nipv6 = false\nport = 0\n\n\
+                     [state]\ndir = \"state\"\n\n\
+                     [log]\nlevel = \"debug\"\n\n\
+                     [bridge]\n\n\
+                     [controller.attestation.dcl]\nenabled = false\n\n\
+                     [management]\nenabled = true\nlisten = \"127.0.0.1:0\"\n\n\
+                     [adapters.home]\nkind = \"mqtt\"\nurl = \"mqtt://127.0.0.1:{port}\"\n{}",
+                    super::device("lamp")
+                ),
+            );
+            let service = Service::start(config);
+            let line = service.wait_for("management API listening", START_TIMEOUT);
+            let address: SocketAddr = line
+                .split_whitespace()
+                .find_map(|word| word.strip_prefix("address="))
+                .and_then(|address| address.parse().ok())
+                .unwrap_or_else(|| panic!("no address in {line:?}"));
+            service.wait_for(READY, START_TIMEOUT);
+            if mode == "controller" {
+                service.wait_for(STARTED, START_TIMEOUT);
+            }
+
+            // The log, the API and the broker agree: nobody has commissioned the bridge.
+            service.wait_for("the node is not commissioned yet", START_TIMEOUT);
+            let deadline = Instant::now() + START_TIMEOUT;
+            loop {
+                let (code, status) = get(address, "/api/v1/status");
+                assert_eq!(code, 200, "{status}");
+                let node = &status["node"];
+                assert_ne!(node["commissioned"], true, "{mode}: {status}");
+                assert!(
+                    node["fabric_count"].is_null() || node["fabric_count"] == 0,
+                    "{mode}: {status}"
+                );
+                if node["running"] == true && node["window_open"] == true {
+                    assert_eq!(node["commissioned"], false, "{mode}: {status}");
+                    assert_eq!(node["fabric_count"], 0, "{mode}: {status}");
+                    assert_eq!(status["mode"], mode, "{status}");
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{mode}: the window never opened: {status}"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let (code, pairing) = get(address, "/api/v1/pairing");
+            assert_eq!(code, 200, "{pairing}");
+            assert_eq!(pairing["commissioned"], false, "{mode}: {pairing}");
+            published(port);
+            (service, address)
+        }
+
+        fn stop(service: Service) -> String {
+            service.signal("TERM");
+            let (status, output, _) = service.wait_exit(STOP_TIMEOUT);
+            let output = output.join("\n");
+            assert!(status.success(), "{output}");
+            output
+        }
+
+        let directory = scratch("controller-mode-change");
+        let config = directory.join("config.toml");
+        let state = directory.join("state");
+
+        // Controller mode on a fresh state directory: the fabric comes into being.
+        let (service, address) = start(&config, "controller");
+        let (code, first) = json_of(nodes(&state).args(["--json", "status"]));
+        assert_eq!(code, Some(0), "{first}");
+        assert_eq!(first["state"], "running");
+        let fabric = first["fabric"].clone();
+        assert!(fabric["fabric_id"].is_string(), "{first}");
+        let (code, status) = get(address, "/api/v1/status");
+        assert_eq!(code, 200, "{status}");
+        assert_eq!(status["controller"]["state"], "running", "{status}");
+        stop(service);
+
+        // Bridge mode on the same state: the fabric is in the node's table and is nobody's
+        // commissioning. No controller answers, by no route.
+        let (service, address) = start(&config, "bridge");
+        let (code, status) = get(address, "/api/v1/status");
+        assert_eq!(code, 200, "{status}");
+        assert!(status["controller"].is_null(), "{status}");
+        let (code, refused) = get(address, "/api/v1/controller");
+        assert_eq!(code, 409, "{refused}");
+        assert_eq!(refused["error"], "not_controller_mode");
+        assert!(!socket(&state).exists(), "a control socket in bridge mode");
+        let (code, text) = run_once(nodes(&state).arg("status"));
+        assert_eq!(code, Some(1), "{text}");
+        assert!(text.contains("no matter-rs controller runs"), "{text}");
+        let log = stop(service);
+        assert!(!log.contains("controller started"), "{log}");
+
+        // Controller mode again: the same fabric, the same controller.
+        let (service, _) = start(&config, "controller");
+        let (code, again) = json_of(nodes(&state).args(["--json", "status"]));
+        assert_eq!(code, Some(0), "{again}");
+        assert_eq!(again["state"], "running");
+        assert_eq!(
+            again["fabric"], fabric,
+            "the controller is on another fabric"
+        );
+        let (code, listed) = json_of(nodes(&state).args(["--json", "list"]));
+        assert_eq!(code, Some(0), "{listed}");
+        assert_eq!(listed["nodes"], serde_json::json!([]));
+        stop(service);
+    }
+
     #[cfg(feature = "mgmt-api")]
     #[test]
     fn the_management_api_names_bridge_mode() {
