@@ -8,8 +8,9 @@ use rs_matter::crypto::{
 };
 
 use super::{
-    CHALLENGE_LEN, DeviceIds, Evidence, Findings, NONCE_LEN, Outer, TrustRoots, build_time,
-    check_chain, paa_key_id, read_elements, time_for_validity, verify,
+    CHALLENGE_LEN, DeviceIds, Evidence, Findings, MatterIds, NONCE_LEN, Outer, TrustRoots,
+    build_time, check_chain, digest_is_sha256, fallback_ids, id_after, limits_path_length,
+    paa_key_id, read_elements, readable, time_for_validity, verify,
 };
 use crate::tlv::encode;
 
@@ -131,7 +132,10 @@ fn roots(certificates: &[Vec<u8>]) -> TrustRoots {
 
 /// The test root every vector chains to.
 fn test_roots() -> TrustRoots {
-    roots(&[paa("Chip-Test-PAA-FFF1-Cert.der")])
+    roots(&[
+        paa("Chip-Test-PAA-FFF1-Cert.der"),
+        paa("Chip-Test-PAA-NoVID-Cert.der"),
+    ])
 }
 
 fn kinds_of(evidence: &Evidence, device: DeviceIds, roots: &TrustRoots, now: u64) -> Vec<Kind> {
@@ -159,8 +163,9 @@ fn check(name: &str) -> Vec<Kind> {
 /// The one finding every vector has: the SDK signs its test declarations with its test key.
 const TEST_SIGNER: Kind = Kind::TestDeclarationSigner;
 
-/// Every vector with the findings it must have, besides [`TEST_SIGNER`] where the
-/// declaration is readable and signed by the test key.
+/// Vectors with the findings they must have, besides [`TEST_SIGNER`] where the declaration
+/// is readable and signed by the test key. [`every_vector_has_the_sdks_verdict`] covers the
+/// verdict of all of them.
 const CASES: &[(&str, &[Kind])] = &[
     // Devices a commissioner must accept.
     ("struct_dac_cert_version_v3", &[TEST_SIGNER]),
@@ -171,6 +176,14 @@ const CASES: &[(&str, &[Kind])] = &[
     ("struct_cd_provisional_cd", &[TEST_SIGNER]),
     // The Matter attributes win over what the common name says.
     ("struct_dac_vidpid_fallback_encoding_15", &[TEST_SIGNER]),
+    // The ids in the fallback encoding of the common name.
+    ("struct_dac_vidpid_fallback_encoding_01", &[TEST_SIGNER]),
+    ("struct_pai_vidpid_fallback_encoding_01", &[TEST_SIGNER]),
+    // An extended key usage is ignored.
+    ("struct_dac_ext_extended_key_usage_present", &[TEST_SIGNER]),
+    ("struct_pai_ext_extended_key_usage_present", &[TEST_SIGNER]),
+    // A device of the other test root of the SDK.
+    ("struct_cd_origin_pid_vid_correct", &[TEST_SIGNER]),
     // The root of the chain is in no trust store, and its intermediate is younger than the
     // device's certificate.
     (
@@ -216,6 +229,14 @@ const CASES: &[(&str, &[Kind])] = &[
         "struct_dac_ext_akid_missing",
         &[Kind::InvalidCertificateChain, TEST_SIGNER],
     ),
+    (
+        "struct_dac_ext_basic_pathlen0",
+        &[Kind::InvalidCertificateChain, TEST_SIGNER],
+    ),
+    (
+        "struct_dac_vidpid_fallback_encoding_06",
+        &[Kind::InvalidCertificateChain, TEST_SIGNER],
+    ),
     // A certificate that is no certificate.
     (
         "struct_dac_fuzzed_akid_malformed",
@@ -239,6 +260,10 @@ const CASES: &[(&str, &[Kind])] = &[
         &[TEST_SIGNER, Kind::DeclarationIdMismatch],
     ),
     (
+        "struct_cd_authorized_paa_list_count0",
+        &[TEST_SIGNER, Kind::DeclarationIdMismatch],
+    ),
+    (
         "struct_dac_subject_pid_mismatch",
         &[TEST_SIGNER, Kind::DeclarationIdMismatch],
     ),
@@ -255,6 +280,10 @@ const CASES: &[(&str, &[Kind])] = &[
         "struct_cd_official_cd",
         &[TEST_SIGNER, Kind::InvalidDeclarationSignature],
     ),
+    (
+        "struct_cd_cms_digest_algo_sha1",
+        &[TEST_SIGNER, Kind::InvalidDeclarationSignature],
+    ),
     ("struct_cd_cms_v2", &[Kind::MalformedAttestation]),
     (
         "struct_cd_format_version_2",
@@ -262,33 +291,24 @@ const CASES: &[(&str, &[Kind])] = &[
     ),
 ];
 
-/// A vector the reference SDK accepts and this check does not: the vendor and product ids
-/// are written into the common name of the certificate ("Mvid:FFF1 Mpid:8000") in place of
-/// the Matter attributes, which the specification allows and rs-matter's certificate parser
-/// does not read. Such a device is refused; the case pins that it is refused loudly.
-const KNOWN_DEVIATION: &str = "struct_dac_vidpid_fallback_encoding_01";
+/// The vectors the reference SDK's commissioner accepts although their files say a device
+/// must be refused: the files describe what a device must do, and a commissioner must ignore
+/// these fields or cannot check them without the Distributed Compliance Ledger. The list and
+/// its reasons are the SDK's own, in `RunCommissionerDUTVectorsTest` of
+/// <https://github.com/project-chip/connectedhomeip/blob/7d9f8b4f6f545453845355e50f747ef0d9fa2531/src/credentials/tests/TestCommissionerDUTVectors.cpp>.
+const COMMISSIONER_ACCEPTS: &[&str] = &[
+    // Needs the ledger.
+    "struct_cd_device_type_id_mismatch",
+    "struct_cd_cert_id_mismatch",
+    // Commissioners ignore these fields of the declaration.
+    "struct_cd_security_info_wrong",
+    "struct_cd_security_level_wrong",
+    "struct_cd_version_number_wrong",
+];
 
-#[test]
-fn every_vector_has_exactly_its_findings() {
-    for (name, expected) in CASES {
-        let mut expected = expected.to_vec();
-        expected.sort();
-        assert_eq!(check(name), expected, "{name}");
-        // What the SDK says about the case: a device it accepts has no finding but the test
-        // signer, a device it refuses has one more.
-        let accepted = expected == [TEST_SIGNER];
-        assert_eq!(Vector::load(name).success, accepted, "{name}");
-    }
-    assert!(Vector::load(KNOWN_DEVIATION).success);
-    assert_eq!(
-        check(KNOWN_DEVIATION),
-        [Kind::InvalidCertificateChain, TEST_SIGNER]
-    );
-}
-
-#[test]
-fn every_vector_file_is_a_case() {
-    let mut files: Vec<String> = std::fs::read_dir(vectors())
+/// The names of all vector files.
+fn vector_names() -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(vectors())
         .expect("the vectors")
         .map(|entry| {
             entry
@@ -299,14 +319,42 @@ fn every_vector_file_is_a_case() {
         })
         .filter_map(|name| name.strip_suffix(".json").map(str::to_owned))
         .collect();
-    files.sort();
-    let mut cases: Vec<String> = CASES
-        .iter()
-        .map(|(name, _)| (*name).to_owned())
-        .chain([KNOWN_DEVIATION.to_owned()])
-        .collect();
-    cases.sort();
-    assert_eq!(files, cases);
+    names.sort();
+    names
+}
+
+/// Every commissioner vector of the reference SDK gets the SDK's verdict: a device the SDK's
+/// commissioner accepts has no finding but the test signer of its declaration, any other has
+/// at least one more. The trust store is the SDK's test store, its two test roots.
+#[test]
+fn every_vector_has_the_sdks_verdict() {
+    let names = vector_names();
+    assert_eq!(names.len(), 159, "all commissioner vectors of the SDK");
+    for name in COMMISSIONER_ACCEPTS {
+        assert!(names.iter().any(|known| known == name), "{name}");
+    }
+    let mut differing = Vec::new();
+    for name in &names {
+        let sdk_accepts =
+            Vector::load(name).success || COMMISSIONER_ACCEPTS.contains(&name.as_str());
+        let kinds = check(name);
+        let accepted = kinds.iter().all(|kind| *kind == TEST_SIGNER);
+        if accepted != sdk_accepts {
+            differing.push(format!(
+                "{name}: the SDK accepts {sdk_accepts}, found {kinds:?}"
+            ));
+        }
+    }
+    assert!(differing.is_empty(), "{differing:#?}");
+}
+
+#[test]
+fn every_vector_has_exactly_its_findings() {
+    for (name, expected) in CASES {
+        let mut expected = expected.to_vec();
+        expected.sort();
+        assert_eq!(check(name), expected, "{name}");
+    }
 }
 
 /// What a device with rs-matter's test credentials answers: the example credentials of the
@@ -743,4 +791,244 @@ fn readers_take_any_bytes() {
     }
     assert!(Outer::split(&vector.dac).is_some());
     assert!(read_elements(&vector.elements(&NONCE)).is_some());
+}
+
+/// The details of the findings of a vector, after its evidence was changed by `change`.
+fn details(name: &str, change: impl FnOnce(&mut Evidence)) -> Vec<String> {
+    let vector = Vector::load(name);
+    let mut evidence = vector.evidence();
+    change(&mut evidence);
+    verify(
+        &test_only_crypto(),
+        &evidence,
+        vector.device(),
+        &test_roots(),
+        NOW,
+    )
+    .into_iter()
+    .map(|finding| finding.detail)
+    .collect()
+}
+
+/// A declaration with a list of authorized roots that is there but empty authorizes no root;
+/// rs-matter reads such a list as no list at all.
+#[test]
+fn empty_list_of_authorized_roots_is_refused() {
+    assert_eq!(
+        check("struct_cd_authorized_paa_list_count0"),
+        [TEST_SIGNER, Kind::DeclarationIdMismatch]
+    );
+    let found = details("struct_cd_authorized_paa_list_count0", |_| {});
+    assert!(
+        found
+            .iter()
+            .any(|detail| detail.contains("empty list of authorized roots")),
+        "{found:?}"
+    );
+    // A list that names the root, and no list at all, are fine.
+    assert_eq!(
+        check("struct_cd_authorized_paa_list_count1_valid"),
+        [TEST_SIGNER]
+    );
+    assert_eq!(check("struct_dac_cert_version_v3"), [TEST_SIGNER]);
+}
+
+/// A declaration whose signed data names SHA-1 as its digest algorithm is refused; rs-matter
+/// only looks at the digest algorithm of the signer.
+#[test]
+fn declaration_signed_over_sha1_is_refused() {
+    assert_eq!(
+        check("struct_cd_cms_digest_algo_sha1"),
+        [TEST_SIGNER, Kind::InvalidDeclarationSignature]
+    );
+    let found = details("struct_cd_cms_digest_algo_sha1", |_| {});
+    assert!(
+        found.iter().any(|detail| detail.contains("SHA-256")),
+        "{found:?}"
+    );
+    assert!(!digest_is_sha256(
+        &Vector::load("struct_cd_cms_digest_algo_sha1").declaration
+    ));
+    assert!(digest_is_sha256(
+        &Vector::load("struct_dac_cert_version_v3").declaration
+    ));
+    for garbage in [&[][..], &[0x30, 0x00][..], &[0xDE, 0xAD, 0xBE, 0xEF][..]] {
+        assert!(!digest_is_sha256(garbage));
+    }
+}
+
+/// The basic constraints of a device's certificate must not limit a path length, whether
+/// they say it is no authority explicitly or by default; rs-matter does not look at it.
+#[test]
+fn dac_with_a_path_length_is_refused() {
+    for name in [
+        "struct_dac_ext_basic_ca_missing",
+        "struct_dac_ext_basic_pathlen0",
+        "struct_dac_ext_basic_pathlen1",
+        "struct_dac_ext_basic_pathlen2",
+        "struct_dac_ext_basic_pathlen_presence_wrong",
+    ] {
+        assert_eq!(
+            check(name),
+            [Kind::InvalidCertificateChain, TEST_SIGNER],
+            "{name}"
+        );
+        assert!(limits_path_length(&Vector::load(name).dac), "{name}");
+        let found = details(name, |_| {});
+        assert!(
+            found.iter().any(|detail| detail.contains("path length")),
+            "{name}: {found:?}"
+        );
+    }
+    // An intermediate must have one, and a valid device's certificate has none.
+    assert_eq!(check("struct_pai_ext_basic_pathlen0"), [TEST_SIGNER]);
+    let valid = Vector::load("struct_dac_cert_version_v3");
+    assert!(!limits_path_length(&valid.dac));
+    assert!(limits_path_length(&valid.pai));
+    assert!(!limits_path_length(&[0x30, 0x00]));
+}
+
+/// Vendor and product ids written only into the common name, in the fallback encoding the
+/// specification allows, are read as the reference SDK reads them.
+#[test]
+fn vid_pid_fallback_encoding_is_accepted() {
+    for kind in ["dac", "pai"] {
+        for case in ["01", "02", "03", "04", "05", "11", "18"] {
+            let name = format!("struct_{kind}_vidpid_fallback_encoding_{case}");
+            assert_eq!(check(&name), [TEST_SIGNER], "{name}");
+        }
+        // Prefixes without a valid id, ids in lowercase, a product id but no vendor id in
+        // the Matter attributes: refused, as by the SDK.
+        for case in [
+            "06", "07", "08", "09", "10", "12", "13", "14", "16", "17", "19",
+        ] {
+            let name = format!("struct_{kind}_vidpid_fallback_encoding_{case}");
+            assert!(!Vector::load(&name).success, "{name}");
+            assert!(check(&name).len() > 1, "{name}");
+        }
+    }
+
+    // The ids end up in the chain.
+    for (name, dac_product, pai_product) in [
+        (
+            "struct_dac_vidpid_fallback_encoding_01",
+            0x00B1,
+            Some(0x00B1),
+        ),
+        (
+            "struct_pai_vidpid_fallback_encoding_01",
+            0x00B1,
+            Some(0x00B1),
+        ),
+        (
+            "struct_dac_vidpid_fallback_encoding_18",
+            0x0001,
+            Some(0x0001),
+        ),
+    ] {
+        let vector = Vector::load(name);
+        let mut findings = Findings::default();
+        let chain = check_chain(
+            &test_only_crypto(),
+            &vector.dac,
+            &vector.pai,
+            &test_roots(),
+            NOW,
+            &mut findings,
+        )
+        .expect("a chain");
+        assert!(findings.0.is_empty(), "{name}: {:?}", findings.0);
+        assert_eq!(chain.dac_vendor, 0xFFF1, "{name}");
+        assert_eq!(chain.pai_vendor, 0xFFF1, "{name}");
+        assert_eq!(chain.dac_product, dac_product, "{name}");
+        assert_eq!(chain.pai_product, pai_product, "{name}");
+    }
+
+    // The rules of the fallback, one by one.
+    assert_eq!(id_after(b"x Mvid:FFF1 y", b"Mvid:"), Ok(Some(0xFFF1)));
+    assert_eq!(id_after(b"Mvid:FFF1Mpid:00B1", b"Mpid:"), Ok(Some(0x00B1)));
+    assert_eq!(id_after(b"Mvid:fff1", b"Mvid:"), Err(()));
+    assert_eq!(id_after(b"Mvid:FF1", b"Mvid:"), Err(()));
+    assert_eq!(id_after(b"Mvid:", b"Mvid:"), Err(()));
+    // The first valid one counts, an invalid one before it does not matter.
+    assert_eq!(id_after(b"Mvid:XYZ Mvid:FFF2", b"Mvid:"), Ok(Some(0xFFF2)));
+    assert_eq!(id_after(b"MVID:FFF1", b"Mvid:"), Ok(None));
+    assert_eq!(id_after(b"", b"Mvid:"), Ok(None));
+    let subject = |name: &str| {
+        let vector = Vector::load(name);
+        Outer::split(&vector.dac)
+            .expect("a certificate")
+            .subject
+            .to_vec()
+    };
+    assert_eq!(
+        fallback_ids(&subject("struct_dac_vidpid_fallback_encoding_03")),
+        Ok(Some(MatterIds {
+            vendor: Some(0xFFF1),
+            product: Some(0x00B1)
+        }))
+    );
+    assert_eq!(
+        fallback_ids(&subject("struct_dac_vidpid_fallback_encoding_07")),
+        Err(())
+    );
+    assert_eq!(
+        fallback_ids(&subject("struct_dac_cert_version_v3")),
+        Ok(None)
+    );
+}
+
+/// A certificate whose common name has a malformed fallback encoding is refused even when its
+/// Matter attributes carry the ids, as by the reference SDK.
+#[test]
+fn malformed_fallback_beside_matter_attributes_is_refused() {
+    let found = details("struct_dac_vidpid_fallback_encoding_15", |evidence| {
+        let at = evidence
+            .dac
+            .windows(9)
+            .position(|window| window == b"Mvid:FFF2")
+            .expect("the fallback in the common name");
+        evidence.dac[at + 6] = b'f';
+    });
+    assert!(
+        found.iter().any(|detail| detail.contains("common name")),
+        "{found:?}"
+    );
+}
+
+/// An extended key usage extension, which rs-matter refuses when it is critical, is ignored as
+/// by the reference SDK; the signature still covers it.
+#[test]
+fn extended_key_usage_is_accepted() {
+    for name in [
+        "struct_dac_ext_extended_key_usage_present",
+        "struct_pai_ext_extended_key_usage_present",
+    ] {
+        assert_eq!(check(name), [TEST_SIGNER], "{name}");
+    }
+
+    let dac = Vector::load("struct_dac_ext_extended_key_usage_present").dac;
+    let copy = readable(&dac);
+    assert!(copy.len() < dac.len());
+    assert!(Outer::split(&copy).is_some());
+    // A certificate without anything to change is used as it is.
+    let valid = Vector::load("struct_dac_cert_version_v3").dac;
+    assert!(matches!(readable(&valid), std::borrow::Cow::Borrowed(_)));
+
+    // The extension is part of what the intermediate signed.
+    let found = details("struct_dac_ext_extended_key_usage_present", |evidence| {
+        let at = evidence
+            .dac
+            .windows(3)
+            .position(|window| window == [0x55, 0x1D, 0x25])
+            .expect("the extension");
+        // The last byte of its value.
+        evidence.dac[at + 3 + 3 + 23] ^= 0x01;
+    });
+    assert!(
+        found
+            .iter()
+            .any(|detail| detail.contains("not signed by the intermediate")),
+        "{found:?}"
+    );
 }

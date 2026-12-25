@@ -29,14 +29,16 @@
 //! |---|---|
 //! | The responses and the attestation elements can be read | `malformed-attestation` |
 //! | DAC and PAI are X.509 certificates that meet the requirements for their kind | `invalid-certificate-chain` |
+//! | The DAC's basic constraints carry no path length | `invalid-certificate-chain` |
 //! | The PAI signed the DAC, the PAA signed the PAI | `invalid-certificate-chain` |
 //! | The PAA that signed the PAI is a trusted root | `unknown-root` |
 //! | The DAC is valid now; PAI and PAA were valid when the DAC was issued | `certificate-expired` |
 //! | Vendor and product ids agree along the chain | `certificate-id-mismatch` |
 //! | The elements echo the controller's nonce | `nonce-mismatch` |
 //! | The DAC's key signed the elements and the session's challenge | `invalid-attestation-signature` |
-//! | The certification declaration is signed by a key of the CSA | `unknown-declaration-signer`, `test-declaration-signer`, `invalid-declaration-signature` |
+//! | The certification declaration is signed by a key of the CSA, over a SHA-256 digest | `unknown-declaration-signer`, `test-declaration-signer`, `invalid-declaration-signature` |
 //! | The declaration covers the vendor and product ids of the device and of its certificates | `declaration-id-mismatch` |
+//! | A list of authorized roots in the declaration, even an empty one, names the chain's root | `declaration-id-mismatch` |
 //!
 //! The validity of the chain is judged as the reference SDK does: the device's own
 //! certificate against the clock, its issuers against the day the device's certificate was
@@ -46,6 +48,24 @@
 //! The parsers of the certificates and of the certification declaration, the keys the CSA
 //! signs declarations with and the signature primitives are rs-matter's. This module adds the
 //! exchange, the chain, the signature over the elements and the mapping to findings.
+//!
+//! # Where the check differs from rs-matter's parsers
+//!
+//! The verdicts follow the reference SDK's commissioner, proven against all of its commissioner
+//! test vectors (`credentials/development/commissioner_dut` of connectedhomeip). Where
+//! rs-matter's parsers judge a case differently, this module adjusts around them, never inside
+//! them:
+//!
+//! - rs-matter refuses a certificate with a critical extended key usage extension, and one
+//!   whose vendor and product ids are only in the fallback encoding of its common name
+//!   (`Mvid:FFF1 Mpid:8000`, Matter Core Specification, "Encoding of Vendor ID and Product ID
+//!   in subject and issuer fields"). The reference SDK accepts both. The parsers are therefore
+//!   given a copy of the certificate without that extension and with the fallback ids written
+//!   as Matter attributes ([`readable`]); the signature is always checked over the bytes the
+//!   device sent.
+//! - rs-matter accepts a DAC whose basic constraints carry a path length, ignores the digest
+//!   algorithms of the signed declaration, and does not tell an empty list of authorized roots
+//!   from a missing one. Each has a check of its own here.
 //!
 //! # Trust roots
 //!
@@ -64,6 +84,7 @@
 //! The attestation challenge is key material of the session. It is used to verify the
 //! signature and appears in no finding, log line or error; [`Evidence`] has no `Debug`.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::rc::Rc;
@@ -112,6 +133,10 @@ const ROOT_ENDPOINT: u16 = 0;
 /// The context tags of the attestation elements.
 const ELEMENTS_DECLARATION: u8 = 1;
 const ELEMENTS_NONCE: u8 = 2;
+
+/// The context tag of the list of authorized roots in the content of a certification
+/// declaration.
+const DECLARATION_AUTHORIZED_ROOTS: u8 = 11;
 
 /// The time this crate was built, in seconds since the Unix epoch; the build script sets it.
 const BUILD_TIME: &str = env!("MATTER_RS_BUILD_TIME");
@@ -430,14 +455,18 @@ fn check_chain<C: Crypto>(
     now: u64,
     findings: &mut Findings,
 ) -> Option<Chain> {
+    let dac_readable = readable(dac_der);
+    let pai_readable = readable(pai_der);
     let dac = parse(
         dac_der,
+        &dac_readable,
         "device attestation certificate",
         findings,
         DacCert::new,
     );
     let pai = parse(
         pai_der,
+        &pai_readable,
         "product attestation intermediate certificate",
         findings,
         PaiCert::new,
@@ -445,6 +474,28 @@ fn check_chain<C: Crypto>(
     let (Some((dac, dac_outer)), Some((pai, pai_outer))) = (dac, pai) else {
         return None;
     };
+    // Requirements of the kind that rs-matter's parser does not enforce.
+    if limits_path_length(dac_der) {
+        findings.add(
+            AttestationFindingKind::InvalidCertificateChain,
+            "the basic constraints of the device attestation certificate limit a path length, \
+             which only a certificate authority may",
+        );
+    }
+    for (der, what) in [
+        (dac_der, "device attestation certificate"),
+        (pai_der, "intermediate certificate"),
+    ] {
+        if Outer::split(der).is_some_and(|outer| fallback_ids(outer.subject).is_err()) {
+            findings.add(
+                AttestationFindingKind::InvalidCertificateChain,
+                format!(
+                    "the common name of the {what} names a vendor or product id that is not \
+                     four uppercase hexadecimal digits"
+                ),
+            );
+        }
+    }
     // A certificate that parsed has every field its kind requires.
     let (
         Ok(dac_vendor),
@@ -635,13 +686,16 @@ fn check_validity_of_issuer<E>(valid: Result<bool, E>, what: &str, findings: &mu
 }
 
 /// Reads one certificate of the device with rs-matter's parser for its kind, which also
-/// enforces the requirements of the kind. A certificate it refuses is looked at once more
-/// only to name the finding.
-fn parse<'a, T>(
+/// enforces the requirements of the kind. The parser reads `readable`, the certificate as
+/// [`readable`] gives it; the parts its signature is about come from `der`, the bytes the
+/// device sent. A certificate the parser refuses is looked at once more only to name the
+/// finding.
+fn parse<'a, 'b, T>(
     der: &'a [u8],
+    readable: &'b [u8],
     what: &str,
     findings: &mut Findings,
-    parser: impl FnOnce(&'a [u8]) -> Result<T, rs_matter::cert::CertError>,
+    parser: impl FnOnce(&'b [u8]) -> Result<T, rs_matter::cert::CertError>,
 ) -> Option<(T, Outer<'a>)> {
     let Some(outer) = Outer::split(der) else {
         findings.add(
@@ -650,11 +704,12 @@ fn parse<'a, T>(
         );
         return None;
     };
-    match parser(der) {
+    match parser(readable) {
         Ok(certificate) => Some((certificate, outer)),
         Err(_) => {
-            let issuer = MatterIds::of(outer.issuer);
-            let subject = MatterIds::of(outer.subject);
+            let names = Outer::split(readable).unwrap_or(outer);
+            let issuer = MatterIds::of(names.issuer);
+            let subject = MatterIds::of(names.subject);
             if issuer.contradicts(subject) {
                 findings.add(
                     AttestationFindingKind::CertificateIdMismatch,
@@ -694,8 +749,9 @@ fn check_attestation<'a, C: Crypto>(
     }
 
     // The signature is checked whatever the elements say: it covers their bytes.
+    let dac = readable(&evidence.dac);
     let key = Outer::split(&evidence.dac).and_then(|_| {
-        DacCert::new(&evidence.dac)
+        DacCert::new(&dac)
             .ok()
             .and_then(|dac| dac.public_key().ok())
     });
@@ -763,6 +819,12 @@ fn check_declaration<C: Crypto>(
         );
         return;
     };
+    if !digest_is_sha256(declaration) {
+        findings.add(
+            AttestationFindingKind::InvalidDeclarationSignature,
+            "the certification declaration is signed over another digest than SHA-256 alone",
+        );
+    }
 
     match lookup_cd_signing_key(signed.signer_key_id) {
         None => findings.add(
@@ -797,6 +859,15 @@ fn check_declaration<C: Crypto>(
         );
         return;
     };
+    // A list of authorized roots that is there but empty authorizes no root at all; rs-matter
+    // reads it as no list.
+    if content.authorized_paa_list_count == 0 && lists_authorized_roots(signed.cd_content) {
+        findings.add(
+            AttestationFindingKind::DeclarationIdMismatch,
+            "the certification declaration has an empty list of authorized roots, so it \
+             authorizes the root of no device",
+        );
+    }
     // The test key certifies nothing: a declaration it signed cannot be an official one.
     if is_test_cd_key(signed.signer_key_id)
         && content.certification_type == CertificationType::Official
@@ -847,6 +918,38 @@ fn check_declaration<C: Crypto>(
     }
 }
 
+/// Whether the content of a certification declaration has a list of authorized roots, empty
+/// or not.
+fn lists_authorized_roots(content: &[u8]) -> bool {
+    TLVElement::new(content)
+        .structure()
+        .is_ok_and(|root| root.ctx(DECLARATION_AUTHORIZED_ROOTS).is_ok())
+}
+
+/// Whether the digest algorithms of a signed certification declaration are SHA-256 alone, as
+/// the Matter specification requires ("Certification Declaration", CMS format): the
+/// `digestAlgorithms` of its `SignedData`. `false` for anything that is not shaped like one.
+fn digest_is_sha256(cms: &[u8]) -> bool {
+    let algorithms = || -> Option<bool> {
+        let mut input = cms;
+        let info = expect(&mut input, TAG_SEQUENCE)?;
+        let mut info = info.value;
+        let _content_type = expect(&mut info, TAG_OBJECT_ID)?;
+        let content = expect(&mut info, TAG_CONTEXT_0)?;
+        let mut content = content.value;
+        let signed_data = expect(&mut content, TAG_SEQUENCE)?;
+        let mut signed_data = signed_data.value;
+        let _version = expect(&mut signed_data, TAG_INTEGER)?;
+        let algorithms = expect(&mut signed_data, TAG_SET)?;
+        let mut algorithms = algorithms.value;
+        let algorithm = expect(&mut algorithms, TAG_SEQUENCE)?;
+        let mut algorithm = algorithm.value;
+        let id = expect(&mut algorithm, TAG_OBJECT_ID)?;
+        Some(algorithms.is_empty() && id.value == OID_SHA256)
+    };
+    algorithms().unwrap_or(false)
+}
+
 /// Whether `signature` is the signature of the key `key` over `signed`.
 fn signed_by<C: Crypto>(
     crypto: &C,
@@ -881,7 +984,19 @@ const TAG_SET: u8 = 0x31;
 const TAG_INTEGER: u8 = 0x02;
 const TAG_BIT_STRING: u8 = 0x03;
 const TAG_OBJECT_ID: u8 = 0x06;
+const TAG_BOOLEAN: u8 = 0x01;
+const TAG_OCTET_STRING: u8 = 0x04;
+const TAG_UTF8_STRING: u8 = 0x0C;
 const TAG_VERSION: u8 = 0xA0;
+const TAG_CONTEXT_0: u8 = 0xA0;
+const TAG_EXTENSIONS: u8 = 0xA3;
+
+/// The object identifiers of the common name attribute, of the basic constraints and extended
+/// key usage extensions, and of SHA-256, in their encoding.
+const OID_COMMON_NAME: [u8; 3] = [0x55, 0x04, 0x03];
+const OID_BASIC_CONSTRAINTS: [u8; 3] = [0x55, 0x1D, 0x13];
+const OID_EXTENDED_KEY_USAGE: [u8; 3] = [0x55, 0x1D, 0x25];
+const OID_SHA256: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
 
 /// The object identifiers of the Matter vendor id and product id attributes of a name,
 /// `1.3.6.1.4.1.37244.2.1` and `.2`, in their encoding.
@@ -939,6 +1054,8 @@ pub(crate) struct Outer<'a> {
     issuer: &'a [u8],
     /// The content of the subject name.
     subject: &'a [u8],
+    /// The content of the `TBSCertificate`.
+    tbs: &'a [u8],
 }
 
 impl<'a> Outer<'a> {
@@ -977,12 +1094,13 @@ impl<'a> Outer<'a> {
             signature,
             issuer: issuer.value,
             subject: subject.value,
+            tbs: signed.value,
         })
     }
 }
 
 /// The Matter vendor and product id attributes of a name.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct MatterIds {
     vendor: Option<u16>,
     product: Option<u16>,
@@ -1040,6 +1158,279 @@ fn hex_id(text: &[u8]) -> Option<u16> {
         return None;
     }
     u16::from_str_radix(std::str::from_utf8(text).ok()?, 16).ok()
+}
+
+/// The longest part of a common name the fallback encoding of the ids is looked for in, as
+/// in the reference SDK.
+const MAX_COMMON_NAME: usize = 64;
+
+/// The prefixes of the fallback encoding of the ids in a common name.
+const FALLBACK_VENDOR: &[u8] = b"Mvid:";
+const FALLBACK_PRODUCT: &[u8] = b"Mpid:";
+
+/// The ids a name carries in the fallback encoding of its common name: `Ok(None)` when it has
+/// none, an error when a prefix is there but never followed by a valid id.
+///
+/// The fallback is the one the reference SDK reads: the first common name that yields an id,
+/// cut to 64 bytes; in it the first `Mvid:` and `Mpid:` that are followed by four uppercase
+/// hexadecimal digits. Where and in which order they stand does not matter.
+fn fallback_ids(mut name: &[u8]) -> Result<Option<MatterIds>, ()> {
+    while let Some(set) = expect(&mut name, TAG_SET) {
+        let mut attributes = set.value;
+        while let Some(attribute) = expect(&mut attributes, TAG_SEQUENCE) {
+            let mut fields = attribute.value;
+            let (Some(id), Some(value)) =
+                (expect(&mut fields, TAG_OBJECT_ID), element(&mut fields))
+            else {
+                continue;
+            };
+            if id.value != OID_COMMON_NAME {
+                continue;
+            }
+            let text = &value.value[..value.value.len().min(MAX_COMMON_NAME)];
+            let ids = MatterIds {
+                vendor: id_after(text, FALLBACK_VENDOR)?,
+                product: id_after(text, FALLBACK_PRODUCT)?,
+            };
+            if ids != MatterIds::default() {
+                return Ok(Some(ids));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The first id that follows `prefix` in `text` as four uppercase hexadecimal digits; an
+/// error when `prefix` is there but no such id follows it anywhere.
+fn id_after(text: &[u8], prefix: &[u8]) -> Result<Option<u16>, ()> {
+    let mut seen = false;
+    for at in 0..text.len() {
+        let Some(rest) = text[at..].strip_prefix(prefix) else {
+            continue;
+        };
+        seen = true;
+        if let Some(digits) = rest.get(..4)
+            && digits
+                .iter()
+                .all(|digit| matches!(digit, b'0'..=b'9' | b'A'..=b'F'))
+        {
+            return Ok(hex_id(digits));
+        }
+    }
+    if seen { Err(()) } else { Ok(None) }
+}
+
+/// Whether a name carries a Matter vendor or product id attribute, readable or not.
+fn has_matter_ids(mut name: &[u8]) -> bool {
+    while let Some(set) = expect(&mut name, TAG_SET) {
+        let mut attributes = set.value;
+        while let Some(attribute) = expect(&mut attributes, TAG_SEQUENCE) {
+            let mut fields = attribute.value;
+            if expect(&mut fields, TAG_OBJECT_ID)
+                .is_some_and(|id| id.value == OID_VENDOR_ID || id.value == OID_PRODUCT_ID)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The content of a name with the ids of the fallback encoding added as Matter attributes;
+/// `None` when the name has Matter attributes already or no valid fallback.
+fn name_with_fallback_ids(name: &[u8]) -> Option<Vec<u8>> {
+    if has_matter_ids(name) {
+        return None;
+    }
+    let ids = fallback_ids(name).ok()??;
+    let mut content = name.to_vec();
+    for (oid, id) in [(OID_VENDOR_ID, ids.vendor), (OID_PRODUCT_ID, ids.product)] {
+        let Some(id) = id else {
+            continue;
+        };
+        let mut attribute = encode_der(TAG_OBJECT_ID, &oid)?;
+        attribute.extend(encode_der(TAG_UTF8_STRING, format!("{id:04X}").as_bytes())?);
+        let attribute = encode_der(TAG_SEQUENCE, &attribute)?;
+        content.extend(encode_der(TAG_SET, &attribute)?);
+    }
+    Some(content)
+}
+
+/// One extension of a certificate.
+struct Extension<'a> {
+    id: &'a [u8],
+    value: &'a [u8],
+    /// The extension with its tag and length.
+    whole: &'a [u8],
+}
+
+/// The extensions in the content of the `[3]` field of a `TBSCertificate`.
+fn extensions(field: &[u8]) -> Option<Vec<Extension<'_>>> {
+    let mut input = field;
+    let list = expect(&mut input, TAG_SEQUENCE)?;
+    if !input.is_empty() {
+        return None;
+    }
+    let mut input = list.value;
+    let mut found = Vec::new();
+    while !input.is_empty() {
+        let extension = expect(&mut input, TAG_SEQUENCE)?;
+        let mut fields = extension.value;
+        let id = expect(&mut fields, TAG_OBJECT_ID)?;
+        if fields.first() == Some(&TAG_BOOLEAN) {
+            element(&mut fields)?;
+        }
+        let value = expect(&mut fields, TAG_OCTET_STRING)?;
+        found.push(Extension {
+            id: id.value,
+            value: value.value,
+            whole: extension.whole,
+        });
+    }
+    Some(found)
+}
+
+/// The fields of a `TBSCertificate`, each with its tag and length, and which of them are the
+/// issuer, the subject and the extensions.
+struct TbsFields<'a> {
+    fields: Vec<Element<'a>>,
+    issuer: usize,
+    subject: usize,
+    extensions: Option<usize>,
+}
+
+impl<'a> TbsFields<'a> {
+    fn split(mut tbs: &'a [u8]) -> Option<Self> {
+        let mut fields = Vec::new();
+        while !tbs.is_empty() {
+            fields.push(element(&mut tbs)?);
+        }
+        let first = usize::from(fields.first()?.tag == TAG_VERSION);
+        // Serial number, signature algorithm, issuer, validity, subject.
+        let expected = [
+            TAG_INTEGER,
+            TAG_SEQUENCE,
+            TAG_SEQUENCE,
+            TAG_SEQUENCE,
+            TAG_SEQUENCE,
+        ];
+        for (offset, tag) in expected.into_iter().enumerate() {
+            if fields.get(first + offset)?.tag != tag {
+                return None;
+            }
+        }
+        let extensions = fields.iter().position(|field| field.tag == TAG_EXTENSIONS);
+        Some(Self {
+            fields,
+            issuer: first + 2,
+            subject: first + 4,
+            extensions,
+        })
+    }
+}
+
+/// Whether the basic constraints of a certificate carry a path length.
+fn limits_path_length(der: &[u8]) -> bool {
+    let limits = || -> Option<bool> {
+        let outer = Outer::split(der)?;
+        let tbs = TbsFields::split(outer.tbs)?;
+        let field = tbs.fields.get(tbs.extensions?)?;
+        let constraints = extensions(field.value)?
+            .into_iter()
+            .find(|extension| extension.id == OID_BASIC_CONSTRAINTS)?;
+        let mut input = constraints.value;
+        let sequence = expect(&mut input, TAG_SEQUENCE)?;
+        let mut fields = sequence.value;
+        if fields.first() == Some(&TAG_BOOLEAN) {
+            element(&mut fields)?;
+        }
+        Some(fields.first() == Some(&TAG_INTEGER))
+    };
+    limits().unwrap_or(false)
+}
+
+/// The certificate `der` as rs-matter's parsers can read it: without an extended key usage
+/// extension, and with the ids of the fallback encoding of a common name as Matter attributes
+/// of its issuer and subject. Both are what the reference SDK reads too. The signature of the
+/// copy is the original one and no longer verifies over it: the signature is checked over
+/// `der` alone.
+///
+/// `der` itself when there is nothing to change, or when it cannot be read.
+fn readable(der: &[u8]) -> Cow<'_, [u8]> {
+    rewrite(der).map_or(Cow::Borrowed(der), Cow::Owned)
+}
+
+fn rewrite(der: &[u8]) -> Option<Vec<u8>> {
+    let mut input = der;
+    let certificate = expect(&mut input, TAG_SEQUENCE)?;
+    if !input.is_empty() {
+        return None;
+    }
+    let mut parts = certificate.value;
+    let tbs = expect(&mut parts, TAG_SEQUENCE)?;
+    // The signature algorithm and the signature, unchanged.
+    let signature = parts;
+    let fields = TbsFields::split(tbs.value)?;
+
+    let mut changed = false;
+    let mut content = Vec::with_capacity(tbs.value.len() + 32);
+    for (index, field) in fields.fields.iter().enumerate() {
+        let replacement = if index == fields.issuer || index == fields.subject {
+            name_with_fallback_ids(field.value).and_then(|name| encode_der(TAG_SEQUENCE, &name))
+        } else if Some(index) == fields.extensions {
+            without_extended_key_usage(field.value)
+        } else {
+            None
+        };
+        if let Some(replacement) = replacement {
+            changed = true;
+            content.extend(replacement);
+        } else {
+            content.extend_from_slice(field.whole);
+        }
+    }
+    if !changed {
+        return None;
+    }
+    let mut certificate = encode_der(TAG_SEQUENCE, &content)?;
+    certificate.extend_from_slice(signature);
+    encode_der(TAG_SEQUENCE, &certificate)
+}
+
+/// The `[3]` field of a `TBSCertificate` without its extended key usage extension; `None`
+/// when it has none.
+fn without_extended_key_usage(field: &[u8]) -> Option<Vec<u8>> {
+    let all = extensions(field)?;
+    if !all
+        .iter()
+        .any(|extension| extension.id == OID_EXTENDED_KEY_USAGE)
+    {
+        return None;
+    }
+    let kept: Vec<u8> = all
+        .iter()
+        .filter(|extension| extension.id != OID_EXTENDED_KEY_USAGE)
+        .flat_map(|extension| extension.whole.iter().copied())
+        .collect();
+    encode_der(TAG_EXTENSIONS, &encode_der(TAG_SEQUENCE, &kept)?)
+}
+
+/// One DER element: `tag`, the length of `content` and `content`. `None` for content longer
+/// than [`element`] reads.
+fn encode_der(tag: u8, content: &[u8]) -> Option<Vec<u8>> {
+    let length = u16::try_from(content.len()).ok()?;
+    let mut encoded = Vec::with_capacity(content.len() + 4);
+    encoded.push(tag);
+    match u8::try_from(length) {
+        Ok(short @ 0..=0x7F) => encoded.push(short),
+        Ok(long) => encoded.extend([0x81, long]),
+        Err(_) => {
+            encoded.push(0x82);
+            encoded.extend(length.to_be_bytes());
+        }
+    }
+    encoded.extend_from_slice(content);
+    Some(encoded)
 }
 
 /// What the fuzz target of this module runs: every reader of bytes a device sends, and the
