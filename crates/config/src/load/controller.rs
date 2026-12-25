@@ -1,0 +1,237 @@
+//! The rules of the `[controller]` section beyond its schema: the attestation policy, the
+//! refresh period of the ledger and the trust directory.
+
+use core::time::Duration;
+use std::path::PathBuf;
+
+use matter_rs_controller::attestation::{ACCEPTABLE_FINDINGS, attestation_policy};
+use matter_rs_engine::AttestationPolicy;
+use toml::Spanned;
+use toml::de::{DeTable, DeValue};
+
+use super::{span_at, str_at, value_at};
+use crate::diagnostic::Collector;
+use crate::load::ConfigSource;
+use crate::model::{ConfigFile, DEFAULT_DCL_REFRESH};
+
+/// The shortest refresh period: the ledger is a shared public service and its roots change
+/// rarely.
+pub const MIN_DCL_REFRESH: Duration = Duration::from_secs(60 * 60);
+/// The longest refresh period.
+pub const MAX_DCL_REFRESH: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// The controller role as configured.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ControllerConfig {
+    /// Device attestation.
+    pub attestation: AttestationConfig,
+}
+
+/// Device attestation as configured.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AttestationConfig {
+    /// The directory with further trusted root certificates, a relative path resolved against
+    /// the directory of the configuration file.
+    pub trust_dir: Option<PathBuf>,
+    /// Which findings a commissioning accepts; the strict policy without `accept`.
+    pub policy: AttestationPolicy,
+    /// The Distributed Compliance Ledger as a source of root certificates.
+    pub dcl: DclConfig,
+}
+
+/// The Distributed Compliance Ledger as configured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DclConfig {
+    /// Whether the approved roots of the production ledger are fetched.
+    pub enabled: bool,
+    /// Whether the approved roots of the test ledger are fetched and trusted as well. Never
+    /// `true` without `enabled`.
+    pub testnet: bool,
+    /// How often the roots are fetched again.
+    pub refresh: Duration,
+}
+
+impl Default for DclConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            testnet: false,
+            refresh: parse_refresh(DEFAULT_DCL_REFRESH).unwrap_or(MIN_DCL_REFRESH * 24),
+        }
+    }
+}
+
+/// A period written as a whole number with a unit: `m`, `h` or `d`. `None` when it is not
+/// written that way or does not fit.
+fn parse_refresh(text: &str) -> Option<Duration> {
+    let unit = match text.as_bytes().last()? {
+        b'm' => 60,
+        b'h' => 60 * 60,
+        b'd' => 24 * 60 * 60,
+        _ => return None,
+    };
+    let digits = &text[..text.len() - 1];
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let count: u64 = digits.parse().ok()?;
+    count.checked_mul(unit).map(Duration::from_secs)
+}
+
+/// The names of the kinds a configuration may accept, for messages.
+fn acceptable_names() -> String {
+    ACCEPTABLE_FINDINGS
+        .iter()
+        .map(|kind| format!("`{}`", kind.name()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Checks the `[controller]` section.
+///
+/// The outer `None` means the section is not usable (everything is reported); the inner `None`
+/// that the file has no such section.
+pub(super) fn resolve_controller(
+    file: Option<&ConfigFile>,
+    document: &Spanned<DeTable<'_>>,
+    source: &ConfigSource<'_>,
+    out: &mut Collector<'_>,
+) -> Option<Option<ControllerConfig>> {
+    if value_at(document, &["controller"]).is_none() {
+        return Some(None);
+    }
+    const ATTESTATION: [&str; 2] = ["controller", "attestation"];
+    let path = |key: &'static str| [ATTESTATION[0], ATTESTATION[1], key];
+    let dcl = |key: &'static str| [ATTESTATION[0], ATTESTATION[1], "dcl", key];
+
+    // The rules read the document, so that they are checked even when another part of the
+    // file is not valid. A value of the wrong type is left to the structure check.
+    let mut usable = true;
+    let mut terms: Vec<&str> = Vec::new();
+    if let Some(DeValue::Array(entries)) = value_at(document, &path("accept")).map(Spanned::get_ref)
+    {
+        for entry in entries {
+            let DeValue::String(term) = entry.get_ref() else {
+                continue;
+            };
+            match attestation_policy([term.as_ref()]) {
+                Ok(_) => terms.push(term.as_ref()),
+                Err(error) => {
+                    usable = false;
+                    out.error(
+                        &entry.span(),
+                        format!(
+                            "`controller.attestation.accept`: {error}; the findings that can be \
+                             accepted are {}",
+                            acceptable_names()
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    let refresh = match value_at(document, &dcl("refresh")) {
+        None => Some(DclConfig::default().refresh),
+        Some(_) => match str_at(document, &dcl("refresh")) {
+            // Not a string: the structure check has reported it.
+            None => None,
+            Some(text) => {
+                let parsed = parse_refresh(text)
+                    .filter(|period| (MIN_DCL_REFRESH..=MAX_DCL_REFRESH).contains(period));
+                if parsed.is_none() {
+                    out.error(
+                        &span_at(document, &dcl("refresh")),
+                        "`controller.attestation.dcl.refresh` must be a whole number with a \
+                         unit, `m` (minutes), `h` (hours) or `d` (days), from `\"1h\"` to \
+                         `\"30d\"`, such as `\"24h\"`",
+                    );
+                }
+                parsed
+            }
+        },
+    };
+
+    let section = &file?.controller.as_ref()?.attestation;
+    if section.dcl.testnet {
+        if section.dcl.enabled {
+            out.warning(
+                &span_at(document, &dcl("testnet")),
+                "`controller.attestation.dcl.testnet` trusts the root certificates of the test \
+                 ledger, which are registered for development devices; switch it on for \
+                 development only",
+            );
+        } else {
+            out.warning(
+                &span_at(document, &dcl("testnet")),
+                "`controller.attestation.dcl.testnet` has no effect while \
+                 `controller.attestation.dcl.enabled` is false: no ledger is asked",
+            );
+        }
+    }
+    if !usable {
+        return None;
+    }
+    let trust_dir = section
+        .trust_dir
+        .as_ref()
+        .map(|dir| match source.directory {
+            Some(base) if dir.is_relative() => base.join(dir),
+            _ => dir.clone(),
+        });
+    Some(Some(ControllerConfig {
+        attestation: AttestationConfig {
+            trust_dir,
+            // Every term was checked above, one by one for its position in the file.
+            policy: attestation_policy(terms).ok()?,
+            dcl: DclConfig {
+                enabled: section.dcl.enabled,
+                testnet: section.dcl.enabled && section.dcl.testnet,
+                refresh: refresh?,
+            },
+        },
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_periods_are_a_number_with_a_unit() {
+        assert_eq!(parse_refresh("24h"), Some(Duration::from_secs(86_400)));
+        assert_eq!(parse_refresh("90m"), Some(Duration::from_secs(5_400)));
+        assert_eq!(parse_refresh("7d"), Some(Duration::from_secs(604_800)));
+        assert_eq!(parse_refresh("0h"), Some(Duration::ZERO));
+        for bad in [
+            "",
+            "h",
+            "24",
+            "24 h",
+            " 24h",
+            "24H",
+            "1.5h",
+            "-1h",
+            "+1h",
+            "24hh",
+            "١h",
+            "1s",
+            "99999999999999999999h",
+            "18446744073709551615d",
+        ] {
+            assert_eq!(parse_refresh(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_default_is_the_documented_one() {
+        let dcl = DclConfig::default();
+        assert!(dcl.enabled);
+        assert!(!dcl.testnet);
+        assert_eq!(dcl.refresh, Duration::from_secs(24 * 60 * 60));
+        assert_eq!(
+            AttestationConfig::default().policy,
+            AttestationPolicy::strict()
+        );
+    }
+}

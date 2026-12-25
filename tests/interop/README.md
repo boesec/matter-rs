@@ -39,7 +39,7 @@ uploads `logs/` as an artefact.
 |---|---|
 | `conftest.py` | Fixtures: configuration, redactor, harness log, both DUTs, their chip-tools, the commissioned DUTs |
 | `harness/` | The harness: process control with log collection (`process.py`), redaction (`redact.py`), chip-tool with its interactive session (`chiptool.py`), the lookup of bridged devices by id (`devices.py`), the engine DUT driver (`enginedut.py`), the controller probe driver (`controllerprobe.py`), the plan and the DUT of the scale scenario (`scale.py`), the service DUT (`servicedut.py`), the Mosquitto broker (plain, or with TLS and a password on a CA generated at test time) and the service with an MQTT adapter (`mqtt.py`), the shell (`shell.py`), the Python framework runner (`pythontc.py`), pins and configuration (`config.py`), manual pairing code and QR text (`pairing.py`) |
-| `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_scale.py` the scenarios with several hundred bridged devices, `test_controller.py` the scenarios of the engine's controller, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios |
+| `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_scale.py` the scenarios with several hundred bridged devices, `test_controller.py` and `test_controller_attestation.py` the scenarios of the engine's controller, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios |
 | `selftest/test_*.py` | Tests of the harness itself; run without Docker |
 | `containers/images.toml` | Every image with tag and digest; the harness pulls by digest |
 | `containers/matterjs/` | `Dockerfile`, `package.json`, `package-lock.json` and `device.mjs` of the matter.js image |
@@ -168,9 +168,11 @@ upper four bits, which is all a manual pairing code carries, so a commissioning 
 finds exactly one device. The harness computes the manual pairing code and the QR text of both
 devices itself (`harness/pairing.py`) and treats them as secrets.
 
-Both devices carry test attestation certificates. The engine cannot verify attestation
-certificates yet: it reports the finding `unknown-root` for every device, and only a policy
-that accepts this finding (`accept` in the probe's `commission` command) lets a device in.
+Both devices carry test attestation certificates, and the probe of these scenarios trusts no
+attestation root: the controller reports the finding `unknown-root` for both (and
+`test-declaration-signer` for a device whose certification declaration the SDKs' test key
+signed), and only a policy that accepts these findings (`accept` in the probe's `commission`
+command) lets a device in.
 
 The scenarios run once per device, in file order:
 
@@ -179,6 +181,17 @@ The scenarios run once per device, in file order:
 | `test_strict_policy_refuses_then_manual_code_commissions` | with the default policy (`strict`) the commissioning is refused as `attestation-rejected` and the refusal names `unknown-root`; right after, without a wait, the same device is commissioned by its **manual pairing code**, the probe reports the device's vendor and product id, `Toggle` is answered with success and the read-back `OnOff` flipped |
 | `test_restarted_controller_reaches_the_device_over_case` | the probe is stopped and started on the same state directory: it reports the same compressed fabric id, reads the `OnOff` value the device had, toggles it and reads the change, and no commissioning step was reported since the restart (the session is CASE on the stored fabric) |
 | `test_cancelled_commissioning_then_qr_text_commissions` | the device is made factory-new (stopped, state volume removed, started); a commissioning by **QR text** is cancelled when the controller reports the step `ArmingFailSafe` and ends as `cancelled` (the controller lets the exchanges on the passcode session end and then disarms the fail-safe); right after, without a wait, the device is commissioned by the same QR text, toggled and read back |
+
+`scenarios/test_controller_attestation.py` shows the attestation check on the
+`chip-all-clusters-app`, factory-new for each scenario, with a probe of its own per scenario
+(what a controller trusts is given when it starts; `--paa-dir` of the probe). The device attests
+with the example credentials of the SDK, whose chain ends at the test root
+`paa/Chip-Test-PAA-FFF1-Cert.der`. Logs are in `logs/attestation/`.
+
+| Test | What it proves |
+|---|---|
+| `test_trusted_root_commissions_without_findings` | with `paa/` as the controller's trust directory the default policy (`strict`) commissions the device: the steps `RequestingAttestation` and `VerifyingAttestation` are reported, no findings event is, and the device is toggled and read back |
+| `test_untrusted_root_is_refused_and_the_device_stays_commissionable` | without a trust directory the default policy refuses the same device as `attestation-rejected`, the refusal and the findings event name exactly `unknown-root`, and no step after the attestation was reported; right after, without a wait, the device is commissioned with the accepting policy, toggled and read back |
 
 ### A node with several hundred bridged devices
 

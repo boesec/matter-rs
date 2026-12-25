@@ -12,9 +12,10 @@ the certification image. The scenarios run once per device, in file order:
 3. a commissioning of the device, factory-new again, is cancelled after the fail-safe was
    armed, and the device is commissioned by its QR text right after.
 
-Both devices carry test attestation certificates, which the engine cannot verify yet: it
-reports the finding ``unknown-root`` for every device, and only a policy that accepts that
-finding lets a device in.
+Both devices carry test attestation certificates, and the probe of these scenarios trusts no
+attestation root: the controller reports the finding ``unknown-root`` for both, and only a
+policy that accepts the findings of test devices lets a device in. The attestation check with a
+trusted root is in ``test_controller_attestation.py``.
 """
 
 from __future__ import annotations

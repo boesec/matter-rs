@@ -38,6 +38,8 @@ $steps = @(
     @{ Name = 'fuzz-adapter-mqtt'; Args = @('check', '--manifest-path', 'crates/adapter-mqtt/fuzz/Cargo.toml', '--bins') },
     @{ Name = 'fuzz-config';       Args = @('check', '--manifest-path', 'crates/config/fuzz/Cargo.toml', '--bins') },
     @{ Name = 'fuzz-ui-core';      Args = @('check', '--manifest-path', 'crates/ui-core/fuzz/Cargo.toml', '--bins') },
+    @{ Name = 'fuzz-paa';          Args = @('check', '--manifest-path', 'crates/paa/fuzz/Cargo.toml', '--bins') },
+    @{ Name = 'fuzz-engine-rsmatter'; Args = @('check', '--manifest-path', 'crates/engine-rsmatter/fuzz/Cargo.toml', '--bins') },
     # The no_std tier must build without the standard library; the target comes from
     # rust-toolchain.toml and needs no linker for `cargo check`.
     @{ Name = 'no_std';        Args = @('check', '-p', 'matter-rs-engine', '-p', 'matter-rs-adapter-api', '-p', 'matter-rs-bridge', '-p', 'matter-rs-controller', '--no-default-features', '--target', 'thumbv7em-none-eabihf') },

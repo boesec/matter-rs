@@ -41,7 +41,7 @@ them changed says that a restart is required and names it:
 `node.serial_number`, `node.passcode`, `node.discriminator`, `node.max_endpoints`,
 `network.interface`, `network.ipv4`, `network.ipv6`, `network.port`, `state.dir`,
 `log.engine_level`, `log.format`, `log.journald`, `bridge.enabled`, `management.enabled`,
-`management.listen`, `management.token`.
+`management.listen`, `management.token`, `controller.attestation`.
 
 ## Top-level keys
 
@@ -344,3 +344,33 @@ This section is optional.
 | `listen` | string, not empty | `"127.0.0.1:8080"` | The address and port to listen on, an IP address with a port: `127.0.0.1:8080`, `[::1]:8080`, `0.0.0.0:8080`. An address that is not a loopback address needs a token. Port `0` takes a free port, which the log names. |
 | `token` | string, or a table with `env`, or a table with `file` | – | The bearer token clients present (`Authorization: Bearer <token>`): printable ASCII without spaces. A secret: write it here, or read it with `{ env = "NAME" }` or `{ file = "PATH" }`. With a token every endpoint needs it. |
 | `token_file` | string | – | A file that holds the token; surrounding whitespace is ignored. The same as `token = { file = "PATH" }`; only one of `token` and `token_file` may be set. |
+
+## `[controller]`
+
+The controller role: how devices that are commissioned to this node are checked. It needs a build with the Cargo feature `role-controller`; a build without it does not contain the section's types, so that it is not larger for them.
+
+This section is optional.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `attestation` | a table | – | Device attestation: which devices the controller commissions. |
+
+#### `controller.attestation`
+
+Device attestation. Before a device is commissioned it proves its origin: a certificate chain up to the root certificate of a Product Attestation Authority (PAA), and a Certification Declaration signed by the Connectivity Standards Alliance. Everything that does not hold is a *finding*, and a device with a finding is not commissioned. The trusted root certificates come from the Distributed Compliance Ledger (`[controller.attestation.dcl]`) and from `trust_dir`; nothing is built into the program.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `trust_dir` | string | – | A directory with further trusted root certificates: `*.der` files with one certificate each and `*.pem` files with one or more. The place for the test roots of development devices. A file that is not a self-signed attestation authority is skipped with a warning. A relative path is relative to the directory of the configuration file. |
+| `accept` | array | `[]` | Kinds of findings that are accepted, for development devices: a device whose findings are all of these kinds is commissioned and each finding is logged as a warning. Only findings about whom the controller trusts can be accepted: `unknown-root` (the chain ends in a root that is not trusted), `certificate-expired` (a certificate of the chain is not valid now), `test-declaration-signer` (the Certification Declaration is signed with the published test key) and `unknown-declaration-signer` (it is signed with a key the controller does not know). A finding that says the proof itself is broken is never accepted, and naming one here is an error. |
+| `dcl` | a table | – | The Distributed Compliance Ledger as the source of trusted root certificates. |
+
+#### `controller.attestation.dcl`
+
+The Distributed Compliance Ledger (DCL) of the Connectivity Standards Alliance. The approved root certificates are fetched over HTTPS when the service starts and then once per `refresh`, and kept in the state directory. Without a network the roots of the last successful fetch are used. Each certificate is checked to be a self-signed attestation authority before it is trusted.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | boolean | `true` | Fetch the approved root certificates of the production ledger (`MainNet`). With `false` the service makes no request to the ledger and trusts the roots of `trust_dir` only. |
+| `testnet` | boolean | `false` | Also trust the approved root certificates of the test ledger (`TestNet`), where vendors register development devices. For development only. |
+| `refresh` | string | `"24h"` | How often the root certificates are fetched again: a whole number with a unit, `m` (minutes), `h` (hours) or `d` (days), such as `"12h"`; from `"1h"` to `"30d"`. |

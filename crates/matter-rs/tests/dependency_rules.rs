@@ -6,7 +6,8 @@
 //! A second kind of rule is about what a build contains: the HTTP stack of the management API
 //! is resolved only with the feature `mgmt-api`, which is off by default
 //! (`no_http_stack_without_feature`), and the controller role only with the feature
-//! `role-controller`, which is off by default too (`controller_role_only_with_its_feature`);
+//! `role-controller`, which is off by default too (`controller_role_only_with_its_feature`),
+//! and with it alone the HTTP client that fetches the attestation root certificates;
 //! the controller contract of the facade comes with that role only
 //! (`controller_contract_only_with_the_controller_role`); the web UI is part of a build only
 //! with the feature `ui`, and then as one crate that embeds the built browser application
@@ -45,6 +46,7 @@ const RULES: &[(&str, &[&str])] = &[
     (ENGINE_RSMATTER, &["matter-rs-engine"]),
     ("matter-rs-bridge", &["matter-rs-engine"]),
     ("matter-rs-controller", &["matter-rs-engine"]),
+    ("matter-rs-paa", &["matter-rs-engine"]),
     (
         "matter-rs-adapter-api",
         &[
@@ -111,6 +113,7 @@ const RULES: &[(&str, &[&str])] = &[
             "matter-rs-engine-rsmatter",
             "matter-rs-bridge",
             "matter-rs-controller",
+            "matter-rs-paa",
         ],
     ),
 ];
@@ -591,10 +594,15 @@ fn ui_only_with_its_feature() {
 }
 
 /// The controller role is part of a build only with the feature `role-controller`, which is
-/// off by default; with it, the role crate is the only crate the build gains.
+/// off by default. With it the build gains the role crate and the crate of the attestation
+/// trust roots, which brings the project's only HTTP client; a build without the feature
+/// contains neither, so a bridge makes no HTTP request and is not larger for it.
 #[test]
 fn controller_role_only_with_its_feature() {
     const CONTROLLER: &str = "matter-rs-controller";
+    const TRUST_ROOTS: &str = "matter-rs-paa";
+    /// The HTTP client of the trust roots and what it is built on.
+    const HTTP_CLIENT: [&str; 4] = ["reqwest", "hyper", "hyper-rustls", "hyper-util"];
     let minimal = &["--no-default-features", "--features", "role-bridge"][..];
     for (profile, arguments) in [("minimal bridge", minimal), ("default", &[][..])] {
         let packages = resolved_packages(arguments);
@@ -606,6 +614,16 @@ fn controller_role_only_with_its_feature() {
             !packages.contains(CONTROLLER),
             "{profile}: {CONTROLLER} is linked without the feature `role-controller`"
         );
+        let found: Vec<&str> = [TRUST_ROOTS]
+            .into_iter()
+            .chain(HTTP_CLIENT)
+            .filter(|name| packages.contains(*name))
+            .collect();
+        assert!(
+            found.is_empty(),
+            "the {profile} build resolves the HTTP client of the attestation trust roots: \
+             {found:?}"
+        );
     }
 
     let without = resolved_packages(minimal);
@@ -614,12 +632,20 @@ fn controller_role_only_with_its_feature() {
         "--features",
         "role-bridge,role-controller",
     ]);
-    let gained: Vec<&String> = with.difference(&without).collect();
-    assert_eq!(
-        gained,
-        [CONTROLLER],
-        "`role-controller` adds the role crate and nothing else"
-    );
+    let gained: BTreeSet<&str> = with.difference(&without).map(String::as_str).collect();
+    for expected in [CONTROLLER, TRUST_ROOTS].into_iter().chain(HTTP_CLIENT) {
+        assert!(
+            gained.contains(expected),
+            "`role-controller` does not bring {expected}: {gained:?}"
+        );
+    }
+    // Of the workspace, the feature adds these two crates and nothing else.
+    let workspace: Vec<&str> = gained
+        .iter()
+        .copied()
+        .filter(|name| name.starts_with(WORKSPACE_PREFIX))
+        .collect();
+    assert_eq!(workspace, [CONTROLLER, TRUST_ROOTS]);
 }
 
 /// The controller contract of the facade is compiled only into a build with the controller

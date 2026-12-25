@@ -99,6 +99,19 @@ pub fn reference_markdown() -> String {
         } else {
             write_key_table(&validator, section, &mut out);
         }
+        if name == "controller" {
+            // The section is a tree of tables: `attestation` and, below it, `dcl`.
+            write_subtables(&validator, section, name, &mut out);
+            if let Some(attestation) = section.get("properties").and_then(|p| p.get("attestation"))
+            {
+                write_subtables(
+                    &validator,
+                    validator.resolve(attestation),
+                    "controller.attestation",
+                    &mut out,
+                );
+            }
+        }
         if name == "devices" {
             write_mapping_reference(&mut out);
             if properties.contains_key("devices_file") {

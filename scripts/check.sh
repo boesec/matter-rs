@@ -46,6 +46,8 @@ run test test --workspace --all-features
 run fuzz-adapter-mqtt check --manifest-path crates/adapter-mqtt/fuzz/Cargo.toml --bins
 run fuzz-config check --manifest-path crates/config/fuzz/Cargo.toml --bins
 run fuzz-ui-core check --manifest-path crates/ui-core/fuzz/Cargo.toml --bins
+run fuzz-paa check --manifest-path crates/paa/fuzz/Cargo.toml --bins
+run fuzz-engine-rsmatter check --manifest-path crates/engine-rsmatter/fuzz/Cargo.toml --bins
 # The no_std tier must build without the standard library; the target comes from
 # rust-toolchain.toml and needs no linker for `cargo check`.
 run no_std check -p matter-rs-engine -p matter-rs-adapter-api -p matter-rs-bridge \

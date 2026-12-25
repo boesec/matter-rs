@@ -285,7 +285,8 @@ impl DeviceUnderControl for Light {
     }
 
     fn attestation_findings(&self) -> Vec<AttestationFindingKind> {
-        // What the engine finds on every device: it cannot verify an attestation yet.
+        // The lights attest with rs-matter's test credentials, whose chain ends at the test
+        // root of the Matter SDKs; the fixture trusts no root.
         vec![AttestationFindingKind::UnknownRoot]
     }
 
@@ -660,7 +661,7 @@ fn accepting() -> AttestationPolicy {
 /// How long a commissioning or a request to a device may take.
 const COMMISSION_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// The default policy refuses every device, because the engine verifies no attestation: the
+/// The default policy refuses a device whose root the controller does not trust: the
 /// refusal names `unknown-root`, the finding is reported before, and the device is
 /// commissionable again at once, without waiting for a fail-safe to expire.
 #[test]

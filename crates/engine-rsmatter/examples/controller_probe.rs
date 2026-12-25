@@ -4,14 +4,18 @@
 //! with the controller on it and takes orders on standard input, so that the harness can
 //! commission real devices, talk to them and restart the controller on the same state
 //! directory. It is a test tool and no product: it has no configuration, keeps no list of its
-//! devices and verifies no attestation beyond what the engine does.
+//! devices. It attests devices as the engine does, against the roots it is given.
 //!
 //! # Usage
 //!
 //! ```text
 //! controller_probe [--state-dir DIR] [--interface NAME] [--port N] [--discriminator N]
-//!                  [--passcode N] [--fabric-id N] [--node-id N]
+//!                  [--passcode N] [--fabric-id N] [--node-id N] [--paa-dir DIR]
 //! ```
+//!
+//! `--paa-dir` names a directory whose `.der` files are the root certificates the controller
+//! trusts when it attests a device; without it the controller trusts none, and every device
+//! has the finding `unknown-root`.
 //!
 //! The node is a bridge without bridged devices; port, discriminator and passcode are its own
 //! as a commissionable device. Fabric id and node id are the controller's. The state directory
@@ -30,7 +34,7 @@
 //! |---|---|
 //! | `fabric` | `fabric=<compressed fabric id, hex> node=<node id>` |
 //! | `discover <seconds>` | The commissionable devices seen: `count=<n> discriminators=<d>,<d>...` |
-//! | `commission <node> accept\|strict <code>` | Commissions the device with the manual pairing code or QR text as `<node>`. `accept` lets devices through whose attestation the engine cannot verify, `strict` is the default policy. Result: `vendor=<id> product=<id>` |
+//! | `commission <node> accept\|strict <code>` | Commissions the device with the manual pairing code or QR text as `<node>`. `accept` lets test devices through: it accepts the findings `unknown-root` and `test-declaration-signer`; `strict` is the default policy, which accepts no finding. Result: `vendor=<id> product=<id>` |
 //! | `cancel <node>` | Cancels the commissioning of `<node>` |
 //! | `read <node> <endpoint> <cluster> <attribute>` | `value=<value>` or `status=<code>` |
 //! | `write <node> <endpoint> <cluster> <attribute> <value>` | `status=<code>` |
@@ -75,6 +79,24 @@ struct Options {
     passcode: u32,
     fabric_id: u64,
     node_id: u64,
+    /// The directory of the trusted attestation roots, when one is given.
+    paa_dir: Option<PathBuf>,
+}
+
+/// The root certificates in `dir`: the content of every `.der` file, in the order of the
+/// file names. What is no root certificate is the engine's to refuse.
+fn attestation_roots(dir: &std::path::Path) -> Result<Vec<Vec<u8>>, String> {
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("--paa-dir: {e}"))?;
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "der"))
+        .collect();
+    files.sort();
+    files
+        .iter()
+        .map(|file| std::fs::read(file).map_err(|e| format!("--paa-dir: {e}")))
+        .collect()
 }
 
 fn parse_number<T: TryFrom<u64>>(text: &str, what: &str) -> Result<T, String> {
@@ -97,6 +119,7 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Options, String> 
         passcode: 20_202_021,
         fabric_id: 0xC0,
         node_id: 0xC1,
+        paa_dir: None,
     };
     let mut args = args;
     while let Some(arg) = args.next() {
@@ -109,6 +132,7 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Options, String> 
             "--passcode" => options.passcode = parse_number(&value, "--passcode")?,
             "--fabric-id" => options.fabric_id = parse_number(&value, "--fabric-id")?,
             "--node-id" => options.node_id = parse_number(&value, "--node-id")?,
+            "--paa-dir" => options.paa_dir = Some(PathBuf::from(value)),
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -312,7 +336,10 @@ fn execute(controller: &dyn ControllerRunning, command: Command) -> Result<Strin
         }
         Command::Commission { node, accept, code } => {
             let policy = if accept {
-                AttestationPolicy::accepting([AttestationFindingKind::UnknownRoot])
+                AttestationPolicy::accepting([
+                    AttestationFindingKind::UnknownRoot,
+                    AttestationFindingKind::TestDeclarationSigner,
+                ])
             } else {
                 AttestationPolicy::strict()
             };
@@ -444,7 +471,13 @@ fn run(options: &Options) -> Result<(), String> {
             vendor_id: VendorId::new(0xFFF1),
             fabric_label: String::from("probe"),
         },
-        AttestationTrust::default(),
+        AttestationTrust {
+            built_in_roots: false,
+            additional_roots: match &options.paa_dir {
+                Some(dir) => attestation_roots(dir)?,
+                None => Vec::new(),
+            },
+        },
     ))
     .map_err(|e| format!("controller: {e}"))?;
     let controller: Arc<dyn ControllerRunning> = Arc::from(controller);
@@ -546,6 +579,9 @@ mod tests {
         assert_eq!(options.port, 5570);
         assert_eq!(options.node_id, 0x1_B669);
         assert_eq!(options.interface.as_deref(), Some("eth0"));
+        assert_eq!(options.paa_dir, None);
+        let options = parse_options(args(&["--paa-dir", "/etc/paa"])).unwrap();
+        assert_eq!(options.paa_dir, Some(std::path::PathBuf::from("/etc/paa")));
         assert!(parse_options(args(&["--port"])).is_err());
         assert!(parse_options(args(&["--port", "70000"])).is_err());
         assert!(parse_options(args(&["--verbose", "1"])).is_err());

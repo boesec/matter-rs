@@ -24,12 +24,18 @@ use crate::secret::SecretValue;
 use crate::validate::{KeyPath, Validator};
 
 mod adapters;
+#[cfg(feature = "role-controller")]
+mod controller;
 #[cfg(feature = "role-bridge")]
 mod devices;
 #[cfg(feature = "role-bridge")]
 mod include;
 mod management;
 
+#[cfg(feature = "role-controller")]
+pub use controller::{
+    AttestationConfig, ControllerConfig, DclConfig, MAX_DCL_REFRESH, MIN_DCL_REFRESH,
+};
 pub use management::ManagementConfig;
 
 /// A configuration file to load: its text and what is known about where it came from.
@@ -67,6 +73,10 @@ pub struct Config {
     /// The management API, if the section is present. A build without the Cargo feature
     /// `mgmt-api` refuses the section, so this is `None` there.
     pub management: Option<ManagementConfig>,
+    /// The controller role, if the `[controller]` section is present. A build without the
+    /// Cargo feature `role-controller` refuses the section and has no such field.
+    #[cfg(feature = "role-controller")]
+    pub controller: Option<ControllerConfig>,
     /// Bridged devices by id, each with the mapping of its adapter's kind: those of the file
     /// and those of its devices file.
     #[cfg(feature = "role-bridge")]
@@ -188,7 +198,7 @@ pub struct Loaded {
     /// Warnings; contains no errors.
     pub report: Report,
     /// The sections present in the file, in file order of their names: `node`, `network`,
-    /// `state`, `log`, `bridge`, `management`, `adapters.<id>` per adapter instance and
+    /// `state`, `log`, `bridge`, `management`, `controller`, `adapters.<id>` per adapter instance and
     /// `devices.<id>` per device, the devices of the devices file included.
     pub sections: Vec<String>,
 }
@@ -203,6 +213,8 @@ pub(crate) struct Build {
     pub(crate) log_json: bool,
     /// Whether the binary serves the management API (feature `mgmt-api`).
     pub(crate) mgmt_api: bool,
+    /// Whether the binary has the controller role (feature `role-controller`).
+    pub(crate) role_controller: bool,
 }
 
 impl Build {
@@ -213,6 +225,7 @@ impl Build {
             linux: cfg!(target_os = "linux"),
             log_json: cfg!(feature = "log-json"),
             mgmt_api: cfg!(feature = "mgmt-api"),
+            role_controller: cfg!(feature = "role-controller"),
         }
     }
 }
@@ -344,6 +357,8 @@ pub(crate) fn load_with_build(
                 state: Some(state),
                 adapters: Some(adapters),
                 management: Some(management),
+                #[cfg(feature = "role-controller")]
+                    controller: Some(controller),
                 endpoints: Some(endpoints),
                 #[cfg(feature = "role-bridge")]
                     devices: Some(mut devices),
@@ -361,6 +376,10 @@ pub(crate) fn load_with_build(
                 #[cfg(feature = "role-bridge")]
                 devices,
             );
+            #[cfg(feature = "role-controller")]
+            {
+                config.controller = controller;
+            }
             config.devices_file = devices_file;
             Ok(Loaded {
                 config,
@@ -391,11 +410,12 @@ fn check_structure(
         document.get_ref(),
         &document.span(),
         &KeyPath::default(),
-        // Without the management API the section is refused as a whole, below.
-        if build.mgmt_api {
-            &["bridge", "adapters", "devices"]
-        } else {
-            &["bridge", "adapters", "devices", "management"]
+        // A section the build has no part for is refused as a whole, below.
+        match (build.mgmt_api, build.role_controller) {
+            (true, true) => &["bridge", "adapters", "devices"],
+            (false, true) => &["bridge", "adapters", "devices", "management"],
+            (true, false) => &["bridge", "adapters", "devices", "controller"],
+            (false, false) => &["bridge", "adapters", "devices", "management", "controller"],
         },
         out,
     );
@@ -437,6 +457,11 @@ fn check_structure(
                 &key.span(),
                 "the `[management]` section: this build has no management API (Cargo feature \
                  `mgmt-api`)",
+            ),
+            "controller" if !build.role_controller => out.error(
+                &key.span(),
+                "the `[controller]` section needs the Cargo feature `role-controller`, which is \
+                 not compiled into this build",
             ),
             _ => {}
         }
@@ -557,6 +582,9 @@ struct Resolved {
     adapters: Option<BTreeMap<String, AdapterConfig>>,
     /// The management API; the inner `None` when the file has no `[management]` section.
     management: Option<Option<ManagementConfig>>,
+    /// The controller role; the inner `None` when the file has no `[controller]` section.
+    #[cfg(feature = "role-controller")]
+    controller: Option<Option<ControllerConfig>>,
     /// The endpoint capacity; `None` when the devices need more endpoints than the limit.
     endpoints: Option<EndpointCapacity>,
     #[cfg(feature = "role-bridge")]
@@ -633,6 +661,12 @@ fn check_rules(
             .and_then(|file| adapters::resolve_adapters(file, document, source, environment, out)),
         management: if build.mgmt_api {
             management::resolve_management(file, document, source, environment, out)
+        } else {
+            Some(None)
+        },
+        #[cfg(feature = "role-controller")]
+        controller: if build.role_controller {
+            controller::resolve_controller(file, document, source, out)
         } else {
             Some(None)
         },
@@ -833,6 +867,9 @@ fn build_config(
         bridge: file.bridge,
         adapters,
         management,
+        // Set by the caller, like the devices file.
+        #[cfg(feature = "role-controller")]
+        controller: None,
         #[cfg(feature = "role-bridge")]
         devices,
         // Set by the caller, which read the file.

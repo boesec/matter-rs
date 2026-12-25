@@ -38,6 +38,7 @@ fn workspace_has_every_expected_crate() {
         "matter-rs-engine-rsmatter",
         "matter-rs-bridge",
         "matter-rs-controller",
+        "matter-rs-paa",
         "matter-rs-adapter-api",
         "matter-rs-adapter-mqtt",
         "matter-rs-config",
