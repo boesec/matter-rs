@@ -86,7 +86,14 @@ rs-matter-macros = { git = "https://github.com/boesec/rs-matter", rev = "f2b6144
 # for the crypto back-end, log for the log facade rs-matter writes to, and env_logger for the
 # example binary.
 embassy-time = { version = "0.5", features = ["std"] }
-embassy-time-queue-utils = { version = "0.3", features = ["generic-queue-64"] }
+# The timer queue behind `embassy-time`, one for the process: named here for its size. The
+# sizes are features that exclude each other (`generic-queue-8` to `-128`, each of which turns
+# on `_generic-queue`, the queue itself), so a size cannot be named here and a larger one
+# added by a feature of ours. `_generic-queue` alone is the queue at its default size of 64
+# entries, which is what a bridge build has; the engine crate's feature `controller` adds
+# `generic-queue-128`. To be looked at with every upgrade of the crate: without any of these
+# features there is no queue and the build does not link.
+embassy-time-queue-utils = { version = "0.3", features = ["_generic-queue"] }
 async-io = "2"
 socket2 = { version = "0.6", features = ["all"] }
 if-addrs = { version = "0.15", features = ["link-local"] }
