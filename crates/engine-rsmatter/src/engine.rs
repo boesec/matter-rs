@@ -264,6 +264,38 @@ impl RsMatterEngine {
 }
 
 #[cfg(feature = "controller")]
+impl RsMatterEngine {
+    /// Replaces what the running controller trusts when it attests devices: the roots a
+    /// product fetched or read anew while the controller runs. A commissioning that is
+    /// verifying an attestation at that moment finishes with the roots it started with; every
+    /// later one is checked against `trust`. Subscriptions and sessions are not touched.
+    ///
+    /// This is a method of the rs-matter engine and not of the facade: the facade fixes the
+    /// trust when the controller starts, and the service, which names this engine anyway,
+    /// refreshes its roots daily.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotRunning`] when no node or no controller runs.
+    pub fn set_attestation_trust(
+        &self,
+        trust: AttestationTrust,
+    ) -> BoxFuture<'_, Result<(), Error>> {
+        Box::pin(async move {
+            let node = self
+                .lock()
+                .shared
+                .clone()
+                .filter(|shared| shared.is_running())
+                .ok_or(Error::NotRunning)?;
+            let (reply, done) = Reply::new();
+            node.enqueue(Request::Controller(Command::SetTrust(trust, reply)))?;
+            done.await.unwrap_or(Err(Error::NotRunning))
+        })
+    }
+}
+
+#[cfg(feature = "controller")]
 impl ControllerEngine for RsMatterEngine {
     fn start_controller(
         &self,
