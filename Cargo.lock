@@ -2330,6 +2330,7 @@ name = "matter-rs"
 version = "0.0.0"
 dependencies = [
  "clap",
+ "env_logger",
  "getrandom 0.4.3",
  "log",
  "matter-rs-adapter-api",
