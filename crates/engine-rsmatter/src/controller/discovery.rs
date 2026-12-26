@@ -23,7 +23,7 @@
 //! devices that share one a pairing code belongs to shows only when a passcode session is
 //! established, so a commissioning goes through them one after the other. See [`Search`].
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::future::{Future, poll_fn};
 use std::net::{IpAddr, SocketAddr, SocketAddrV6};
@@ -218,7 +218,7 @@ impl Drop for Collecting<'_> {
 /// The controller's view of DNS-SD.
 pub(crate) struct Discovery {
     /// The interface the responder listens on, as the scope of link-local addresses.
-    ipv6_scope: Option<u32>,
+    ipv6_scope: Cell<Option<u32>>,
     collectors: RefCell<Vec<Rc<Collector>>>,
     /// The nodes the controller is looking for right now, with how many are looking and
     /// since when.
@@ -230,11 +230,16 @@ pub(crate) struct Discovery {
 impl Discovery {
     pub(crate) fn new(ipv6_scope: Option<u32>) -> Self {
         Self {
-            ipv6_scope,
+            ipv6_scope: Cell::new(ipv6_scope),
             collectors: RefCell::new(Vec::new()),
             looking: RefCell::new(BTreeMap::new()),
             announced: RefCell::new(BTreeMap::new()),
         }
+    }
+
+    /// Notes that the responder listens on another interface now.
+    pub(crate) fn listens_on(&self, ipv6_scope: Option<u32>) {
+        self.ipv6_scope.set(ipv6_scope);
     }
 
     pub(crate) fn start_looking_for(&self, node: NodeId) {
@@ -287,7 +292,7 @@ impl Discovery {
         fabric: Option<(u64, u64)>,
         own: impl FnOnce() -> Option<u64>,
     ) -> Option<NodeId> {
-        let answer = parse_into_answer(packet, self.ipv6_scope).ok()??;
+        let answer = parse_into_answer(packet, self.ipv6_scope.get()).ok()??;
         let name = answer.instance_name.to_string();
         let mut labels = name.trim_end_matches('.').split('.');
         let instance = labels.next()?;
@@ -363,7 +368,7 @@ impl Discovery {
             }
             return None;
         };
-        let scope = self.ipv6_scope.unwrap_or(0);
+        let scope = self.ipv6_scope.get().unwrap_or(0);
         let addresses = match answer.port {
             Some(port) => answer
                 .addrs

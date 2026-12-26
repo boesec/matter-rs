@@ -80,7 +80,7 @@ This section is optional.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `interface` | string, not empty | – | Network interface to use, by name. All interfaces when absent. |
+| `interface` | string, not empty | – | Network interface to use, by name. When absent the node chooses one as it starts: the first with an IPv4 and a link-local IPv6 address. The node announces the addresses of this interface over DNS-SD and follows them while it runs: a new IPv6 prefix or a new IPv4 address is announced within some seconds, without a restart. An interface chosen by the node is given up for another one only after five minutes without an address, and only until it has one again; a named one never. |
 | `ipv4` | boolean | `true` | Use IPv4. |
 | `ipv6` | boolean | `true` | Use IPv6. |
 | `port` | integer, 0 to 65535 | `5540` | UDP port of the Matter protocol. Port `0` takes a free port, which the log names and the node announces over DNS-SD; it changes with every start, so commissioned controllers have to find the node again by DNS-SD after a restart. |

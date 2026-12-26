@@ -401,7 +401,12 @@ pub struct NodeSection {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkSection {
-    /// Network interface to use, by name. All interfaces when absent.
+    /// Network interface to use, by name. When absent the node chooses one as it starts: the
+    /// first with an IPv4 and a link-local IPv6 address. The node announces the addresses of
+    /// this interface over DNS-SD and follows them while it runs: a new IPv6 prefix or a new
+    /// IPv4 address is announced within some seconds, without a restart. An interface chosen by
+    /// the node is given up for another one only after five minutes without an address, and
+    /// only until it has one again; a named one never.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
     pub interface: Option<String>,

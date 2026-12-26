@@ -24,6 +24,7 @@ use matter_rs_engine::{
 use rs_matter::fabric::MAX_FABRICS;
 use rs_matter::im::subscriptions::DEFAULT_MAX_SUBSCRIPTIONS;
 
+use crate::addresses::Interfaces;
 use crate::channel::{Reply, Request, Shared};
 #[cfg(feature = "controller")]
 use crate::controller::{Command, ControllerHandle, ControllerOptions, ControllerShared};
@@ -51,6 +52,7 @@ const OTHER_FABRICS: usize = MAX_FABRICS;
 pub struct RsMatterEngine {
     response_timeout: Duration,
     endpoint_capacity: usize,
+    interfaces: Interfaces,
     #[cfg(feature = "controller")]
     controller_subscriptions: usize,
     inner: Mutex<Inner>,
@@ -76,6 +78,7 @@ impl RsMatterEngine {
         Self {
             response_timeout: DEFAULT_RESPONSE_TIMEOUT,
             endpoint_capacity: DEFAULT_ENDPOINT_CAPACITY,
+            interfaces: Interfaces::default(),
             #[cfg(feature = "controller")]
             controller_subscriptions: crate::controller::DEFAULT_CONTROLLER_SUBSCRIPTIONS,
             inner: Mutex::new(Inner {
@@ -106,6 +109,14 @@ impl RsMatterEngine {
     #[must_use]
     pub fn with_controller_subscriptions(mut self, subscriptions: usize) -> Self {
         self.controller_subscriptions = subscriptions;
+        self
+    }
+
+    /// Replaces the list of interfaces the node takes its addresses from. For in-process
+    /// tests, which cannot change a real interface.
+    #[cfg(test)]
+    pub(crate) fn with_interfaces(mut self, interfaces: Interfaces) -> Self {
+        self.interfaces = interfaces;
         self
     }
 
@@ -226,6 +237,7 @@ impl Engine for RsMatterEngine {
                     storage,
                     response_timeout: self.response_timeout,
                     endpoint_capacity: self.endpoint_capacity,
+                    interfaces: self.interfaces.clone(),
                 };
                 let thread_shared = Arc::clone(&shared);
                 let thread = thread::Builder::new()

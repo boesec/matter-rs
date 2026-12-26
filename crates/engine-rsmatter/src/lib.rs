@@ -397,6 +397,21 @@
 //! reach the node over IPv6 only there), or IPv4 only when the interface has no IPv6, without warnings. The responder runs on every
 //! platform; Avahi or Bonjour are not used.
 //!
+//! Of the IPv6 addresses, temporary, deprecated, tentative and duplicate ones are left out while
+//! there are others of the same reach (Linux only: elsewhere the system's list does not tell them
+//! apart and all are announced). An IPv4 address of the link-local range is announced only when
+//! the interface has no other.
+//!
+//! The addresses are read again every ten seconds, and a change is announced as soon as a second
+//! reading two seconds later confirms it: a new prefix from the provider, a new lease, a global
+//! address that comes only after the start. The mDNS responder starts anew for that, with a socket
+//! of its own; sessions, subscriptions and lookups under way go on. Nothing is sent to withdraw the
+//! old addresses. The new records of a family replace the old ones in every cache (the cache-flush
+//! bit); when a family has no address left, its old records run out after 120 seconds. While the
+//! interface has no address at all, the node waits and announces itself again when there is one. It
+//! stays with the interface it chose; only when none is configured and the chosen one has been
+//! without an address for five minutes, another one is taken, until the first is back.
+//!
 //! # Storage
 //!
 //! rs-matter's blobs (fabrics, basic-information settings, counters, the events epoch) are
@@ -889,6 +904,9 @@ use embassy_time_queue_utils as _;
 
 #[cfg(test)]
 mod access_on_rsmatter;
+mod addresses;
+#[cfg(test)]
+mod addresses_on_rsmatter;
 mod attestation;
 #[cfg(all(test, feature = "controller"))]
 mod attestation_on_rsmatter;
