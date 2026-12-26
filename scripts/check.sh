@@ -54,6 +54,9 @@ run fuzz-matter-rs check --manifest-path crates/matter-rs/fuzz/Cargo.toml --bins
 # rust-toolchain.toml and needs no linker for `cargo check`.
 run no_std check -p matter-rs-engine -p matter-rs-adapter-api -p matter-rs-bridge \
     -p matter-rs-controller --no-default-features --target thumbv7em-none-eabihf
+# The controlled-device part of the adapter contract is a separate feature; it must build without std too.
+run no_std-controller check -p matter-rs-adapter-api --no-default-features \
+    --features role-controller --target thumbv7em-none-eabihf
 # A minimal build of the binary selects only its own features; the default build is the one
 # that ships. The minimal build is linted and its own tests run: the configuration, the binary's
 # unit tests, the command line and the optional parts it leaves out (JSON logging, schema
