@@ -1870,3 +1870,48 @@ async fn a_recorded_request_is_decided_before_it_shows() {
         assert_eq!(host.close(&requester).await, Ok(()));
     }
 }
+
+/// A test that waits for a run of the mock adapter may change its devices as soon as the run
+/// shows: a run that watches its definitions does so by then and is not restarted.
+#[tokio::test(start_paused = true)]
+async fn a_counted_run_already_watches_its_definitions() {
+    let mock = MockControl::new();
+    mock.watch_definitions();
+    let fake = FakeEngine::new();
+    let supervisor = Supervisor::new(start_bridge(&fake).await, SupervisorOptions::default());
+    supervisor.add(id("lights"), mock.factory()).unwrap();
+
+    let update = Arc::new(Mutex::new(None));
+    let waker = on_wake({
+        let supervisor = supervisor.clone();
+        let update = Arc::clone(&update);
+        move || {
+            let lights = id("lights");
+            let change =
+                pin!(supervisor.update_devices(&lights, Vec::new(), DeviceChange::default()))
+                    .poll(&mut Context::from_waker(Waker::noop()));
+            *update.lock().unwrap() = Some(change);
+        }
+    });
+    let mut running = pin!(mock.wait_for_runs(1));
+    assert!(
+        running
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+
+    let task = tokio::spawn({
+        let supervisor = supervisor.clone();
+        async move { supervisor.run().await }
+    });
+    // A second wait: polling `running` again would replace its waker.
+    mock.wait_for_runs(1).await;
+
+    assert_eq!(
+        update.lock().unwrap().take(),
+        Some(Poll::Ready(Ok(DeviceUpdate::Live)))
+    );
+    supervisor.shutdown();
+    task.await.unwrap().expect("orderly shutdown");
+}
