@@ -82,6 +82,21 @@ def test_restart_starts_a_new_process_on_the_same_log(tmp_path: Path) -> None:
     assert log.count("event Stopped Requested") == 2
 
 
+def test_kill_ends_the_process_without_a_stop_event_and_it_starts_again(tmp_path: Path) -> None:
+    dut = EngineDut(spec(tmp_path), tmp_path, Redactor(), LOGGER).start()
+    first = dut.process
+    assert first is not None
+    dut.kill()
+    assert dut.process is None
+    assert first.returncode is not None and first.returncode != 0, "a killed process does not exit cleanly"
+    dut.start()
+    dut.stop()
+    log = (tmp_path / "fake-engine-dut.log").read_text(encoding="utf-8")
+    assert log.count("onoff_node: ready") == 2, "both runs write into the same log"
+    assert log.count("event Stopped Requested") == 1, "only the second run stopped"
+    dut.kill()
+
+
 def test_command_without_answer_times_out_with_the_last_lines(tmp_path: Path) -> None:
     silent = DutSpec(
         name="silent-dut",

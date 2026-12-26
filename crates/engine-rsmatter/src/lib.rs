@@ -31,8 +31,8 @@
 //! notification to wait on for these; comparing on a timer instead would report a completed
 //! commissioning up to a timer period after the commissioner has its answer.
 //! [`Running::stop`] emits the shut-down event, keeps the interaction model running for half a
-//! second so that subscribers receive it and deferred persistence can flush, then ends the
-//! thread; [`Event::Stopped`] is the last event.
+//! second so that subscribers receive it and deferred persistence can flush, tells every peer
+//! that its session is closed, then ends the thread; [`Event::Stopped`] is the last event.
 //!
 //! # Timers
 //!
@@ -68,17 +68,20 @@
 //! # The rs-matter pin and how to upgrade it
 //!
 //! The workspace manifest pins `rs-matter` and `rs-matter-macros` to one git revision of the
-//! fork <https://github.com/boesec/rs-matter>: `f5ab82fcc1e8e581602aee5fe693034b7e876b7e`, the
+//! fork <https://github.com/boesec/rs-matter>: `da5f5c22e8e084cc43d87d45e5c250c370e02e3e`, the
 //! head of its branch `matter-rs`. That is `a6785099f09055d57bb6185b69c4f67f34b3daf3` of
 //! 2026-12-22 of <https://github.com/project-chip/rs-matter>, 0.5.1 plus the unreleased changes
-//! up to that commit, with the fork's own changes merged on top. "Why a fork" below lists them. Since the split of
-//! rs-matter into micro crates (`rs-matter-tlv`, `rs-matter-dm-core`, `rs-matter-im`,
-//! `rs-matter-node`, `rs-matter-stack` and the others), the `rs-matter` crate is a facade that
+//! up to that commit, with the fork's own changes merged on top. "Why a fork" below lists
+//! them. Since the split of rs-matter into micro crates (`rs-matter-tlv`,
+//! `rs-matter-dm-core`, `rs-matter-im`, `rs-matter-node`, `rs-matter-stack` and the
+//! others), the `rs-matter` crate is a facade that
 //! re-exports them under the paths this crate has always used; the micro crates are not named
 //! in any manifest of this workspace and follow the `rs-matter` entry of the lockfile, so they
 //! can never be at another revision. The default features `os`, `rustcrypto` and `log` are
 //! enabled and nothing else: in particular not `send-sync`, which upstream marks as work in
-//! progress, and not `groups`, `persistent-subscriptions` or a `large-buffers-*` feature.
+//! progress, and not `groups`, `case-resumption` or a `large-buffers-*` feature. The workspace
+//! adds `persistent-subscriptions`; "Restarts" below says what it does and why the other one
+//! stays off.
 //! The feature `controller` of this crate adds `max-sessions-256`. `cargo deny` allows the
 //! fork as the only git source.
 //!
@@ -93,8 +96,8 @@
 //! that does not select them. A build with `controller` has 256 sessions, one without keeps 16;
 //! the module `matter` asserts both at compile time.
 //!
-//! The fork carries fixes besides. Every change is one branch from the upstream revision with one
-//! commit, ready to be offered upstream on its own, and `matter-rs` merges them all:
+//! The fork carries fixes besides. Every change is one branch from the upstream revision,
+//! ready to be offered upstream on its own, and `matter-rs` merges them all:
 //!
 //! | Branch | Change |
 //! |---|---|
@@ -105,6 +108,8 @@
 //! | `fix/dac-path-length` | A device attestation certificate must not limit a path length |
 //! | `fix/dac-pai-extended-key-usage` | A critical extended key usage extension is no reason to refuse a certificate |
 //! | `feat/vid-pid-common-name-fallback` | Vendor and product ids are also read from the common name of a certificate |
+//! | `feat/parallel-mdns-resolve` | The Cargo features `max-mdns-resolves-2` to `max-mdns-resolves-32`: several DNS-SD lookups of operational nodes at the same time |
+//! | `fix/unsolicited-close-session` | A `CloseSession` that a peer sends in an exchange of its own removes the session |
 //!
 //! The pin goes back to upstream with the first upgrade to a revision that has all of them.
 //!
@@ -280,6 +285,15 @@
 //! - The identity protection key is no longer in rs-matter's `debug` and `trace` lines (see
 //!   "Secrets").
 //!
+//! **`f5ab82f` (2026-12-26) to the fork's `da5f5c2` (2026-12-26).** No upstream change; two
+//! more changes of the fork (see "Why a fork"). What they meant here:
+//!
+//! - A node of this crate that is told `CloseSession` by a peer that stops now drops the
+//!   session at once. Before, the message was dropped as one without an exchange, and the
+//!   controller found out with its next request (see "Restarts").
+//! - No `max-mdns-resolves-*` feature is selected, so one DNS-SD lookup runs at a time as
+//!   before. `Matter` is 24 bytes larger in every build.
+//!
 //! # Node bring-up
 //!
 //! [`NodeIdentity`] becomes rs-matter's basic information (vendor and product ids and names,
@@ -313,6 +327,50 @@
 //! the factory reset uses to remove them all. They therefore live in the same directory as the
 //! product's keys, with the permissions the directory storage sets. The scratch buffer size is
 //! rs-matter's default (4096 bytes per blob).
+//!
+//! # Restarts
+//!
+//! A node that restarts has lost its sessions, and its peers cannot see that. A message on a
+//! session the receiver does not know cannot be authenticated, the protocol defines no answer
+//! to it, and rs-matter, the C++ SDK and matter.js all drop it. A controller that still holds
+//! its session sends its next command into the void and learns it when the retransmissions
+//! have run out: 6 to 8 seconds with the controller of this crate, 10 to 13 seconds with the
+//! C++ SDK, which then reports the command as failed and does not send it again. Two things
+//! keep the first command after a restart from being that message.
+//!
+//! - **A node that stops says so.** [`Running::stop`] sends the Secure Channel status report
+//!   `CloseSession` on every CASE and PASE session, each in an exchange of its own, as the
+//!   specification asks. The message is sent once and not acknowledged, so a peer that is
+//!   gone costs nothing; all of it ends after half a second at the latest. A peer that
+//!   receives it drops the session and sets up a new one for its next message. This also
+//!   reaches the devices the node's controller holds sessions with.
+//! - **A node that starts comes back to its subscribers.** With rs-matter's feature
+//!   `persistent-subscriptions` every accepted subscription is stored when it is accepted,
+//!   and removed when it ends: one record per subscription under rs-matter's keys 2048 to
+//!   2062 (`engine/rsmatter/2048` and following). A record holds the fabric index and the
+//!   node id of the subscriber, the subscription id, the two intervals and the subscribe
+//!   request as it was received, that is the paths. It holds no key and no session. At
+//!   start the node resumes each of them: it finds the subscriber over DNS-SD, sets up a
+//!   CASE session of its own and sends a full report under the subscription id the
+//!   subscriber knows. The subscriber then has a session the node knows, and uses it: the
+//!   C++ SDK and matter.js move to the newest session of a peer. In the in-process tests the
+//!   report is there half a second after the start. A subscriber that is not found within
+//!   five seconds, or does not answer, is given up at once and its record removed; while the
+//!   node waits for it, the reports to the subscribers after it wait as well. Records of a
+//!   removed fabric are removed with it, a factory reset removes all, and a record that
+//!   cannot be read is skipped.
+//!
+//! What is left: a node that was killed says nothing, and a controller that held a session
+//! without a subscription is not known to the node that comes back. Its first command is
+//! lost as described above.
+//!
+//! rs-matter's feature `case-resumption` stays off. It lets a peer set up a session again
+//! without the two signatures and the certificate checks of a full CASE handshake, and for
+//! that it stores the shared secret of every session in the state. In the in-process tests
+//! of this crate the DNS-SD lookup and the full handshake together take about a quarter of a
+//! second (unoptimized build, desktop processor), and the lookup is not saved by a
+//! resumption: what a controller waits for after a restart is its retransmissions, not the
+//! handshake. So no session and no key of a session is ever stored.
 //!
 //! # Endpoints and values
 //!
@@ -599,7 +657,7 @@
 //! # Secrets
 //!
 //! No log line of this crate contains the passcode, the pairing code or key material. rs-matter's
-//! log statements are audited at every pinned revision (last at `f5ab82f`): the only ones that
+//! log statements are audited at every pinned revision (last at `da5f5c2`): the only ones that
 //! print the pairing code or the QR text are `Matter::print_standard_qr_text`,
 //! `print_standard_qr_code` and `print_standard_nfc_ndef`, which this crate never calls; the
 //! commissioning data's `Debug` output is rs-matter's redacting `CryptoSensitive` wrapper.
@@ -676,6 +734,8 @@ mod network;
 mod node;
 mod pairing;
 mod receive;
+#[cfg(all(test, feature = "controller"))]
+mod restart_on_rsmatter;
 mod sorted;
 mod store;
 mod table;
@@ -693,4 +753,6 @@ pub use controller::attestation::{
 };
 pub use engine::{DEFAULT_ENDPOINT_CAPACITY, DEFAULT_RESPONSE_TIMEOUT, RsMatterEngine};
 pub use error::{Error, RsMatterError};
+#[doc(hidden)]
+pub use node::fuzz_stored_subscriptions;
 pub use pairing::pairing_info_for;

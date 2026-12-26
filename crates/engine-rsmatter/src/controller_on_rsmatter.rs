@@ -133,6 +133,11 @@ struct LightState {
     storage: Arc<dyn Storage>,
     on: AtomicBool,
     node: Mutex<Option<Arc<dyn Running>>>,
+    /// The Matter port the light starts on: 0 for one the system picks.
+    port: AtomicU16,
+    /// Whether the light comes back on the port of its first start, as a service with a
+    /// configured port does. Without it every start has a port of its own.
+    keeps_port: bool,
 }
 
 impl LightState {
@@ -204,13 +209,24 @@ impl Light {
     }
 
     fn with(identity: NodeIdentity) -> Self {
+        Self::built(identity, Arc::new(MemoryStorage::new()), false)
+    }
+
+    /// A light on `storage` that keeps its Matter port over its restarts.
+    pub(crate) fn on_one_port(storage: Arc<dyn Storage>) -> Self {
+        Self::built(identity("light"), storage, true)
+    }
+
+    fn built(identity: NodeIdentity, storage: Arc<dyn Storage>, keeps_port: bool) -> Self {
         let light = Self {
             state: Arc::new(LightState {
                 engine: RsMatterEngine::new(),
                 identity,
-                storage: Arc::new(MemoryStorage::new()),
+                storage,
                 on: AtomicBool::new(false),
                 node: Mutex::new(None),
+                port: AtomicU16::new(0),
+                keeps_port,
             }),
             product: Mutex::new(None),
         };
@@ -218,12 +234,29 @@ impl Light {
         light
     }
 
+    /// Starts the light, which was stopped.
+    pub(crate) fn start_again(&self) {
+        self.start();
+    }
+
+    /// Starts the light and gives the error of a start that fails.
+    pub(crate) fn try_start_again(&self) -> Result<(), Error> {
+        self.try_start()
+    }
+
     fn start(&self) {
+        self.try_start().expect("the light starts");
+    }
+
+    fn try_start(&self) -> Result<(), Error> {
         let state = &self.state;
         let node = block_on_within(
             state.engine.start(
                 state.identity.clone(),
-                network(),
+                NetworkConfig {
+                    port: state.port.load(Ordering::SeqCst),
+                    ..network()
+                },
                 Attestation::Test,
                 NodeRole::Bridge {
                     aggregator: AGGREGATOR,
@@ -231,8 +264,14 @@ impl Light {
                 Arc::clone(&state.storage),
             ),
             NODE_TIMEOUT,
-        )
-        .expect("the light starts");
+        )?;
+        if state.keeps_port {
+            let port = state
+                .engine
+                .local_port()
+                .expect("a running light has a port");
+            state.port.store(port, Ordering::SeqCst);
+        }
         let node: Arc<dyn Running> = Arc::from(node);
         block_on(node.add_endpoint(light_endpoint(state.on.load(Ordering::SeqCst))))
             .expect("the light endpoint is added");
@@ -243,6 +282,26 @@ impl Light {
             .spawn(move || state.serve(&*node))
             .expect("the light's product thread starts");
         *lock(&self.product) = Some(product);
+        Ok(())
+    }
+
+    /// Stops the light as a service stops on `SIGTERM`.
+    pub(crate) fn stop_cleanly(&self) {
+        self.stop();
+    }
+
+    /// Ends the light as a killed process ends: it tells nobody.
+    pub(crate) fn kill(&self) {
+        self.state.engine.halt();
+        lock(&self.state.node).take();
+        if let Some(product) = lock(&self.product).take() {
+            let _ = product.join();
+        }
+    }
+
+    /// The running node of the light.
+    pub(crate) fn node(&self) -> Arc<dyn Running> {
+        lock(&self.state.node).clone().expect("the light runs")
     }
 
     fn stop(&self) {
@@ -759,7 +818,7 @@ fn the_controller_does_not_discover_its_own_node() {
     stop(&*node);
 }
 
-fn accepting() -> AttestationPolicy {
+pub(crate) fn accepting() -> AttestationPolicy {
     AttestationPolicy::accepting([AttestationFindingKind::UnknownRoot])
 }
 
@@ -1025,11 +1084,12 @@ fn controller_logs_contain_no_secret() {
 }
 
 /// No log line carries what a commissioning window is opened with, at any level: neither of
-/// its pairing codes, nor its passcode. The verifier of the passcode is in no line of this
-/// crate. rs-matter prints the command that carries it when it logs at `debug` or `trace`,
-/// the levels at which it prints every message: here that is the light, a node of the same
-/// engine, which prints the command it receives (the service keeps rs-matter above these
-/// levels unless `log.engine_level` says otherwise). The window is opened,
+/// its pairing codes, nor its passcode, nor the verifier of the passcode. That holds for the
+/// lines of rs-matter as well, on both sides: the controller, which sends the command that
+/// carries the verifier, and the light, a node of the same engine, which receives it. The
+/// pinned rs-matter hides what commands and messages carry at every level; upstream prints
+/// it at `debug` and `trace`, which is why the service keeps rs-matter above these levels
+/// unless `log.engine_level` says otherwise. The window is opened,
 /// refused a second time, closed, opened again and used by another administrator, whose
 /// fabric is then listed and removed.
 #[test]
@@ -1168,15 +1228,6 @@ fn window_logs_contain_no_secret() {
         for code in &codes {
             assert!(!line.contains(code.as_str()), "pairing code in log: {line}");
         }
-        let message_dump = (line.starts_with("TRACE") || line.starts_with("DEBUG"))
-            && [
-                "OpenCommissioningWindow",
-                "Invoke request",
-                "packet",
-                "payload",
-            ]
-            .iter()
-            .any(|marker| line.contains(marker));
         for (passcode, verifier) in &drawn {
             // A passcode of few digits is in any text by chance.
             if *passcode >= 1_000_000 {
@@ -1185,10 +1236,8 @@ fn window_logs_contain_no_secret() {
                     "passcode in log: {line}"
                 );
             }
-            if !message_dump {
-                for rendering in renderings(verifier) {
-                    assert!(!line.contains(&rendering), "verifier in log: {line}");
-                }
+            for rendering in renderings(verifier) {
+                assert!(!line.contains(&rendering), "verifier in log: {line}");
             }
         }
     }

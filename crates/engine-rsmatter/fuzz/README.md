@@ -1,4 +1,4 @@
-# Fuzzing the device attestation check
+# Fuzzing what the engine reads from devices and from its state
 
 A [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) crate with a workspace of its own. How
 the fuzz crates are run, locally and in CI, is described in
@@ -7,6 +7,8 @@ the fuzz crates are run, locally and in CI, is described in
 | Target | What it feeds |
 |---|---|
 | `attestation_response` | Arbitrary bytes as the answers of a device that is being commissioned: the device attestation certificate, the intermediate certificate, the attestation elements with the Certification Declaration, and the signature. The check must name findings and never panic. |
+| `fabrics_list` | Arbitrary bytes as the list of fabrics a device answers with when the controller asks which administrators it has. The reader must return usable entries or none and never panic. |
+| `stored_subscriptions` | Arbitrary bytes as the records a node keeps of its subscriptions in its state. The node must start with every input, skip what it cannot read, and never panic. |
 
 ```sh
 cd crates/engine-rsmatter

@@ -49,9 +49,10 @@ pub struct ConfigFile {
     /// `level` applies to the service itself and its adapters. At `debug` they add the details for
     /// troubleshooting: MQTT topics and payloads, mapped values, read requests per endpoint,
     /// adapter health. The Matter engine (rs-matter, log targets `rs_matter` and `rs_matter_*`) is
-    /// capped at `info` whatever `level` says, because its `debug` and `trace` records contain the
-    /// arguments of every command and the decrypted messages, among them the secrets of the fabrics
-    /// (the Identity Protection Key of `AddNOC`, the commissioning verifier, group keys).
+    /// capped at `info` whatever `level` says, because its `debug` and `trace` records describe
+    /// every command and message, and what they carry can be a secret: keys of the fabrics (the
+    /// Identity Protection Key of `AddNOC`, the epoch keys of a group key set), the PAKE verifier
+    /// and the salt of a commissioning window, the credentials of a network.
     /// `engine_level` lifts the cap on purpose. A non-empty `RUST_LOG` replaces both keys with a full
     /// filter (`RUST_LOG=debug`); the cap stays unless that filter names an engine target itself
     /// (`RUST_LOG=debug,rs_matter=debug`).
@@ -426,11 +427,14 @@ pub struct LogSection {
     #[serde(default)]
     pub level: LogLevel,
     /// Lowest level of the Matter engine's own records, in place of `level` capped at `info`.
-    /// **Warning:** at `debug` and `trace` the engine logs secrets of the fabrics (the Identity
-    /// Protection Key, the commissioning verifier, group keys), and the log then holds key
-    /// material of every controller that commissions or configures the node. Set it for a short
-    /// diagnosis only, then remove it and delete the log lines. A loaded configuration with
-    /// `debug` or `trace` here warns. Changing it takes a restart.
+    /// **Warning:** at `debug` and `trace` the engine may log secrets. These kinds are known:
+    /// keys of the fabrics (the Identity Protection Key, the epoch keys of a group key set), the
+    /// PAKE verifier and the salt of a commissioning window, from which the passcode of that
+    /// window can be computed, and the credentials of a network. The log then holds key material
+    /// of every controller that commissions or configures the node, and of every window that
+    /// was opened on the node or by its controller. Set it for a short diagnosis only, then
+    /// remove it and delete the log lines. A loaded configuration with `debug` or `trace` here
+    /// warns. Changing it takes a restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_level: Option<LogLevel>,
     /// Format of log lines.
