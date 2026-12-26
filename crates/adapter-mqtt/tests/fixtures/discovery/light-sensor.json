@@ -1,7 +1,7 @@
 {
   "device": {
     "identifiers": [
-      "matter_node_7"
+      "matter-rs_matter_node_7"
     ],
     "name": "Hall"
   },
@@ -30,7 +30,7 @@
       "unit_of_measurement": "lx",
       "state_topic": "matter/status/nodes/hall/1/illuminance",
       "value_template": "{% set v = value_json.val %}{{ ((10 ** ((v - 1) / 10000)) | round(1) if v > 0 else 0) if v is number else None }}",
-      "unique_id": "matter_node_7_e1_illuminance"
+      "unique_id": "matter-rs_matter_node_7_e1_illuminance"
     }
   }
 }

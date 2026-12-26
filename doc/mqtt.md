@@ -1252,9 +1252,9 @@ nodes are loaded. With `mirror_nodes = false` no node is shown and what is there
 With `ha_discovery = true` in the adapter table the instance announces every mirrored node to
 Home Assistant: one retained [device discovery
 message](https://www.home-assistant.io/integrations/mqtt/#device-discovery-payload) per node on
-`<ha_prefix>/device/<name>_node_<node id>/config` (`ha_prefix` is `homeassistant` by default;
-characters of `<name>` other than letters, digits, `-` and `_` become `_`). The id follows the
-node, not its topic name: renaming a node updates the message in place.
+`<ha_prefix>/device/matter-rs_<name>_node_<node id>/config` (`ha_prefix` is `homeassistant` by
+default; characters of `<name>` other than letters, digits, `-` and `_` become `_`). The id
+follows the node, not its topic name: renaming a node updates the message in place.
 
 | Kind of the part | Component | What it carries |
 |---|---|---|
@@ -1277,8 +1277,9 @@ switched off is announced like any other; its commands are then refused as descr
 
 The message of a node is deleted when the node is removed or no longer mirrored. With
 `ha_discovery = false` the instance deletes its own messages below `ha_prefix` at the next
-connect (the ids that begin with `<name>_node_`); messages below a prefix that was configured
-earlier stay.
+connect (the ids that are `matter-rs_<name>_node_` followed by a number, so those of an instance
+whose name only begins with `<name>` stay); messages below a prefix that was configured earlier
+stay.
 
 ## Deviations from the specification
 

@@ -1,7 +1,7 @@
 {
   "device": {
     "identifiers": [
-      "matter_node_7"
+      "matter-rs_matter_node_7"
     ],
     "name": "Hall"
   },
@@ -37,7 +37,7 @@
       "tilt_status_template": "{% set v = value_json.val %}{{ ((100 - v / 100) | round(0) | int) if v is number else None }}",
       "tilt_command_topic": "matter/set/nodes/hall/1/tilt",
       "tilt_command_template": "{{ ((100 - tilt_position) * 100) | int }}",
-      "unique_id": "matter_node_7_e1_cover"
+      "unique_id": "matter-rs_matter_node_7_e1_cover"
     }
   }
 }

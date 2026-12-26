@@ -1,7 +1,7 @@
 {
   "device": {
     "identifiers": [
-      "matter_node_7"
+      "matter-rs_matter_node_7"
     ],
     "name": "Hall"
   },
@@ -48,7 +48,7 @@
       "temperature_high_command_template": "{{ (value * 100) | round(0) | int }}",
       "action_topic": "matter/status/nodes/hall/1/running_state",
       "action_template": "{% set v = value_json.val %}{{ v if v is string else None }}",
-      "unique_id": "matter_node_7_e1_climate"
+      "unique_id": "matter-rs_matter_node_7_e1_climate"
     }
   }
 }
