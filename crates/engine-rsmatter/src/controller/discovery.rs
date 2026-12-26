@@ -13,6 +13,10 @@
 //! several packets is not seen (rs-matter's own resolve has the same limit), and of several
 //! services in one packet only the first is. A packet with a record whose TTL is 0 is a
 //! goodbye for the service it names.
+//!
+//! A search asks more than once. A device does not multicast a record again within a second
+//! of the last time (RFC 6762, section 6), so one that has just answered somebody else says
+//! nothing to the first question, and a packet may be lost. See [`Link::ask`].
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -37,13 +41,34 @@ use rs_matter::transport::network::{Address, NetworkReceive};
 use rs_matter::utils::futures::{Either, select};
 
 use super::interact::Link;
+use super::signal::Signal;
 use super::state::Controller;
 
 /// How long a commissioning looks for the device its pairing code names.
 pub(crate) const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The browse window of one look for a device that is to be commissioned.
-const DISCOVERY_WINDOW: Duration = Duration::from_secs(1);
+/// How often a commissioning with a short discriminator looks whether devices were found.
+const DISCOVERY_LOOK: Duration = Duration::from_secs(1);
+
+/// The longest rs-matter's responder waits before it sends a question (20 to 120 ms, at
+/// random), and the longest a device waits before it answers one (RFC 6762, section 6).
+const MAX_SEND_DELAY: Duration = Duration::from_millis(120);
+
+/// How long one question is given to be sent and answered: both delays and some room. A
+/// question that no longer has this long until the search ends is not asked, and the browse
+/// that carries it occupies rs-matter's only place for browses no longer than this.
+const QUESTION_TIME: Duration = Duration::from_millis(250);
+
+/// How long after the first question the second one is asked. It has to reach a device more
+/// than one second after the answer the device held the first one back for.
+const QUESTION_INTERVAL: Duration = Duration::from_millis(1250);
+
+// The worst case: the first question left after the longest delay and the second one after
+// none, and the device sent its last answer the longest delay after the first question came.
+const _: () = assert!(
+    QUESTION_INTERVAL.as_millis() > 1000 + 2 * MAX_SEND_DELAY.as_millis()
+        && QUESTION_TIME.as_millis() > 2 * MAX_SEND_DELAY.as_millis()
+);
 
 /// Announcements of one node closer together than this are one announcement: a node
 /// announces itself twice, a second apart, when it starts.
@@ -370,31 +395,67 @@ fn millis(duration: Duration) -> u32 {
     u32::try_from(duration.as_millis()).unwrap_or(u32::MAX)
 }
 
+/// The duration for embassy's timers; one longer than 49 days is cut to that.
+fn timer_duration(duration: Duration) -> embassy_time::Duration {
+    embassy_time::Duration::from_millis(u64::from(millis(duration)))
+}
+
 impl<C: Crypto> Link<'_, C> {
+    /// Asks the network `query` again and again for as long as `window`: at once, after
+    /// [`QUESTION_INTERVAL`], and then at intervals `growth` times as long as the one before.
+    /// The answers go to the collectors, which hear every packet whether or not a browse is
+    /// in progress. Dropping this asks nothing more; only a question rs-matter's responder
+    /// has already taken over, at most [`MAX_SEND_DELAY`] before, still goes out.
+    async fn ask(self, query: &MdnsBrowseQuery, window: Duration, growth: u32) {
+        let end = Instant::now() + timer_duration(window);
+        let question_time = timer_duration(QUESTION_TIME);
+        let mut interval = timer_duration(QUESTION_INTERVAL);
+        loop {
+            // rs-matter sends one question for a browse, and a further one for every handful
+            // of devices that answered. The first report ends the browse before that: its
+            // results are not used.
+            let reported = Signal::new();
+            let browse = self
+                .matter
+                .transport()
+                .browse(query, millis(QUESTION_TIME), |_| reported.raise());
+            let question = select(browse, reported.wait());
+            match select(question, Timer::at(end)).await {
+                Either::First(Either::First(Err(error))) => {
+                    log::warn!("discovery query not sent: {:?}", error.code());
+                }
+                Either::First(_) => {}
+                Either::Second(()) => return,
+            }
+            // Counted from when the browse began. That is now and not when this round
+            // began, because the browse of another search may have been in the way.
+            let next = Instant::now() + (interval - question_time);
+            if next + question_time > end {
+                Timer::at(end).await;
+                return;
+            }
+            Timer::at(next).await;
+            interval *= growth;
+        }
+    }
+
     /// Asks the network for commissionable devices and returns those that fit `filter` and
-    /// answered within `window`.
+    /// answered within `window`. The questions follow one another at doubling intervals
+    /// (RFC 6762, section 5.2). A window shorter than [`QUESTION_INTERVAL`] and
+    /// [`QUESTION_TIME`] together has room for one question only.
     pub(crate) async fn discover(
         self,
         filter: CommissionableFilter,
         window: Duration,
     ) -> Vec<Commissionable> {
         let collecting = self.controller.discovery.collect(filter);
-        let query = browse_query(&filter);
-        let browse = self
-            .matter
-            .transport()
-            .browse(&query, millis(window).max(1), |_| {});
-        let end = Timer::after(embassy_time::Duration::from_millis(u64::from(millis(
-            window,
-        ))));
-        if let Either::First(Err(error)) = select(browse, end).await {
-            log::warn!("discovery query not sent: {:?}", error.code());
-        }
+        self.ask(&browse_query(&filter), window, 2).await;
         collecting.collector.devices()
     }
 
     /// Looks for the commissionable devices with `discriminator` for up to
-    /// [`DISCOVERY_TIMEOUT`] and returns the addresses to try, device by device.
+    /// [`DISCOVERY_TIMEOUT`] and returns the addresses to try, device by device. Somebody
+    /// waits for the device, so the questions follow one another at the shortest interval.
     pub(crate) async fn find_commissionable(self, discriminator: Discriminator) -> Vec<SocketAddr> {
         let filter = CommissionableFilter {
             discriminator: Some(discriminator),
@@ -403,38 +464,26 @@ impl<C: Crypto> Link<'_, C> {
         let collecting = self.controller.discovery.collect(filter);
         let collector = &collecting.collector;
         let query = browse_query(&filter);
-        // A full discriminator names one device, so the first answer ends the search. A
-        // short one may fit several devices: the window is waited out to see them all.
-        let unique = matches!(discriminator, Discriminator::Long(_));
-        let started = Instant::now();
-        let timeout = embassy_time::Duration::from_millis(u64::from(millis(DISCOVERY_TIMEOUT)));
-        loop {
-            let browse = self
-                .matter
-                .transport()
-                .browse(&query, millis(DISCOVERY_WINDOW), |_| {});
-            let result: Result<(), RsError> = if unique {
-                match select(browse, collector.wait_usable()).await {
-                    Either::First(result) => result,
-                    Either::Second(()) => Ok(()),
+        let found = async {
+            // A full discriminator names one device, so the first answer ends the search. A
+            // short one may fit several devices: a while is waited out to see them all.
+            if matches!(discriminator, Discriminator::Long(_)) {
+                collector.wait_usable().await;
+                return;
+            }
+            loop {
+                Timer::after(timer_duration(DISCOVERY_LOOK)).await;
+                if !collector.usable().is_empty() {
+                    return;
                 }
-            } else {
-                browse.await
-            };
-            if let Err(error) = result {
-                log::warn!("discovery query not sent: {:?}", error.code());
             }
-            let usable = collector.usable();
-            if !usable.is_empty() {
-                return usable
-                    .into_iter()
-                    .flat_map(|device| device.addresses)
-                    .collect();
-            }
-            if Instant::now().saturating_duration_since(started) >= timeout {
-                return Vec::new();
-            }
-        }
+        };
+        select(self.ask(&query, DISCOVERY_TIMEOUT, 1), found).await;
+        collector
+            .usable()
+            .into_iter()
+            .flat_map(|device| device.addresses)
+            .collect()
     }
 }
 
@@ -457,6 +506,10 @@ impl<R: NetworkReceive> NetworkReceive for Tee<'_, R> {
         Ok((len, address))
     }
 }
+
+#[cfg(test)]
+#[path = "discovery_tests.rs"]
+mod search_tests;
 
 #[cfg(test)]
 mod tests {
