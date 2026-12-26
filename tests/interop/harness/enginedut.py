@@ -2,7 +2,8 @@
 
 The example answers every command line with ``ok`` or ``err <reason>`` and prints the engine's
 events as ``event <kind> ...`` lines. :class:`EngineDut` sends commands, waits for their answers
-and for events, and restarts the process on the same state directory for the restart scenario.
+and for events, and restarts the process on the same state directory for the restart scenarios,
+after a clean stop or after a kill.
 The protocol itself is documented in the example's source (``crates/engine-rsmatter/examples``).
 """
 
@@ -71,6 +72,17 @@ class EngineDut:
                 process.wait(timeout)
         except (HarnessError, OSError):
             pass
+        finally:
+            process.stop()
+
+    def kill(self) -> None:
+        """End the node without letting it stop: no shut-down event, no word to its peers."""
+        process = self.process
+        if process is None:
+            return
+        self.process = None
+        try:
+            process.kill()
         finally:
             process.stop()
 

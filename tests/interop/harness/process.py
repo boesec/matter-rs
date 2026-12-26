@@ -208,6 +208,21 @@ class ManagedProcess:
 
     # -- stopping --------------------------------------------------------------------------
 
+    def kill(self, grace: float = 10.0) -> None:
+        """End a native process at once (``SIGKILL``), as a crash or a power cut ends it.
+
+        The process gets no chance to say anything to anybody. :meth:`stop` still has to be
+        called afterwards; it closes the log.
+        """
+        if self.container_name:
+            raise HarnessError(f"{self.name}: runs in a container; only a native process is killed")
+        process = self._process
+        if process is None or process.poll() is not None:
+            return
+        self._logger.info("%s: killing", self.name)
+        process.kill()
+        process.wait(grace)
+
     def stop(self, grace: float = 10.0) -> None:
         """Stop the process (and its container, if it has one) and close the log."""
         process = self._process
