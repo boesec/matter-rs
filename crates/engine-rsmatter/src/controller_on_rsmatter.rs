@@ -13,10 +13,10 @@ use std::task::{Context, Poll, Waker};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use matter_rs_engine::contract::block_on_within;
 use matter_rs_engine::contract::controller::{
     ControllerFixture, ControllerUnderTest, DeviceUnderControl, NodeUnderController, OtherAdmin,
 };
+use matter_rs_engine::contract::{block_on_within, clean_up_within, drop_within};
 use matter_rs_engine::testing::block_on;
 use matter_rs_engine::{
     Attestation, AttestationFindingKind, AttestationPolicy, AttributeId, ClusterDescription,
@@ -49,6 +49,43 @@ const WRONG_PASSCODE: u32 = 31_415_926;
 
 /// How long starting or stopping a node may take.
 const NODE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long the same may take while a failed test is cleaned up: short, because an engine that
+/// did not answer the test is likely to be slow here too, and nothing depends on it any more.
+const CLEAN_UP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long the fixtures wait for a node that stops.
+fn stop_timeout() -> Duration {
+    if thread::panicking() {
+        CLEAN_UP_TIMEOUT
+    } else {
+        NODE_TIMEOUT
+    }
+}
+
+/// An engine of a fixture. Dropping an engine waits until its node has stopped; while a test is
+/// failing that wait is bounded, so that an engine that hangs does not hold up the others.
+pub(crate) struct FixtureEngine(Option<RsMatterEngine>);
+
+impl FixtureEngine {
+    fn new(engine: RsMatterEngine) -> Self {
+        Self(Some(engine))
+    }
+}
+
+impl std::ops::Deref for FixtureEngine {
+    type Target = RsMatterEngine;
+
+    fn deref(&self) -> &RsMatterEngine {
+        self.0.as_ref().expect("taken only when it is dropped")
+    }
+}
+
+impl Drop for FixtureEngine {
+    fn drop(&mut self) {
+        drop_within(self.0.take(), CLEAN_UP_TIMEOUT);
+    }
+}
 
 /// How many subscriptions the controller under test holds: few, so that the capacity case
 /// stays within what one light grants one subscriber.
@@ -132,7 +169,7 @@ pub(crate) fn light_endpoint(id: EndpointId, on: bool) -> EndpointDescription {
 
 /// What a light is made of, shared with its product loop.
 struct LightState {
-    engine: RsMatterEngine,
+    engine: FixtureEngine,
     identity: NodeIdentity,
     storage: Arc<dyn Storage>,
     on: AtomicBool,
@@ -243,7 +280,7 @@ impl Light {
     ) -> Self {
         let light = Self {
             state: Arc::new(LightState {
-                engine,
+                engine: FixtureEngine::new(engine),
                 identity,
                 storage,
                 on: AtomicBool::new(false),
@@ -344,8 +381,12 @@ impl Light {
     }
 
     fn stop(&self) {
-        if let Some(node) = lock(&self.state.node).take() {
-            let _ = block_on_within(node.stop(), NODE_TIMEOUT);
+        if let Some(node) = lock(&self.state.node).take()
+            && clean_up_within(node.stop(), stop_timeout()).is_none()
+        {
+            // The product thread waits for the stop event of a node that does not stop. It
+            // is left behind and keeps the engine.
+            return;
         }
         if let Some(product) = lock(&self.product).take() {
             let _ = product.join();
@@ -430,14 +471,16 @@ impl NodeUnderController for ControllerNode {
 
 /// One engine with the means to start its node, and lights on its network.
 pub(crate) struct Fixture {
-    pub(crate) engine: RsMatterEngine,
+    pub(crate) engine: FixtureEngine,
     identity: NodeIdentity,
 }
 
 impl Fixture {
     pub(crate) fn new() -> Self {
         Self {
-            engine: RsMatterEngine::new().with_controller_subscriptions(SUBSCRIPTIONS),
+            engine: FixtureEngine::new(
+                RsMatterEngine::new().with_controller_subscriptions(SUBSCRIPTIONS),
+            ),
             identity: identity("controller"),
         }
     }
@@ -445,7 +488,9 @@ impl Fixture {
     /// A fixture whose controller holds up to `subscriptions` subscriptions.
     pub(crate) fn holding(subscriptions: usize) -> Self {
         Self {
-            engine: RsMatterEngine::new().with_controller_subscriptions(subscriptions),
+            engine: FixtureEngine::new(
+                RsMatterEngine::new().with_controller_subscriptions(subscriptions),
+            ),
             identity: identity("controller"),
         }
     }
@@ -453,7 +498,7 @@ impl Fixture {
     /// A fixture whose node takes its addresses from `interfaces`.
     pub(crate) fn on_interfaces(interfaces: Interfaces) -> Self {
         Self {
-            engine: RsMatterEngine::new().with_interfaces(interfaces),
+            engine: FixtureEngine::new(RsMatterEngine::new().with_interfaces(interfaces)),
             identity: identity("controller"),
         }
     }
@@ -515,10 +560,13 @@ impl SecondAdmin {
     const TIMEOUT: Duration = Duration::from_secs(120);
 
     pub(crate) fn new() -> Self {
-        let fixture = Fixture {
-            engine: RsMatterEngine::new(),
+        Self::with(Fixture {
+            engine: FixtureEngine::new(RsMatterEngine::new()),
             identity: identity("other-admin"),
-        };
+        })
+    }
+
+    fn with(fixture: Fixture) -> Self {
         let node = fixture.start(Arc::new(MemoryStorage::new()));
         let controller = block_on_within(
             ControllerFixture::engine(&fixture).start_controller(
@@ -543,8 +591,8 @@ impl SecondAdmin {
 
 impl Drop for SecondAdmin {
     fn drop(&mut self) {
-        let _ = block_on_within(self.controller.stop(), NODE_TIMEOUT);
-        let _ = block_on_within(self.node.stop(), NODE_TIMEOUT);
+        let _ = clean_up_within(self.controller.stop(), stop_timeout());
+        let _ = clean_up_within(self.node.stop(), stop_timeout());
     }
 }
 
@@ -663,6 +711,47 @@ const UNCOMMISSIONED: CommissioningState = CommissioningState {
     commissioned: false,
     window: Some(Window::Basic),
 };
+
+/// A test that fails while its engines have stopped answering fails with its own reason, and the
+/// other tests go on: neither its light nor its other administrator nor its node panics a second
+/// time or waits for ever.
+#[test]
+fn a_failed_test_with_engines_that_hang_ends_with_its_reason() {
+    // Read by the engines every few milliseconds, on the thread of their nodes.
+    let hanging = Arc::new(Mutex::new(()));
+    let interfaces = || {
+        let hanging = Arc::clone(&hanging);
+        let real = Interfaces::default().source;
+        Interfaces {
+            source: Arc::new(move || {
+                drop(lock(&hanging));
+                real()
+            }),
+            interval: Duration::from_millis(5),
+            ..Interfaces::default()
+        }
+    };
+    let held = Mutex::new(None);
+    let started = std::time::Instant::now();
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let fixture = Fixture::on_interfaces(interfaces());
+        let node = fixture.start(Arc::new(MemoryStorage::new()));
+        let _admin = SecondAdmin::with(Fixture::on_interfaces(interfaces()));
+        let _light = Light::on_interfaces(interfaces());
+        *lock(&held) = Some(lock(&hanging));
+        block_on_within(node.next_event(), Duration::from_millis(500))
+            .expect("an engine that hangs reports nothing");
+    }))
+    .expect_err("the engine does not answer");
+    assert_eq!(
+        panic.downcast_ref::<String>().map(String::as_str),
+        Some("the engine did not answer within 500ms")
+    );
+    // The light, both of the other administrator, its engine and the fixture's.
+    assert!(started.elapsed() >= CLEAN_UP_TIMEOUT * 5, "they did hang");
+    // The engines that were left behind end now.
+    drop(held);
+}
 
 /// A fresh controller creates its fabric once: the same fabric is there after a restart of
 /// the node and for another engine on the same state directory, the root key is written once,
