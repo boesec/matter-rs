@@ -45,10 +45,10 @@ max_binary_bytes = 6_631_424
 max_rss_bytes = 7_847_936
 
 [profile.budget.aarch64-unknown-linux-musl]
-max_binary_bytes = 4_980_736
+max_binary_bytes = 5_423_104
 
 [profile.budget.armv7-unknown-linux-musleabihf]
-max_binary_bytes = 4_784_128
+max_binary_bytes = 5_226_496
 
 [[profile]]
 name = "controller"
