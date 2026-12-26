@@ -54,13 +54,13 @@ profile `release-small` (stripped):
 
 | Build | Binary |
 |---|---|
-| without `ui` | 6,019,712 bytes |
-| with `mgmt-api`, without `ui` | 6,573,440 bytes |
-| with `ui` (implies `mgmt-api`) | 7,534,592 bytes |
+| without `ui` | 5,959,552 bytes |
+| with `mgmt-api`, without `ui` | 6,513,664 bytes |
+| with `ui` (implies `mgmt-api`) | 7,544,576 bytes |
 
-The feature adds 1,514,880 bytes (about 1.5 MB) to the binary, of which 961,152 bytes are the web
+The feature adds 1,585,024 bytes (about 1.6 MB) to the binary, of which 1,030,912 bytes are the web
 UI and the rest the management API it needs. Most of that UI share is the embedded
-[bundle](#the-bundle), 944,085 bytes of files (897,578 of them the WebAssembly module). If the
+[bundle](#the-bundle), 1,018,985 bytes of files (972,182 of them the WebAssembly module). If the
 management API is wanted without the pages, build with `--features mgmt-api`. The figures are
 those of one revision and change with the code.
 
