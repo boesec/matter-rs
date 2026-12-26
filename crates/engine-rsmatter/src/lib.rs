@@ -70,7 +70,7 @@
 //! # The rs-matter pin and how to upgrade it
 //!
 //! The workspace manifest pins `rs-matter` and `rs-matter-macros` to one git revision of the
-//! fork <https://github.com/boesec/rs-matter>: `399761c0174eb3e8bb602762fa518ff56066ab37`, the
+//! fork <https://github.com/boesec/rs-matter>: `752cffce7b38fd802a14712b8b9af7b4ff29e5d1`, the
 //! head of its branch `matter-rs`. That is `a6785099f09055d57bb6185b69c4f67f34b3daf3` of
 //! 2026-12-22 of <https://github.com/project-chip/rs-matter>, 0.5.1 plus the unreleased changes
 //! up to that commit, with the fork's own changes merged on top. "Why a fork" below lists
@@ -118,6 +118,7 @@
 //! | `fix/slow-subscriber-timeouts` | A report that its subscriber answers without acknowledging it first is not given up when the retransmissions ran out |
 //! | `feat/concurrent-reports` | `InteractionModel::run_with_reporters`: reports to several subscribers at the same time, each stamped with its own time; the table of changed attributes is purged while reports are under way |
 //! | `fix/changed-attrs-recovery` | A wildcard in the table of changed attributes leaves it once every subscription has reported it; the Cargo features `max-changed-attrs-32` to `max-changed-attrs-256` |
+//! | `fix/repeat-resolve-query` | The DNS-SD query of a lookup that is not answered is repeated after about 1 and 3 seconds |
 //!
 //! The pin goes back to upstream with the first upgrade to a revision that has all of them.
 //!
@@ -361,6 +362,16 @@
 //!   attributes changing in that time the table still overflows, into the clusters and
 //!   endpoints with the most changes first, and recovers as described.
 //!
+//! **The fork's `399761c` to its `752cffc` (2026-12-26).** No upstream change; one more change
+//! of the fork. A lookup sent one multicast query and waited five seconds for the answer, so
+//! one lost packet, which multicast over Wi-Fi does not repeat, made a node that is there
+//! "not found". After a restart that cost the subscription of a subscriber, which is given up
+//! with its first failed report (see "Restarts"). The query is now repeated 1 second after
+//! the first one and 2 seconds after that (RFC 6762 section 5.2) while there is no answer, so
+//! a lookup sends three queries at most. The five seconds are as before, and so is the size
+//! of `Matter`. A lookup that is given up within its first second, as the controller does
+//! with a device it knows nothing about (see "Many devices"), still sends one.
+//!
 //! # Node bring-up
 //!
 //! [`NodeIdentity`] becomes rs-matter's basic information (vendor and product ids and names,
@@ -422,7 +433,8 @@
 //!   subscriber knows. The subscriber then has a session the node knows, and uses it: the
 //!   C++ SDK and matter.js move to the newest session of a peer. In the in-process tests the
 //!   report is there half a second after the start. A subscriber that is not found within
-//!   five seconds, or does not answer, is given up at once and its record removed. The node
+//!   five seconds, in which it is asked for up to three times, or does not answer, is given
+//!   up at once and its record removed. The node
 //!   reports to four subscribers at the same time, so the others do not wait for it unless
 //!   four are being waited for. Records of a
 //!   removed fabric are removed with it, a factory reset removes all, and a record that
@@ -696,7 +708,8 @@
 //!   and a dozen absent devices hold them all for five seconds. A subscription whose device
 //!   is not found within one second therefore gives its slot up, and is established from a
 //!   queue of the absent devices instead, of which four are in progress at a time and in
-//!   which the lookup has its whole five seconds. The product sees nothing of it but the
+//!   which the lookup has its whole five seconds and asks up to three times. The product
+//!   sees nothing of it but the
 //!   answer, which for an absent device comes later than before. A device counts as absent
 //!   until a subscription on it is established or it announces itself over DNS-SD, as a
 //!   device does that is switched on; the announcement also takes its waiting subscription
@@ -818,7 +831,7 @@
 //! # Secrets
 //!
 //! No log line of this crate contains the passcode, the pairing code or key material. rs-matter's
-//! log statements are audited at every pinned revision (last at `399761c`): the only ones that
+//! log statements are audited at every pinned revision (last at `752cffc`): the only ones that
 //! print the pairing code or the QR text are `Matter::print_standard_qr_text`,
 //! `print_standard_qr_code` and `print_standard_nfc_ndef`, which this crate never calls; the
 //! commissioning data's `Debug` output is rs-matter's redacting `CryptoSensitive` wrapper.

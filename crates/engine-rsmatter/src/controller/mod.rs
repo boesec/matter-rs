@@ -101,9 +101,9 @@ pub(crate) const NODE_SLOTS: usize = 3;
 ///
 /// **What it is for.** After a start the controller asks every device for its subscriptions
 /// at once. A device that is gone answers nothing, and the DNS-SD lookup for it lasts five
-/// seconds (rs-matter's `RESOLVE_TIMEOUT_MS`); the device is asked for once, and no second
-/// question follows within a lookup. If such lookups could hold every slot, the devices that
-/// are there would wait five seconds for every twelve that are not: 15 s behind 40 absent
+/// seconds (rs-matter's `RESOLVE_TIMEOUT_MS`); the device is asked for again after
+/// about 1 and 3 seconds of it. If such lookups could hold every slot, the devices that are
+/// there would wait five seconds for every twelve that are not: 15 s behind 40 absent
 /// devices in this crate's test with real nodes, and 200 s while rs-matter looked for one
 /// node at a time.
 ///
@@ -131,7 +131,9 @@ pub(crate) const NODE_SLOTS: usize = 3;
 /// a power cut, not after it. So the first lookup is short and the patient one comes last.
 /// A short lookup costs a node that is there nothing but a second question: it is asked
 /// again from the queue of the absent, which for a question or an answer that was lost on
-/// the way is earlier than the end of the first lookup would have been.
+/// the way is earlier than the end of the first lookup would have been. The first lookup
+/// ends just before rs-matter would repeat its question, so it sends one; the patient one
+/// sends up to three.
 ///
 /// **Why 4.** The queue of the absent is worked off at four nodes in five seconds, and a
 /// node in it that is there after all, because its first answer took longer than

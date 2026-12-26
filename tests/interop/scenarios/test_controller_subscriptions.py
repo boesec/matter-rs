@@ -45,7 +45,7 @@ from harness.config import ControlledDevice, HarnessConfig
 from harness.controllerprobe import ANNOUNCED, ControllerProbe, ProbeRefusal
 from harness.docker import docker_available, image_present, remove_volume, signal_container
 from harness.pairing import manual_pairing_code
-from harness.process import ManagedProcess
+from harness.process import HarnessTimeout, ManagedProcess
 from harness.redact import Redactor
 
 pytestmark = [pytest.mark.docker, pytest.mark.timeout(900)]
@@ -65,6 +65,9 @@ LIVENESS_ALLOWANCE = 10
 MARGIN = 60.0
 REPORT_TIMEOUT = 30.0
 ANNOUNCEMENT_TIMEOUT = 30.0
+# How long a node must have been quiet for its next announcement to be reported, in seconds:
+# the engine's `ANNOUNCEMENT_GAP` of 3 s and some room.
+ANNOUNCEMENT_QUIET = 3.5
 # The pause between two attempts to reach a device that did not answer, in seconds.
 RETRY_PAUSE = 1.0
 
@@ -280,10 +283,19 @@ def test_restarted_device_is_announced(probe: ControllerProbe, device: Device) -
     """A device that starts announces itself, and the engine passes the announcement on.
 
     The engine takes announcements of one node that are less than three seconds apart for one.
-    The scenario before this one ends without an announcement of the device, so the one the
-    restart brings is far enough from the last.
+    A device that was frozen answers the questions of that time when it goes on, which counts
+    as an announcement, so the restart waits until the last one is long enough ago.
     """
+    announced = ANNOUNCED.format(node=device.node)
+    deadline = time.monotonic() + MARGIN
+    while True:
+        try:
+            probe.wait_event(announced, ANNOUNCEMENT_QUIET, probe.mark())
+        except HarnessTimeout:
+            break
+        assert time.monotonic() < deadline, "the device does not stop announcing itself"
+
     since = probe.mark()
     device.restart()
     # A starting device announces itself within its first seconds.
-    probe.wait_event(ANNOUNCED.format(node=device.node), ANNOUNCEMENT_TIMEOUT, since)
+    probe.wait_event(announced, ANNOUNCEMENT_TIMEOUT, since)
