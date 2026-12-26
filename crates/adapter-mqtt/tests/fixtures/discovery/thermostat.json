@@ -1,0 +1,54 @@
+{
+  "device": {
+    "identifiers": [
+      "matter_node_7"
+    ],
+    "name": "Hall"
+  },
+  "origin": {
+    "name": "matter-rs",
+    "sw_version": "1.0.0",
+    "support_url": "https://github.com/boesec/matter-rs"
+  },
+  "availability": [
+    {
+      "topic": "matter/connected",
+      "value_template": "{{ 'online' if value | int(0) > 0 else 'offline' }}"
+    },
+    {
+      "topic": "matter/status/nodes/hall/reachable",
+      "value_template": "{{ 'online' if value_json.val is true else 'offline' }}"
+    }
+  ],
+  "availability_mode": "all",
+  "components": {
+    "e1_climate": {
+      "platform": "climate",
+      "name": null,
+      "temperature_unit": "C",
+      "temp_step": 0.5,
+      "modes": [
+        "off",
+        "heat",
+        "cool",
+        "auto"
+      ],
+      "mode_state_topic": "matter/status/nodes/hall/1/system_mode",
+      "mode_state_template": "{% set v = value_json.val %}{{ v if v is string else None }}",
+      "mode_command_topic": "matter/set/nodes/hall/1/system_mode",
+      "current_temperature_topic": "matter/status/nodes/hall/1/local_temperature",
+      "current_temperature_template": "{% set v = value_json.val %}{{ ((v / 100) | round(2)) if v is number else None }}",
+      "temperature_low_state_topic": "matter/status/nodes/hall/1/heating_setpoint",
+      "temperature_low_state_template": "{% set v = value_json.val %}{{ ((v / 100) | round(2)) if v is number else None }}",
+      "temperature_low_command_topic": "matter/set/nodes/hall/1/heating_setpoint",
+      "temperature_low_command_template": "{{ (value * 100) | round(0) | int }}",
+      "temperature_high_state_topic": "matter/status/nodes/hall/1/cooling_setpoint",
+      "temperature_high_state_template": "{% set v = value_json.val %}{{ ((v / 100) | round(2)) if v is number else None }}",
+      "temperature_high_command_topic": "matter/set/nodes/hall/1/cooling_setpoint",
+      "temperature_high_command_template": "{{ (value * 100) | round(0) | int }}",
+      "action_topic": "matter/status/nodes/hall/1/running_state",
+      "action_template": "{% set v = value_json.val %}{{ v if v is string else None }}",
+      "unique_id": "matter_node_7_e1_climate"
+    }
+  }
+}

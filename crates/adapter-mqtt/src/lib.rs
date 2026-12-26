@@ -35,6 +35,11 @@
 //!   trusting the CA file `tls_ca` or the system's root certificates; without it the
 //!   configuration checks refuse `mqtts://` and `tls_ca` ([`TLS_BUILT`]).
 //!
+//! - With the feature `role-controller`, the instance also shows the devices a controller
+//!   commissioned: [`nodes`] says which topics a node has and reads its `set` messages,
+//!   [`discovery`] builds its Home Assistant discovery message, and the adapter keeps both
+//!   on the broker for as long as the node exists (`mirror_nodes`, `ha_discovery`).
+//!
 //! - With the feature `z2m-import`, [`z2m`] turns the device list of a `Zigbee2MQTT` instance
 //!   into `[devices.<id>]` tables for a devices file that is edited by hand afterwards.
 //!
@@ -52,6 +57,8 @@ pub mod availability;
 #[cfg(feature = "role-bridge")]
 pub mod commissioning;
 mod config;
+#[cfg(feature = "role-controller")]
+pub mod discovery;
 #[cfg(feature = "role-bridge")]
 pub mod echo;
 mod error;
@@ -60,6 +67,10 @@ pub mod events;
 pub mod instance;
 #[cfg(feature = "role-bridge")]
 pub mod mapping;
+#[cfg(feature = "role-controller")]
+mod mirror;
+#[cfg(feature = "role-controller")]
+pub mod nodes;
 pub mod payload;
 #[cfg(all(feature = "tls", feature = "role-bridge"))]
 mod tls;
@@ -71,9 +82,9 @@ pub mod z2m;
 pub use adapter::{KIND, MqttAdapter, QUERY_INTERVAL, resolve_devices};
 pub use availability::Availability;
 pub use config::{
-    BrokerUrl, Config, ConfigIssue, DEFAULT_KEEP_ALIVE, DEFAULT_NAME, DEFAULT_PORT,
-    DEFAULT_RECONNECT_INITIAL, DEFAULT_RECONNECT_MAX, DEFAULT_TLS_PORT, Reconnect, SecretText,
-    TLS_BUILT, UrlProblem,
+    BrokerUrl, Config, ConfigIssue, DEFAULT_HA_PREFIX, DEFAULT_KEEP_ALIVE, DEFAULT_NAME,
+    DEFAULT_PORT, DEFAULT_RECONNECT_INITIAL, DEFAULT_RECONNECT_MAX, DEFAULT_TLS_PORT, Reconnect,
+    SecretText, TLS_BUILT, UrlProblem,
 };
 pub use error::Error;
 #[cfg(feature = "role-bridge")]

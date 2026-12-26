@@ -1,6 +1,6 @@
 [package]
 name = "matter-rs-adapter-mqtt-fuzz"
-description = "Fuzz targets of the MQTT adapter's parsers (payloads, availability payloads, the commissioning `set` payload, action payloads and events tables, mappings, broker URLs, the Zigbee2MQTT device list and bridge information), run with cargo-fuzz."
+description = "Fuzz targets of the MQTT adapter's parsers (payloads, availability payloads, the commissioning `set` payload, action payloads and events tables, the structures and `set` messages of controlled nodes, mappings, broker URLs, the Zigbee2MQTT device list and bridge information), run with cargo-fuzz."
 version = "0.0.0"
 edition = "2024"
 license = "Apache-2.0"
@@ -11,8 +11,10 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-matter-rs-adapter-mqtt = { path = "..", features = ["role-bridge", "z2m-import"] }
+matter-rs-adapter-mqtt = { path = "..", features = ["role-bridge", "role-controller", "z2m-import"] }
+matter-rs-adapter-api = { path = "../../adapter-api", features = ["std", "role-controller"] }
 matter-rs-bridge = { path = "../../bridge" }
+matter-rs-controller = { path = "../../controller", features = ["std"] }
 matter-rs-engine = { path = "../../engine" }
 serde_json = "1.0"
 toml = "1.1"
@@ -46,6 +48,13 @@ bench = false
 [[bin]]
 name = "mqtt_commissioning"
 path = "fuzz_targets/mqtt_commissioning.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mqtt_nodes"
+path = "fuzz_targets/mqtt_nodes.rs"
 test = false
 doc = false
 bench = false

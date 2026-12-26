@@ -1,0 +1,43 @@
+{
+  "device": {
+    "identifiers": [
+      "matter_node_7"
+    ],
+    "name": "Hall"
+  },
+  "origin": {
+    "name": "matter-rs",
+    "sw_version": "1.0.0",
+    "support_url": "https://github.com/boesec/matter-rs"
+  },
+  "availability": [
+    {
+      "topic": "matter/connected",
+      "value_template": "{{ 'online' if value | int(0) > 0 else 'offline' }}"
+    },
+    {
+      "topic": "matter/status/nodes/hall/reachable",
+      "value_template": "{{ 'online' if value_json.val is true else 'offline' }}"
+    }
+  ],
+  "availability_mode": "all",
+  "components": {
+    "e1_cover": {
+      "platform": "cover",
+      "name": null,
+      "command_topic": "matter/set/nodes/hall/1/command",
+      "payload_open": "open",
+      "payload_close": "close",
+      "payload_stop": "stop",
+      "position_topic": "matter/status/nodes/hall/1/position",
+      "position_template": "{% set v = value_json.val %}{{ ((100 - v / 100) | round(0) | int) if v is number else None }}",
+      "set_position_topic": "matter/set/nodes/hall/1/position",
+      "set_position_template": "{{ ((100 - position) * 100) | int }}",
+      "tilt_status_topic": "matter/status/nodes/hall/1/tilt",
+      "tilt_status_template": "{% set v = value_json.val %}{{ ((100 - v / 100) | round(0) | int) if v is number else None }}",
+      "tilt_command_topic": "matter/set/nodes/hall/1/tilt",
+      "tilt_command_template": "{{ ((100 - tilt_position) * 100) | int }}",
+      "unique_id": "matter_node_7_e1_cover"
+    }
+  }
+}

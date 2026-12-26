@@ -2380,6 +2380,7 @@ dependencies = [
  "log",
  "matter-rs-adapter-api",
  "matter-rs-bridge",
+ "matter-rs-controller",
  "matter-rs-engine",
  "proptest",
  "rumqttc",

@@ -4,6 +4,9 @@
 
 #![allow(dead_code)]
 
+#[cfg(feature = "role-controller")]
+pub mod controlled;
+
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -677,12 +680,44 @@ impl Harness {
         .await
     }
 
+    /// Like [`start`](Self::start), in a host that controls devices: the adapter finds them
+    /// in its context.
+    #[cfg(feature = "role-controller")]
+    pub async fn start_controlling(
+        config: Config,
+        devices: Vec<DeviceDefinition>,
+        hub: Arc<matter_rs_adapter_api::controlled::ControlledHub>,
+    ) -> Self {
+        Self::start_hosted(
+            FakeEngine::new(),
+            Arc::new(MemoryStorage::new()),
+            config,
+            devices,
+            Options::default().response_timeout,
+            move |supervisor| supervisor.set_controlled(hub),
+        )
+        .await
+    }
+
     async fn start_full(
         fake: FakeEngine,
         storage: Arc<MemoryStorage>,
         config: Config,
         devices: Vec<DeviceDefinition>,
         response_timeout: Duration,
+    ) -> Self {
+        Self::start_hosted(fake, storage, config, devices, response_timeout, |_| {}).await
+    }
+
+    /// Starts the bridge and the adapter; `prepare` sees the supervisor before any adapter
+    /// runs.
+    async fn start_hosted(
+        fake: FakeEngine,
+        storage: Arc<MemoryStorage>,
+        config: Config,
+        devices: Vec<DeviceDefinition>,
+        response_timeout: Duration,
+        prepare: impl FnOnce(&Supervisor),
     ) -> Self {
         let bridge = Bridge::start_with(
             Box::new(fake.clone()),
@@ -702,6 +737,7 @@ impl Harness {
             vendor_id: VENDOR_ID,
             product_id: PRODUCT_ID,
         });
+        prepare(&supervisor);
         let id = AdapterId::new("mqtt", "test");
         let definitions = devices.into_iter().map(Into::into).collect();
         supervisor

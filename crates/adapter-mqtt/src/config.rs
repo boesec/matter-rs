@@ -11,6 +11,8 @@ use crate::error::Error;
 
 /// The default instance name: the topic prefix of the bridge's own items on the broker.
 pub const DEFAULT_NAME: &str = "matter";
+/// The default discovery prefix of Home Assistant.
+pub const DEFAULT_HA_PREFIX: &str = "homeassistant";
 /// The default keep-alive interval in seconds.
 pub const DEFAULT_KEEP_ALIVE: u16 = 30;
 /// The default first reconnect delay in seconds.
@@ -95,6 +97,22 @@ pub struct Config {
     /// this for the device. What counts as the confirmation is listed in `doc/mqtt.md`.
     #[serde(default)]
     pub confirm_commands: bool,
+    /// In controller mode: show the devices the controller commissioned ("nodes") on the
+    /// broker, below `<name>/status/nodes/` and `<name>/set/nodes/`. A node is shown unless
+    /// its own settings switch that off. With `false` no node is shown and what an earlier
+    /// run left on the broker is deleted. Without effect in bridge mode.
+    #[serde(default = "default_true")]
+    pub mirror_nodes: bool,
+    /// Announce the nodes that are shown on the broker to Home Assistant: one retained
+    /// discovery message per node on `<ha_prefix>/device/<id>/config`. Off by default; with
+    /// `false` the messages of an earlier run are deleted.
+    #[serde(default)]
+    pub ha_discovery: bool,
+    /// The discovery prefix of Home Assistant. Must not be empty, begin or end with `/`, or
+    /// contain `+` or `#`.
+    #[serde(default = "default_ha_prefix")]
+    #[schemars(length(min = 1))]
+    pub ha_prefix: String,
     /// Seconds between keep-alive pings when nothing else is sent; `0` switches them off.
     #[serde(default = "default_keep_alive")]
     pub keep_alive: u16,
@@ -131,6 +149,10 @@ impl Eq for Reconnect {}
 
 fn default_name() -> String {
     String::from(DEFAULT_NAME)
+}
+
+fn default_ha_prefix() -> String {
+    String::from(DEFAULT_HA_PREFIX)
 }
 
 const fn default_true() -> bool {
@@ -290,6 +312,9 @@ impl Config {
         if let Err(reason) = check_topic_level(&self.name) {
             issues.push(issue("name", format!("the instance name {reason}")));
         }
+        if let Err(reason) = check_topic_prefix(&self.ha_prefix) {
+            issues.push(issue("ha_prefix", String::from(reason)));
+        }
         if self.client_id.as_deref().is_some_and(str::is_empty) {
             issues.push(issue("client_id", String::from("must not be empty")));
         }
@@ -377,6 +402,23 @@ pub(crate) fn check_topic_level(text: &str) -> Result<(), &'static str> {
     }
     if text.contains(['/', '+', '#']) {
         return Err("must not contain `/`, `+` or `#`");
+    }
+    if text.contains('\0') {
+        return Err("must not contain a NUL character");
+    }
+    Ok(())
+}
+
+/// Checks a topic prefix of one or more levels.
+fn check_topic_prefix(text: &str) -> Result<(), &'static str> {
+    if text.is_empty() {
+        return Err("must not be empty");
+    }
+    if text.starts_with('/') || text.ends_with('/') {
+        return Err("must not begin or end with `/`");
+    }
+    if text.contains(['+', '#']) {
+        return Err("must not contain `+` or `#`");
     }
     if text.contains('\0') {
         return Err("must not contain a NUL character");
@@ -603,6 +645,27 @@ mod tests {
         // Both builds report the relative `tls_ca`: one because TLS is missing, the other
         // because the path is relative.
         assert_eq!(keys, ["url", "tls_ca", "name", "reconnect"]);
+    }
+
+    #[test]
+    fn nodes_are_mirrored_and_not_announced_unless_the_configuration_says_so() {
+        let plain = config("url = \"mqtt://b\"\n");
+        assert!(plain.mirror_nodes);
+        assert!(!plain.ha_discovery);
+        assert_eq!(plain.ha_prefix, "homeassistant");
+
+        let set = config(
+            "url = \"mqtt://b\"\nmirror_nodes = false\nha_discovery = true\nha_prefix = \"ha/main\"\n",
+        );
+        assert!(!set.mirror_nodes);
+        assert!(set.ha_discovery);
+        assert!(set.check().is_empty(), "{:?}", set.check());
+
+        for prefix in ["", "/ha", "ha/", "ha/+", "#"] {
+            let bad = config(&format!("url = \"mqtt://b\"\nha_prefix = \"{prefix}\"\n"));
+            let keys: Vec<&str> = bad.check().iter().map(|issue| issue.key).collect();
+            assert_eq!(keys, ["ha_prefix"], "{prefix}");
+        }
     }
 
     /// The TLS checks of `config` as a build with or without TLS makes them.
