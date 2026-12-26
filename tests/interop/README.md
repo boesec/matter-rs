@@ -39,7 +39,7 @@ uploads `logs/` as an artefact.
 |---|---|
 | `conftest.py` | Fixtures: configuration, redactor, harness log, both DUTs, their chip-tools, the commissioned DUTs |
 | `harness/` | The harness: process control with log collection (`process.py`), redaction (`redact.py`), chip-tool with its interactive session (`chiptool.py`), the lookup of bridged devices by id (`devices.py`), the engine DUT driver (`enginedut.py`), the controller probe driver (`controllerprobe.py`), the registry probe driver (`registryprobe.py`), the plan and the DUT of the scale scenario (`scale.py`), the service DUT (`servicedut.py`), the service in controller mode with its command line and its management API (`controllerservice.py`), the Mosquitto broker (plain, or with TLS and a password on a CA generated at test time) and the service with an MQTT adapter (`mqtt.py`), the shell (`shell.py`), the Python framework runner (`pythontc.py`), pins and configuration (`config.py`), manual pairing code and QR text (`pairing.py`) |
-| `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_scale.py` the scenarios with several hundred bridged devices, `test_controller.py`, `test_controller_attestation.py` and `test_controller_subscriptions.py` the scenarios of the engine's controller, `test_controller_registry.py` those of the controller's node registry, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios, `test_service_controller.py`, `test_service_controller_admins.py` and `test_service_controller_scale.py` those of the service in controller mode |
+| `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_engine_restart.py` those of a node that restarts, `test_scale.py` the scenarios with several hundred bridged devices, `test_controller.py`, `test_controller_attestation.py` and `test_controller_subscriptions.py` the scenarios of the engine's controller, `test_controller_registry.py` those of the controller's node registry, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios, `test_service_controller.py`, `test_service_controller_admins.py` and `test_service_controller_scale.py` those of the service in controller mode |
 | `selftest/test_*.py` | Tests of the harness itself; run without Docker |
 | `containers/images.toml` | Every image with tag and digest; the harness pulls by digest |
 | `containers/matterjs/` | `Dockerfile`, `package.json`, `package-lock.json` and `device.mjs` of the matter.js image |
@@ -142,6 +142,34 @@ own fabric from the start. Every scenario of this section must pass unchanged on
 it is commissionable although its fabric table is not empty, and what the example prints about
 its commissioning (`commissioned`, the window) does not count the controller's fabric. The
 binary must be built with the feature `controller` for this.
+
+### A node that restarts
+
+`scenarios/test_engine_restart.py` shows what a controller sees of a node that is stopped or
+killed and started again on the same state directory. chip-tool holds a session in an
+interactive session, with or without a subscription, and sends a command as soon as the node
+is back. The scenarios run on a node and a chip-tool fabric of their own (port 5570,
+discriminator 3850, node id 21), once as `[bridge]` without and once as `[controller]` with
+the engine's controller on the node (skipped without `INTEROP_ENGINE_CONTROLLER=1`), and in
+file order: the scenarios without a subscription come first, because a stored subscription
+brings the node back to that controller. `EngineDut.kill()` ends the process with `SIGKILL`.
+
+A restarted node knows none of the sessions it had, and a message on a session the receiver
+does not know is dropped without an answer, by this node as by the reference implementations.
+chip-tool notices after its retransmissions, 10.7 s on the runner, and does not send the
+command again. The node prevents that in two ways: when it stops it tells every peer that the
+session is closed, and when it starts it comes back to its subscribers, with the subscriptions
+they had, over sessions it sets up itself (chip-tool's interactive session announces itself
+over DNS-SD and answers a session setup).
+
+| Test | What it proves |
+|---|---|
+| `test_first_command_after_a_clean_restart_with_a_session_only` | chip-tool reads once, the node is stopped with `quit` and started; the toggle chip-tool sends next reaches the node within 8 s, which it only can at the first attempt |
+| `test_first_command_after_a_kill_with_a_session_only` | measures what cannot be prevented: the node is killed, and it does not know a controller that only held a session. The first toggle is lost, chip-tool gives it up, and the second one arrives. Passes when a command gets through at the second attempt at the latest |
+| `test_first_command_after_a_clean_restart_with_a_subscription` | with chip-tool subscribed to `OnOff` (max interval 10 s), the toggle after the restart reaches the node within 8 s, and its effect is reported on the subscription chip-tool had: chip-tool does not subscribe again |
+| `test_first_command_after_a_kill_with_a_subscription` | the killed node reports to its subscriber again within 20 s of its start without any action of chip-tool; the toggle sent then reaches the node within 8 s, and chip-tool does not subscribe again |
+
+The measured times are in the harness log as lines starting with `restart timing`.
 
 ### The engine's controller under test
 

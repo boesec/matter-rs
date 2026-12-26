@@ -11,10 +11,10 @@
 //!   error.
 //! - `level` is the lowest level that is logged. A non-empty `RUST_LOG` replaces it with a full
 //!   filter (`RUST_LOG=info,rs_matter=debug`), as `tracing-subscriber` documents.
-//! - rs-matter's own records are capped at `info` ([`EngineCap`]): at `debug` and `trace` it logs
-//!   the arguments of every command and the decrypted messages, among them the Identity
-//!   Protection Key of `AddNOC`, the commissioning verifier of `OpenCommissioningWindow` and the
-//!   epoch keys of `KeySetWrite`. `engine_level` lifts the cap and gives the engine its own
+//! - rs-matter's own records are capped at `info` ([`EngineCap`]): at `debug` and `trace` it
+//!   describes every command and message, and what they carry can be a secret: the Identity
+//!   Protection Key of `AddNOC`, the epoch keys of `KeySetWrite`, the PAKE verifier and the salt
+//!   of `OpenCommissioningWindow`, the credentials of a network. `engine_level` lifts the cap and gives the engine its own
 //!   level; under `RUST_LOG` the cap stays unless the filter names an engine target itself.
 //!   The cap matches by target prefix: every crate of rs-matter is `rs-matter` or
 //!   `rs-matter-*`, and its records carry their module path as target, so a crate that a new

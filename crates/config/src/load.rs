@@ -664,9 +664,10 @@ fn check_rules(
         out.warning(
             &span_of(&["log", "engine_level"]),
             format!(
-                "`log.engine_level = \"{level}\"` logs secrets of the fabrics (the Identity \
-                 Protection Key, the commissioning verifier, group keys); use it for a short \
-                 diagnosis only, then remove it and delete the log lines"
+                "`log.engine_level = \"{level}\"` may log secrets (keys of the fabrics such as \
+                 the Identity Protection Key and group keys, the PAKE verifier and the salt of \
+                 a commissioning window, network credentials); use it for a short diagnosis \
+                 only, then remove it and delete the log lines"
             ),
         );
     }
