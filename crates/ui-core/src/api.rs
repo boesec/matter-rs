@@ -14,6 +14,8 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 
+use crate::controller::NewNode;
+
 /// What every page says when the service asks for the management token and none was sent.
 pub const TOKEN_MISSING: &str = "This service answers with its management token only. Enter \
     the token (`management.token` in the configuration of the service) at the top right; it \
@@ -83,6 +85,8 @@ pub enum Method {
     Post,
     /// `PUT`.
     Put,
+    /// `PATCH`.
+    Patch,
     /// `DELETE`.
     Delete,
 }
@@ -95,6 +99,7 @@ impl Method {
             Self::Get => "GET",
             Self::Post => "POST",
             Self::Put => "PUT",
+            Self::Patch => "PATCH",
             Self::Delete => "DELETE",
         }
     }
@@ -256,6 +261,20 @@ impl Request {
             .with_json(&json!({ "label": typed_label(label) }))
     }
 
+    /// `GET /controller/nodes/{node}/exposure`: how the node is shown to the outside.
+    #[must_use]
+    pub fn exposure(node: u64) -> Self {
+        Self::new(Method::Get, &format!("/controller/nodes/{node}/exposure"))
+    }
+
+    /// `PATCH /controller/nodes/{node}/exposure`: changes the settings `change` names;
+    /// [`Outside::read_before_saving`] makes it.
+    ///
+    /// [`Outside::read_before_saving`]: crate::controller::Outside::read_before_saving
+    pub(crate) fn change_exposure(node: u64, change: &serde_json::Value) -> Self {
+        Self::new(Method::Patch, &format!("/controller/nodes/{node}/exposure")).with_json(change)
+    }
+
     /// `DELETE /controller/nodes/{node}`: removes the node and waits for the device for as
     /// long as the service does unasked.
     #[must_use]
@@ -309,11 +328,15 @@ impl Request {
     }
 
     /// `POST /controller/commissioning`: commissions the device with this code, under `label`
-    /// as typed; an empty text is no label. The body holds the code.
+    /// as typed; an empty text is no label. `shown` says how it is shown to the outside. The
+    /// body holds the code.
     #[must_use]
-    pub fn commission(code: &DeviceCode, label: &str) -> Self {
-        Self::new(Method::Post, "/controller/commissioning")
-            .with_json(&json!({ "code": code.0, "label": typed_label(label) }))
+    pub fn commission(code: &DeviceCode, label: &str, shown: NewNode) -> Self {
+        Self::new(Method::Post, "/controller/commissioning").with_json(&json!({
+            "code": code.0,
+            "label": typed_label(label),
+            "exposure": shown.to_json(),
+        }))
     }
 
     /// `DELETE /controller/commissioning/{id}`: cancels it.
@@ -412,6 +435,10 @@ pub struct Failure {
     pub message: String,
     /// The diagnostics of a configuration that was refused.
     pub diagnostics: Vec<Diagnostic>,
+    /// The node the refusal is about, where the API names one.
+    pub node: Option<u64>,
+    /// The endpoint the refusal is about, where the API names one.
+    pub endpoint: Option<u64>,
 }
 
 impl Failure {
@@ -423,6 +450,8 @@ impl Failure {
             code: String::from("unreachable"),
             message: format!("the service did not answer: {detail}"),
             diagnostics: Vec::new(),
+            node: None,
+            endpoint: None,
         }
     }
 
@@ -435,6 +464,8 @@ impl Failure {
                  else listening on this address?"
             ),
             diagnostics: Vec::new(),
+            node: None,
+            endpoint: None,
         }
     }
 
@@ -490,6 +521,11 @@ struct Problem {
     message: String,
     #[serde(default)]
     diagnostics: Vec<Diagnostic>,
+    /// Read as any value: what is no number must not cost the rest of the refusal.
+    #[serde(default)]
+    node: serde_json::Value,
+    #[serde(default)]
+    endpoint: serde_json::Value,
 }
 
 /// Reads an answer: the value of a successful one, the [`Failure`] of any other.
@@ -508,6 +544,8 @@ pub fn parse<T: DeserializeOwned>(response: &Response) -> Result<T, Failure> {
             code: problem.error,
             message: problem.message,
             diagnostics: problem.diagnostics,
+            node: problem.node.as_u64(),
+            endpoint: problem.endpoint.as_u64(),
         }),
         Err(_) => Err(Failure::unexpected(response.status)),
     }
@@ -829,6 +867,7 @@ mod tests {
         DeviceCode, Diagnostic, Document, Failure, File, Method, PairingCode, Request, Response,
         Status, TOKEN_MISSING, TOKEN_WRONG, Token, parse,
     };
+    use crate::controller::NewNode;
 
     const TOKEN: &str = "t0ken-SECRET-0123456789";
 
@@ -857,7 +896,8 @@ mod tests {
             manual_code: String::from("34970112332"),
         };
         let typed = DeviceCode::new(" 12345678901 ").unwrap();
-        let commission = Request::commission(&typed, "Hall").with_token(Some(&token));
+        let commission =
+            Request::commission(&typed, "Hall", NewNode::default()).with_token(Some(&token));
         let shown = format!("{token:?} {request:?} {code:?} {typed:?} {commission:?}");
         for secret in [
             TOKEN,
@@ -978,11 +1018,15 @@ mod tests {
             shown(Request::admins(7)),
             plain("GET /api/v1/controller/nodes/7/admins")
         );
+        assert_eq!(
+            shown(Request::exposure(7)),
+            plain("GET /api/v1/controller/nodes/7/exposure")
+        );
 
         // The code goes into the body and nowhere else; without one there is no request.
         assert_eq!(DeviceCode::new(" \n"), None);
         let code = DeviceCode::new(" MT:Y.K9042C00KA0648G00\n").unwrap();
-        let request = Request::commission(&code, "");
+        let request = Request::commission(&code, "", NewNode::default());
         assert_eq!(request.path, "/api/v1/controller/commissioning");
         assert_eq!(
             request.headers(),
@@ -992,7 +1036,23 @@ mod tests {
             serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
         assert_eq!(
             body,
-            serde_json::json!({ "code": "MT:Y.K9042C00KA0648G00", "label": null })
+            serde_json::json!({
+                "code": "MT:Y.K9042C00KA0648G00",
+                "label": null,
+                "exposure": { "mirrored": true, "set": true, "bridged": "none" },
+            })
+        );
+        let shown = NewNode {
+            mirrored: false,
+            set: false,
+            bridge_all: true,
+        };
+        let request = Request::commission(&code, "", shown);
+        let body: serde_json::Value =
+            serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            body["exposure"],
+            serde_json::json!({ "mirrored": false, "set": false, "bridged": "all" })
         );
     }
 

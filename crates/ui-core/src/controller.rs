@@ -11,6 +11,7 @@
 //! - [`Presence`] says whether the service has a controller, and so whether the page exists.
 //! - [`Window`] holds the code of a commissioning window while it may be shown, and
 //!   [`Administrators`] the administrators of a device.
+//! - [`Outside`] is the form of the settings that say how a node is shown to the outside.
 //! - [`words`] puts states, steps, findings, values and failures into words.
 
 use std::collections::BTreeMap;
@@ -20,10 +21,15 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 mod board;
+mod exposure;
 mod sharing;
 pub mod words;
 
 pub use board::{Board, Presence};
+pub use exposure::{
+    Bridged, Choice, ExposedPart, Exposure, MAX_TOPIC_BYTES, NewNode, NotExposed, Outside,
+    Question, Switch,
+};
 pub use sharing::{
     Admin, Administrators, Admins, DEFAULT_WINDOW_MINUTES, OpenedWindow, WINDOW_MINUTES, Window,
 };
@@ -108,7 +114,8 @@ answers!(
     Commissioning,
     Removal,
     OpenedWindow,
-    Admins
+    Admins,
+    Exposure
 );
 
 /// `GET /controller`: the controller's state and capacity.

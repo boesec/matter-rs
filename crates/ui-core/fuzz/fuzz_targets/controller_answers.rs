@@ -1,7 +1,7 @@
 //! Feeds arbitrary bytes as the answers of the controller to the controller page of the web
 //! UI. They carry what devices reported and may come from a later service: reading them,
 //! following a commissioning with them and putting them into words must never panic, and what
-//! an administrator calls itself must never reach the page with a character that hides.
+//! an administrator calls itself, or a node is called in topics, must never reach the page with a character that hides.
 //!
 //! The input is the status code class in the first byte and the body in the rest.
 //!
@@ -18,8 +18,8 @@ use core::time::Duration;
 use libfuzzer_sys::fuzz_target;
 use matter_rs_ui_core::api::{Response, Status, parse};
 use matter_rs_ui_core::controller::{
-    Administrators, Admins, Board, Commissioning, Controller, Discovery, NodeDetail, Nodes,
-    OpenedWindow, Presence, Removal, Window, words,
+    Administrators, Admins, Board, Choice, Commissioning, Controller, Discovery, Exposure,
+    NodeDetail, Nodes, OpenedWindow, Outside, Presence, Removal, Window, words,
 };
 use matter_rs_ui_core::text::visible;
 
@@ -100,6 +100,37 @@ fuzz_target!(|data: &[u8]| {
                 assert_eq!(visible(&fact), fact);
             }
             assert!(!(admin.ours == Some(true) && admin.removal(2).is_some()));
+        }
+    }
+    let mut outside = Outside::default();
+    let number = outside.ask();
+    outside.answered(number, parse::<Exposure>(&response));
+    assert!(!outside.is_changed());
+    for choice in [Choice::Nothing, Choice::All, Choice::Single] {
+        outside.choose(choice);
+        outside.type_topic("attic");
+        // The answer to a question before the change is what the change is about: it is sent
+        // or asked about, and when it was asked about, the second time sends it.
+        for _ in 0..2 {
+            let Some(number) = outside.save() else {
+                continue;
+            };
+            let request = outside.read_before_saving(2, number, parse(&response));
+            assert!(!(request.is_some() && outside.asking().is_some()));
+            let question = outside.asking().map(words::exposure_question);
+            for (_, fact) in question.iter().flatten().flat_map(|(_, facts)| facts) {
+                assert_eq!(&visible(fact), fact);
+            }
+        }
+    }
+    if let Some(current) = outside.current() {
+        assert_eq!(
+            visible(&words::topic(current.topic.as_deref())),
+            words::topic(current.topic.as_deref())
+        );
+        let _ = words::without_part(&current.without_part());
+        for other in &current.not_exposed {
+            let _ = words::device_types(other);
         }
     }
     let _ = parse::<Discovery>(&response);
