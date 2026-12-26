@@ -100,6 +100,11 @@ answer as one JSON object; a failure is then `{"error": {"code": ..., "message":
 exit code is `0` when the service did it, `1` when no controller runs there or the request
 failed, `2` on wrong usage.
 
+Names and other text that a device or another administrator chose (labels, device names, string
+values, quoted errors) are printed with every control character and invisible or
+text-reordering Unicode character as a visible escape such as `\u{1b}`, so they cannot change
+what the terminal shows; with `--json` the same characters are JSON `\uXXXX` escapes.
+
 **The pairing code is never an argument**, where every user of the machine could read it in the
 process list. `commission` asks for it on the terminal without showing it. When standard input
 is not a terminal it reads the code from there, and `--code-file <path>` reads it from a file

@@ -134,17 +134,20 @@ pub(crate) fn run(
         Err(message) => fail(&message),
         Ok((request, Ok(answer))) => {
             if json {
-                println!("{answer}");
+                println!("{}", json_line(&answer));
             } else {
-                print!("{}", render(&request, &answer));
+                print!("{}", lines(&render(&request, &answer)));
             }
             ExitCode::SUCCESS
         }
         Ok((_, Err(failure))) => {
             if json {
-                println!("{}", serde_json::json!({ "error": failure.to_json() }));
+                println!(
+                    "{}",
+                    json_line(&serde_json::json!({ "error": failure.to_json() }))
+                );
             }
-            eprintln!("error: {}", explain(&failure));
+            eprintln!("error: {}", lines(&explain(&failure)));
             ExitCode::from(EXIT_FAILURE)
         }
     }
@@ -153,7 +156,8 @@ pub(crate) fn run(
 /// A failure for people: the message, and for a rejected attestation or a failed step what
 /// to look at.
 fn explain(failure: &Failure) -> String {
-    let mut text = failure.message.clone();
+    // The message may quote a device; what is added to it here is ours.
+    let mut text = shown(&failure.message);
     match failure.code {
         ErrorCode::AttestationRejected => text.push_str(
             "\nThe device was not commissioned and is still commissionable. A finding is \
@@ -239,7 +243,7 @@ fn removal(
          {}, label {}) from node {node}? It loses the device and this cannot be undone here. \
          [y/N] ",
         fabric_id_text(fabric_id),
-        text(&entry["label"]),
+        label(&entry["label"]),
     );
     Ok((
         Request::AdminRemove {
@@ -267,7 +271,7 @@ async fn confirmed(question: &str) -> Result<bool, Failure> {
              to remove without being asked",
         ));
     }
-    eprint!("{question}");
+    eprint!("{}", lines(question));
     let _ = io::stderr().flush();
     let read = tokio::task::spawn_blocking(|| {
         let mut line = String::new();
@@ -471,17 +475,88 @@ fn show_progress(event: &Value, shown: usize) -> usize {
         );
     }
     for step in steps.iter().skip(shown) {
-        eprintln!("  {}", step.as_str().unwrap_or("?"));
+        eprintln!("  {}", self::shown(step.as_str().unwrap_or("?")));
     }
     steps.len().max(shown)
 }
 
+/// Whether a character changes what a terminal shows instead of being shown: the control
+/// characters (C0, DEL, C1), and the invisible format characters of Unicode, among them
+/// the ones that reorder text (bidirectional marks, embeddings, overrides and isolates),
+/// zero-width characters, line and paragraph separators and tags.
+fn is_unsafe_to_show(character: char) -> bool {
+    character.is_control()
+        || matches!(
+            character,
+            '\u{ad}'
+                | '\u{61c}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e007f}'
+        )
+}
+
+/// Text that did not come from this program, as it is safe to show on a terminal.
+///
+/// A device chooses its names, another administrator the label of its fabric, and an error
+/// may quote either. Shown as they come, an escape sequence, a carriage return or a line
+/// break in them could overwrite or imitate a row of a table or the question before a
+/// removal, and a bidirectional override could reorder what is read. Every character that
+/// is not shown as itself is therefore written as a visible escape such as `\u{1b}`; a
+/// column is as wide as what is shown.
+fn shown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars() {
+        if is_unsafe_to_show(character) {
+            out.push_str(&format!("\\u{{{:x}}}", u32::from(character)));
+        } else {
+            out.push(character);
+        }
+    }
+    out
+}
+
+/// What this program wrote for people, line by line, as it goes to the terminal. Text from
+/// elsewhere is made safe where it is put in ([`shown`], [`text`]), line breaks included;
+/// this is the last look at everything else on the way out, and it keeps the line breaks,
+/// which by then are only ours.
+fn lines(text: &str) -> String {
+    text.split('\n').map(shown).collect::<Vec<_>>().join("\n")
+}
+
+/// A value of an answer as text for people: a string without its quotes, anything else as
+/// JSON, and nothing in it that a terminal would act on.
 fn text(value: &Value) -> String {
     match value {
         Value::Null => String::from("-"),
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
+        Value::String(text) => shown(text),
+        // JSON escapes the C0 characters of the strings inside itself, and nothing else.
+        other => shown(&other.to_string()),
     }
+}
+
+/// An answer or an error as one line of JSON for scripts. It is the same JSON, whatever
+/// reads it gets the same strings: the characters JSON leaves as they are and a terminal
+/// acts on (DEL, C1, invisible format characters) are written as JSON's own `\uXXXX`
+/// escapes. Outside its strings JSON is ASCII, so only strings are touched.
+fn json_line(value: &Value) -> String {
+    let line = value.to_string();
+    let mut out = String::with_capacity(line.len());
+    for character in line.chars() {
+        if is_unsafe_to_show(character) {
+            let mut units = [0_u16; 2];
+            for unit in character.encode_utf16(&mut units) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        } else {
+            out.push(character);
+        }
+    }
+    out
 }
 
 /// Rows as a table with the columns as wide as their widest cell.
@@ -551,7 +626,7 @@ fn render(request: &Request, answer: &Value) -> String {
         }
         Request::Label { .. } => match &answer["label"] {
             Value::Null => format!("node {}: label cleared\n", answer["node"]),
-            label => format!("node {}: label set to {label}\n", answer["node"]),
+            label => format!("node {}: label set to {}\n", answer["node"], text(label)),
         },
         Request::Remove { .. } => render_removal(answer),
         Request::WindowOpen { .. } => render_window(answer),
@@ -588,6 +663,14 @@ fn render_window(answer: &Value) -> String {
     )
 }
 
+/// The label of an administrator's fabric; many leave it empty.
+fn label(value: &Value) -> String {
+    match value.as_str() {
+        Some("") => String::from("-"),
+        _ => text(value),
+    }
+}
+
 fn render_admins(answer: &Value) -> String {
     let admins = answer["admins"].as_array().map_or(&[][..], Vec::as_slice);
     let rows: Vec<Vec<String>> = admins
@@ -599,11 +682,7 @@ fn render_admins(answer: &Value) -> String {
                 text(&admin["fabric_id"]),
                 text(&admin["node_id"]),
                 String::from(if admin["ours"] == true { "yes" } else { "-" }),
-                // Many administrators leave the label of their fabric empty.
-                match admin["label"].as_str() {
-                    Some("") => String::from("-"),
-                    _ => text(&admin["label"]),
-                },
+                label(&admin["label"]),
             ]
         })
         .collect();
@@ -634,7 +713,7 @@ fn render_removal(answer: &Value) -> String {
 fn render_state(state: &Value) -> String {
     let mut out = format!("controller: {}\n", text(&state["state"]));
     if let Some(reason) = state["reason"].as_str() {
-        out.push_str(&format!("reason: {reason}\n"));
+        out.push_str(&format!("reason: {}\n", shown(reason)));
     }
     let fabric = &state["fabric"];
     if fabric.is_object() {
@@ -696,11 +775,11 @@ fn render_state(state: &Value) -> String {
             }
         ));
         if let Some(message) = trust["last_error"]["message"].as_str() {
-            out.push_str(&format!("ledger: last fetch failed: {message}\n"));
+            out.push_str(&format!("ledger: last fetch failed: {}\n", shown(message)));
         }
     }
     if let Some(message) = state["storage"]["last_error"]["message"].as_str() {
-        out.push_str(&format!("storage: last write failed: {message}\n"));
+        out.push_str(&format!("storage: last write failed: {}\n", shown(message)));
     }
     for record in state["storage"]["unreadable_records"]
         .as_array()
@@ -798,14 +877,16 @@ fn render_node(node: &Value) -> String {
         text(&node["freshness"])
     );
     if let Some(label) = node["label"].as_str() {
-        out.push_str(&format!("label: {label}\n"));
+        out.push_str(&format!("label: {}\n", shown(label)));
     }
     let attributes = |out: &mut String, list: &Value| {
         for attribute in list.as_array().map_or(&[][..], Vec::as_slice) {
             match attribute.get("value") {
+                // As JSON, so that a string keeps its quotes and is told from a number.
                 Some(value) => out.push_str(&format!(
-                    "    attribute {}: {value}\n",
-                    attribute["attribute"]
+                    "    attribute {}: {}\n",
+                    attribute["attribute"],
+                    shown(&value.to_string())
                 )),
                 None => out.push_str(&format!(
                     "    attribute {}: (not reported)\n",
@@ -854,7 +935,10 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{explain, is_yes, read_limited, removal, render, table};
+    use super::{
+        explain, is_unsafe_to_show, is_yes, json_line, lines, read_limited, removal, render,
+        render_admins, render_discovered, render_node, render_nodes, render_state, shown, table,
+    };
     use crate::control::protocol::{ErrorCode, Failure, Request};
 
     #[test]
@@ -1096,6 +1180,190 @@ mod tests {
         // With both given by hand, an entry the device does not describe can be named.
         assert!(removal(&two_admins(), 2, 3, Some(5), Some(6)).is_ok());
         assert!(removal(&json!({}), 2, 1, None, None).is_err());
+    }
+
+    /// What a device or another administrator may put into a name: an escape sequence
+    /// that clears the line, a carriage return, a line break, DEL, a C1 control sequence
+    /// introducer, a right-to-left override and a zero-width space.
+    const HOSTILE: &str = "a\u{1b}[2K\rb\nc\u{7f}\u{9b}d\u{202e}e\u{200b}f";
+    const HOSTILE_SHOWN: &str = "a\\u{1b}[2K\\u{d}b\\u{a}c\\u{7f}\\u{9b}d\\u{202e}e\\u{200b}f";
+
+    /// Nothing a terminal acts on is left, apart from the line breaks of the layout.
+    fn assert_safe(output: &str) {
+        for character in output.chars() {
+            assert!(
+                character == '\n' || !is_unsafe_to_show(character),
+                "{character:?} in {output:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_from_elsewhere_is_shown_with_visible_escapes() {
+        assert_eq!(shown(HOSTILE), HOSTILE_SHOWN);
+        assert_eq!(shown("Küche 灯 💡"), "Küche 灯 💡");
+        for character in [
+            '\0',
+            '\u{7}',
+            '\u{8}',
+            '\t',
+            '\n',
+            '\r',
+            '\u{1b}',
+            '\u{7f}',
+            '\u{80}',
+            '\u{9f}',
+            '\u{ad}',
+            '\u{61c}',
+            '\u{200b}',
+            '\u{200f}',
+            '\u{2028}',
+            '\u{202e}',
+            '\u{2060}',
+            '\u{2069}',
+            '\u{feff}',
+            '\u{e0001}',
+        ] {
+            let escaped = shown(&character.to_string());
+            assert_eq!(escaped, format!("\\u{{{:x}}}", u32::from(character)));
+        }
+        // The layout keeps its own line breaks and nothing else.
+        assert_eq!(lines("one\ntwo\u{1b}\n"), "one\ntwo\\u{1b}\n");
+    }
+
+    #[test]
+    fn a_hostile_label_stays_in_its_cell_of_the_administrators_table() {
+        let mut admins = two_admins();
+        admins["admins"][1]["label"] = json!(HOSTILE);
+        let out = lines(&render_admins(&admins));
+        assert_safe(&out);
+        assert!(out.contains(HOSTILE_SHOWN), "{out}");
+        // Header and one row for each administrator: the label added no line.
+        assert_eq!(out.lines().count(), 4, "{out}");
+        // The columns are as wide as what is shown.
+        let mut wide = two_admins();
+        wide["admins"][0]["vendor_id"] = json!(HOSTILE);
+        let out = render_admins(&wide);
+        assert_safe(&out);
+        let offsets: Vec<usize> = out
+            .lines()
+            .zip(["FABRIC", "0000000000000FAB", "00000000000011AA"])
+            .map(|(line, cell)| line.find(cell).expect("the cell is in its line"))
+            .collect();
+        assert_eq!(offsets.len(), 3, "{out}");
+        assert_eq!(offsets[0], offsets[1], "{out}");
+        assert_eq!(offsets[1], offsets[2], "{out}");
+        assert_eq!(
+            offsets[0],
+            "INDEX".len() + 2 + HOSTILE_SHOWN.chars().count() + 2,
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_hostile_label_cannot_rewrite_the_question_before_a_removal() {
+        let mut admins = two_admins();
+        admins["admins"][1]["label"] = json!(HOSTILE);
+        let index = u8::try_from(admins["admins"][1]["fabric_index"].as_u64().unwrap()).unwrap();
+        let (_, question) = removal(&admins, 7, index, None, None).expect("a removal");
+        let asked = lines(&question);
+        assert_safe(&asked);
+        assert_eq!(asked.lines().count(), 1, "{asked}");
+        assert!(
+            asked.contains(&format!("label {HOSTILE_SHOWN})")),
+            "{asked}"
+        );
+        assert!(asked.ends_with("[y/N] "), "{asked}");
+    }
+
+    #[test]
+    fn hostile_names_stay_in_their_cells_of_the_discovery_and_the_node_list() {
+        let discovered = json!({"window_s": 5, "devices": [
+            {"discriminator": 3840, "vendor_id": 65521, "product_id": 32768,
+             "window": "basic", "device_name": HOSTILE, "addresses": [HOSTILE]},
+            {"discriminator": 1, "vendor_id": 1, "product_id": 1,
+             "window": "basic", "device_name": "lamp", "addresses": ["fe80::1"]},
+        ]});
+        let out = lines(&render_discovered(&discovered));
+        assert_safe(&out);
+        assert_eq!(out.lines().count(), 3, "{out}");
+        assert!(
+            out.contains(&format!("{HOSTILE_SHOWN}  {HOSTILE_SHOWN}")),
+            "{out}"
+        );
+        // The short name is padded to the width of the shown one.
+        let pad = HOSTILE_SHOWN.chars().count() - "lamp".len() + 2;
+        assert!(
+            out.contains(&format!("lamp{}fe80::1", " ".repeat(pad))),
+            "{out}"
+        );
+
+        let nodes = json!({"nodes": [
+            {"node": 1, "state": "subscribed", "freshness": "live", "endpoints": 2,
+             "attributes": 40, "label": HOSTILE},
+            {"node": 2, "state": HOSTILE, "freshness": "live", "endpoints": 2,
+             "attributes": 40, "label": null},
+        ]});
+        let out = lines(&render_nodes(&nodes));
+        assert_safe(&out);
+        assert_eq!(out.lines().count(), 3, "{out}");
+        assert!(out.contains(HOSTILE_SHOWN), "{out}");
+    }
+
+    #[test]
+    fn hostile_values_labels_and_errors_of_a_node_are_shown_escaped() {
+        let node = json!({"node": 1, "state": "subscribed", "freshness": "live",
+            "label": HOSTILE,
+            "endpoints": [{"endpoint": 0, "device_types": [{"id": HOSTILE}], "clusters": [
+                {"cluster": 40, "attributes": [{"attribute": 5, "value": HOSTILE}]}]}],
+            "unplaced": []});
+        let out = lines(&render_node(&node));
+        assert_safe(&out);
+        // Label, endpoint, cluster, attribute, and the first line: five lines.
+        assert_eq!(out.lines().count(), 5, "{out}");
+
+        let label = Request::Label {
+            node: 1,
+            label: Some(String::from(HOSTILE)),
+        };
+        let out = lines(&render(&label, &json!({"node": 1, "label": HOSTILE})));
+        assert_safe(&out);
+        assert_eq!(out.lines().count(), 1, "{out}");
+
+        // An error that quotes a device keeps the lines this program adds to it.
+        let failure = Failure::new(ErrorCode::AdminChanged, format!("refused: {HOSTILE}"));
+        let out = lines(&explain(&failure));
+        assert_safe(&out);
+        assert_eq!(out.lines().count(), 2, "{out}");
+        assert!(
+            out.starts_with(&format!("refused: {HOSTILE_SHOWN}\n")),
+            "{out}"
+        );
+
+        let state = json!({"state": "off", "reason": HOSTILE, "max_nodes": 1,
+            "attestation": {"accept": [HOSTILE], "trust": {"roots": 0, "ledgers": [HOSTILE],
+                "last_error": {"message": HOSTILE}}},
+            "storage": {"last_error": {"message": HOSTILE}, "unreadable_records": [
+                {"record": HOSTILE, "node": 1, "problem": HOSTILE}]}});
+        let out = lines(&render_state(&state));
+        assert_safe(&out);
+        assert_eq!(out.lines().count(), 8, "{out}");
+    }
+
+    #[test]
+    fn json_for_scripts_is_the_same_json_without_a_raw_control_character() {
+        let answer = json!({"label": HOSTILE, "astral": "\u{e0001}"});
+        let line = json_line(&answer);
+        assert_safe(&line);
+        assert!(!line.contains('\n'), "{line}");
+        assert!(line.is_ascii(), "{line}");
+        let read: serde_json::Value = serde_json::from_str(&line).expect("JSON");
+        assert_eq!(read, answer);
+        // What needs no escape is left as it is.
+        assert_eq!(
+            json_line(&json!({"label": "Küche"})),
+            r#"{"label":"Küche"}"#
+        );
     }
 
     #[test]
