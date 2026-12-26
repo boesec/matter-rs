@@ -823,7 +823,7 @@ fn state_files_are_restricted() {
 ///
 /// Lines are kept only while a test records, so that the other tests of the process do not
 /// pile up theirs.
-pub(crate) struct Capture(Mutex<Vec<String>>, Mutex<VecDeque<String>>, AtomicUsize);
+pub(crate) struct Capture(Mutex<Vec<Arc<str>>>, Mutex<VecDeque<String>>, AtomicUsize);
 
 /// Keeps the capture recording until it is dropped.
 pub(crate) struct Recording(&'static Capture);
@@ -846,7 +846,10 @@ impl Capture {
     }
 
     /// Every line logged while a test recorded.
-    pub(crate) fn lines(&self) -> Vec<String> {
+    ///
+    /// The lines are shared, not copied: a copy of a long log would hold up every node of
+    /// the process that logs meanwhile.
+    pub(crate) fn lines(&self) -> Vec<Arc<str>> {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -873,10 +876,13 @@ impl log::Log for Capture {
 
     fn log(&self, record: &log::Record<'_>) {
         if self.2.load(Ordering::SeqCst) > 0 {
+            // Formatted before the lock is taken, here and below: every node of the process
+            // logs each packet of the network, and on a busy one they would all wait in turn.
+            let line = format!("{} {}", record.level(), record.args()).into();
             self.0
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .push(format!("{} {}", record.level(), record.args()));
+                .push(line);
         }
         let target = record.target();
         let detail = target.contains("::controller") || target.contains("mdns");
@@ -884,18 +890,19 @@ impl log::Log for Capture {
             static START: OnceLock<std::time::Instant> = OnceLock::new();
             let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
             let thread = std::thread::current();
-            let mut recent = self.1.lock().unwrap_or_else(PoisonError::into_inner);
-            if recent.len() == RECENT_LINES {
-                recent.pop_front();
-            }
-            recent.push_back(format!(
+            let line = format!(
                 "{:>8.3} [{}] {} {}: {}",
                 elapsed.as_secs_f64(),
                 thread.name().unwrap_or("?"),
                 record.level(),
                 record.target(),
                 record.args()
-            ));
+            );
+            let mut recent = self.1.lock().unwrap_or_else(PoisonError::into_inner);
+            if recent.len() == RECENT_LINES {
+                recent.pop_front();
+            }
+            recent.push_back(line);
         }
     }
 
