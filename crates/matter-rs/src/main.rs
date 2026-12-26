@@ -222,6 +222,40 @@ enum NodesCommand {
         /// The label the node gets, up to 64 characters.
         #[arg(long, value_name = "TEXT")]
         label: Option<String>,
+        /// The name of the node in MQTT topics: one topic level. Without it the name is
+        /// made from the label, or is `node-<id>`.
+        #[arg(long, value_name = "NAME")]
+        topic: Option<String>,
+        /// Do not mirror the node to MQTT.
+        #[arg(long)]
+        no_mirror: bool,
+        /// Mirror the node without taking `set` messages for it.
+        #[arg(long)]
+        read_only: bool,
+        /// Bridge every part of the device on to the ecosystems this node is paired with.
+        #[arg(long)]
+        bridge_all: bool,
+    },
+    /// Print or change how a node is shown to the outside: its name in MQTT topics,
+    /// whether it is mirrored there and takes `set` messages, and which of its parts are
+    /// bridged on. Without an option the settings, the parts and the endpoints that are no
+    /// part are printed.
+    Expose {
+        /// The node id.
+        #[arg(value_name = "NODE")]
+        node: u64,
+        /// The name of the node in MQTT topics: one topic level.
+        #[arg(long, value_name = "NAME")]
+        topic: Option<String>,
+        /// Mirror the node to MQTT, or not.
+        #[arg(long, value_name = "on|off", value_parser = on_off_argument)]
+        mirror: Option<bool>,
+        /// Take `set` messages for the node, or not.
+        #[arg(long, value_name = "on|off", value_parser = on_off_argument)]
+        set: Option<bool>,
+        /// The parts to bridge on: `all`, `none`, or endpoint numbers separated by commas.
+        #[arg(long, value_name = "all|none|ENDPOINTS", value_parser = bridge_argument)]
+        bridge: Option<control::protocol::BridgedArg>,
     },
     /// List the nodes of the controller.
     List,
@@ -282,6 +316,38 @@ enum NodeWindowCommand {
         #[arg(value_name = "NODE")]
         node: u64,
     },
+}
+
+/// Reads `on` or `off`.
+#[cfg(feature = "role-controller")]
+fn on_off_argument(text: &str) -> Result<bool, String> {
+    match text {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(String::from("give `on` or `off`")),
+    }
+}
+
+/// Reads which parts to bridge on: `all`, `none` or endpoint numbers separated by commas.
+#[cfg(feature = "role-controller")]
+fn bridge_argument(text: &str) -> Result<control::protocol::BridgedArg, String> {
+    use control::protocol::BridgedArg;
+    match text {
+        "all" => Ok(BridgedArg::All),
+        "none" => Ok(BridgedArg::Endpoints(Vec::new())),
+        list => {
+            let mut endpoints = list
+                .split(',')
+                .map(|number| number.trim().parse::<u16>())
+                .collect::<Result<Vec<u16>, _>>()
+                .map_err(|_| {
+                    String::from("give `all`, `none` or endpoint numbers separated by commas")
+                })?;
+            endpoints.sort_unstable();
+            endpoints.dedup();
+            Ok(BridgedArg::Endpoints(endpoints))
+        }
+    }
 }
 
 /// Reads a fabric id as the list prints it: hexadecimal digits.
@@ -503,6 +569,16 @@ fn nodes(
         }
         label
     };
+    let checked_topic = |topic: Option<String>| {
+        if let Some(topic) = &topic
+            && let Err(failure) = control::protocol::check_topic(topic)
+        {
+            Cli::command()
+                .error(ErrorKind::ValueValidation, failure.message)
+                .exit();
+        }
+        topic
+    };
     let action = match command {
         NodesCommand::Status => Action::Ask(Request::State),
         NodesCommand::Discover {
@@ -516,10 +592,42 @@ fn nodes(
             vendor_id,
             product_id,
         }),
-        NodesCommand::Commission { code_file, label } => Action::Commission {
+        NodesCommand::Commission {
+            code_file,
+            label,
+            topic,
+            no_mirror,
+            read_only,
+            bridge_all,
+        } => Action::Commission {
             code_file,
             label: checked(label),
+            exposure: control::protocol::ExposureArgs {
+                topic: checked_topic(topic),
+                mirrored: no_mirror.then_some(false),
+                set: read_only.then_some(false),
+                bridged: bridge_all.then_some(control::protocol::BridgedArg::All),
+            },
         },
+        NodesCommand::Expose {
+            node,
+            topic,
+            mirror,
+            set,
+            bridge,
+        } => {
+            let change = control::protocol::ExposureArgs {
+                topic: checked_topic(topic),
+                mirrored: mirror,
+                set,
+                bridged: bridge,
+            };
+            Action::Ask(if change.is_empty() {
+                Request::Exposure(node)
+            } else {
+                Request::Expose { node, change }
+            })
+        }
         NodesCommand::List => Action::Ask(Request::Nodes),
         NodesCommand::Show { node } => Action::Ask(Request::Node(node)),
         NodesCommand::Label { node, label } => Action::Ask(Request::Label {

@@ -14,6 +14,9 @@
 //! - [`trust`] wires in the attestation trust roots: the configured directory, the cache
 //!   and the ledger, fetched without delaying the node.
 //! - [`Host`] starts and stops the lot.
+//! - `outward` shows the nodes to the adapters (the picture the MQTT adapter mirrors) and
+//!   carries out what they ask the devices for; [`bridged`] is the built-in adapter that
+//!   bridges the switched-on parts on to the fabrics the node itself is on.
 //!
 //! # Isolation
 //!
@@ -51,6 +54,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use matter_rs_adapter_api::controlled::ControlledHub;
 use matter_rs_controller::AdminConfirmation;
 use matter_rs_controller::subscription::Timer;
 use matter_rs_engine::{
@@ -64,10 +68,12 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use crate::control::protocol::{
-    ErrorCode, Failure, MAX_WINDOW_MINUTES, MIN_WINDOW_MINUTES, Request,
+    ErrorCode, ExposureArgs, Failure, MAX_WINDOW_MINUTES, MIN_WINDOW_MINUTES, Request,
 };
 
 mod actor;
+pub(crate) mod bridged;
+mod outward;
 #[cfg(test)]
 mod tests;
 pub(crate) mod trust;
@@ -346,7 +352,16 @@ enum Op {
     Commission {
         code: Secret<String>,
         label: Option<String>,
+        exposure: ExposureArgs,
         reply: oneshot::Sender<Result<Arc<Commissioning>, Failure>>,
+    },
+    /// How a node is shown to the outside.
+    Exposure(u64, oneshot::Sender<Result<Value, Failure>>),
+    /// Changes how a node is shown to the outside; the answer is the state afterwards.
+    Expose {
+        node: u64,
+        change: ExposureArgs,
+        reply: oneshot::Sender<Result<Value, Failure>>,
     },
     Cancel {
         id: u64,
@@ -420,8 +435,12 @@ impl ControllerService {
                 };
                 self.discover(filter, window).await
             }
-            Request::Commission { code, label } => self
-                .commission(code, label)
+            Request::Commission {
+                code,
+                label,
+                exposure,
+            } => self
+                .commission(code, label, exposure)
                 .await
                 .map(|commissioning| commissioning.to_json()),
             Request::Commissioning(id) => self
@@ -451,6 +470,15 @@ impl ControllerService {
                         "state": "removing",
                     })),
                 }
+            }
+            Request::Exposure(node) => self.ask(|reply| Op::Exposure(node, reply)).await?,
+            Request::Expose { node, change } => {
+                self.ask(|reply| Op::Expose {
+                    node,
+                    change,
+                    reply,
+                })
+                .await?
             }
             Request::WindowOpen { node, minutes } => self.open_window(node, minutes).await,
             Request::WindowClose(node) => self.close_window(node).await,
@@ -591,14 +619,22 @@ impl ControllerService {
     ///
     /// [`ErrorCode::CommissioningInProgress`] while another one runs,
     /// [`ErrorCode::TooManyNodes`] when the registry is full, [`ErrorCode::Storage`] when no
-    /// node id can be recorded; nothing was sent to any device then.
+    /// node id can be recorded, [`ErrorCode::TopicTaken`] and [`ErrorCode::InvalidRequest`]
+    /// for a topic name that another node has or that is none; nothing was sent to any
+    /// device then.
     pub(crate) async fn commission(
         &self,
         code: Secret<String>,
         label: Option<String>,
+        exposure: ExposureArgs,
     ) -> Result<Arc<Commissioning>, Failure> {
-        self.ask(|reply| Op::Commission { code, label, reply })
-            .await?
+        self.ask(|reply| Op::Commission {
+            code,
+            label,
+            exposure,
+            reply,
+        })
+        .await?
     }
 
     /// The commissioning with this id: the one that runs or the last one that ended.
@@ -746,6 +782,14 @@ fn unknown_commissioning(id: u64) -> Failure {
     )
 }
 
+/// Where the controller shows its nodes to the adapters, and what it must know for it.
+pub(crate) struct Outward {
+    /// The picture the adapters read.
+    pub(crate) hub: Arc<ControlledHub>,
+    /// The unique id of this node itself, so that it is never bridged on to itself.
+    pub(crate) own_unique_id: String,
+}
+
 /// The running controller of the service: its handle, its actor and what stops them.
 pub(crate) struct Host {
     service: ControllerService,
@@ -754,15 +798,33 @@ pub(crate) struct Host {
 }
 
 impl Host {
-    /// Starts the actor over a controller the engine has started: it loads the registry
-    /// from `storage` and subscribes to its nodes. A registry that cannot be loaded leaves
-    /// a controller that says so.
+    /// Starts the actor as [`start_with`](Self::start_with) does, with a picture of the
+    /// nodes nobody reads.
+    #[cfg(test)]
     pub(crate) fn start(
         controller: Arc<dyn ControllerRunning>,
         fabric: Option<ControllerFabricInfo>,
         storage: Arc<dyn Storage>,
         settings: Settings,
         trust: Option<trust::Status>,
+    ) -> Self {
+        let outward = Outward {
+            hub: ControlledHub::new(),
+            own_unique_id: String::new(),
+        };
+        Self::start_with(controller, fabric, storage, settings, trust, outward)
+    }
+
+    /// Starts the actor over a controller the engine has started: it loads the registry
+    /// from `storage`, subscribes to its nodes and shows them in the hub of `outward`. A
+    /// registry that cannot be loaded leaves a controller that says so.
+    pub(crate) fn start_with(
+        controller: Arc<dyn ControllerRunning>,
+        fabric: Option<ControllerFabricInfo>,
+        storage: Arc<dyn Storage>,
+        settings: Settings,
+        trust: Option<trust::Status>,
+        outward: Outward,
     ) -> Self {
         let shared = Arc::new(Shared {
             health: Mutex::new(Health {
@@ -785,6 +847,7 @@ impl Host {
             ops: received,
             commissioning: changes,
             stop: stopped,
+            outward,
         }));
         Self {
             service: ControllerService {
@@ -956,6 +1019,7 @@ pub(crate) async fn start(
     config: &matter_rs_config::Config,
     storage: Arc<dyn Storage>,
     state_dir: &std::path::Path,
+    outward: Outward,
 ) -> Started {
     use matter_rs_engine::Engine as _;
 
@@ -1023,7 +1087,7 @@ pub(crate) async fn start(
             None
         }
     };
-    let host = Host::start(controller, fabric, storage, settings, Some(status));
+    let host = Host::start_with(controller, fabric, storage, settings, Some(status), outward);
     let trust = trust.follow(Arc::new(move |roots| {
         let engine = Arc::clone(&engine);
         Box::pin(async move { engine.set_attestation_trust(roots).await })

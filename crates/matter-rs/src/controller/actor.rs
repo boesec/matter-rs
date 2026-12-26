@@ -10,20 +10,23 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, SystemTime};
 
-use matter_rs_controller::{FabricRemoval, Registry, RegistryConfig, RegistryEvent};
+use matter_rs_controller::{
+    Bridged, ExposureChange, FabricRemoval, Registry, RegistryConfig, RegistryEvent,
+};
 use matter_rs_engine::{
-    AttestationPolicy, CommissionedNode, ControllerEvent, ControllerRunning, Error as EngineError,
-    NodeId, PairingTarget, Secret, Storage,
+    AttestationPolicy, CommissionedNode, ControllerEvent, ControllerRunning, EndpointId,
+    Error as EngineError, NodeId, PairingTarget, Secret, Storage,
 };
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
+use super::outward::Outward;
 use super::{
     COMMISSION_TIMEOUT, CancelReason, Commissioning, OWN_NODE, Op, Progress, RECENT_REMOVALS,
     Shared, TokioTimer, unix_seconds, unknown_commissioning, view,
 };
-use crate::control::protocol::{ErrorCode, Failure};
+use crate::control::protocol::{BridgedArg, ErrorCode, ExposureArgs, Failure};
 
 /// How long a commissioning that was cancelled gets to end before it is given up.
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -50,6 +53,7 @@ pub(super) struct Parts {
     pub(super) ops: mpsc::Receiver<Op>,
     pub(super) commissioning: watch::Sender<Option<Arc<Commissioning>>>,
     pub(super) stop: oneshot::Receiver<()>,
+    pub(super) outward: super::Outward,
 }
 
 /// An error with what caused it, in one line.
@@ -167,6 +171,18 @@ pub(super) fn registry_failure(error: &matter_rs_controller::Error) -> Failure {
             Failure::new(ErrorCode::Storage, chain(error))
         }
         Error::NodeIdsExhausted => Failure::new(ErrorCode::TooManyNodes, error.to_string()),
+        Error::InvalidTopic(reason) => Failure::new(
+            ErrorCode::InvalidRequest,
+            format!("the topic name is not usable: {reason}"),
+        ),
+        Error::TopicTaken { node } => Failure::new(
+            ErrorCode::TopicTaken,
+            format!(
+                "the topic name is taken by node {}: every node has its own",
+                node.raw()
+            ),
+        )
+        .with("node", json!(node.raw())),
         Error::ConfirmationMissing { node, fabric } => Failure::new(
             ErrorCode::ConfirmationMissing,
             format!(
@@ -191,6 +207,21 @@ pub(super) fn registry_failure(error: &matter_rs_controller::Error) -> Failure {
         .with("node", json!(node.raw()))
         .with("fabric_index", json!(fabric.raw())),
         other => Failure::new(ErrorCode::Internal, chain(other)),
+    }
+}
+
+/// A request's words about the exposure of a node in the registry's terms.
+fn exposure_change(args: &ExposureArgs) -> ExposureChange {
+    ExposureChange {
+        topic: args.topic.clone(),
+        mirrored: args.mirrored,
+        set_allowed: args.set,
+        bridged: args.bridged.as_ref().map(|bridged| match bridged {
+            BridgedArg::All => Bridged::All,
+            BridgedArg::Endpoints(endpoints) => {
+                Bridged::endpoints(endpoints.iter().copied().map(EndpointId::new))
+            }
+        }),
     }
 }
 
@@ -231,6 +262,8 @@ struct Current {
     node: NodeId,
     /// Cancels it; taken with the first cancellation.
     cancel: Option<oneshot::Sender<CancelReason>>,
+    /// How the node is shown to the outside, where that is not the default.
+    exposure: ExposureChange,
 }
 
 /// Runs one commissioning to its end. Dropping the engine's future would not stop a
@@ -285,6 +318,8 @@ struct Actor {
     done: mpsc::Sender<Done>,
     /// Who waits for the end of which removal.
     removals: BTreeMap<NodeId, Vec<oneshot::Sender<Value>>>,
+    /// The nodes as the adapters see them.
+    outward: Outward,
 }
 
 type Nodes<'a> = Registry<'a, fn() -> u32>;
@@ -313,8 +348,15 @@ impl Actor {
         self.shared.health().storage_error = Some((SystemTime::now(), message));
     }
 
+    /// Shows a node of the registry to the adapters as it is now.
+    fn publish(&self, node: NodeId, registry: &Nodes<'_>) {
+        if let Some(view) = registry.node(node) {
+            self.outward.publish(&view);
+        }
+    }
+
     /// Handles an event of the registry. The log names nodes, states and counts.
-    fn event(&mut self, event: RegistryEvent) {
+    fn event(&mut self, event: RegistryEvent, registry: &Nodes<'_>) {
         match event {
             RegistryEvent::StateChanged { node, state } => {
                 debug!(
@@ -322,25 +364,32 @@ impl Actor {
                     state = state.name(),
                     "node state changed"
                 );
+                self.outward.state(node, state);
             }
             RegistryEvent::StructureChanged {
                 node,
                 added,
                 removed,
                 changed,
-            } => debug!(
-                node = node.raw(),
-                added = added.len(),
-                removed = removed.len(),
-                changed = changed.len(),
-                "node structure changed"
-            ),
+            } => {
+                debug!(
+                    node = node.raw(),
+                    added = added.len(),
+                    removed = removed.len(),
+                    changed = changed.len(),
+                    "node structure changed"
+                );
+                self.publish(node, registry);
+            }
             RegistryEvent::ValuesChanged { node, paths } => {
                 debug!(
                     node = node.raw(),
                     attributes = paths.len(),
                     "node values changed"
                 );
+                if let Some(view) = registry.node(node) {
+                    self.outward.values(&view, &paths);
+                }
             }
             RegistryEvent::Events { node, events } => {
                 debug!(
@@ -348,8 +397,12 @@ impl Actor {
                     events = events.len(),
                     "node reported events"
                 );
+                self.outward.events(node, &events);
             }
-            RegistryEvent::Removed { node, fabric } => self.removed(node, &fabric),
+            RegistryEvent::Removed { node, fabric } => {
+                self.outward.removed(node);
+                self.removed(node, &fabric);
+            }
             RegistryEvent::StorageFailed { node, error } => {
                 let message = chain(&error);
                 warn!(
@@ -450,7 +503,7 @@ impl Actor {
         while !self.removals.is_empty()
             && let Poll::Ready(Ok(event)) = registry.poll_next(&mut context)
         {
-            self.event(event);
+            self.event(event, registry);
         }
     }
 
@@ -476,15 +529,39 @@ impl Actor {
                 let _ = reply.send(
                     registry
                         .node(id)
-                        .map(|view| view::node_detail(&view, handle))
+                        .map(|view| {
+                            let mut detail = view::node_detail(&view, handle);
+                            detail["exposure"] = self.outward.exposure(&view);
+                            detail
+                        })
                         .ok_or_else(|| unknown_node(node)),
                 );
             }
             Op::Known(node, reply) => {
                 let _ = reply.send(registry.node(NodeId::new(node)).is_some());
             }
-            Op::Commission { code, label, reply } => {
-                let _ = reply.send(self.begin(code, label, registry));
+            Op::Commission {
+                code,
+                label,
+                exposure,
+                reply,
+            } => {
+                let _ = reply.send(self.begin(code, label, &exposure, registry));
+            }
+            Op::Exposure(node, reply) => {
+                let _ = reply.send(
+                    registry
+                        .node(NodeId::new(node))
+                        .map(|view| self.outward.exposure(&view))
+                        .ok_or_else(|| unknown_node(node)),
+                );
+            }
+            Op::Expose {
+                node,
+                change,
+                reply,
+            } => {
+                let _ = reply.send(self.expose(node, &change, registry));
             }
             Op::Cancel { id, reason, reply } => {
                 let _ = reply.send(self.cancel(id, reason));
@@ -500,6 +577,9 @@ impl Actor {
                         registry_failure(&error)
                     })
                     .and_then(|()| {
+                        // The name of the node on the adapters follows its label; its
+                        // topic does not.
+                        self.publish(id, registry);
                         registry
                             .node(id)
                             .map(|view| view::node_summary(&view))
@@ -529,11 +609,64 @@ impl Actor {
         }
     }
 
+    /// Changes how a node is shown to the outside; the answer is the state afterwards.
+    fn expose(
+        &mut self,
+        node: u64,
+        change: &ExposureArgs,
+        registry: &mut Nodes<'_>,
+    ) -> Result<Value, Failure> {
+        let id = NodeId::new(node);
+        let change = exposure_change(change);
+        {
+            let view = registry.node(id).ok_or_else(|| unknown_node(node))?;
+            // An endpoint that is no part cannot be bridged on. A node whose structure is
+            // not known yet is taken at its word: the endpoints count once they are parts.
+            if let Some(Bridged::Endpoints(endpoints)) = &change.bridged
+                && !view.structure().is_empty()
+            {
+                let described = self.outward.exposure(&view);
+                let parts: Vec<u64> = described["parts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|part| part["endpoint"].as_u64())
+                    .collect();
+                if let Some(missing) = endpoints
+                    .iter()
+                    .find(|endpoint| !parts.contains(&u64::from(endpoint.raw())))
+                {
+                    return Err(Failure::new(
+                        ErrorCode::InvalidRequest,
+                        format!(
+                            "node {node} has no part on endpoint {}: `matter-rs nodes expose \
+                             {node}` lists its parts",
+                            missing.raw()
+                        ),
+                    )
+                    .with("node", json!(node))
+                    .with("endpoint", json!(missing.raw())));
+                }
+            }
+        }
+        registry.set_exposure(id, &change).map_err(|error| {
+            if matches!(error, matter_rs_controller::Error::Storage(_)) {
+                self.storage_failed(chain(&error));
+            }
+            registry_failure(&error)
+        })?;
+        info!(node, "exposure of a node changed");
+        let view = registry.node(id).ok_or_else(|| unknown_node(node))?;
+        self.outward.publish(&view);
+        Ok(self.outward.exposure(&view))
+    }
+
     /// Starts a commissioning. Nothing is sent to a device before every check has passed.
     fn begin(
         &mut self,
         code: Secret<String>,
         label: Option<String>,
+        exposure: &ExposureArgs,
         registry: &mut Nodes<'_>,
     ) -> Result<Arc<Commissioning>, Failure> {
         if let Some(current) = &self.current {
@@ -560,6 +693,11 @@ impl Actor {
             .with("nodes", json!(nodes))
             .with("max_nodes", json!(max_nodes)));
         }
+        // A topic name that is none or taken is refused before the device is contacted.
+        let exposure = exposure_change(exposure);
+        registry
+            .check_exposure(None, &exposure)
+            .map_err(|error| registry_failure(&error))?;
         let node = registry.allocate_node_id().map_err(|error| {
             let failure = registry_failure(&error);
             if failure.code == ErrorCode::Storage {
@@ -574,6 +712,7 @@ impl Actor {
             id,
             node,
             cancel: Some(cancel),
+            exposure,
         });
         let commissioning = Arc::new(Commissioning {
             id,
@@ -637,11 +776,14 @@ impl Actor {
             .published()
             .and_then(|commissioning| commissioning.label.clone());
         let progress = match done.result {
-            Ok(commissioned) => match registry.add(node, label) {
-                Ok(()) => Progress::Succeeded {
-                    vendor_id: commissioned.vendor_id,
-                    product_id: commissioned.product_id,
-                },
+            Ok(commissioned) => match registry.add_exposed(node, label, &current.exposure) {
+                Ok(()) => {
+                    self.publish(node, registry);
+                    Progress::Succeeded {
+                        vendor_id: commissioned.vendor_id,
+                        product_id: commissioned.product_id,
+                    }
+                }
                 Err(error) => {
                     // The device holds our fabric and the registry cannot hold the device:
                     // take the fabric back, as well as that goes.
@@ -720,7 +862,9 @@ pub(super) async fn run(parts: Parts) {
         mut ops,
         commissioning,
         mut stop,
+        outward,
     } = parts;
+    let outward = Outward::new(outward.hub, Arc::clone(&controller), outward.own_unique_id);
     let timer = TokioTimer {
         start: tokio::time::Instant::now(),
     };
@@ -744,6 +888,7 @@ pub(super) async fn run(parts: Parts) {
                  is: restore the state directory from a backup"
             );
             shared.fail(reason);
+            outward.stop();
             let _ = tokio::time::timeout(STOP_ENGINE, controller.stop()).await;
             return;
         }
@@ -773,6 +918,12 @@ pub(super) async fn run(parts: Parts) {
         max_nodes = shared.settings.max_nodes,
         "controller started"
     );
+    // The picture the adapters read: every node with its last known values, none of them
+    // reachable before its subscription stands.
+    for node in registry.nodes() {
+        outward.publish(&node);
+    }
+    outward.ready();
 
     let (done, mut finished) = mpsc::channel(4);
     let mut actor = Actor {
@@ -783,6 +934,7 @@ pub(super) async fn run(parts: Parts) {
         next_id: 1,
         done,
         removals: BTreeMap::new(),
+        outward,
     };
 
     loop {
@@ -790,12 +942,13 @@ pub(super) async fn run(parts: Parts) {
             biased;
             _ = &mut stop => break,
             event = registry.next() => match event {
-                Ok(event) => actor.event(event),
+                Ok(event) => actor.event(event, &registry),
                 Err(error) => {
                     // The engine ended the controller; the registry wrote its state.
                     let reason = format!("the controller ended: {}", chain(&error));
                     warn!("{reason}; the bridge runs");
                     shared.fail(reason);
+                    actor.outward.stop();
                     return;
                 }
             },
@@ -818,7 +971,7 @@ pub(super) async fn run(parts: Parts) {
             tokio::select! {
                 Some(done) = finished.recv() => actor.finish(done, &mut registry),
                 event = registry.next() => match event {
-                    Ok(event) => actor.event(event),
+                    Ok(event) => actor.event(event, &registry),
                     Err(_) => break,
                 },
                 () = tokio::time::sleep_until(deadline) => {
@@ -841,6 +994,7 @@ pub(super) async fn run(parts: Parts) {
     // A removal does not outlive the registry: its node is deleted now, so it is not back
     // after the next start.
     actor.end_removals(&mut registry);
+    actor.outward.stop();
     if let Err(error) = registry.flush() {
         let message = chain(&error);
         warn!(error = %message, "the controller could not write its state at the stop");

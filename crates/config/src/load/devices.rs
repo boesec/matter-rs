@@ -13,6 +13,10 @@ use crate::adapters::MappingSchemas;
 use crate::diagnostic::Collector;
 use crate::validate::{KeyPath, Validator};
 
+/// What the ids of the bridged-on parts of controlled Matter devices begin with
+/// (`node:<node>:<endpoint>`): no configured device may.
+const RESERVED_PREFIX: &str = "node:";
+
 /// The structural check of every `[devices.<id>]` table: a valid id, the keys of the section,
 /// exactly one of `kind` and `parts` with known kinds, an adapter that exists, and a `mapping`
 /// that fits the adapter's kind.
@@ -38,7 +42,16 @@ pub(super) fn check_devices(
 
     for (id, device) in devices {
         let device_path = path.child(id.get_ref());
-        if !is_valid_id(id.get_ref()) {
+        if id.get_ref().starts_with(RESERVED_PREFIX) {
+            out.error(
+                &id.span(),
+                format!(
+                    "device id `{}` is not valid; ids that begin with `{RESERVED_PREFIX}` are \
+                     reserved for the parts of the Matter devices the controller bridges on",
+                    id.get_ref()
+                ),
+            );
+        } else if !is_valid_id(id.get_ref()) {
             out.error(
                 &id.span(),
                 format!(

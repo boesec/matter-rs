@@ -266,8 +266,13 @@ async fn serve(
         };
         match request {
             Err(failure) => send(&mut writer, &Reply::Error(failure)).await?,
-            Ok(Request::Commission { code, label }) => {
-                if !commission(&service, code, label, &mut lines, &mut writer).await? {
+            Ok(Request::Commission {
+                code,
+                label,
+                exposure,
+            }) => {
+                let asked = (code, label, exposure);
+                if !commission(&service, asked, &mut lines, &mut writer).await? {
                     return Ok(());
                 }
             }
@@ -280,14 +285,17 @@ async fn serve(
 /// `false` when the client went away, which cancels the commissioning.
 async fn commission(
     service: &ControllerService,
-    code: matter_rs_engine::Secret<String>,
-    label: Option<String>,
+    (code, label, exposure): (
+        matter_rs_engine::Secret<String>,
+        Option<String>,
+        super::protocol::ExposureArgs,
+    ),
     lines: &mut Lines<OwnedReadHalf>,
     writer: &mut OwnedWriteHalf,
 ) -> io::Result<bool> {
     // Following begins before the commissioning does, so that no change is missed.
     let mut follow = service.follow();
-    let started = match service.commission(code, label).await {
+    let started = match service.commission(code, label, exposure).await {
         Ok(started) => started,
         Err(failure) => {
             send(writer, &Reply::Error(failure)).await?;

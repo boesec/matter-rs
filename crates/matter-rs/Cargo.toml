@@ -52,6 +52,7 @@ role-controller = [
     "dep:serde_json",
     "matter-rs-engine-rsmatter/controller",
     "matter-rs-config/role-controller",
+    "matter-rs-adapter-api/role-controller",
     "matter-rs-mgmt-api?/controller",
     "tokio/net",
     "tokio/io-util",

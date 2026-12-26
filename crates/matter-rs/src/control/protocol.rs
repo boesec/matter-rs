@@ -21,7 +21,7 @@
 //! | `nodes` | – | the list of nodes |
 //! | `node` | `node` | one node with its structure and values |
 //! | `discover` | `window_s`, `discriminator`, `vendor_id`, `product_id` (all optional) | the commissionable devices found |
-//! | `commission` | `code`, `label` (optional) | `event` lines while it runs, then its end |
+//! | `commission` | `code`, `label` (optional), `exposure` (optional: the members of `expose`) | `event` lines while it runs, then its end |
 //! | `commissioning` | `id` | the state of a commissioning |
 //! | `cancel` | `id` (optional: the commissioning this connection started) | the state after the request |
 //! | `label` | `node`, `label` (string or null) | the node's new label |
@@ -30,6 +30,8 @@
 //! | `window_close` | `node` | that the window is closed |
 //! | `admins` | `node` | the administrators the device has, read from it now |
 //! | `admin_remove` | `node`, `fabric_index`, `vendor_id`, `fabric_id` | the administrator that was removed |
+//! | `exposure` | `node` | how the node is shown to the outside: settings, parts, endpoints that are none |
+//! | `expose` | `node`, `topic`, `mirrored`, `set`, `bridged` (all optional: what to change) | the same after the change |
 //!
 //! An answer is `{"v":1,"ok":<value>}` or `{"v":1,"error":{"code":..,"message":..,..}}`; a
 //! commissioning in progress sends `{"v":1,"event":<its state>}` lines before its answer.
@@ -94,6 +96,143 @@ pub const MAX_WINDOW_MINUTES: u64 = 15;
 /// The largest fabric index a device hands out.
 pub const MAX_FABRIC_INDEX: u64 = 254;
 
+/// The longest topic name of a node, in bytes.
+pub const MAX_TOPIC_BYTES: usize = 64;
+
+/// The most endpoints a request names to bridge on.
+pub const MAX_BRIDGED_ENDPOINTS: usize = 256;
+
+/// Which parts of a node are bridged on, as a request says it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BridgedArg {
+    /// Every part the node has, also the ones it gets later.
+    All,
+    /// The parts on these endpoints; none when the list is empty.
+    Endpoints(Vec<u16>),
+}
+
+/// What a request says about how a node is shown to the outside. Every member is optional:
+/// what is absent stays as it is, or at its default for a node that is being commissioned.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ExposureArgs {
+    /// The name of the node in topics: one topic level.
+    pub topic: Option<String>,
+    /// Whether the adapters show the node.
+    pub mirrored: Option<bool>,
+    /// Whether the adapters may control the node.
+    pub set: Option<bool>,
+    /// Which parts are bridged on.
+    pub bridged: Option<BridgedArg>,
+}
+
+impl ExposureArgs {
+    /// Whether the request changes nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The members as a request carries them; what is not set is left out.
+    #[must_use]
+    pub fn to_json(&self) -> Map<String, Value> {
+        let mut object = Map::new();
+        if let Some(topic) = &self.topic {
+            object.insert(String::from("topic"), json!(topic));
+        }
+        if let Some(mirrored) = self.mirrored {
+            object.insert(String::from("mirrored"), json!(mirrored));
+        }
+        if let Some(set) = self.set {
+            object.insert(String::from("set"), json!(set));
+        }
+        match &self.bridged {
+            None => {}
+            Some(BridgedArg::All) => {
+                object.insert(String::from("bridged"), json!("all"));
+            }
+            Some(BridgedArg::Endpoints(endpoints)) if endpoints.is_empty() => {
+                object.insert(String::from("bridged"), json!("none"));
+            }
+            Some(BridgedArg::Endpoints(endpoints)) => {
+                object.insert(String::from("bridged"), json!(endpoints));
+            }
+        }
+        object
+    }
+}
+
+/// Checks the name of a node in topics: one topic level of 1 to [`MAX_TOPIC_BYTES`] bytes,
+/// without `/`, `+`, `#` and control characters.
+///
+/// # Errors
+///
+/// The reason the text is no such name.
+pub fn check_topic(topic: &str) -> Result<(), Failure> {
+    if topic.is_empty() || topic.len() > MAX_TOPIC_BYTES {
+        return Err(invalid(format!(
+            "a topic name has 1 to {MAX_TOPIC_BYTES} bytes"
+        )));
+    }
+    if topic
+        .chars()
+        .any(|c| matches!(c, '/' | '+' | '#') || c.is_control())
+    {
+        return Err(invalid(
+            "a topic name is one topic level: no `/`, `+`, `#` and no control characters",
+        ));
+    }
+    Ok(())
+}
+
+/// A boolean member; `Ok(None)` when it is absent or null.
+fn optional_bool(object: &Map<String, Value>, key: &str) -> Result<Option<bool>, Failure> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(invalid(format!("`{key}` must be true or false"))),
+    }
+}
+
+/// The members of an object that say how a node is shown to the outside.
+fn exposure_args(object: &Map<String, Value>) -> Result<ExposureArgs, Failure> {
+    let topic = match object.get("topic") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(topic)) => {
+            check_topic(topic)?;
+            Some(topic.clone())
+        }
+        Some(_) => return Err(invalid("`topic` must be a string")),
+    };
+    let wrong = || {
+        invalid(format!(
+            "`bridged` must be \"all\", \"none\" or a list of up to {MAX_BRIDGED_ENDPOINTS} \
+             endpoint numbers"
+        ))
+    };
+    let bridged = match object.get("bridged") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(all)) if all == "all" => Some(BridgedArg::All),
+        Some(Value::String(none)) if none == "none" => Some(BridgedArg::Endpoints(Vec::new())),
+        Some(Value::Array(endpoints)) if endpoints.len() <= MAX_BRIDGED_ENDPOINTS => {
+            let mut numbers = endpoints
+                .iter()
+                .map(|endpoint| endpoint.as_u64().and_then(|n| u16::try_from(n).ok()))
+                .collect::<Option<Vec<u16>>>()
+                .ok_or_else(wrong)?;
+            numbers.sort_unstable();
+            numbers.dedup();
+            Some(BridgedArg::Endpoints(numbers))
+        }
+        Some(_) => return Err(wrong()),
+    };
+    Ok(ExposureArgs {
+        topic,
+        mirrored: optional_bool(object, "mirrored")?,
+        set: optional_bool(object, "set")?,
+        bridged,
+    })
+}
+
 /// The largest discriminator.
 const MAX_DISCRIMINATOR: u64 = 0x0FFF;
 
@@ -123,6 +262,8 @@ pub enum Request {
         code: Secret<String>,
         /// The label the node gets in the registry.
         label: Option<String>,
+        /// How the node is shown to the outside, where that is not the default.
+        exposure: ExposureArgs,
     },
     /// The state of a commissioning.
     Commissioning(u64),
@@ -166,6 +307,16 @@ pub enum Request {
         vendor_id: Option<u16>,
         /// The fabric id of the entry, as the confirmation.
         fabric_id: Option<u64>,
+    },
+    /// How a node is shown to the outside: its settings, its parts and the endpoints that
+    /// are none.
+    Exposure(u64),
+    /// Change how a node is shown to the outside.
+    Expose {
+        /// The node.
+        node: u64,
+        /// What to change.
+        change: ExposureArgs,
     },
 }
 
@@ -227,13 +378,15 @@ pub enum ErrorCode {
     /// The device's entry with this fabric index is not the administrator that was
     /// confirmed: the list changed.
     AdminChanged,
+    /// The topic name is taken by another node.
+    TopicTaken,
     /// Anything else; the message says what.
     Internal,
 }
 
 impl ErrorCode {
     /// Every code.
-    pub const ALL: [ErrorCode; 26] = [
+    pub const ALL: [ErrorCode; 27] = [
         Self::InvalidRequest,
         Self::UnsupportedVersion,
         Self::Forbidden,
@@ -259,6 +412,7 @@ impl ErrorCode {
         Self::OwnFabric,
         Self::ConfirmationMissing,
         Self::AdminChanged,
+        Self::TopicTaken,
         Self::Internal,
     ];
 
@@ -291,6 +445,7 @@ impl ErrorCode {
             Self::OwnFabric => "own_fabric",
             Self::ConfirmationMissing => "confirmation_missing",
             Self::AdminChanged => "admin_changed",
+            Self::TopicTaken => "topic_taken",
             Self::Internal => "internal",
         }
     }
@@ -553,9 +708,15 @@ pub fn request_from(op: &str, arguments: &Map<String, Value>) -> Result<Request,
                 None => return Err(invalid("`code` is missing")),
             };
             check_code(code)?;
+            let exposure = match arguments.get("exposure") {
+                None | Some(Value::Null) => ExposureArgs::default(),
+                Some(Value::Object(exposure)) => exposure_args(exposure)?,
+                Some(_) => return Err(invalid("`exposure` must be an object")),
+            };
             Ok(Request::Commission {
                 code: Secret::new(code.to_owned()),
                 label: label(arguments)?,
+                exposure,
             })
         }
         "commissioning" => number(arguments, "id", u64::MAX).map(Request::Commissioning),
@@ -600,6 +761,11 @@ pub fn request_from(op: &str, arguments: &Map<String, Value>) -> Result<Request,
                 fabric_id: optional_fabric_id(arguments)?,
             })
         }
+        "exposure" => node(arguments).map(Request::Exposure),
+        "expose" => Ok(Request::Expose {
+            node: node(arguments)?,
+            change: exposure_args(arguments)?,
+        }),
         other => {
             // The name of an operation is short; what a client sent instead is not echoed
             // in full.
@@ -684,10 +850,17 @@ pub fn request_line(request: &Request) -> String {
             put("vendor_id", json!(vendor_id));
             put("product_id", json!(product_id));
         }
-        Request::Commission { code, label } => {
+        Request::Commission {
+            code,
+            label,
+            exposure,
+        } => {
             put("op", json!("commission"));
             put("code", json!(code.expose()));
             put("label", json!(label));
+            if !exposure.is_empty() {
+                put("exposure", Value::Object(exposure.to_json()));
+            }
         }
         Request::Commissioning(id) => {
             put("op", json!("commissioning"));
@@ -731,6 +904,17 @@ pub fn request_line(request: &Request) -> String {
             put("fabric_index", json!(fabric_index));
             put("vendor_id", json!(vendor_id));
             put("fabric_id", json!(fabric_id.map(fabric_id_text)));
+        }
+        Request::Exposure(node) => {
+            put("op", json!("exposure"));
+            put("node", json!(node));
+        }
+        Request::Expose { node, change } => {
+            put("op", json!("expose"));
+            put("node", json!(node));
+            for (key, value) in change.to_json() {
+                put(&key, value);
+            }
         }
     }
     Value::Object(object).to_string()
@@ -859,10 +1043,41 @@ mod tests {
             Request::Commission {
                 code: Secret::new(String::from("34970112332")),
                 label: Some(String::from("hall light")),
+                exposure: ExposureArgs::default(),
             },
             Request::Commission {
                 code: Secret::new(String::from("MT:Y.K9042C00KA0648G00")),
                 label: None,
+                exposure: ExposureArgs::default(),
+            },
+            Request::Commission {
+                code: Secret::new(String::from("34970112332")),
+                label: None,
+                exposure: ExposureArgs {
+                    topic: Some(String::from("hall")),
+                    mirrored: Some(false),
+                    set: Some(false),
+                    bridged: Some(BridgedArg::All),
+                },
+            },
+            Request::Exposure(7),
+            Request::Expose {
+                node: 7,
+                change: ExposureArgs::default(),
+            },
+            Request::Expose {
+                node: 7,
+                change: ExposureArgs {
+                    bridged: Some(BridgedArg::Endpoints(vec![1, 3])),
+                    ..ExposureArgs::default()
+                },
+            },
+            Request::Expose {
+                node: 7,
+                change: ExposureArgs {
+                    bridged: Some(BridgedArg::Endpoints(Vec::new())),
+                    ..ExposureArgs::default()
+                },
             },
             Request::Commissioning(3),
             Request::Cancel(None),
@@ -936,6 +1151,7 @@ mod tests {
             Ok(Request::Commission {
                 code: Secret::new(String::from("34970112332")),
                 label: None,
+                exposure: ExposureArgs::default(),
             })
         );
     }

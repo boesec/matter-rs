@@ -997,6 +997,23 @@ source = \"zigbee2mqtt/plug\"
     }
 
     #[test]
+    fn a_device_id_with_the_prefix_of_bridged_on_parts_is_refused() {
+        let text = format!(
+            "{MINIMAL}[adapters.home]\nkind = \"mqtt\"\nurl = \"mqtt://localhost\"\n\n\
+             [devices.\"node:2:1\"]\nkind = \"on-off-light\"\nadapter = \"home\"\nmapping = {{ source = \"x/d\" }}\n"
+        );
+        let messages: Vec<String> = errors(&text).iter().map(ToString::to_string).collect();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(
+            messages[0].ends_with(
+                "error: device id `node:2:1` is not valid; ids that begin with `node:` are \
+                 reserved for the parts of the Matter devices the controller bridges on"
+            ),
+            "{messages:?}"
+        );
+    }
+
+    #[test]
     fn composed_devices_load_with_their_parts() {
         let text = format!(
             "{MINIMAL}[bridge]\n[adapters.home]\nkind = \"mqtt\"\nurl = \"mqtt://b\"\n\n\
