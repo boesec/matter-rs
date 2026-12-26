@@ -112,6 +112,14 @@ const REPORTERS: usize = 4;
 /// while requests are answered.
 type NodeBuffers = MatterBuffers<{ 2 * RESPONDERS + REPORTERS }>;
 
+// The room for changed attributes that are not reported to every subscriber yet. With
+// rs-matter's default of 16 a bridge with many devices reports whole endpoints, and then
+// everything, instead of the values that changed. The workspace manifest selects the feature.
+const _: () = assert!(
+    rs_matter::im::subscriptions::MAX_CHANGED_ATTRS == 256,
+    "rs-matter is built without its feature `max-changed-attrs-256`"
+);
+
 /// Everything the engine thread needs to build the node.
 pub(crate) struct NodeConfig {
     pub(crate) identity: NodeIdentity,
