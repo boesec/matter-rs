@@ -80,8 +80,11 @@ critical-section = { version = "1.2", default-features = false }
 # `matter-rs-engine-rsmatter` crate. Only that crate may depend on rs-matter and its crates.
 # `persistent-subscriptions` makes the node keep the subscriptions it accepted and come back to
 # its subscribers by itself after a restart, so that their first commands find a session.
-rs-matter = { git = "https://github.com/boesec/rs-matter", rev = "26c4515068029fc825b24307b11680e3c49a3094", default-features = false, features = ["os", "rustcrypto", "log", "persistent-subscriptions"] }
-rs-matter-macros = { git = "https://github.com/boesec/rs-matter", rev = "26c4515068029fc825b24307b11680e3c49a3094" }
+# `max-changed-attrs-256` is the room for the attributes that changed and are not reported to
+# every subscriber yet: with the default of 16 a bridge with many devices runs out of it and
+# reports whole endpoints, and then everything, instead of the values that changed.
+rs-matter = { git = "https://github.com/boesec/rs-matter", rev = "399761c0174eb3e8bb602762fa518ff56066ab37", default-features = false, features = ["os", "rustcrypto", "log", "persistent-subscriptions", "max-changed-attrs-256"] }
+rs-matter-macros = { git = "https://github.com/boesec/rs-matter", rev = "399761c0174eb3e8bb602762fa518ff56066ab37" }
 # What the rs-matter engine implementation needs around rs-matter: the embassy time driver and
 # timer queue that rs-matter's timers run on under std, the async-io reactor for its UDP
 # sockets, socket2 for the explicit dual-stack bind, if-addrs for interface selection (with

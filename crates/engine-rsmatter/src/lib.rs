@@ -70,7 +70,7 @@
 //! # The rs-matter pin and how to upgrade it
 //!
 //! The workspace manifest pins `rs-matter` and `rs-matter-macros` to one git revision of the
-//! fork <https://github.com/boesec/rs-matter>: `26c4515068029fc825b24307b11680e3c49a3094`, the
+//! fork <https://github.com/boesec/rs-matter>: `399761c0174eb3e8bb602762fa518ff56066ab37`, the
 //! head of its branch `matter-rs`. That is `a6785099f09055d57bb6185b69c4f67f34b3daf3` of
 //! 2026-12-22 of <https://github.com/project-chip/rs-matter>, 0.5.1 plus the unreleased changes
 //! up to that commit, with the fork's own changes merged on top. "Why a fork" below lists
@@ -83,7 +83,7 @@
 //! enabled and nothing else: in particular not `send-sync`, which upstream marks as work in
 //! progress, and not `groups`, `case-resumption` or a `large-buffers-*` feature. The workspace
 //! adds `persistent-subscriptions`; "Restarts" below says what it does and why the other one
-//! stays off.
+//! stays off. It also adds `max-changed-attrs-256`, see the upgrade to `399761c` below.
 //! The feature `controller` of this crate adds `max-sessions-256` and
 //! `max-mdns-resolves-16`. `cargo deny` allows the fork as the only git source.
 //!
@@ -116,7 +116,8 @@
 //! | `feat/parallel-mdns-resolve` | The Cargo features `max-mdns-resolves-2` to `max-mdns-resolves-32`: several DNS-SD lookups of operational nodes at the same time |
 //! | `fix/unsolicited-close-session` | A `CloseSession` that a peer sends in an exchange of its own removes the session |
 //! | `fix/slow-subscriber-timeouts` | A report that its subscriber answers without acknowledging it first is not given up when the retransmissions ran out |
-//! | `feat/concurrent-reports` | `InteractionModel::run_with_reporters`: reports to several subscribers at the same time, each stamped with its own time |
+//! | `feat/concurrent-reports` | `InteractionModel::run_with_reporters`: reports to several subscribers at the same time, each stamped with its own time; the table of changed attributes is purged while reports are under way |
+//! | `fix/changed-attrs-recovery` | A wildcard in the table of changed attributes leaves it once every subscription has reported it; the Cargo features `max-changed-attrs-32` to `max-changed-attrs-256` |
 //!
 //! The pin goes back to upstream with the first upgrade to a revision that has all of them.
 //!
@@ -331,6 +332,34 @@
 //!   reporters, each report is stamped when it is sent, and the buffer pool has one buffer
 //!   for each reporter (12 instead of 9 buffers of a UDP message each). `run` still has one
 //!   reporter.
+//!
+//! **The fork's `26c4515` to its `399761c` (2026-12-26).** No upstream change. `26c4515`
+//! made a bridge with many devices send full reports to all its subscribers without end, as
+//! soon as one of them was slow. rs-matter remembers which attributes changed in a table
+//! (`ChangedAttrs`, 16 entries) and removes an entry when every subscription has reported
+//! it. When the table is full it merges entries into a whole cluster, a whole endpoint and
+//! at last "everything", and a subscription then reports all of that. Three things came
+//! together, and the pinned revision changes each:
+//!
+//! - The table was only purged while no report was under way. With one reporter that was
+//!   between any two reports. With four reporters and a subscriber that takes 12 to 15
+//!   seconds for a report, one is under way nearly always, so nothing was removed, and with
+//!   some dozen devices changing the table was full within seconds. Now a report under way
+//!   counts with what its subscription had seen when it began, which is what the
+//!   subscription keeps if the report fails, and a priming report with the state its
+//!   subscription was accepted at. A change that a failed report did not deliver is
+//!   reported by the retry as before.
+//! - A change that an entry for "everything" covered made that entry new again, so every
+//!   single change of a value caused a full report to every subscriber, and the entry never
+//!   left the table while values kept changing. This is upstream's behaviour and does not
+//!   need several reporters, only one overflow. Now such a change gets an entry of its own
+//!   while there is room, and the wide entry is removed when everybody has reported it.
+//! - 16 entries are few for a bridge: the table has to hold what changes while the slowest
+//!   subscriber takes two of its reports. The workspace selects `max-changed-attrs-256`
+//!   for every build: 6 144 bytes instead of 384 in the Interaction Model's state (24 bytes
+//!   an entry). The module `node` asserts the size at compile time. With more than 256
+//!   attributes changing in that time the table still overflows, into the clusters and
+//!   endpoints with the most changes first, and recovers as described.
 //!
 //! # Node bring-up
 //!
@@ -738,6 +767,9 @@
 //! - Reports go to four subscribers at the same time. A fifth waits until one of them has
 //!   answered or was given up, which is about 45 seconds in the worst case (see the upgrade to
 //!   `26c4515`); a subscription whose maximum interval is shorter can be lost in that time.
+//! - The node remembers 256 changed attributes that are not reported to every subscriber
+//!   yet. Beyond that, subscribers get whole clusters or endpoints, and at last everything,
+//!   once (see the upgrade to `399761c`).
 //! - 5 fabrics and 15 subscriptions are compile-time limits of rs-matter's defaults, and so are
 //!   16 sessions and one DNS-SD lookup of an operational node at a time, or 256 and 16 with
 //!   the feature `controller`. The
@@ -786,7 +818,7 @@
 //! # Secrets
 //!
 //! No log line of this crate contains the passcode, the pairing code or key material. rs-matter's
-//! log statements are audited at every pinned revision (last at `26c4515`): the only ones that
+//! log statements are audited at every pinned revision (last at `399761c`): the only ones that
 //! print the pairing code or the QR text are `Matter::print_standard_qr_text`,
 //! `print_standard_qr_code` and `print_standard_nfc_ndef`, which this crate never calls; the
 //! commissioning data's `Debug` output is rs-matter's redacting `CryptoSensitive` wrapper.
