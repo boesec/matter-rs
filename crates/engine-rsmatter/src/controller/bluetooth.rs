@@ -72,7 +72,10 @@ pub(crate) struct Bluetooth {
 }
 
 impl Bluetooth {
-    pub(crate) fn new(radio: Option<Arc<dyn Radio>>, scan_time: Option<std::time::Duration>) -> Self {
+    pub(crate) fn new(
+        radio: Option<Arc<dyn Radio>>,
+        scan_time: Option<std::time::Duration>,
+    ) -> Self {
         Self {
             radio,
             btp: Btp::new(),
@@ -377,6 +380,7 @@ impl<'a> Hunt<'a> {
             }
             if self.scan.is_none() {
                 self.scan = Some(self.radio.scan().await?);
+                log::debug!("scanning for a commissionable device over Bluetooth");
             }
             let Some(scan) = self.scan.as_mut() else {
                 continue;

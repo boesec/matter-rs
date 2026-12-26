@@ -26,8 +26,8 @@ use embassy_time::{Duration, Timer};
 
 use matter_rs_engine::{
     AttributeId, AttributePath, AttributeReport, ClusterId, CommandId, CommandPath,
-    CommissioningOptions, EndpointId, Error, InvokeResult, NetworkCredentials,
-    NetworkKind, NodeId, Value,
+    CommissioningOptions, EndpointId, Error, InvokeResult, NetworkCredentials, NetworkKind, NodeId,
+    Value,
 };
 use rs_matter::crypto::Crypto;
 use rs_matter::error::Error as RsError;
@@ -420,7 +420,11 @@ impl Handover<'_> {
         failed: impl Fn(&RsError) -> Error,
     ) -> Result<Vec<u8>, Error> {
         let (command, fields, id) = add_network(self.chosen.credentials)?;
-        let path = CommandPath::new(self.chosen.interface.endpoint, NETWORK_COMMISSIONING, command);
+        let path = CommandPath::new(
+            self.chosen.interface.endpoint,
+            NETWORK_COMMISSIONING,
+            command,
+        );
         let answer = link
             .invoke_on_session(self.session, path, &fields)
             .await
@@ -518,12 +522,16 @@ mod tests {
     fn a_device_is_given_the_network_of_the_kind_it_joins() {
         let offered = both();
         let wifi = [interface(0, FEATURE_WIFI)];
-        let chosen = choose_network(&wifi, &offered).expect("offered").expect("needed");
+        let chosen = choose_network(&wifi, &offered)
+            .expect("offered")
+            .expect("needed");
         assert_eq!(chosen.credentials.kind(), NetworkKind::Wifi);
         assert_eq!(chosen.interface.endpoint, EndpointId::new(0));
 
         let thread = [interface(0, FEATURE_THREAD)];
-        let chosen = choose_network(&thread, &offered).expect("offered").expect("needed");
+        let chosen = choose_network(&thread, &offered)
+            .expect("offered")
+            .expect("needed");
         assert_eq!(chosen.credentials.kind(), NetworkKind::Thread);
 
         // A second interface on another endpoint is the one that gets the network when the
@@ -531,7 +539,9 @@ mod tests {
         let two = [interface(0, FEATURE_THREAD), interface(3, FEATURE_WIFI)];
         let only_wifi =
             CommissioningOptions::new().with_network(NetworkCredentials::wifi("ssid", ""));
-        let chosen = choose_network(&two, &only_wifi).expect("offered").expect("needed");
+        let chosen = choose_network(&two, &only_wifi)
+            .expect("offered")
+            .expect("needed");
         assert_eq!(chosen.interface.endpoint, EndpointId::new(3));
     }
 
@@ -577,7 +587,12 @@ mod tests {
             },
         };
         let reports = [
-            report(2, NETWORK_COMMISSIONING, FEATURE_MAP, Value::U32(FEATURE_THREAD)),
+            report(
+                2,
+                NETWORK_COMMISSIONING,
+                FEATURE_MAP,
+                Value::U32(FEATURE_THREAD),
+            ),
             report(0, NETWORK_COMMISSIONING, FEATURE_MAP, Value::U8(1)),
             report(0, NETWORK_COMMISSIONING, CONNECT_MAX_TIME, Value::U8(20)),
             report(
@@ -595,7 +610,12 @@ mod tests {
                 ),
                 outcome: AttributeOutcome::Status(PeerStatus::new(0x86)),
             },
-            report(4, NETWORK_COMMISSIONING, FEATURE_MAP, Value::Utf8(String::from("x"))),
+            report(
+                4,
+                NETWORK_COMMISSIONING,
+                FEATURE_MAP,
+                Value::Utf8(String::from("x")),
+            ),
         ];
         let device = DeviceNetworks::from_reports(&reports);
         assert_eq!(

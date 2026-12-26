@@ -48,9 +48,9 @@ use rs_matter::sc::pase::{
 use rs_matter::transport::MatterBuffers;
 use rs_matter::transport::exchange::Exchange;
 use rs_matter::transport::network::MatterLocalService;
+use rs_matter::transport::network::mdns::builtin::{BuiltinMdns, Host};
 #[cfg(feature = "ble-transport")]
 use rs_matter::transport::network::{Address, ChainedNetwork};
-use rs_matter::transport::network::mdns::builtin::{BuiltinMdns, Host};
 use rs_matter::transport::proto::sc::{SCStatusCodes, sc_write};
 use rs_matter::transport::session::{Session, SessionMode, SessionState};
 use rs_matter::utils::futures::{Coalesce, Either, select, select4};
@@ -60,12 +60,12 @@ use crate::addresses::{AddressWatch, Interfaces, Step};
 use crate::attestation::NodeAttestation;
 use crate::changes::{ChangeWatch, Snapshot};
 use crate::channel::{Reply, Request, Shared};
+#[cfg(feature = "ble-transport")]
+use crate::controller::bluetooth::Bluetooth;
 #[cfg(feature = "controller")]
 use crate::controller::discovery::Tee;
 #[cfg(feature = "controller")]
 use crate::controller::interact::Link;
-#[cfg(feature = "ble-transport")]
-use crate::controller::bluetooth::Bluetooth;
 #[cfg(feature = "controller")]
 use crate::controller::state::{
     Context as ControllerContext, Controller, handle_command, run as run_controller,

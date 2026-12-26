@@ -106,10 +106,14 @@ impl Net {
         let matter = new_matter(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, 5540);
         let crypto = test_only_crypto();
         let controller = Controller::new(&matter, Arc::new(MemoryStorage::new()), None);
+        #[cfg(feature = "ble-transport")]
+        let bluetooth = crate::controller::bluetooth::Bluetooth::new(None, None);
         let link = Link {
             matter: &matter,
             crypto: &crypto,
             controller: &controller,
+            #[cfg(feature = "ble-transport")]
+            bluetooth: &bluetooth,
         };
         let host = Host {
             hostname: "node",

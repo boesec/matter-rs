@@ -670,6 +670,7 @@ async fn over_bluetooth<C: Crypto>(
     let address = hunt.link_address();
 
     progress.reach(CommissioningStep::ConnectingBluetooth);
+    log::debug!("node {node}: connecting to a device seen over Bluetooth");
     // A connect that is cancelled is dropped, and the radio lets go of the device.
     let radio_link = match progress.unless_cancelled(radio.connect(peripheral)).await {
         Ok(Ok(radio_link)) => radio_link,
@@ -701,6 +702,7 @@ async fn over_bluetooth<C: Crypto>(
         if let Err(cancelled) = progress.unless_cancelled(established.wait()).await {
             return Attempt::Done(Err(cancelled));
         }
+        log::debug!("node {node}: the Bluetooth transport to the device is up");
         progress.reach(CommissioningStep::EstablishingPase);
         let session = progress
             .unless_cancelled(Exchange::establish_pase(
@@ -839,7 +841,9 @@ async fn set_up<C: Crypto>(
             };
             // What the device is given must be something it can be given.
             let chosen = chosen.and_then(|chosen| match chosen {
-                Some(chosen) => network_setup::add_network(chosen.credentials).map(|_| Some(chosen)),
+                Some(chosen) => {
+                    network_setup::add_network(chosen.credentials).map(|_| Some(chosen))
+                }
                 None => Ok(None),
             });
             match chosen {

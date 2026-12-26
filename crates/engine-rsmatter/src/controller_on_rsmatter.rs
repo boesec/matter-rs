@@ -13,6 +13,8 @@ use std::task::{Context, Poll, Waker};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+#[cfg(feature = "ble-transport")]
+use matter_rs_engine::contract::controller::{BluetoothLight, BluetoothUnderTest, LightNetwork};
 use matter_rs_engine::contract::controller::{
     ControllerFixture, ControllerUnderTest, DeviceUnderControl, NodeUnderController, OtherAdmin,
 };
@@ -26,6 +28,8 @@ use matter_rs_engine::{
     MemoryStorage, NetworkConfig, NodeId, NodeIdentity, NodeRole, PairingTarget, ProductId,
     Response, Running, Secret, Status, StopReason, Storage, Value, VendorId, Window,
 };
+#[cfg(feature = "ble-transport")]
+use matter_rs_engine::{NetworkCredentials, NetworkKind};
 
 use crate::contract_on_rsmatter::{capture, install_fabric};
 
@@ -42,7 +46,7 @@ const ON: CommandId = CommandId::new(0x01);
 const TOGGLE: CommandId = CommandId::new(0x02);
 
 /// The passcode of every test node; the test vector of the Matter specification.
-const PASSCODE: u32 = 20_202_021;
+pub(crate) const PASSCODE: u32 = 20_202_021;
 
 /// A passcode that is not the one of [`identity_with`].
 const WRONG_PASSCODE: u32 = 31_415_926;
@@ -483,34 +487,51 @@ impl NodeUnderController for ControllerNode {
 pub(crate) struct Fixture {
     pub(crate) engine: FixtureEngine,
     identity: NodeIdentity,
+    /// What is in range of the engine's radio.
+    #[cfg(feature = "ble-transport")]
+    pub(crate) air: Arc<crate::ble_fake::Air>,
 }
+
+/// How long the controller of a fixture looks for a device over Bluetooth: long enough for
+/// a lamp that is there, and short for a test that waits for one that is not.
+#[cfg(feature = "ble-transport")]
+pub(crate) const BLUETOOTH_SCAN_TIME: Duration = Duration::from_secs(3);
 
 impl Fixture {
     pub(crate) fn new() -> Self {
+        Self::with(RsMatterEngine::new().with_controller_subscriptions(SUBSCRIPTIONS))
+    }
+
+    /// A fixture around `engine`, which gets a radio of its own where the engine has
+    /// Bluetooth.
+    fn with(engine: RsMatterEngine) -> Self {
+        Self::named(engine, "controller")
+    }
+
+    /// As [`Fixture::with`], for a node called `name`.
+    fn named(engine: RsMatterEngine, name: &str) -> Self {
+        #[cfg(feature = "ble-transport")]
+        let air = crate::ble_fake::Air::new();
+        #[cfg(feature = "ble-transport")]
+        let engine = engine
+            .with_radio(crate::ble_fake::FakeRadio::new(Arc::clone(&air)))
+            .with_bluetooth_scan_time(BLUETOOTH_SCAN_TIME);
         Self {
-            engine: FixtureEngine::new(
-                RsMatterEngine::new().with_controller_subscriptions(SUBSCRIPTIONS),
-            ),
-            identity: identity("controller"),
+            engine: FixtureEngine::new(engine),
+            identity: identity(name),
+            #[cfg(feature = "ble-transport")]
+            air,
         }
     }
 
     /// A fixture whose controller holds up to `subscriptions` subscriptions.
     pub(crate) fn holding(subscriptions: usize) -> Self {
-        Self {
-            engine: FixtureEngine::new(
-                RsMatterEngine::new().with_controller_subscriptions(subscriptions),
-            ),
-            identity: identity("controller"),
-        }
+        Self::with(RsMatterEngine::new().with_controller_subscriptions(subscriptions))
     }
 
     /// A fixture whose node takes its addresses from `interfaces`.
     pub(crate) fn on_interfaces(interfaces: Interfaces) -> Self {
-        Self {
-            engine: FixtureEngine::new(RsMatterEngine::new().with_interfaces(interfaces)),
-            identity: identity("controller"),
-        }
+        Self::with(RsMatterEngine::new().with_interfaces(interfaces))
     }
 
     /// Starts the engine's node as a bridge without endpoints.
@@ -549,6 +570,50 @@ impl ControllerFixture for Fixture {
     fn other_admin(&self) -> Box<dyn OtherAdmin> {
         Box::new(SecondAdmin::new())
     }
+
+    #[cfg(feature = "ble-transport")]
+    fn bluetooth(&self) -> Option<Box<dyn BluetoothUnderTest + '_>> {
+        Some(Box::new(FakeBluetooth { air: &self.air }))
+    }
+}
+
+/// The Bluetooth of a fixture: the fake radio of its engine and the lamps in its range.
+#[cfg(feature = "ble-transport")]
+struct FakeBluetooth<'a> {
+    air: &'a Arc<crate::ble_fake::Air>,
+}
+
+#[cfg(feature = "ble-transport")]
+impl BluetoothUnderTest for FakeBluetooth<'_> {
+    fn light(&self, network: LightNetwork) -> Box<dyn BluetoothLight> {
+        Box::new(crate::ble_fake::BluetoothLamp::new(
+            self.air,
+            crate::ble_fake::LampKind {
+                network,
+                drops_link: false,
+            },
+        ))
+    }
+
+    fn network(&self, kind: NetworkKind) -> NetworkCredentials {
+        self.air.credentials(kind)
+    }
+
+    fn refused_network(&self, kind: NetworkKind) -> NetworkCredentials {
+        self.air.wrong_credentials(kind)
+    }
+
+    fn unplug(&self) {
+        self.air.unplug();
+    }
+
+    fn plug(&self) {
+        self.air.plug();
+    }
+
+    fn is_idle(&self) -> bool {
+        self.air.is_idle()
+    }
 }
 
 /// Another administrator: a second node of this engine with a controller and a fabric of its
@@ -570,10 +635,7 @@ impl SecondAdmin {
     const TIMEOUT: Duration = Duration::from_secs(120);
 
     pub(crate) fn new() -> Self {
-        Self::with(Fixture {
-            engine: FixtureEngine::new(RsMatterEngine::new()),
-            identity: identity("other-admin"),
-        })
+        Self::with(Fixture::named(RsMatterEngine::new(), "other-admin"))
     }
 
     fn with(fixture: Fixture) -> Self {
@@ -706,7 +768,7 @@ pub(crate) fn started(
     (node, controller)
 }
 
-fn stop(node: &dyn Running) {
+pub(crate) fn stop(node: &dyn Running) {
     block_on_within(node.stop(), NODE_TIMEOUT).expect("the node stops");
 }
 
@@ -1042,7 +1104,7 @@ pub(crate) fn accepting() -> AttestationPolicy {
 }
 
 /// How long a commissioning or a request to a device may take.
-const COMMISSION_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const COMMISSION_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The default policy refuses a device whose root the controller does not trust: the
 /// refusal names `unknown-root`, the finding is reported before, and the device is
@@ -1118,7 +1180,7 @@ fn pending_event(controller: &dyn ControllerRunning) -> Option<ControllerEvent> 
 }
 
 /// Every rendering of `bytes` a log line could carry them in.
-fn renderings(bytes: &[u8]) -> Vec<String> {
+pub(crate) fn renderings(bytes: &[u8]) -> Vec<String> {
     let hex = |separator: &str, prefix: &str, upper: bool| {
         bytes
             .iter()

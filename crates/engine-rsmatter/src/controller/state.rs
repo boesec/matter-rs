@@ -44,12 +44,12 @@ use std::task::{Poll, Waker};
 use std::time::Duration;
 
 use embassy_time::{Instant, Timer};
-#[cfg(not(feature = "ble-transport"))]
-use matter_rs_engine::{BluetoothFault, BluetoothState};
 use matter_rs_engine::{
     AttestationTrust, ControllerEvent, ControllerFabricInfo, ControllerIdentity, Error, NodeId,
     StopReason, Storage, SubscriptionId, SubscriptionLossCause,
 };
+#[cfg(not(feature = "ble-transport"))]
+use matter_rs_engine::{BluetoothFault, BluetoothState};
 use rs_matter::Matter;
 use rs_matter::crypto::{CanonPkcSecretKey, Crypto};
 use rs_matter::im::{ImStatusErrorCode, ReportContext, ReportDataHandler, ReportDataResp};
@@ -1507,10 +1507,14 @@ mod tests {
     fn a_timeout_on_an_older_session_keeps_the_newer_session_and_its_subscription() {
         let bench = Bench::new();
         let crypto = test_only_crypto();
+        #[cfg(feature = "ble-transport")]
+        let bluetooth = crate::controller::bluetooth::Bluetooth::new(None, None);
         let link = Link {
             matter: &bench.matter,
             crypto: &crypto,
             controller: &bench.controller,
+            #[cfg(feature = "ble-transport")]
+            bluetooth: &bluetooth,
         };
         let older = bench.open_session(DEVICE);
         let subscription = bench.subscribe_over(DEVICE, 7, older);
@@ -1553,10 +1557,14 @@ mod tests {
     fn a_timeout_loses_only_the_subscriptions_over_that_session() {
         let bench = Bench::new();
         let crypto = test_only_crypto();
+        #[cfg(feature = "ble-transport")]
+        let bluetooth = crate::controller::bluetooth::Bluetooth::new(None, None);
         let link = Link {
             matter: &bench.matter,
             crypto: &crypto,
             controller: &bench.controller,
+            #[cfg(feature = "ble-transport")]
+            bluetooth: &bluetooth,
         };
         let older = bench.open_session(DEVICE);
         let newer = bench.open_session(DEVICE);
@@ -1581,10 +1589,14 @@ mod tests {
     fn a_timeout_on_the_only_session_loses_its_subscriptions_once() {
         let bench = Bench::new();
         let crypto = test_only_crypto();
+        #[cfg(feature = "ble-transport")]
+        let bluetooth = crate::controller::bluetooth::Bluetooth::new(None, None);
         let link = Link {
             matter: &bench.matter,
             crypto: &crypto,
             controller: &bench.controller,
+            #[cfg(feature = "ble-transport")]
+            bluetooth: &bluetooth,
         };
         let only = bench.open_session(DEVICE);
         let first = bench.subscribe_over(DEVICE, 1, only);
@@ -1612,10 +1624,14 @@ mod tests {
     fn a_timeout_leaves_other_nodes_alone() {
         let bench = Bench::new();
         let crypto = test_only_crypto();
+        #[cfg(feature = "ble-transport")]
+        let bluetooth = crate::controller::bluetooth::Bluetooth::new(None, None);
         let link = Link {
             matter: &bench.matter,
             crypto: &crypto,
             controller: &bench.controller,
+            #[cfg(feature = "ble-transport")]
+            bluetooth: &bluetooth,
         };
         let other_node = NodeId::new(0x3001);
         let other = bench.open_session(other_node);

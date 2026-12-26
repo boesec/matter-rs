@@ -174,8 +174,16 @@ impl Advertisement {
     pub fn parse(service_data: &[u8]) -> Option<Self> {
         // Operation code, version and discriminator, vendor id, product id; a byte of flags
         // follows that this controller has no use for, and that old devices leave out.
-        let [opcode, low, high, vendor_low, vendor_high, product_low, product_high, ..] =
-            *service_data
+        let [
+            opcode,
+            low,
+            high,
+            vendor_low,
+            vendor_high,
+            product_low,
+            product_high,
+            ..,
+        ] = *service_data
         else {
             return None;
         };
