@@ -340,7 +340,8 @@ section does not, the supervisor has two ways to bring the new list to the adapt
   point: no endpoint change, no report, no new subscription for them.
 
 What to do with a change: add every device in `added`; add every device in `changed` again with
-its new specification (`add` replaces a device of the same key and keeps its endpoint numbers);
+its new specification (`add` replaces a device of the same key and keeps its endpoint numbers),
+or, where only the name differs, call `set_name` on the handle you have;
 and drop what you keep for the keys in `removed` (subscriptions, timers). The supervisor has
 forgotten the removed devices already: their endpoints, numbers and persisted values are gone
 and they no longer belong to your instance, so a value you still report for one fails with

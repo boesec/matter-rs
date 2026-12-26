@@ -30,7 +30,8 @@ one that was removed is stopped, one whose table changed is restarted, and devic
 removed and replaced the same way. An adapter whose table and devices are the same is not
 touched, and neither are its devices. When only devices of an adapter differ, an adapter kind
 that takes such a change while it runs keeps its other devices untouched. The MQTT adapter does
-that: it adds, removes and replaces the named devices and keeps its broker connection. An
+that: it adds, removes and replaces the named devices and keeps its broker connection; a device of
+which only the `name` changed it renames where it is, without taking it off the node. An
 adapter kind that does not is restarted, which takes all devices of that instance off the node
 for a moment.
 The devices must fit into the endpoint limit the node started with, or the reload is refused as

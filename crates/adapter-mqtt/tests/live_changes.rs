@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use matter_rs_adapter_api::{DeviceUpdate, Health};
 use matter_rs_adapter_mqtt::DeviceDefinition;
 use matter_rs_bridge::{DeviceKey, DeviceKind};
-use matter_rs_engine::{EndpointId, Value};
+use matter_rs_engine::{AttributeId, ClusterId, EndpointId, Value};
 
 use support::{
     BRIDGED_DEVICE, Harness, LEVEL_CONTROL, MEASURED, ON_OFF, Proxy, REACHABLE, Request,
@@ -23,6 +23,7 @@ use support::{
 
 const LAMP: u16 = 2;
 const THERMOMETER: u16 = 3;
+const NODE_LABEL: AttributeId = AttributeId::new(0x0005);
 /// The endpoint of the first device that is added to the two.
 const NEXT: u16 = 4;
 
@@ -102,7 +103,7 @@ async fn lamp_and_thermometer() -> (u16, TestClient, Tap, Harness) {
 
 /// The adapter resolves a device's specification once and the bridge keeps that very one: a
 /// device is described once, not once per holder. That also holds for a device a change
-/// replaces while the adapter runs.
+/// renames while the adapter runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_adapter_shares_each_specification_with_the_bridge() {
     let (_port, _source, _tap, harness) = lamp_and_thermometer().await;
@@ -120,13 +121,12 @@ async fn the_adapter_shares_each_specification_with_the_bridge() {
     devices[0].name = String::from("Desk lamp");
     let update = harness.change_devices(&devices, &[], &["lamp"], &[]).await;
     assert_eq!(update, DeviceUpdate::Live);
-    harness
-        .wait_for(|| try_spec("lamp").is_some_and(|spec| spec.name == "Desk lamp"))
-        .await;
+    // The adapter lets go of the old specification once the node serves the new name.
+    harness.wait_for(|| Arc::strong_count(&lamp) == 1).await;
     let renamed = spec_of("lamp");
     assert_eq!(renamed.name, "Desk lamp");
     assert_eq!(Arc::strong_count(&renamed), 3);
-    // The replaced specification is held by nobody else any more.
+    // The old specification is held by nobody else any more.
     assert_eq!(Arc::strong_count(&lamp), 1);
     assert_eq!(Arc::strong_count(&spec_of("thermometer")), 3);
 }
@@ -291,6 +291,149 @@ async fn a_device_is_removed_while_the_adapter_runs() {
     harness.shutdown().await;
 }
 
+/// The attribute changes the engine has seen since the first `seen`.
+fn changes_after(harness: &Harness, seen: usize) -> Vec<(u16, ClusterId, AttributeId, Value)> {
+    harness
+        .fake
+        .attribute_log()
+        .into_iter()
+        .skip(seen)
+        .map(|change| {
+            (
+                change.endpoint.raw(),
+                change.cluster,
+                change.attribute,
+                change.value,
+            )
+        })
+        .collect()
+}
+
+fn label(harness: &Harness, endpoint: u16) -> Option<Value> {
+    harness
+        .fake
+        .read(EndpointId::new(endpoint), BRIDGED_DEVICE, NODE_LABEL)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_renamed_device_stays_on_the_node_while_the_adapter_runs() {
+    let (_port, source, tap, harness) = lamp_and_thermometer().await;
+    let endpoints = format!("{:?}", harness.fake.endpoints());
+    let changes = harness.fake.attribute_log().len();
+    let events = harness.fake.event_log().len();
+    let seen = tap.requests().len();
+
+    let mut devices = two_devices();
+    devices[0].name = String::from("Desk lamp");
+    let update = harness.change_devices(&devices, &[], &["lamp"], &[]).await;
+    assert_eq!(update, DeviceUpdate::Live);
+    harness
+        .wait_value(LAMP, BRIDGED_DEVICE, NODE_LABEL, &Value::from("Desk lamp"))
+        .await;
+
+    // No subscription is given up or made again.
+    expect_requests(&tap, seen, vec![]).await;
+    // The name is all the node reports: no endpoint goes or comes, no value and no
+    // reachability changes, not even for a moment.
+    assert_eq!(format!("{:?}", harness.fake.endpoints()), endpoints);
+    assert_eq!(
+        changes_after(&harness, changes),
+        [(LAMP, BRIDGED_DEVICE, NODE_LABEL, Value::from("Desk lamp"))]
+    );
+    assert_eq!(harness.fake.event_log().len(), events);
+    assert_eq!(harness.reachable(LAMP), Some(Value::Bool(true)));
+    assert_eq!(
+        harness
+            .fake
+            .read(EndpointId::new(LAMP), LEVEL_CONTROL, MEASURED),
+        Some(Value::U8(128))
+    );
+    assert_eq!(harness.health(), Health::Healthy);
+
+    // The device follows its topics as before.
+    source
+        .publish("hue/status/lamp/on_off", "false", true)
+        .await;
+    harness
+        .wait_value(LAMP, ON_OFF, MEASURED, &Value::Bool(false))
+        .await;
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_a_controller_wrote_stays_over_a_new_configured_name() {
+    let (_port, source, _tap, harness) = lamp_and_thermometer().await;
+    let answer = harness
+        .fake
+        .write(
+            EndpointId::new(LAMP),
+            BRIDGED_DEVICE,
+            NODE_LABEL,
+            Value::from("Reading light"),
+        )
+        .await
+        .expect("the node runs");
+    assert_eq!(answer.status, matter_rs_engine::Status::Success);
+    let changes = harness.fake.attribute_log().len();
+
+    let mut devices = two_devices();
+    devices[0].name = String::from("Desk lamp");
+    harness.change_devices(&devices, &[], &["lamp"], &[]).await;
+    // A later change shows that the adapter is past the rename.
+    devices.push(light("plug"));
+    harness.change_devices(&devices, &["plug"], &[], &[]).await;
+    harness.wait_for(|| harness.has_endpoint(NEXT)).await;
+
+    assert_eq!(label(&harness, LAMP), Some(Value::from("Reading light")));
+    assert!(
+        changes_after(&harness, changes)
+            .iter()
+            .all(|change| change.0 != LAMP),
+        "the lamp was touched"
+    );
+    source
+        .publish("hue/status/lamp/on_off", "false", true)
+        .await;
+    harness
+        .wait_value(LAMP, ON_OFF, MEASURED, &Value::Bool(false))
+        .await;
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_that_cannot_be_renamed_in_place_is_replaced() {
+    let (_port, _source, tap, harness) = lamp_and_thermometer().await;
+    // Taken off the node behind the adapter's back: its handle cannot rename it.
+    let key = DeviceKey::new("lamp").expect("a valid key");
+    harness
+        .supervisor
+        .bridge()
+        .remove_device(&key)
+        .await
+        .expect("the lamp is removed");
+    let seen = tap.requests().len();
+
+    let mut devices = two_devices();
+    devices[0].name = String::from("Desk lamp");
+    harness.change_devices(&devices, &[], &["lamp"], &[]).await;
+
+    expect_requests(
+        &tap,
+        seen,
+        vec![
+            subscribe("hue/status/lamp/level"),
+            subscribe("hue/status/lamp/on_off"),
+            unsubscribe("hue/status/lamp/level"),
+            unsubscribe("hue/status/lamp/on_off"),
+        ],
+    )
+    .await;
+    assert_eq!(label(&harness, LAMP), Some(Value::from("Desk lamp")));
+    wait_reachable(&harness, LAMP, true).await;
+    assert_eq!(harness.health(), Health::Healthy);
+    harness.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_changed_device_is_replaced_while_the_adapter_runs() {
     let (_port, source, tap, harness) = lamp_and_thermometer().await;
@@ -301,17 +444,18 @@ async fn a_changed_device_is_replaced_while_the_adapter_runs() {
     let thermometer_before = harness.trace(THERMOMETER);
     let seen = tap.requests().len();
 
-    // The lamp now reads another source.
+    // The lamp now reads another source, and has another name.
     let mut devices = two_devices();
     devices[0] = device(
         "lamp",
         DeviceKind::DimmableLight,
         "source = \"hue/desk\"\n[items.level]\nscale = [0, 100]\n",
     );
+    devices[0].name = String::from("Desk lamp");
     let update = harness.change_devices(&devices, &[], &["lamp"], &[]).await;
     assert_eq!(update, DeviceUpdate::Live);
 
-    // The device keeps its endpoint and serves what its new topics say.
+    // The device keeps its endpoint and serves what its new name and topics say.
     harness
         .wait_value(LAMP, LEVEL_CONTROL, MEASURED, &Value::U8(254))
         .await;
@@ -319,6 +463,7 @@ async fn a_changed_device_is_replaced_while_the_adapter_runs() {
         .wait_value(LAMP, ON_OFF, MEASURED, &Value::Bool(false))
         .await;
     wait_reachable(&harness, LAMP, true).await;
+    assert_eq!(label(&harness, LAMP), Some(Value::from("Desk lamp")));
     expect_requests(
         &tap,
         seen,

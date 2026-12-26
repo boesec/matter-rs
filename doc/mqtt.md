@@ -454,7 +454,14 @@ applies the change itself, between two messages:
   and so are the source's `connected` item and the availability topics once their last device is
   gone. A topic another device still reads stays subscribed. The device's retained `reachable`
   item is deleted at the broker (an empty retained message).
-- **A device that was changed** (its label, its parts or its mapping) is replaced: it is removed
+- **A device of which only the label (`name`) changed** is renamed where it is: it stays on the
+  node, and controllers are told the new `NodeLabel` and nothing else. No topic is subscribed or
+  unsubscribed, its values and its reachability stay, and its `query` is not published. In a
+  `layout = "split"` device the parts without a `name` of their own are called after the new
+  label. A name a controller gave the device stays. Where the device cannot be renamed in place,
+  that is logged at `warn` and it is replaced as below.
+- **A device that was changed** otherwise (its parts, their labels or names, its layout or its
+  mapping, with or without the label) is replaced: it is removed
   and added again with its new definition, and keeps its endpoint numbers. It starts over like
   a device at a start: with the [remembered values](#values-that-are-not-known-yet) when its
   parts are the same as before, without any when they changed, and unreachable until nothing

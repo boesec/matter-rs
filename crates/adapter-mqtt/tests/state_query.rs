@@ -186,9 +186,15 @@ async fn a_device_a_reload_adds_is_asked_and_the_others_are_not_asked_again() {
     assert_eq!(next_query(&mut zigbee).await.topic, "qd/new/get");
     assert_eq!(queries_within_quiet(&mut zigbee).await, [""; 0]);
 
-    // A device whose definition changed is a new device to the adapter and is asked again.
+    // A device that only gets another name is renamed where it is and not asked again.
     let mut third = second;
     third[0].name = String::from("renamed");
+    harness.change_devices(&third, &[], &["old"], &[]).await;
+    assert_eq!(queries_within_quiet(&mut zigbee).await, [""; 0]);
+
+    // A device whose definition changed otherwise is a new device to the adapter and is asked
+    // again.
+    third[0].parts[0].label = Some(String::from("Left"));
     harness.change_devices(&third, &[], &["old"], &[]).await;
     assert_eq!(next_query(&mut zigbee).await.topic, "qd/old/get");
     assert_eq!(queries_within_quiet(&mut zigbee).await, [""; 0]);
