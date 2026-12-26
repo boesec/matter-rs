@@ -196,6 +196,17 @@ fn reload_report(report: Report) -> ReloadReport {
     }
 }
 
+/// Whether the service itself put this adapter under the supervisor.
+#[cfg(feature = "role-controller")]
+fn built_in(id: &matter_rs_adapter_api::AdapterId) -> bool {
+    *id == crate::controller::bridged::adapter_id()
+}
+
+#[cfg(not(feature = "role-controller"))]
+fn built_in(_id: &matter_rs_adapter_api::AdapterId) -> bool {
+    false
+}
+
 impl ManagementSource for ServiceSource {
     fn status(&self) -> BoxFuture<'_, Status> {
         Box::pin(async move {
@@ -206,6 +217,9 @@ impl ManagementSource for ServiceSource {
                     .supervisor
                     .health()
                     .into_iter()
+                    // The adapters of the configuration. What the service runs under the
+                    // supervisor for itself is no adapter the operator set up.
+                    .filter(|(id, _)| !built_in(id))
                     .map(|(id, health)| AdapterStatus { id, health })
                     .collect(),
                 reload: self.reloader.last().map(reload_report),
