@@ -94,6 +94,24 @@ pub(crate) const THREAD_STACK_SIZE: usize = 16 * 1024 * 1024;
 /// The longest node label Basic Information stores, in bytes.
 const MAX_NODE_LABEL_LEN: usize = 32;
 
+/// How many requests the node answers at the same time.
+const RESPONDERS: usize = 4;
+
+/// How many subscribers the node reports to at the same time.
+///
+/// A report waits for its subscriber: a controller that needs twenty seconds for a long
+/// report holds one reporter that long. With one reporter the others wait behind it and lose
+/// their subscriptions when their maximum interval passes meanwhile. Four cover the fabrics
+/// a bridge is usually paired with; a fifth slow subscriber at the same time waits for one
+/// of them. A reporter costs its place in the Interaction Model's job and, while its report
+/// is under way, one buffer of [`NodeBuffers`].
+const REPORTERS: usize = 4;
+
+/// The buffers of the Interaction Model: two for each responder (the request and its
+/// answer) and one for each reporter, so that a report never fails for want of a buffer
+/// while requests are answered.
+type NodeBuffers = MatterBuffers<{ 2 * RESPONDERS + REPORTERS }>;
+
 /// Everything the engine thread needs to build the node.
 pub(crate) struct NodeConfig {
     pub(crate) identity: NodeIdentity,
@@ -229,7 +247,7 @@ fn run_node(
     apply_node_label(matter, &identity.node_label);
 
     let crypto = default_crypto(rand::rng(), attestation.private_key());
-    let buffers: MatterBuffers = MatterBuffers::new();
+    let buffers = NodeBuffers::new();
     let im_state: InteractionModelState<DEFAULT_MAX_SUBSCRIPTIONS, EVENT_BUFFER_SIZE> =
         InteractionModelState::new();
 
@@ -349,8 +367,8 @@ fn run_node(
         matter,
         &crypto,
     ));
-    let mut respond = pin!(responder.run::<4, 4>());
-    let mut im_job = pin!(im.run());
+    let mut respond = pin!(responder.run::<RESPONDERS, RESPONDERS>());
+    let mut im_job = pin!(im.run_with_reporters::<REPORTERS>());
     let keep = KeepCommissionable::new(matter, side.hidden_fabric());
     let changes = ChangeWatch::new(shared, || {
         let hidden = side.hidden_fabric();
