@@ -1029,3 +1029,53 @@ async fn a_controller_that_does_not_start_holds_the_node_back_for_nothing() {
         bridge.stop().await;
     }
 }
+
+/// The adapter that did not keep up with the picture while the registry was loaded is not
+/// told that the picture is ready, only that it lagged: it then finds the picture complete,
+/// adds the parts and says that its devices are there all the same.
+#[tokio::test(start_paused = true)]
+async fn a_picture_that_was_loaded_faster_than_it_was_read_releases_the_node_too() {
+    // What a controller shows of a node with both parts bridged on.
+    let mut world = World::new();
+    let host = world.start().await;
+    let service = host.service();
+    let device = world.fake.add_device(lamp(1, false));
+    let all = ExposureArgs {
+        bridged: Some(BridgedArg::All),
+        ..ExposureArgs::default()
+    };
+    let node = commission_with(&service, &device, Some("One"), all).await;
+    shown(&world.devices(), node, |state| {
+        state.reachable && on(state).is_some()
+    })
+    .await;
+    let states = world.devices().snapshot();
+    host.stop().await;
+
+    // A node of the bridge that somebody commissioned, started again.
+    let engine = FakeEngine::new();
+    let storage = Arc::new(MemoryStorage::new());
+    let first =
+        BridgeSide::start_on(engine.clone(), Arc::clone(&storage), &ControlledHub::new()).await;
+    commissioned(&engine);
+    first.stop().await;
+    let hub = ControlledHub::new();
+    let bridge = BridgeSide::start_on(engine, storage, &hub).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(bridge.fake.is_held_back(), "the picture is not loaded yet");
+
+    // The picture is loaded in one go, with more changes than the adapter's queue holds.
+    for state in states {
+        hub.put((*state.device).clone(), false, state.values);
+    }
+    for round in 0..=matter_rs_adapter_api::controlled::WATCH_CAPACITY + 1 {
+        hub.reachable(NodeId::new(node), round % 2 == 0);
+    }
+    hub.reachable(NodeId::new(node), false);
+    hub.set_ready();
+
+    let after = released(&bridge).await;
+    assert!(after < Duration::from_secs(1), "{after:?}");
+    assert_eq!(bridge.supervisor.bridge().devices().len(), 2);
+    bridge.stop().await;
+}

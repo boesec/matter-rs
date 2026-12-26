@@ -349,7 +349,10 @@ impl Bridging {
         }
     }
 
-    async fn apply(&mut self, change: ControlledChange, devices: &ControlledDevices) {
+    /// Applies a change of the picture. `true` when it brought everything in line with a
+    /// picture that was complete: every part the host knows is added then.
+    async fn apply(&mut self, change: ControlledChange, devices: &ControlledDevices) -> bool {
+        let mut complete = false;
         match change {
             ControlledChange::Device(state) => self.sync(&state).await,
             ControlledChange::Removed(node) => {
@@ -401,10 +404,16 @@ impl Bridging {
                 self.reachable(node, reachable).await;
             }
             ControlledChange::Ready | ControlledChange::Lagged => {
-                self.resync(&devices.snapshot(), devices.is_ready()).await;
+                // Asked before the snapshot is taken: a picture that becomes ready in
+                // between must not make a snapshot count as complete that is not, or the
+                // parts it lacks would be forgotten.
+                complete = devices.is_ready();
+                let snapshot = devices.snapshot();
+                self.resync(&snapshot, complete).await;
             }
             _ => {}
         }
+        complete
     }
 
     async fn all_unreachable(&self) {
@@ -510,8 +519,9 @@ async fn run(ctx: AdapterContext) -> Result<(), Error> {
                 Some(change) => {
                     // The registry is loaded: every part that was bridged on before the
                     // restart is added from what is stored, before any device was asked.
-                    let loaded = matches!(change, ControlledChange::Ready);
-                    bridging.apply(change, &devices).await;
+                    // An adapter that did not keep up is told that it lagged instead of
+                    // that the picture is ready, and finds it complete all the same.
+                    let loaded = bridging.apply(change, &devices).await;
                     if loaded && !through {
                         through = true;
                         bridging.registrar.all_added();
