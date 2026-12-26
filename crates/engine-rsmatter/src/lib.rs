@@ -68,12 +68,13 @@
 //! # The rs-matter pin and how to upgrade it
 //!
 //! The workspace manifest pins `rs-matter` and `rs-matter-macros` to one git revision of the
-//! fork <https://github.com/boesec/rs-matter>: `f5ab82fcc1e8e581602aee5fe693034b7e876b7e`, the
+//! fork <https://github.com/boesec/rs-matter>: `da5f5c22e8e084cc43d87d45e5c250c370e02e3e`, the
 //! head of its branch `matter-rs`. That is `a6785099f09055d57bb6185b69c4f67f34b3daf3` of
 //! 2026-12-22 of <https://github.com/project-chip/rs-matter>, 0.5.1 plus the unreleased changes
-//! up to that commit, with the fork's own changes merged on top. "Why a fork" below lists them. Since the split of
-//! rs-matter into micro crates (`rs-matter-tlv`, `rs-matter-dm-core`, `rs-matter-im`,
-//! `rs-matter-node`, `rs-matter-stack` and the others), the `rs-matter` crate is a facade that
+//! up to that commit, with the fork's own changes merged on top. "Why a fork" below lists
+//! them. Since the split of rs-matter into micro crates (`rs-matter-tlv`,
+//! `rs-matter-dm-core`, `rs-matter-im`, `rs-matter-node`, `rs-matter-stack` and the
+//! others), the `rs-matter` crate is a facade that
 //! re-exports them under the paths this crate has always used; the micro crates are not named
 //! in any manifest of this workspace and follow the `rs-matter` entry of the lockfile, so they
 //! can never be at another revision. The default features `os`, `rustcrypto` and `log` are
@@ -95,8 +96,8 @@
 //! that does not select them. A build with `controller` has 256 sessions, one without keeps 16;
 //! the module `matter` asserts both at compile time.
 //!
-//! The fork carries fixes besides. Every change is one branch from the upstream revision with one
-//! commit, ready to be offered upstream on its own, and `matter-rs` merges them all:
+//! The fork carries fixes besides. Every change is one branch from the upstream revision,
+//! ready to be offered upstream on its own, and `matter-rs` merges them all:
 //!
 //! | Branch | Change |
 //! |---|---|
@@ -107,6 +108,8 @@
 //! | `fix/dac-path-length` | A device attestation certificate must not limit a path length |
 //! | `fix/dac-pai-extended-key-usage` | A critical extended key usage extension is no reason to refuse a certificate |
 //! | `feat/vid-pid-common-name-fallback` | Vendor and product ids are also read from the common name of a certificate |
+//! | `feat/parallel-mdns-resolve` | The Cargo features `max-mdns-resolves-2` to `max-mdns-resolves-32`: several DNS-SD lookups of operational nodes at the same time |
+//! | `fix/unsolicited-close-session` | A `CloseSession` that a peer sends in an exchange of its own removes the session |
 //!
 //! The pin goes back to upstream with the first upgrade to a revision that has all of them.
 //!
@@ -282,6 +285,15 @@
 //! - The identity protection key is no longer in rs-matter's `debug` and `trace` lines (see
 //!   "Secrets").
 //!
+//! **`f5ab82f` (2026-12-26) to the fork's `da5f5c2` (2026-12-26).** No upstream change; two
+//! more changes of the fork (see "Why a fork"). What they meant here:
+//!
+//! - A node of this crate that is told `CloseSession` by a peer that stops now drops the
+//!   session at once. Before, the message was dropped as one without an exchange, and the
+//!   controller found out with its next request (see "Restarts").
+//! - No `max-mdns-resolves-*` feature is selected, so one DNS-SD lookup runs at a time as
+//!   before. `Matter` is 24 bytes larger in every build.
+//!
 //! # Node bring-up
 //!
 //! [`NodeIdentity`] becomes rs-matter's basic information (vendor and product ids and names,
@@ -342,10 +354,11 @@
 //!   CASE session of its own and sends a full report under the subscription id the
 //!   subscriber knows. The subscriber then has a session the node knows, and uses it: the
 //!   C++ SDK and matter.js move to the newest session of a peer. In the in-process tests the
-//!   report is there half a second after the start. A subscriber that is not found within five seconds, or does not answer, is
-//!   given up at once and its record removed; while the node waits for it, the reports to
-//!   the subscribers after it wait as well. Records of a removed fabric are removed with it,
-//!   a factory reset removes all, and a record that cannot be read is skipped.
+//!   report is there half a second after the start. A subscriber that is not found within
+//!   five seconds, or does not answer, is given up at once and its record removed; while the
+//!   node waits for it, the reports to the subscribers after it wait as well. Records of a
+//!   removed fabric are removed with it, a factory reset removes all, and a record that
+//!   cannot be read is skipped.
 //!
 //! What is left: a node that was killed says nothing, and a controller that held a session
 //! without a subscription is not known to the node that comes back. Its first command is
@@ -644,7 +657,7 @@
 //! # Secrets
 //!
 //! No log line of this crate contains the passcode, the pairing code or key material. rs-matter's
-//! log statements are audited at every pinned revision (last at `f5ab82f`): the only ones that
+//! log statements are audited at every pinned revision (last at `da5f5c2`): the only ones that
 //! print the pairing code or the QR text are `Matter::print_standard_qr_text`,
 //! `print_standard_qr_code` and `print_standard_nfc_ndef`, which this crate never calls; the
 //! commissioning data's `Debug` output is rs-matter's redacting `CryptoSensitive` wrapper.

@@ -3607,7 +3607,7 @@ dependencies = [
 [[package]]
 name = "rs-matter"
 version = "0.5.1"
-source = "git+https://github.com/boesec/rs-matter?rev=f5ab82fcc1e8e581602aee5fe693034b7e876b7e#f5ab82fcc1e8e581602aee5fe693034b7e876b7e"
+source = "git+https://github.com/boesec/rs-matter?rev=da5f5c22e8e084cc43d87d45e5c250c370e02e3e#da5f5c22e8e084cc43d87d45e5c250c370e02e3e"
 dependencies = [
  "bitflags 2.13.2",
  "defmt",
@@ -3636,7 +3636,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-bdx"
 version = "0.5.1"
-source = "git+https://github.com/boesec/rs-matter?rev=f5ab82fcc1e8e581602aee5fe693034b7e876b7e#f5ab82fcc1e8e581602aee5fe693034b7e876b7e"
+source = "git+https://github.com/boesec/rs-matter?rev=da5f5c22e8e084cc43d87d45e5c250c370e02e3e#da5f5c22e8e084cc43d87d45e5c250c370e02e3e"
 dependencies = [
  "defmt",
  "log",
@@ -3650,7 +3650,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-cert"
 version = "0.5.1"
-source = "git+https://github.com/boesec/rs-matter?rev=f5ab82fcc1e8e581602aee5fe693034b7e876b7e#f5ab82fcc1e8e581602aee5fe693034b7e876b7e"
+source = "git+https://github.com/boesec/rs-matter?rev=da5f5c22e8e084cc43d87d45e5c250c370e02e3e#da5f5c22e8e084cc43d87d45e5c250c370e02e3e"
 dependencies = [
  "defmt",
  "der",
@@ -3667,7 +3667,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-codegen"
 version = "0.5.1"
-source = "git+https://github.com/boesec/rs-matter?rev=f5ab82fcc1e8e581602aee5fe693034b7e876b7e#f5ab82fcc1e8e581602aee5fe693034b7e876b7e"
+source = "git+https://github.com/boesec/rs-matter?rev=da5f5c22e8e084cc43d87d45e5c250c370e02e3e#da5f5c22e8e084cc43d87d45e5c250c370e02e3e"
 dependencies = [
  "convert_case 0.6.0",
  "miette",
@@ -3686,7 +3686,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-crypto"
 version = "0.5.1"
-source = "git+https://github.com/boesec/rs-matter?rev=f5ab82fcc1e8e581602aee5fe693034b7e876b7e#f5ab82fcc1e8e581602aee5fe693034b7e876b7e"
+source = "git+https://github.com/boesec/rs-matter?rev=da5f5c22e8e084cc43d87d45e5c250c370e02e3e#da5f5c22e8e084cc43d87d45e5c250c370e02e3e"
 dependencies = [
  "aes",
  "ccm",
@@ -3715,7 +3715,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-dm"
 version = "0.5.1"
-source = "git+https://github.com/boesec/rs-matter?rev=f5ab82fcc1e8e581602aee5fe693034b7e876b7e#f5ab82fcc1e8e581602aee5fe693034b7e876b7e"
+source = "git+https://github.com/boesec/rs-matter?rev=da5f5c22e8e084cc43d87d45e5c250c370e02e3e#da5f5c22e8e084cc43d87d45e5c250c370e02e3e"
 dependencies = [
  "async-channel",
  "bitflags 2.13.2",
@@ -3746,7 +3746,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-dm-clusters"
 version = "0.5.1"
-source = "git+https://github.com/boesec/rs-matter?rev=f5ab82fcc1e8e581602aee5fe693034b7e876b7e#f5ab82fcc1e8e581602aee5fe693034b7e876b7e"
+source = "git+https://github.com/boesec/rs-matter?rev=da5f5c22e8e084cc43d87d45e5c250c370e02e3e#da5f5c22e8e084cc43d87d45e5c250c370e02e3e"
 dependencies = [
  "bitflags 2.13.2",
  "defmt",
@@ -3761,7 +3761,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-dm-core"
 version = "0.5.1"
-source = "git+https://github.com/boesec/rs-matter?rev=f5ab82fcc1e8e581602aee5fe693034b7e876b7e#f5ab82fcc1e8e581602aee5fe693034b7e876b7e"
+source = "git+https://github.com/boesec/rs-matter?rev=da5f5c22e8e084cc43d87d45e5c250c370e02e3e#da5f5c22e8e084cc43d87d45e5c250c370e02e3e"
 dependencies = [
  "cfg-if",
  "defmt",
@@ -3778,7 +3778,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-im"
 version = "0.5.1"
-source = "git+https://github.com/boesec/rs-matter?rev=f5ab82fcc1e8e581602aee5fe693034b7e876b7e#f5ab82fcc1e8e581602aee5fe693034b7e876b7e"
+source = "git+https://github.com/boesec/rs-matter?rev=da5f5c22e8e084cc43d87d45e5c250c370e02e3e#da5f5c22e8e084cc43d87d45e5c250c370e02e3e"
 dependencies = [
  "defmt",
  "log",
@@ -3795,7 +3795,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-im-core"
 version = "0.5.1"
-source = "git+https://github.com/boesec/rs-matter?rev=f5ab82fcc1e8e581602aee5fe693034b7e876b7e#f5ab82fcc1e8e581602aee5fe693034b7e876b7e"
+source = "git+https://github.com/boesec/rs-matter?rev=da5f5c22e8e084cc43d87d45e5c250c370e02e3e#da5f5c22e8e084cc43d87d45e5c250c370e02e3e"
 dependencies = [
  "defmt",
  "log",
@@ -3810,7 +3810,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-macros"
 version = "0.5.1"
-source = "git+https://github.com/boesec/rs-matter?rev=f5ab82fcc1e8e581602aee5fe693034b7e876b7e#f5ab82fcc1e8e581602aee5fe693034b7e876b7e"
+source = "git+https://github.com/boesec/rs-matter?rev=da5f5c22e8e084cc43d87d45e5c250c370e02e3e#da5f5c22e8e084cc43d87d45e5c250c370e02e3e"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -3821,7 +3821,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-node"
 version = "0.5.1"
-source = "git+https://github.com/boesec/rs-matter?rev=f5ab82fcc1e8e581602aee5fe693034b7e876b7e#f5ab82fcc1e8e581602aee5fe693034b7e876b7e"
+source = "git+https://github.com/boesec/rs-matter?rev=da5f5c22e8e084cc43d87d45e5c250c370e02e3e#da5f5c22e8e084cc43d87d45e5c250c370e02e3e"
 dependencies = [
  "defmt",
  "log",
@@ -3841,7 +3841,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-node-core"
 version = "0.5.1"
-source = "git+https://github.com/boesec/rs-matter?rev=f5ab82fcc1e8e581602aee5fe693034b7e876b7e#f5ab82fcc1e8e581602aee5fe693034b7e876b7e"
+source = "git+https://github.com/boesec/rs-matter?rev=da5f5c22e8e084cc43d87d45e5c250c370e02e3e#da5f5c22e8e084cc43d87d45e5c250c370e02e3e"
 dependencies = [
  "bitflags 2.13.2",
  "cfg-if",
@@ -3862,7 +3862,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-onboard"
 version = "0.5.1"
-source = "git+https://github.com/boesec/rs-matter?rev=f5ab82fcc1e8e581602aee5fe693034b7e876b7e#f5ab82fcc1e8e581602aee5fe693034b7e876b7e"
+source = "git+https://github.com/boesec/rs-matter?rev=da5f5c22e8e084cc43d87d45e5c250c370e02e3e#da5f5c22e8e084cc43d87d45e5c250c370e02e3e"
 dependencies = [
  "defmt",
  "log",
@@ -3880,7 +3880,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-pairing"
 version = "0.5.1"
-source = "git+https://github.com/boesec/rs-matter?rev=f5ab82fcc1e8e581602aee5fe693034b7e876b7e#f5ab82fcc1e8e581602aee5fe693034b7e876b7e"
+source = "git+https://github.com/boesec/rs-matter?rev=da5f5c22e8e084cc43d87d45e5c250c370e02e3e#da5f5c22e8e084cc43d87d45e5c250c370e02e3e"
 dependencies = [
  "defmt",
  "log",
@@ -3894,7 +3894,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-respond"
 version = "0.5.1"
-source = "git+https://github.com/boesec/rs-matter?rev=f5ab82fcc1e8e581602aee5fe693034b7e876b7e#f5ab82fcc1e8e581602aee5fe693034b7e876b7e"
+source = "git+https://github.com/boesec/rs-matter?rev=da5f5c22e8e084cc43d87d45e5c250c370e02e3e#da5f5c22e8e084cc43d87d45e5c250c370e02e3e"
 dependencies = [
  "defmt",
  "log",
@@ -3910,7 +3910,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-sc"
 version = "0.5.1"
-source = "git+https://github.com/boesec/rs-matter?rev=f5ab82fcc1e8e581602aee5fe693034b7e876b7e#f5ab82fcc1e8e581602aee5fe693034b7e876b7e"
+source = "git+https://github.com/boesec/rs-matter?rev=da5f5c22e8e084cc43d87d45e5c250c370e02e3e#da5f5c22e8e084cc43d87d45e5c250c370e02e3e"
 dependencies = [
  "defmt",
  "log",
@@ -3930,7 +3930,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-stack"
 version = "0.5.1"
-source = "git+https://github.com/boesec/rs-matter?rev=f5ab82fcc1e8e581602aee5fe693034b7e876b7e#f5ab82fcc1e8e581602aee5fe693034b7e876b7e"
+source = "git+https://github.com/boesec/rs-matter?rev=da5f5c22e8e084cc43d87d45e5c250c370e02e3e#da5f5c22e8e084cc43d87d45e5c250c370e02e3e"
 dependencies = [
  "async-io",
  "cfg-if",
@@ -3954,7 +3954,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-tlv"
 version = "0.5.1"
-source = "git+https://github.com/boesec/rs-matter?rev=f5ab82fcc1e8e581602aee5fe693034b7e876b7e#f5ab82fcc1e8e581602aee5fe693034b7e876b7e"
+source = "git+https://github.com/boesec/rs-matter?rev=da5f5c22e8e084cc43d87d45e5c250c370e02e3e#da5f5c22e8e084cc43d87d45e5c250c370e02e3e"
 dependencies = [
  "defmt",
  "log",
@@ -3969,7 +3969,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-transport"
 version = "0.5.1"
-source = "git+https://github.com/boesec/rs-matter?rev=f5ab82fcc1e8e581602aee5fe693034b7e876b7e#f5ab82fcc1e8e581602aee5fe693034b7e876b7e"
+source = "git+https://github.com/boesec/rs-matter?rev=da5f5c22e8e084cc43d87d45e5c250c370e02e3e#da5f5c22e8e084cc43d87d45e5c250c370e02e3e"
 dependencies = [
  "async-channel",
  "async-io",
@@ -3997,7 +3997,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-utils"
 version = "0.5.1"
-source = "git+https://github.com/boesec/rs-matter?rev=f5ab82fcc1e8e581602aee5fe693034b7e876b7e#f5ab82fcc1e8e581602aee5fe693034b7e876b7e"
+source = "git+https://github.com/boesec/rs-matter?rev=da5f5c22e8e084cc43d87d45e5c250c370e02e3e#da5f5c22e8e084cc43d87d45e5c250c370e02e3e"
 dependencies = [
  "bitflags 2.13.2",
  "critical-section",

@@ -197,9 +197,6 @@ fn first_command_gets_through(world: &World, what: &str) {
 /// session is closed when it stops, so the first command after the restart sets up a new
 /// one at once.
 #[test]
-#[ignore = "the controller of this test is rs-matter, which at the pinned revision drops a \
-            CloseSession that opens an exchange of its own; the node's side is covered with \
-            chip-tool in the interop scenarios"]
 fn a_clean_restart_does_not_cost_a_controller_with_a_session_its_first_command() {
     let _recording = capture().record();
     let world = World::new(NodeId::new(0xB21_0001), memory());
@@ -217,9 +214,6 @@ fn a_clean_restart_does_not_cost_a_controller_with_a_session_its_first_command()
 
 /// The same for a controller that also holds a subscription.
 #[test]
-#[ignore = "the controller of this test is rs-matter, which at the pinned revision drops a \
-            CloseSession that opens an exchange of its own; the node's side is covered with \
-            chip-tool in the interop scenarios"]
 fn a_clean_restart_does_not_cost_a_subscriber_its_first_command() {
     let _recording = capture().record();
     let world = World::new(NodeId::new(0xB21_0002), memory());
