@@ -144,6 +144,9 @@ default of 5 seconds asks three times.
   to it.
 - A device whose attestation is not accepted is not commissioned, and the answer names the
   findings (see [below](#device-attestation)).
+- Two devices may have the same discriminator. When the device that was found refuses the
+  passcode, the controller goes on looking for another one, until 10 seconds after it began
+  to look. A code whose passcode is wrong is therefore reported after these 10 seconds.
 - A commissioning is given up after 180 seconds.
 
 ### Nodes, states and freshness

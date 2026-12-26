@@ -17,6 +17,11 @@
 //! A search asks more than once. A device does not multicast a record again within a second
 //! of the last time (RFC 6762, section 6), so one that has just answered somebody else says
 //! nothing to the first question, and a packet may be lost. See [`Link::ask`].
+//!
+//! A discriminator does not name one device. It has 12 bits, a manual pairing code carries 4
+//! of them, and an administrator that opens a window draws one at random. Which of the
+//! devices that share one a pairing code belongs to shows only when a passcode session is
+//! established, so a commissioning goes through them one after the other. See [`Search`].
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -173,18 +178,19 @@ impl Collector {
         self.found.borrow().values().cloned().collect()
     }
 
-    /// The devices that can be connected to.
-    fn usable(&self) -> Vec<Commissionable> {
+    /// The addresses of the devices seen so far, device by device, without those in `tried`.
+    fn untried(&self, tried: &[SocketAddr]) -> Vec<SocketAddr> {
         self.devices()
             .into_iter()
-            .filter(|device| !device.addresses.is_empty())
+            .flat_map(|device| device.addresses)
+            .filter(|address| !tried.contains(address))
             .collect()
     }
 
-    /// Resolves when a device that can be connected to was seen.
-    fn wait_usable(&self) -> impl Future<Output = ()> + '_ {
+    /// Resolves when a device was seen at an address that is not in `tried`.
+    fn wait_untried(&self, tried: &[SocketAddr]) -> impl Future<Output = ()> {
         poll_fn(move |cx| {
-            if self.usable().is_empty() {
+            if self.untried(tried).is_empty() {
                 *self.waiting.borrow_mut() = Some(cx.waker().clone());
                 Poll::Pending
             } else {
@@ -413,14 +419,13 @@ fn timer_duration(duration: Duration) -> embassy_time::Duration {
     embassy_time::Duration::from_millis(u64::from(millis(duration)))
 }
 
-impl<C: Crypto> Link<'_, C> {
-    /// Asks the network `query` again and again for as long as `window`: at once, after
+impl<'a, C: Crypto> Link<'a, C> {
+    /// Asks the network `query` again and again until `end`: at once, after
     /// [`QUESTION_INTERVAL`], and then at intervals `growth` times as long as the one before.
     /// The answers go to the collectors, which hear every packet whether or not a browse is
     /// in progress. Dropping this asks nothing more; only a question rs-matter's responder
     /// has already taken over, at most [`MAX_SEND_DELAY`] before, still goes out.
-    async fn ask(self, query: &MdnsBrowseQuery, window: Duration, growth: u32) {
-        let end = Instant::now() + timer_duration(window);
+    async fn ask(self, query: &MdnsBrowseQuery, end: Instant, growth: u32) {
         let question_time = timer_duration(QUESTION_TIME);
         let mut interval = timer_duration(QUESTION_INTERVAL);
         loop {
@@ -462,41 +467,69 @@ impl<C: Crypto> Link<'_, C> {
         window: Duration,
     ) -> Vec<Commissionable> {
         let collecting = self.controller.discovery.collect(filter);
-        self.ask(&browse_query(&filter), window, 2).await;
+        let end = Instant::now() + timer_duration(window);
+        self.ask(&browse_query(&filter), end, 2).await;
         collecting.collector.devices()
     }
 
-    /// Looks for the commissionable devices with `discriminator` for up to
-    /// [`DISCOVERY_TIMEOUT`] and returns the addresses to try, device by device. Somebody
-    /// waits for the device, so the questions follow one another at the shortest interval.
-    pub(crate) async fn find_commissionable(self, discriminator: Discriminator) -> Vec<SocketAddr> {
+    /// Begins a search for the devices with `discriminator`. Nothing is asked before the
+    /// first [`Search::next`].
+    pub(crate) fn search(self, discriminator: Discriminator) -> Search<'a, C> {
         let filter = CommissionableFilter {
             discriminator: Some(discriminator),
             ..CommissionableFilter::default()
         };
-        let collecting = self.controller.discovery.collect(filter);
-        let collector = &collecting.collector;
-        let query = browse_query(&filter);
-        let found = async {
-            // A full discriminator names one device, so the first answer ends the search. A
-            // short one may fit several devices: a while is waited out to see them all.
-            if matches!(discriminator, Discriminator::Long(_)) {
-                collector.wait_usable().await;
-                return;
-            }
-            loop {
-                Timer::after(timer_duration(DISCOVERY_LOOK)).await;
-                if !collector.usable().is_empty() {
+        Search {
+            link: self,
+            collecting: self.controller.discovery.collect(filter),
+            filter,
+            end: Instant::now() + timer_duration(DISCOVERY_TIMEOUT),
+            tried: Vec::new(),
+        }
+    }
+}
+
+/// The search of a commissioning for the device its pairing code belongs to, among all that
+/// have the discriminator of the code. It takes [`DISCOVERY_TIMEOUT`] at the most and hears
+/// answers for as long as it exists, also while a device is being tried.
+pub(crate) struct Search<'a, C> {
+    link: Link<'a, C>,
+    collecting: Collecting<'a>,
+    filter: CommissionableFilter,
+    end: Instant,
+    /// The addresses given out so far.
+    tried: Vec<SocketAddr>,
+}
+
+impl<C: Crypto> Search<'_, C> {
+    /// The next addresses to try, device by device: those of the devices that answered since
+    /// the last call, or of the next ones to answer. None when the time is over. Somebody
+    /// waits for the device, so the questions follow one another at the shortest interval.
+    pub(crate) async fn next(&mut self) -> Vec<SocketAddr> {
+        let collector = &self.collecting.collector;
+        let tried = &self.tried;
+        if collector.untried(tried).is_empty() && Instant::now() < self.end {
+            let query = browse_query(&self.filter);
+            let found = async {
+                // A full discriminator nearly always names one device, so the first answer
+                // is tried at once. A short one may well fit several: a while is waited out
+                // to see them all.
+                if matches!(self.filter.discriminator, Some(Discriminator::Long(_))) {
+                    collector.wait_untried(tried).await;
                     return;
                 }
-            }
-        };
-        select(self.ask(&query, DISCOVERY_TIMEOUT, 1), found).await;
-        collector
-            .usable()
-            .into_iter()
-            .flat_map(|device| device.addresses)
-            .collect()
+                loop {
+                    Timer::after(timer_duration(DISCOVERY_LOOK)).await;
+                    if !collector.untried(tried).is_empty() {
+                        return;
+                    }
+                }
+            };
+            select(self.link.ask(&query, self.end, 1), found).await;
+        }
+        let next = collector.untried(tried);
+        self.tried.extend(&next);
+        next
     }
 }
 

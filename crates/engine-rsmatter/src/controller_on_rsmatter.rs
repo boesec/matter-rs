@@ -43,6 +43,9 @@ const TOGGLE: CommandId = CommandId::new(0x02);
 /// The passcode of every test node; the test vector of the Matter specification.
 const PASSCODE: u32 = 20_202_021;
 
+/// A passcode that is not the one of [`identity_with`].
+const WRONG_PASSCODE: u32 = 31_415_926;
+
 /// How long starting or stopping a node may take.
 const NODE_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -851,6 +854,62 @@ fn the_controller_does_not_discover_its_own_node() {
     stop(&*node);
 }
 
+/// Two devices may have the same discriminator: it has 12 bits, and for a commissioning window
+/// it is drawn at random. The one that is found first refuses the passcode of the other one.
+/// The commissioning goes on to the device the pairing code belongs to, also when that one
+/// only appears after the refusal, and leaves the first one as it was.
+#[test]
+fn a_device_is_commissioned_behind_another_one_with_its_discriminator() {
+    const NODE: NodeId = NodeId::new(0x26);
+    let fixture = Fixture::new();
+    let (node, controller) = started(&fixture, Arc::new(MemoryStorage::new()));
+    let namesake = Light::new();
+    let identity = NodeIdentity {
+        unique_id: format!("behind-a-namesake-{}", std::process::id()),
+        passcode: Secret::new(WRONG_PASSCODE),
+        ..identity_with("light", namesake.discriminator())
+    };
+    let target = PairingTarget::Code(
+        pairing_info_for(&identity)
+            .expect("the light has a pairing code")
+            .qr_text,
+    );
+
+    let light = thread::scope(|scope| {
+        let commissioning = scope.spawn(|| {
+            block_on_within(
+                controller.commission(target, NODE, accepting()),
+                COMMISSION_TIMEOUT,
+            )
+        });
+        // The light comes when the controller has found its namesake and turned to it, so
+        // that the namesake is always the first one.
+        loop {
+            let event = block_on_within(controller.next_event(), COMMISSION_TIMEOUT)
+                .expect("the commissioning reports its steps");
+            if matches!(
+                event,
+                ControllerEvent::CommissioningStep {
+                    step: CommissioningStep::EstablishingPase,
+                    ..
+                }
+            ) {
+                break;
+            }
+        }
+        let light = Light::with(identity);
+        commissioning
+            .join()
+            .expect("the commissioning ends")
+            .expect("the light is commissioned");
+        light
+    });
+
+    assert!(light.commissioning_state().commissioned);
+    assert_eq!(namesake.commissioning_state(), UNCOMMISSIONED);
+    stop(&*node);
+}
+
 pub(crate) fn accepting() -> AttestationPolicy {
     AttestationPolicy::accepting([AttestationFindingKind::UnknownRoot])
 }
@@ -976,8 +1035,6 @@ fn renderings(bytes: &[u8]) -> Vec<String> {
 fn controller_logs_contain_no_secret() {
     const NODE: NodeId = NodeId::new(0x23);
     const OTHER: NodeId = NodeId::new(0x24);
-    /// A passcode that is not the lights'.
-    const WRONG_PASSCODE: u32 = 31_415_926;
     let capture = capture();
     let _recording = capture.record();
     let fixture = Fixture::new();

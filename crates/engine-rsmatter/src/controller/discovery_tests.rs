@@ -24,7 +24,7 @@ use rs_matter::utils::futures::{Either, select};
 use super::super::interact::Link;
 use super::super::signal::Notice;
 use super::super::state::Controller;
-use super::{MAX_SEND_DELAY, Tee, timer_duration};
+use super::{DISCOVERY_TIMEOUT, MAX_SEND_DELAY, Tee, timer_duration};
 use crate::matter::new_matter;
 
 /// How long a test waits for something that has to happen; only a defect takes this long.
@@ -172,7 +172,8 @@ impl NetworkReceive for Receiving<'_> {
 trait Search {
     fn discover(&self, filter: CommissionableFilter, window: Duration)
     -> Found<'_, Commissionable>;
-    fn find_commissionable(&self, discriminator: Discriminator) -> Found<'_, SocketAddr>;
+    /// The results of the first `count` steps of a commissioning's search.
+    fn search(&self, discriminator: Discriminator, count: usize) -> Found<'_, Vec<SocketAddr>>;
 }
 
 type Found<'a, T> = Pin<Box<dyn Future<Output = Vec<T>> + 'a>>;
@@ -186,8 +187,15 @@ impl<C: Crypto> Search for Link<'_, C> {
         Box::pin(Link::discover(*self, filter, window))
     }
 
-    fn find_commissionable(&self, discriminator: Discriminator) -> Found<'_, SocketAddr> {
-        Box::pin(Link::find_commissionable(*self, discriminator))
+    fn search(&self, discriminator: Discriminator, count: usize) -> Found<'_, Vec<SocketAddr>> {
+        let mut search = Link::search(*self, discriminator);
+        Box::pin(async move {
+            let mut steps = Vec::new();
+            for _ in 0..count {
+                steps.push(search.next().await);
+            }
+            steps
+        })
     }
 }
 
@@ -248,13 +256,35 @@ fn a_device_that_holds_its_first_answer_back_is_found() {
 fn a_commissioning_finds_a_device_that_holds_its_first_answer_back() {
     for discriminator in [Discriminator::Long(2730), Discriminator::Short(10)] {
         let net = Net::holding_back([2730]);
-        let addresses = net.run(async |link| link.find_commissionable(discriminator).await);
+        let steps = net.run(async |link| link.search(discriminator, 1).await);
         assert_eq!(
-            addresses,
-            [SocketAddr::from((DEVICE_ADDRESS, DEVICE_PORT))],
+            steps,
+            [[SocketAddr::from((DEVICE_ADDRESS, DEVICE_PORT))]],
             "{discriminator:?}"
         );
         assert!(net.questions.get() > net.answers.get());
+    }
+}
+
+/// A search that goes on after a device was tried gives out no address twice, asks further, and
+/// ends with nothing when its time is over.
+#[test]
+fn a_search_that_goes_on_ends_when_nobody_else_answers() {
+    for discriminator in [Discriminator::Long(2730), Discriminator::Short(10)] {
+        let net = Net::new([2730]);
+        let started = Instant::now();
+        let steps = net.run(async |link| link.search(discriminator, 3).await);
+        assert_eq!(
+            steps,
+            [
+                vec![SocketAddr::from((DEVICE_ADDRESS, DEVICE_PORT))],
+                Vec::new(),
+                Vec::new()
+            ],
+            "{discriminator:?}"
+        );
+        assert!(started.elapsed() >= DISCOVERY_TIMEOUT);
+        assert!(net.questions.get() > 2);
     }
 }
 
