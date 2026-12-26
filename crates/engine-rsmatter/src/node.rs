@@ -622,7 +622,7 @@ where
                 *stop_reply = Some(reply);
                 return Ok(());
             }
-            #[cfg(test)]
+            #[cfg(all(test, feature = "controller"))]
             Request::Halt(reply) => {
                 *stop_reply = Some(reply);
                 return Ok(());
@@ -839,7 +839,7 @@ async fn handle_request<C, B, T, K, R, S, const NS: usize, const NE: usize>(
             // Handled by the service loop; a stop that lands here would be a logic error.
             reply.complete(Err(Error::NotRunning));
         }
-        #[cfg(test)]
+        #[cfg(all(test, feature = "controller"))]
         Request::Halt(reply) => reply.complete(Err(Error::NotRunning)),
         #[cfg(feature = "controller")]
         Request::Controller(command) => side.handle(command, kv).await,
@@ -946,6 +946,85 @@ where
     log::info!("fabric {fabric} removed by the product");
     im.notify_fabric_removed(index);
     Ok(())
+}
+
+/// What the fuzz target of the stored subscriptions runs: a node whose state holds the
+/// fuzzer's bytes where rs-matter keeps its records of subscriptions starts its interaction
+/// model, which resumes the subscriptions, and runs it for a few steps. The start must succeed
+/// and nothing may panic, whatever the bytes are: a damaged state must not keep a node down.
+///
+/// `data` is a sequence of records, each a length of two bytes (little endian) and that many
+/// bytes, stored under the keys of the subscriptions in order.
+///
+/// # Panics
+///
+/// When the interaction model does not start.
+#[doc(hidden)]
+pub fn fuzz_stored_subscriptions(data: &[u8]) {
+    use matter_rs_engine::MemoryStorage;
+    use rs_matter::crypto::test_only_crypto;
+    use rs_matter::dm::devices::test::{TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
+    use rs_matter::persist::{KvBlobStore, PERSISTENT_SUBSCRIPTIONS_START};
+
+    let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+    let Ok(index) = KeyIndex::load(Arc::clone(&storage)) else {
+        return;
+    };
+    let index = Arc::new(index);
+    let mut store = FacadeKvStore::new(Arc::clone(&storage), Arc::clone(&index));
+    let mut rest = data;
+    let mut key = PERSISTENT_SUBSCRIPTIONS_START;
+    while let [low, high, tail @ ..] = rest {
+        let length = usize::from(u16::from_le_bytes([*low, *high])).min(tail.len());
+        let (record, tail) = tail.split_at(length);
+        if store.store(key, record, &mut []).is_err() {
+            return;
+        }
+        rest = tail;
+        key += 1;
+        if usize::from(key - PERSISTENT_SUBSCRIPTIONS_START) == DEFAULT_MAX_SUBSCRIPTIONS {
+            break;
+        }
+    }
+
+    let matter = new_matter(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, 5540);
+    let matter: &Matter<'_> = &matter;
+    let kv = matter.kv(store);
+    if matter.startup(&kv).is_err() {
+        return;
+    }
+    let crypto = test_only_crypto();
+    let buffers: MatterBuffers = MatterBuffers::new();
+    let im_state: InteractionModelState<DEFAULT_MAX_SUBSCRIPTIONS, EVENT_BUFFER_SIZE> =
+        InteractionModelState::new();
+    let table = Rc::new(RefCell::new(Table::new(EndpointId::new(1), 4)));
+    let handler = DynamicHandler::new(
+        Rc::clone(&table),
+        Arc::new(Shared::new()),
+        Duration::from_millis(100),
+    );
+    let Ok(rand) = crypto.rand() else {
+        return;
+    };
+    let data_model = (
+        TableMetadata(Rc::clone(&table)),
+        EthSysHandlerBuilder::new()
+            .netif_diag(&SysNetifs)
+            .build(matter, rand)
+            .chain(|endpoint, _| endpoint != ROOT_ENDPOINT_ID, handler),
+    );
+    let im = InteractionModel::new(matter, &crypto, &buffers, data_model, &kv, &im_state);
+    block_on(im.startup()).expect("stored subscriptions never stop the start");
+
+    // The reporter looks at what was resumed: it drops what belongs to no fabric and stores
+    // the rest again.
+    let mut run = pin!(im.run());
+    let mut context = Context::from_waker(Waker::noop());
+    for _ in 0..4 {
+        if run.as_mut().poll(&mut context).is_ready() {
+            break;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1084,6 +1163,21 @@ mod tests {
             n,
             Notified::Endpoint(0) | Notified::Cluster(0, _) | Notified::All
         )));
+    }
+
+    /// The hook of the fuzz target takes records that are none, in every slot, and an empty
+    /// input.
+    #[test]
+    fn stored_subscriptions_of_any_bytes_do_not_stop_the_start() {
+        super::fuzz_stored_subscriptions(&[]);
+        super::fuzz_stored_subscriptions(&[0]);
+        let mut records = Vec::new();
+        for slot in 0_u8..20 {
+            let record = vec![0x15 ^ slot; usize::from(slot) * 7];
+            records.extend_from_slice(&u16::try_from(record.len()).unwrap().to_le_bytes());
+            records.extend_from_slice(&record);
+        }
+        super::fuzz_stored_subscriptions(&records);
     }
 
     /// The `(endpoint, cluster)` contexts of the data version bumps a handler received.

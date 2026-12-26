@@ -740,4 +740,6 @@ pub use controller::attestation::{
 };
 pub use engine::{DEFAULT_ENDPOINT_CAPACITY, DEFAULT_RESPONSE_TIMEOUT, RsMatterEngine};
 pub use error::{Error, RsMatterError};
+#[doc(hidden)]
+pub use node::fuzz_stored_subscriptions;
 pub use pairing::pairing_info_for;

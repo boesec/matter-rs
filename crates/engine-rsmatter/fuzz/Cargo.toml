@@ -1,6 +1,6 @@
 [package]
 name = "matter-rs-engine-rsmatter-fuzz"
-description = "Fuzz targets of what the controller reads from devices, run with cargo-fuzz."
+description = "Fuzz targets of what the engine reads from devices and from its state, run with cargo-fuzz."
 version = "0.0.0"
 edition = "2024"
 license = "Apache-2.0"
@@ -29,6 +29,13 @@ bench = false
 [[bin]]
 name = "fabrics_list"
 path = "fuzz_targets/fabrics_list.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stored_subscriptions"
+path = "fuzz_targets/stored_subscriptions.rs"
 test = false
 doc = false
 bench = false

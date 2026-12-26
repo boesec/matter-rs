@@ -272,6 +272,23 @@ fn a_kill_does_not_cost_a_subscriber_its_first_command() {
     world.end();
 }
 
+/// The record the light keeps of its first subscription. The light stores it once it has
+/// accepted the subscription, which is after the subscriber has its answer, so this waits.
+fn stored_subscription(storage: &dyn Storage) -> Vec<u8> {
+    let key = format!("{KEY_PREFIX}{SUBSCRIPTION_KEYS_START}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(record) = storage.load(&key).unwrap() {
+            return record;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the accepted subscription is not stored"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// What the light keeps of a subscription is gone with the fabric of the subscriber, and
 /// with a factory reset.
 #[test]
@@ -291,6 +308,7 @@ fn a_removed_fabric_leaves_no_stored_subscription() {
     };
     assert_eq!(stored(&storage), Vec::<String>::new());
     world.subscribe();
+    stored_subscription(storage.as_ref());
     assert_eq!(
         stored(&storage),
         vec![format!("{KEY_PREFIX}{SUBSCRIPTION_KEYS_START}")],
@@ -329,8 +347,9 @@ fn stored_subscriptions_are_the_owners_and_no_session_is_stored() {
     ));
     let _ = std::fs::remove_dir_all(&directory);
     let storage: Arc<dyn Storage> = Arc::new(DirectoryStorage::open(&directory).unwrap());
-    let world = World::new(NodeId::new(0xB21_0005), storage);
+    let world = World::new(NodeId::new(0xB21_0005), Arc::clone(&storage));
     world.subscribe();
+    stored_subscription(storage.as_ref());
     world.toggle().0.expect("the light is switched");
     world.light.stop_cleanly();
 
@@ -368,10 +387,7 @@ fn damaged_stored_subscriptions_do_not_stop_the_start() {
     let world = World::new(NodeId::new(0xB21_0006), storage.clone());
     world.subscribe();
     let key = format!("{KEY_PREFIX}{SUBSCRIPTION_KEYS_START}");
-    let record = storage
-        .load(&key)
-        .unwrap()
-        .expect("the subscription is stored");
+    let record = stored_subscription(storage.as_ref());
     world.light.stop_cleanly();
 
     let mut flipped = record.clone();

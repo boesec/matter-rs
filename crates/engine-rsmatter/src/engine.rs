@@ -135,7 +135,7 @@ impl RsMatterEngine {
 
     /// Ends the running node the way a killed process ends: no shut-down event, no word to
     /// any peer. For the in-process tests of a restart after a crash.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "controller"))]
     pub(crate) fn halt(&self) {
         let Some(shared) = self.lock().shared.clone() else {
             return;

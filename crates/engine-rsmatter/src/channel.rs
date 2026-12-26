@@ -156,7 +156,7 @@ pub(crate) enum Request {
     Stop(Reply<Result<(), Error>>),
     /// Ends the node at once and without a word to anybody, as a killed process ends: what a
     /// restart after a crash looks like to the peers, for the in-process tests.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "controller"))]
     Halt(Reply<Result<(), Error>>),
     /// A request to the controller on this node.
     #[cfg(feature = "controller")]
@@ -185,7 +185,7 @@ impl Request {
             | Self::RemoveFabric(_, reply)
             | Self::FactoryReset(reply)
             | Self::Stop(reply) => reply.complete(Err(error)),
-            #[cfg(test)]
+            #[cfg(all(test, feature = "controller"))]
             Self::Halt(reply) => reply.complete(Err(error)),
             Self::CommissioningState(reply) => reply.complete(Err(error)),
             Self::Fabrics(reply) => reply.complete(Err(error)),
