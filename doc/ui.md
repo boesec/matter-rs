@@ -60,7 +60,7 @@ profile `release-small` (stripped):
 
 The feature adds 1,585,024 bytes (about 1.6 MB) to the binary, of which 1,030,912 bytes are the web
 UI and the rest the management API it needs. Most of that UI share is the embedded
-[bundle](#the-bundle), 1,018,985 bytes of files (972,182 of them the WebAssembly module). If the
+[bundle](#the-bundle), 1,019,177 bytes of files (972,374 of them the WebAssembly module). If the
 management API is wanted without the pages, build with `--features mgmt-api`. The figures are
 those of one revision and change with the code.
 
