@@ -51,6 +51,8 @@ struct Inner {
     node: Arc<crate::node::NodeCell>,
     #[cfg(feature = "role-bridge")]
     commissioning: Arc<crate::commissioning::HostCell>,
+    #[cfg(feature = "role-controller")]
+    controlled: Arc<crate::controlled::HubCell>,
 }
 
 impl fmt::Debug for AdapterContext {
@@ -248,6 +250,8 @@ mod bridge {
     pub(crate) struct Placement {
         pub(crate) node: Arc<NodeCell>,
         pub(crate) commissioning: Arc<HostCell>,
+        #[cfg(feature = "role-controller")]
+        pub(crate) controlled: Arc<crate::controlled::HubCell>,
         pub(crate) devices: Devices,
     }
 
@@ -264,6 +268,8 @@ mod bridge {
                     devices: Arc::new(placement.devices),
                     node: placement.node,
                     commissioning: placement.commissioning,
+                    #[cfg(feature = "role-controller")]
+                    controlled: placement.controlled,
                 }),
             }
         }
@@ -280,6 +286,16 @@ mod bridge {
         #[must_use]
         pub fn commissioning(&self) -> CommissioningControl {
             CommissioningControl::new(self.inner.id.clone(), Arc::clone(&self.inner.commissioning))
+        }
+
+        /// The devices the product controls itself, for an adapter that shows them to its
+        /// side: a snapshot, a watch and `set`
+        /// ([`ControlledDevices`](crate::controlled::ControlledDevices)). `None` when the
+        /// product runs no controller; an adapter that never asks is not concerned.
+        #[cfg(feature = "role-controller")]
+        #[must_use]
+        pub fn controlled(&self) -> Option<crate::controlled::ControlledDevices> {
+            self.inner.controlled.get()
         }
 
         /// The registrar through which the adapter adds, removes and forgets its devices.
@@ -816,6 +832,8 @@ mod tests {
                 super::bridge::Placement {
                     node: crate::node::NodeCell::new(),
                     commissioning: crate::commissioning::HostCell::new(),
+                    #[cfg(feature = "role-controller")]
+                    controlled: crate::controlled::HubCell::new(),
                     devices: super::bridge::Devices {
                         bridge: Arc::new(bridge),
                         ownership: super::bridge::Ownership::new(),
@@ -1055,6 +1073,8 @@ mod tests {
                 super::super::bridge::Placement {
                     node: Arc::clone(&ctx.inner.node),
                     commissioning: Arc::clone(&ctx.inner.commissioning),
+                    #[cfg(feature = "role-controller")]
+                    controlled: Arc::clone(&ctx.inner.controlled),
                     devices: super::super::bridge::Devices {
                         bridge: Arc::clone(&ctx.inner.devices.bridge),
                         ownership: Arc::clone(&ctx.inner.devices.ownership),

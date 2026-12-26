@@ -19,6 +19,11 @@
 //!   [`NodeIdentity`] and a [`NodeStateWatch`] on its commissioning state), and the
 //!   [`CommissioningControl`], through which an adapter passes on a request to open or close
 //!   the node's commissioning window to the host ([`CommissioningHost`]).
+//! - With the controller role (`role-controller`) the context also offers the devices the
+//!   product controls itself (`AdapterContext::controlled`): a snapshot, a watch and `set`,
+//!   in the bridge's terms. The module `controlled` holds that half of the contract, the
+//!   reverse mapping it rests on and the hub the host feeds. Without a running controller
+//!   there are none, and an adapter that never asks is not concerned.
 //! - The [`AdapterFactory`] (`std`) builds instances from a configuration section; it is the
 //!   piece the configuration crate composes its adapter kinds from.
 //! - The [`Supervisor`] (`std` and `role-bridge`) runs adapter instances on tokio in isolation:
@@ -295,6 +300,8 @@ mod adapter;
 #[cfg(feature = "role-bridge")]
 mod commissioning;
 mod context;
+#[cfg(feature = "role-controller")]
+pub mod controlled;
 #[cfg(feature = "role-bridge")]
 mod definition;
 mod error;

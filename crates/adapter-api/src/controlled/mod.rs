@@ -1,0 +1,696 @@
+//! The second direction of the contract: the devices the product controls itself.
+//!
+//! In controller mode the product commissions Matter devices into a fabric of its own. An
+//! adapter can show these devices to its side as well (state and `set` topics on a broker,
+//! say), and the product's own node can bridge them on. Both use what is here and nothing
+//! else: [`AdapterContext::controlled`](crate::AdapterContext::controlled) hands an adapter
+//! the [`ControlledDevices`], which offer
+//!
+//! - a **snapshot** of every controlled device ([`ControlledDevices::snapshot`]): its
+//!   [parts](ControlledPart) in the terms of the bridge (device kind, features, typed
+//!   attributes), the endpoints that are no part, the operator's settings for it, whether
+//!   it is reachable, and the last value of every attribute;
+//! - a **watch** on what changes ([`ControlledDevices::watch`]): a device came, changed
+//!   or left, values, events, reachability ([`ControlledChange`]);
+//! - **set** ([`ControlledDevices::set`]) for a value that comes from the adapter's side,
+//!   and **command** ([`ControlledDevices::command`]) for a command of a Matter controller
+//!   to a part that is bridged on.
+//!
+//! Without a controller (bridge mode) the context has no controlled devices and
+//! [`AdapterContext::controlled`](crate::AdapterContext::controlled) is `None`. An adapter
+//! that never asks is not concerned by any of this.
+//!
+//! # Whose terms
+//!
+//! The host keeps the registry of the controller. What it hands out is phrased in the
+//! bridge's terms ([`reverse`]): a consumer never sees a cluster id unless it asks the
+//! part for the requests of a command. Values are in the units of the bridge's attributes.
+//!
+//! # The host side
+//!
+//! The host creates one [`ControlledHub`], gives it to the supervisor
+//! (`Supervisor::set_controlled`) and feeds it: [`ControlledHub::put`] for a device that
+//! came or changed, [`ControlledHub::values`], [`ControlledHub::event`],
+//! [`ControlledHub::reachable`], [`ControlledHub::remove`]. It carries out what consumers
+//! ask for through its [`ControlledHost`]. The hub holds the picture the consumers read,
+//! so a consumer that starts late or is restarted gets everything from the snapshot.
+//!
+//! # Waiting and bounds
+//!
+//! Nothing here waits for a device while it holds a lock. A watcher that does not keep up
+//! loses nothing silently: when its queue of [`WATCH_CAPACITY`] changes is full, the queue
+//! is dropped and the watcher gets [`ControlledChange::Lagged`], after which it takes a new
+//! snapshot.
+
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::string::String;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use core::fmt;
+use core::task::{Poll, Waker};
+
+use matter_rs_bridge::{Attribute, DeviceCommand, DeviceEvent};
+use matter_rs_engine::{AttributeId, BoxFuture, ClusterId, CommandId, EndpointId, NodeId, Value};
+
+use crate::sync::Lock;
+
+pub mod reverse;
+#[cfg(all(test, feature = "std"))]
+mod tests;
+
+pub use reverse::{
+    ControlledPart, NotExposed, NotExposedReason, PartAttribute, Source, SwitchAction,
+};
+
+/// How many changes a watcher may have waiting before it is told that it lagged.
+pub const WATCH_CAPACITY: usize = 4096;
+
+/// A device the product controls, as the adapters see it: what is fixed about it until its
+/// structure or its settings change.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ControlledDevice {
+    /// The node id of the device on the controller's fabric.
+    pub node: NodeId,
+    /// The name of the device: the label the operator gave it, else what the device calls
+    /// its product.
+    pub name: String,
+    /// The name of the device on the adapters: one topic level, unique among the
+    /// controlled devices. It changes only when the operator changes it.
+    pub topic: String,
+    /// Whether the adapters show the device at all.
+    pub mirrored: bool,
+    /// Whether the adapters may control the device ([`ControlledDevices::set`]).
+    pub set_allowed: bool,
+    /// The parts of the device, in ascending order of their endpoints.
+    pub parts: Vec<ControlledPart>,
+    /// The endpoints that are no part.
+    pub not_exposed: Vec<NotExposed>,
+}
+
+impl ControlledDevice {
+    /// The part on `endpoint`.
+    #[must_use]
+    pub fn part(&self, endpoint: EndpointId) -> Option<&ControlledPart> {
+        self.parts.iter().find(|part| part.endpoint == endpoint)
+    }
+}
+
+/// A controlled device with what is known about it right now.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ControlledState {
+    /// The device.
+    pub device: Arc<ControlledDevice>,
+    /// Whether the device answers: from the first time its subscription stood until the
+    /// controller gives it up as unreachable. While it is not, the values are the last
+    /// ones known.
+    pub reachable: bool,
+    /// The value of every attribute of every part that is known, by endpoint and
+    /// attribute. An attribute the device never reported is not in it.
+    pub values: BTreeMap<(EndpointId, Attribute), Value>,
+}
+
+/// One value of a part that changed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValueChange {
+    /// The endpoint of the part.
+    pub endpoint: EndpointId,
+    /// The attribute.
+    pub attribute: Attribute,
+    /// The new value; `None` when the value is not known any more.
+    pub value: Option<Value>,
+}
+
+/// What changed about the controlled devices.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum ControlledChange {
+    /// A device came, or what is fixed about it changed: its parts, its name, the
+    /// operator's settings. The state is complete and replaces what was known.
+    Device(ControlledState),
+    /// A device left: it was removed from the controller.
+    Removed(NodeId),
+    /// Values of a device changed.
+    Values {
+        /// The device.
+        node: NodeId,
+        /// The values, each attribute once.
+        values: Vec<ValueChange>,
+    },
+    /// A part reported an event: a press of a button.
+    Event {
+        /// The device.
+        node: NodeId,
+        /// The endpoint of the part.
+        endpoint: EndpointId,
+        /// The event.
+        event: DeviceEvent,
+    },
+    /// A device became reachable or unreachable.
+    Reachable {
+        /// The device.
+        node: NodeId,
+        /// Whether it is reachable now.
+        reachable: bool,
+    },
+    /// The host has loaded its devices: from now on a snapshot is the whole picture, and a
+    /// device that is not in it does not exist.
+    Ready,
+    /// The watcher did not keep up and changes were dropped. It takes a new snapshot
+    /// ([`ControlledDevices::snapshot`]); the changes that follow are in order again.
+    Lagged,
+}
+
+/// Something to set on a part from an adapter's side.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ControlledSet {
+    /// A value for an attribute of the part, in the unit of the attribute.
+    Value {
+        /// The attribute.
+        attribute: Attribute,
+        /// The value.
+        value: Value,
+    },
+    /// Open a window covering.
+    Open,
+    /// Close a window covering.
+    Close,
+    /// Stop a window covering.
+    Stop,
+}
+
+/// What the host asks a device for, in the terms of the device: a command of a cluster to
+/// invoke or an attribute to write.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ControlRequest {
+    /// Invoke a command.
+    Invoke {
+        /// The endpoint.
+        endpoint: EndpointId,
+        /// The cluster.
+        cluster: ClusterId,
+        /// The command.
+        command: CommandId,
+        /// The command fields; [`Value::Null`] when there are none.
+        fields: Value,
+    },
+    /// Write an attribute.
+    Write {
+        /// The endpoint.
+        endpoint: EndpointId,
+        /// The cluster.
+        cluster: ClusterId,
+        /// The attribute.
+        attribute: AttributeId,
+        /// The value.
+        value: Value,
+    },
+}
+
+/// Why something could not be set on a controlled device. Nothing in it is a value.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SetError {
+    /// No controller runs: it did not start, or it stopped.
+    #[error("the controller is not running")]
+    NotRunning,
+    /// The controller has no such device.
+    #[error("there is no such device")]
+    UnknownDevice,
+    /// The device has no part on that endpoint.
+    #[error("the device has no part on endpoint {0}")]
+    UnknownPart(EndpointId),
+    /// The operator has switched control from the adapters off for this device.
+    #[error("the device is read-only")]
+    ReadOnly,
+    /// A command for a bridged part reached a part that is not bridged on.
+    #[error("the part is not bridged on")]
+    NotBridged,
+    /// The part cannot be told that.
+    #[error("not supported: {0}")]
+    Unsupported(&'static str),
+    /// The value is none the item takes.
+    #[error("invalid value: {0}")]
+    Invalid(String),
+    /// Too many requests for the device are waiting already.
+    #[error("too many requests for the device are waiting")]
+    Busy,
+    /// The device did not answer.
+    #[error("the device cannot be reached")]
+    Unreachable,
+    /// The device answered and refused, with this Interaction Model status code.
+    #[error("the device refused with status 0x{0:02x}")]
+    Refused(u8),
+    /// Anything else that went wrong on the way to the device.
+    #[error("{0}")]
+    Failed(String),
+}
+
+/// The host of the controlled devices: it carries out what the consumers ask for.
+pub trait ControlledHost: Send + Sync {
+    /// Asks the device of `node` for `requests`, in order; the first one that fails ends
+    /// it. The requests of one device are carried out one after the other in the order of
+    /// the calls, so the call itself queues them, before the returned future is polled.
+    /// Devices do not wait for each other.
+    fn request(
+        &self,
+        node: NodeId,
+        requests: Vec<ControlRequest>,
+    ) -> BoxFuture<'static, Result<(), SetError>>;
+}
+
+struct Entry {
+    device: Arc<ControlledDevice>,
+    reachable: bool,
+    values: BTreeMap<(EndpointId, Attribute), Value>,
+}
+
+impl Entry {
+    fn state(&self) -> ControlledState {
+        ControlledState {
+            device: Arc::clone(&self.device),
+            reachable: self.reachable,
+            values: self.values.clone(),
+        }
+    }
+}
+
+struct Queue {
+    changes: VecDeque<ControlledChange>,
+    lagged: bool,
+    closed: bool,
+    waker: Option<Waker>,
+}
+
+struct State {
+    ready: bool,
+    devices: BTreeMap<NodeId, Entry>,
+    watchers: Vec<Weak<Lock<Queue>>>,
+    host: Option<Arc<dyn ControlledHost>>,
+}
+
+/// The picture of the controlled devices that the host keeps for the consumers; see the
+/// [module documentation](self).
+pub struct ControlledHub {
+    state: Lock<State>,
+}
+
+impl fmt::Debug for ControlledHub {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (ready, devices) = self.state.with(|state| (state.ready, state.devices.len()));
+        f.debug_struct("ControlledHub")
+            .field("ready", &ready)
+            .field("devices", &devices)
+            .finish()
+    }
+}
+
+impl ControlledHub {
+    /// An empty hub without a host: it is not ready, and everything set through it fails
+    /// with [`SetError::NotRunning`].
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Lock::new(State {
+                ready: false,
+                devices: BTreeMap::new(),
+                watchers: Vec::new(),
+                host: None,
+            }),
+        })
+    }
+
+    /// What consumers get: the handle on the controlled devices.
+    #[must_use]
+    pub fn devices(self: &Arc<Self>) -> ControlledDevices {
+        ControlledDevices {
+            hub: Arc::clone(self),
+        }
+    }
+
+    /// Sets or clears the host that carries out what consumers ask for.
+    pub fn set_host(&self, host: Option<Arc<dyn ControlledHost>>) {
+        self.state.with(|state| state.host = host);
+    }
+
+    /// Hands `change` to every watcher and wakes them.
+    fn publish(state: &mut State, change: &ControlledChange) -> Vec<Waker> {
+        let mut wakers = Vec::new();
+        state.watchers.retain(|watcher| {
+            let Some(queue) = watcher.upgrade() else {
+                return false;
+            };
+            queue.with(|queue| {
+                if queue.changes.len() >= WATCH_CAPACITY {
+                    queue.changes.clear();
+                    queue.lagged = true;
+                }
+                if !queue.lagged {
+                    queue.changes.push_back(change.clone());
+                }
+                if let Some(waker) = queue.waker.take() {
+                    wakers.push(waker);
+                }
+            });
+            true
+        });
+        wakers
+    }
+
+    fn change(&self, apply: impl FnOnce(&mut State) -> Option<ControlledChange>) {
+        let wakers = self.state.with(|state| match apply(state) {
+            Some(change) => Self::publish(state, &change),
+            None => Vec::new(),
+        });
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
+    /// Says that the host has loaded its devices: every device it has was [`put`](Self::put).
+    pub fn set_ready(&self) {
+        self.change(|state| {
+            if state.ready {
+                return None;
+            }
+            state.ready = true;
+            Some(ControlledChange::Ready)
+        });
+    }
+
+    /// Adds a device or replaces what is fixed about one, with all its values. Nothing is
+    /// reported when nothing differs.
+    pub fn put(
+        &self,
+        device: ControlledDevice,
+        reachable: bool,
+        values: BTreeMap<(EndpointId, Attribute), Value>,
+    ) {
+        self.change(|state| {
+            if let Some(known) = state.devices.get(&device.node)
+                && *known.device == device
+                && known.reachable == reachable
+                && known.values == values
+            {
+                return None;
+            }
+            let entry = Entry {
+                device: Arc::new(device),
+                reachable,
+                values,
+            };
+            let change = ControlledChange::Device(entry.state());
+            state.devices.insert(entry.device.node, entry);
+            Some(change)
+        });
+    }
+
+    /// Removes a device.
+    pub fn remove(&self, node: NodeId) {
+        self.change(|state| {
+            state
+                .devices
+                .remove(&node)
+                .map(|_| ControlledChange::Removed(node))
+        });
+    }
+
+    /// Takes in values of a device. Only what differs from what was known is reported; a
+    /// value of a device or a part the hub does not have is dropped.
+    pub fn values(&self, node: NodeId, values: Vec<ValueChange>) {
+        self.change(|state| {
+            let entry = state.devices.get_mut(&node)?;
+            let mut changed = Vec::new();
+            for change in values {
+                let key = (change.endpoint, change.attribute);
+                let differs = match &change.value {
+                    Some(value) => {
+                        entry.device.part(change.endpoint).is_some()
+                            && entry.values.insert(key, value.clone()).as_ref() != Some(value)
+                    }
+                    None => entry.values.remove(&key).is_some(),
+                };
+                if differs {
+                    changed.retain(|earlier: &ValueChange| {
+                        (earlier.endpoint, earlier.attribute) != key
+                    });
+                    changed.push(change);
+                }
+            }
+            (!changed.is_empty()).then_some(ControlledChange::Values {
+                node,
+                values: changed,
+            })
+        });
+    }
+
+    /// Passes an event of a part on. Events are not kept.
+    pub fn event(&self, node: NodeId, endpoint: EndpointId, event: DeviceEvent) {
+        self.change(|state| {
+            state
+                .devices
+                .get(&node)?
+                .device
+                .part(endpoint)
+                .map(|_| ControlledChange::Event {
+                    node,
+                    endpoint,
+                    event,
+                })
+        });
+    }
+
+    /// Says whether a device is reachable.
+    pub fn reachable(&self, node: NodeId, reachable: bool) {
+        self.change(|state| {
+            let entry = state.devices.get_mut(&node)?;
+            if entry.reachable == reachable {
+                return None;
+            }
+            entry.reachable = reachable;
+            Some(ControlledChange::Reachable { node, reachable })
+        });
+    }
+
+    /// Marks every device as unreachable: the controller stopped.
+    pub fn all_unreachable(&self) {
+        let nodes: Vec<NodeId> = self
+            .state
+            .with(|state| state.devices.keys().copied().collect());
+        for node in nodes {
+            self.reachable(node, false);
+        }
+    }
+
+    /// Ends every watch once it is drained: the host stops.
+    pub fn close(&self) {
+        let wakers: Vec<Waker> = self.state.with(|state| {
+            state
+                .watchers
+                .drain(..)
+                .filter_map(|watcher| watcher.upgrade())
+                .filter_map(|queue| {
+                    queue.with(|queue| {
+                        queue.closed = true;
+                        queue.waker.take()
+                    })
+                })
+                .collect()
+        });
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+}
+
+/// Where the supervisor keeps the hub for the contexts of its adapters: empty until the host
+/// says that it controls devices.
+pub(crate) struct HubCell(Lock<Option<Arc<ControlledHub>>>);
+
+impl HubCell {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self(Lock::new(None)))
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn set(&self, hub: Option<Arc<ControlledHub>>) {
+        self.0.with(|cell| *cell = hub);
+    }
+
+    pub(crate) fn get(&self) -> Option<ControlledDevices> {
+        self.0
+            .with(|cell| cell.as_ref().map(ControlledHub::devices))
+    }
+}
+
+/// The controlled devices as a consumer sees them; see the [module documentation](self).
+/// Cheap to clone.
+#[derive(Clone)]
+pub struct ControlledDevices {
+    hub: Arc<ControlledHub>,
+}
+
+impl fmt::Debug for ControlledDevices {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ControlledDevices")
+            .field("hub", &self.hub)
+            .finish()
+    }
+}
+
+/// What a consumer wants done, checked against the picture: the node's requests.
+type Checked = Result<(Arc<dyn ControlledHost>, Vec<ControlRequest>), SetError>;
+
+impl ControlledDevices {
+    /// Whether the host has loaded its devices. Until then a snapshot may lack devices
+    /// that exist.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.hub.state.with(|state| state.ready)
+    }
+
+    /// Every controlled device with its state, in ascending order of the node ids.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<ControlledState> {
+        self.hub
+            .state
+            .with(|state| state.devices.values().map(Entry::state).collect())
+    }
+
+    /// One controlled device with its state.
+    #[must_use]
+    pub fn device(&self, node: NodeId) -> Option<ControlledState> {
+        self.hub
+            .state
+            .with(|state| state.devices.get(&node).map(Entry::state))
+    }
+
+    /// The snapshot, and from now on every change: taken in one step, so that no change
+    /// is lost between them and none is delivered twice.
+    #[must_use]
+    pub fn watch(&self) -> (Vec<ControlledState>, ControlledChanges) {
+        let queue = Arc::new(Lock::new(Queue {
+            changes: VecDeque::new(),
+            lagged: false,
+            closed: false,
+            waker: None,
+        }));
+        let snapshot = self.hub.state.with(|state| {
+            state.watchers.push(Arc::downgrade(&queue));
+            state.devices.values().map(Entry::state).collect()
+        });
+        (snapshot, ControlledChanges { queue })
+    }
+
+    fn checked(
+        &self,
+        node: NodeId,
+        endpoint: EndpointId,
+        requests: impl FnOnce(&Entry, &ControlledPart) -> Result<Vec<ControlRequest>, SetError>,
+    ) -> Checked {
+        self.hub.state.with(|state| {
+            let host = state.host.clone().ok_or(SetError::NotRunning)?;
+            let entry = state.devices.get(&node).ok_or(SetError::UnknownDevice)?;
+            let part = entry
+                .device
+                .part(endpoint)
+                .ok_or(SetError::UnknownPart(endpoint))?;
+            Ok((host, requests(entry, part)?))
+        })
+    }
+
+    fn send(node: NodeId, checked: Checked) -> BoxFuture<'static, Result<(), SetError>> {
+        match checked {
+            // The host queues the requests in this call, in the order of the calls.
+            Ok((host, requests)) => host.request(node, requests),
+            Err(error) => Box::pin(core::future::ready(Err(error))),
+        }
+    }
+
+    /// Sets something on a part from the adapter's side. The future resolves when the
+    /// device took it, or with why it did not. The new value is not served by anybody
+    /// before the device reports it: it arrives as a [`ControlledChange::Values`].
+    ///
+    /// The requests of one device go out in the order of the calls (the call queues
+    /// them), one at a time; devices do not wait for each other.
+    ///
+    /// The future's errors: [`SetError::ReadOnly`] when the operator does not let the
+    /// adapters control the device, [`SetError::Unsupported`] and [`SetError::Invalid`]
+    /// for what the part cannot be told, [`SetError::Busy`] when too much is waiting for
+    /// the device, [`SetError::Unreachable`] and [`SetError::Refused`] from the device.
+    pub fn set(
+        &self,
+        node: NodeId,
+        endpoint: EndpointId,
+        set: &ControlledSet,
+    ) -> BoxFuture<'static, Result<(), SetError>> {
+        let checked = self.checked(node, endpoint, |entry, part| {
+            if !entry.device.set_allowed {
+                return Err(SetError::ReadOnly);
+            }
+            let command = part.command_for(set, |attribute| {
+                entry.values.get(&(endpoint, attribute)).cloned()
+            })?;
+            part.requests(&command)
+        });
+        Self::send(node, checked)
+    }
+
+    /// Passes a command of a Matter controller on to a part that is bridged on: what the
+    /// bridge hands the owner of the bridged device. It does not depend on whether the
+    /// adapters may control the device.
+    ///
+    /// The future's errors: as [`set`](Self::set) without [`SetError::ReadOnly`], and
+    /// [`SetError::NotBridged`] for a part that is not bridged on.
+    pub fn command(
+        &self,
+        node: NodeId,
+        endpoint: EndpointId,
+        command: &DeviceCommand,
+    ) -> BoxFuture<'static, Result<(), SetError>> {
+        let checked = self.checked(node, endpoint, |_, part| {
+            if !part.bridged {
+                return Err(SetError::NotBridged);
+            }
+            part.requests(command)
+        });
+        Self::send(node, checked)
+    }
+}
+
+/// The changes of the controlled devices; see [`ControlledDevices::watch`].
+pub struct ControlledChanges {
+    queue: Arc<Lock<Queue>>,
+}
+
+impl fmt::Debug for ControlledChanges {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ControlledChanges")
+            .field("queued", &self.queue.with(|queue| queue.changes.len()))
+            .finish()
+    }
+}
+
+impl ControlledChanges {
+    /// Waits for the next change. `None` once the host has stopped and the queue is
+    /// drained; the stream then stays ended.
+    pub async fn next(&mut self) -> Option<ControlledChange> {
+        core::future::poll_fn(|cx| {
+            self.queue.with(|queue| {
+                if queue.lagged {
+                    queue.lagged = false;
+                    return Poll::Ready(Some(ControlledChange::Lagged));
+                }
+                if let Some(change) = queue.changes.pop_front() {
+                    return Poll::Ready(Some(change));
+                }
+                if queue.closed {
+                    return Poll::Ready(None);
+                }
+                queue.waker = Some(cx.waker().clone());
+                Poll::Pending
+            })
+        })
+        .await
+    }
+}

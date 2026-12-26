@@ -142,6 +142,9 @@ struct Inner {
     node: Arc<NodeCell>,
     /// The host's control of the commissioning window, for the adapters.
     commissioning: Arc<HostCell>,
+    /// The devices the product controls itself, for the adapters; empty without a controller.
+    #[cfg(feature = "role-controller")]
+    controlled: Arc<crate::controlled::HubCell>,
     /// Raised by the event pump when the node's commissioning state may have changed.
     node_changed: Notify,
 }
@@ -241,6 +244,8 @@ impl Supervisor {
                 running: AtomicBool::new(false),
                 node: NodeCell::new(),
                 commissioning: HostCell::new(),
+                #[cfg(feature = "role-controller")]
+                controlled: crate::controlled::HubCell::new(),
                 node_changed: Notify::new(),
             }),
         }
@@ -452,6 +457,15 @@ impl Supervisor {
     /// ever; a host passes the requests to whoever owns the supervisor instead (a channel).
     pub fn set_commissioning_host(&self, host: Arc<dyn CommissioningHost>) {
         self.inner.commissioning.set(Some(host));
+    }
+
+    /// Offers the adapters the devices the product controls itself: every adapter context
+    /// then has them as [`AdapterContext::controlled`](crate::AdapterContext::controlled),
+    /// also the contexts of adapters that run already. The host feeds `hub`; without one the
+    /// contexts have no controlled devices.
+    #[cfg(feature = "role-controller")]
+    pub fn set_controlled(&self, hub: Arc<crate::controlled::ControlledHub>) {
+        self.inner.controlled.set(Some(hub));
     }
 
     /// The node as the adapters see it: its identity and its commissioning state.
@@ -939,6 +953,8 @@ async fn supervise(inner: Arc<Inner>, slot: Arc<Slot>) {
             Placement {
                 node: Arc::clone(&inner.node),
                 commissioning: Arc::clone(&inner.commissioning),
+                #[cfg(feature = "role-controller")]
+                controlled: Arc::clone(&inner.controlled),
                 devices: Devices {
                     bridge: Arc::clone(&inner.bridge),
                     ownership: Arc::clone(&inner.ownership),

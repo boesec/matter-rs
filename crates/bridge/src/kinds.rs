@@ -286,6 +286,21 @@ impl DeviceKind {
             .collect()
     }
 
+    /// The typed attributes a part of this kind with these features serves, the ones the
+    /// kind has a default for included: what [`DeviceHandle::set`](crate::DeviceHandle::set)
+    /// takes for such a part. The attributes of the Identify cluster and the untyped ones
+    /// the bridge fills in itself are left out.
+    #[must_use]
+    pub fn attributes_with(self, features: &[PartFeature]) -> Vec<Attribute> {
+        self.clusters_with(Features::of(features))
+            .iter()
+            .skip(1)
+            .flat_map(|cluster| cluster.attributes.iter())
+            .map(|attribute| attribute.attribute)
+            .filter(|attribute| !matches!(attribute, Attribute::Raw(..)))
+            .collect()
+    }
+
     /// The clusters of the kind without any part feature, the Identify cluster first.
     #[cfg(test)]
     pub(crate) fn clusters(self) -> Vec<ClusterSpec> {
@@ -1290,6 +1305,34 @@ mod tests {
         color_control, identify, switch as sw, thermostat as th, window_covering as wc,
     };
     use crate::model::{Attribute, Features, PartFeature};
+
+    #[test]
+    fn the_attributes_of_a_kind_follow_its_features() {
+        // The on/off light: its own cluster, nothing of Identify, nothing untyped.
+        let light = DeviceKind::OnOffLight.attributes_with(&[]);
+        assert!(light.contains(&Attribute::OnOff));
+        for attribute in &light {
+            assert_ne!(attribute.path().0, identify::CLUSTER);
+            assert!(!matches!(attribute, Attribute::Raw(..)));
+        }
+        // A thermostat has the setpoint of what it does.
+        let heating = DeviceKind::Thermostat.attributes_with(&[
+            PartFeature::Heating,
+            PartFeature::SystemModeOff,
+            PartFeature::SystemModeHeat,
+        ]);
+        assert!(heating.contains(&Attribute::OccupiedHeatingSetpoint));
+        assert!(!heating.contains(&Attribute::OccupiedCoolingSetpoint));
+        // Every typed attribute a kind can have is one of its clusters'.
+        for kind in DeviceKind::ALL {
+            for attribute in kind.attributes_with(&[]) {
+                assert!(
+                    kind.clusters().iter().any(|c| c.id == attribute.path().0),
+                    "{kind:?} {attribute:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn names_round_trip() {

@@ -2363,6 +2363,7 @@ dependencies = [
  "critical-section",
  "log",
  "matter-rs-bridge",
+ "matter-rs-controller",
  "matter-rs-engine",
  "schemars",
  "serde",
