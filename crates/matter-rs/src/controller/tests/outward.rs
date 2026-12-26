@@ -2,14 +2,16 @@
 //! on the fake controller engine, the bridge on the fake engine, the built-in adapter under
 //! a supervisor between them.
 
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use matter_rs_adapter_api::controlled::{
     ControlledDevices, ControlledHub, ControlledSet, ControlledState, SetError,
 };
 use matter_rs_adapter_api::{Supervisor, SupervisorOptions, TokioTimer};
-use matter_rs_bridge::{Attribute, Bridge, DeviceKey, DeviceKind, Options};
+use matter_rs_bridge::{
+    Attribute, Bridge, DeviceKey, DeviceKind, DeviceSpec, InitialValues, Options,
+};
 use matter_rs_engine::testing::{
     FakeAttribute, FakeCluster, FakeCommand, FakeControllerEngine, FakeDevice, FakeDeviceConfig,
     FakeEndpoint, FakeEngine, light,
@@ -23,10 +25,10 @@ use matter_rs_engine::{
 };
 use serde_json::json;
 
-use super::{ended, settings};
+use super::{Lines, ended, settings};
 use crate::control::protocol::{BridgedArg, ErrorCode, ExposureArgs, Request};
 use crate::controller::bridged::{BridgedNodes, adapter_id};
-use crate::controller::outcome::Outcomes;
+use crate::controller::outcome::{Outcome, Outcomes};
 use crate::controller::{ControllerService, Host, OWN_NODE, Outward};
 
 const DESCRIPTOR: ClusterId = ClusterId::new(0x001D);
@@ -1280,4 +1282,222 @@ async fn a_change_made_for_settings_that_are_gone_is_refused_and_loses_nothing()
     let answer = expose(1, None).await.expect("changed");
     assert_eq!(answer["bridged"], json!([1]));
     host.stop().await;
+}
+
+/// Room for `devices` bridged devices on this node, and the bridge that bridges parts on.
+async fn bridge_with_room(world: &World, devices: u16) -> BridgeSide {
+    let engine = FakeEngine::with_capabilities(Capabilities {
+        max_endpoints: Some(devices.into()),
+        ..Capabilities::unbounded()
+    });
+    BridgeSide::start_telling(
+        engine,
+        Arc::new(MemoryStorage::new()),
+        &world.hub,
+        &world.outcomes,
+    )
+    .await
+}
+
+/// A light of the node's own, as the configuration would add it: it takes one endpoint.
+async fn add_configured(bridge: &BridgeSide, id: &str) -> DeviceKey {
+    let key = DeviceKey::new(id).expect("a key");
+    let spec = DeviceSpec::single(key.clone(), id, DeviceKind::OnOffLight);
+    bridge
+        .supervisor
+        .bridge()
+        .add_device(
+            spec,
+            InitialValues::new().with(0, Attribute::OnOff, Value::Bool(false)),
+        )
+        .await
+        .expect("added");
+    key
+}
+
+/// Commissions a lamp and waits until both its parts are known.
+async fn known_lamp(world: &World, service: &ControllerService, discriminator: u16) -> u64 {
+    let device = world.fake.add_device(lamp(discriminator, false));
+    let node = commission_with(service, &device, None, ExposureArgs::default()).await;
+    shown(&world.devices(), node, |state| {
+        state.reachable && on(state).is_some() && state.device.parts.len() == 2
+    })
+    .await;
+    node
+}
+
+async fn switch(service: &ControllerService, node: u64, endpoints: &[u16]) {
+    let change = ExposureArgs {
+        bridged: Some(BridgedArg::Endpoints(endpoints.to_vec())),
+        ..ExposureArgs::default()
+    };
+    service
+        .call(Request::Expose {
+            node,
+            change,
+            expected: None,
+        })
+        .await
+        .expect("changed");
+}
+
+fn is_bridged(bridge: &BridgeSide, node: u64, endpoint: u16) -> bool {
+    let key = DeviceKey::new(format!("node:{node}:{endpoint}")).expect("a key");
+    bridge.supervisor.bridge().device(&key).is_some()
+}
+
+/// Waits until the part is bridged on, and says how long that took.
+async fn bridged_after(bridge: &BridgeSide, node: u64, endpoint: u16) -> Duration {
+    let start = tokio::time::Instant::now();
+    bridge.bridged(node, endpoint).await;
+    start.elapsed()
+}
+
+const AT_ONCE: Duration = Duration::from_secs(1);
+const NEXT_MINUTE: Duration = Duration::from_secs(61);
+
+/// The devices here report nothing after their commissioning.
+#[tokio::test(start_paused = true)]
+async fn a_silent_device_gets_the_endpoint_another_part_freed_at_once() {
+    let mut world = World::new();
+    let host = world.start().await;
+    let service = host.service();
+    let bridge = bridge_with_room(&world, 1).await;
+    let first = known_lamp(&world, &service, 1).await;
+    let second = known_lamp(&world, &service, 2).await;
+    let third = known_lamp(&world, &service, 3).await;
+    switch(&service, first, &[1]).await;
+    bridge.bridged(first, 1).await;
+    switch(&service, third, &[1]).await;
+    switch(&service, second, &[1]).await;
+    outcomes_are(&service, second, [json!("no-room"), json!(null)]).await;
+    outcomes_are(&service, third, [json!("no-room"), json!(null)]).await;
+
+    // Switched off: the room goes to the lowest node that waits.
+    switch(&service, first, &[]).await;
+    assert!(bridged_after(&bridge, second, 1).await < AT_ONCE);
+    outcomes_are(&service, second, [json!("bridged"), json!(null)]).await;
+    outcomes_are(&service, third, [json!("no-room"), json!(null)]).await;
+
+    // Removed altogether.
+    service
+        .call(Request::Remove {
+            node: second,
+            wait: Duration::from_secs(30),
+        })
+        .await
+        .expect("removed");
+    assert!(bridged_after(&bridge, third, 1).await < AT_ONCE);
+    outcomes_are(&service, third, [json!("bridged"), json!(null)]).await;
+
+    // What waited comes before what is switched on only now.
+    switch(&service, first, &[1]).await;
+    outcomes_are(&service, first, [json!("no-room"), json!(null)]).await;
+    switch(&service, third, &[2]).await;
+    assert!(bridged_after(&bridge, first, 1).await < AT_ONCE);
+    outcomes_are(&service, third, [json!(null), json!("no-room")]).await;
+    host.stop().await;
+    bridge.stop().await;
+}
+
+/// The adapter is not told that a configured device is gone: it looks once a minute.
+#[tokio::test(start_paused = true)]
+async fn parts_get_the_endpoints_of_removed_configured_devices_in_order() {
+    let mut world = World::new();
+    let host = world.start().await;
+    let service = host.service();
+    let bridge = bridge_with_room(&world, 4).await;
+    let mut configured = Vec::new();
+    for id in ["a", "b", "c", "d"] {
+        configured.push(add_configured(&bridge, id).await);
+    }
+    let first = known_lamp(&world, &service, 1).await;
+    let second = known_lamp(&world, &service, 2).await;
+    // Not in the order in which they are tried.
+    switch(&service, second, &[1, 2]).await;
+    switch(&service, first, &[1, 2]).await;
+    outcomes_are(&service, first, [json!("no-room"), json!("no-room")]).await;
+    outcomes_are(&service, second, [json!("no-room"), json!("no-room")]).await;
+
+    let order = [(first, 1), (first, 2), (second, 1), (second, 2)];
+    for (taken, key) in configured.iter().enumerate() {
+        bridge
+            .supervisor
+            .bridge()
+            .remove_device(key)
+            .await
+            .expect("removed");
+        let (node, endpoint) = order[taken];
+        assert!(bridged_after(&bridge, node, endpoint).await < NEXT_MINUTE);
+        for (node, endpoint) in &order[taken + 1..] {
+            assert!(!is_bridged(&bridge, *node, *endpoint), "{node}:{endpoint}");
+        }
+    }
+    outcomes_are(&service, second, [json!("bridged"), json!("bridged")]).await;
+    host.stop().await;
+    bridge.stop().await;
+}
+
+/// Minutes of attempts that find no room: the log has said so once, and the answers never
+/// say anything else in between. A part that is switched off meanwhile, or whose node is
+/// removed, is not tried.
+#[tokio::test(start_paused = true)]
+async fn a_part_that_still_finds_no_room_is_logged_once_and_dropped_when_not_wanted() {
+    let lines = Lines::default();
+    let subscriber = {
+        let lines = lines.clone();
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || lines.clone())
+            .finish()
+    };
+    // While there is only one dispatcher, a log line that another test's thread passes first
+    // is switched off for all threads: tracing asks that thread's default. With a second one
+    // it asks every dispatcher there is.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    // The test's runtime has one thread, so the default of this thread sees every task.
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let said = |what: &str| {
+        let bytes = lines.0.lock().unwrap_or_else(PoisonError::into_inner);
+        String::from_utf8_lossy(&bytes).matches(what).count()
+    };
+
+    let mut world = World::new();
+    let host = world.start().await;
+    let service = host.service();
+    let bridge = bridge_with_room(&world, 1).await;
+    let configured = add_configured(&bridge, "a").await;
+    let first = known_lamp(&world, &service, 1).await;
+    let second = known_lamp(&world, &service, 2).await;
+    let third = known_lamp(&world, &service, 3).await;
+    for node in [first, second, third] {
+        switch(&service, node, &[1]).await;
+        outcomes_are(&service, node, [json!("no-room"), json!(null)]).await;
+    }
+    for _ in 0..300 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(world.outcomes.get(NodeId::new(first), EP1), Outcome::NoRoom);
+    }
+    assert_eq!(said("a part cannot be bridged on"), 3);
+
+    switch(&service, first, &[]).await;
+    service
+        .call(Request::Remove {
+            node: second,
+            wait: Duration::from_secs(30),
+        })
+        .await
+        .expect("removed");
+    bridge
+        .supervisor
+        .bridge()
+        .remove_device(&configured)
+        .await
+        .expect("removed");
+    assert!(bridged_after(&bridge, third, 1).await < NEXT_MINUTE);
+    assert_eq!(bridge.supervisor.bridge().devices().len(), 1);
+    assert_eq!(said("a part cannot be bridged on"), 3);
+    host.stop().await;
+    bridge.stop().await;
 }
