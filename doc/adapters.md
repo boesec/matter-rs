@@ -60,6 +60,7 @@ impl Adapter for Nothing {
 | `devices()` | The `DeviceRegistrar`: `add`, `remove`, `forget`, `get`, `keys`, and `definitions()`, the devices the configuration defines for this instance (section 4) |
 | `node()` | The node: `identity()` (vendor and product id, when the host gives them) and `state()`, a `NodeStateWatch` on its commissioning state (section 4) |
 | `commissioning()` | The `CommissioningControl`: `open(duration)` and `close()` pass a request for the node's commissioning window on to the host (section 4) |
+| `controlled()` | With the feature `role-controller`: the devices a controller in the same service commissioned, `None` in a bridge (section 8) |
 | `commands()` | The `CommandStream`: `next().await` yields the next `CommandEvent` for one of your devices, `None` after shutdown |
 | `set_health(Health)` | Report `Starting`, `Healthy`, `Degraded(reason)` or `Failed(reason)` |
 | `shutdown()` | A future that resolves when the host asks you to stop; `is_shutting_down()` is the same as a flag |
@@ -730,3 +731,49 @@ To ship it: add the crate under `crates/adapter-clock`, the feature `adapter-clo
 service binary, the config enum variant and the kind entry in the configuration crate, and a test
 along the lines of section 6. The architecture document in the repository root lists the layering
 rules the dependency test enforces.
+
+## 8. The devices of a controller
+
+Everything above is one direction: an adapter brings devices in. In a service that runs a
+controller there is a second one: the Matter devices the controller commissioned are offered
+to every adapter, so that an adapter can show them on its side (the MQTT adapter publishes
+them as topics). This part of the contract is the module `controlled`, compiled with the
+feature `role-controller` of `matter-rs-adapter-api`; an adapter that has no use for it ignores
+it and is not concerned.
+
+`ctx.controlled()` is `None` when the host controls no devices, else a `ControlledDevices`
+handle, cheap to clone:
+
+| Call | What it gives |
+|---|---|
+| `is_ready()` | Whether the host has loaded its devices; before that a snapshot may lack devices that exist |
+| `snapshot()`, `device(node)` | Every device, or one, as a `ControlledState`: the device, whether it is reachable, and its values by endpoint and attribute |
+| `watch()` | The snapshot and a `ControlledChanges` stream, taken in one step: `next().await` yields `Device` (new, or what is fixed about it changed), `Removed`, `Values`, `Event` (a press of a button), `Reachable`, `Ready`, and `Lagged` when the watcher did not keep up and has to take a new snapshot |
+| `set(node, endpoint, &ControlledSet)` | Asks a part for a value (`Value { attribute, value }`) or a window covering to `Open`, `Close` or `Stop`. The call queues the request; the future resolves when the device took it, or with a `SetError` that says why not |
+
+A `ControlledDevice` has the node id, a `name` for people, a `topic` (one stable name without
+`/`, unique among the devices, chosen by the operator or made from the label), the operator's
+switches `mirrored` and `set_allowed`, and its `parts`. A part is an endpoint of the device
+that maps to one of the bridge's device kinds: `endpoint`, `kind`, `features`, a `label`, and
+the attributes of the kind the device serves there. The values are in the bridge's terms
+(`Attribute`, `Value`), the same as for the devices an adapter adds, so one table of items
+serves both directions. Endpoints that are no part are listed in `not_exposed` with the reason.
+
+Rules for a consumer:
+
+1. **Honour the switches.** Show a device only when it is `mirrored`. `set` refuses with
+   `SetError::ReadOnly` when `set_allowed` is off; do not work around it.
+2. **Never echo a `set`.** The new value arrives as a `Values` change when the device reports
+   it. What the device refuses never becomes a value.
+3. **A value that is absent was never reported; `Value::Null` was reported as null.** Do not
+   fill in defaults.
+4. **Requests of one device keep their order** when you call `set` in that order; await the
+   futures wherever you like. A device that does not answer does not hold up another; when too
+   many requests wait for one device, `set` fails with `SetError::Busy`.
+5. **Do not log values above `debug`.**
+
+For tests, a `ControlledHub` is the host's side: `ControlledHub::new()`, `put`, `values`,
+`event`, `reachable`, `remove`, `set_ready`, and `set_host` with a `ControlledHost` that takes
+the requests; `Supervisor::set_controlled(hub)` hands it to the adapters. The reverse mapping
+is `controlled::reverse::describe(structure, lookup)`, which turns the structure of a node into
+parts.
