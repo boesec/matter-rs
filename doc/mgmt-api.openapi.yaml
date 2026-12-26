@@ -1536,6 +1536,8 @@ components:
                 type: string
             replaced:
               type: array
+              description: |
+                Devices whose definition changed, also one the adapter only had to rename.
               items:
                 type: string
         failed:

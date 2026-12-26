@@ -1307,6 +1307,7 @@ fn a_name_a_controller_wrote_goes_before_the_adapters() {
     assert_eq!(name_on(&second, endpoint), Some(Value::from("Window")));
     // So is every device after a reset of the node.
     second.write(endpoint, bdbi::CLUSTER, bdbi::NODE_LABEL, written);
+    second.next_command();
     block_on(second.bridge.factory_reset()).unwrap();
     block_on(lamp.set_name("Window")).unwrap();
     assert_eq!(name_on(&second, endpoint), Some(Value::from("Window")));
@@ -1322,6 +1323,8 @@ fn another_name_of_a_split_device_renames_the_parts_called_after_it() {
     spec.parts.push(PartSpec::new(DeviceKind::OnOffPlugInUnit));
     let strip = harness.add(spec, initial.with(3, Attribute::OnOff, false));
     harness.write(3, bdbi::CLUSTER, bdbi::NODE_LABEL, Value::from("Desk"));
+    // The write is answered before the bridge is done with it; the command comes after.
+    harness.next_command();
     let mark = harness.fake.attribute_log().len();
     block_on(strip.set_name("Hall")).unwrap();
     let label = |endpoint, name| (ep(endpoint), bdbi::CLUSTER, bdbi::NODE_LABEL, name);

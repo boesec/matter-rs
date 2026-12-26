@@ -300,7 +300,8 @@ do the same, one reload at a time:
 When only the devices of an adapter differ, an adapter kind that takes such a change while it
 runs keeps its other devices untouched and is not listed under `adapters.restarted`. The MQTT
 adapter does that: it adds, removes and replaces the named devices and keeps its broker
-connection (see the [MQTT contract](mqtt.md#26-devices-that-change-while-the-instance-runs)). An
+connection, and renames a device of which only the name changed without taking it off the node
+(see the [MQTT contract](mqtt.md#26-devices-that-change-while-the-instance-runs)). An
 adapter kind that does not is restarted with its new device list, is listed under
 `adapters.restarted`, and all devices of that instance are unreachable until it has added them
 again. The devices of other adapter instances are not touched either way.
@@ -324,7 +325,7 @@ The report, which is also the answer to a successful `POST /config/reload`:
 | `result` | `applied`, `partial` (see `failed`), or one of the results that changed nothing: `invalid`, `refused`, `failed` |
 | `message` | The outcome in one sentence |
 | `restart_required` | The keys that differ from the running configuration and wait for a restart |
-| `adapters`, `devices` | The ids that were `added`, `removed` and `restarted` or `replaced` |
+| `adapters`, `devices` | The ids that were `added`, `removed` and `restarted` or `replaced`. `devices.replaced` names every device whose definition changed, also one the adapter only had to rename |
 | `failed` | What could not be applied, each with `subject` and `message` |
 | `diagnostics` | The loader's errors for an invalid file, its warnings for a valid one |
 

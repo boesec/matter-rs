@@ -11,7 +11,8 @@
 //! configuration added, changed and removed, and the adapter task applies it between two
 //! messages. Only the named devices are touched: their routes, their availability watches and
 //! the subscriptions nobody else needs. Everything a route points to keeps its index for as
-//! long as it lives ([`Slots`]), so a change never moves an unchanged device.
+//! long as it lives ([`Slots`]), so a change never moves an unchanged device. A device of which
+//! only the name differs is renamed on the node and keeps all of this.
 //!
 //! A device in confirm mode (`confirm_commands`, of the adapter or the device's mapping) gets
 //! its typed commands with a confirmation: the adapter publishes the `set` and confirms the
@@ -987,11 +988,12 @@ impl Runner {
     }
 
     /// Applies a change of the instance's device definitions. Removed devices go first, so
-    /// that what they free is there for the others; a changed device is replaced: what the
-    /// adapter keeps for it is dropped and the device is added again with its new definition
-    /// (the bridge gives it its endpoint numbers back). A device that cannot be added is
-    /// reported like one the engine refused at the start, and does not stop the others.
-    /// Devices the change does not name are not touched.
+    /// that what they free is there for the others. A changed device of which only the name
+    /// differs is [renamed](Self::rename_device) where it is. Any other changed device is
+    /// replaced: what the adapter keeps for it is dropped and the device is added again with
+    /// its new definition (the bridge gives it its endpoint numbers back). A device that cannot
+    /// be added is reported like one the engine refused at the start, and does not stop the
+    /// others. Devices the change does not name are not touched.
     async fn on_change(&mut self, change: DeviceChange) {
         let DeviceChange {
             added,
@@ -1018,8 +1020,14 @@ impl Runner {
         }
         for definition in changed.iter().chain(&added) {
             let key = &definition.key;
+            let resolved = resolve_device(&self.config, definition);
+            if let Ok(resolved) = &resolved
+                && self.rename_device(resolved).await
+            {
+                continue;
+            }
             self.forget_device(key);
-            let slot = match resolve_device(&self.config, definition) {
+            let slot = match resolved {
                 Ok(resolved) => self.add_device(resolved).await,
                 Err(error) => {
                     log::warn!(
@@ -1054,6 +1062,46 @@ impl Runner {
         self.flush_subscriptions();
         if self.connected {
             self.report_health();
+        }
+    }
+
+    /// Gives a served device the name of `new` while it stays on the node, when the name is
+    /// all in which `new` differs from what the adapter serves: its topics, subscriptions,
+    /// values and reachability stay as they are. Returns whether that was done; `false` leaves
+    /// the device to be replaced, also when the bridge refuses the name.
+    async fn rename_device(&mut self, new: &ResolvedDevice) -> bool {
+        let Some(slot) = self.slot_of(new.key()) else {
+            return false;
+        };
+        let state = &self.devices[slot];
+        if !only_renamed(&state.resolved, new) {
+            return false;
+        }
+        let handle = state.handle.clone();
+        let renamed = match handle.set_name(new.spec.name.clone()).await {
+            // The bridge's specification carries the new name: share that one again.
+            Ok(()) => handle.spec(),
+            Err(error) => Err(error),
+        };
+        match renamed {
+            Ok(spec) => {
+                self.devices[slot].resolved.spec = spec;
+                log::info!(
+                    "{}: device {} renamed to {}",
+                    self.ctx.instance(),
+                    new.key(),
+                    new.spec.name
+                );
+                true
+            }
+            Err(error) => {
+                log::warn!(
+                    "{}: device {} not renamed in place: {error}; it is replaced",
+                    self.ctx.instance(),
+                    new.key()
+                );
+                false
+            }
         }
     }
 
@@ -2109,6 +2157,18 @@ impl Runner {
         }
         self.connected = false;
     }
+}
+
+/// Whether `new` is the device `old` under another name, and nothing else differs.
+fn only_renamed(old: &ResolvedDevice, new: &ResolvedDevice) -> bool {
+    if old.spec.name == new.spec.name {
+        return false;
+    }
+    let mut under_the_old_name = new.clone();
+    Arc::make_mut(&mut under_the_old_name.spec)
+        .name
+        .clone_from(&old.spec.name);
+    under_the_old_name == *old
 }
 
 /// The routes a message on `topic` goes to; `None` when the topic has none.
