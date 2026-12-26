@@ -1466,12 +1466,18 @@ impl Inner {
             let Some(device) = state.devices.get_mut(key) else {
                 return Ok(());
             };
-            device
-                .persisted
-                .insert((slot_part, cluster, attribute), value.clone());
+            let path = (slot_part, cluster, attribute);
+            let before = device.persisted.insert(path, value.clone());
             let encoded = encode_persisted(&device.persisted);
-            self.storage.store(&attributes_key(key), &encoded)?;
-            Ok(())
+            let stored = self.storage.store(&attributes_key(key), &encoded);
+            if stored.is_err() {
+                // The write is refused: what was written before still holds.
+                match before {
+                    Some(before) => device.persisted.insert(path, before),
+                    None => device.persisted.remove(&path),
+                };
+            }
+            Ok(stored?)
         })
     }
 }

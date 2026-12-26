@@ -26,7 +26,7 @@ use matter_rs_engine::testing::{EmittedEvent, FakeEngine, block_on};
 use matter_rs_engine::{
     Attestation, AttributeId, BoxFuture, ClusterDescription, ClusterId, CommandId,
     EndpointDescription, EndpointId, MemoryStorage, NetworkConfig, NodeIdentity, ProductId,
-    Response, Secret, Status, Storage, Value, VendorId, bridged_device,
+    Response, Secret, Status, Storage, StorageError, Value, VendorId, bridged_device,
 };
 
 fn identity() -> NodeIdentity {
@@ -106,13 +106,23 @@ impl Harness {
     }
 
     fn start_on(storage: Arc<MemoryStorage>, options: Options) -> Self {
+        let used = Arc::clone(&storage) as Arc<dyn Storage>;
+        Self::start_through(used, storage, options)
+    }
+
+    /// Starts the bridge on `used`, which keeps what it is given in `storage`.
+    fn start_through(
+        used: Arc<dyn Storage>,
+        storage: Arc<MemoryStorage>,
+        options: Options,
+    ) -> Self {
         let fake = FakeEngine::new();
         let bridge = block_on(Bridge::start_with(
             Box::new(fake.clone()),
             identity(),
             NetworkConfig::default(),
             Attestation::Test,
-            Arc::clone(&storage) as Arc<dyn Storage>,
+            used,
             options,
         ))
         .expect("the bridge starts");
@@ -1324,6 +1334,59 @@ fn another_name_of_a_split_device_renames_the_parts_called_after_it() {
     );
     assert_eq!(name_on(&harness, 3), Some(Value::from("Desk")));
     assert_eq!(name_on(&harness, 4), Some(Value::from("Strip temperature")));
+    harness.stop();
+}
+
+/// A storage that can refuse to write.
+#[derive(Default)]
+struct RefusingStorage {
+    inner: Arc<MemoryStorage>,
+    refuse: std::sync::atomic::AtomicBool,
+}
+
+impl Storage for RefusingStorage {
+    fn load(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        self.inner.load(key)
+    }
+
+    fn store(&self, key: &str, value: &[u8]) -> Result<(), StorageError> {
+        if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(StorageError::Backend {
+                message: "refused by the test".into(),
+            });
+        }
+        self.inner.store(key, value)
+    }
+
+    fn remove(&self, key: &str) -> Result<(), StorageError> {
+        self.inner.remove(key)
+    }
+}
+
+/// A name that could not be stored was refused to the controller, so it is no name of the
+/// device: the one written before holds, or else the adapter's.
+#[test]
+fn a_refused_name_does_not_go_before_the_adapters() {
+    let storage = Arc::new(RefusingStorage::default());
+    let used = Arc::clone(&storage) as Arc<dyn Storage>;
+    let kept = Arc::clone(&storage.inner);
+    let harness = Harness::start_through(used, kept, Options::default());
+    let first = harness.on_off_light("first", false);
+    let second = harness.on_off_light("second", false);
+    let write = |endpoint, name| {
+        harness.write(endpoint, bdbi::CLUSTER, bdbi::NODE_LABEL, Value::from(name))
+    };
+    assert_eq!(write(3, "Kept"), Status::Success);
+    storage
+        .refuse
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    for endpoint in [2, 3] {
+        assert_eq!(write(endpoint, "Refused"), Status::Failure);
+    }
+    block_on(first.set_name("Hall")).unwrap();
+    block_on(second.set_name("Hall")).unwrap();
+    assert_eq!(name_on(&harness, 2), Some(Value::from("Hall")));
+    assert_eq!(name_on(&harness, 3), Some(Value::from("Kept")));
     harness.stop();
 }
 
