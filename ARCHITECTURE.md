@@ -238,9 +238,10 @@ Library crates carry only the features that the binary forwards to them, plus `s
 `no_std` tier. The engine facade and the rs-matter engine have one more each, `controller`: the controller
 contract, which the controller role crate turns on, and its implementation on the node, which
 `role-controller` turns on, so that a build without `role-controller` contains nothing of
-either. The binary builds with its defaults and with
-`--no-default-features --features role-bridge`; CI checks both, so that a minimal build selects
-only its own features.
+either. The binary builds with its defaults, with
+`--no-default-features --features role-bridge` and with
+`--no-default-features --features role-controller`; CI tests all three, so that a minimal build
+selects only its own features.
 
 **Build profiles.** Named feature sets of the binary, listed with their budgets in
 `footprint.toml` and measured by `cargo xtask footprint` with the Cargo profile `release-small`
@@ -251,7 +252,10 @@ stays `unwind`, because the adapter supervisor catches the panics of an adapter 
 |---|---|---|
 | `minimal-bridge` | `--no-default-features --features role-bridge` (no MQTT adapter, journald, JSON logging or schema export) | measured; budget under 4 000 000 bytes on armv7 and aarch64 |
 | `full-bridge` | the defaults | measured |
-| `controller` | the defaults and `role-controller`, run with `mode = "controller"` and the ledger off | measured, no budget yet |
+| `controller` | the defaults and `role-controller`, run with `mode = "controller"` and the ledger off | measured |
+| `minimal-controller` | `--no-default-features --features role-controller` (no adapter, journald, JSON logging or schema export), run with `mode = "controller"` and the ledger off | measured; no MQTT and no D-Bus crate |
+
+What each build is for is described in [`doc/builds.md`](doc/builds.md).
 
 ## 10. Adding a crate or an adapter
 

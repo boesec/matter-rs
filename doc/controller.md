@@ -7,8 +7,8 @@ It is operated with `matter-rs nodes` on the machine of the service, with the
 [management API](mgmt-api.md#the-controller) and, in a build with the web UI, on its
 [controller page](ui.md#the-controller-page).
 
-Its devices are not kept to itself: every one of them is shown on MQTT, with its values and
-with `set` topics, and the parts that are switched on are bridged on to the ecosystems the
+Its devices are not kept to itself: in a build with the MQTT adapter every one of them is shown
+on MQTT, with its values and with `set` topics, and the parts that are switched on are bridged on to the ecosystems the
 node is paired with, beside the devices of the adapters: see
 [Showing nodes to the outside](#showing-nodes-to-the-outside).
 
@@ -32,6 +32,9 @@ Build with the Cargo feature `role-controller`, and with `mgmt-api` when the HTT
 ```sh
 cargo build --release --features role-controller
 ```
+
+A controller without MQTT is a build of its own, described under
+[Builds](builds.md#the-minimal-controller).
 
 Then set the mode in the configuration file. `mode` is a top-level key, so it stands before the
 first table header:

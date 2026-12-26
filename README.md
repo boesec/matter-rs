@@ -66,6 +66,9 @@ first build. The minimum supported Rust version is 1.92.
 cargo build --workspace
 ```
 
+The binary comes in several builds, with and without the MQTT adapter and the controller:
+[`doc/builds.md`](doc/builds.md) says what each one contains and is for.
+
 The engine facade, the adapter contract and the bridge role also build without the standard
 library. That `no_std` tier is checked against a bare-metal target, which rustup installs with the
 pinned toolchain:
@@ -325,10 +328,11 @@ single test run gets a network of its own the same way:
 
 ## Footprint
 
-The binary is measured against budgets so that it keeps fitting small Linux boards. Two build
+The binary is measured against budgets so that it keeps fitting small Linux boards. Four build
 profiles of the binary are measured: `minimal-bridge` (`--no-default-features --features
 role-bridge`: no MQTT adapter, no journald, no JSON logging, no schema export; under 4 MB on
-armv7 and aarch64), `full-bridge` (the default features) and `controller` (the default
+armv7 and aarch64), `minimal-controller` (`--no-default-features --features role-controller`,
+run in controller mode), `full-bridge` (the default features) and `controller` (the default
 features and `role-controller`, run in controller mode), each with budgets. None of them contains
 the web UI, which has no budget. `cargo xtask footprint` builds them with the Cargo profile `release-small`
 (optimised for size, stripped, fat LTO, one codegen unit), measures the binary
