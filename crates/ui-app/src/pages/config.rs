@@ -6,7 +6,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use matter_rs_ui_core::api::{Document, Failure, File, Request};
 use matter_rs_ui_core::editor::Editor;
-use matter_rs_ui_core::text::utf16_offset;
+use matter_rs_ui_core::text::{opening, utf16_offset};
 
 use super::{EditorBar, FailureNote};
 use crate::session::Session;
@@ -76,10 +76,12 @@ pub(crate) fn ConfigPage() -> impl IntoView {
     view! {
         <h2>"Configuration"</h2>
         <p class="muted">
-            {move || match path.get() {
-                Some(path) => format!("{path} on the service's machine. Secrets read \"<redacted>\" and stay as they are unless replaced."),
-                None => String::from("Asking the service…"),
-            }}
+            {move || opening(
+                path.get().map(|path| {
+                    format!("{path} on the service's machine. Secrets read \"<redacted>\" and stay as they are unless replaced.")
+                }),
+                load_failure.with(Option::is_some),
+            )}
             <Show when=move || dirty.get()>" — changed, not saved"</Show>
         </p>
         {move || load_failure.get().map(|failure| view! { <FailureNote failure /> })}

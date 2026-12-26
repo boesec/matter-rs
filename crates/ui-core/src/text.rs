@@ -57,6 +57,14 @@ pub fn split_parts(device: &Device) -> Option<Vec<(String, String)>> {
         .collect()
 }
 
+/// The line under the title of a page that opens a file: `opened` once it is open, and until
+/// then that the service is being asked, or nothing when it has `refused`: the refusal is said
+/// in its place.
+#[must_use]
+pub fn opening(opened: Option<String>, refused: bool) -> Option<String> {
+    opened.or_else(|| (!refused).then(|| String::from("Asking the service…")))
+}
+
 /// `yes`, `no` or `unknown`.
 #[must_use]
 pub const fn yes_no(value: Option<bool>) -> &'static str {
@@ -285,8 +293,8 @@ pub fn visible(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Tone, health, kinds, node_state, reachability, reload_summary, reload_tone, split_parts,
-        utc, utf16_offset, visible, yes_no,
+        Tone, health, kinds, node_state, opening, reachability, reload_summary, reload_tone,
+        split_parts, utc, utf16_offset, visible, yes_no,
     };
     use crate::api::{
         AdapterChanges, DeviceChanges, Devices, Health, Node, ReloadFailure, ReloadReport,
@@ -472,6 +480,19 @@ mod tests {
             ..ReloadReport::default()
         };
         assert_eq!(reload_tone(&invalid), Tone::Bad);
+    }
+
+    #[test]
+    fn a_page_is_no_longer_asking_when_the_service_has_refused() {
+        assert_eq!(opening(None, false).as_deref(), Some("Asking the service…"));
+        assert_eq!(opening(None, true), None);
+        // What is open stays open when a later question is refused.
+        for refused in [false, true] {
+            assert_eq!(
+                opening(Some("config.toml".into()), refused).as_deref(),
+                Some("config.toml")
+            );
+        }
     }
 
     #[test]

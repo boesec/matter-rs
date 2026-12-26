@@ -16,6 +16,7 @@ use matter_rs_ui_core::document::Path;
 use matter_rs_ui_core::editor::Editor;
 use matter_rs_ui_core::form::{self, Context, Control, Edit, Field, InputKind, Section};
 use matter_rs_ui_core::schema::Schemas;
+use matter_rs_ui_core::text::opening;
 
 use super::{EditorBar, FailureNote};
 use crate::session::Session;
@@ -170,15 +171,15 @@ pub(crate) fn FormsPage(section: Section) -> impl IntoView {
     view! {
         <h2>{title}</h2>
         <p class="muted">
-            {move || match place.get() {
-                Some((file, path)) => {
+            {move || opening(
+                place.get().map(|(file, path)| {
                     format!(
                         "The {}s of the {file} {path}. Every field is a key of the file; an empty field is a key the file does not have.",
                         section.noun(),
                     )
-                }
-                None => String::from("Asking the service…"),
-            }}
+                }),
+                load_failure.with(Option::is_some),
+            )}
             <Show when=move || dirty.get()>" — changed, not saved"</Show>
         </p>
         {move || load_failure.get().map(|failure| view! { <FailureNote failure /> })}

@@ -3409,11 +3409,13 @@ mod controller {
             let token = Token::new(TOKEN);
             let call = |request: Request| send(address, &request.with_token(token.as_ref()));
 
-            // Without the token the page is not known to exist; with it, it is offered.
+            // Without the token the service does not say what it is: the page is offered and
+            // asks for the token. With it, the service says so.
             let presence = Presence::default().after(&parse(&send(address, &Request::status())));
             assert!(matches!(&presence, Presence::Unknown(why) if why.is_unauthorized()));
+            assert!(Page::Controller.is_offered(presence.is_offered()));
             let presence = presence.after(&parse(&call(Request::status())));
-            assert!(Page::Controller.is_offered(presence.is_controller()));
+            assert_eq!(presence, Presence::Controller);
 
             // The state and the empty list.
             let mut board = Board::default();
@@ -3512,7 +3514,7 @@ mod controller {
             let status = parse::<Status>(&send(address, &Request::status()));
             let presence = Presence::default().after(&status);
             assert_eq!(presence, Presence::Bridge);
-            assert!(!Page::Controller.is_offered(presence.is_controller()));
+            assert!(!Page::Controller.is_offered(presence.is_offered()));
             // A page that was open before the service was restarted as a bridge.
             let mut board = Board::default();
             let number = board.ask();
