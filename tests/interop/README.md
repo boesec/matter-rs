@@ -39,7 +39,7 @@ uploads `logs/` as an artefact.
 |---|---|
 | `conftest.py` | Fixtures: configuration, redactor, harness log, both DUTs, their chip-tools, the commissioned DUTs |
 | `harness/` | The harness: process control with log collection (`process.py`), redaction (`redact.py`), chip-tool with its interactive session (`chiptool.py`), the lookup of bridged devices by id (`devices.py`), the engine DUT driver (`enginedut.py`), the controller probe driver (`controllerprobe.py`), the registry probe driver (`registryprobe.py`), the plan and the DUT of the scale scenario (`scale.py`), the service DUT (`servicedut.py`), the service in controller mode with its command line and its management API (`controllerservice.py`), the Mosquitto broker (plain, or with TLS and a password on a CA generated at test time) and the service with an MQTT adapter (`mqtt.py`), the shell (`shell.py`), the Python framework runner (`pythontc.py`), pins and configuration (`config.py`), manual pairing code and QR text (`pairing.py`) |
-| `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_engine_restart.py` those of a node that restarts, `test_scale.py` the scenarios with several hundred bridged devices, `test_controller.py`, `test_controller_attestation.py` and `test_controller_subscriptions.py` the scenarios of the engine's controller, `test_controller_registry.py` those of the controller's node registry, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios, `test_service_controller.py`, `test_service_controller_admins.py` and `test_service_controller_scale.py` those of the service in controller mode |
+| `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_engine_restart.py` those of a node that restarts, `test_scale.py` the scenarios with several hundred bridged devices, `test_controller.py`, `test_controller_attestation.py` and `test_controller_subscriptions.py` the scenarios of the engine's controller, `test_controller_registry.py` those of the controller's node registry, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios, `test_service_controller.py`, `test_service_controller_admins.py`, `test_service_controller_adapters.py` and `test_service_controller_scale.py` those of the service in controller mode |
 | `selftest/test_*.py` | Tests of the harness itself; run without Docker |
 | `containers/images.toml` | Every image with tag and digest; the harness pulls by digest |
 | `containers/matterjs/` | `Dockerfile`, `package.json`, `package-lock.json` and `device.mjs` of the matter.js image |
@@ -398,7 +398,36 @@ a node costs: the resident memory of the service with all devices subscribed, le
 before the first one, per device, and the bytes of the records on disk. The numbers are printed,
 logged, written to `logs/controller-scale/measurements.txt` and shown in the step summary of
 the workflow; they are not compared with a budget. Every party is a native process, so the
-scenario needs no Docker.
+scenario needs no Docker. Where Docker is there, the service also gets an MQTT adapter on a
+Mosquitto of its own (port 1887), as a controller usually runs: every node is then mirrored,
+the scenario waits for all of them to be reachable on the broker before and after the restart,
+and the service's log at `info` must not hold a value it published. With
+`INTEROP_CONTROLLER_BRIDGE_ALL=1` every device is commissioned with all its parts bridged on.
+
+`scenarios/test_service_controller_adapters.py` shows a device of the controller to the outside:
+a service of its own in controller mode (ports 5574 and 5575, two nodes at most) with the MQTT
+adapter and the configured devices of the MQTT scenarios on a Mosquitto of its own (port 1886),
+a factory-new matter.js light (port 5550), and a chip-tool with a fabric of its own that
+commissions the node of the service. The scenarios run in file order and hand the node on to
+each other.
+
+| Test | What it proves |
+|---|---|
+| `test_commissioned_light_appears_on_the_broker` | the command line commissions the light with a topic name and all parts bridged on in one step; both ways in show the settings and the light as a part; `reachable` and `on_off` are retained on the broker as status objects with what the device reported; `info` names no node and nothing is announced to Home Assistant; a topic name that is no topic level is refused |
+| `test_set_changes_the_device_and_the_status_follows` | a `set`, plain and as an object, changes the light, and the retained status follows the device's report |
+| `test_refused_sets_warn_and_publish_nothing` | a payload that is no boolean, an item the part does not have, an endpoint and a node that do not exist, and a `set` for a node that was made read-only: each leaves a warning with the topic and the reason and without the payload; a retained `set` is ignored without a word; the device and the retained status are unchanged |
+| `test_chip_tool_finds_the_light_as_a_bridged_device` | chip-tool commissions the node of the service and finds the light by its id `node:<node>:<endpoint>`, with the node's label as its name, its value and `Reachable` true; a configured MQTT device of the same instance is there beside it with the values of its source |
+| `test_commands_go_both_ways` | chip-tool's toggle changes the light and the broker follows; a `set` on the broker is what chip-tool reads afterwards |
+| `test_bridged_light_keeps_its_endpoint_over_a_restart` | after a restart of the service the light has the same endpoint, its items are on the broker again and chip-tool reaches it |
+| `test_a_new_topic_name_moves_the_items` | a new topic name through the API deletes the old retained items and publishes the new ones; a new label changes nothing; a node that is not mirrored has no items and takes no `set`; mirrored again, the items are back |
+| `test_a_device_that_is_off_is_unreachable_everywhere` | with the device stopped `reachable` turns `false` on the broker while the last value stays, chip-tool reads `Reachable` false and gets a failure for its command, and a `set` is not carried out with a warning; when the device is back everything follows |
+| `test_bridging_switched_off_takes_the_bridged_device_away` | `--bridge none` removes the bridged device from the node, the endpoint number brings it back, an endpoint that is no part is refused, and the mirror is untouched |
+| `test_leftovers_are_deleted_at_the_start_and_the_items_with_the_node` | retained items of nodes an earlier run left are deleted when the restarted service connects, topics outside the nodes of the instance stay; removing the node deletes its items and its bridged device |
+| `test_service_logged_no_secret_and_no_value` | no line of the service at `debug` carries a secret, and no line above `debug` carries MQTT traffic or a value of a node |
+
+The harness broker keeps nothing over a restart of its own, so that items are deleted after the
+broker was away during a removal is shown in the adapter's own tests, with a broker that keeps
+its retained messages behind a proxy that cuts the connection.
 
 ### The service with the MQTT adapter
 
@@ -632,6 +661,7 @@ All settings are environment variables with defaults (`harness/config.py`):
 | `INTEROP_REGISTRY_PROBE` | unset | Path of the built `registry_probe` example; without it the registry scenarios skip (fail with `INTEROP_REQUIRE_DOCKER=1`) |
 | `INTEROP_SERVICE_DUT` | unset | Path of the built `matter-rs` binary; without it the service scenarios build it with `cargo build --release -p matter-rs`. The scenarios of the controller need a build with the features `role-controller` and `mgmt-api` and build one when the variable is unset |
 | `INTEROP_CONTROLLER_NODES` | `50` | Number of simulated devices of the controller's scale scenario |
+| `INTEROP_CONTROLLER_BRIDGE_ALL` | unset | `1`: the scale scenario commissions every simulated device with all its parts bridged on |
 | `INTEROP_SERVICE_DUT_PORT`, `INTEROP_SERVICE_DISCRIMINATOR` | `5542`, `3842` | UDP port and long discriminator of the service DUT |
 | `INTEROP_MQTT_PORT` | `1884` | Port of the Mosquitto broker of the MQTT scenarios |
 | `INTEROP_MQTT_TLS_PORT` | `8884` | Port of the TLS-only Mosquitto broker of the MQTT TLS scenarios |

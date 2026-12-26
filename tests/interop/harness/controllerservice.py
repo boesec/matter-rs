@@ -539,9 +539,22 @@ class Operator:
     def discover(self, discriminator: int | None = None, window: int = 5) -> list[dict[str, Any]]:
         raise NotImplementedError
 
-    def commission(self, code: str, label: str | None = None) -> dict[str, Any]:
+    def commission(self, code: str, label: str | None = None, exposure: dict[str, Any] | None = None) -> dict[str, Any]:
         """Commission the device with ``code`` and wait for the end: the commissioning as it
-        ended. Raises :class:`ControllerFailure` when it did not succeed."""
+        ended. Raises :class:`ControllerFailure` when it did not succeed.
+
+        ``exposure`` says how the node is shown to the outside from the start, with the
+        members of :meth:`expose`."""
+        raise NotImplementedError
+
+    def exposure(self, node: int) -> dict[str, Any]:
+        """How the node is shown to the outside: its settings, its parts and what is no part."""
+        raise NotImplementedError
+
+    def expose(self, node: int, change: dict[str, Any]) -> dict[str, Any]:
+        """Change how the node is shown to the outside and return the new state. ``change``
+        may hold ``topic`` (a string), ``mirrored`` and ``set`` (booleans) and ``bridged``
+        (``"all"``, ``"none"`` or a list of endpoint numbers)."""
         raise NotImplementedError
 
     def nodes(self) -> list[dict[str, Any]]:
@@ -605,11 +618,37 @@ class CliOperator(Operator):
             arguments += ["--discriminator", str(discriminator)]
         return self._ask(*arguments, timeout=window + COMMAND_TIMEOUT)["devices"]
 
-    def commission(self, code: str, label: str | None = None) -> dict[str, Any]:
+    def commission(self, code: str, label: str | None = None, exposure: dict[str, Any] | None = None) -> dict[str, Any]:
         arguments = ["commission"]
         if label is not None:
             arguments += ["--label", label]
+        exposure = exposure or {}
+        if "topic" in exposure:
+            arguments += ["--topic", exposure["topic"]]
+        if exposure.get("mirrored") is False:
+            arguments.append("--no-mirror")
+        if exposure.get("set") is False:
+            arguments.append("--read-only")
+        if exposure.get("bridged") == "all":
+            arguments.append("--bridge-all")
+        elif "bridged" in exposure:
+            raise HarnessError("the command line bridges all parts at a commissioning, or none")
         return self._ask(*arguments, stdin=f"{code}\n", timeout=COMMISSION_TIMEOUT)
+
+    def exposure(self, node: int) -> dict[str, Any]:
+        return self._ask("expose", str(node))
+
+    def expose(self, node: int, change: dict[str, Any]) -> dict[str, Any]:
+        arguments = ["expose", str(node)]
+        if "topic" in change:
+            arguments += ["--topic", change["topic"]]
+        for member, option in (("mirrored", "--mirror"), ("set", "--set")):
+            if member in change:
+                arguments += [option, "on" if change[member] else "off"]
+        if "bridged" in change:
+            bridged = change["bridged"]
+            arguments += ["--bridge", bridged if isinstance(bridged, str) else ",".join(map(str, bridged))]
+        return self._ask(*arguments)
 
     def nodes(self) -> list[dict[str, Any]]:
         return self._ask("list")["nodes"]
@@ -685,11 +724,13 @@ class ApiOperator(Operator):
             body["discriminator"] = discriminator
         return self._ask("POST", "/discover", body, timeout=window + COMMAND_TIMEOUT)["devices"]
 
-    def begin(self, code: str, label: str | None = None) -> dict[str, Any]:
+    def begin(self, code: str, label: str | None = None, exposure: dict[str, Any] | None = None) -> dict[str, Any]:
         """Start a commissioning and return it as it was accepted."""
         body: dict[str, Any] = {"code": code}
         if label is not None:
             body["label"] = label
+        if exposure is not None:
+            body["exposure"] = exposure
         return self._ask("POST", "/commissioning", body, expect=(202,))
 
     def commissioning(self, identifier: int) -> dict[str, Any]:
@@ -709,11 +750,17 @@ class ApiOperator(Operator):
                 raise HarnessError(f"commissioning {identifier} did not end within {timeout:.0f} s: {commissioning}")
             time.sleep(POLL)
 
-    def commission(self, code: str, label: str | None = None) -> dict[str, Any]:
-        end = self.follow(self.begin(code, label)["id"])
+    def commission(self, code: str, label: str | None = None, exposure: dict[str, Any] | None = None) -> dict[str, Any]:
+        end = self.follow(self.begin(code, label, exposure)["id"])
         if end["state"] != SUCCEEDED:
             raise ControllerFailure.from_error(end["error"])
         return end
+
+    def exposure(self, node: int) -> dict[str, Any]:
+        return self._ask("GET", f"/nodes/{node}/exposure")
+
+    def expose(self, node: int, change: dict[str, Any]) -> dict[str, Any]:
+        return self._ask("PATCH", f"/nodes/{node}/exposure", change)
 
     def nodes(self) -> list[dict[str, Any]]:
         return self._ask("GET", "/nodes")["nodes"]
