@@ -37,7 +37,8 @@
 //! A commissioned node that starts is silent until the bridge is told that its devices are
 //! there ([`Bridge::devices_ready`]): a controller that is shown only some of them may take the
 //! others for removed. The supervisor tells it as soon as every adapter with device definitions
-//! has either said that it is through with them
+//! (or with devices of its own, [`Supervisor::add_with_own_devices`]) has either said that it is
+//! through with them
 //! ([`DeviceRegistrar::all_added`](crate::DeviceRegistrar::all_added)) or ended for good (an
 //! unusable configuration, or a run that returned). An adapter that failed and is started again
 //! is still waited for, because its devices are still missing. None of this holds the node back
@@ -180,6 +181,8 @@ struct Inner {
 struct Slot {
     index: usize,
     id: AdapterId,
+    /// Whether the adapter has devices from before a restart that no definition names.
+    own_devices: bool,
     setup: Mutex<Setup>,
     state: Mutex<SlotState>,
     /// Asks the supervising task of this slot to stop its adapter and end.
@@ -326,7 +329,30 @@ impl Supervisor {
             )));
         }
         self.inner
-            .add_slot(id, definitions, Arc::new(factory))
+            .add_slot(id, definitions, false, Arc::new(factory))
+            .map(|_| ())
+    }
+
+    /// Adds an adapter instance that knows devices from before a restart from a source of its
+    /// own instead of from definitions, such as the one that bridges on what a controller
+    /// holds. A commissioned node that starts waits for its
+    /// [`all_added`](crate::DeviceRegistrar::all_added) as it does for an adapter with
+    /// definitions; an adapter added with [`add`](Self::add) is not waited for.
+    ///
+    /// # Errors
+    ///
+    /// As [`add_with_devices`](Self::add_with_devices).
+    pub fn add_with_own_devices<F>(&self, id: AdapterId, factory: F) -> Result<(), Error>
+    where
+        F: Fn() -> Result<Box<dyn Adapter>, Error> + Send + Sync + 'static,
+    {
+        if self.inner.running.load(Ordering::SeqCst) {
+            return Err(Error::Internal(String::from(
+                "adapters are added before the supervisor runs",
+            )));
+        }
+        self.inner
+            .add_slot(id, Vec::new(), true, Arc::new(factory))
             .map(|_| ())
     }
 
@@ -348,7 +374,7 @@ impl Supervisor {
     {
         let inner = &self.inner;
         let _changing = inner.changing.lock().await;
-        let slot = inner.add_slot(id, definitions, Arc::new(factory))?;
+        let slot = inner.add_slot(id, definitions, false, Arc::new(factory))?;
         if !inner.running.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -604,6 +630,7 @@ impl Inner {
         &self,
         id: AdapterId,
         definitions: Vec<DeviceDefinition>,
+        own_devices: bool,
         factory: Arc<dyn Fn() -> Result<Box<dyn Adapter>, Error> + Send + Sync>,
     ) -> Result<Arc<Slot>, Error> {
         let mut slots = lock(&self.slots);
@@ -616,6 +643,7 @@ impl Inner {
         let slot = Arc::new(Slot {
             index: self.next_slot.fetch_add(1, Ordering::SeqCst),
             id,
+            own_devices,
             setup: Mutex::new(Setup {
                 factory,
                 definitions: Arc::from(definitions),
@@ -648,7 +676,8 @@ impl Inner {
         lock(&self.slots)
             .iter()
             .filter(|slot| {
-                !self.first_pass.has_ended(slot.index) && !slot.setup().definitions.is_empty()
+                !self.first_pass.has_ended(slot.index)
+                    && (slot.own_devices || !slot.setup().definitions.is_empty())
             })
             .cloned()
             .collect()
@@ -657,6 +686,9 @@ impl Inner {
     /// What of the devices of `slot` is not on the bridge, for the log.
     fn missing_devices(&self, slot: &Slot) -> String {
         let definitions = slot.setup().definitions;
+        if definitions.is_empty() {
+            return String::from("it has not said which of its own devices are there");
+        }
         let missing: Vec<&str> = definitions
             .iter()
             .filter(|definition| self.bridge.device(&definition.key).is_none())

@@ -550,7 +550,7 @@ async fn serve_bridge(
         adapters.supervisor.set_controlled(Arc::clone(&hub));
         if let Err(error) = adapters
             .supervisor
-            .add(crate::controller::bridged::adapter_id(), || {
+            .add_with_own_devices(crate::controller::bridged::adapter_id(), || {
                 Ok(Box::new(crate::controller::bridged::BridgedNodes))
             })
         {

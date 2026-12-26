@@ -215,6 +215,15 @@ node has room for a quarter more endpoints than the configured devices need, at 
 part that finds no room is not bridged on, which the log says at `warn`; the others are not
 concerned.
 
+After a restart of the service the parts are there again before the node answers the
+ecosystems, with the values the service stored last and marked unreachable until their device
+answers: an ecosystem that is shown a node without some of its devices may take them for
+removed, with their rooms and names. The service stores the values of a device every five
+minutes and when it is stopped in order. A part whose values were never stored, because the
+service was killed shortly after the device was commissioned, cannot be put back this way: it
+appears with the first report of its device, which can be after the ecosystems were answered.
+A controller that cannot start delays nothing; the node then answers without the parts.
+
 The device ids of the configuration that begin with `node:` are reserved for these bridged
 devices and are refused there.
 

@@ -284,6 +284,8 @@ struct Queue {
 
 struct State {
     ready: bool,
+    /// The host stopped, or will never show anything: a watch begun now ends at once.
+    closed: bool,
     devices: BTreeMap<NodeId, Entry>,
     watchers: Vec<Weak<Lock<Queue>>>,
     host: Option<Arc<dyn ControlledHost>>,
@@ -313,6 +315,7 @@ impl ControlledHub {
         Arc::new(Self {
             state: Lock::new(State {
                 ready: false,
+                closed: false,
                 devices: BTreeMap::new(),
                 watchers: Vec::new(),
                 host: None,
@@ -482,9 +485,11 @@ impl ControlledHub {
         }
     }
 
-    /// Ends every watch once it is drained: the host stops.
+    /// Ends every watch once it is drained, and every watch begun later at once: the host
+    /// stops, or does not start.
     pub fn close(&self) {
         let wakers: Vec<Waker> = self.state.with(|state| {
+            state.closed = true;
             state
                 .watchers
                 .drain(..)
@@ -576,7 +581,11 @@ impl ControlledDevices {
             waker: None,
         }));
         let snapshot = self.hub.state.with(|state| {
-            state.watchers.push(Arc::downgrade(&queue));
+            if state.closed {
+                queue.with(|queue| queue.closed = true);
+            } else {
+                state.watchers.push(Arc::downgrade(&queue));
+            }
             state.devices.values().map(Entry::state).collect()
         });
         (snapshot, ControlledChanges { queue })

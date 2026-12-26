@@ -17,9 +17,9 @@ use matter_rs_engine::testing::{
 use matter_rs_engine::{
     Attestation, AttestationPolicy, AttestationTrust, AttributeId, ClusterId, CommandId,
     ConcreteAttributePath, ConcreteEventPath, ControllerEngine as _, ControllerIdentity,
-    ControllerRunning, EndpointId, EventId, EventPriority, InvokeResult, MemoryStorage,
-    NetworkConfig, NodeId, NodeIdentity, PeerStatus, ProductId, Secret, Status, Storage, Value,
-    VendorId,
+    ControllerRunning, EndpointId, EventId, EventPriority, FabricIndex, FabricInfo, InvokeResult,
+    MemoryStorage, NetworkConfig, NodeId, NodeIdentity, PeerStatus, ProductId, Secret, Status,
+    Storage, Value, VendorId,
 };
 use serde_json::json;
 
@@ -110,10 +110,15 @@ impl World {
 
     /// Starts the controller as the service does, on a fresh picture for the adapters.
     async fn start(&mut self) -> Host {
+        self.hub = ControlledHub::new();
+        self.start_on_hub().await
+    }
+
+    /// Starts the controller on the picture there is, which adapters may read already.
+    async fn start_on_hub(&mut self) -> Host {
         if self.fake.node_is_running() {
             self.fake.stop_node().expect("the node stops");
         }
-        self.hub = ControlledHub::new();
         let storage: Arc<dyn Storage> = self.storage.clone();
         self.fake
             .start_node(Arc::clone(&storage))
@@ -556,7 +561,15 @@ struct BridgeSide {
 
 impl BridgeSide {
     async fn start(storage: Arc<MemoryStorage>, hub: &Arc<ControlledHub>) -> Self {
-        let fake = FakeEngine::new();
+        Self::start_on(FakeEngine::new(), storage, hub).await
+    }
+
+    /// Starts the bridge on an engine that may have been commissioned before.
+    async fn start_on(
+        fake: FakeEngine,
+        storage: Arc<MemoryStorage>,
+        hub: &Arc<ControlledHub>,
+    ) -> Self {
         let bridge = Bridge::start_with(
             Box::new(fake.clone()),
             identity(),
@@ -573,7 +586,7 @@ impl BridgeSide {
         let supervisor = Supervisor::new(bridge, SupervisorOptions::default());
         supervisor.set_controlled(Arc::clone(hub));
         supervisor
-            .add(adapter_id(), || Ok(Box::new(BridgedNodes)))
+            .add_with_own_devices(adapter_id(), || Ok(Box::new(BridgedNodes)))
             .expect("added");
         let run = tokio::spawn({
             let supervisor = supervisor.clone();
@@ -858,4 +871,138 @@ async fn a_node_commissioned_with_all_parts_is_bridged_on_at_once_and_isolated()
         .await;
     assert_eq!(bridge.supervisor.bridge().devices().len(), 4);
     bridge.stop().await;
+}
+
+/// Waits until the node of the bridge answers its controllers; how long that took.
+async fn released(bridge: &BridgeSide) -> Duration {
+    let started = tokio::time::Instant::now();
+    while bridge.fake.is_held_back() {
+        assert!(started.elapsed() < Duration::from_secs(600), "never");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    started.elapsed()
+}
+
+fn commissioned(fake: &FakeEngine) {
+    fake.add_fabric(FabricInfo {
+        index: FabricIndex::new(1),
+        vendor_id: VendorId::new(0xFFF1),
+        fabric_id: 1,
+        node_id: 1,
+        label: "home".into(),
+    })
+    .expect("a fabric");
+}
+
+/// A controller of this node knows the bridged parts from before the restart: the node
+/// answers it only when they are there again, from what the registry stored, before any
+/// device was reached.
+#[tokio::test(start_paused = true)]
+async fn after_a_restart_the_node_answers_with_the_parts_that_were_bridged_on() {
+    let mut world = World::new();
+    let bridge_storage = Arc::new(MemoryStorage::new());
+    let host = world.start().await;
+    let service = host.service();
+    let bridge = BridgeSide::start(Arc::clone(&bridge_storage), &world.hub).await;
+    let all = || ExposureArgs {
+        bridged: Some(BridgedArg::All),
+        ..ExposureArgs::default()
+    };
+    let first = world.fake.add_device(lamp(1, false));
+    let second = world.fake.add_device(lamp(2, false));
+    let one = commission_with(&service, &first, Some("One"), all()).await;
+    let two = commission_with(&service, &second, Some("Two"), all()).await;
+    // A third that is shown and not bridged on.
+    let third = world.fake.add_device(lamp(3, false));
+    commission_with(&service, &third, Some("Three"), ExposureArgs::default()).await;
+    let mut before = Vec::new();
+    for (node, endpoint) in [(one, 1), (one, 2), (two, 1), (two, 2)] {
+        before.push(bridge.bridged(node, endpoint).await);
+    }
+    assert_eq!(bridge.invoke(before[0], light::ON).await, Status::Success);
+    bridge
+        .until("the report of the device", |bridge| {
+            bridge.on(before[0]) == Some(Value::Bool(true))
+        })
+        .await;
+    // Somebody commissions the node of the bridge; then everything stops in order.
+    let engine = bridge.fake.clone();
+    commissioned(&engine);
+    host.stop().await;
+    bridge.stop().await;
+
+    // The restart, with every device away: the bridge and its adapters first, as in the
+    // service. Nothing is answered while the controller has not loaded its registry.
+    for device in [&first, &second, &third] {
+        device.go_offline();
+    }
+    world.hub = ControlledHub::new();
+    let bridge = BridgeSide::start_on(engine, Arc::clone(&bridge_storage), &world.hub).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(bridge.fake.is_held_back(), "the parts are not there yet");
+    assert!(bridge.supervisor.bridge().devices().is_empty());
+
+    let host = world.start_on_hub().await;
+    let after = released(&bridge).await;
+    assert!(after < Duration::from_secs(1), "{after:?}");
+    // At that moment every part is there, on the endpoint it had, with the value that was
+    // stored, and unreachable: no device has answered.
+    let mut now = Vec::new();
+    for (node, endpoint) in [(one, 1), (one, 2), (two, 1), (two, 2)] {
+        let key = DeviceKey::new(format!("node:{node}:{endpoint}")).expect("a key");
+        let device = bridge
+            .supervisor
+            .bridge()
+            .device(&key)
+            .expect("the part is there when the node answers");
+        now.push(device.endpoints().expect("added")[0].endpoint);
+    }
+    assert_eq!(now, before, "the endpoints are the ones from before");
+    assert_eq!(bridge.supervisor.bridge().devices().len(), 4);
+    assert_eq!(bridge.on(now[0]), Some(Value::Bool(true)));
+    assert_eq!(bridge.on(now[2]), Some(Value::Bool(false)));
+    for endpoint in &now {
+        assert_eq!(bridge.reachable(*endpoint), Some(Value::Bool(false)));
+    }
+
+    // The devices come back: the parts are reachable again.
+    for device in [&first, &second, &third] {
+        device.go_online();
+    }
+    bridge
+        .until("reachable again", |bridge| {
+            now.iter()
+                .all(|endpoint| bridge.reachable(*endpoint) == Some(Value::Bool(true)))
+        })
+        .await;
+    host.stop().await;
+    bridge.stop().await;
+}
+
+/// A controller that does not start shows nothing: the node does not wait for it.
+#[tokio::test(start_paused = true)]
+async fn a_controller_that_does_not_start_holds_the_node_back_for_nothing() {
+    let engine = FakeEngine::new();
+    let storage = Arc::new(MemoryStorage::new());
+    let hub = ControlledHub::new();
+    let first = BridgeSide::start_on(engine.clone(), Arc::clone(&storage), &hub).await;
+    commissioned(&engine);
+    first.stop().await;
+
+    // Told before the adapter looks, and while it waits.
+    for told_first in [true, false] {
+        let hub = ControlledHub::new();
+        if told_first {
+            hub.close();
+        }
+        let bridge = BridgeSide::start_on(engine.clone(), Arc::clone(&storage), &hub).await;
+        if !told_first {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert!(bridge.fake.is_held_back());
+            hub.close();
+        }
+        let after = released(&bridge).await;
+        assert!(after < Duration::from_secs(1), "{after:?}");
+        bridge.stop().await;
+    }
 }

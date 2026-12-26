@@ -1037,8 +1037,12 @@ pub(crate) async fn start(
         }),
     );
     let status = trust.status();
+    // A controller that does not start shows no nodes: whoever waits for the picture is told
+    // at once that none comes.
+    let hub = Arc::clone(&outward.hub);
     let failed = |reason: String, settings: Settings| {
         warn!("the controller did not start: {reason}; the bridge runs without it");
+        hub.close();
         Started {
             host: Host::failed(reason, settings, Some(status.clone())),
             trust: None,

@@ -1074,6 +1074,11 @@ fn a_watcher_gets_the_snapshot_and_then_every_change_once() {
     hub.close();
     assert_eq!(block_on(changes.next()), None);
     assert_eq!(block_on(changes.next()), None);
+
+    // A watch that begins after the host stopped ends at once, with what there was.
+    let (snapshot, mut late) = devices.watch();
+    assert!(snapshot.is_empty());
+    assert_eq!(block_on(late.next()), None);
 }
 
 #[test]

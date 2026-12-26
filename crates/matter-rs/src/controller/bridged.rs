@@ -7,6 +7,12 @@
 //!
 //! - A part is added once the device has reported every value its kind requires. Until
 //!   then it is not there; nothing is made up for it.
+//! - After a restart the parts are added from what the registry stored, unreachable, before
+//!   any device has answered, and only then the adapter says that its devices are there
+//!   (`all_added`): a commissioned node answers its controllers after that, so none of them
+//!   is shown a node that has lost the parts it knew. A part whose required values were
+//!   never stored (the service was killed before it wrote them) comes with the device's
+//!   first report instead. A controller that does not start holds the node back for nothing.
 //! - A part that is switched off, whose node is removed or whose endpoint is gone is
 //!   *forgotten*: its endpoint number is free again. A device that is merely absent stays,
 //!   marked unreachable.
@@ -449,28 +455,46 @@ async fn run(ctx: AdapterContext) -> Result<(), Error> {
     let mut shutdown = ctx.shutdown();
     let Some(devices) = ctx.controlled() else {
         // No controller: nothing to bridge on.
+        ctx.devices().all_added();
         ctx.set_health(Health::Healthy);
         shutdown.await;
         return Ok(());
     };
     let mut commands = ctx.commands();
+    // Asked before the snapshot is taken: a picture that was complete then is complete in
+    // the snapshot.
+    let mut through = devices.is_ready();
     let (snapshot, mut changes) = devices.watch();
     let mut bridging = Bridging {
         registrar: ctx.devices(),
         added: BTreeMap::new(),
         refused: BTreeMap::new(),
     };
-    bridging.resync(&snapshot, devices.is_ready()).await;
+    bridging.resync(&snapshot, through).await;
     drop(snapshot);
+    if through {
+        bridging.registrar.all_added();
+    }
     ctx.set_health(Health::Healthy);
     loop {
         tokio::select! {
             biased;
             () = &mut shutdown => break,
             change = changes.next() => match change {
-                Some(change) => bridging.apply(change, &devices).await,
+                Some(change) => {
+                    // The registry is loaded: every part that was bridged on before the
+                    // restart is added from what is stored, before any device was asked.
+                    let loaded = matches!(change, ControlledChange::Ready);
+                    bridging.apply(change, &devices).await;
+                    if loaded && !through {
+                        through = true;
+                        bridging.registrar.all_added();
+                    }
+                }
                 None => {
-                    // The controller stopped: its devices are absent, not gone.
+                    // The controller stopped, or never started: its devices are absent,
+                    // not gone, and the node does not wait for them.
+                    bridging.registrar.all_added();
                     bridging.all_unreachable().await;
                     shutdown.await;
                     break;

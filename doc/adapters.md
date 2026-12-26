@@ -545,7 +545,10 @@ What the supervisor guarantees:
   `all_added()` or was given up (`Failed`, or returned on its own). An adapter that failed and
   waits for its restart is waited for. After `SupervisorOptions::devices_timeout`, 30 s by
   default, the node answers all the same, and the log names the adapters and the devices that
-  are missing. A node that is not commissioned yet waits for nothing.
+  are missing. A node that is not commissioned yet waits for nothing. An adapter that knows
+  its devices from a source of its own instead of from definitions is added with
+  `add_with_own_devices(id, factory)` and waited for in the same way; the adapter that
+  bridges the devices of a controller on (section 8) is one.
 - **Changes while it runs**, for a host that reloads its configuration. `start_adapter(id,
   definitions, factory)` adds an instance and starts it; `stop_adapter(id)` stops one (stop
   timeout, then abort) and forgets its devices; `restart_adapter(id, definitions, removed,
