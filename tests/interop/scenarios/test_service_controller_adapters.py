@@ -364,12 +364,6 @@ def test_refused_sets_warn_and_publish_nothing(service: ControllerService, share
     # Read-only: mirrored as before, but a set is not taken.
     assert cli.expose(node, {"set": False})["set"] is False
     refused(shared.set_topic("on_off"), "false" if before else "true", "read-only")
-    # A retained set is the request of another moment and is ignored without a word.
-    since = log.mark()
-    shared.broker.publish(shared.set_topic("on_off"), "false" if before else "true", retain=True)
-    time.sleep(3.0)
-    assert not any("WARN" in line and shared.set_topic("on_off") in line for line in log.lines[since:])
-    shared.broker.publish(shared.set_topic("on_off"), "", retain=True)
     assert cli.expose(node, {"set": True})["set"] is True
 
     assert on_off(service, node, shared.light) is before, "a refused set changed the device"
@@ -558,17 +552,24 @@ def test_leftovers_are_deleted_at_the_start_and_the_items_with_the_node(
     whatever is not below the nodes of this instance stays. Removing the node deletes its
     items and its bridged device."""
     node, bridged, cli = node_of(shared), bridged_of(shared), CliOperator(service)
+    before = on_off(service, node, shared.light)
     service.terminate()
     leftovers = (f"{NODES}/ghost/reachable", f"{NODES}/ghost/1/on_off", f"{NODES}/{shared.topic}/9/level")
     foreign = (f"{INSTANCE}/status/other/ghost", "other/status/nodes/ghost/reachable")
     for topic in (*leftovers, *foreign):
         shared.broker.publish(topic, '{"val": true, "ts": 1, "lc": 1}', retain=True)
+    # A set the broker kept is the request of another moment: the service meets it as a
+    # retained message when it subscribes, and does not carry it out.
+    shared.broker.publish(shared.set_topic("on_off"), "false" if before else "true", retain=True)
     service.start()
     service.running().wait_for(ADAPTER_CONNECTED, 60.0)
     for topic in leftovers:
         wait_gone(shared, topic)
     wait_current(cli, node, RESUBSCRIBED_TIMEOUT)
     wait_item(shared, shared.reachable, True)
+    wait_item(shared, shared.item("on_off"), before)
+    assert on_off(service, node, shared.light) is before, "a retained set was carried out"
+    shared.broker.publish(shared.set_topic("on_off"), "", retain=True)
     for topic in foreign:
         assert shared.broker.read_retained(topic) is not None, f"{topic} was deleted"
         shared.broker.publish(topic, "", retain=True)
@@ -589,7 +590,7 @@ def test_leftovers_are_deleted_at_the_start_and_the_items_with_the_node(
 def test_service_logged_no_secret_and_no_value(service: ControllerService, shared: Shared) -> None:
     """The log at ``debug`` holds no pairing code; above ``debug`` it holds no value of a
     device: the lines about the nodes' topics name the topic and nothing of its payload."""
-    assert service.secret_lines() == [], "the service printed a secret"
+    assert service.secret_lines == [], "the service printed a secret"
     logs = sorted((service.logs_root / "controller-adapters").glob("controller-adapters-[0-9]*.log"))
     assert logs, "the service wrote no log"
     value = re.compile(r'"val"|\b(true|false)\b')
