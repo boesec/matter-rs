@@ -311,6 +311,18 @@ cargo install --locked cargo-deny   # once
 ./scripts/check.ps1                 # Windows
 ```
 
+The tests start real nodes, which find each other over multicast DNS. On Linux `check.sh` runs
+every test binary in a network of its own ([scripts/own-network.sh](scripts/own-network.sh)), so
+that neither the traffic of the LAN nor another test run reaches them. That takes no root, only
+unprivileged user namespaces with `unshare` and `setpriv` (util-linux) and `ip` (iproute2). Where
+the system does not allow it the tests run on the network of the host; the script says at the
+start which of the two it does, and `./scripts/check.sh --host-network` chooses the latter. A
+single test run gets a network of its own the same way:
+
+```sh
+./scripts/own-network.sh cargo test -p matter-rs-engine-rsmatter --features controller
+```
+
 ## Footprint
 
 The binary is measured against budgets so that it keeps fitting small Linux boards. Two build

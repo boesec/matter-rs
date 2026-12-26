@@ -6,6 +6,11 @@
 # Usage: ./scripts/check.ps1
 # Every step runs even if an earlier one fails; the script exits with 1 if any step failed.
 # Works with Windows PowerShell 5.1 and PowerShell 7.
+#
+# One difference from check.sh: the tests always run on the network of the host. On Linux
+# check.sh gives every test binary a network of its own, through network namespaces, which
+# Windows does not have. On a LAN with much DNS-SD traffic the tests of the engine may
+# therefore run into their time limits here.
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest

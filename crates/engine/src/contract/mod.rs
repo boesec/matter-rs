@@ -374,6 +374,54 @@ pub fn run_case_within(
 ///
 /// When the future is not ready within `timeout`.
 pub fn block_on_within<F: Future>(future: F, timeout: Duration) -> F::Output {
+    wait_within(future, timeout)
+        .unwrap_or_else(|| panic!("the engine did not answer within {timeout:?}"))
+}
+
+/// Runs a future to completion on the current thread for a fixture that cleans up, in a `Drop`
+/// for example: like [`block_on_within`], but while a test is already failing it gives `None`
+/// instead of failing once more. A second panic during the first one ends the whole test
+/// process, and the results of the other tests with it.
+///
+/// After a `None` the engine may still be at work: whoever cleans up leaves it behind for the
+/// end of the test process instead of waiting for it.
+///
+/// # Panics
+///
+/// When the future is not ready within `timeout` and the thread is not panicking.
+pub fn clean_up_within<F: Future>(future: F, timeout: Duration) -> Option<F::Output> {
+    let output = wait_within(future, timeout);
+    if output.is_none() {
+        let message = std::format!("the engine did not answer within {timeout:?}");
+        assert!(thread::panicking(), "{message}");
+        std::eprintln!("while cleaning up after the failure: {message}");
+    }
+    output
+}
+
+/// Drops `value` for a fixture that cleans up. While a test is already failing it is dropped on
+/// a thread of its own and left behind when that takes longer than `timeout`: the drop of an
+/// engine waits for its node, and an engine that no longer answers would keep a failed test from
+/// ending. Otherwise this is a plain drop.
+pub fn drop_within<T: Send + 'static>(value: T, timeout: Duration) {
+    if !thread::panicking() {
+        return drop(value);
+    }
+    let (done, dropped) = std::sync::mpsc::channel();
+    let started = thread::Builder::new().spawn(move || {
+        drop(value);
+        let _ = done.send(());
+    });
+    // A drop that panics has ended too; the failure of the test is the one to report.
+    if started.is_err()
+        || dropped.recv_timeout(timeout) == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    {
+        std::eprintln!("while cleaning up after the failure: left behind after {timeout:?}");
+    }
+}
+
+/// Runs a future on the current thread until it is ready; `None` when `timeout` passes first.
+fn wait_within<F: Future>(future: F, timeout: Duration) -> Option<F::Output> {
     struct ThreadWaker(Thread);
 
     impl Wake for ThreadWaker {
@@ -388,13 +436,12 @@ pub fn block_on_within<F: Future>(future: F, timeout: Duration) -> F::Output {
     let mut context = Context::from_waker(&waker);
     loop {
         if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
-            return output;
+            return Some(output);
         }
         let now = Instant::now();
-        assert!(
-            now < deadline,
-            "the engine did not answer within {timeout:?}"
-        );
+        if now >= deadline {
+            return None;
+        }
         thread::park_timeout(deadline - now);
     }
 }
@@ -564,7 +611,10 @@ pub(crate) fn assert_error(
 
 #[cfg(test)]
 mod tests {
-    use super::{CASES, EngineUnderTest, RecordingStorage, block_on_within, run_case_within};
+    use super::{
+        CASES, EngineUnderTest, RecordingStorage, block_on_within, clean_up_within, drop_within,
+        run_case_within,
+    };
     use crate::storage::{MemoryStorage, Storage};
     use alloc::string::String;
     use alloc::sync::Arc;
@@ -658,6 +708,57 @@ mod tests {
     #[should_panic(expected = "did not answer")]
     fn block_on_within_fails_on_timeout() {
         block_on_within(core::future::pending::<()>(), Duration::from_millis(50));
+    }
+
+    /// A fixture that waits for an engine that never answers when it is dropped.
+    struct Fixture;
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            /// What the fixture owns; its drop never ends.
+            struct Engine;
+            impl Drop for Engine {
+                fn drop(&mut self) {
+                    loop {
+                        thread::park();
+                    }
+                }
+            }
+            let answer = clean_up_within(core::future::pending::<()>(), Duration::from_millis(50));
+            assert_eq!(answer, None);
+            drop_within(Engine, Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn cleaning_up_after_a_failure_keeps_the_failure() {
+        // A second panic here would not fail this test but end the test process.
+        let panic = std::panic::catch_unwind(|| {
+            let _fixture = Fixture;
+            panic!("the reason of the test");
+        })
+        .expect_err("the test fails");
+        assert_eq!(
+            panic.downcast_ref::<&str>().copied(),
+            Some("the reason of the test")
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "did not answer")]
+    fn an_engine_that_does_not_end_fails_a_test_that_passed() {
+        let _fixture = Fixture;
+    }
+
+    #[test]
+    fn cleaning_up_gives_the_answer() {
+        assert_eq!(
+            clean_up_within(async { 7 }, Duration::from_secs(1)),
+            Some(7)
+        );
+        let value = Arc::new(());
+        drop_within(Arc::clone(&value), Duration::from_secs(1));
+        assert_eq!(Arc::strong_count(&value), 1);
     }
 
     #[test]
