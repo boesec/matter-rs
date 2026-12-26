@@ -75,8 +75,8 @@ pub use load::{DeviceConfig, DeviceMapping, PartConfig};
 pub use markdown::reference_markdown;
 #[cfg(feature = "role-controller")]
 pub use model::{
-    AttestationSection, ControllerSection, DEFAULT_DCL_REFRESH, DEFAULT_MAX_NODES,
-    DEFAULT_REPORT_INTERVAL, DclSection,
+    AttestationSection, ControllerSection, DEFAULT_DCL_REFRESH, DEFAULT_FABRIC_LABEL,
+    DEFAULT_MAX_NODES, DEFAULT_REPORT_INTERVAL, DclSection, MAX_FABRIC_LABEL_LEN,
 };
 pub use model::{
     BridgeSection, ConfigFile, DEFAULT_MANAGEMENT_LISTEN, DEFAULT_PORT, DEFAULT_PRODUCT_ID,

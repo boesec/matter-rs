@@ -45,6 +45,7 @@ pub const RESTART_ONLY_KEYS: &[&str] = &[
     "management.token",
     "controller.max_nodes",
     "controller.report_interval",
+    "controller.fabric_label",
     "controller.attestation",
 ];
 
@@ -148,19 +149,20 @@ fn restart_required(running: &Config, new: &Config) -> Vec<&'static str> {
     let both = management_a.zip(management_b);
     // A section that is absent is the defaults.
     #[cfg(feature = "role-controller")]
-    let (max_nodes, report_interval, attestation) = {
+    let (max_nodes, report_interval, fabric_label, attestation) = {
         let a = running.controller.clone().unwrap_or_default();
         let b = new.controller.clone().unwrap_or_default();
         (
             a.max_nodes != b.max_nodes,
             a.report_interval != b.report_interval,
+            a.fabric_label != b.fabric_label,
             a.attestation != b.attestation,
         )
     };
     // Without the controller role the section is refused, so there is nothing to compare.
     #[cfg(not(feature = "role-controller"))]
-    let (max_nodes, report_interval, attestation) = (false, false, false);
-    let differs: [(&'static str, bool); 25] = [
+    let (max_nodes, report_interval, fabric_label, attestation) = (false, false, false, false);
+    let differs: [(&'static str, bool); 26] = [
         ("mode", running.mode != new.mode),
         ("node.vendor_id", a.vendor_id != b.vendor_id),
         ("node.product_id", a.product_id != b.product_id),
@@ -201,6 +203,7 @@ fn restart_required(running: &Config, new: &Config) -> Vec<&'static str> {
         ),
         ("controller.max_nodes", max_nodes),
         ("controller.report_interval", report_interval),
+        ("controller.fabric_label", fabric_label),
         ("controller.attestation", attestation),
     ];
     debug_assert!(
@@ -454,6 +457,7 @@ mod tests {
         let new = if cfg!(feature = "role-controller") {
             format!(
                 "{new}[controller]\nmax_nodes = 5\nreport_interval = 60\n\
+                 fabric_label = \"other\"\n\
                  [controller.attestation]\naccept = [\"unknown-root\"]\n"
             )
         } else {

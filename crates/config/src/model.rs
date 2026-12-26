@@ -116,6 +116,14 @@ pub struct ControllerSection {
     #[serde(default = "default_report_interval")]
     #[schemars(range(min = 5, max = 300))]
     pub report_interval: u16,
+    /// The name the controller gives its fabric on the devices it commissioned, which their
+    /// other administrators (Home Assistant, Apple Home, Google Home) show. At most 32 bytes of
+    /// UTF-8 without control characters; give each controller of a household a name of its own,
+    /// because a device takes a label once. `""` leaves the devices' labels alone. A device
+    /// gets the label with its next subscription. Changing it takes a restart.
+    #[serde(default = "default_fabric_label")]
+    #[schemars(length(max = 32))]
+    pub fabric_label: String,
     /// Device attestation: which devices the controller commissions.
     #[serde(default)]
     pub attestation: AttestationSection,
@@ -127,6 +135,7 @@ impl Default for ControllerSection {
         Self {
             max_nodes: DEFAULT_MAX_NODES,
             report_interval: DEFAULT_REPORT_INTERVAL,
+            fabric_label: default_fabric_label(),
             attestation: AttestationSection::default(),
         }
     }
@@ -140,6 +149,19 @@ pub const DEFAULT_MAX_NODES: u16 = 128;
 /// controller's subscription manager asks for.
 #[cfg(feature = "role-controller")]
 pub const DEFAULT_REPORT_INTERVAL: u16 = 300;
+
+/// The default of `controller.fabric_label`.
+#[cfg(feature = "role-controller")]
+pub const DEFAULT_FABRIC_LABEL: &str = "matter-rs";
+
+/// The longest `controller.fabric_label`, in bytes of UTF-8.
+#[cfg(feature = "role-controller")]
+pub const MAX_FABRIC_LABEL_LEN: usize = matter_rs_engine::MAX_FABRIC_LABEL_LEN;
+
+#[cfg(feature = "role-controller")]
+fn default_fabric_label() -> String {
+    String::from(DEFAULT_FABRIC_LABEL)
+}
 
 #[cfg(feature = "role-controller")]
 const fn default_max_nodes() -> u16 {

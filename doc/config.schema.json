@@ -630,6 +630,12 @@
           "description": "The longest time without a report the controller asks its devices for, in seconds. A\ndevice that falls silent is noticed after this time plus the engine's allowance, and\nits values then count as last known. A shorter time notices a dead device sooner and\ncosts battery-powered devices more reports; a device may settle on a longer time.\nChanging it takes a restart.",
           "default": 300
         },
+        "fabric_label": {
+          "type": "string",
+          "description": "The name the controller gives its fabric on the devices it commissioned, which their\nother administrators (Home Assistant, Apple Home, Google Home) show. At most 32 bytes of\nUTF-8 without control characters; give each controller of a household a name of its own,\nbecause a device takes a label once. `\"\"` leaves the devices' labels alone. A device\ngets the label with its next subscription. Changing it takes a restart.",
+          "maxLength": 32,
+          "default": "matter-rs"
+        },
         "attestation": {
           "$ref": "#/$defs/AttestationSection",
           "description": "Device attestation: which devices the controller commissions."

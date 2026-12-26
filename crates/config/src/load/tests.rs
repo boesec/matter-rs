@@ -2504,6 +2504,44 @@ mod controller {
         }
 
         #[test]
+        fn the_fabric_label_has_a_default_and_can_be_switched_off() {
+            for (keys, expected) in [
+                ("", "matter-rs"),
+                ("fabric_label = \"Cellar\"\n", "Cellar"),
+                ("fabric_label = \"\"\n", ""),
+                ("fabric_label = \"ääääääääääääääää\"\n", "ääääääääääääääää"),
+            ] {
+                let loaded = loaded(&format!(
+                    "mode = \"controller\"\n{MINIMAL}[bridge]\n[controller]\n{keys}"
+                ));
+                let controller = loaded.config.controller.expect("the section");
+                assert_eq!(controller.fabric_label, expected, "{keys:?}");
+            }
+        }
+
+        #[test]
+        fn a_fabric_label_that_a_device_cannot_take_is_refused_by_name() {
+            for value in [
+                "\"012345678901234567890123456789012\"",
+                "\"ääääääääääääääääx\"",
+                "\"two\\nlines\"",
+                "\"bell\\u0007\"",
+                "7",
+            ] {
+                let text = format!(
+                    "mode = \"controller\"\n{MINIMAL}[bridge]\n[controller]\n\
+                     fabric_label = {value}\n"
+                );
+                let found = errors(&text);
+                assert_eq!(found.len(), 1, "{value}: {found:?}");
+                assert!(
+                    found[0].to_string().contains("fabric_label"),
+                    "{value}: {found:?}"
+                );
+            }
+        }
+
+        #[test]
         fn the_number_of_nodes_and_the_report_interval_have_ranges() {
             for (line, good) in [
                 ("max_nodes = 1", true),
@@ -2576,6 +2614,7 @@ mod controller {
                     Some(ControllerConfig {
                         max_nodes: 128,
                         report_interval: Duration::from_secs(300),
+                        fabric_label: String::from("matter-rs"),
                         attestation: expected.clone()
                     }),
                     "{text}"

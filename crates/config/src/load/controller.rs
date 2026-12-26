@@ -13,7 +13,8 @@ use super::{span_at, str_at, value_at};
 use crate::diagnostic::Collector;
 use crate::load::ConfigSource;
 use crate::model::{
-    ConfigFile, DEFAULT_DCL_REFRESH, DEFAULT_MAX_NODES, DEFAULT_REPORT_INTERVAL, Mode,
+    ConfigFile, DEFAULT_DCL_REFRESH, DEFAULT_FABRIC_LABEL, DEFAULT_MAX_NODES,
+    DEFAULT_REPORT_INTERVAL, MAX_FABRIC_LABEL_LEN, Mode,
 };
 
 /// The shortest refresh period: the ledger is a shared public service and its roots change
@@ -29,6 +30,9 @@ pub struct ControllerConfig {
     pub max_nodes: usize,
     /// The longest time without a report the controller asks its devices for.
     pub report_interval: Duration,
+    /// The label of the controller's fabric on its devices; empty when their labels are left
+    /// alone.
+    pub fabric_label: String,
     /// Device attestation.
     pub attestation: AttestationConfig,
 }
@@ -38,6 +42,7 @@ impl Default for ControllerConfig {
         Self {
             max_nodes: usize::from(DEFAULT_MAX_NODES),
             report_interval: Duration::from_secs(u64::from(DEFAULT_REPORT_INTERVAL)),
+            fabric_label: String::from(DEFAULT_FABRIC_LABEL),
             attestation: AttestationConfig::default(),
         }
     }
@@ -168,6 +173,19 @@ pub(super) fn resolve_controller(
         },
     };
 
+    if let Some(label) = str_at(document, &["controller", "fabric_label"]) {
+        // The structure check refuses more than 32 characters; bytes are what counts.
+        let too_long = label.len() > MAX_FABRIC_LABEL_LEN && label.chars().count() <= 32;
+        if too_long || label.chars().any(char::is_control) {
+            usable = false;
+            out.error(
+                &span_at(document, &["controller", "fabric_label"]),
+                "`controller.fabric_label` must be at most 32 bytes of UTF-8 without control \
+                 characters (`\"\"` leaves the devices' labels alone)",
+            );
+        }
+    }
+
     let file = file?;
     let controller = file.controller.as_ref()?;
     if file.mode == Mode::Bridge {
@@ -207,6 +225,7 @@ pub(super) fn resolve_controller(
     Some(Some(ControllerConfig {
         max_nodes: usize::from(controller.max_nodes),
         report_interval: Duration::from_secs(u64::from(controller.report_interval)),
+        fabric_label: controller.fabric_label.clone(),
         attestation: AttestationConfig {
             trust_dir,
             // Every term was checked above, one by one for its position in the file.
