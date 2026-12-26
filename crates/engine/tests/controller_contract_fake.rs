@@ -2,15 +2,16 @@
 //! suite itself: it is written against the facade only, it holds for every form of pairing
 //! target and for devices with and without attestation findings, and broken engines fail it.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::sync::Arc;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use matter_rs_engine::contract::controller::{
     CONTROLLER_CASES, ControllerFixture, ControllerUnderTest, DeviceUnderControl,
-    NodeUnderController,
+    NodeUnderController, OtherAdmin,
 };
 use matter_rs_engine::testing::{FakeControllerEngine, FakeDevice, FakeDeviceConfig, light};
 use matter_rs_engine::{
@@ -18,8 +19,9 @@ use matter_rs_engine::{
     AttributeOutcome, AttributePath, AttributeReport, AttributeWrite, BoxFuture, CommandPath,
     Commissionable, CommissionableFilter, CommissionedNode, ConcreteAttributePath,
     ControllerCapabilities, ControllerEngine, ControllerEvent, ControllerFabricInfo,
-    ControllerIdentity, ControllerRunning, EndpointId, Error, InvokeResult, NodeId, PairingTarget,
-    Storage, SubscribeRequest, SubscriptionId, Value, WriteResult,
+    ControllerIdentity, ControllerRunning, EndpointId, Error, FabricIndex, InvokeResult,
+    MIN_WINDOW_TIMEOUT, NodeFabric, NodeId, OpenedWindow, PairingTarget, Storage, SubscribeRequest,
+    SubscriptionId, Value, VendorId, WriteResult,
 };
 
 /// The findings the fake's lights have by default: what a device with the test certificates of
@@ -53,6 +55,10 @@ enum Fault {
     HidesStatuses,
     /// Puts the pairing code into the error for a malformed code.
     LeaksTheCode,
+    /// Lists only its own fabric of a device, as a fabric-filtered read would.
+    HidesOtherFabrics,
+    /// Hands out the codes of its first window for every later one.
+    ReusesTheWindowCodes,
 }
 
 /// The fake controller engine as the suite sees it. The limits are small so that the capacity
@@ -92,6 +98,7 @@ impl ControllerUnderTest for FakeUnderTest {
             pairing: self.pairing,
             findings: self.findings,
             next_discriminator: Cell::new(0xF00),
+            devices: Rc::new(RefCell::new(Vec::new())),
         })
     }
 
@@ -115,6 +122,8 @@ struct FakeFixture {
     pairing: Pairing,
     findings: &'static [AttestationFindingKind],
     next_discriminator: Cell<u16>,
+    /// Every device of this world, for the other administrator to find one by its code.
+    devices: Rc<RefCell<Vec<FakeDevice>>>,
 }
 
 impl FakeFixture {
@@ -130,8 +139,10 @@ impl FakeFixture {
                 detail: format!("simulated {kind}"),
             })
             .collect();
+        let device = self.fake.add_device(config);
+        self.devices.borrow_mut().push(device.clone());
         FakeLight {
-            device: self.fake.add_device(config),
+            device,
             pairing: self.pairing,
             findings: self.findings,
         }
@@ -160,8 +171,73 @@ impl ControllerFixture for FakeFixture {
         Box::new(light)
     }
 
+    fn other_admin(&self) -> Box<dyn OtherAdmin> {
+        Box::new(FakeOtherAdmin {
+            devices: Rc::clone(&self.devices),
+            joined: RefCell::new(None),
+        })
+    }
+
     fn pass_time(&self, duration: Duration) {
         self.fake.advance(duration);
+    }
+}
+
+/// Another administrator, played on the devices themselves: the fake world has one
+/// controller, so what a second one would do to a device is done to the device.
+struct FakeOtherAdmin {
+    devices: Rc<RefCell<Vec<FakeDevice>>>,
+    /// The device it joined and the index its fabric has there.
+    joined: RefCell<Option<(FakeDevice, FabricIndex)>>,
+}
+
+impl FakeOtherAdmin {
+    const VENDOR: VendorId = VendorId::new(0xFFF2);
+    const FABRIC: u64 = 0x0B;
+    const NODE: NodeId = NodeId::new(0x21);
+}
+
+impl OtherAdmin for FakeOtherAdmin {
+    fn vendor_id(&self) -> VendorId {
+        Self::VENDOR
+    }
+
+    fn fabric_id(&self) -> u64 {
+        Self::FABRIC
+    }
+
+    fn join(&self, target: PairingTarget) -> Result<(), String> {
+        let device = self
+            .devices
+            .borrow()
+            .iter()
+            .find(|device| device.answers_to(&target))
+            .cloned()
+            .ok_or("no commissionable device answers to the pairing target")?;
+        let index = device.add_fabric(Self::VENDOR, Self::FABRIC, Self::NODE, "other");
+        *self.joined.borrow_mut() = Some((device, index));
+        Ok(())
+    }
+
+    fn open_window(&self) -> PairingTarget {
+        let joined = self.joined.borrow();
+        let (device, _) = joined.as_ref().expect("the administrator joined a device");
+        PairingTarget::Code(device.open_enhanced_window(MIN_WINDOW_TIMEOUT).manual_code)
+    }
+
+    fn set_on_off(&self, endpoint: EndpointId, on: bool) -> bool {
+        let joined = self.joined.borrow();
+        let Some((device, index)) = joined.as_ref() else {
+            return false;
+        };
+        device.is_online()
+            && device.fabric_indices().contains(index)
+            && device
+                .set_attribute(
+                    ConcreteAttributePath::new(endpoint, light::ON_OFF, light::ON_OFF_ATTRIBUTE),
+                    Value::Bool(on),
+                )
+                .is_ok()
     }
 }
 
@@ -270,7 +346,20 @@ fn controller_contract_uses_only_the_facade() {
 /// rule, and the cases about other rules still pass.
 #[test]
 fn broken_engines_fail_the_suite() {
-    let expectations: [(Fault, &[&str], &[&str]); 4] = [
+    let expectations: [(Fault, &[&str], &[&str]); 6] = [
+        (
+            Fault::HidesOtherFabrics,
+            &[
+                "another_administrator_joins_through_the_window_and_is_removed",
+                "device_of_another_administrator_is_joined_through_its_window",
+            ],
+            &["window_opens_with_fresh_codes_and_closes"],
+        ),
+        (
+            Fault::ReusesTheWindowCodes,
+            &["window_opens_with_fresh_codes_and_closes"],
+            &["another_administrator_joins_through_the_window_and_is_removed"],
+        ),
         (
             Fault::IgnoresThePolicy,
             &["attestation_findings_are_rejected_by_default_and_named"],
@@ -333,6 +422,8 @@ struct FaultyEngine {
 struct FaultyRunning {
     inner: Box<dyn ControllerRunning>,
     fault: Fault,
+    /// The first window it opened, whose codes [`Fault::ReusesTheWindowCodes`] repeats.
+    first_window: Mutex<Option<OpenedWindow>>,
 }
 
 impl ControllerEngine for FaultyEngine {
@@ -346,6 +437,7 @@ impl ControllerEngine for FaultyEngine {
             let running: Box<dyn ControllerRunning> = Box::new(FaultyRunning {
                 inner,
                 fault: self.fault,
+                first_window: Mutex::new(None),
             });
             Ok(running)
         })
@@ -405,6 +497,47 @@ impl ControllerRunning for FaultyRunning {
 
     fn forget(&self, node: NodeId) -> BoxFuture<'_, Result<(), Error>> {
         self.inner.forget(node)
+    }
+
+    fn open_commissioning_window(
+        &self,
+        node: NodeId,
+        timeout: Duration,
+    ) -> BoxFuture<'_, Result<OpenedWindow, Error>> {
+        Box::pin(async move {
+            let opened = self.inner.open_commissioning_window(node, timeout).await?;
+            if self.fault != Fault::ReusesTheWindowCodes {
+                return Ok(opened);
+            }
+            let mut first = self
+                .first_window
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let first = first.get_or_insert_with(|| opened.clone());
+            Ok(OpenedWindow {
+                manual_code: first.manual_code.clone(),
+                qr_text: first.qr_text.clone(),
+                ..opened
+            })
+        })
+    }
+
+    fn close_commissioning_window(&self, node: NodeId) -> BoxFuture<'_, Result<(), Error>> {
+        self.inner.close_commissioning_window(node)
+    }
+
+    fn fabrics(&self, node: NodeId) -> BoxFuture<'_, Result<Vec<NodeFabric>, Error>> {
+        Box::pin(async move {
+            let mut fabrics = self.inner.fabrics(node).await?;
+            if self.fault == Fault::HidesOtherFabrics {
+                fabrics.retain(|fabric| fabric.ours);
+            }
+            Ok(fabrics)
+        })
+    }
+
+    fn remove_fabric(&self, node: NodeId, fabric: FabricIndex) -> BoxFuture<'_, Result<(), Error>> {
+        self.inner.remove_fabric(node, fabric)
     }
 
     fn read(

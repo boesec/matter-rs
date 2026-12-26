@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use matter_rs_engine::contract::block_on_within;
 use matter_rs_engine::contract::controller::{
-    ControllerFixture, ControllerUnderTest, DeviceUnderControl, NodeUnderController,
+    ControllerFixture, ControllerUnderTest, DeviceUnderControl, NodeUnderController, OtherAdmin,
 };
 use matter_rs_engine::testing::block_on;
 use matter_rs_engine::{
@@ -375,6 +375,111 @@ impl ControllerFixture for Fixture {
 
     fn light(&self) -> Box<dyn DeviceUnderControl> {
         Box::new(Light::new())
+    }
+
+    fn other_admin(&self) -> Box<dyn OtherAdmin> {
+        Box::new(SecondAdmin::new())
+    }
+}
+
+/// Another administrator: a second node of this engine with a controller and a fabric of its
+/// own, on the same network as the fixture's. Nothing is simulated here either.
+pub(crate) struct SecondAdmin {
+    /// Kept for as long as its node runs: an engine that is dropped stops its node.
+    _engine: Fixture,
+    node: Box<dyn Running>,
+    controller: Box<dyn ControllerRunning>,
+}
+
+impl SecondAdmin {
+    const VENDOR: VendorId = VendorId::new(0xFFF2);
+    const FABRIC: u64 = 0x0B;
+    /// The node id it gives the device it joins.
+    const NODE: NodeId = NodeId::new(0x21);
+    /// How long one of its requests may take; a device that dropped its fabric is only known
+    /// to be gone after the retransmissions and one more attempt to reach it.
+    const TIMEOUT: Duration = Duration::from_secs(120);
+
+    pub(crate) fn new() -> Self {
+        let fixture = Fixture {
+            engine: RsMatterEngine::new(),
+            identity: identity("other-admin"),
+        };
+        let node = fixture.start(Arc::new(MemoryStorage::new()));
+        let controller = block_on_within(
+            ControllerFixture::engine(&fixture).start_controller(
+                matter_rs_engine::ControllerIdentity {
+                    fabric_id: Self::FABRIC,
+                    node_id: NodeId::new(0x0002_B669),
+                    vendor_id: Self::VENDOR,
+                    fabric_label: String::from("other"),
+                },
+                fixture.trust(),
+            ),
+            NODE_TIMEOUT,
+        )
+        .expect("the other administrator's controller starts");
+        Self {
+            _engine: fixture,
+            node,
+            controller,
+        }
+    }
+}
+
+impl Drop for SecondAdmin {
+    fn drop(&mut self) {
+        let _ = block_on_within(self.controller.stop(), NODE_TIMEOUT);
+        let _ = block_on_within(self.node.stop(), NODE_TIMEOUT);
+    }
+}
+
+impl OtherAdmin for SecondAdmin {
+    fn vendor_id(&self) -> VendorId {
+        Self::VENDOR
+    }
+
+    fn fabric_id(&self) -> u64 {
+        Self::FABRIC
+    }
+
+    fn join(&self, target: PairingTarget) -> Result<(), String> {
+        block_on_within(
+            self.controller.commission(
+                target,
+                Self::NODE,
+                AttestationPolicy::accepting([AttestationFindingKind::UnknownRoot]),
+            ),
+            Self::TIMEOUT,
+        )
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+    }
+
+    fn open_window(&self) -> PairingTarget {
+        let window = block_on_within(
+            self.controller
+                .open_commissioning_window(Self::NODE, matter_rs_engine::MIN_WINDOW_TIMEOUT),
+            Self::TIMEOUT,
+        )
+        .expect("the other administrator opens a window");
+        // The QR text carries the whole discriminator, which names the device among the
+        // commissionable nodes of the test run.
+        PairingTarget::Code(window.qr_text)
+    }
+
+    fn set_on_off(&self, endpoint: EndpointId, on: bool) -> bool {
+        let command = if on { ON } else { OFF };
+        block_on_within(
+            self.controller.invoke(
+                Self::NODE,
+                CommandPath::new(endpoint, ON_OFF, command),
+                Value::Null,
+                None,
+            ),
+            Self::TIMEOUT,
+        )
+        .is_ok_and(|result| result.is_success())
     }
 }
 
@@ -915,6 +1020,176 @@ fn controller_logs_contain_no_secret() {
                 !line.contains(&rendering),
                 "identity protection key in log: {line}"
             );
+        }
+    }
+}
+
+/// No log line carries what a commissioning window is opened with, at any level: neither of
+/// its pairing codes, nor its passcode. The verifier of the passcode is in no line of this
+/// crate. rs-matter prints the command that carries it when it logs at `debug` or `trace`,
+/// the levels at which it prints every message: here that is the light, a node of the same
+/// engine, which prints the command it receives (the service keeps rs-matter above these
+/// levels unless `log.engine_level` says otherwise). The window is opened,
+/// refused a second time, closed, opened again and used by another administrator, whose
+/// fabric is then listed and removed.
+#[test]
+fn window_logs_contain_no_secret() {
+    const NODE: NodeId = NodeId::new(0x25);
+    let capture = capture();
+    let _recording = capture.record();
+    let fixture = Fixture::new();
+    // The state on disk, as a service has it.
+    let directory = std::env::temp_dir().join(format!(
+        "matter-rs-window-secrets-{}-{}",
+        std::process::id(),
+        unique_discriminator()
+    ));
+    let _ = std::fs::remove_dir_all(&directory);
+    let storage: Arc<dyn Storage> =
+        Arc::new(matter_rs_engine::DirectoryStorage::open(&directory).unwrap());
+    let (node, controller) = started(&fixture, storage);
+    let light = Light::new();
+    block_on_within(
+        controller.commission(light.pairing_target(), NODE, accepting()),
+        COMMISSION_TIMEOUT,
+    )
+    .expect("the light is commissioned");
+
+    let open = || {
+        block_on_within(
+            controller.open_commissioning_window(NODE, matter_rs_engine::MIN_WINDOW_TIMEOUT),
+            COMMISSION_TIMEOUT,
+        )
+    };
+    let first = open().expect("the window is opened");
+    let refused = open().expect_err("a second window is refused");
+    block_on_within(
+        controller.close_commissioning_window(NODE),
+        COMMISSION_TIMEOUT,
+    )
+    .expect("the window is closed");
+    let second = open().expect("the window is opened again");
+    let other = SecondAdmin::new();
+    other
+        .join(PairingTarget::Code(second.qr_text.clone()))
+        .expect("the other administrator joins");
+    let fabrics = block_on_within(controller.fabrics(NODE), COMMISSION_TIMEOUT)
+        .expect("the fabrics are listed");
+    let theirs = fabrics
+        .iter()
+        .find(|fabric| !fabric.ours)
+        .expect("the other fabric");
+    block_on_within(
+        controller.remove_fabric(NODE, theirs.index),
+        COMMISSION_TIMEOUT,
+    )
+    .expect("the other fabric is removed");
+    drop(other);
+    stop(&*node);
+
+    let mut codes = Vec::new();
+    for window in [&first, &second] {
+        let manual = window.manual_code.expose().clone();
+        let qr = window.qr_text.expose().clone();
+        // Also without its prefix, and the manual code as people write it.
+        codes.push(qr.trim_start_matches("MT:").to_owned());
+        codes.push(format!(
+            "{}-{}-{}",
+            &manual[..4],
+            &manual[4..7],
+            &manual[7..]
+        ));
+        codes.push(manual);
+        codes.push(qr);
+    }
+    let shown = format!("{first:?} {second:?} {refused} {refused:?} {fabrics:?}");
+    for code in &codes {
+        assert!(!shown.contains(code.as_str()), "secret shown: {shown}");
+    }
+
+    let drawn = crate::controller::admin::drawn::all();
+    assert!(drawn.len() >= 2, "the windows of this test were drawn");
+
+    // Nothing of a window is in the engine's state: the engine keeps none of it.
+    let mut files = Vec::new();
+    let mut pending = vec![directory.clone()];
+    while let Some(next) = pending.pop() {
+        for entry in std::fs::read_dir(&next).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    assert!(!files.is_empty(), "the controller has state on disk");
+    for file in &files {
+        let content = std::fs::read(file).unwrap();
+        let holds = |needle: &[u8]| content.windows(needle.len()).any(|part| part == needle);
+        for code in &codes {
+            assert!(
+                !holds(code.as_bytes()),
+                "pairing code in {}",
+                file.display()
+            );
+        }
+        for (passcode, verifier) in &drawn {
+            assert!(!holds(verifier), "verifier in {}", file.display());
+            assert!(
+                !holds(&verifier[..32]) && !holds(&verifier[32..]),
+                "a part of a verifier in {}",
+                file.display()
+            );
+            if *passcode >= 1_000_000 {
+                assert!(
+                    !holds(passcode.to_string().as_bytes()),
+                    "passcode in {}",
+                    file.display()
+                );
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&directory);
+    let lines = capture.lines();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("commissioning window opened on node")),
+        "the window logged nothing; the capture is not installed"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("DEBUG") || line.starts_with("TRACE")),
+        "nothing was logged at debug"
+    );
+    for line in &lines {
+        for code in &codes {
+            assert!(!line.contains(code.as_str()), "pairing code in log: {line}");
+        }
+        let message_dump = (line.starts_with("TRACE") || line.starts_with("DEBUG"))
+            && [
+                "OpenCommissioningWindow",
+                "Invoke request",
+                "packet",
+                "payload",
+            ]
+            .iter()
+            .any(|marker| line.contains(marker));
+        for (passcode, verifier) in &drawn {
+            // A passcode of few digits is in any text by chance.
+            if *passcode >= 1_000_000 {
+                assert!(
+                    !line.contains(&passcode.to_string()),
+                    "passcode in log: {line}"
+                );
+            }
+            if !message_dump {
+                for rendering in renderings(verifier) {
+                    assert!(!line.contains(&rendering), "verifier in log: {line}");
+                }
+            }
         }
     }
 }

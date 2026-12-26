@@ -12,6 +12,11 @@
 //!
 //! The pairing code of a commissioning arrives in a request body and goes to the source. It
 //! is never logged and no answer carries it.
+//!
+//! The pairing codes of a commissioning window the controller opened on a device are the
+//! answer to the request that opened it, for a caller with the token, once: no other route
+//! gives them out again. That a window was asked for is logged with who asked; the answer
+//! never is.
 
 use axum::Json;
 use axum::body::Bytes;
@@ -33,16 +38,26 @@ use crate::source::ControllerFailure;
 #[must_use]
 pub fn status_of(code: &str) -> StatusCode {
     match code {
-        "invalid_request" | "unsupported_version" => StatusCode::BAD_REQUEST,
+        // A removal that was not confirmed lacks a part of the request.
+        "invalid_request" | "unsupported_version" | "confirmation_missing" => {
+            StatusCode::BAD_REQUEST
+        }
         "forbidden" => StatusCode::FORBIDDEN,
         "body_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
-        "unknown_node" | "unknown_commissioning" => StatusCode::NOT_FOUND,
-        "not_controller_mode" | "commissioning_in_progress" | "too_many_nodes" => {
-            StatusCode::CONFLICT
-        }
+        "unknown_node" | "unknown_commissioning" | "unknown_admin" => StatusCode::NOT_FOUND,
+        "not_controller_mode"
+        | "commissioning_in_progress"
+        | "too_many_nodes"
+        | "window_already_open"
+        | "no_window_open"
+        | "own_fabric"
+        | "admin_changed" => StatusCode::CONFLICT,
         "invalid_pairing_code" => StatusCode::UNPROCESSABLE_ENTITY,
+        // A device of the controller answered and refused.
+        "device_refused" => StatusCode::BAD_GATEWAY,
         "controller_unavailable" | "stopping" | "busy" => StatusCode::SERVICE_UNAVAILABLE,
-        "timeout" => StatusCode::GATEWAY_TIMEOUT,
+        // The controller, or a device of it, did not answer.
+        "timeout" | "node_unreachable" => StatusCode::GATEWAY_TIMEOUT,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -250,6 +265,90 @@ pub(super) async fn remove(
     }
 }
 
+/// Opens a commissioning window on the device of a node. The answer carries the pairing
+/// codes of the window, which are given out this once.
+pub(super) async fn open_window(
+    State(state): State<AppState>,
+    Path(node): Path<String>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    // Who asked is logged; the answer, which holds the pairing codes, never is.
+    log::info!(
+        "management API: commissioning window on a node requested by {}",
+        peer_text(peer.map(|Extension(ConnectInfo(peer))| peer))
+    );
+    let result = async {
+        let mut arguments = arguments(body)?;
+        arguments.insert(String::from("node"), id(&node, "the node id")?);
+        call(&state, "window_open", arguments).await
+    };
+    answer(result.await)
+}
+
+pub(super) async fn close_window(
+    State(state): State<AppState>,
+    Path(node): Path<String>,
+) -> Response {
+    let result = async {
+        let mut arguments = Map::new();
+        arguments.insert(String::from("node"), id(&node, "the node id")?);
+        call(&state, "window_close", arguments).await
+    };
+    answer(result.await)
+}
+
+pub(super) async fn admins(State(state): State<AppState>, Path(node): Path<String>) -> Response {
+    let result = async {
+        let mut arguments = Map::new();
+        arguments.insert(String::from("node"), id(&node, "the node id")?);
+        call(&state, "admins", arguments).await
+    };
+    answer(result.await)
+}
+
+/// Removes another administrator from the device of a node. The query repeats the vendor
+/// id and the fabric id of the entry, as the list showed them: that is the confirmation,
+/// and the source refuses a removal without it or with one the device no longer matches.
+pub(super) async fn remove_admin(
+    State(state): State<AppState>,
+    Path((node, fabric_index)): Path<(String, String)>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    uri: Uri,
+) -> Response {
+    log::info!(
+        "management API: removal of an administrator requested by {}",
+        peer_text(peer.map(|Extension(ConnectInfo(peer))| peer))
+    );
+    let result = async {
+        let mut arguments = Map::new();
+        arguments.insert(String::from("node"), id(&node, "the node id")?);
+        arguments.insert(
+            String::from("fabric_index"),
+            id(&fabric_index, "the fabric index")?,
+        );
+        for pair in uri.query().unwrap_or("").split('&') {
+            match pair.split_once('=') {
+                Some(("vendor_id", vendor)) => {
+                    arguments.insert(String::from("vendor_id"), id(vendor, "`vendor_id`")?);
+                }
+                // The hexadecimal digits of the fabric id, as the list gives them.
+                Some(("fabric_id", fabric)) => {
+                    arguments.insert(String::from("fabric_id"), json!(fabric));
+                }
+                _ if pair.is_empty() => {}
+                _ => {
+                    return Err(invalid(
+                        "the query parameters are `vendor_id` and `fabric_id`",
+                    ));
+                }
+            }
+        }
+        call(&state, "admin_remove", arguments).await
+    };
+    answer(result.await)
+}
+
 #[cfg(test)]
 mod tests {
     use axum::http::StatusCode;
@@ -272,6 +371,14 @@ mod tests {
             ("timeout", StatusCode::GATEWAY_TIMEOUT),
             ("body_too_large", StatusCode::PAYLOAD_TOO_LARGE),
             ("storage", StatusCode::INTERNAL_SERVER_ERROR),
+            ("window_already_open", StatusCode::CONFLICT),
+            ("no_window_open", StatusCode::CONFLICT),
+            ("own_fabric", StatusCode::CONFLICT),
+            ("admin_changed", StatusCode::CONFLICT),
+            ("unknown_admin", StatusCode::NOT_FOUND),
+            ("confirmation_missing", StatusCode::BAD_REQUEST),
+            ("device_refused", StatusCode::BAD_GATEWAY),
+            ("node_unreachable", StatusCode::GATEWAY_TIMEOUT),
             ("internal", StatusCode::INTERNAL_SERVER_ERROR),
             (
                 "a code of a later version",

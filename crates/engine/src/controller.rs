@@ -76,6 +76,19 @@
 //! - **Capacity is reported, not hidden.** [`ControllerEngine::controller_capabilities`] states
 //!   the limits; an operation beyond one fails with [`Error::CapacityExceeded`] and changes
 //!   nothing.
+//! - **A window the controller opens has a code of its own.**
+//!   [`ControllerRunning::open_commissioning_window`] opens an enhanced commissioning window on
+//!   a node of the controller's fabric. The engine draws a fresh passcode and discriminator for
+//!   every window, computes what the device needs to check them, and hands the pairing codes
+//!   back once, as [`Secret`]s; it keeps nothing of them. A device that has a window open
+//!   already is [`Error::WindowAlreadyOpen`] and keeps the window it has.
+//!   [`ControllerRunning::close_commissioning_window`] closes the window early.
+//! - **Other administrators are seen, and only they are removed.**
+//!   [`ControllerRunning::fabrics`] reads every fabric a node is on, those of other
+//!   administrators included, and says which one is the controller's.
+//!   [`ControllerRunning::remove_fabric`] takes another administrator's fabric off the node;
+//!   the controller's own is refused with [`Error::OwnFabric`], because leaving a node is
+//!   [`ControllerRunning::decommission`].
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
@@ -88,8 +101,8 @@ use core::time::Duration;
 use crate::engine::{BoxFuture, StopReason, Window};
 use crate::error::Error;
 use crate::id::{
-    AttributeId, ClusterId, CommandId, DeviceTypeId, EndpointId, EventId, NodeId, ProductId,
-    SubscriptionId, VendorId,
+    AttributeId, ClusterId, CommandId, DeviceTypeId, EndpointId, EventId, FabricIndex, NodeId,
+    ProductId, SubscriptionId, VendorId,
 };
 use crate::secret::Secret;
 use crate::status::Status;
@@ -200,6 +213,60 @@ pub trait ControllerRunning: Send + Sync {
     ///
     /// [`Error::NotRunning`] after `stop`.
     fn forget(&self, node: NodeId) -> BoxFuture<'_, Result<(), Error>>;
+
+    /// Opens an enhanced commissioning window on `node` for `timeout`, so that another
+    /// administrator can commission the device into its fabric as well. The pairing codes of
+    /// the window are drawn for this window and returned once; the engine does not keep them.
+    /// The device closes the window by itself after `timeout` or when it was commissioned.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidRequest`] for a `timeout` outside [`MIN_WINDOW_TIMEOUT`] to
+    /// [`MAX_WINDOW_TIMEOUT`] (nothing is sent then), [`Error::WindowAlreadyOpen`] when the
+    /// device has a window open, [`Error::NodeUnreachable`], [`Error::InteractionRefused`]
+    /// when the device refuses for another reason, [`Error::NotRunning`] after `stop`.
+    fn open_commissioning_window(
+        &self,
+        node: NodeId,
+        timeout: Duration,
+    ) -> BoxFuture<'_, Result<OpenedWindow, Error>>;
+
+    /// Closes the commissioning window that is open on `node`, whoever opened it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoWindowOpen`] when the device has none open, [`Error::NodeUnreachable`],
+    /// [`Error::InteractionRefused`], [`Error::NotRunning`] after `stop`.
+    fn close_commissioning_window(&self, node: NodeId) -> BoxFuture<'_, Result<(), Error>>;
+
+    /// Reads the fabrics `node` is on from the device: the controller's own and those of every
+    /// other administrator. Nothing is cached; every call asks the device.
+    ///
+    /// What a device leaves out of an entry is `None` there. An entry without a fabric index
+    /// names nothing that could be acted on and is left out.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NodeUnreachable`], [`Error::InteractionRefused`] when the device does not
+    /// serve the list, an engine error when what it serves cannot be read or does not show
+    /// which fabric is the controller's (a list without it would let the controller's own
+    /// fabric pass as another administrator), [`Error::NotRunning`] after `stop`.
+    fn fabrics(&self, node: NodeId) -> BoxFuture<'_, Result<Vec<NodeFabric>, Error>>;
+
+    /// Takes the fabric with the index `fabric` off `node`: the administrator of that fabric
+    /// loses the device. The controller's own fabric is never removed this way.
+    ///
+    /// The index is the device's and may name another fabric than it did when the caller read
+    /// the list; a caller that acts for a person reads [`fabrics`](ControllerRunning::fabrics)
+    /// right before and compares what the person confirmed.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OwnFabric`] when the index is the controller's own fabric on the device,
+    /// [`Error::UnknownFabric`] when the device has no fabric with the index,
+    /// [`Error::NodeUnreachable`], [`Error::InteractionRefused`], [`Error::NotRunning`] after
+    /// `stop`.
+    fn remove_fabric(&self, node: NodeId, fabric: FabricIndex) -> BoxFuture<'_, Result<(), Error>>;
 
     /// Reads attributes of `node`. Every concrete path yields one report, a value with its
     /// data version or a status; a wildcard path yields a report for every attribute that
@@ -672,6 +739,54 @@ pub struct CommissionedNode {
     pub product_id: Option<ProductId>,
     /// The attestation findings the policy accepted; empty for a clean attestation.
     pub findings: Vec<AttestationFinding>,
+}
+
+/// The shortest time a commissioning window may be opened for: the minimum the Matter
+/// specification gives the `CommissioningTimeout` of `OpenCommissioningWindow`.
+pub const MIN_WINDOW_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// The longest time a commissioning window may be opened for: what the specification lets a
+/// device limit the cumulative fail-safe to at least.
+pub const MAX_WINDOW_TIMEOUT: Duration = Duration::from_secs(900);
+
+/// A commissioning window the controller opened on a node, with what another administrator
+/// joins through it.
+///
+/// Both codes carry the passcode of the window and are secrets: the `Debug` output shows
+/// neither. They exist in this value only; the engine keeps no copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenedWindow {
+    /// The 11-digit manual pairing code of the window.
+    pub manual_code: Secret<String>,
+    /// The text of the window's QR code (`MT:...`).
+    pub qr_text: Secret<String>,
+    /// The 12-bit discriminator the device announces the window with. It is in both codes
+    /// and no secret: the device broadcasts it while the window is open.
+    pub discriminator: u16,
+    /// How long the device keeps the window open.
+    pub timeout: Duration,
+}
+
+/// A fabric a node is on, as the node reports it: one administrator of the device.
+///
+/// Everything but the index is what the device said and is `None` when it did not say it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeFabric {
+    /// The index of the fabric on the device. It names the fabric in
+    /// [`ControllerRunning::remove_fabric`] and means nothing on another device.
+    pub index: FabricIndex,
+    /// The vendor id of the fabric's administrator.
+    pub vendor_id: Option<VendorId>,
+    /// The fabric id.
+    pub fabric_id: Option<u64>,
+    /// The node id the device has on the fabric.
+    pub node_id: Option<NodeId>,
+    /// The label the administrator gave the fabric.
+    pub label: Option<String>,
+    /// The public key of the fabric's root certificate.
+    pub root_public_key: Option<Vec<u8>>,
+    /// Whether this is the controller's own fabric.
+    pub ours: bool,
 }
 
 /// A status a device gave, as it came over the wire.
@@ -1159,7 +1274,7 @@ mod tests {
         AttestationFinding, AttestationFindingKind, AttestationPolicy, AttributePath,
         Commissionable, CommissionableFilter, CommissioningStep, ConcreteAttributePath,
         ConcreteEventPath, ControllerCapabilities, Discriminator, EventPath, InvokeResult,
-        PairingTarget, PeerStatus,
+        MAX_WINDOW_TIMEOUT, MIN_WINDOW_TIMEOUT, OpenedWindow, PairingTarget, PeerStatus,
     };
     use crate::engine::Window;
     use crate::id::{AttributeId, ClusterId, CommandId, EndpointId, EventId, ProductId, VendorId};
@@ -1198,6 +1313,23 @@ mod tests {
         );
         assert!(!output.contains("20202021"), "{output}");
         assert!(!output.contains("20_202_021"), "{output}");
+    }
+
+    #[test]
+    fn opened_window_debug_shows_neither_code() {
+        let window = OpenedWindow {
+            manual_code: Secret::new(String::from("34970112332")),
+            qr_text: Secret::new(String::from("MT:Y.K9042C00KA0648G00")),
+            discriminator: 3840,
+            timeout: MAX_WINDOW_TIMEOUT,
+        };
+        let output = format!("{window:?} {window:#?}");
+        assert!(output.contains(REDACTED));
+        assert!(output.contains("900"), "the timeout is no secret: {output}");
+        assert!(!output.contains("3497"), "{output}");
+        assert!(!output.contains("MT:"), "{output}");
+        assert!(!output.contains("K9042C"), "{output}");
+        assert!(MIN_WINDOW_TIMEOUT < MAX_WINDOW_TIMEOUT);
     }
 
     #[test]

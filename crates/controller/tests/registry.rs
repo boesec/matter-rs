@@ -20,9 +20,9 @@ use matter_rs_engine::{
     AttestationPolicy, AttributePath, AttributeReport, AttributeWrite, BoxFuture, CommandPath,
     Commissionable, CommissionableFilter, CommissionedNode, ConcreteAttributePath,
     ConcreteEventPath, ControllerCapabilities, ControllerEvent, ControllerFabricInfo,
-    ControllerRunning, EndpointId, EventOutcome, EventPriority, InvokeResult, NodeId,
-    PairingTarget, Status, StopReason, Storage, SubscribeRequest, SubscriptionId, Value,
-    WriteResult,
+    ControllerRunning, EndpointId, EventOutcome, EventPriority, FabricIndex, InvokeResult,
+    NodeFabric, NodeId, OpenedWindow, PairingTarget, Status, StopReason, Storage, SubscribeRequest,
+    SubscriptionId, Value, WriteResult,
 };
 
 type EngineError = matter_rs_engine::Error;
@@ -780,6 +780,30 @@ impl ControllerRunning for NeverForgets<'_> {
 
     fn forget(&self, _node: NodeId) -> BoxFuture<'_, Result<(), EngineError>> {
         Box::pin(std::future::pending())
+    }
+
+    fn open_commissioning_window(
+        &self,
+        node: NodeId,
+        timeout: Duration,
+    ) -> BoxFuture<'_, Result<OpenedWindow, EngineError>> {
+        self.0.open_commissioning_window(node, timeout)
+    }
+
+    fn close_commissioning_window(&self, node: NodeId) -> BoxFuture<'_, Result<(), EngineError>> {
+        self.0.close_commissioning_window(node)
+    }
+
+    fn fabrics(&self, node: NodeId) -> BoxFuture<'_, Result<Vec<NodeFabric>, EngineError>> {
+        self.0.fabrics(node)
+    }
+
+    fn remove_fabric(
+        &self,
+        node: NodeId,
+        fabric: FabricIndex,
+    ) -> BoxFuture<'_, Result<(), EngineError>> {
+        self.0.remove_fabric(node, fabric)
     }
 
     fn read(

@@ -182,6 +182,8 @@ A device whose attestation is not accepted is not commissioned; the answer names
 
 `remove` asks the device to drop the controller's fabric and deletes the node in any case. When the device cannot be told, it says so: the device then still holds the fabric until it is reset.
 
+`window open` opens a commissioning window on a device of the controller, so that another ecosystem can add it as well, and prints the pairing codes of that window: the manual code and the text of the QR code. They are made for this one window, are printed this once and are stored nowhere; the window closes by itself after 15 minutes (`--minutes`, 3 to 15) or with `window close`. `admins list` reads from the device which administrators it has, this controller among them; `admins remove` takes another one off the device after a confirmation that names it (`--yes` skips the question), and never the controller itself.
+
 How it works: `matter-rs run` in controller mode listens on the Unix socket control.sock in its state directory, which only the user of the service and root can open. Run the command as one of them. The state directory is taken from the configuration file; name it with --state-dir when the command's environment differs from the service's. The management API offers the same operations under /api/v1/controller.
 
 With --json the answer is printed as one JSON object on standard output; a failure is `{\"error\": {\"code\": ..., \"message\": ...}}` and the message also goes to standard error.
@@ -247,6 +249,77 @@ enum NodesCommand {
         /// How many seconds to wait for the device, up to 300.
         #[arg(long, value_name = "SECONDS", default_value_t = 30, value_parser = clap::value_parser!(u64).range(0..=300))]
         wait: u64,
+    },
+    /// Open or close a commissioning window on a node, so that another ecosystem can add
+    /// the device as well.
+    Window {
+        #[command(subcommand)]
+        command: NodeWindowCommand,
+    },
+    /// List the administrators of a node, or remove another administrator from it.
+    Admins {
+        #[command(subcommand)]
+        command: NodeAdminsCommand,
+    },
+}
+
+#[cfg(feature = "role-controller")]
+#[derive(Debug, Subcommand)]
+enum NodeWindowCommand {
+    /// Open a commissioning window on the device and print its pairing codes, once. The
+    /// codes are made for this window and end with it.
+    Open {
+        /// The node id.
+        #[arg(value_name = "NODE")]
+        node: u64,
+        /// How many minutes the window stays open, 3 to 15.
+        #[arg(long, value_name = "MINUTES", default_value_t = 15, value_parser = clap::value_parser!(u64).range(3..=15))]
+        minutes: u64,
+    },
+    /// Close the commissioning window that is open on the device.
+    Close {
+        /// The node id.
+        #[arg(value_name = "NODE")]
+        node: u64,
+    },
+}
+
+/// Reads a fabric id as the list prints it: hexadecimal digits.
+#[cfg(feature = "role-controller")]
+fn fabric_id_argument(text: &str) -> Result<u64, String> {
+    control::protocol::parse_fabric_id(text)
+        .ok_or_else(|| String::from("a fabric id is 1 to 16 hexadecimal digits"))
+}
+
+#[cfg(feature = "role-controller")]
+#[derive(Debug, Subcommand)]
+enum NodeAdminsCommand {
+    /// List the administrators the device has now: this controller and every other one.
+    List {
+        /// The node id.
+        #[arg(value_name = "NODE")]
+        node: u64,
+    },
+    /// Remove another administrator from the device, after a confirmation. This
+    /// controller's own entry is refused: `nodes remove` takes the controller off a device.
+    Remove {
+        /// The node id.
+        #[arg(value_name = "NODE")]
+        node: u64,
+        /// The fabric index of the administrator, as `admins list` prints it.
+        #[arg(value_name = "INDEX", value_parser = clap::value_parser!(u8).range(1..=254))]
+        fabric_index: u8,
+        /// Remove only when the entry has this vendor id. Without it, the vendor id the
+        /// device lists now is taken.
+        #[arg(long, value_name = "ID")]
+        vendor_id: Option<u16>,
+        /// Remove only when the entry has this fabric id (hexadecimal, as the list prints
+        /// it). Without it, the fabric id the device lists now is taken.
+        #[arg(long, value_name = "HEX", value_parser = fabric_id_argument)]
+        fabric_id: Option<u64>,
+        /// Do not ask for the confirmation.
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -457,6 +530,31 @@ fn nodes(
             node,
             wait: Duration::from_secs(wait),
         }),
+        NodesCommand::Window {
+            command: NodeWindowCommand::Open { node, minutes },
+        } => Action::Ask(Request::WindowOpen { node, minutes }),
+        NodesCommand::Window {
+            command: NodeWindowCommand::Close { node },
+        } => Action::Ask(Request::WindowClose(node)),
+        NodesCommand::Admins {
+            command: NodeAdminsCommand::List { node },
+        } => Action::Ask(Request::Admins(node)),
+        NodesCommand::Admins {
+            command:
+                NodeAdminsCommand::Remove {
+                    node,
+                    fabric_index,
+                    vendor_id,
+                    fabric_id,
+                    yes,
+                },
+        } => Action::RemoveAdmin {
+            node,
+            fabric_index,
+            vendor_id,
+            fabric_id,
+            yes,
+        },
     };
     control::client::run(config, state_dir, action, json)
 }

@@ -684,6 +684,240 @@ paths:
                 $ref: "#/components/schemas/Error"
         "503":
           $ref: "#/components/responses/ControllerUnavailable"
+  /api/v1/controller/nodes/{node}/window:
+    post:
+      operationId: openNodeCommissioningWindow
+      summary: Opens a commissioning window on the device of a node.
+      description: |
+        Lets another ecosystem add a device of the controller as a further administrator. The
+        controller opens an enhanced commissioning window on the device with a passcode drawn
+        for this window alone; the device's own setup code is not used and need not be known.
+
+        The answer carries the pairing codes of the window, as the manual code and as the text
+        of the QR code. **This is the only time they are given out**: the service does not
+        keep them, no other operation returns them, and they are in no log. Whoever reads the
+        answer can commission the device while the window is open, so the operation always
+        needs the token.
+
+        The window closes by itself after `minutes`, when a commissioning through it has
+        succeeded, or with the DELETE of this path. A device has one window at a time.
+      parameters:
+        - $ref: "#/components/parameters/Node"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                minutes:
+                  description: How long the window stays open. Anything else is refused.
+                  type: integer
+                  minimum: 3
+                  maximum: 15
+                  default: 15
+      responses:
+        "200":
+          description: The window is open; its pairing codes.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenedWindow"
+        "400":
+          $ref: "#/components/responses/ControllerInvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/UnknownNode"
+        "409":
+          description: |
+            `window_already_open` (with `node`): the device has a window open already,
+            whoever opened it, or is being commissioned. Nothing was changed; the codes of a
+            window another administrator opened are not known here. Or `not_controller_mode`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/BodyTooLarge"
+        "502":
+          $ref: "#/components/responses/DeviceRefused"
+        "503":
+          $ref: "#/components/responses/ControllerUnavailable"
+        "504":
+          $ref: "#/components/responses/NodeUnreachable"
+    delete:
+      operationId: closeNodeCommissioningWindow
+      summary: Closes the commissioning window that is open on the device of a node.
+      description: |
+        Closes the window before its time is up, whoever opened it. Always needs the token.
+      parameters:
+        - $ref: "#/components/parameters/Node"
+      responses:
+        "200":
+          description: The window is closed.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [node, closed]
+                properties:
+                  node:
+                    type: integer
+                  closed:
+                    type: boolean
+                    const: true
+        "400":
+          $ref: "#/components/responses/ControllerInvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/UnknownNode"
+        "409":
+          description: |
+            `no_window_open` (with `node`): the device has no window open. Or
+            `not_controller_mode`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "502":
+          $ref: "#/components/responses/DeviceRefused"
+        "503":
+          $ref: "#/components/responses/ControllerUnavailable"
+        "504":
+          $ref: "#/components/responses/NodeUnreachable"
+  /api/v1/controller/nodes/{node}/admins:
+    get:
+      operationId: listNodeAdmins
+      summary: The administrators the device of a node has.
+      description: |
+        A Matter device can be administered by several controllers, each with a fabric of its
+        own on the device. The list is read from the device for every request, never from a
+        cache, and holds the controller's own entry (`ours`) and that of every other
+        administrator. Always needs the token.
+      parameters:
+        - $ref: "#/components/parameters/Node"
+      responses:
+        "200":
+          description: The administrators, as the device lists them now.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [node, admins]
+                properties:
+                  node:
+                    type: integer
+                  admins:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/NodeAdmin"
+        "400":
+          $ref: "#/components/responses/ControllerInvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/UnknownNode"
+        "409":
+          $ref: "#/components/responses/NotControllerMode"
+        "502":
+          $ref: "#/components/responses/DeviceRefused"
+        "503":
+          $ref: "#/components/responses/ControllerUnavailable"
+        "504":
+          $ref: "#/components/responses/NodeUnreachable"
+  /api/v1/controller/nodes/{node}/admins/{fabric_index}:
+    delete:
+      operationId: removeNodeAdmin
+      summary: Removes another administrator from the device of a node.
+      description: |
+        The administrator loses the device; this cannot be undone from here. The request is
+        therefore confirmed: the query repeats the `vendor_id` and the `fabric_id` of the
+        entry as the list showed them. The controller reads the list from the device again
+        and removes the entry only when it still has that fabric index, vendor id and fabric
+        id. A fabric index alone would not do: a device hands a freed index out again.
+
+        The controller's own entry is refused; `DELETE /controller/nodes/{node}` takes the
+        controller off a device. Always needs the token.
+      parameters:
+        - $ref: "#/components/parameters/Node"
+        - name: fabric_index
+          in: path
+          required: true
+          description: The fabric index of the administrator, as the list names it.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 254
+        - name: vendor_id
+          in: query
+          description: The vendor id of the entry. Part of the confirmation.
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 65535
+        - name: fabric_id
+          in: query
+          description: The fabric id of the entry, in the hexadecimal digits the list gives. Part of the confirmation.
+          schema:
+            type: string
+            pattern: "^(0[xX])?[0-9a-fA-F]{1,16}$"
+      responses:
+        "200":
+          description: The administrator is removed.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [node, removed]
+                properties:
+                  node:
+                    type: integer
+                  removed:
+                    $ref: "#/components/schemas/NodeAdmin"
+        "400":
+          description: |
+            `confirmation_missing` (with `node` and `fabric_index`): `vendor_id` or
+            `fabric_id` is not given; the device was not asked. Or `invalid_request`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: |
+            `unknown_admin` (with `fabric_index`): the device has no entry with this fabric
+            index. Or `unknown_node`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            `admin_changed` (with `node` and `fabric_index`): the entry with this fabric index
+            is not the confirmed one, or the device does not name its vendor id and fabric id.
+            `own_fabric`: the entry is the controller's own. Nothing was removed in either
+            case. Or `not_controller_mode`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "502":
+          $ref: "#/components/responses/DeviceRefused"
+        "503":
+          $ref: "#/components/responses/ControllerUnavailable"
+        "504":
+          $ref: "#/components/responses/NodeUnreachable"
   /api/v1/controller/discover:
     post:
       operationId: discoverCommissionable
@@ -984,6 +1218,23 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/Error"
+    DeviceRefused:
+      description: |
+        `device_refused` (with `node`): the device answered and refused; the message carries
+        its status.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    NodeUnreachable:
+      description: |
+        `node_unreachable` (with `node`): the device did not answer; it is off the network or
+        no longer knows the controller. `timeout`: the controller did not get to the device in
+        time.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
     UnknownCommissioning:
       description: |
         `unknown_commissioning`: the id is neither the commissioning that runs nor the last one
@@ -1011,7 +1262,7 @@ components:
       additionalProperties:
         description: |
           An error of the controller may carry further members that belong to its code, such as
-          `node`, `commissioning`, `step`, `findings` or `reason`.
+          `node`, `commissioning`, `step`, `findings`, `reason` or `fabric_index`.
     Diagnostic:
       type: object
       required: [file, severity, line, column, message]
@@ -1772,3 +2023,52 @@ components:
         time:
           type: integer
           description: When the removal ended, in seconds since the Unix epoch.
+    OpenedWindow:
+      type: object
+      required: [node, manual_code, qr_text, minutes]
+      properties:
+        node:
+          type: integer
+        manual_code:
+          type: string
+          description: |
+            The manual pairing code of the window, 11 digits. A secret while the window is
+            open: it lets a controller commission the device.
+        qr_text:
+          type: string
+          description: The same as the text of a QR code (`MT:...`). A secret like the manual code.
+        minutes:
+          type: integer
+          description: How long the window stays open.
+    NodeAdmin:
+      type: object
+      required: [fabric_index, ours]
+      description: |
+        One administrator of a device: a fabric the device is on. What the device does not
+        say is null.
+      properties:
+        fabric_index:
+          type: integer
+          minimum: 1
+          maximum: 254
+          description: The device's own number for the entry. It names the entry in a removal.
+        vendor_id:
+          type: [integer, "null"]
+          description: The vendor id of the administrator.
+        fabric_id:
+          type: [string, "null"]
+          description: |
+            The fabric id, as 16 hexadecimal digits: a 64-bit number that JSON numbers do not
+            carry safely.
+        node_id:
+          type: [string, "null"]
+          description: The node id the device has on that fabric, as 16 hexadecimal digits.
+        label:
+          type: [string, "null"]
+          description: The label the administrator gave its fabric; often empty.
+        root_public_key:
+          type: [string, "null"]
+          description: The public key of the fabric's root certificate, in hexadecimal digits.
+        ours:
+          type: boolean
+          description: Whether the entry is this controller's own fabric. Exactly one entry is.

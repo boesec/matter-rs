@@ -9,6 +9,10 @@
 //! through it: change a value, emit an event, take the device off the network, restart it, drop
 //! its sessions, make a commissioning step fail or take time, give it attestation findings,
 //! let it report on a schedule, add and remove endpoints, let it refuse to be decommissioned.
+//! It also plays other administrators: it puts the device on a further fabric
+//! ([`FakeDevice::add_fabric`]), opens an enhanced commissioning window as such an
+//! administrator would ([`FakeDevice::open_enhanced_window`]) and lets the device refuse a
+//! window ([`FakeDevice::refuse_window`]).
 //!
 //! # The node
 //!
@@ -50,14 +54,14 @@ use crate::controller::{
     CommissionedNode, CommissioningStep, ConcreteAttributePath, ConcreteEventPath,
     ControllerCapabilities, ControllerEngine, ControllerEvent, ControllerFabricInfo,
     ControllerIdentity, ControllerRunning, EventOutcome, EventPath, EventPriority, EventRecord,
-    EventReport, EventTimestamp, InvokeResult, PairingTarget, PeerStatus, SubscribeRequest,
-    SubscriptionLossCause, WriteResult,
+    EventReport, EventTimestamp, InvokeResult, MAX_WINDOW_TIMEOUT, MIN_WINDOW_TIMEOUT, NodeFabric,
+    OpenedWindow, PairingTarget, PeerStatus, SubscribeRequest, SubscriptionLossCause, WriteResult,
 };
 use crate::engine::{BoxFuture, StopReason, Window};
 use crate::error::Error;
 use crate::id::{
-    AttributeId, ClusterId, CommandId, EndpointId, EventId, NodeId, ProductId, ROOT_ENDPOINT,
-    SubscriptionId, VendorId,
+    AttributeId, ClusterId, CommandId, EndpointId, EventId, FabricIndex, NodeId, ProductId,
+    ROOT_ENDPOINT, SubscriptionId, VendorId,
 };
 use crate::identity::{MATTER_PORT, MAX_DISCRIMINATOR};
 use crate::secret::Secret;
@@ -418,6 +422,28 @@ struct State {
     subscriptions: BTreeMap<SubscriptionId, Subscription>,
     next_subscription: u64,
     schedules: Vec<Schedule>,
+    /// Counts the enhanced windows opened in this world, so that each has codes of its own.
+    windows_opened: u64,
+}
+
+/// A fabric a device is on.
+#[derive(Debug, Clone)]
+struct Fabric {
+    index: FabricIndex,
+    root_key: Vec<u8>,
+    node: NodeId,
+    vendor_id: VendorId,
+    fabric_id: u64,
+    label: String,
+}
+
+/// The enhanced window of a device: its codes and when it closes.
+#[derive(Debug, Clone)]
+struct EnhancedWindow {
+    manual_code: Secret<String>,
+    qr_text: Secret<String>,
+    discriminator: u16,
+    until: Duration,
 }
 
 #[derive(Debug)]
@@ -434,8 +460,14 @@ struct Device {
     clusters: BTreeMap<(EndpointId, ClusterId), Cluster>,
     endpoints: BTreeSet<EndpointId>,
     window: Option<Window>,
-    /// The fabrics the device is on: the fabric's root key and the device's node id in it.
-    fabrics: Vec<(Vec<u8>, NodeId)>,
+    /// The codes and the end of the window, while it is an enhanced one.
+    enhanced: Option<EnhancedWindow>,
+    /// The fabrics the device is on, in the order it joined them.
+    fabrics: Vec<Fabric>,
+    /// The index the next fabric gets; a device does not hand an index out twice.
+    next_fabric_index: u8,
+    /// The status the device refuses to open a window with, when it refuses.
+    window_refusal: Option<PeerStatus>,
     online: bool,
     step_delay: Duration,
     response_delay: Duration,
@@ -555,6 +587,7 @@ impl FakeControllerEngine {
                     subscriptions: BTreeMap::new(),
                     next_subscription: 1,
                     schedules: Vec::new(),
+                    windows_opened: 0,
                 }),
             }),
         }
@@ -635,7 +668,10 @@ impl FakeControllerEngine {
                 clusters,
                 endpoints,
                 window: Some(Window::Basic),
+                enhanced: None,
                 fabrics: Vec::new(),
+                next_fabric_index: 1,
+                window_refusal: None,
                 online: true,
                 step_delay: Duration::ZERO,
                 response_delay: Duration::ZERO,
@@ -896,16 +932,82 @@ impl FakeDevice {
         });
     }
 
-    /// Opens the device's commissioning window.
+    /// Opens the device's basic commissioning window, the one its own pairing codes are for.
     pub fn open_window(&self) {
-        self.shared
-            .change(|state| state.devices[self.index].window = Some(Window::Basic));
+        self.shared.change(|state| {
+            let device = &mut state.devices[self.index];
+            device.window = Some(Window::Basic);
+            device.enhanced = None;
+        });
     }
 
     /// Closes the device's commissioning window.
     pub fn close_window(&self) {
+        self.shared.change(|state| {
+            let device = &mut state.devices[self.index];
+            device.window = None;
+            device.enhanced = None;
+        });
+    }
+
+    /// Opens an enhanced commissioning window on the device for `timeout` on the fake's clock,
+    /// as another administrator of the device would, and returns its pairing codes. A window
+    /// that was open is replaced.
+    #[must_use]
+    pub fn open_enhanced_window(&self, timeout: Duration) -> OpenedWindow {
         self.shared
-            .change(|state| state.devices[self.index].window = None);
+            .change(|state| state.open_enhanced_window(self.index, timeout))
+    }
+
+    /// The kind of commissioning window the device has open, if any.
+    #[must_use]
+    pub fn window(&self) -> Option<Window> {
+        self.shared.lock().devices[self.index].window
+    }
+
+    /// Whether a commissioning with `target` would find the device and be let in by its
+    /// window: the device is on the network and the target carries the codes of the window
+    /// that is open.
+    #[must_use]
+    pub fn answers_to(&self, target: &PairingTarget) -> bool {
+        self.shared.lock().devices[self.index].answers_to(target)
+    }
+
+    /// Makes the device refuse to open a commissioning window with `status`
+    /// ([`Error::InteractionRefused`]); `None` lets it comply again.
+    pub fn refuse_window(&self, status: Option<PeerStatus>) {
+        self.shared
+            .change(|state| state.devices[self.index].window_refusal = status);
+    }
+
+    /// Puts the device on a further fabric, as another administrator that commissioned it
+    /// through the window would, and returns the index the device gave the fabric. The
+    /// window closes, as it does after every commissioning.
+    pub fn add_fabric(
+        &self,
+        vendor_id: VendorId,
+        fabric_id: u64,
+        node: NodeId,
+        label: &str,
+    ) -> FabricIndex {
+        self.shared.change(|state| {
+            // A root key that no other fabric of this world has.
+            let root_key = fresh_root_key();
+            let device = &mut state.devices[self.index];
+            device.window = None;
+            device.enhanced = None;
+            device.join(root_key, node, vendor_id, fabric_id, label)
+        })
+    }
+
+    /// The indices of the fabrics the device is on, in the order it joined them.
+    #[must_use]
+    pub fn fabric_indices(&self) -> Vec<FabricIndex> {
+        self.shared.lock().devices[self.index]
+            .fabrics
+            .iter()
+            .map(|fabric| fabric.index)
+            .collect()
     }
 
     /// Whether the device's commissioning window is open.
@@ -921,7 +1023,7 @@ impl FakeDevice {
         self.shared.lock().devices[self.index]
             .fabrics
             .iter()
-            .map(|(_, node)| *node)
+            .map(|fabric| fabric.node)
             .collect()
     }
 
@@ -1111,6 +1213,47 @@ fn is_pairing_code(code: &str) -> bool {
 }
 
 impl Device {
+    /// Puts the device on a fabric and returns the index the fabric gets.
+    fn join(
+        &mut self,
+        root_key: Vec<u8>,
+        node: NodeId,
+        vendor_id: VendorId,
+        fabric_id: u64,
+        label: &str,
+    ) -> FabricIndex {
+        let index = FabricIndex::new(self.next_fabric_index);
+        self.next_fabric_index = self.next_fabric_index.saturating_add(1);
+        self.fabrics.push(Fabric {
+            index,
+            root_key,
+            node,
+            vendor_id,
+            fabric_id,
+            label: String::from(label),
+        });
+        index
+    }
+
+    /// Whether the window that is open lets `target` in.
+    fn answers_to(&self, target: &PairingTarget) -> bool {
+        if !self.online {
+            return false;
+        }
+        match (self.window, target, &self.enhanced) {
+            (Some(Window::Enhanced), PairingTarget::Code(code), Some(window)) => {
+                window.manual_code == *code || window.qr_text == *code
+            }
+            (Some(Window::Basic), PairingTarget::Code(code), _) => {
+                self.manual_code == *code || self.qr_text == *code
+            }
+            (Some(Window::Basic), PairingTarget::Address { address, passcode }, _) => {
+                self.address == *address && self.passcode == *passcode
+            }
+            _ => false,
+        }
+    }
+
     fn attribute(&self, path: &ConcreteAttributePath) -> Option<&FakeAttribute> {
         self.clusters
             .get(&(path.endpoint, path.cluster))?
@@ -1218,7 +1361,7 @@ impl State {
             device
                 .fabrics
                 .iter()
-                .any(|(key, id)| key == root_key && *id == node)
+                .any(|fabric| fabric.root_key == *root_key && fabric.node == node)
         })
     }
 
@@ -1228,8 +1371,8 @@ impl State {
         self.devices[device]
             .fabrics
             .iter()
-            .find(|(key, _)| key == root_key)
-            .map(|(_, node)| *node)
+            .find(|fabric| fabric.root_key == *root_key)
+            .map(|fabric| fabric.node)
     }
 
     /// The device `node` names, when it is on the network.
@@ -1345,8 +1488,13 @@ impl State {
             .subscriptions
             .values()
             .filter_map(|subscription| self.liveness_deadline(subscription));
+        let windows = self
+            .devices
+            .iter()
+            .filter_map(|device| device.enhanced.as_ref().map(|window| window.until));
         jobs.chain(schedules)
             .chain(liveness)
+            .chain(windows)
             .filter(|due| *due > self.now)
             .min()
     }
@@ -1372,6 +1520,17 @@ impl State {
         }
 
         let now = self.now;
+        // An enhanced window closes by itself when its time is up.
+        for device in &mut self.devices {
+            if device
+                .enhanced
+                .as_ref()
+                .is_some_and(|window| window.until <= now)
+            {
+                device.enhanced = None;
+                device.window = None;
+            }
+        }
         for index in 0..self.schedules.len() {
             while self.schedules[index].due <= now {
                 let schedule = &mut self.schedules[index];
@@ -1468,12 +1627,10 @@ impl State {
         let device = match (&target, known) {
             (_, Some(device)) => device,
             (PairingTarget::Code(code), None) => {
-                let code = code.expose();
-                let found = self.devices.iter().position(|device| {
-                    device.online
-                        && device.window.is_some()
-                        && (device.manual_code.expose() == code || device.qr_text.expose() == code)
-                });
+                let found = self
+                    .devices
+                    .iter()
+                    .position(|device| device.answers_to(&PairingTarget::Code(code.clone())));
                 found
                     .ok_or_else(|| failed("no commissionable device answers to the pairing code"))?
             }
@@ -1490,8 +1647,9 @@ impl State {
             if self.devices[device].window.is_none() {
                 return Err(failed("the device has no commissioning window open"));
             }
-            if let PairingTarget::Address { passcode, .. } = &target
-                && *passcode != self.devices[device].passcode
+            // The passcode of an enhanced window is its own; the device's does not open it.
+            if let PairingTarget::Address { .. } = &target
+                && !self.devices[device].answers_to(&target)
             {
                 return Err(failed("the device refused the passcode"));
             }
@@ -1539,10 +1697,13 @@ impl State {
             return Err(Error::NotRunning);
         };
         let root_key = fabric.root_public_key.clone();
+        let (vendor_id, fabric_id, label) =
+            (fabric.vendor_id, fabric.fabric_id, fabric.label.clone());
         let device = &mut self.devices[device];
-        device.fabrics.retain(|(key, _)| *key != root_key);
-        device.fabrics.push((root_key, node));
+        device.fabrics.retain(|fabric| fabric.root_key != root_key);
+        device.join(root_key, node, vendor_id, fabric_id, &label);
         device.window = None;
+        device.enhanced = None;
         Ok(CommissionedNode {
             node,
             vendor_id: Some(device.vendor_id),
@@ -1578,7 +1739,7 @@ impl State {
                     device
                         .fabrics
                         .iter()
-                        .any(|(key, _)| *key == fabric.root_public_key)
+                        .any(|joined| joined.root_key == fabric.root_public_key)
                 })
                 .count();
             if nodes >= max {
@@ -1884,13 +2045,56 @@ impl State {
         if let Some(fabric) = self.fabric.as_ref() {
             let root_key = fabric.root_public_key.clone();
             let device = &mut self.devices[device];
-            device.fabrics.retain(|(key, _)| *key != root_key);
+            device.fabrics.retain(|fabric| fabric.root_key != root_key);
             if device.fabrics.is_empty() {
                 // A device without a fabric is commissionable again.
                 device.window = Some(Window::Basic);
+                device.enhanced = None;
             }
         }
         self.drop_subscriptions(node);
+    }
+
+    /// Opens an enhanced window on `device` with codes no other window of this world has.
+    fn open_enhanced_window(&mut self, device: usize, timeout: Duration) -> OpenedWindow {
+        self.windows_opened += 1;
+        let number = self.windows_opened;
+        let window = EnhancedWindow {
+            manual_code: Secret::new(format!("{:011}", 20_000_000_000_u64 + number)),
+            qr_text: Secret::new(format!("MT:WINDOW{number:05}")),
+            // Spread over the 12 bits, and another one for every window.
+            discriminator: u16::try_from(mix(number) & u64::from(MAX_DISCRIMINATOR))
+                .unwrap_or(MAX_DISCRIMINATOR),
+            until: self.now.saturating_add(timeout),
+        };
+        let opened = OpenedWindow {
+            manual_code: window.manual_code.clone(),
+            qr_text: window.qr_text.clone(),
+            discriminator: window.discriminator,
+            timeout,
+        };
+        let device = &mut self.devices[device];
+        device.window = Some(Window::Enhanced);
+        device.enhanced = Some(window);
+        opened
+    }
+
+    /// The fabrics of `device` as the controller sees them.
+    fn fabrics_of(&self, device: usize) -> Vec<NodeFabric> {
+        let own = self.fabric.as_ref().map(|fabric| &fabric.root_public_key);
+        self.devices[device]
+            .fabrics
+            .iter()
+            .map(|fabric| NodeFabric {
+                index: fabric.index,
+                vendor_id: Some(fabric.vendor_id),
+                fabric_id: Some(fabric.fabric_id),
+                node_id: Some(fabric.node),
+                label: Some(fabric.label.clone()),
+                root_public_key: Some(fabric.root_key.clone()),
+                ours: own == Some(&fabric.root_key),
+            })
+            .collect()
     }
 }
 
@@ -1993,7 +2197,11 @@ impl ControllerRunning for FakeControllerRunning {
                     Some(Commissionable {
                         instance_name: format!("{:016X}", mix(index as u64)),
                         addresses: vec![device.address],
-                        discriminator: device.discriminator,
+                        // An enhanced window is announced with its own discriminator.
+                        discriminator: device
+                            .enhanced
+                            .as_ref()
+                            .map_or(device.discriminator, |window| window.discriminator),
                         vendor_id: Some(device.vendor_id),
                         product_id: Some(device.product_id),
                         device_type: None,
@@ -2078,6 +2286,81 @@ impl ControllerRunning for FakeControllerRunning {
                 Ok(())
             })
         })
+    }
+
+    fn open_commissioning_window(
+        &self,
+        node: NodeId,
+        timeout: Duration,
+    ) -> BoxFuture<'_, Result<OpenedWindow, Error>> {
+        self.request(
+            node,
+            move |_| {
+                if (MIN_WINDOW_TIMEOUT..=MAX_WINDOW_TIMEOUT).contains(&timeout) {
+                    Ok(())
+                } else {
+                    Err(Error::InvalidRequest {
+                        reason: format!(
+                            "a commissioning window is opened for {} to {} seconds",
+                            MIN_WINDOW_TIMEOUT.as_secs(),
+                            MAX_WINDOW_TIMEOUT.as_secs()
+                        ),
+                    })
+                }
+            },
+            move |state, device| {
+                if let Some(status) = state.devices[device].window_refusal {
+                    return Err(Error::InteractionRefused { node, status });
+                }
+                if state.devices[device].window.is_some() {
+                    return Err(Error::WindowAlreadyOpen(node));
+                }
+                Ok(state.open_enhanced_window(device, timeout))
+            },
+        )
+    }
+
+    fn close_commissioning_window(&self, node: NodeId) -> BoxFuture<'_, Result<(), Error>> {
+        self.request(
+            node,
+            |_| Ok(()),
+            move |state, device| {
+                let device = &mut state.devices[device];
+                if device.window.take().is_none() {
+                    return Err(Error::NoWindowOpen(node));
+                }
+                device.enhanced = None;
+                Ok(())
+            },
+        )
+    }
+
+    fn fabrics(&self, node: NodeId) -> BoxFuture<'_, Result<Vec<NodeFabric>, Error>> {
+        self.request(
+            node,
+            |_| Ok(()),
+            |state, device| Ok(state.fabrics_of(device)),
+        )
+    }
+
+    fn remove_fabric(&self, node: NodeId, fabric: FabricIndex) -> BoxFuture<'_, Result<(), Error>> {
+        self.request(
+            node,
+            |_| Ok(()),
+            move |state, device| {
+                let known = state.fabrics_of(device);
+                match known.iter().find(|entry| entry.index == fabric) {
+                    None => Err(Error::UnknownFabric(fabric)),
+                    Some(entry) if entry.ours => Err(Error::OwnFabric(node)),
+                    Some(_) => {
+                        state.devices[device]
+                            .fabrics
+                            .retain(|entry| entry.index != fabric);
+                        Ok(())
+                    }
+                }
+            },
+        )
     }
 
     fn read(

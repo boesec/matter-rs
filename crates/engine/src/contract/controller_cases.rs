@@ -23,12 +23,14 @@ use super::controller::{
 use crate::controller::{
     AttestationPolicy, AttributeOutcome, AttributePath, AttributeReport, AttributeWrite,
     CommandPath, CommissionableFilter, CommissioningStep, ConcreteAttributePath, ControllerEvent,
-    ControllerIdentity, ControllerRunning, Discriminator, InvokeResult, PairingTarget,
-    SubscribeRequest,
+    ControllerIdentity, ControllerRunning, Discriminator, InvokeResult, MAX_WINDOW_TIMEOUT,
+    MIN_WINDOW_TIMEOUT, NodeFabric, OpenedWindow, PairingTarget, SubscribeRequest,
 };
+use crate::engine::Window;
 use crate::error::Error;
 use crate::id::{
-    AttributeId, ClusterId, CommandId, EndpointId, NodeId, ROOT_ENDPOINT, SubscriptionId,
+    AttributeId, ClusterId, CommandId, EndpointId, FabricIndex, NodeId, ROOT_ENDPOINT,
+    SubscriptionId,
 };
 use crate::secret::{REDACTED, Secret};
 use crate::status::Status;
@@ -1428,4 +1430,345 @@ pub fn controller_capacity_matches_capabilities(eut: &dyn ControllerUnderTest) {
         );
     }
     stop_and_drain(eut, &world.controller);
+}
+
+/// The devices with an enhanced window that announce themselves with `discriminator`.
+fn enhanced_windows(
+    eut: &dyn ControllerUnderTest,
+    fixture: &dyn ControllerFixture,
+    controller: &dyn ControllerRunning,
+    discriminator: u16,
+) -> usize {
+    let filter = CommissionableFilter {
+        discriminator: Some(Discriminator::Long(discriminator)),
+        ..CommissionableFilter::default()
+    };
+    run_passing_time(
+        eut,
+        fixture,
+        controller.discover(filter, Duration::from_secs(3)),
+    )
+    .expect("discovery succeeds")
+    .iter()
+    .filter(|device| device.window == Window::Enhanced)
+    .count()
+}
+
+fn open_window(eut: &dyn ControllerUnderTest, world: &World, timeout: Duration) -> OpenedWindow {
+    run_passing_time(
+        eut,
+        &*world.fixture,
+        world.controller.open_commissioning_window(NODE, timeout),
+    )
+    .expect("the window is opened")
+}
+
+fn fabrics_of(eut: &dyn ControllerUnderTest, world: &World) -> Vec<NodeFabric> {
+    run_passing_time(eut, &*world.fixture, world.controller.fabrics(NODE))
+        .expect("the device lists its fabrics")
+}
+
+/// The one fabric among `fabrics` that is the controller's.
+#[track_caller]
+fn own_fabric(fabrics: &[NodeFabric]) -> &NodeFabric {
+    let mut ours = fabrics.iter().filter(|fabric| fabric.ours);
+    let own = ours.next().expect("one fabric is the controller's");
+    assert!(
+        ours.next().is_none(),
+        "only one fabric is the controller's: {fabrics:?}"
+    );
+    own
+}
+
+/// Rule "a window the controller opens has a code of its own": a window is opened for a time
+/// within the limits only, announces itself as an enhanced window, comes with codes that are
+/// secrets and differ from window to window, is refused while one is open, and is closed
+/// early; a device that is off the network is unreachable for it.
+pub fn window_opens_with_fresh_codes_and_closes(eut: &dyn ControllerUnderTest) {
+    let world = world(eut);
+    for timeout in [
+        Duration::ZERO,
+        MIN_WINDOW_TIMEOUT - Duration::from_secs(1),
+        MAX_WINDOW_TIMEOUT + Duration::from_secs(1),
+    ] {
+        assert_refused(
+            &run(
+                eut,
+                world.controller.open_commissioning_window(NODE, timeout),
+            ),
+            "a window for a time outside the limits",
+            |error| matches!(error, Error::InvalidRequest { .. }),
+        );
+    }
+    assert_refused(
+        &run_passing_time(
+            eut,
+            &*world.fixture,
+            world.controller.close_commissioning_window(NODE),
+        ),
+        "closing a window that is not open",
+        |error| matches!(error, Error::NoWindowOpen(node) if *node == NODE),
+    );
+
+    let first = open_window(eut, &world, MIN_WINDOW_TIMEOUT);
+    assert_eq!(first.timeout, MIN_WINDOW_TIMEOUT);
+    let manual = first.manual_code.expose().clone();
+    assert!(
+        manual.len() == 11 && manual.bytes().all(|byte| byte.is_ascii_digit()),
+        "the manual code has 11 digits"
+    );
+    assert!(first.qr_text.expose().starts_with("MT:"));
+    let shown = format!("{first:?} {first:#?}");
+    assert!(shown.contains(REDACTED), "{shown}");
+    assert!(
+        !shown.contains(&manual) && !shown.contains(first.qr_text.expose().as_str()),
+        "the codes of a window are never shown"
+    );
+    assert_eq!(
+        enhanced_windows(
+            eut,
+            &*world.fixture,
+            &*world.controller,
+            first.discriminator
+        ),
+        1,
+        "the device announces the enhanced window"
+    );
+
+    assert_refused(
+        &run_passing_time(
+            eut,
+            &*world.fixture,
+            world
+                .controller
+                .open_commissioning_window(NODE, MIN_WINDOW_TIMEOUT),
+        ),
+        "a second window on the device",
+        |error| matches!(error, Error::WindowAlreadyOpen(node) if *node == NODE),
+    );
+    assert_eq!(
+        enhanced_windows(
+            eut,
+            &*world.fixture,
+            &*world.controller,
+            first.discriminator
+        ),
+        1,
+        "the device keeps the window it has"
+    );
+
+    run_passing_time(
+        eut,
+        &*world.fixture,
+        world.controller.close_commissioning_window(NODE),
+    )
+    .expect("the window is closed");
+    assert_eq!(
+        enhanced_windows(
+            eut,
+            &*world.fixture,
+            &*world.controller,
+            first.discriminator
+        ),
+        0,
+        "a closed window is not announced"
+    );
+
+    let second = open_window(eut, &world, MAX_WINDOW_TIMEOUT);
+    assert_ne!(
+        second.manual_code, first.manual_code,
+        "every window has a manual code of its own"
+    );
+    assert_ne!(
+        second.qr_text, first.qr_text,
+        "every window has a QR text of its own"
+    );
+    run_passing_time(
+        eut,
+        &*world.fixture,
+        world.controller.close_commissioning_window(NODE),
+    )
+    .expect("the window is closed");
+
+    world.light.disconnect();
+    assert_refused(
+        &run_passing_time(
+            eut,
+            &*world.fixture,
+            world
+                .controller
+                .open_commissioning_window(NODE, MIN_WINDOW_TIMEOUT),
+        ),
+        "a window on a device that is off the network",
+        |error| matches!(error, Error::NodeUnreachable(node) if *node == NODE),
+    );
+    world.light.reconnect();
+    stop_and_drain(eut, &world.controller);
+}
+
+/// Rules "a window the controller opens has a code of its own" and "other administrators are
+/// seen, and only they are removed": another administrator commissions the device through
+/// the window, both control it, the list of fabrics names both and says which is the
+/// controller's, the controller's own fabric and an index the device does not have are
+/// refused, and the other administrator's fabric is removed, after which it has lost the
+/// device and the controller has not.
+pub fn another_administrator_joins_through_the_window_and_is_removed(
+    eut: &dyn ControllerUnderTest,
+) {
+    let world = world(eut);
+    let identity = world.fixture.identity();
+    let other = world.fixture.other_admin();
+    let endpoint = world.light.endpoint();
+
+    let alone = fabrics_of(eut, &world);
+    assert_eq!(alone.len(), 1, "the device is on one fabric: {alone:?}");
+    let own = own_fabric(&alone).clone();
+    assert_eq!(own.fabric_id, Some(identity.fabric_id));
+    assert_eq!(own.vendor_id, Some(identity.vendor_id));
+    assert_eq!(own.node_id, Some(NODE));
+
+    let window = open_window(eut, &world, MIN_WINDOW_TIMEOUT);
+    // By the QR text: it carries the whole discriminator, which names the device among
+    // all that are commissionable on the network at this moment.
+    other
+        .join(PairingTarget::Code(window.qr_text.clone()))
+        .expect("the other administrator joins through the window");
+
+    let shared = fabrics_of(eut, &world);
+    assert_eq!(shared.len(), 2, "the device is on two fabrics: {shared:?}");
+    assert_eq!(
+        own_fabric(&shared),
+        &own,
+        "the controller's fabric is as before"
+    );
+    let theirs = shared
+        .iter()
+        .find(|fabric| !fabric.ours)
+        .expect("the other fabric")
+        .clone();
+    assert_eq!(theirs.vendor_id, Some(other.vendor_id()));
+    assert_eq!(theirs.fabric_id, Some(other.fabric_id()));
+    assert_ne!(theirs.index, own.index);
+
+    // Both control the device.
+    assert!(
+        other.set_on_off(endpoint, true),
+        "the other one controls it"
+    );
+    assert!(world.light.on_off());
+    let toggled = run(
+        eut,
+        world.controller.invoke(
+            NODE,
+            CommandPath::new(endpoint, ON_OFF, TOGGLE),
+            Value::Null,
+            None,
+        ),
+    )
+    .expect("the controller controls it");
+    assert!(toggled.is_success());
+    assert!(!world.light.on_off());
+
+    assert_refused(
+        &run_passing_time(
+            eut,
+            &*world.fixture,
+            world.controller.remove_fabric(NODE, own.index),
+        ),
+        "removing the controller's own fabric",
+        |error| matches!(error, Error::OwnFabric(node) if *node == NODE),
+    );
+    let absent = FabricIndex::new(200);
+    assert_refused(
+        &run_passing_time(
+            eut,
+            &*world.fixture,
+            world.controller.remove_fabric(NODE, absent),
+        ),
+        "removing a fabric the device does not have",
+        |error| matches!(error, Error::UnknownFabric(index) if *index == absent),
+    );
+    assert_eq!(fabrics_of(eut, &world), shared, "nothing was removed");
+
+    run_passing_time(
+        eut,
+        &*world.fixture,
+        world.controller.remove_fabric(NODE, theirs.index),
+    )
+    .expect("the other fabric is removed");
+    assert_eq!(fabrics_of(eut, &world), alone);
+    assert!(
+        !other.set_on_off(endpoint, true),
+        "the removed administrator has lost the device"
+    );
+    assert!(!world.light.on_off());
+    let (value, _) = read_on_off(eut, &*world.controller, NODE, &*world.light);
+    assert_eq!(value, Value::Bool(false), "the controller still has it");
+    stop_and_drain(eut, &world.controller);
+}
+
+/// Rule "commissioning is all or nothing", for a device that has an administrator already:
+/// it is commissioned through the window that administrator opened, both control it, and
+/// decommissioning it takes only the controller's fabric off it.
+pub fn device_of_another_administrator_is_joined_through_its_window(eut: &dyn ControllerUnderTest) {
+    let fixture = eut.fixture();
+    let controller = start_controller(eut, &*fixture, fixture.storage());
+    let light = fixture.light();
+    let other = fixture.other_admin();
+    let endpoint = light.endpoint();
+    other
+        .join(light.pairing_target())
+        .expect("the other administrator commissions the device first");
+    let target = other.open_window();
+
+    let commissioned = run_passing_time(
+        eut,
+        &*fixture,
+        controller.commission(target, NODE, accepting_policy(&*light)),
+    )
+    .expect("the device is commissioned through the other administrator's window");
+    assert_eq!(commissioned.node, NODE);
+
+    let fabrics = run_passing_time(eut, &*fixture, controller.fabrics(NODE))
+        .expect("the device lists its fabrics");
+    assert_eq!(
+        fabrics.len(),
+        2,
+        "the device is on two fabrics: {fabrics:?}"
+    );
+    assert_eq!(own_fabric(&fabrics).node_id, Some(NODE));
+    assert!(
+        fabrics.iter().any(|fabric| !fabric.ours
+            && fabric.vendor_id == Some(other.vendor_id())
+            && fabric.fabric_id == Some(other.fabric_id())),
+        "the other administrator is listed: {fabrics:?}"
+    );
+
+    assert!(
+        other.set_on_off(endpoint, true),
+        "the other one controls it"
+    );
+    let (value, _) = read_on_off(eut, &*controller, NODE, &*light);
+    assert_eq!(value, Value::Bool(true), "the controller reads what it set");
+    let off = run(
+        eut,
+        controller.invoke(
+            NODE,
+            CommandPath::new(endpoint, ON_OFF, TOGGLE),
+            Value::Null,
+            None,
+        ),
+    )
+    .expect("the controller controls it");
+    assert!(off.is_success());
+    assert!(!light.on_off());
+
+    run_passing_time(eut, &*fixture, controller.decommission(NODE))
+        .expect("the controller leaves the device");
+    assert!(
+        other.set_on_off(endpoint, true),
+        "the other administrator keeps the device"
+    );
+    assert!(light.on_off());
+    stop_and_drain(eut, &controller);
 }

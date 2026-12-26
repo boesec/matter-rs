@@ -44,6 +44,7 @@ use rs_matter::persist::KvBlobStoreAccess;
 use rs_matter::transport::network::MatterLocalService;
 use rs_matter::utils::futures::{Either, select};
 
+use super::admin;
 use super::attestation::TrustRoots;
 use super::commission::{self, Pairing};
 use super::discovery::Discovery;
@@ -955,6 +956,48 @@ where
             controller.forget(link.matter, node);
             reply.complete(Ok(()));
         }
+        Command::OpenWindow {
+            node,
+            timeout,
+            reply,
+        } => match admin::window_timeout(timeout) {
+            // Refused before anything is drawn or sent.
+            Err(error) => reply.complete(Err(error)),
+            Ok(timeout) => ctx.tasks.spawn(0, async move {
+                controller
+                    .interact(reply, admin::open_window(link, node, timeout))
+                    .await;
+            }),
+        },
+        Command::CloseWindow(node, reply) => ctx.tasks.spawn(0, async move {
+            controller
+                .interact(reply, admin::close_window(link, node))
+                .await;
+        }),
+        Command::Fabrics(node, reply) => {
+            let own = controller
+                .active
+                .borrow()
+                .as_ref()
+                .map(|active| active.info.clone());
+            match own {
+                None => reply.complete(Err(Error::NotRunning)),
+                Some(own) => ctx.tasks.spawn(0, async move {
+                    controller
+                        .interact(reply, admin::fabrics(link, node, &own))
+                        .await;
+                }),
+            }
+        }
+        Command::RemoveFabric {
+            node,
+            fabric,
+            reply,
+        } => ctx.tasks.spawn(0, async move {
+            controller
+                .interact(reply, admin::remove_fabric(link, node, fabric))
+                .await;
+        }),
         Command::Read {
             node,
             attributes,

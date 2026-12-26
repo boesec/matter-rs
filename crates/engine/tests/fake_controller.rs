@@ -18,8 +18,9 @@ use matter_rs_engine::{
     CommissionableFilter, CommissioningStep, ConcreteAttributePath, ConcreteEventPath,
     ControllerCapabilities, ControllerEngine, ControllerEvent, ControllerIdentity,
     ControllerRunning, EndpointId, Engine, Error, EventId, EventOutcome, EventPath, EventPriority,
-    EventTimestamp, InvokeResult, MemoryStorage, NodeId, PairingTarget, PeerStatus, Secret, Status,
-    Storage, SubscribeRequest, SubscriptionId, SubscriptionLossCause, Value, VendorId,
+    EventTimestamp, FabricIndex, InvokeResult, MAX_WINDOW_TIMEOUT, MIN_WINDOW_TIMEOUT,
+    MemoryStorage, NodeId, PairingTarget, PeerStatus, Secret, Status, Storage, SubscribeRequest,
+    SubscriptionId, SubscriptionLossCause, Value, VendorId, Window,
 };
 
 const NODE: NodeId = NodeId::new(0x11);
@@ -1139,4 +1140,133 @@ fn debug_output_of_the_fake_shows_no_pairing_secret() {
         );
     }
     assert!(output.contains("[REDACTED]"));
+}
+
+#[test]
+fn enhanced_window_has_its_own_codes_and_closes_when_its_time_is_up() {
+    let (fake, controller, device) = world();
+    assert_eq!(device.window(), None);
+    let window =
+        block_on(controller.open_commissioning_window(NODE, MIN_WINDOW_TIMEOUT)).expect("opened");
+    assert_eq!(device.window(), Some(Window::Enhanced));
+    // The device's own codes are for its basic window and do not open this one.
+    assert!(!device.answers_to(&PairingTarget::Code(device.manual_code())));
+    assert!(!device.answers_to(&PairingTarget::Address {
+        address: device.address(),
+        passcode: device.passcode(),
+    }));
+    assert!(device.answers_to(&PairingTarget::Code(window.manual_code.clone())));
+    assert!(device.answers_to(&PairingTarget::Code(window.qr_text.clone())));
+    let found =
+        block_on(controller.discover(CommissionableFilter::default(), Duration::from_secs(1)))
+            .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].window, Window::Enhanced);
+    assert_eq!(found[0].discriminator, window.discriminator);
+
+    fake.advance(MIN_WINDOW_TIMEOUT - Duration::from_secs(1));
+    assert_eq!(device.window(), Some(Window::Enhanced));
+    fake.advance(Duration::from_secs(1));
+    assert_eq!(device.window(), None, "the window closed by itself");
+    assert!(!device.answers_to(&PairingTarget::Code(window.manual_code.clone())));
+    assert_eq!(
+        block_on(controller.close_commissioning_window(NODE)),
+        Err(Error::NoWindowOpen(NODE))
+    );
+
+    // The codes of a window that was closed open no later one.
+    let later =
+        block_on(controller.open_commissioning_window(NODE, MAX_WINDOW_TIMEOUT)).expect("opened");
+    assert_ne!(later.manual_code, window.manual_code);
+    assert!(!device.answers_to(&PairingTarget::Code(window.manual_code)));
+    block_on(controller.close_commissioning_window(NODE)).expect("closed");
+    assert_eq!(device.window(), None);
+}
+
+#[test]
+fn device_refuses_a_window_with_its_status_and_waits_for_its_delay() {
+    let (fake, controller, device) = world();
+    device.refuse_window(Some(Status::Failure.into()));
+    assert_eq!(
+        block_on(controller.open_commissioning_window(NODE, MIN_WINDOW_TIMEOUT)),
+        Err(Error::InteractionRefused {
+            node: NODE,
+            status: Status::Failure.into(),
+        })
+    );
+    assert_eq!(device.window(), None);
+    device.refuse_window(None);
+
+    device.set_response_delay(Duration::from_secs(2));
+    let mut opening = pin!(controller.open_commissioning_window(NODE, MIN_WINDOW_TIMEOUT));
+    assert!(poll_once(&mut opening).is_none());
+    assert_eq!(
+        device.window(),
+        None,
+        "nothing happens before the device answers"
+    );
+    fake.advance(Duration::from_secs(2));
+    assert!(poll_once(&mut opening).expect("answered").is_ok());
+    assert_eq!(device.window(), Some(Window::Enhanced));
+
+    device.go_offline();
+    assert_eq!(
+        block_on(controller.open_commissioning_window(NODE, MIN_WINDOW_TIMEOUT)),
+        Err(Error::NodeUnreachable(NODE))
+    );
+    assert_eq!(
+        block_on(controller.fabrics(NODE)),
+        Err(Error::NodeUnreachable(NODE))
+    );
+}
+
+#[test]
+fn fabrics_of_other_administrators_are_listed_and_removed_by_index() {
+    let (_fake, controller, device) = world();
+    let window = device.open_enhanced_window(MIN_WINDOW_TIMEOUT);
+    assert!(device.answers_to(&PairingTarget::Code(window.qr_text)));
+    let theirs = device.add_fabric(VendorId::new(0x1349), 0xABCD, NodeId::new(9), "Home");
+    assert_eq!(device.window(), None, "a commissioning closes the window");
+    assert_eq!(device.fabric_indices(), vec![FabricIndex::new(1), theirs]);
+
+    let fabrics = block_on(controller.fabrics(NODE)).expect("listed");
+    assert_eq!(fabrics.len(), 2);
+    assert!(fabrics[0].ours);
+    assert_eq!(fabrics[0].node_id, Some(NODE));
+    assert_eq!(fabrics[0].label.as_deref(), Some("test"));
+    assert!(!fabrics[1].ours);
+    assert_eq!(fabrics[1].index, theirs);
+    assert_eq!(fabrics[1].vendor_id, Some(VendorId::new(0x1349)));
+    assert_eq!(fabrics[1].fabric_id, Some(0xABCD));
+    assert_eq!(fabrics[1].label.as_deref(), Some("Home"));
+
+    assert_eq!(
+        block_on(controller.remove_fabric(NODE, FabricIndex::new(1))),
+        Err(Error::OwnFabric(NODE))
+    );
+    block_on(controller.remove_fabric(NODE, theirs)).expect("removed");
+    assert_eq!(
+        block_on(controller.remove_fabric(NODE, theirs)),
+        Err(Error::UnknownFabric(theirs))
+    );
+    // The index is not handed out again.
+    let next = device.add_fabric(VendorId::new(0x1349), 0xABCD, NodeId::new(9), "Home");
+    assert_ne!(next, theirs);
+}
+
+#[test]
+fn debug_output_of_the_fake_shows_no_window_code() {
+    let (fake, controller, device) = world();
+    let window =
+        block_on(controller.open_commissioning_window(NODE, MIN_WINDOW_TIMEOUT)).expect("opened");
+    let output = format!("{fake:?} {device:?} {window:?}");
+    for secret in [
+        window.manual_code.expose().as_str(),
+        window.qr_text.expose().as_str(),
+    ] {
+        assert!(
+            !output.contains(secret),
+            "Debug output shows a code of the window"
+        );
+    }
 }

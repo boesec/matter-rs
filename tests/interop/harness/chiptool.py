@@ -219,6 +219,14 @@ class ChipTool:
         )
         process.expect_pattern(PAIRING_SUCCESS)
 
+    def pair_code(self, node_id: int, code: str, timeout: float = 150.0) -> None:
+        """Commission a device with a pairing code, as a further administrator does that was
+        given the code of a commissioning window. The code is a secret: it is registered with
+        the redactor before the command is logged."""
+        self._redactor.add_secret(code)
+        process = self.run("pairing-code", ("pairing", "code", str(node_id), code), timeout)
+        process.expect_pattern(PAIRING_SUCCESS)
+
     def toggle(self, node_id: int, endpoint: int, timeout: float = 60.0) -> None:
         self.run("toggle", ("onoff", "toggle", str(node_id), str(endpoint)), timeout)
 
