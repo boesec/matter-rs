@@ -350,10 +350,10 @@ would otherwise refuse what goes beyond the five exchanges a session carries.
 Measured with simulated on/off devices on one x86_64 Linux machine (release build, log level
 `info`); a device with more endpoints and attributes takes more:
 
-| Devices | Memory of the service per device | State on disk per device | All subscribed again after a restart of the service |
-|---|---|---|---|
-| 50 | about 71 KB | 4.2 KB | within 5 s |
-| 128 | about 54 KB | 4.2 KB | within 11 s |
+| Devices | Memory of the service per device | State on disk per device | All subscribed again after a restart of the service | The same with two fifths of the devices switched off: the others subscribed again |
+|---|---|---|---|---|
+| 50 | about 71 KB | 4.2 KB | within 3 s | within 3 s |
+| 128 | about 59 KB | 4.2 KB | within 6 s | within 7 s |
 
 The interop suite repeats the measurement with 50 devices on every push
 (`tests/interop/scenarios/test_service_controller_scale.py`), and restarts the service once
