@@ -22,6 +22,11 @@
 //!   device has taken them (`confirm_commands`), so a refusal arrives at the ecosystem. A
 //!   command does not wait for another node's: every command is carried in a task of its
 //!   own, and the requests of one node go out in the order they came.
+//! - A part that found no endpoint on this node is tried again when room appears, whether
+//!   or not its device says anything: at once after a part of the controller was taken off,
+//!   and every [`RETRY_INTERVAL`] for endpoints that configured devices freed, which the
+//!   adapter is not told about. Waiting parts are tried in the order node, endpoint. A part
+//!   refused for another reason waits for its device to report. Nothing waits, no timer.
 //! - The values of a bridged part are the device's own reports; a command sets nothing here
 //!   beyond what the bridge does when a command is confirmed.
 //!
@@ -32,6 +37,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use matter_rs_adapter_api::controlled::{
     ControlledChange, ControlledDevices, ControlledPart, ControlledState, SetError,
@@ -44,6 +50,7 @@ use matter_rs_bridge::{
     DeviceSpec, InitialValues, PartFeature, part_name,
 };
 use matter_rs_engine::{EndpointId, NodeId, Status, Value};
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use super::outcome::{Outcome, Outcomes};
@@ -53,6 +60,9 @@ pub(crate) const KEY_PREFIX: &str = "node:";
 
 /// The longest name the bridge serves, in characters.
 const MAX_NAME: usize = 32;
+
+/// How often the parts that found no endpoint are tried again.
+const RETRY_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The id of the adapter instance under the supervisor.
 pub(crate) fn adapter_id() -> AdapterId {
@@ -117,6 +127,8 @@ struct Bridging {
     /// The parts that could not be added, with the reason that was logged for them: said
     /// once per reason, not with every report.
     refused: BTreeMap<(NodeId, EndpointId), String>,
+    /// A bridged part was taken off since the waiting parts were last tried.
+    freed: bool,
     outcomes: Arc<Outcomes>,
 }
 
@@ -144,6 +156,7 @@ impl Bridging {
         self.refused.remove(&(node, endpoint));
         self.outcomes.forget(node, endpoint);
         let was_added = self.added.remove(&(node, endpoint)).is_some();
+        self.freed |= was_added;
         let Some(key) = key_of(node, endpoint) else {
             return;
         };
@@ -252,8 +265,40 @@ impl Bridging {
         }
     }
 
+    /// The parts that are not bridged on for lack of an endpoint, in the order node,
+    /// endpoint.
+    fn without_room(&self) -> impl Iterator<Item = (NodeId, EndpointId)> + '_ {
+        self.refused
+            .keys()
+            .copied()
+            .filter(|(node, endpoint)| self.outcomes.get(*node, *endpoint) == Outcome::NoRoom)
+    }
+
+    /// Tries the parts without room again, as the picture has them now: a part that was
+    /// switched off meanwhile or whose node is gone is not tried. One that still finds no
+    /// room stays as it is, and the log, which has said it, says nothing.
+    async fn retry(&mut self, devices: &ControlledDevices) {
+        let waiting: Vec<(NodeId, EndpointId)> = self.without_room().collect();
+        for (node, endpoint) in waiting {
+            let Some(state) = devices.device(node) else {
+                continue;
+            };
+            let Some(part) = state.device.part(endpoint).filter(|part| part.bridged) else {
+                continue;
+            };
+            self.add(&state, part, shape_of(&state, part)).await;
+        }
+    }
+
+    /// Tries the parts without room if a part was taken off.
+    async fn retry_freed(&mut self, devices: &ControlledDevices) {
+        if std::mem::take(&mut self.freed) {
+            self.retry(devices).await;
+        }
+    }
+
     /// Brings the bridged devices of one node in line with its state.
-    async fn sync(&mut self, state: &ControlledState) {
+    async fn sync(&mut self, state: &ControlledState, devices: &ControlledDevices) {
         let node = state.device.node;
         // What is added and no longer a bridged part of the node.
         let gone: Vec<EndpointId> = self
@@ -272,6 +317,8 @@ impl Bridging {
         for endpoint in gone {
             self.forget(node, endpoint).await;
         }
+        // What waited gets the room before what is switched on only now.
+        self.retry_freed(devices).await;
         for part in state.device.parts.iter().filter(|part| part.bridged) {
             let shape = shape_of(state, part);
             let current = self.added.get(&(node, part.endpoint));
@@ -340,9 +387,14 @@ impl Bridging {
 
     /// Brings everything in line with a snapshot. With `complete`, what this adapter owns
     /// and the snapshot does not have as a bridged part is forgotten.
-    async fn resync(&mut self, snapshot: &[ControlledState], complete: bool) {
+    async fn resync(
+        &mut self,
+        snapshot: &[ControlledState],
+        complete: bool,
+        devices: &ControlledDevices,
+    ) {
         for state in snapshot {
-            self.sync(state).await;
+            self.sync(state, devices).await;
         }
         if !complete {
             return;
@@ -373,7 +425,7 @@ impl Bridging {
     async fn apply(&mut self, change: ControlledChange, devices: &ControlledDevices) -> bool {
         let mut complete = false;
         match change {
-            ControlledChange::Device(state) => self.sync(&state).await,
+            ControlledChange::Device(state) => self.sync(&state, devices).await,
             ControlledChange::Removed(node) => {
                 let parts: Vec<EndpointId> = self
                     .added
@@ -404,7 +456,7 @@ impl Bridging {
                         part.bridged && !self.added.contains_key(&(node, part.endpoint))
                     });
                     if pending {
-                        self.sync(&state).await;
+                        self.sync(&state, devices).await;
                     }
                 }
             }
@@ -428,10 +480,11 @@ impl Bridging {
                 // parts it lacks would be forgotten.
                 complete = devices.is_ready();
                 let snapshot = devices.snapshot();
-                self.resync(&snapshot, complete).await;
+                self.resync(&snapshot, complete, devices).await;
             }
             _ => {}
         }
+        self.retry_freed(devices).await;
         complete
     }
 
@@ -505,6 +558,14 @@ fn command(event: CommandEvent, devices: &ControlledDevices) {
     });
 }
 
+/// Ends at `deadline`; never, and with no timer, when there is none.
+async fn due(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn run(ctx: AdapterContext, outcomes: Arc<Outcomes>) -> Result<(), Error> {
     let mut shutdown = ctx.shutdown();
     let Some(devices) = ctx.controlled() else {
@@ -523,18 +584,31 @@ async fn run(ctx: AdapterContext, outcomes: Arc<Outcomes>) -> Result<(), Error> 
         registrar: ctx.devices(),
         added: BTreeMap::new(),
         refused: BTreeMap::new(),
+        freed: false,
         outcomes,
     };
-    bridging.resync(&snapshot, through).await;
+    bridging.resync(&snapshot, through, &devices).await;
+    bridging.retry_freed(&devices).await;
     drop(snapshot);
     if through {
         bridging.registrar.all_added();
     }
     ctx.set_health(Health::Healthy);
+    // When the parts without room are tried next; set only while there are any.
+    let mut retry_at: Option<Instant> = None;
     loop {
+        retry_at = bridging
+            .without_room()
+            .next()
+            .map(|_| retry_at.unwrap_or_else(|| Instant::now() + RETRY_INTERVAL));
         tokio::select! {
             biased;
             () = &mut shutdown => break,
+            // Before the changes, which must not hold it up; it is ready once a minute only.
+            () = due(retry_at) => {
+                retry_at = None;
+                bridging.retry(&devices).await;
+            }
             change = changes.next() => match change {
                 Some(change) => {
                     // The registry is loaded: every part that was bridged on before the
@@ -580,6 +654,18 @@ mod tests {
         for other in ["lamp", "node:", "node:1", "node:x:1", "node:1:70000"] {
             assert_eq!(part_of(&DeviceKey::new(other).unwrap()), None, "{other}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_a_deadline_no_timer_runs() {
+        // A paused clock jumps to the next timer there is: with none behind `due`, to the
+        // one of the timeout.
+        let start = Instant::now();
+        let day = Duration::from_secs(86_400);
+        assert!(tokio::time::timeout(day, due(None)).await.is_err());
+        assert_eq!(start.elapsed(), day);
+        due(Some(Instant::now() + RETRY_INTERVAL)).await;
+        assert_eq!(start.elapsed(), day + RETRY_INTERVAL);
     }
 
     #[test]
