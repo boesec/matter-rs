@@ -495,11 +495,14 @@ impl<'t, C: Crypto> Link<'t, C> {
     }
 
     /// Makes the one attempt to establish a subscription on `node`: the subscribe request
-    /// and its priming reports.
+    /// and its priming reports. `priming` is told the id the device gave the subscription as
+    /// soon as its first priming report names it, which is before the device confirms the
+    /// subscription and so before any report it sends on its own.
     pub(crate) async fn subscribe_attempt(
         self,
         node: NodeId,
         request: &SubscribeRequest,
+        priming: &dyn Fn(u32),
     ) -> Result<Primed, Error> {
         let attributes: Vec<AttrPath> = request.attributes.iter().map(attr_path).collect();
         let events: Vec<rs_matter::im::EventPath> = request.events.iter().map(event_path).collect();
@@ -514,7 +517,7 @@ impl<'t, C: Crypto> Link<'t, C> {
             .collect();
         let ((gathered, peer_id, max_interval), session) = self
             .with_node_on_session(node, async |exchange| {
-                subscribe_on(exchange, request, &attributes, &events, &filters).await
+                subscribe_on(exchange, request, &attributes, &events, &filters, priming).await
             })
             .await?;
         Ok(Primed {
@@ -689,6 +692,7 @@ async fn subscribe_on(
     attributes: &[AttrPath],
     events: &[rs_matter::im::EventPath],
     filters: &[EventFilter],
+    priming: &dyn Fn(u32),
 ) -> Result<(Gathered, u32, Duration), RsError> {
     let mut chunk = exchange
         .subscribe_with(|builder| {
@@ -729,7 +733,13 @@ async fn subscribe_on(
         .await?;
     let mut gathered = Gathered::default();
     loop {
-        gathered.add(&chunk.response()?)?;
+        {
+            let report = chunk.response()?;
+            if let Some(peer_id) = report.subscription_id {
+                priming(peer_id);
+            }
+            gathered.add(&report)?;
+        }
         match chunk.complete().await? {
             SubscribeOutcome::NextChunk(next) => chunk = next,
             SubscribeOutcome::Established(established) => {

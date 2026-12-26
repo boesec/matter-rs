@@ -1,6 +1,7 @@
 //! A controller with many devices, in process: how long the devices that are there wait for
-//! their subscriptions behind those that are gone when the controller starts, and what a
-//! burst of commands to one device does.
+//! their subscriptions behind those that are gone when the controller starts, what the
+//! reports of an earlier run cost at that moment, and what a burst of commands to one device
+//! does.
 //!
 //! The lights are real nodes of this engine, commissioned by the engine's controller over
 //! the loopback of the test interface. The devices that are gone are node ids nobody
@@ -327,4 +328,98 @@ fn a_burst_of_commands_to_one_node_is_carried_out_and_costs_no_subscription() {
 
     drop(controller);
     let _ = block_on_within(node.stop(), STEP_TIMEOUT);
+}
+
+/// How many lights keep a subscription of the controller's earlier run.
+const KEPT: u64 = 12;
+
+/// How long the lights may take to be subscribed again when every one of them has a report
+/// of the earlier run's subscription to send: three times what was measured, for a slow
+/// machine.
+///
+/// Measured on a desktop in an unoptimized build: 1.8 and 1.9 seconds. While such a report
+/// was waited for, for two seconds each and with no other device heard meanwhile, it was
+/// 3.6 and 9.8 seconds, as many of the reports happened to arrive in that moment; the
+/// service with 50 simulated devices took 17 to 25 seconds. The rule itself, which does not
+/// depend on a clock, is pinned by `forgetting_a_node_answers_the_subscriptions_it_was_asked_for`
+/// among the load tests.
+const KEPT_BOUND: Duration = Duration::from_secs(6);
+
+/// A controller that stops tells its devices, and they keep their subscriptions. A device
+/// that has something to report meanwhile sends it as soon as it has a session with the
+/// controller again, which is the session the controller opens for its new subscription:
+/// the report arrives while that subscription is being established. It is of a subscription
+/// the controller does not hold, is refused at once, and holds up nobody.
+#[test]
+fn reports_of_an_earlier_run_do_not_hold_up_the_subscriptions_after_a_start() {
+    capture();
+    let fixture = Fixture::holding(usize::try_from(KEPT).unwrap());
+    let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+    let start = || -> (Box<dyn Running>, Box<dyn ControllerRunning>) {
+        let node = fixture.start(Arc::clone(&storage));
+        let controller = block_on_within(
+            ControllerFixture::engine(&fixture)
+                .start_controller(fixture.identity(), fixture.trust()),
+            STEP_TIMEOUT,
+        )
+        .expect("the controller starts");
+        (node, controller)
+    };
+    let (node, controller) = start();
+    let lights: Vec<Light> = (0..KEPT)
+        .map(|number| {
+            let light = Light::on_one_port(Arc::new(MemoryStorage::new()));
+            block_on_within(
+                controller.commission(light.pairing_target(), present(number), accepting()),
+                STEP_TIMEOUT,
+            )
+            .expect("the light is commissioned");
+            block_on_within(
+                controller.subscribe(present(number), request()),
+                STEP_TIMEOUT,
+            )
+            .expect("the light is subscribed to");
+            light
+        })
+        .collect();
+
+    drop(controller);
+    block_on_within(node.stop(), STEP_TIMEOUT).expect("the controller's node stops");
+    // Every light is switched while the controller is away: each has a change to report.
+    for light in &lights {
+        light.set_on_off(true);
+    }
+    let (node, controller) = start();
+
+    let started = Instant::now();
+    let mut calls: Vec<Call<'_>> = (0..KEPT)
+        .map(present)
+        .map(|node| Call {
+            node,
+            future: Some(controller.subscribe(node, request())),
+            answer: None,
+        })
+        .collect();
+    drive(&mut calls, started, STEP_TIMEOUT, |calls| {
+        calls.iter().all(|call| call.answer.is_some())
+    });
+    let mut slowest = Duration::ZERO;
+    for call in &calls {
+        let (answer, after) = call
+            .answer
+            .as_ref()
+            .unwrap_or_else(|| panic!("node {} got no answer", call.node));
+        assert!(answer.is_ok(), "node {}: {answer:?}", call.node);
+        slowest = slowest.max(*after);
+    }
+    println!("{KEPT} lights that kept a subscription: all subscribed again after {slowest:?}");
+    assert!(
+        slowest <= KEPT_BOUND,
+        "the lights waited {slowest:?} for their subscriptions"
+    );
+
+    drop(calls);
+    drop(controller);
+    let _ = block_on_within(node.stop(), STEP_TIMEOUT);
+    drop(lights);
 }

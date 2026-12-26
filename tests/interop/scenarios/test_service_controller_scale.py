@@ -75,7 +75,8 @@ ABSENT_FIFTHS = 2
 # How long the devices that are there may take to be subscribed to again while the others are
 # gone. A lookup of a device that is gone lasts 5 s; one lookup after the other would take the
 # controller 100 s for 20 absent devices, the ones it asks first. With all devices there the
-# recovery takes about 5 s on the CI runner.
+# recovery takes a few seconds; it took 25 s while the controller waited for the reports its
+# devices still sent for the subscriptions of the run before.
 PRESENT_RECOVERY_BOUND = 40.0
 
 

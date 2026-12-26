@@ -74,7 +74,9 @@ use crate::tasks::LocalTasks;
 const STOP_GRACE: Duration = Duration::from_secs(5);
 
 /// How long the report handler waits for a subscription that is just being established to
-/// be registered, and how often it looks.
+/// be registered, and how often it looks. It waits only for a report that carries the id
+/// the device named in the priming of that subscription: while it waits, the node receives
+/// nothing from anybody.
 const REGISTRATION_WAIT: Duration = Duration::from_secs(2);
 const REGISTRATION_STEP: Duration = Duration::from_millis(10);
 
@@ -87,8 +89,10 @@ struct Subscription {
     /// one its latest report came over. A device that restarted resumes its subscriptions
     /// over a session it opens itself.
     session: Option<u32>,
-    /// Whether the device was asked: `false` while the request waits for its turn.
-    asked: bool,
+    /// The id the device gave the subscription in a priming report, while the subscription
+    /// is not established yet: the one id a report of the device may carry that belongs
+    /// to a subscription without a `peer_id`.
+    priming: Option<u32>,
     /// Raised to end the task that establishes the subscription.
     end: Rc<Signal>,
     /// When the subscription counts as lost unless a report arrives before.
@@ -486,7 +490,7 @@ impl Controller {
                 node,
                 peer_id: None,
                 session: None,
-                asked: false,
+                priming: None,
                 end: Rc::clone(&end),
                 deadline: Instant::MAX,
                 max_interval: Duration::ZERO,
@@ -496,13 +500,14 @@ impl Controller {
         Ok((SubscriptionId::new(id), end))
     }
 
-    /// Notes whether the device is being asked for the subscription `id`: while it is, a
-    /// report of the device may belong to it.
-    fn ask_for_subscription(&self, id: SubscriptionId, asked: bool) {
+    /// Notes the id the device gave the subscription `id` in a priming report, or with
+    /// `None` that an attempt to establish it begins or was given up. Until the subscription
+    /// is established, a report of the device with that id waits for it.
+    pub(crate) fn note_priming(&self, id: SubscriptionId, peer_id: Option<u32>) {
         if let Some(active) = self.active.borrow_mut().as_mut()
             && let Some(subscription) = active.subscriptions.get_mut(&id.raw())
         {
-            subscription.asked = asked;
+            subscription.priming = peer_id;
         }
     }
 
@@ -531,6 +536,7 @@ impl Controller {
             return false;
         };
         subscription.peer_id = Some(peer_id);
+        subscription.priming = None;
         subscription.session = Some(session);
         subscription.max_interval = max_interval;
         subscription.deadline = deadline_after(max_interval + self.allowance);
@@ -765,7 +771,7 @@ impl Controller {
                     return;
                 }
             };
-            self.ask_for_subscription(id, true);
+            self.note_priming(id, None);
             let work = async {
                 if lane.is_some() {
                     return Some(attempt().await);
@@ -785,7 +791,7 @@ impl Controller {
                 Either::Second(None) => {
                     // Nothing was sent to the node: it was not found yet.
                     log::debug!("node {node} not found yet; its subscription waits");
-                    self.ask_for_subscription(id, false);
+                    self.note_priming(id, None);
                     self.note_absent(node);
                 }
                 Either::First(()) => return ended(reply),
@@ -873,12 +879,16 @@ impl Controller {
             .map(|(id, _)| SubscriptionId::new(*id))
     }
 
-    /// Whether a device is just being asked for a subscription on `node`. One that waits
-    /// for its turn does not count: its device knows nothing of it yet.
-    fn is_establishing_on(&self, node: NodeId) -> bool {
+    /// Whether a subscription on `node` is being established that the device has named
+    /// `peer_id` in a priming report. Only such a one can be meant by a report with that id
+    /// which finds no subscription: any other id is of a subscription the controller does
+    /// not hold, however many it is establishing on the node at that moment.
+    pub(crate) fn is_priming(&self, node: NodeId, peer_id: u32) -> bool {
         self.active.borrow().as_ref().is_some_and(|active| {
             active.subscriptions.values().any(|subscription| {
-                subscription.node == node && subscription.asked && subscription.peer_id.is_none()
+                subscription.node == node
+                    && subscription.peer_id.is_none()
+                    && subscription.priming == Some(peer_id)
             })
         })
     }
@@ -946,14 +956,18 @@ impl ReportDataHandler for Controller {
         let node = NodeId::new(origin.peer_node_id);
         let session = ctx.exchange().id().session_id();
         // The first report after the priming may overtake the registration of a subscription
-        // whose establishment this thread has not finished handling yet.
+        // whose establishment this thread has not finished handling yet. Nothing else is
+        // waited for: the report lies in the one buffer everything the node receives passes
+        // through, so while this waits no other device is heard. A device that kept its
+        // subscriptions of an earlier run reports them as soon as it has a session again,
+        // which is while the controller establishes the new one; those are refused at once.
         let waited = Instant::now();
         let id = loop {
             if let Some(id) = self.subscription_for(node, peer_id) {
                 break id;
             }
             let elapsed = Instant::now().saturating_duration_since(waited);
-            if !self.is_establishing_on(node)
+            if !self.is_priming(node, peer_id)
                 || elapsed.as_millis() >= u64::try_from(REGISTRATION_WAIT.as_millis()).unwrap_or(0)
             {
                 return unknown;
@@ -1191,7 +1205,8 @@ where
             match reserved {
                 Err(error) => reply.complete(Err(error)),
                 Ok((id, end)) => ctx.tasks.spawn(0, async move {
-                    let attempt = || link.subscribe_attempt(node, &request);
+                    let priming = |peer_id| controller.note_priming(id, Some(peer_id));
+                    let attempt = || link.subscribe_attempt(node, &request, &priming);
                     let lookup = || link.lookup_since(node);
                     controller
                         .subscribe(node, id, &end, reply, attempt, lookup)

@@ -557,9 +557,16 @@ fn forgetting_a_node_answers_the_subscriptions_it_was_asked_for() {
     let mut driver = Driver::new();
     driver.run(jobs.as_mut(), Duration::ZERO, || false);
     assert_eq!(controller.subscribing.waiting(), 2);
-    // A report is waited for where a device is being asked, not where a request waits.
-    assert!(controller.is_establishing_on(node(0)));
-    assert!(!controller.is_establishing_on(node(100)));
+    // A report is waited for where a device has named the subscription it is being asked
+    // for, and for that name alone: not where it is only being asked, not where a request
+    // waits, and not for a subscription of an earlier run that the device still reports.
+    assert!(!controller.is_priming(node(0), 7));
+    let asked = controller.subscriptions_of(node(0));
+    controller.note_priming(asked[0], Some(7));
+    assert!(controller.is_priming(node(0), 7));
+    assert!(!controller.is_priming(node(0), 8));
+    assert!(!controller.is_priming(node(1), 7));
+    assert!(!controller.is_priming(node(100), 7));
 
     // One that waits for its turn, and one that waits for its device.
     controller.forget(&bench.matter, node(100));

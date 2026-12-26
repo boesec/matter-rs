@@ -643,6 +643,15 @@
 //!   that holds more than its share first and of those the least recently used. After a
 //!   start of the controller there is one session for a device, and up to 16 handshakes
 //!   besides. Nothing was changed.
+//! - **Reports of an earlier run.** A controller that stops tells its devices, which close
+//!   the session and keep the subscription. A device with something to report sends it over
+//!   the next session it has with the controller, and that is the one the controller opens
+//!   for its new subscription. The report handler used to wait up to two seconds for any
+//!   report that came while a subscription was being established on its node, in case it
+//!   belonged to that one; and a report that is waited for lies in the one buffer through
+//!   which the node receives everything, so for those two seconds no device was heard. The
+//!   handler now waits only for a report with the id the device named in the priming of
+//!   the subscription that is being established, and refuses any other at once.
 //!
 //! Measured in process with nodes of this engine (unoptimized build, desktop processor),
 //! the subscriptions asked for at once and those of the absent devices first:
@@ -656,9 +665,15 @@
 //! turns of a node. The tests are `reconnect_on_rsmatter` (real nodes) and the load tests
 //! of the controller's state (128 simulated devices, 60 of them absent).
 //!
+//! The service with 50 simulated devices, each a process of its own (optimized build, the
+//! same desktop), all of them there: subscribed to all again 22 seconds after its restart
+//! while reports of the earlier run were waited for, three devices having failed their
+//! first attempt behind them, and 3 seconds after it since. With 20 of the 50 stopped, the
+//! other 30 are subscribed again after 3 seconds as well.
+//!
 //! The node keeps its four responders for the exchanges devices open. Nothing measured here
-//! asks for more: the service is subscribed to 50 devices again 5 seconds after its restart
-//! and to 128 after 11, and the report upstream that led to the larger session table has 50
+//! asks for more: what held the devices up after a restart was the wait above and not the
+//! number of handlers, and the report upstream that led to the larger session table has 50
 //! devices back in under six seconds with four responders and in under eight with 64
 //! (<https://github.com/project-chip/rs-matter/issues/721>).
 //!
