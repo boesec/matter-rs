@@ -30,6 +30,13 @@ ignore = [
     # parsing (`TlsConfiguration::Simple`); the MQTT adapter hands rumqttc a finished rustls
     # configuration and parses PEM with `rustls-pki-types`, so it is never called.
     { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile is unmaintained and not called: PEM is parsed with rustls-pki-types; remove when rumqttc drops it (upstream PR #1074)" },
+    # `zvariant` and `zbus_names` are marked unmaintained because zbus 6 took them in; no
+    # vulnerability is reported. They come with zbus 5, which the pinned rs-matter uses to talk
+    # to the Bluetooth service of Linux (feature `ble` of the rs-matter engine), and nothing of
+    # them is built without that feature. Revisit with every rs-matter upgrade; remove both once
+    # rs-matter is on zbus 6.
+    { id = "RUSTSEC-2026-0370", reason = "zvariant was merged into zbus 6; no vulnerability; needed by zbus 5 of the pinned rs-matter for Bluetooth only; remove when rs-matter uses zbus 6" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names was merged into zbus 6; no vulnerability; needed by zbus 5 of the pinned rs-matter for Bluetooth only; remove when rs-matter uses zbus 6" },
 ]
 
 [licenses]
