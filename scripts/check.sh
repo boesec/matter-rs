@@ -99,11 +99,12 @@ run fuzz-engine-rsmatter check --manifest-path crates/engine-rsmatter/fuzz/Cargo
 run fuzz-controller check --manifest-path crates/controller/fuzz/Cargo.toml --bins
 run fuzz-matter-rs check --manifest-path crates/matter-rs/fuzz/Cargo.toml --bins
 # The no_std tier must build without the standard library; the target comes from
-# rust-toolchain.toml and needs no linker for `cargo check`.
-run no_std check -p matter-rs-engine -p matter-rs-adapter-api -p matter-rs-bridge \
-    -p matter-rs-controller --no-default-features --target thumbv7em-none-eabihf
+# rust-toolchain.toml and needs no linker for `cargo check`. Warnings fail these two steps
+# through cargo's `build.warnings`, which unlike RUSTFLAGS rebuilds nothing when it changes.
+run no_std check --config "build.warnings='deny'" -p matter-rs-engine -p matter-rs-adapter-api \
+    -p matter-rs-bridge -p matter-rs-controller --no-default-features --target thumbv7em-none-eabihf
 # The controlled-device part of the adapter contract is a separate feature; it must build without std too.
-run no_std-controller check -p matter-rs-adapter-api --no-default-features \
+run no_std-controller check --config "build.warnings='deny'" -p matter-rs-adapter-api --no-default-features \
     --features role-controller --target thumbv7em-none-eabihf
 # A minimal build of the binary selects only its own features; the default build is the one
 # that ships. The minimal build is linted and its own tests run: the configuration, the binary's

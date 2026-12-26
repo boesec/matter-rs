@@ -138,6 +138,9 @@ struct CellInner {
 }
 
 impl NodeCell {
+    // The supervisor, which needs `std`, is the only host; a `no_std` build reads a cell and
+    // never fills one.
+    #[cfg(any(feature = "std", test))]
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             inner: Lock::new(CellInner {
@@ -149,11 +152,13 @@ impl NodeCell {
         })
     }
 
+    #[cfg(any(feature = "std", test))]
     pub(crate) fn set_identity(&self, identity: NodeIdentity) {
         self.inner.with(|inner| inner.identity = Some(identity));
     }
 
     /// Sets the state; the watches are woken only when it changed.
+    #[cfg(any(feature = "std", test))]
     pub(crate) fn set_state(&self, state: Option<NodeState>) {
         let wakers = self.inner.with(|inner| {
             if inner.state == state {

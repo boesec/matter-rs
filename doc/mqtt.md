@@ -839,8 +839,8 @@ response timeout, an unreachable device, a `set` that could not be published) is
 line at `info` that names the device and nothing of the command.
 
 For the [nodes of the controller](#6-the-devices-of-the-controller): a `set` that is not
-carried out at `warn` with its topic and the reason; a leftover item that is deleted at `info`
-with its topic; a retained `set` and everything that is published at `debug`. No value of a
+carried out, a retained one included, at `warn` with its topic and the reason; a leftover item
+that is deleted at `info` with its topic; everything that is published at `debug`. No value of a
 node is logged above `debug`.
 
 ## 5. Importing the devices of Zigbee2MQTT
@@ -1233,8 +1233,10 @@ the device refuses. A `set` that is not carried out is logged at `warn` with its
 reason, never with its payload: a payload that is no value of the item (a number outside the
 item's range is refused, not clamped), an item the part does not have or that only reports
 (`moving`, a sensor's value), an unknown node or endpoint, a node whose `set` is switched off, a
-device that does not answer or that refuses. A retained `set` is ignored. The `command` of a
-window covering takes `open`, `close` and `stop` as in [section 2.8](#28-window-coverings).
+device that does not answer or that refuses. A **retained** `set` is ignored with a warning that
+names the topic and not the payload; a `set` message must not be retained (section 3.3). The
+`command` of a window covering takes `open`, `close` and `stop` as in
+[section 2.8](#28-window-coverings).
 
 **Clean-up.** The retained items of a node are deleted (an empty retained message) when the node
 is removed, when its topic name changes and when it is no longer mirrored. What an earlier run
@@ -1255,6 +1257,15 @@ message](https://www.home-assistant.io/integrations/mqtt/#device-discovery-paylo
 `<ha_prefix>/device/matter-rs_<name>_node_<node id>/config` (`ha_prefix` is `homeassistant` by
 default; characters of `<name>` other than letters, digits, `-` and `_` become `_`). The id
 follows the node, not its topic name: renaming a node updates the message in place.
+
+Because of that replacement two instance names such as `a.b` and `a_b` give the same ids, and
+on one broker with one `ha_prefix` the two instances would overwrite and delete each other's
+messages. A configuration with two `mqtt` adapters on the same broker (host and port of
+`url`) with the same `ha_prefix` and names that give the same id is refused when at least one
+of them has `ha_discovery = true`. One side is enough, because an instance with
+`ha_discovery = false` still deletes the retained messages below `ha_prefix` that carry its
+own ids (see below), and so the other's. The broker is compared as it is written: two different host names or addresses of one
+broker are not recognised.
 
 | Kind of the part | Component | What it carries |
 |---|---|---|

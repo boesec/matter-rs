@@ -1,6 +1,7 @@
 //! The `[adapters.<id>]` section of kind `mqtt`, the broker URL and the broker password.
 
 use core::fmt;
+use core::net::IpAddr;
 use std::path::PathBuf;
 
 use matter_rs_engine::Secret;
@@ -8,6 +9,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::Deserialize;
 
 use crate::error::Error;
+use crate::instance::discovery_id;
 
 /// The default instance name: the topic prefix of the bridge's own items on the broker.
 pub const DEFAULT_NAME: &str = "matter";
@@ -105,7 +107,10 @@ pub struct Config {
     pub mirror_nodes: bool,
     /// Announce the nodes that are shown on the broker to Home Assistant: one retained
     /// discovery message per node on `<ha_prefix>/device/<id>/config`. Off by default; with
-    /// `false` the messages of an earlier run are deleted.
+    /// `false` the messages of an earlier run are deleted. The ids carry `name` with every
+    /// character other than letters, digits, `-` and `_` turned into `_`: two adapters on one
+    /// broker with one `ha_prefix` whose names give the same id are refused when at least one
+    /// of them has this on.
     #[serde(default)]
     pub ha_discovery: bool,
     /// The discovery prefix of Home Assistant. Must not be empty, begin or end with `/`, or
@@ -386,6 +391,31 @@ impl Config {
         }
     }
 
+    /// Whether this instance and `other` would use the same Home Assistant discovery ids on
+    /// the same broker and prefix while at least one of them announces: two that announce
+    /// overwrite each other's messages, and one that does not still deletes the retained
+    /// messages that carry its ids, so it removes the other's. The broker is the URL's host
+    /// and port as written: two names for one host are not seen. Never `true` for an unusable
+    /// URL.
+    #[must_use]
+    pub fn discovery_collides(&self, other: &Self) -> bool {
+        let broker = |config: &Self| {
+            BrokerUrl::parse(&config.url).ok().map(|url| {
+                let host = url.host.parse::<IpAddr>().map_or_else(
+                    |_| url.host.trim_end_matches('.').to_ascii_lowercase(),
+                    |address| address.to_string(),
+                );
+                (host, url.port)
+            })
+        };
+        // The id of any node stands for all of them: only the instance name varies.
+        let id = |config: &Self| discovery_id(&config.name, 0);
+        (self.ha_discovery || other.ha_discovery)
+            && self.ha_prefix == other.ha_prefix
+            && id(self) == id(other)
+            && broker(self).is_some_and(|own| broker(other) == Some(own))
+    }
+
     /// The client id: the configured one, or `matter-rs-<instance>`.
     #[must_use]
     pub fn client_id(&self, instance: &str) -> String {
@@ -606,6 +636,48 @@ mod tests {
         assert_eq!(config.reconnect.max, 60.0);
         assert_eq!(config.client_id("home"), "matter-rs-home");
         assert!(config.check().is_empty(), "{:?}", config.check());
+    }
+
+    #[test]
+    fn discovery_collides_only_with_the_same_ids_broker_and_prefix() {
+        let announcing = |url: &str, name: &str, rest: &str| {
+            config(&format!(
+                "url = \"{url}\"\nname = \"{name}\"\nha_discovery = true\n{rest}"
+            ))
+        };
+        let first = announcing("mqtt://broker.local", "a.b", "");
+        for same in [
+            announcing("mqtt://broker.local", "a_b", ""),
+            announcing("mqtt://broker.local", "a.b", ""),
+            announcing("mqtt://user:secret@Broker.Local.:1883/", "a b", ""),
+            announcing(
+                "tcp://broker.local",
+                "a_b",
+                "ha_prefix = \"homeassistant\"\n",
+            ),
+        ] {
+            assert!(first.discovery_collides(&same), "{same:?}");
+            assert!(same.discovery_collides(&first), "{same:?}");
+        }
+        for other in [
+            announcing("mqtt://broker.local", "a-b", ""),
+            announcing("mqtt://broker.local", "A_b", ""),
+            announcing("mqtt://other.local", "a_b", ""),
+            announcing("mqtt://broker.local:1884", "a_b", ""),
+            announcing("mqtt://broker.local", "a_b", "ha_prefix = \"ha\"\n"),
+            announcing("http://broker.local", "a_b", ""),
+        ] {
+            assert!(!first.discovery_collides(&other), "{other:?}");
+            assert!(!other.discovery_collides(&first), "{other:?}");
+        }
+        // One side that announces is enough; two that do not have nothing to lose.
+        let silent = config("url = \"mqtt://broker.local\"\nname = \"a_b\"\n");
+        assert!(first.discovery_collides(&silent));
+        assert!(silent.discovery_collides(&first));
+        let also_silent = config("url = \"mqtt://broker.local\"\nname = \"a.b\"\n");
+        assert!(!silent.discovery_collides(&also_silent));
+        let written = announcing("mqtt://[::1]", "a_b", "");
+        assert!(written.discovery_collides(&announcing("mqtt://[0:0:0:0:0:0:0:1]", "a_b", "")));
     }
 
     #[test]

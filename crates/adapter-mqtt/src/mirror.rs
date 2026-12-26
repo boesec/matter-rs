@@ -490,7 +490,11 @@ impl Mirror {
     fn on_set(&mut self, topic: &str, rest: &str, bytes: &[u8], retained: bool) {
         if retained {
             // The last `set` somebody retained is no request of this moment.
-            log::debug!("{}: ignored the retained set on {topic}", self.label);
+            log::warn!(
+                "{}: ignored the retained set on {topic}; a `set` message must not be \
+                 retained, clear it with an empty retained message",
+                self.label
+            );
             return;
         }
         let refuse = |reason: &dyn core::fmt::Display| {

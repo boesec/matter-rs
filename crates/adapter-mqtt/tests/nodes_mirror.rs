@@ -335,7 +335,11 @@ async fn a_set_reaches_the_device_and_is_never_echoed() {
     let (hub, host) = hub_with_hall();
     // A retained `set` of long ago waits on the broker.
     sender
-        .publish("sets/set/nodes/hall/1/on_off", "true", true)
+        .publish(
+            "sets/set/nodes/hall/1/on_off",
+            r#"{"val": true, "note": "kept-since-long-ago"}"#,
+            true,
+        )
         .await;
     let harness =
         Harness::start_controlling(config(port, "name = \"sets\"\n"), Vec::new(), hub.clone())
@@ -356,7 +360,16 @@ async fn a_set_reaches_the_device_and_is_never_echoed() {
         .await;
     wait_asked(&harness, &host, 3).await;
     let asked = host.asked();
-    // The retained set was not carried out: the first request is the live one.
+    // The retained set was not carried out: the first request is the live one. It is
+    // worth a warning, which names the topic and never the payload.
+    let line = wait_warning(
+        &harness,
+        capture,
+        &["sets/set/nodes/hall/1/on_off", "ignored the retained set"],
+    )
+    .await;
+    assert!(line.starts_with("WARN"), "{line}");
+    assert!(!line.contains("kept-since-long-ago"), "{line}");
     assert_eq!(asked[0], (HALL, vec![invoke(0x01)]));
     assert_eq!(asked[1], (HALL, vec![invoke(0x00)]));
     assert_eq!(asked[2].0, HALL);
@@ -931,4 +944,23 @@ async fn a_topic_name_that_moved_while_the_mirror_lagged_belongs_to_its_new_node
     wait_asked(&harness, &host, 1).await;
     assert_eq!(host.asked()[0].0, NodeId::new(12));
     harness.shutdown().await;
+}
+
+/// The clean-up of the discovery messages does not depend on `ha_discovery`: an instance
+/// deletes what carries its own ids, whoever published it. The configuration therefore
+/// refuses two instances with one id when only one of them announces.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_instance_that_does_not_announce_deletes_the_messages_of_its_ids() {
+    let port = start_broker();
+    let other = TestClient::connect(port, "other").await;
+    // What an instance `a.b` publishes, and what one of an unrelated name publishes.
+    let shared = discovery::config_topic("homeassistant", "a.b", HALL);
+    let unrelated = discovery::config_topic("homeassistant", "c", HALL);
+    other.publish(&shared, "{}", true).await;
+    other.publish(&unrelated, "{}", true).await;
+    let (hub, _host) = hub_with_hall();
+    let harness =
+        Harness::start_controlling(config(port, "name = \"a_b\"\n"), Vec::new(), hub.clone()).await;
+    harness.wait_health(&Health::Healthy).await;
+    wait_retained(port, "homeassistant/#", &[&unrelated]).await;
 }
