@@ -16,7 +16,8 @@
 //! - [`Host`] starts and stops the lot.
 //! - `outward` shows the nodes to the adapters (the picture the MQTT adapter mirrors) and
 //!   carries out what they ask the devices for; [`bridged`] is the built-in adapter that
-//!   bridges the switched-on parts on to the fabrics the node itself is on.
+//!   bridges the switched-on parts on to the fabrics the node itself is on, and writes down
+//!   in [`outcome`] what became of each.
 //!
 //! # Isolation
 //!
@@ -73,6 +74,7 @@ use crate::control::protocol::{
 
 mod actor;
 pub(crate) mod bridged;
+pub(crate) mod outcome;
 mod outward;
 #[cfg(test)]
 mod tests;
@@ -359,10 +361,12 @@ enum Op {
     },
     /// How a node is shown to the outside.
     Exposure(u64, oneshot::Sender<Result<Value, Failure>>),
-    /// Changes how a node is shown to the outside; the answer is the state afterwards.
+    /// Changes how a node is shown to the outside, if it still is as `expected` says; the
+    /// answer is the state afterwards.
     Expose {
         node: u64,
         change: ExposureArgs,
+        expected: Option<ExposureArgs>,
         reply: oneshot::Sender<Result<Value, Failure>>,
     },
     Cancel {
@@ -474,10 +478,15 @@ impl ControllerService {
                 }
             }
             Request::Exposure(node) => self.ask(|reply| Op::Exposure(node, reply)).await?,
-            Request::Expose { node, change } => {
+            Request::Expose {
+                node,
+                change,
+                expected,
+            } => {
                 self.ask(|reply| Op::Expose {
                     node,
                     change,
+                    expected,
                     reply,
                 })
                 .await?
@@ -790,6 +799,8 @@ pub(crate) struct Outward {
     pub(crate) hub: Arc<ControlledHub>,
     /// The unique id of this node itself, so that it is never bridged on to itself.
     pub(crate) own_unique_id: String,
+    /// What became of the parts that are bridged on, as the adapter that does it says.
+    pub(crate) outcomes: Arc<outcome::Outcomes>,
 }
 
 /// The running controller of the service: its handle, its actor and what stops them.
@@ -813,6 +824,7 @@ impl Host {
         let outward = Outward {
             hub: ControlledHub::new(),
             own_unique_id: String::new(),
+            outcomes: Arc::default(),
         };
         Self::start_with(controller, fabric, storage, settings, trust, outward)
     }

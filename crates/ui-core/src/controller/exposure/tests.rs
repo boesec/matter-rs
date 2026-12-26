@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 
-use super::{Bridged, Choice, Exposure, NewNode, Outside, Switch};
+use super::{Bridged, Choice, Exposure, NewNode, Outcome, Outside, Switch};
 use crate::api::{Failure, Request, Response, parse};
 use crate::controller::words;
 use crate::text::Tone;
@@ -430,4 +430,89 @@ fn a_new_device_is_shown_as_the_command_line_shows_it() {
     assert!(mirrored && set && !bridge_all);
     let sent = read(&NewNode::default().to_json());
     assert_eq!(sent.bridged, Some(Bridged::Endpoints([].into())));
+}
+
+/// The settings with an entity tag, as the service answers them.
+fn tagged(mut exposure: Value, etag: &str) -> Value {
+    exposure["etag"] = json!(etag);
+    exposure
+}
+
+#[test]
+fn a_change_names_the_version_it_was_made_for() {
+    let seen = tagged(exposure("hall", true, true, &json!([1])), "\"1\"");
+    let mut form = page(&seen);
+    form.tick(2, true);
+    // The one that was read right before, not the one the page showed.
+    let now = tagged(exposure("hall", true, true, &json!([1, 3])), "\"2\"");
+    let request = save(&mut form, &now).unwrap();
+    assert_eq!(request.if_match.as_deref(), Some("\"2\""));
+    assert!(
+        request
+            .headers()
+            .contains(&("If-Match", String::from("\"2\"")))
+    );
+    assert_eq!(body(&request), json!({"bridged": [1, 2, 3]}));
+
+    // Changed once more before the request arrived: refused, said, and nothing is dropped.
+    form.saved(Err(refused(412, "exposure_changed")));
+    let (text, tone) = form.notice().unwrap();
+    assert_eq!(*tone, Tone::Warning);
+    assert!(text.contains("changed elsewhere"), "{text}");
+    assert!(text.contains("Nothing was saved"), "{text}");
+    // The page reads the settings again and shows them with the change still to be saved.
+    let number = form.ask();
+    let latest = tagged(exposure("attic", true, true, &json!([1])), "\"3\"");
+    form.answered(number, Ok(read(&latest)));
+    assert_eq!(form.current().unwrap().topic.as_deref(), Some("attic"));
+    assert_eq!(
+        [1, 2, 3].map(|part| form.is_ticked(part)),
+        [true, true, false]
+    );
+    assert!(form.notice().is_some(), "it stays until the user goes on");
+    let request = save(&mut form, &latest).unwrap();
+    assert_eq!(request.if_match.as_deref(), Some("\"3\""));
+    assert_eq!(body(&request), json!({"bridged": [1, 2]}));
+}
+
+#[test]
+fn what_became_of_a_part_is_read_and_is_no_change_of_the_settings() {
+    let with = |outcomes: [Value; 3]| {
+        let mut answer = exposure("hall", true, true, &json!("all"));
+        for (index, outcome) in outcomes.into_iter().enumerate() {
+            answer["parts"][index]["outcome"] = outcome;
+        }
+        answer
+    };
+    let now = with([json!("bridged"), json!("no-room"), json!("unknown")]);
+    let mut form = page(&now);
+    let current = form.current().unwrap();
+    let outcomes: Vec<_> = current.parts.iter().flatten().map(|p| p.outcome).collect();
+    assert_eq!(
+        outcomes,
+        [Outcome::Bridged, Outcome::NoRoom, Outcome::Unknown].map(Some)
+    );
+    assert_eq!(current.without_room(), [2]);
+    assert!(!form.is_changed());
+
+    // A part that is not there is missed by nobody; one nothing is known about may be.
+    form.choose(Choice::Nothing);
+    assert_eq!(save(&mut form, &now), None);
+    let asked: Vec<_> = form
+        .asking()
+        .unwrap()
+        .parts
+        .iter()
+        .map(|part| part.endpoint)
+        .collect();
+    assert_eq!(asked, [Some(1), Some(3)]);
+    // The outcome became known while the user was reading: the question is the same.
+    let later = with([json!("bridged"), json!("no-room"), json!("bridged")]);
+    assert!(save(&mut form, &later).is_some());
+
+    // What a later service may say is not taken for bridged on, nor is a wrong type.
+    let odd = page(&with([json!("on another node"), json!(7), json!(null)]));
+    let parts = odd.current().unwrap().parts.clone().unwrap();
+    assert_eq!(parts[0].outcome, Some(Outcome::Unknown));
+    assert_eq!((parts[1].outcome, parts[2].outcome), (None, None));
 }

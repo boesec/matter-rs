@@ -27,7 +27,7 @@ pub mod words;
 
 pub use board::{Board, Presence};
 pub use exposure::{
-    Bridged, Choice, ExposedPart, Exposure, MAX_TOPIC_BYTES, NewNode, NotExposed, Outside,
+    Bridged, Choice, ExposedPart, Exposure, MAX_TOPIC_BYTES, NewNode, NotExposed, Outcome, Outside,
     Question, Switch,
 };
 pub use sharing::{

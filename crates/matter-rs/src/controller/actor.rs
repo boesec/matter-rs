@@ -559,9 +559,10 @@ impl Actor {
             Op::Expose {
                 node,
                 change,
+                expected,
                 reply,
             } => {
-                let _ = reply.send(self.expose(node, &change, registry));
+                let _ = reply.send(self.expose(node, &change, expected.as_ref(), registry));
             }
             Op::Cancel { id, reason, reply } => {
                 let _ = reply.send(self.cancel(id, reason));
@@ -609,17 +610,33 @@ impl Actor {
         }
     }
 
-    /// Changes how a node is shown to the outside; the answer is the state afterwards.
+    /// Changes how a node is shown to the outside; the answer is the state afterwards. With
+    /// `expected` nothing is changed unless the settings are what it names: the comparison and
+    /// the change are one step of this task, so no other change comes between them.
     fn expose(
         &mut self,
         node: u64,
         change: &ExposureArgs,
+        expected: Option<&ExposureArgs>,
         registry: &mut Nodes<'_>,
     ) -> Result<Value, Failure> {
         let id = NodeId::new(node);
         let change = exposure_change(change);
         {
             let view = registry.node(id).ok_or_else(|| unknown_node(node))?;
+            let current = view.exposure();
+            if expected
+                .is_some_and(|expected| current.changed(&exposure_change(expected)) != *current)
+            {
+                return Err(Failure::new(
+                    ErrorCode::ExposureChanged,
+                    format!(
+                        "the settings of node {node} are not the ones the change was made for: \
+                         they were changed in the meantime. Nothing was changed; read them again"
+                    ),
+                )
+                .with("node", json!(node)));
+            }
             // An endpoint that is no part cannot be bridged on. A node whose structure is
             // not known yet is taken at its word: the endpoints count once they are parts.
             if let Some(Bridged::Endpoints(endpoints)) = &change.bridged
@@ -864,7 +881,12 @@ pub(super) async fn run(parts: Parts) {
         mut stop,
         outward,
     } = parts;
-    let outward = Outward::new(outward.hub, Arc::clone(&controller), outward.own_unique_id);
+    let outward = Outward::new(
+        outward.hub,
+        Arc::clone(&controller),
+        outward.own_unique_id,
+        outward.outcomes,
+    );
     let timer = TokioTimer {
         start: tokio::time::Instant::now(),
     };

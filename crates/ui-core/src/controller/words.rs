@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::{
     Admin, Commissioning, CommissioningError, Controller, Counts, ExposedPart, MAX_TOPIC_BYTES,
-    NotExposed, Question, Removal,
+    NotExposed, Outcome, Question, Removal,
 };
 use crate::api::Failure;
 use crate::text::{Tone, sentence, utc, visible};
@@ -455,31 +455,52 @@ pub(super) fn topic_problem(topic: &str) -> Option<&'static str> {
 }
 
 /// Whether a part is bridged on, and the tone of it. `chosen` is what the settings say, and
-/// the part says what the service does: one that is switched on may still not be there.
+/// the part says what became of it: one that is switched on may still not be there. Without a
+/// word about that it is not called bridged on.
 #[must_use]
 pub const fn part_state(part: &ExposedPart, chosen: Option<bool>) -> (&'static str, Tone) {
     match (chosen, part.bridged) {
         (Some(true), Some(false)) => ("switched on, but not bridged on", Tone::Warning),
-        (_, Some(true)) => ("bridged on", Tone::Good),
+        (_, Some(true)) => match part.outcome {
+            Some(Outcome::Bridged) => ("bridged on", Tone::Good),
+            Some(Outcome::NoRoom) => ("not bridged on: no room", Tone::Warning),
+            Some(Outcome::Refused) => ("not bridged on: refused", Tone::Warning),
+            Some(Outcome::Unknown) | None => ("switched on, not known yet", Tone::Neutral),
+        },
         (_, Some(false)) => ("not bridged on", Tone::Neutral),
         (_, None) => (UNKNOWN, Tone::Neutral),
     }
 }
 
-/// The endpoints that are set to be bridged on without being a part, in a sentence.
-#[must_use]
-pub fn without_part(endpoints: &[u64]) -> Option<String> {
+/// Endpoints as the subject of a sentence, and whether they are several; `None` for none.
+fn endpoints_named(endpoints: &[u64]) -> Option<(String, bool)> {
     let (first, more) = endpoints.split_first()?;
     let listed = more.iter().fold(first.to_string(), |listed, endpoint| {
         format!("{listed}, {endpoint}")
     });
-    let (noun, verb) = if more.is_empty() {
-        ("Endpoint", "is")
-    } else {
-        ("Endpoints", "are")
-    };
+    let several = !more.is_empty();
+    let noun = if several { "Endpoints" } else { "Endpoint" };
+    Some((format!("{noun} {listed}"), several))
+}
+
+/// The parts that found no room on the node of the service, and what to do about it.
+#[must_use]
+pub fn without_room(endpoints: &[u64]) -> Option<String> {
+    let (named, several) = endpoints_named(endpoints)?;
+    let verb = if several { "are" } else { "is" };
     Some(format!(
-        "{noun} {listed} {verb} set to be bridged on, but no part of the device as far as is \
+        "{named} {verb} switched on and not bridged on: this service has no room for more \
+         devices. Raise `node.max_endpoints` in the configuration and restart the service."
+    ))
+}
+
+/// The endpoints that are set to be bridged on without being a part, in a sentence.
+#[must_use]
+pub fn without_part(endpoints: &[u64]) -> Option<String> {
+    let (named, several) = endpoints_named(endpoints)?;
+    let verb = if several { "are" } else { "is" };
+    Some(format!(
+        "{named} {verb} set to be bridged on, but no part of the device as far as is \
          known now. Saving another choice of parts drops this."
     ))
 }
@@ -602,6 +623,11 @@ pub fn failure(failure: &Failure) -> String {
             "The removal did not name the vendor id and the fabric id of the administrator. \
              Nothing was removed; choose it from the list again."
         }
+        "exposure_changed" => {
+            "The settings of the node were changed elsewhere in the meantime. Nothing was \
+             saved; the settings are read again, and your changes are still in the form. Look \
+             at them and save again."
+        }
         _ => "",
     };
     if !own.is_empty() {
@@ -647,11 +673,11 @@ mod tests {
         accepted_findings, admin_facts, capacity, commissioning, commissioning_state,
         controller_state, device_types, exposure_question, failure, freshness, id, node_name,
         node_state, number, or_unknown, part_state, problems, removal, removal_question, step,
-        time_left, topic_problem, trust_roots, value, vendor, without_part,
+        time_left, topic_problem, trust_roots, value, vendor, without_part, without_room,
     };
     use crate::api::{Failure, Request, Response, Status, TOKEN_MISSING, parse};
     use crate::controller::{
-        Admin, Commissioning, Controller, ExposedPart, NotExposed, Question, Removal,
+        Admin, Commissioning, Controller, ExposedPart, NotExposed, Outcome, Question, Removal,
     };
     use crate::text::Tone;
 
@@ -1052,7 +1078,42 @@ mod tests {
             bridged,
             ..ExposedPart::default()
         };
-        assert_eq!(part_state(&part(Some(true)), Some(true)).1, Tone::Good);
+        let with = |outcome| ExposedPart {
+            outcome,
+            ..part(Some(true))
+        };
+        for (outcome, text, tone) in [
+            (Some(Outcome::Bridged), "bridged on", Tone::Good),
+            (
+                Some(Outcome::NoRoom),
+                "not bridged on: no room",
+                Tone::Warning,
+            ),
+            (
+                Some(Outcome::Refused),
+                "not bridged on: refused",
+                Tone::Warning,
+            ),
+            (
+                Some(Outcome::Unknown),
+                "switched on, not known yet",
+                Tone::Neutral,
+            ),
+            (None, "switched on, not known yet", Tone::Neutral),
+        ] {
+            assert_eq!(part_state(&with(outcome), Some(true)), (text, tone));
+        }
+        assert_eq!(without_room(&[]), None);
+        assert!(
+            without_room(&[2])
+                .unwrap()
+                .starts_with("Endpoint 2 is switched on and not bridged on")
+        );
+        assert!(
+            without_room(&[2, 3])
+                .unwrap()
+                .contains("`node.max_endpoints`")
+        );
         let (text, tone) = part_state(&part(Some(false)), Some(true));
         assert_eq!(
             (text, tone),
@@ -1138,6 +1199,7 @@ mod tests {
                     kind: Some(kind.into()),
                     label: label.map(str::to_owned),
                     bridged: Some(true),
+                    outcome: Some(Outcome::Bridged),
                 }],
                 later: true,
             })

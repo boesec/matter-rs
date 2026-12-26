@@ -294,6 +294,8 @@ fn PartsView(form: RwSignal<Outside>, busy: RwSignal<bool>) -> impl IntoView {
             words::without_part(&current.without_part())
         })
     });
+    let without_room =
+        Memo::new(move |_| form.with(|form| words::without_room(&form.current()?.without_room())));
     let choice = Memo::new(move |_| form.with(Outside::choice));
     let choices = [
         (Choice::Nothing, "No part"),
@@ -327,6 +329,9 @@ fn PartsView(form: RwSignal<Outside>, busy: RwSignal<bool>) -> impl IntoView {
                 <p class="muted">"The service does not say what is bridged on."</p>
             })}
         </fieldset>
+        {move || {
+            without_room.get().map(|text| view! { <p class="notice warning">{text}</p> })
+        }}
         {move || without_part.get().map(|text| view! { <p class="hint">{text}</p> })}
         {move || match parts.get() {
             None => {

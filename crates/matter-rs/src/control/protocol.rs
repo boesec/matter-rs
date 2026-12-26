@@ -31,7 +31,7 @@
 //! | `admins` | `node` | the administrators the device has, read from it now |
 //! | `admin_remove` | `node`, `fabric_index`, `vendor_id`, `fabric_id` | the administrator that was removed |
 //! | `exposure` | `node` | how the node is shown to the outside: settings, parts, endpoints that are none |
-//! | `expose` | `node`, `topic`, `mirrored`, `set`, `bridged` (all optional: what to change) | the same after the change |
+//! | `expose` | `node`, `topic`, `mirrored`, `set`, `bridged` (all optional: what to change), `expected` (optional: an object with the same members, the settings the change was made for) | the same after the change; refused when the settings are not the expected ones |
 //!
 //! An answer is `{"v":1,"ok":<value>}` or `{"v":1,"error":{"code":..,"message":..,..}}`; a
 //! commissioning in progress sends `{"v":1,"event":<its state>}` lines before its answer.
@@ -317,6 +317,9 @@ pub enum Request {
         node: u64,
         /// What to change.
         change: ExposureArgs,
+        /// The settings the change was made for: with them nothing is changed unless the
+        /// node still has them.
+        expected: Option<ExposureArgs>,
     },
 }
 
@@ -380,13 +383,15 @@ pub enum ErrorCode {
     AdminChanged,
     /// The topic name is taken by another node.
     TopicTaken,
+    /// The settings of the node are not the ones the change was made for.
+    ExposureChanged,
     /// Anything else; the message says what.
     Internal,
 }
 
 impl ErrorCode {
     /// Every code.
-    pub const ALL: [ErrorCode; 27] = [
+    pub const ALL: [ErrorCode; 28] = [
         Self::InvalidRequest,
         Self::UnsupportedVersion,
         Self::Forbidden,
@@ -413,6 +418,7 @@ impl ErrorCode {
         Self::ConfirmationMissing,
         Self::AdminChanged,
         Self::TopicTaken,
+        Self::ExposureChanged,
         Self::Internal,
     ];
 
@@ -446,6 +452,7 @@ impl ErrorCode {
             Self::ConfirmationMissing => "confirmation_missing",
             Self::AdminChanged => "admin_changed",
             Self::TopicTaken => "topic_taken",
+            Self::ExposureChanged => "exposure_changed",
             Self::Internal => "internal",
         }
     }
@@ -765,6 +772,11 @@ pub fn request_from(op: &str, arguments: &Map<String, Value>) -> Result<Request,
         "expose" => Ok(Request::Expose {
             node: node(arguments)?,
             change: exposure_args(arguments)?,
+            expected: match arguments.get("expected") {
+                None | Some(Value::Null) => None,
+                Some(Value::Object(expected)) => Some(exposure_args(expected)?),
+                Some(_) => return Err(invalid("`expected` must be an object")),
+            },
         }),
         other => {
             // The name of an operation is short; what a client sent instead is not echoed
@@ -909,11 +921,18 @@ pub fn request_line(request: &Request) -> String {
             put("op", json!("exposure"));
             put("node", json!(node));
         }
-        Request::Expose { node, change } => {
+        Request::Expose {
+            node,
+            change,
+            expected,
+        } => {
             put("op", json!("expose"));
             put("node", json!(node));
             for (key, value) in change.to_json() {
                 put(&key, value);
+            }
+            if let Some(expected) = expected {
+                put("expected", Value::Object(expected.to_json()));
             }
         }
     }
@@ -1064,6 +1083,7 @@ mod tests {
             Request::Expose {
                 node: 7,
                 change: ExposureArgs::default(),
+                expected: Some(ExposureArgs::default()),
             },
             Request::Expose {
                 node: 7,
@@ -1071,6 +1091,12 @@ mod tests {
                     bridged: Some(BridgedArg::Endpoints(vec![1, 3])),
                     ..ExposureArgs::default()
                 },
+                expected: Some(ExposureArgs {
+                    topic: Some(String::from("hall")),
+                    mirrored: Some(true),
+                    set: Some(false),
+                    bridged: Some(BridgedArg::Endpoints(vec![1])),
+                }),
             },
             Request::Expose {
                 node: 7,
@@ -1078,6 +1104,7 @@ mod tests {
                     bridged: Some(BridgedArg::Endpoints(Vec::new())),
                     ..ExposureArgs::default()
                 },
+                expected: None,
             },
             Request::Commissioning(3),
             Request::Cancel(None),

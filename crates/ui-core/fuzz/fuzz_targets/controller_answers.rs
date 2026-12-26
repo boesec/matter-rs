@@ -19,7 +19,7 @@ use libfuzzer_sys::fuzz_target;
 use matter_rs_ui_core::api::{Response, Status, parse};
 use matter_rs_ui_core::controller::{
     Administrators, Admins, Board, Choice, Commissioning, Controller, Discovery, Exposure,
-    NodeDetail, Nodes, OpenedWindow, Outside, Presence, Removal, Window, words,
+    NodeDetail, Nodes, OpenedWindow, Outcome, Outside, Presence, Removal, Window, words,
 };
 use matter_rs_ui_core::text::visible;
 
@@ -117,6 +117,10 @@ fuzz_target!(|data: &[u8]| {
             };
             let request = outside.read_before_saving(2, number, parse(&response));
             assert!(!(request.is_some() && outside.asking().is_some()));
+            // A change names the version of the settings it was made for, if there is one.
+            if let (Some(request), Some(current)) = (&request, outside.current()) {
+                assert_eq!(request.if_match, current.etag);
+            }
             let question = outside.asking().map(words::exposure_question);
             for (_, fact) in question.iter().flatten().flat_map(|(_, facts)| facts) {
                 assert_eq!(&visible(fact), fact);
@@ -129,6 +133,16 @@ fuzz_target!(|data: &[u8]| {
             words::topic(current.topic.as_deref())
         );
         let _ = words::without_part(&current.without_part());
+        let without_room = current.without_room();
+        assert_eq!(words::without_room(&without_room).is_some(), !without_room.is_empty());
+        for part in current.parts.iter().flatten() {
+            // Bridged on is said only when the service said that it is.
+            let (text, _) = words::part_state(part, part.bridged);
+            assert_eq!(
+                text == "bridged on",
+                part.bridged == Some(true) && part.outcome == Some(Outcome::Bridged)
+            );
+        }
         for other in &current.not_exposed {
             let _ = words::device_types(other);
         }

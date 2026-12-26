@@ -3393,8 +3393,9 @@ mod controller {
         use matter_rs_ui_core::api::{DeviceCode, Request, Response, Status, Token, parse};
         use matter_rs_ui_core::controller::{
             Administrators, Admins, Board, Bridged, Choice, Commissioning, Controller,
-            DEFAULT_WINDOW_MINUTES, Discovery, Exposure, NewNode, NodeDetail, NodeSummary, Nodes,
-            OpenedWindow, Outside, Presence, Removal, Switch, WINDOW_MINUTES, Window, words,
+            DEFAULT_WINDOW_MINUTES, Discovery, ExposedPart, Exposure, NewNode, NodeDetail,
+            NodeSummary, Nodes, OpenedWindow, Outcome, Outside, Presence, Removal, Switch,
+            WINDOW_MINUTES, Window, words,
         };
         use matter_rs_ui_core::route::Page;
 
@@ -3718,6 +3719,37 @@ mod controller {
             assert_eq!(now.topic.as_deref(), Some("hall"));
             assert_eq!(form.choice(), Some(Choice::Nothing));
 
+            // The command line is a moment faster than the page: between what the page read and
+            // what it sends. The change is refused, the other one stays, and the page says so.
+            form.choose(Choice::Single);
+            form.tick(1, true);
+            let number = form.save().expect("nothing was typed");
+            let request = form
+                .read_before_saving(node, number, get())
+                .expect("nothing disappears");
+            assert_eq!(request.if_match, now.etag);
+            let (code, _) = json_of(nodes(&state).args(["--json", "expose", &id, "--bridge", "3"]));
+            assert_eq!(code, Some(0));
+            let answer = call(request);
+            assert_eq!(answer.status, 412);
+            form.saved(parse(&answer));
+            let (text, _) = form.notice().expect("the conflict");
+            assert!(text.contains("changed elsewhere"), "{text}");
+            let bridged = Some(Bridged::Endpoints([3].into()));
+            assert_eq!(get().expect("the settings").bridged, bridged);
+            // Saved again, it is made on top of the other one.
+            assert!(save(&mut form), "{:?}", form.notice());
+            let bridged = Some(Bridged::Endpoints([1, 3].into()));
+            assert_eq!(get().expect("the settings").bridged, bridged);
+            // Without the version the last change wins, as ever.
+            let mut plain = Request::exposure(node);
+            plain.method = matter_rs_ui_core::api::Method::Patch;
+            plain.body = Some(String::from("{\"bridged\":\"none\"}"));
+            let now = parse::<Exposure>(&call(plain)).expect("the settings");
+            assert_eq!(now.bridged, Some(Bridged::Endpoints([].into())));
+            let number = form.ask();
+            form.answered(number, get());
+
             // The name of another node is refused, says whose it is, and changes nothing.
             form.type_topic("attic");
             form.turn(Switch::Set, true);
@@ -3755,6 +3787,77 @@ mod controller {
             // A node the controller does not have.
             let refused = parse::<Exposure>(&call(Request::exposure(77))).unwrap_err();
             assert_eq!(refused.code, "unknown_node");
+            drop(service.kill());
+        }
+
+        /// A node that serves one device beside its own two endpoints, and two lights to be
+        /// bridged on: the API, the command line and the page say which one is left out.
+        #[test]
+        fn a_part_without_room_is_named_by_the_api_the_command_line_and_the_page() {
+            let directory = scratch("controller-ui-no-room");
+            let config = controller_config(
+                &directory,
+                &format!(
+                    "\n[management]\nenabled = true\nlisten = \"127.0.0.1:0\"\n\
+                     token = \"{TOKEN}\"\n"
+                ),
+            );
+            let text = fs::read_to_string(&config).expect("read the configuration");
+            write_private(
+                &config,
+                &text.replace("[node]\n", "[node]\nmax_endpoints = 3\n"),
+            );
+            let state = directory.join("state");
+            let known = crate::common::nodes::seed(&state, &[("Hall", ["Left", "Right"])]);
+            let node = known[0];
+            let service = Service::start(&config);
+            let address = address(&service);
+            service.wait_for(STARTED, START_TIMEOUT);
+            let token = Token::new(TOKEN).expect("a token");
+            let id = node.to_string();
+            let (code, _) =
+                json_of(nodes(&state).args(["--json", "expose", &id, "--bridge", "1,3"]));
+            assert_eq!(code, Some(0));
+
+            // What becomes of the parts is known a moment after the change.
+            let deadline = std::time::Instant::now() + START_TIMEOUT;
+            let exposure = loop {
+                let request = Request::exposure(node).with_token(Some(&token));
+                let exposure = parse::<Exposure>(&send(address, &request)).expect("the settings");
+                let known = |part: &ExposedPart| {
+                    part.bridged == Some(false)
+                        || !matches!(part.outcome, None | Some(Outcome::Unknown))
+                };
+                if exposure.parts.iter().flatten().all(known) {
+                    break exposure;
+                }
+                assert!(std::time::Instant::now() < deadline, "{exposure:?}");
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            assert_eq!(exposure.bridged, Some(Bridged::Endpoints([1, 3].into())));
+            let parts = exposure.parts.as_ref().expect("the parts");
+            let said: Vec<_> = parts.iter().map(|p| (p.bridged, p.outcome)).collect();
+            assert_eq!(
+                said,
+                [
+                    (Some(true), Some(Outcome::Bridged)),
+                    (Some(false), None),
+                    (Some(true), Some(Outcome::NoRoom)),
+                ]
+            );
+            assert_eq!(
+                words::part_state(&parts[2], Some(true)).0,
+                "not bridged on: no room"
+            );
+            let hint = words::without_room(&exposure.without_room()).expect("a hint");
+            assert!(hint.starts_with("Endpoint 3 is"), "{hint}");
+
+            let output = nodes(&state)
+                .args(["expose", &id])
+                .output()
+                .expect("run matter-rs");
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(text.contains("no room on this node: endpoint 3."), "{text}");
             drop(service.kill());
         }
 

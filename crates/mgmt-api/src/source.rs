@@ -268,7 +268,9 @@ pub trait ManagementSource: Send + Sync + 'static {
     /// `vendor_id`, `product_id`), `commission` (`code`, `label`, `exposure`; answers at once
     /// with the commissioning as it begins), `commissioning` (`id`), `cancel` (`id`), `label`
     /// (`node`, `label`), `remove` (`node`, `wait_s`), `exposure` (`node`) and `expose`
-    /// (`node`, `topic`, `mirrored`, `set`, `bridged`). The API calls the ones that show what
+    /// (`node`, `topic`, `mirrored`, `set`, `bridged`, `expected`: the settings the change was
+    /// made for; the source compares and changes in one step, and fails with
+    /// `exposure_changed` when the node has others). The API calls the ones that show what
     /// devices reported or change something for clients that presented the token only.
     ///
     /// The default is a service without a controller.

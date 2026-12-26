@@ -655,8 +655,51 @@ fn render(request: &Request, answer: &Value) -> String {
     }
 }
 
-/// How a node is shown to the outside: its settings, its parts and the endpoints that are
-/// no part.
+/// What became of a part, in a word or two: bridged on, or why it is not. A part that is not
+/// to be bridged on has none.
+fn bridged_word(part: &Value) -> &'static str {
+    if part["bridged"] != true {
+        return "-";
+    }
+    match part["outcome"].as_str() {
+        Some("bridged") => "yes",
+        Some("no-room") => "no room",
+        Some("refused") => "refused",
+        _ => "not known yet",
+    }
+}
+
+/// The parts that are to be bridged on and are not, with what to do about it: a line per
+/// reason, empty when there are none.
+fn not_bridged(exposure: &Value) -> String {
+    let endpoints = |outcome: &str| -> Option<String> {
+        let endpoints: Vec<String> = exposure["parts"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .filter(|part| part["bridged"] == true && part["outcome"] == outcome)
+            .map(|part| text(&part["endpoint"]))
+            .collect();
+        (!endpoints.is_empty()).then(|| endpoints.join(", "))
+    };
+    let mut out = String::new();
+    if let Some(endpoints) = endpoints("no-room") {
+        out.push_str(&format!(
+            "not bridged on, no room on this node: endpoint {endpoints}. Raise \
+             `node.max_endpoints` in the configuration and restart the service\n"
+        ));
+    }
+    if let Some(endpoints) = endpoints("refused") {
+        out.push_str(&format!(
+            "not bridged on, refused by the bridge: endpoint {endpoints}. The log of the \
+             service says why\n"
+        ));
+    }
+    out
+}
+
+/// How a node is shown to the outside: its settings, its parts with what became of each, and
+/// the endpoints that are no part.
 fn render_exposure(answer: &Value) -> String {
     let on = |value: &Value| if *value == true { "on" } else { "off" };
     let list = |value: &Value| -> String {
@@ -699,7 +742,7 @@ fn render_exposure(answer: &Value) -> String {
                     text(&part["endpoint"]),
                     text(&part["kind"]),
                     list(&part["features"]),
-                    String::from(if part["bridged"] == true { "yes" } else { "-" }),
+                    String::from(bridged_word(part)),
                     part["label"]
                         .as_str()
                         .map_or_else(|| String::from("-"), shown),
@@ -710,6 +753,7 @@ fn render_exposure(answer: &Value) -> String {
             &["ENDPOINT", "KIND", "FEATURES", "BRIDGED", "LABEL"],
             &rows,
         ));
+        out.push_str(&not_bridged(answer));
     }
     let others = answer["not_exposed"]
         .as_array()
@@ -976,6 +1020,7 @@ fn render_node(node: &Value) -> String {
                 other => text(other),
             }
         ));
+        out.push_str(&not_bridged(exposure));
     }
     let attributes = |out: &mut String, list: &Value| {
         for attribute in list.as_array().map_or(&[][..], Vec::as_slice) {
@@ -1192,6 +1237,52 @@ mod tests {
             ),
             "commissioning window of node 2 closed\n"
         );
+    }
+
+    #[test]
+    fn a_part_that_found_no_room_is_not_called_bridged_on() {
+        let part = |endpoint: u16, bridged: bool, outcome: serde_json::Value| {
+            json!({"endpoint": endpoint, "kind": "on-off-light", "features": [], "label": null,
+                   "bridged": bridged, "outcome": outcome})
+        };
+        let mut answer = json!({
+            "node": 2, "name": "Hall", "topic": "hall", "mirrored": true, "set": true,
+            "bridged": "all", "not_exposed": [],
+            "parts": [
+                part(1, true, json!("bridged")),
+                part(2, true, json!("no-room")),
+                part(3, true, json!("no-room")),
+                part(4, true, json!("refused")),
+                part(5, true, json!("unknown")),
+                part(6, false, json!(null)),
+            ],
+        });
+        let notes = "not bridged on, no room on this node: endpoint 2, 3. Raise \
+                     `node.max_endpoints` in the configuration and restart the service\n\
+                     not bridged on, refused by the bridge: endpoint 4. The log of the service \
+                     says why\n";
+        assert_eq!(
+            render(&Request::Exposure(2), &answer),
+            format!(
+                "node 2: Hall\ntopic:    hall\nmirrored: on\nset:      on\nbridged:  all\n\
+                 ENDPOINT  KIND          FEATURES  BRIDGED        LABEL\n\
+                 1         on-off-light  -         yes            -\n\
+                 2         on-off-light  -         no room        -\n\
+                 3         on-off-light  -         no room        -\n\
+                 4         on-off-light  -         refused        -\n\
+                 5         on-off-light  -         not known yet  -\n\
+                 6         on-off-light  -         -              -\n{notes}"
+            )
+        );
+        // The node's own page says it as well.
+        let node = json!({"node": 2, "state": "subscribed", "freshness": "current",
+                          "label": null, "endpoints": [], "exposure": answer});
+        assert!(render(&Request::Node(2), &node).contains(notes));
+        // An answer that does not say what became of the part is not read as bridged on.
+        answer["parts"] = json!([{"endpoint": 1, "kind": "on-off-light", "bridged": true}]);
+        let shown = render(&Request::Exposure(2), &answer);
+        assert!(shown.contains("not known yet"), "{shown}");
+        assert!(!shown.contains("not bridged on"), "{shown}");
     }
 
     fn two_admins() -> serde_json::Value {

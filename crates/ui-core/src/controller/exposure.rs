@@ -6,7 +6,9 @@
 //! shows what the service says, and is never sent. Before a change is sent the settings are
 //! read once more ([`Outside::save`], [`Outside::read_before_saving`]), so that a change that
 //! was made elsewhere meanwhile is part of what is sent, and what the user is asked is about
-//! the settings as they are.
+//! the settings as they are. The change names the version of the settings it was made for;
+//! when they are changed elsewhere even after that, the service refuses it, and the page says
+//! so and shows the settings as they are then.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -80,6 +82,8 @@ pub struct Exposure {
     pub parts: Option<Vec<ExposedPart>>,
     /// The endpoints that are no part.
     pub not_exposed: Vec<NotExposed>,
+    /// The entity tag of the settings, for `If-Match` when they are changed.
+    pub etag: Option<String>,
 }
 
 impl Read for Exposure {
@@ -92,6 +96,7 @@ impl Read for Exposure {
             own_node: member(json, "own_node"),
             parts: member(json, "parts"),
             not_exposed: list(json, "not_exposed"),
+            etag: member(json, "etag"),
         })
     }
 }
@@ -101,6 +106,16 @@ impl Exposure {
     fn part_endpoints(&self) -> BTreeSet<u64> {
         let parts = self.parts.iter().flatten();
         parts.filter_map(|part| part.endpoint).collect()
+    }
+
+    /// The endpoints of the parts that found no room on the node of the service.
+    #[must_use]
+    pub fn without_room(&self) -> Vec<u64> {
+        let parts = self.parts.iter().flatten();
+        parts
+            .filter(|part| part.outcome == Some(Outcome::NoRoom))
+            .filter_map(|part| part.endpoint)
+            .collect()
     }
 
     /// The endpoints that are set to be bridged on and are no part of the device now. The
@@ -126,8 +141,42 @@ pub struct ExposedPart {
     pub kind: Option<String>,
     /// What the device calls it.
     pub label: Option<String>,
-    /// Whether the service bridges it on.
+    /// Whether it is to be bridged on.
     pub bridged: Option<bool>,
+    /// What became of that; absent for a part that is not to be bridged on.
+    pub outcome: Option<Outcome>,
+}
+
+impl ExposedPart {
+    /// Whether the service says that the part is not there although it is to be bridged on.
+    const fn is_left_out(&self) -> bool {
+        matches!(self.outcome, Some(Outcome::NoRoom | Outcome::Refused))
+    }
+}
+
+/// What became of a part that is to be bridged on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// It is bridged on.
+    Bridged,
+    /// It is not: the node of the service has no endpoint left for it.
+    NoRoom,
+    /// It is not, for another reason, which the log of the service names.
+    Refused,
+    /// The service does not know it yet.
+    Unknown,
+}
+
+impl Read for Outcome {
+    fn read(json: &Value) -> Option<Self> {
+        match json.as_str()? {
+            "bridged" => Some(Self::Bridged),
+            "no-room" => Some(Self::NoRoom),
+            "refused" => Some(Self::Refused),
+            // Also what a later service may say: this page does not know what it means.
+            _ => Some(Self::Unknown),
+        }
+    }
 }
 
 impl Read for ExposedPart {
@@ -137,6 +186,7 @@ impl Read for ExposedPart {
             kind: member(json, "kind"),
             label: member(json, "label"),
             bridged: member(json, "bridged"),
+            outcome: member(json, "outcome"),
         })
     }
 }
@@ -543,6 +593,7 @@ impl Outside {
             parts.filter(|part| {
                 // One the service does not bridge on is nothing an ecosystem could miss.
                 part.bridged != Some(false)
+                    && !part.is_left_out()
                     && part
                         .endpoint
                         .is_some_and(|endpoint| was(endpoint) && !new.contains(endpoint))
@@ -553,7 +604,14 @@ impl Outside {
                 .topic
                 .clone()
                 .map(|topic| (current.topic.clone(), topic)),
-            parts: parts.cloned().collect(),
+            // What became of a part is not what is asked about: the answer may arrive while
+            // the user is reading.
+            parts: parts
+                .map(|part| ExposedPart {
+                    outcome: None,
+                    ..part.clone()
+                })
+                .collect(),
             later: change.bridged.is_some() && current.bridged == Some(Bridged::All),
         }
     }
@@ -604,11 +662,14 @@ impl Outside {
             self.asking = Some(question);
             return None;
         }
-        Some(Request::change_exposure(node, &change.to_json()))
+        let current = self.current.as_ref();
+        let etag = current.and_then(|current| current.etag.as_deref());
+        Some(Request::change_exposure(node, &change.to_json(), etag))
     }
 
     /// Takes the answer to the change: the settings afterwards. What the user changed stays in
-    /// the form when it was refused. Answers to questions from before are dropped.
+    /// the form when it was refused, also when the settings were changed elsewhere; the page
+    /// then reads them again. Answers to questions from before are dropped.
     pub fn saved(&mut self, answer: Result<Exposure, Failure>) {
         self.known = self.asked;
         self.notice = Some(match answer {
@@ -617,6 +678,9 @@ impl Outside {
                 self.failure = None;
                 self.edits = Edits::default();
                 (String::from(words::EXPOSURE_SAVED), Tone::Good)
+            }
+            Err(failure) if failure.code == "exposure_changed" => {
+                (words::failure(&failure), Tone::Warning)
             }
             Err(failure) => {
                 let mut text = words::failure(&failure);
