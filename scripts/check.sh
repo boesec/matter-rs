@@ -4,12 +4,29 @@
 # no_std tier on a bare-metal target, the two feature sets of the binary, and cargo-deny. The minimal feature set of the binary is
 # also linted and tested here.
 #
-# Usage: ./scripts/check.sh
+# Usage: ./scripts/check.sh [--host-network]
+#
+# On Linux every test binary runs in a network of its own (scripts/own-network.sh), so that the
+# traffic of the LAN and of other test runs does not reach the nodes the tests start. Where the
+# system does not allow that, and with --host-network, they run on the network of the host. The
+# script says which of the two it does.
+#
 # Every step runs even if an earlier one fails; the script exits with 1 if any step failed.
 
 set -uo pipefail
 
 cd "$(dirname "$0")/.."
+
+host_network=false
+for argument in "$@"; do
+    case "$argument" in
+    --host-network) host_network=true ;;
+    *)
+        echo "usage: ./scripts/check.sh [--host-network]" >&2
+        exit 2
+        ;;
+    esac
+done
 
 # Prefer cargo from PATH; fall back to the rustup default location for shells started before
 # the toolchain was installed.
@@ -22,7 +39,38 @@ else
     exit 1
 fi
 
+# Cargo hands every test binary to the runner that this variable names. It is set for the test
+# steps only: the other steps may need the network of the host, to fetch crates for example.
+runner=()
+if $host_network; then
+    test_network="the network of the host (--host-network)"
+elif ! ./scripts/own-network.sh --probe 2>/dev/null; then
+    test_network="the network of the host (this system allows no network of their own)"
+else
+    host=$("$cargo" -vV | sed -n 's/^host: //p')
+    variable="CARGO_TARGET_$(echo "$host" | tr 'a-z.-' 'A-Z__')_RUNNER"
+    if [ -n "${!variable:-}" ]; then
+        test_network="whatever the runner in $variable gives them"
+    else
+        test_network="a network of its own for each test binary"
+        runner=("$variable=$PWD/scripts/own-network.sh")
+    fi
+fi
+echo "The tests run on: $test_network"
+
 failed=()
+
+# Runs cargo's tests, on the network chosen above.
+run_tests() {
+    local name=$1
+    shift
+    echo
+    echo "==> cargo $*"
+    if ! env ${runner[@]+"${runner[@]}"} "$cargo" "$@"; then
+        echo "FAILED: $name"
+        failed+=("$name")
+    fi
+}
 
 run() {
     local name=$1
@@ -39,7 +87,7 @@ run fmt fmt --all --check
 run clippy clippy --workspace --all-targets --all-features -- -D warnings
 # Rustdoc with warnings as errors: a broken intra-doc link or any other doc warning fails the gate.
 RUSTDOCFLAGS="-D warnings" run doc doc --workspace --no-deps --all-features
-run test test --workspace --all-features
+run_tests test test --workspace --all-features
 # The fuzz crates are workspaces of their own and need nightly to run, but a type check works on
 # the pinned toolchain: an API change that breaks a fuzz target fails here, not only in CI's
 # fuzz workflow.
@@ -63,19 +111,19 @@ run no_std-controller check -p matter-rs-adapter-api --no-default-features \
 # export), which must be refused clearly. Tests that need an optional feature are gated on it.
 run role-bridge-clippy clippy -p matter-rs -p matter-rs-config --no-default-features \
     --features role-bridge --all-targets -- -D warnings
-run role-bridge-test test -p matter-rs -p matter-rs-config --no-default-features \
+run_tests role-bridge-test test -p matter-rs -p matter-rs-config --no-default-features \
     --features role-bridge
 # The workspace test run builds the engine with its controller, because it turns every
 # feature on. A bridge build has none: fewer sessions, a smaller timer queue and no
 # controller code. The engine's tests run in that build here.
-run engine-bridge-test test -p matter-rs-engine-rsmatter
+run_tests engine-bridge-test test -p matter-rs-engine-rsmatter
 run default-build check -p matter-rs
 # The controller is a feature of the binary that the default build leaves out. It is linted on
 # its own, and the scenarios of the service run a second time in controller mode: that mode is
 # the bridge and more, so each of them has to pass in it unchanged.
 run role-controller-clippy clippy -p matter-rs --no-default-features --features role-controller \
     --all-targets -- -D warnings
-MATTER_RS_TEST_MODE=controller run controller-mode-test test -p matter-rs --all-features \
+MATTER_RS_TEST_MODE=controller run_tests controller-mode-test test -p matter-rs --all-features \
     --test service
 run deny deny check
 # The committed bundle of the web UI must be what the sources of the browser application

@@ -70,7 +70,7 @@
 //! # The rs-matter pin and how to upgrade it
 //!
 //! The workspace manifest pins `rs-matter` and `rs-matter-macros` to one git revision of the
-//! fork <https://github.com/boesec/rs-matter>: `8cdd66e8de1eb0ac7504b85a58f1a6020a6c5029`, the
+//! fork <https://github.com/boesec/rs-matter>: `aed1792f4e0123121c50f6d29964b4ca04fa69be`, the
 //! head of its branch `matter-rs`. That is `a6785099f09055d57bb6185b69c4f67f34b3daf3` of
 //! 2026-12-22 of <https://github.com/project-chip/rs-matter>, 0.5.1 plus the unreleased changes
 //! up to that commit, with the fork's own changes merged on top. "Why a fork" below lists
@@ -121,6 +121,7 @@
 //! | `fix/repeat-resolve-query` | The DNS-SD query of a lookup that is not answered is repeated after about 1 and 3 seconds |
 //! | `fix/resolve-answer-sender` | A node that does not answer at any address it announces is also tried at the link-local address its DNS-SD answer came from |
 //! | `fix/persist-fabric-label` | The label that `UpdateFabricLabel` sets is stored; a label that is too long no longer empties the one before it |
+//! | `fix/persist-during-report` | The stored record of a subscription stays when another subscription comes or goes while a report to its subscriber is under way |
 //!
 //! The pin goes back to upstream with the first upgrade to a revision that has all of them.
 //!
@@ -402,6 +403,17 @@
 //! logged, and the command succeeds all the same, as with the other changes to a fabric. A label
 //! longer than 32 bytes is refused, as before, but no longer empties the one before it. No API
 //! this crate uses changed, and no log line was added.
+//!
+//! **The fork's `8cdd66e` to its `aed1792` (2026-12-26).** No upstream change; one more change
+//! of the fork, for the stored subscriptions. They are written whenever one of them comes or
+//! goes, and a subscription whose report was under way at that moment was not among them: its
+//! record was removed, and the next start did not come back to that subscriber, unless the
+//! records had been written once more in between. The start itself led there: one controller
+//! takes seconds for its long first report, and another one is given up meanwhile. Now that
+//! record stays, and goes only with its subscription. Records keep their place among the keys
+//! instead of moving up, so there may be free keys between them, and a start looks at all of
+//! them. An older pin stops at the first free key, so after a downgrade the subscribers behind
+//! it are not resumed. No API this crate uses changed, and no log line was added.
 //!
 //! # Node bring-up
 //!
@@ -879,7 +891,7 @@
 //! # Secrets
 //!
 //! No log line of this crate contains the passcode, the pairing code or key material. rs-matter's
-//! log statements are audited at every pinned revision (last at `8cdd66e`): the only ones that
+//! log statements are audited at every pinned revision (last at `aed1792`): the only ones that
 //! print the pairing code or the QR text are `Matter::print_standard_qr_text`,
 //! `print_standard_qr_code` and `print_standard_nfc_ndef`, which this crate never calls; the
 //! commissioning data's `Debug` output is rs-matter's redacting `CryptoSensitive` wrapper.
@@ -966,6 +978,8 @@ mod reconnect_on_rsmatter;
 #[cfg(all(test, feature = "controller"))]
 mod restart_on_rsmatter;
 mod sorted;
+#[cfg(all(test, feature = "controller"))]
+mod stop_on_rsmatter;
 mod store;
 mod table;
 #[cfg(feature = "controller")]
