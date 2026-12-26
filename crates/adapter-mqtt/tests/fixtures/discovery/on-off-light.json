@@ -1,0 +1,36 @@
+{
+  "device": {
+    "identifiers": [
+      "matter_node_7"
+    ],
+    "name": "Hall"
+  },
+  "origin": {
+    "name": "matter-rs",
+    "sw_version": "1.0.0",
+    "support_url": "https://github.com/boesec/matter-rs"
+  },
+  "availability": [
+    {
+      "topic": "matter/connected",
+      "value_template": "{{ 'online' if value | int(0) > 0 else 'offline' }}"
+    },
+    {
+      "topic": "matter/status/nodes/hall/reachable",
+      "value_template": "{{ 'online' if value_json.val is true else 'offline' }}"
+    }
+  ],
+  "availability_mode": "all",
+  "components": {
+    "e1_light": {
+      "platform": "light",
+      "name": null,
+      "state_topic": "matter/status/nodes/hall/1/on_off",
+      "state_value_template": "{% set v = value_json.val %}{{ ('true' if v else 'false') if v is boolean else None }}",
+      "command_topic": "matter/set/nodes/hall/1/on_off",
+      "payload_on": "true",
+      "payload_off": "false",
+      "unique_id": "matter_node_7_e1_light"
+    }
+  }
+}

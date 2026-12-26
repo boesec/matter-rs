@@ -1915,3 +1915,200 @@ async fn a_counted_run_already_watches_its_definitions() {
     supervisor.shutdown();
     task.await.unwrap().expect("orderly shutdown");
 }
+
+/// The devices the product controls itself: one adapter shows them, another never asks.
+#[cfg(feature = "role-controller")]
+mod controlled {
+    use std::collections::BTreeMap;
+
+    use matter_rs_adapter_api::controlled::{
+        ControlRequest, ControlledChange, ControlledDevice, ControlledHost, ControlledHub,
+        ControlledSet, SetError, ValueChange, reverse,
+    };
+    use matter_rs_controller::NodeStructure;
+    use matter_rs_controller::registry::{ClusterStructure, EndpointStructure};
+    use matter_rs_engine::{DeviceType, DeviceTypeId, NodeId};
+
+    use super::*;
+
+    const NODE: NodeId = NodeId::new(7);
+
+    /// A dimmable light on endpoint 1 of a commissioned device, as the host describes it.
+    fn controlled_lamp() -> ControlledDevice {
+        let cluster = |attributes: &[u32]| ClusterStructure {
+            attributes: attributes.iter().map(|id| AttributeId::new(*id)).collect(),
+            feature_map: Some(0),
+            ..ClusterStructure::default()
+        };
+        let endpoint = EndpointStructure {
+            device_types: vec![DeviceType {
+                id: DeviceTypeId::new(0x0101),
+                revision: 3,
+            }],
+            clusters: [(ON_OFF, cluster(&[0])), (LEVEL_CONTROL, cluster(&[0]))].into(),
+            ..EndpointStructure::default()
+        };
+        let structure = NodeStructure {
+            endpoints: [(ep(1), endpoint)].into(),
+        };
+        let (parts, not_exposed) = reverse::describe(&structure, |_, _, _| None);
+        ControlledDevice {
+            node: NODE,
+            name: "Hall".into(),
+            topic: "hall".into(),
+            mirrored: true,
+            set_allowed: true,
+            parts,
+            not_exposed,
+        }
+    }
+
+    /// A host that takes every request and remembers it.
+    #[derive(Default)]
+    struct Taking(Mutex<Vec<(NodeId, Vec<ControlRequest>)>>);
+
+    impl ControlledHost for Taking {
+        fn request(
+            &self,
+            node: NodeId,
+            requests: Vec<ControlRequest>,
+        ) -> BoxFuture<'static, Result<(), SetError>> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((node, requests));
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_a_controller_the_context_has_no_controlled_devices() {
+        let mock = MockControl::new();
+        let harness = Harness::start(SupervisorOptions::default(), &[("a", &mock)]).await;
+        mock.wait_until_running().await;
+        assert!(mock.context().unwrap().controlled().is_none());
+        // The adapter works as ever.
+        add_light(&mock, "lamp").await;
+        assert_eq!(harness.invoke(2, ON_OFF, ON).await, Status::Success);
+        assert_eq!(
+            mock.next_command().await.unwrap().command,
+            DeviceCommand::SetOnOff { on: true }
+        );
+        harness.shutdown().await.expect("orderly shutdown");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_adapter_shows_the_controlled_devices_and_another_is_not_concerned() {
+        let shows = MockControl::new();
+        let plain = MockControl::new();
+        let harness = Harness::start(
+            SupervisorOptions::default(),
+            &[("shows", &shows), ("plain", &plain)],
+        )
+        .await;
+        shows.wait_until_running().await;
+        plain.wait_until_running().await;
+
+        // The host says that it controls devices while the adapters run already.
+        let hub = ControlledHub::new();
+        let host = Arc::new(Taking::default());
+        hub.set_host(Some(host.clone()));
+        harness.supervisor.set_controlled(Arc::clone(&hub));
+        hub.put(
+            controlled_lamp(),
+            false,
+            BTreeMap::from([((ep(1), Attribute::CurrentLevel), Value::U8(10))]),
+        );
+        hub.set_ready();
+
+        // The adapter that shows them: snapshot, watch, set.
+        let devices = shows
+            .context()
+            .unwrap()
+            .controlled()
+            .expect("a controller runs");
+        assert!(devices.is_ready());
+        let (snapshot, mut changes) = devices.watch();
+        assert_eq!(snapshot.len(), 1);
+        let lamp = &snapshot[0];
+        assert_eq!(lamp.device.topic, "hall");
+        assert_eq!(lamp.device.parts[0].kind, DeviceKind::DimmableLight);
+        assert!(!lamp.reachable);
+        assert_eq!(
+            lamp.values.get(&(ep(1), Attribute::CurrentLevel)),
+            Some(&Value::U8(10))
+        );
+
+        hub.reachable(NODE, true);
+        hub.values(
+            NODE,
+            vec![ValueChange {
+                endpoint: ep(1),
+                attribute: Attribute::OnOff,
+                value: Some(Value::Bool(true)),
+            }],
+        );
+        assert_eq!(
+            changes.next().await,
+            Some(ControlledChange::Reachable {
+                node: NODE,
+                reachable: true
+            })
+        );
+        assert!(matches!(
+            changes.next().await,
+            Some(ControlledChange::Values { node, values })
+                if node == NODE && values[0].attribute == Attribute::OnOff
+        ));
+
+        let set = ControlledSet::Value {
+            attribute: Attribute::OnOff,
+            value: Value::Bool(false),
+        };
+        assert_eq!(devices.set(NODE, ep(1), &set).await, Ok(()));
+        assert_eq!(
+            host.0.lock().unwrap().as_slice(),
+            [(
+                NODE,
+                vec![ControlRequest::Invoke {
+                    endpoint: ep(1),
+                    cluster: ON_OFF,
+                    command: OFF,
+                    fields: Value::Null,
+                }]
+            )]
+        );
+        // The value set is not served back: only the device's report changes it.
+        assert_eq!(
+            devices
+                .device(NODE)
+                .unwrap()
+                .values
+                .get(&(ep(1), Attribute::OnOff)),
+            Some(&Value::Bool(true))
+        );
+
+        // The adapter that never asks: its devices and commands are as without any of it,
+        // and nothing of the controlled devices reaches it.
+        add_light(&plain, "lamp").await;
+        assert_eq!(plain.context().unwrap().devices().keys(), vec![key("lamp")]);
+        assert_eq!(harness.invoke(2, ON_OFF, ON).await, Status::Success);
+        assert_eq!(
+            plain.next_command().await.unwrap().command,
+            DeviceCommand::SetOnOff { on: true }
+        );
+        assert!(
+            timeout(Duration::from_secs(1), plain.next_command())
+                .await
+                .is_err()
+        );
+        assert!(shows.context().unwrap().devices().keys().is_empty());
+
+        // The host stops: the watch ends, the adapters stop in order.
+        hub.remove(NODE);
+        hub.close();
+        assert_eq!(changes.next().await, Some(ControlledChange::Removed(NODE)));
+        assert_eq!(changes.next().await, None);
+        harness.shutdown().await.expect("orderly shutdown");
+    }
+}

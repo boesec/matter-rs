@@ -1,0 +1,1081 @@
+//! The nodes as the adapters see them, and the parts that are bridged on: the controller
+//! on the fake controller engine, the bridge on the fake engine, the built-in adapter under
+//! a supervisor between them.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use matter_rs_adapter_api::controlled::{
+    ControlledDevices, ControlledHub, ControlledSet, ControlledState, SetError,
+};
+use matter_rs_adapter_api::{Supervisor, SupervisorOptions, TokioTimer};
+use matter_rs_bridge::{Attribute, Bridge, DeviceKey, DeviceKind, Options};
+use matter_rs_engine::testing::{
+    FakeAttribute, FakeCluster, FakeCommand, FakeControllerEngine, FakeDevice, FakeDeviceConfig,
+    FakeEndpoint, FakeEngine, light,
+};
+use matter_rs_engine::{
+    Attestation, AttestationPolicy, AttestationTrust, AttributeId, ClusterId, CommandId,
+    ConcreteAttributePath, ConcreteEventPath, ControllerEngine as _, ControllerIdentity,
+    ControllerRunning, EndpointId, EventId, EventPriority, FabricIndex, FabricInfo, InvokeResult,
+    MemoryStorage, NetworkConfig, NodeId, NodeIdentity, PeerStatus, ProductId, Secret, Status,
+    Storage, Value, VendorId,
+};
+use serde_json::json;
+
+use super::{ended, settings};
+use crate::control::protocol::{BridgedArg, ErrorCode, ExposureArgs, Request};
+use crate::controller::bridged::{BridgedNodes, adapter_id};
+use crate::controller::{ControllerService, Host, OWN_NODE, Outward};
+
+const DESCRIPTOR: ClusterId = ClusterId::new(0x001D);
+const DEVICE_TYPE_LIST: AttributeId = AttributeId::new(0x0000);
+const SWITCH: ClusterId = ClusterId::new(0x003B);
+const EP1: EndpointId = EndpointId::new(1);
+const EP2: EndpointId = EndpointId::new(2);
+const UNIQUE_ID: &str = "this-node";
+
+fn descriptor(device_type: u32) -> FakeCluster {
+    FakeCluster {
+        id: DESCRIPTOR,
+        attributes: vec![FakeAttribute::read_only(
+            DEVICE_TYPE_LIST,
+            Value::List(vec![Value::Struct(vec![
+                (0, Value::U32(device_type)),
+                (1, Value::U16(1)),
+            ])]),
+        )],
+        commands: Vec::new(),
+        events: Vec::new(),
+    }
+}
+
+/// The fake light with what a real one has on top: its device type, and a momentary switch
+/// on endpoint 2. `Off` is refused when `refuses_off` is set.
+fn lamp(discriminator: u16, refuses_off: bool) -> FakeDeviceConfig {
+    let mut config = FakeDeviceConfig::light(discriminator);
+    let light = config
+        .endpoints
+        .iter_mut()
+        .find(|endpoint| endpoint.id == light::ENDPOINT)
+        .expect("the light");
+    light.clusters.push(descriptor(0x0100));
+    if refuses_off {
+        let off = light.clusters[0]
+            .commands
+            .iter_mut()
+            .find(|command| command.id == light::OFF)
+            .expect("off");
+        *off = FakeCommand {
+            id: light::OFF,
+            timed: false,
+            effects: Vec::new(),
+            answer: InvokeResult::Status(PeerStatus::new(Status::InvalidInState.code())),
+        };
+    }
+    config.endpoints.push(FakeEndpoint {
+        id: EP2,
+        clusters: vec![
+            descriptor(0x000F),
+            FakeCluster {
+                id: SWITCH,
+                attributes: vec![
+                    FakeAttribute::read_only(AttributeId::new(0x0000), Value::U8(2)),
+                    FakeAttribute::read_only(AttributeId::new(0x0001), Value::U8(0)),
+                    // Momentary, nothing else.
+                    FakeAttribute::read_only(AttributeId::new(0xFFFC), Value::U32(0b10)),
+                ],
+                commands: Vec::new(),
+                events: vec![EventId::new(1)],
+            },
+        ],
+    });
+    config
+}
+
+struct World {
+    fake: FakeControllerEngine,
+    storage: Arc<MemoryStorage>,
+    hub: Arc<ControlledHub>,
+}
+
+impl World {
+    fn new() -> Self {
+        Self {
+            fake: FakeControllerEngine::new(),
+            storage: Arc::new(MemoryStorage::new()),
+            hub: ControlledHub::new(),
+        }
+    }
+
+    /// Starts the controller as the service does, on a fresh picture for the adapters.
+    async fn start(&mut self) -> Host {
+        self.hub = ControlledHub::new();
+        self.start_on_hub().await
+    }
+
+    /// Starts the controller on the picture there is, which adapters may read already.
+    async fn start_on_hub(&mut self) -> Host {
+        if self.fake.node_is_running() {
+            self.fake.stop_node().expect("the node stops");
+        }
+        let storage: Arc<dyn Storage> = self.storage.clone();
+        self.fake
+            .start_node(Arc::clone(&storage))
+            .expect("the node starts");
+        let controller = self
+            .fake
+            .start_controller(
+                ControllerIdentity {
+                    fabric_id: 0xFAB,
+                    node_id: OWN_NODE,
+                    vendor_id: VendorId::new(0xFFF1),
+                    fabric_label: String::from("test"),
+                },
+                AttestationTrust::default(),
+            )
+            .await
+            .expect("the controller starts");
+        let controller: Arc<dyn ControllerRunning> = Arc::from(controller);
+        let fabric = controller.fabric().await.ok();
+        Host::start_with(
+            controller,
+            fabric,
+            storage,
+            settings(8, AttestationPolicy::strict()),
+            None,
+            Outward {
+                hub: Arc::clone(&self.hub),
+                own_unique_id: String::from(UNIQUE_ID),
+            },
+        )
+    }
+
+    fn devices(&self) -> ControlledDevices {
+        self.hub.devices()
+    }
+}
+
+/// Waits until the picture of the node satisfies `check`.
+async fn shown(
+    devices: &ControlledDevices,
+    node: u64,
+    check: impl Fn(&ControlledState) -> bool,
+) -> ControlledState {
+    for _ in 0..100_000 {
+        if let Some(state) = devices.device(NodeId::new(node))
+            && check(&state)
+        {
+            return state;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the node was never shown like that");
+}
+
+async fn commission_with(
+    service: &ControllerService,
+    device: &FakeDevice,
+    label: Option<&str>,
+    exposure: ExposureArgs,
+) -> u64 {
+    let started = service
+        .call(Request::Commission {
+            code: device.manual_code(),
+            label: label.map(String::from),
+            exposure,
+        })
+        .await
+        .expect("the commissioning starts");
+    let end = ended(service, started["id"].as_u64().expect("an id")).await;
+    assert_eq!(end["state"], "succeeded", "{end}");
+    end["node"].as_u64().expect("a node id")
+}
+
+fn on(state: &ControlledState) -> Option<&Value> {
+    state.values.get(&(EP1, Attribute::OnOff))
+}
+
+fn set_on(on: bool) -> ControlledSet {
+    ControlledSet::Value {
+        attribute: Attribute::OnOff,
+        value: Value::Bool(on),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_commissioned_node_is_shown_to_the_adapters_with_its_parts_and_values() {
+    let mut world = World::new();
+    let host = world.start().await;
+    let service = host.service();
+    let devices = world.devices();
+    // The registry is loaded: the picture is complete, and empty.
+    shown_ready(&devices).await;
+    assert!(devices.snapshot().is_empty());
+
+    let device = world.fake.add_device(lamp(1, false));
+    let node = commission_with(
+        &service,
+        &device,
+        Some("Hall Light"),
+        ExposureArgs::default(),
+    )
+    .await;
+    let state = shown(&devices, node, |state| {
+        state.reachable && on(state).is_some() && state.device.parts.len() == 2
+    })
+    .await;
+    assert_eq!(state.device.name, "Hall Light");
+    assert_eq!(state.device.topic, "hall_light");
+    assert!(state.device.mirrored && state.device.set_allowed);
+    assert_eq!(state.device.parts[0].kind, DeviceKind::OnOffLight);
+    assert_eq!(state.device.parts[0].endpoint, EP1);
+    assert_eq!(state.device.parts[1].kind, DeviceKind::GenericSwitch);
+    assert!(state.device.parts.iter().all(|part| !part.bridged));
+    assert_eq!(on(&state), Some(&Value::Bool(false)));
+    // The root endpoint is listed as no part.
+    assert_eq!(state.device.not_exposed[0].endpoint, EndpointId::new(0));
+
+    // The same through the operator's interface, and on the node's detail.
+    let exposure = service.call(Request::Exposure(node)).await.expect("shown");
+    assert_eq!(exposure["topic"], "hall_light");
+    assert_eq!(exposure["mirrored"], true);
+    assert_eq!(exposure["set"], true);
+    assert_eq!(exposure["bridged"], "none");
+    assert_eq!(exposure["parts"][0]["kind"], "on-off-light");
+    assert_eq!(exposure["parts"][1]["kind"], "generic-switch");
+    assert_eq!(exposure["not_exposed"][0]["endpoint"], 0);
+    let detail = service.call(Request::Node(node)).await.expect("the node");
+    assert_eq!(detail["exposure"]["topic"], "hall_light");
+
+    // A value the device reports arrives; a set goes to the device and is not served back
+    // before the device reports it.
+    let mut changes = devices.watch().1;
+    assert_eq!(
+        devices.set(NodeId::new(node), EP1, &set_on(true)).await,
+        Ok(())
+    );
+    assert_eq!(
+        device
+            .invocations()
+            .last()
+            .map(|invocation| invocation.path.command),
+        Some(light::ON)
+    );
+    shown(&devices, node, |state| {
+        on(state) == Some(&Value::Bool(true))
+    })
+    .await;
+    // An event of the switch.
+    device
+        .emit_event(
+            ConcreteEventPath {
+                endpoint: EP2,
+                cluster: SWITCH,
+                event: EventId::new(1),
+            },
+            EventPriority::Info,
+            Value::Struct(vec![(0, Value::U8(1))]),
+        )
+        .expect("the device has the event");
+    let event = loop {
+        if let matter_rs_adapter_api::controlled::ControlledChange::Event {
+            endpoint, event, ..
+        } = changes.next().await.expect("the controller runs")
+        {
+            break (endpoint, event);
+        }
+    };
+    assert_eq!(
+        event,
+        (
+            EP2,
+            matter_rs_bridge::DeviceEvent::InitialPress { position: 1 }
+        )
+    );
+
+    // A new label is the node's name and leaves the topic alone.
+    service
+        .call(Request::Label {
+            node,
+            label: Some(String::from("Desk")),
+        })
+        .await
+        .expect("labelled");
+    let state = shown(&devices, node, |state| state.device.name == "Desk").await;
+    assert_eq!(state.device.topic, "hall_light");
+
+    // The device goes away: unreachable, with its last values.
+    device.go_offline();
+    world.fake.advance(Duration::from_secs(10 * 60));
+    let state = shown(&devices, node, |state| !state.reachable).await;
+    assert_eq!(on(&state), Some(&Value::Bool(true)));
+    assert_eq!(
+        devices.set(NodeId::new(node), EP1, &set_on(false)).await,
+        Err(SetError::Unreachable)
+    );
+    device.go_online();
+    shown(&devices, node, |state| state.reachable).await;
+
+    // Removed: gone from the picture.
+    service
+        .call(Request::Remove {
+            node,
+            wait: Duration::from_secs(30),
+        })
+        .await
+        .expect("removed");
+    assert!(devices.device(NodeId::new(node)).is_none());
+    assert_eq!(
+        devices.set(NodeId::new(node), EP1, &set_on(false)).await,
+        Err(SetError::UnknownDevice)
+    );
+    host.stop().await;
+}
+
+async fn shown_ready(devices: &ControlledDevices) {
+    for _ in 0..100_000 {
+        if devices.is_ready() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the registry was never loaded");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_settings_of_a_node_are_changed_checked_and_kept() {
+    let mut world = World::new();
+    let host = world.start().await;
+    let service = host.service();
+    let first = world.fake.add_device(lamp(1, true));
+    let node = commission_with(
+        &service,
+        &first,
+        None,
+        ExposureArgs {
+            topic: Some(String::from("hall")),
+            set: Some(false),
+            ..ExposureArgs::default()
+        },
+    )
+    .await;
+    let devices = world.devices();
+    let state = shown(&devices, node, |state| {
+        state.reachable && on(state).is_some()
+    })
+    .await;
+    assert_eq!(state.device.topic, "hall");
+    // Without a label the name is what the device calls itself, or its number.
+    assert_eq!(state.device.name, format!("Node {node}"));
+
+    // Read-only: the adapters may not set.
+    assert_eq!(
+        devices.set(NodeId::new(node), EP1, &set_on(true)).await,
+        Err(SetError::ReadOnly)
+    );
+    assert!(first.invocations().is_empty());
+
+    // A topic that is taken is refused before the device is contacted.
+    let second = world.fake.add_device(lamp(2, false));
+    let refused = service
+        .call(Request::Commission {
+            code: second.manual_code(),
+            label: None,
+            exposure: ExposureArgs {
+                topic: Some(String::from("hall")),
+                ..ExposureArgs::default()
+            },
+        })
+        .await
+        .expect_err("refused");
+    assert_eq!(refused.code, ErrorCode::TopicTaken);
+    assert!(second.is_commissionable());
+    assert!(second.node_ids().is_empty());
+    // A label that would give the same topic gets the node id appended.
+    let other = commission_with(&service, &second, Some("Hall"), ExposureArgs::default()).await;
+    let state = shown(&devices, other, |_| true).await;
+    assert_eq!(state.device.topic, format!("hall-{other}"));
+
+    // Changes: one setting at a time, the others stay.
+    let changed = service
+        .call(Request::Expose {
+            node,
+            change: ExposureArgs {
+                set: Some(true),
+                ..ExposureArgs::default()
+            },
+        })
+        .await
+        .expect("changed");
+    assert_eq!(changed["set"], true);
+    assert_eq!(changed["topic"], "hall");
+    // The device refuses: the refusal arrives with the device's status.
+    assert_eq!(
+        devices.set(NodeId::new(node), EP1, &set_on(true)).await,
+        Ok(())
+    );
+    assert_eq!(
+        devices.set(NodeId::new(node), EP1, &set_on(false)).await,
+        Err(SetError::Refused(Status::InvalidInState.code()))
+    );
+    for (change, code) in [
+        (
+            ExposureArgs {
+                topic: Some(format!("hall-{other}")),
+                ..ExposureArgs::default()
+            },
+            ErrorCode::TopicTaken,
+        ),
+        (
+            ExposureArgs {
+                bridged: Some(BridgedArg::Endpoints(vec![1, 7])),
+                ..ExposureArgs::default()
+            },
+            ErrorCode::InvalidRequest,
+        ),
+    ] {
+        let refused = service
+            .call(Request::Expose { node, change })
+            .await
+            .expect_err("refused");
+        assert_eq!(refused.code, code, "{refused:?}");
+    }
+    assert_eq!(
+        service
+            .call(Request::Exposure(99))
+            .await
+            .expect_err("unknown")
+            .code,
+        ErrorCode::UnknownNode
+    );
+    let changed = service
+        .call(Request::Expose {
+            node,
+            change: ExposureArgs {
+                topic: Some(String::from("flur")),
+                mirrored: Some(false),
+                bridged: Some(BridgedArg::Endpoints(vec![1])),
+                ..ExposureArgs::default()
+            },
+        })
+        .await
+        .expect("changed");
+    assert_eq!(changed["topic"], "flur");
+    assert_eq!(changed["mirrored"], false);
+    assert_eq!(changed["bridged"], json!([1]));
+    assert_eq!(changed["parts"][0]["bridged"], true);
+    assert_eq!(changed["parts"][1]["bridged"], false);
+    let state = shown(&devices, node, |state| state.device.topic == "flur").await;
+    assert!(!state.device.mirrored);
+    assert!(state.device.parts[0].bridged);
+
+    // Kept over a restart, before any device answers.
+    host.stop().await;
+    first.go_offline();
+    second.go_offline();
+    let host = world.start().await;
+    let devices = world.devices();
+    shown_ready(&devices).await;
+    let state = devices.device(NodeId::new(node)).expect("the node is back");
+    assert_eq!(state.device.topic, "flur");
+    assert!(!state.device.mirrored && state.device.set_allowed);
+    assert!(state.device.parts[0].bridged);
+    assert!(!state.reachable);
+    // The last value is known.
+    assert_eq!(on(&state), Some(&Value::Bool(true)));
+    assert_eq!(
+        devices
+            .device(NodeId::new(other))
+            .expect("the other node")
+            .device
+            .topic,
+        format!("hall-{other}")
+    );
+    host.stop().await;
+    // The controller stopped: nothing can be asked any more.
+    assert_eq!(
+        devices.set(NodeId::new(node), EP1, &set_on(true)).await,
+        Err(SetError::NotRunning)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn this_node_itself_is_never_bridged_on() {
+    let mut world = World::new();
+    let host = world.start().await;
+    let service = host.service();
+    let mut config = lamp(1, false);
+    config.endpoints[0].clusters[0]
+        .attributes
+        .push(FakeAttribute::read_only(
+            AttributeId::new(0x0012),
+            Value::Utf8(String::from(UNIQUE_ID)),
+        ));
+    let device = world.fake.add_device(config);
+    let node = commission_with(
+        &service,
+        &device,
+        None,
+        ExposureArgs {
+            bridged: Some(BridgedArg::All),
+            ..ExposureArgs::default()
+        },
+    )
+    .await;
+    let state = shown(&world.devices(), node, |state| {
+        state.reachable && on(state).is_some()
+    })
+    .await;
+    assert!(state.device.parts.iter().all(|part| !part.bridged));
+    let exposure = service.call(Request::Exposure(node)).await.expect("shown");
+    assert_eq!(exposure["own_node"], true);
+    assert_eq!(exposure["bridged"], "all");
+    host.stop().await;
+}
+
+// Bridging on.
+
+fn identity() -> NodeIdentity {
+    NodeIdentity {
+        vendor_id: VendorId::new(0xFFF1),
+        product_id: ProductId::new(0x8001),
+        vendor_name: "matter-rs".into(),
+        product_name: "Bridge".into(),
+        node_label: "Bridge".into(),
+        serial_number: None,
+        software_version: 1,
+        software_version_string: "0.1.0".into(),
+        unique_id: UNIQUE_ID.into(),
+        passcode: Secret::new(20_202_021),
+        discriminator: 3840,
+    }
+}
+
+/// The bridge on the fake engine with the built-in adapter under a supervisor.
+struct BridgeSide {
+    fake: FakeEngine,
+    supervisor: Supervisor,
+    run: tokio::task::JoinHandle<Result<(), matter_rs_adapter_api::Error>>,
+}
+
+impl BridgeSide {
+    async fn start(storage: Arc<MemoryStorage>, hub: &Arc<ControlledHub>) -> Self {
+        Self::start_on(FakeEngine::new(), storage, hub).await
+    }
+
+    /// Starts the bridge on an engine that may have been commissioned before.
+    async fn start_on(
+        fake: FakeEngine,
+        storage: Arc<MemoryStorage>,
+        hub: &Arc<ControlledHub>,
+    ) -> Self {
+        let bridge = Bridge::start_with(
+            Box::new(fake.clone()),
+            identity(),
+            NetworkConfig::default(),
+            Attestation::Test,
+            storage,
+            Options {
+                timer: Some(Arc::new(TokioTimer)),
+                ..Options::default()
+            },
+        )
+        .await
+        .expect("the bridge starts");
+        let supervisor = Supervisor::new(bridge, SupervisorOptions::default());
+        supervisor.set_controlled(Arc::clone(hub));
+        supervisor
+            .add_with_own_devices(adapter_id(), || Ok(Box::new(BridgedNodes)))
+            .expect("added");
+        let run = tokio::spawn({
+            let supervisor = supervisor.clone();
+            async move { supervisor.run().await }
+        });
+        Self {
+            fake,
+            supervisor,
+            run,
+        }
+    }
+
+    async fn stop(self) {
+        self.supervisor.shutdown();
+        self.run.await.expect("no panic").expect("orderly shutdown");
+    }
+
+    /// Waits until the part is a bridged device, and returns its endpoint on this node.
+    async fn bridged(&self, node: u64, endpoint: u16) -> EndpointId {
+        let key = DeviceKey::new(format!("node:{node}:{endpoint}")).expect("a key");
+        for _ in 0..100_000 {
+            if let Some(device) = self.supervisor.bridge().device(&key) {
+                return device.endpoints().expect("added")[0].endpoint;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the part was never bridged on");
+    }
+
+    async fn not_bridged(&self, node: u64, endpoint: u16) {
+        let key = DeviceKey::new(format!("node:{node}:{endpoint}")).expect("a key");
+        for _ in 0..100_000 {
+            if self.supervisor.bridge().device(&key).is_none() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the part stayed bridged on");
+    }
+
+    async fn invoke(&self, endpoint: EndpointId, command: CommandId) -> Status {
+        self.fake
+            .invoke(endpoint, light::ON_OFF, command, Value::Null)
+            .await
+            .expect("the node runs")
+            .status
+    }
+
+    fn on(&self, endpoint: EndpointId) -> Option<Value> {
+        self.fake
+            .read(endpoint, light::ON_OFF, light::ON_OFF_ATTRIBUTE)
+    }
+
+    /// `Reachable` of the Bridged Device Basic Information cluster.
+    fn reachable(&self, endpoint: EndpointId) -> Option<Value> {
+        self.fake
+            .read(endpoint, ClusterId::new(0x0039), AttributeId::new(0x0011))
+    }
+
+    async fn until(&self, what: &str, check: impl Fn(&Self) -> bool) {
+        for _ in 0..100_000 {
+            if check(self) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("never: {what}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_switched_on_part_is_a_bridged_device_that_passes_commands_and_refusals_on() {
+    let mut world = World::new();
+    let bridge_storage = Arc::new(MemoryStorage::new());
+    let host = world.start().await;
+    let service = host.service();
+    let bridge = BridgeSide::start(Arc::clone(&bridge_storage), &world.hub).await;
+
+    // Not switched on: commissioned, shown, and no bridged device.
+    let device = world.fake.add_device(lamp(1, true));
+    let node = commission_with(&service, &device, Some("Hall"), ExposureArgs::default()).await;
+    shown(&world.devices(), node, |state| {
+        state.reachable && on(state).is_some()
+    })
+    .await;
+    assert!(bridge.supervisor.bridge().devices().is_empty());
+
+    // Switched on: the light appears with the device's value and its name.
+    service
+        .call(Request::Expose {
+            node,
+            change: ExposureArgs {
+                bridged: Some(BridgedArg::Endpoints(vec![1])),
+                ..ExposureArgs::default()
+            },
+        })
+        .await
+        .expect("switched on");
+    let endpoint = bridge.bridged(node, 1).await;
+    assert_eq!(bridge.on(endpoint), Some(Value::Bool(false)));
+    assert_eq!(bridge.reachable(endpoint), Some(Value::Bool(true)));
+    assert_eq!(
+        bridge
+            .fake
+            .read(endpoint, ClusterId::new(0x0039), AttributeId::new(0x0005)),
+        Some(Value::Utf8(String::from("Hall")))
+    );
+    // Only the part that was switched on.
+    assert_eq!(bridge.supervisor.bridge().devices().len(), 1);
+
+    // Another name for the node is another name for the bridged device, on the endpoint it
+    // has: an ecosystem keeps what it knows about it.
+    service
+        .call(Request::Label {
+            node,
+            label: Some(String::from("Hallway")),
+        })
+        .await
+        .expect("labelled");
+    let name = |bridge: &BridgeSide| {
+        bridge
+            .fake
+            .read(endpoint, ClusterId::new(0x0039), AttributeId::new(0x0005))
+    };
+    bridge
+        .until("the new name", |bridge| {
+            name(bridge) == Some(Value::Utf8(String::from("Hallway")))
+        })
+        .await;
+    assert_eq!(bridge.bridged(node, 1).await, endpoint);
+    assert_eq!(bridge.on(endpoint), Some(Value::Bool(false)));
+    assert_eq!(bridge.reachable(endpoint), Some(Value::Bool(true)));
+
+    // A command of a Matter controller reaches the device, and is answered when the device
+    // took it; the value follows the device's report.
+    assert_eq!(bridge.invoke(endpoint, light::ON).await, Status::Success);
+    assert_eq!(
+        device
+            .invocations()
+            .last()
+            .map(|invocation| invocation.path.command),
+        Some(light::ON)
+    );
+    bridge
+        .until("the report of the device", |bridge| {
+            bridge.on(endpoint) == Some(Value::Bool(true))
+        })
+        .await;
+    // The device refuses: the controller is told, and nothing changes.
+    assert_ne!(bridge.invoke(endpoint, light::OFF).await, Status::Success);
+    assert_eq!(bridge.on(endpoint), Some(Value::Bool(true)));
+
+    // The other direction: the device changes on its own.
+    device
+        .set_attribute(
+            ConcreteAttributePath::new(EP1, light::ON_OFF, light::ON_OFF_ATTRIBUTE),
+            Value::Bool(false),
+        )
+        .expect("the device has the attribute");
+    bridge
+        .until("the change of the device", |bridge| {
+            bridge.on(endpoint) == Some(Value::Bool(false))
+        })
+        .await;
+
+    // Read-only for the adapters is no matter for the bridged part.
+    service
+        .call(Request::Expose {
+            node,
+            change: ExposureArgs {
+                set: Some(false),
+                ..ExposureArgs::default()
+            },
+        })
+        .await
+        .expect("read-only");
+    assert_eq!(bridge.invoke(endpoint, light::ON).await, Status::Success);
+
+    // An absent device is unreachable, not gone.
+    device.go_offline();
+    world.fake.advance(Duration::from_secs(10 * 60));
+    bridge
+        .until("unreachable", |bridge| {
+            bridge.reachable(endpoint) == Some(Value::Bool(false))
+        })
+        .await;
+    assert_ne!(bridge.invoke(endpoint, light::ON).await, Status::Success);
+    device.go_online();
+    bridge
+        .until("reachable again", |bridge| {
+            bridge.reachable(endpoint) == Some(Value::Bool(true))
+        })
+        .await;
+
+    // Everything: the switch as well, on an endpoint of its own. The light keeps its
+    // endpoint.
+    service
+        .call(Request::Expose {
+            node,
+            change: ExposureArgs {
+                bridged: Some(BridgedArg::All),
+                ..ExposureArgs::default()
+            },
+        })
+        .await
+        .expect("all");
+    let switch = bridge.bridged(node, 2).await;
+    assert_ne!(switch, endpoint);
+    assert_eq!(bridge.bridged(node, 1).await, endpoint);
+
+    // The endpoint numbers survive a restart of the service: bridge and controller start
+    // again on their storage, the device is away, and the parts are back from the last
+    // known values, unreachable.
+    host.stop().await;
+    bridge.stop().await;
+    device.go_offline();
+    let host = world.start().await;
+    let service = host.service();
+    let bridge = BridgeSide::start(Arc::clone(&bridge_storage), &world.hub).await;
+    assert_eq!(bridge.bridged(node, 1).await, endpoint);
+    assert_eq!(bridge.bridged(node, 2).await, switch);
+    assert_eq!(bridge.reachable(endpoint), Some(Value::Bool(false)));
+    device.go_online();
+    bridge
+        .until("reachable after the restart", |bridge| {
+            bridge.reachable(endpoint) == Some(Value::Bool(true))
+        })
+        .await;
+
+    // Switched off: the device is forgotten, its endpoint number is free.
+    service
+        .call(Request::Expose {
+            node,
+            change: ExposureArgs {
+                bridged: Some(BridgedArg::Endpoints(vec![2])),
+                ..ExposureArgs::default()
+            },
+        })
+        .await
+        .expect("switched off");
+    bridge.not_bridged(node, 1).await;
+    assert!(
+        !bridge
+            .supervisor
+            .bridge()
+            .reserved_endpoints()
+            .contains(&endpoint)
+    );
+    assert_eq!(bridge.bridged(node, 2).await, switch);
+
+    // The node is removed: its last part goes as well.
+    service
+        .call(Request::Remove {
+            node,
+            wait: Duration::from_secs(30),
+        })
+        .await
+        .expect("removed");
+    bridge.not_bridged(node, 2).await;
+    assert!(bridge.supervisor.bridge().devices().is_empty());
+    host.stop().await;
+    bridge.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_commissioned_with_all_parts_is_bridged_on_at_once_and_isolated() {
+    let mut world = World::new();
+    let host = world.start().await;
+    let service = host.service();
+    let bridge = BridgeSide::start(Arc::new(MemoryStorage::new()), &world.hub).await;
+    let all = || ExposureArgs {
+        bridged: Some(BridgedArg::All),
+        ..ExposureArgs::default()
+    };
+    let first = world.fake.add_device(lamp(1, false));
+    let second = world.fake.add_device(lamp(2, false));
+    let one = commission_with(&service, &first, Some("One"), all()).await;
+    let two = commission_with(&service, &second, Some("Two"), all()).await;
+    let light_one = bridge.bridged(one, 1).await;
+    let light_two = bridge.bridged(two, 1).await;
+    bridge.bridged(one, 2).await;
+    bridge.bridged(two, 2).await;
+
+    // A device that takes its time holds up its own commands only.
+    first.set_response_delay(Duration::from_secs(20));
+    let slow = tokio::spawn({
+        let fake = bridge.fake.clone();
+        async move {
+            fake.invoke(light_one, light::ON_OFF, light::ON, Value::Null)
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(bridge.invoke(light_two, light::ON).await, Status::Success);
+    assert!(!slow.is_finished());
+    // The slow one is answered as failed when the bridge's response time has passed.
+    let answer = slow.await.expect("no panic").expect("the node runs");
+    assert_ne!(answer.status, Status::Success);
+    host.stop().await;
+    // The controller is gone: the parts stay, unreachable.
+    bridge
+        .until("unreachable after the stop", |bridge| {
+            bridge.reachable(light_two) == Some(Value::Bool(false))
+        })
+        .await;
+    assert_eq!(bridge.supervisor.bridge().devices().len(), 4);
+    bridge.stop().await;
+}
+
+/// Waits until the node of the bridge answers its controllers; how long that took.
+async fn released(bridge: &BridgeSide) -> Duration {
+    let started = tokio::time::Instant::now();
+    while bridge.fake.is_held_back() {
+        assert!(started.elapsed() < Duration::from_secs(600), "never");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    started.elapsed()
+}
+
+fn commissioned(fake: &FakeEngine) {
+    fake.add_fabric(FabricInfo {
+        index: FabricIndex::new(1),
+        vendor_id: VendorId::new(0xFFF1),
+        fabric_id: 1,
+        node_id: 1,
+        label: "home".into(),
+    })
+    .expect("a fabric");
+}
+
+/// A controller of this node knows the bridged parts from before the restart: the node
+/// answers it only when they are there again, from what the registry stored, before any
+/// device was reached.
+#[tokio::test(start_paused = true)]
+async fn after_a_restart_the_node_answers_with_the_parts_that_were_bridged_on() {
+    let mut world = World::new();
+    let bridge_storage = Arc::new(MemoryStorage::new());
+    let host = world.start().await;
+    let service = host.service();
+    let bridge = BridgeSide::start(Arc::clone(&bridge_storage), &world.hub).await;
+    let all = || ExposureArgs {
+        bridged: Some(BridgedArg::All),
+        ..ExposureArgs::default()
+    };
+    let first = world.fake.add_device(lamp(1, false));
+    let second = world.fake.add_device(lamp(2, false));
+    let one = commission_with(&service, &first, Some("One"), all()).await;
+    let two = commission_with(&service, &second, Some("Two"), all()).await;
+    // A third that is shown and not bridged on.
+    let third = world.fake.add_device(lamp(3, false));
+    commission_with(&service, &third, Some("Three"), ExposureArgs::default()).await;
+    let mut before = Vec::new();
+    for (node, endpoint) in [(one, 1), (one, 2), (two, 1), (two, 2)] {
+        before.push(bridge.bridged(node, endpoint).await);
+    }
+    assert_eq!(bridge.invoke(before[0], light::ON).await, Status::Success);
+    bridge
+        .until("the report of the device", |bridge| {
+            bridge.on(before[0]) == Some(Value::Bool(true))
+        })
+        .await;
+    // Somebody commissions the node of the bridge; then everything stops in order.
+    let engine = bridge.fake.clone();
+    commissioned(&engine);
+    host.stop().await;
+    bridge.stop().await;
+
+    // The restart, with every device away: the bridge and its adapters first, as in the
+    // service. Nothing is answered while the controller has not loaded its registry.
+    for device in [&first, &second, &third] {
+        device.go_offline();
+    }
+    world.hub = ControlledHub::new();
+    let bridge = BridgeSide::start_on(engine, Arc::clone(&bridge_storage), &world.hub).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(bridge.fake.is_held_back(), "the parts are not there yet");
+    assert!(bridge.supervisor.bridge().devices().is_empty());
+
+    let host = world.start_on_hub().await;
+    let after = released(&bridge).await;
+    assert!(after < Duration::from_secs(1), "{after:?}");
+    // At that moment every part is there, on the endpoint it had, with the value that was
+    // stored, and unreachable: no device has answered.
+    let mut now = Vec::new();
+    for (node, endpoint) in [(one, 1), (one, 2), (two, 1), (two, 2)] {
+        let key = DeviceKey::new(format!("node:{node}:{endpoint}")).expect("a key");
+        let device = bridge
+            .supervisor
+            .bridge()
+            .device(&key)
+            .expect("the part is there when the node answers");
+        now.push(device.endpoints().expect("added")[0].endpoint);
+    }
+    assert_eq!(now, before, "the endpoints are the ones from before");
+    assert_eq!(bridge.supervisor.bridge().devices().len(), 4);
+    assert_eq!(bridge.on(now[0]), Some(Value::Bool(true)));
+    assert_eq!(bridge.on(now[2]), Some(Value::Bool(false)));
+    for endpoint in &now {
+        assert_eq!(bridge.reachable(*endpoint), Some(Value::Bool(false)));
+    }
+
+    // The devices come back: the parts are reachable again.
+    for device in [&first, &second, &third] {
+        device.go_online();
+    }
+    bridge
+        .until("reachable again", |bridge| {
+            now.iter()
+                .all(|endpoint| bridge.reachable(*endpoint) == Some(Value::Bool(true)))
+        })
+        .await;
+    host.stop().await;
+    bridge.stop().await;
+}
+
+/// A controller that does not start shows nothing: the node does not wait for it.
+#[tokio::test(start_paused = true)]
+async fn a_controller_that_does_not_start_holds_the_node_back_for_nothing() {
+    let engine = FakeEngine::new();
+    let storage = Arc::new(MemoryStorage::new());
+    let hub = ControlledHub::new();
+    let first = BridgeSide::start_on(engine.clone(), Arc::clone(&storage), &hub).await;
+    commissioned(&engine);
+    first.stop().await;
+
+    // Told before the adapter looks, and while it waits.
+    for told_first in [true, false] {
+        let hub = ControlledHub::new();
+        if told_first {
+            hub.close();
+        }
+        let bridge = BridgeSide::start_on(engine.clone(), Arc::clone(&storage), &hub).await;
+        if !told_first {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert!(bridge.fake.is_held_back());
+            hub.close();
+        }
+        let after = released(&bridge).await;
+        assert!(after < Duration::from_secs(1), "{after:?}");
+        bridge.stop().await;
+    }
+}
+
+/// The adapter that did not keep up with the picture while the registry was loaded is not
+/// told that the picture is ready, only that it lagged: it then finds the picture complete,
+/// adds the parts and says that its devices are there all the same.
+#[tokio::test(start_paused = true)]
+async fn a_picture_that_was_loaded_faster_than_it_was_read_releases_the_node_too() {
+    // What a controller shows of a node with both parts bridged on.
+    let mut world = World::new();
+    let host = world.start().await;
+    let service = host.service();
+    let device = world.fake.add_device(lamp(1, false));
+    let all = ExposureArgs {
+        bridged: Some(BridgedArg::All),
+        ..ExposureArgs::default()
+    };
+    let node = commission_with(&service, &device, Some("One"), all).await;
+    shown(&world.devices(), node, |state| {
+        state.reachable && on(state).is_some()
+    })
+    .await;
+    let states = world.devices().snapshot();
+    host.stop().await;
+
+    // A node of the bridge that somebody commissioned, started again.
+    let engine = FakeEngine::new();
+    let storage = Arc::new(MemoryStorage::new());
+    let first =
+        BridgeSide::start_on(engine.clone(), Arc::clone(&storage), &ControlledHub::new()).await;
+    commissioned(&engine);
+    first.stop().await;
+    let hub = ControlledHub::new();
+    let bridge = BridgeSide::start_on(engine, storage, &hub).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(bridge.fake.is_held_back(), "the picture is not loaded yet");
+
+    // The picture is loaded in one go, with more changes than the adapter's queue holds.
+    for state in states {
+        hub.put((*state.device).clone(), false, state.values);
+    }
+    for round in 0..=matter_rs_adapter_api::controlled::WATCH_CAPACITY + 1 {
+        hub.reachable(NodeId::new(node), round % 2 == 0);
+    }
+    hub.reachable(NodeId::new(node), false);
+    hub.set_ready();
+
+    let after = released(&bridge).await;
+    assert!(after < Duration::from_secs(1), "{after:?}");
+    assert_eq!(bridge.supervisor.bridge().devices().len(), 2);
+    bridge.stop().await;
+}

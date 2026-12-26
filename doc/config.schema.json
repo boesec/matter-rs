@@ -388,6 +388,22 @@
               "description": "Answer a controller's command for a device only once the device confirmed it: the\nbridge waits until the device's source reports the commanded value (or, for a level, a\ncolour or a window covering, that the device is on its way there) on its status topic,\nand answers `Failure` without changing anything when that does not happen within the\nbridge's response timeout of 3 seconds, or at once when the device is unreachable. Off\nby default: the bridge answers at once and sends the command afterwards. On, a\ncontroller learns when a command did not reach the device, and every command takes as\nlong as the device needs to report. `confirm_commands` in a device's `mapping` overrides\nthis for the device. What counts as the confirmation is listed in `doc/mqtt.md`.",
               "default": false
             },
+            "mirror_nodes": {
+              "type": "boolean",
+              "description": "In controller mode: show the devices the controller commissioned (\"nodes\") on the\nbroker, below `<name>/status/nodes/` and `<name>/set/nodes/`. A node is shown unless\nits own settings switch that off. With `false` no node is shown and what an earlier\nrun left on the broker is deleted. Without effect in bridge mode.",
+              "default": true
+            },
+            "ha_discovery": {
+              "type": "boolean",
+              "description": "Announce the nodes that are shown on the broker to Home Assistant: one retained\ndiscovery message per node on `<ha_prefix>/device/<id>/config`. Off by default; with\n`false` the messages of an earlier run are deleted.",
+              "default": false
+            },
+            "ha_prefix": {
+              "type": "string",
+              "description": "The discovery prefix of Home Assistant. Must not be empty, begin or end with `/`, or\ncontain `+` or `#`.",
+              "minLength": 1,
+              "default": "homeassistant"
+            },
             "keep_alive": {
               "type": "integer",
               "format": "uint16",

@@ -7,10 +7,13 @@ It is operated with `matter-rs nodes` on the machine of the service, with the
 [management API](mgmt-api.md#the-controller) and, in a build with the web UI, on its
 [controller page](ui.md#the-controller-page).
 
-What it does not do yet: it sends no commands and writes no attributes to its devices, it does
-not offer them to the ecosystems the bridge is paired with, and it does not publish them over
-MQTT. Devices are found on the IP network only (no Bluetooth), and devices that sleep (ICD) are
-not supported.
+Its devices are not kept to itself: every one of them is shown on MQTT, with its values and
+with `set` topics, and the parts that are switched on are bridged on to the ecosystems the
+node is paired with, beside the devices of the adapters: see
+[Showing nodes to the outside](#showing-nodes-to-the-outside).
+
+What it does not do: devices are found on the IP network only (no Bluetooth), and devices that
+sleep (ICD) are not supported.
 
 A device can have several controllers at once. The controller joins a device that another
 ecosystem already has, lets another ecosystem join a device of its own, and shows and removes
@@ -85,7 +88,8 @@ The commands talk to the running service. Run them as the user of the service or
 |---|---|
 | `matter-rs nodes status` | The controller's state, its fabric, how many nodes it holds, the trust roots, and what went wrong |
 | `matter-rs nodes discover` | The commissionable devices that announce themselves on the network within `--window` seconds (default 5, up to 60); `--discriminator`, `--vendor-id` and `--product-id` narrow the search |
-| `matter-rs nodes commission` | Commissions a device with its pairing code; `--label` names the node |
+| `matter-rs nodes commission` | Commissions a device with its pairing code; `--label` names the node; `--topic`, `--no-mirror`, `--read-only` and `--bridge-all` say how it is [shown to the outside](#showing-nodes-to-the-outside) from the start |
+| `matter-rs nodes expose <node>` | Prints how the node is shown to the outside, or changes it: `--topic`, `--mirror on\|off`, `--set on\|off`, `--bridge all\|none\|<endpoints>` |
 | `matter-rs nodes list` | The nodes: id, label, state, and whether what is known of them is current |
 | `matter-rs nodes show <node>` | One node: endpoints, device types, clusters and the last value of every attribute |
 | `matter-rs nodes label <node> [text]` | Sets the controller's own name of the node, or clears it without a text |
@@ -162,6 +166,70 @@ answer says what happened on the device: the fabric was removed, or the device c
 told. In the second case the device still holds the controller's fabric until it is reset to
 factory settings; the controller has forgotten the node all the same. A service that is stopped
 during a removal ends the removal first and keeps no entry of the node.
+
+## Showing nodes to the outside
+
+A node of the controller is shown in two ways, and each node has its own settings for them.
+They are kept with the node in the state directory, not in the configuration file, and are
+changed with `matter-rs nodes expose`, with the
+[management API](mgmt-api.md#the-controller) and, at the commissioning, with the options of
+`matter-rs nodes commission`.
+
+| Setting | Default | Command | What it does |
+|---|---|---|---|
+| Topic name | made from the label: `Hall lamp` becomes `hall_lamp`; `node-<id>` without a label | `--topic <name>` | The name of the node in MQTT topics: one topic level of up to 64 bytes without `/`, `+`, `#`, unique among the nodes. A new label does not change it |
+| Mirrored | on | `--mirror on\|off` (`--no-mirror` at the commissioning) | Whether the MQTT adapters show the node |
+| `set` | on | `--set on\|off` (`--read-only` at the commissioning) | Whether `set` messages for the node are carried out. Concerns MQTT only |
+| Bridged on | nothing | `--bridge all\|none\|<endpoints>` (`--bridge-all` at the commissioning) | Which parts are offered to the ecosystems the node is paired with: all, also parts the device gets later, or the listed endpoints |
+
+```sh
+matter-rs nodes commission --label "Hall lamp" --bridge-all
+matter-rs nodes expose 2                      # the settings, the parts, and what is no part
+matter-rs nodes expose 2 --topic hall --set off
+matter-rs nodes expose 2 --bridge 1,3
+```
+
+**Parts.** What can be shown of a node are its parts: the endpoints whose device type is one of
+the [device kinds](config.md#devicesid) of the bridge, each with the attributes the device
+serves there. `matter-rs nodes expose <node>` lists them with endpoint, kind and label, and
+lists every other endpoint with the reason it is no part (a device type the bridge has no kind
+for, a cluster of the kind that is missing). An endpoint that is no part cannot be bridged on.
+
+**On MQTT.** With an MQTT adapter in the configuration, every mirrored node has topics below
+the adapter's instance name: `<name>/status/nodes/<topic>/...` and `<name>/set/nodes/<topic>/...`.
+The topics, the payloads, what happens to a `set`, the clean-up and the optional Home Assistant
+discovery are described in the [MQTT contract](mqtt.md#6-the-devices-of-the-controller);
+`mirror_nodes = false` in the adapter table shows no node on that broker.
+
+**Bridged on.** A part that is bridged on is a bridged device of the node, like a device of an
+adapter: one bridged device per part, named after the node (and the part's label, where the
+device gives one). It has the values the device reports and is reachable while the device
+answers. A command of a controller of an ecosystem is passed on to the device and answered
+when the device has answered: what the device refuses, and what does not reach it, fails at
+that controller. The bridged device keeps its endpoint number over restarts of the service
+and when the node gets another name, and it is gone when bridging is switched off for the part or the node is removed. A part
+appears once the device has reported the values its kind needs. Every part that is bridged on
+takes an endpoint of the node, as a configured device does. Without `node.max_endpoints` the
+node has room for a quarter more endpoints than the configured devices need, at least 16; set
+[`node.max_endpoints`](config.md#node) with room for the parts that are to be bridged on. A
+part that finds no room is not bridged on, which the log says at `warn`; the others are not
+concerned.
+
+After a restart of the service the parts are there again before the node answers the
+ecosystems, with the values the service stored last and marked unreachable until their device
+answers: an ecosystem that is shown a node without some of its devices may take them for
+removed, with their rooms and names. The service stores the values of a device every five
+minutes and when it is stopped in order. A part whose values were never stored, because the
+service was killed shortly after the device was commissioned, cannot be put back this way: it
+appears with the first report of its device, which can be after the ecosystems were answered.
+A controller that cannot start delays nothing; the node then answers without the parts.
+
+The device ids of the configuration that begin with `node:` are reserved for these bridged
+devices and are refused there.
+
+A node that is the service's own node (the controller can commission the bridge it runs beside)
+is listed like any node, but its parts are never bridged on: they would be the bridge's own
+devices a second time.
 
 ## Sharing a device with another ecosystem
 
@@ -296,7 +364,9 @@ the controller goes on with what it has.
 ## What is logged
 
 The log names nodes, states, steps and counts. It never contains a pairing code, a passcode, a
-key or a value a device reported, at any level of `log.level`. That holds for the pairing codes
+key or a value a device reported, at any level of `log.level` (the MQTT adapter logs what it
+publishes and receives at `debug`, as the [MQTT contract](mqtt.md#4-logging) says; nothing of
+a node's values above that). That holds for the pairing codes
 of a commissioning window the controller opened as well: the log says that a window was opened
 on a node and for how long, and that an administrator was removed with its fabric index and
 vendor id. (`log.engine_level` at `debug`
@@ -312,7 +382,7 @@ state:
 |---|---|
 | `engine/controller/fabric` | The fabric: its id, the root and the intermediate certificate |
 | `engine/controller/ca/` | **The private keys** of the root and the intermediate certificate, and the identity protection key of the fabric |
-| `controller/nodes/` | The nodes: the list, and per node its label, structure and last values |
+| `controller/nodes/` | The nodes: the list, and per node its label, structure, last values and how it is shown to the outside |
 | `controller/node-ids/next` | The next node id |
 | `paa-roots.cache/` | The cached root certificates of the ledger; can be fetched again |
 | `control.sock` | The control socket; not part of a backup |
@@ -348,12 +418,17 @@ burst for one device (a scene, a script) is therefore carried out completely, wh
 would otherwise refuse what goes beyond the five exchanges a session carries.
 
 Measured with simulated on/off devices on one x86_64 Linux machine (release build, log level
-`info`); a device with more endpoints and attributes takes more:
+`info`), every device shown on a Mosquitto broker; a device with more endpoints and attributes
+takes more:
 
-| Devices | Memory of the service per device | State on disk per device | All subscribed again after a restart of the service | The same with two fifths of the devices switched off: the others subscribed again |
-|---|---|---|---|---|
-| 50 | about 71 KB | 4.2 KB | within 3 s | within 3 s |
-| 128 | about 59 KB | 4.2 KB | within 6 s | within 7 s |
+| Devices | Memory of the service per device | State on disk per device | Service running after its start | All subscribed again after a restart of the service | The same with two fifths of the devices switched off: the others subscribed again |
+|---|---|---|---|---|---|
+| 50 | about 79 KB | 4.3 KB | under 0.1 s | within 3 s | within 3 s |
+| 128 | about 55 KB | 4.3 KB | under 0.1 s | within 7 s | within 6 s |
+
+With 128 devices the service takes about 23 MB. Showing the devices on a broker costs about
+2 KB per device of that, and bridging every one of them on about 8 KB more; neither changes
+the times. The service answers with what it last knew of every device as soon as it runs.
 
 The interop suite repeats the measurement with 50 devices on every push
 (`tests/interop/scenarios/test_service_controller_scale.py`), and restarts the service once

@@ -1,0 +1,268 @@
+//! The devices the controller commissioned, as topics of the instance: the pure part.
+//!
+//! In controller mode the instance mirrors every commissioned Matter device ("node") below
+//! its own name, with fixed topic names:
+//!
+//! | Topic | Retained | Payload |
+//! |---|---|---|
+//! | `<name>/status/nodes/<node>/reachable` | yes | whether the device answers |
+//! | `<name>/status/nodes/<node>/<endpoint>/<item>` | yes | a value of a part, in the unit of the item |
+//! | `<name>/status/nodes/<node>/<endpoint>/action` | no | what a button did: `press`, `multi-press-<n>`, `long-press`, `long-release` |
+//! | `<name>/set/nodes/<node>/<endpoint>/<item>` | – | a value to set, plain or `{"val": ...}` |
+//!
+//! `<node>` is the node's topic name, `<endpoint>` the number of the part's endpoint on the
+//! device; the endpoint level is always there. The items are those of the device mappings
+//! ([`crate::attributes`]) with their default names, types and units, so a value reads the
+//! same whether the device is controlled here or mapped from another source.
+//!
+//! This module computes what is to be published for a node ([`status_of`]), reads a `set`
+//! message ([`parse_set_topic`], [`set_of`]) and names the topics. It does no input or
+//! output; the adapter's runner does.
+//!
+//! # Values
+//!
+//! A value is published as the device reported it: null is `null`, and an attribute the
+//! device never reported has no topic. Three items are not the raw attribute:
+//!
+//! - `moving` is the movement of the covering as a whole, the first two bits of
+//!   `OperationalStatus`: `stopped`, `opening` or `closing`.
+//! - `running_state` is `heating` when the heat stage is on, `cooling` when the cool stage
+//!   is on, else `idle`.
+//! - `occupancy` is the first bit of the bitmap, as a boolean.
+//!
+//! A `system_mode` the device reports that is none of `off`, `auto`, `cool`, `heat` is
+//! published as `null`: the item has no word for it.
+
+use matter_rs_adapter_api::controlled::{ControlledPart, ControlledSet, ControlledState};
+use matter_rs_bridge::{Attribute, DeviceKind};
+use matter_rs_engine::{EndpointId, Value};
+use serde_json::Value as Json;
+
+use crate::attributes::{self, MappableAttribute};
+use crate::payload;
+use crate::transform::{Transform, ValueType};
+
+/// The topic level below `status` and `set` that holds the nodes.
+pub const LEVEL: &str = "nodes";
+
+/// The item of a node that says whether its device answers.
+pub const REACHABLE: &str = "reachable";
+
+/// The item a button's actions are published on.
+pub const ACTION: &str = "action";
+
+/// The items a part of a node has: the ones of its kind whose attribute the device serves,
+/// and the `command` of a window covering.
+pub fn items_of(part: &ControlledPart) -> impl Iterator<Item = &'static MappableAttribute> + '_ {
+    attributes::of_kind(part.kind).filter(|item| match item.attribute {
+        Some(attribute) => part.has_attribute(attribute),
+        None => part.kind == DeviceKind::WindowCovering,
+    })
+}
+
+/// The item of a part with this name on the broker.
+#[must_use]
+pub fn item_of(part: &ControlledPart, name: &str) -> Option<&'static MappableAttribute> {
+    items_of(part).find(|item| item.item == name)
+}
+
+/// The JSON value of an item for a value the device reported; `None` when the value is of
+/// another type than the item's, which is then not published.
+#[must_use]
+pub fn json_of(item: &MappableAttribute, value: &Value) -> Option<Json> {
+    if matches!(value, Value::Null) {
+        return Some(Json::Null);
+    }
+    let bits = || -> Option<u64> {
+        match value {
+            Value::U8(n) => Some(u64::from(*n)),
+            Value::U16(n) => Some(u64::from(*n)),
+            Value::U32(n) => Some(u64::from(*n)),
+            _ => None,
+        }
+    };
+    match item.attribute {
+        Some(Attribute::CoveringOperationalStatus) => {
+            return Some(match bits()? & 0b11 {
+                0b00 => Json::from("stopped"),
+                0b01 => Json::from("opening"),
+                0b10 => Json::from("closing"),
+                _ => Json::Null,
+            });
+        }
+        Some(Attribute::ThermostatRunningState) => {
+            let bits = bits()?;
+            return Some(Json::from(if bits & 0b01 != 0 {
+                "heating"
+            } else if bits & 0b10 != 0 {
+                "cooling"
+            } else {
+                "idle"
+            }));
+        }
+        Some(Attribute::Occupancy) => return Some(Json::Bool(bits()? & 0b1 != 0)),
+        _ => {}
+    }
+    match item.value_type {
+        ValueType::Bool => bool::try_from(value.clone()).ok().map(Json::Bool),
+        ValueType::Choice(_) => {
+            bits()?;
+            Some(
+                item.value_type
+                    .word_of(value)
+                    .map_or(Json::Null, Json::from),
+            )
+        }
+        ValueType::Integer { .. } => item.value_type.number_of(value).map(payload::number),
+    }
+}
+
+/// The topic of a node's item below `<name>/status/` or `<name>/set/`.
+#[must_use]
+pub fn node_topic(topic: &str, item: &str) -> String {
+    format!("{LEVEL}/{topic}/{item}")
+}
+
+/// The topic of a part's item below `<name>/status/` or `<name>/set/`.
+#[must_use]
+pub fn part_topic(topic: &str, endpoint: EndpointId, item: &str) -> String {
+    format!("{LEVEL}/{topic}/{}/{item}", endpoint.raw())
+}
+
+/// The retained status items of a node, as topics below `<name>/status/` with their
+/// values: `reachable` and every item of every part whose value is known. Nothing for a
+/// node that is not mirrored.
+#[must_use]
+pub fn status_of(state: &ControlledState) -> Vec<(String, Json)> {
+    let device = &state.device;
+    if !device.mirrored {
+        return Vec::new();
+    }
+    let mut items = vec![(
+        node_topic(&device.topic, REACHABLE),
+        Json::Bool(state.reachable),
+    )];
+    for part in &device.parts {
+        for item in items_of(part) {
+            let Some(attribute) = item.attribute else {
+                continue;
+            };
+            let json = state
+                .values
+                .get(&(part.endpoint, attribute))
+                .and_then(|value| json_of(item, value));
+            if let Some(json) = json {
+                items.push((part_topic(&device.topic, part.endpoint, item.item), json));
+            }
+        }
+    }
+    items
+}
+
+/// What a `set` topic names: the node's topic name, the endpoint and the item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetTopic<'a> {
+    /// The node's topic name.
+    pub node: &'a str,
+    /// The endpoint of the part.
+    pub endpoint: EndpointId,
+    /// The item.
+    pub item: &'a str,
+}
+
+/// Reads the part of a `set` topic behind `<name>/set/nodes/`: `<node>/<endpoint>/<item>`.
+///
+/// # Errors
+///
+/// What is wrong with the topic, for the log.
+pub fn parse_set_topic(rest: &str) -> Result<SetTopic<'_>, &'static str> {
+    let mut levels = rest.split('/');
+    let (Some(node), Some(endpoint), Some(item), None) =
+        (levels.next(), levels.next(), levels.next(), levels.next())
+    else {
+        return Err("the topic is not `<node>/<endpoint>/<item>`");
+    };
+    if node.is_empty() || item.is_empty() {
+        return Err("the topic is not `<node>/<endpoint>/<item>`");
+    }
+    // The number as it is published: no sign, no leading zeros.
+    let number = endpoint
+        .parse::<u16>()
+        .ok()
+        .filter(|number| number.to_string() == endpoint)
+        .ok_or("the endpoint is no endpoint number")?;
+    Ok(SetTopic {
+        node,
+        endpoint: EndpointId::new(number),
+        item,
+    })
+}
+
+/// What a `set` message asks a part for.
+///
+/// # Errors
+///
+/// Why the message sets nothing, for the log: an item the part does not have or that
+/// cannot be set, a payload that is no value of the item. The reason never repeats the
+/// payload.
+pub fn set_of(part: &ControlledPart, item: &str, bytes: &[u8]) -> Result<ControlledSet, String> {
+    let Some(item) = item_of(part, item) else {
+        return Err(String::from("the part has no such item"));
+    };
+    let Some(json) = payload::parse(bytes).map(payload::unwrap_val) else {
+        return Err(String::from("the payload is empty"));
+    };
+    if json.is_null() {
+        return Err(String::from("null cannot be set"));
+    }
+    // A number must be one of the item's range: a set is not bent into it.
+    if let (ValueType::Integer { min, max, .. }, Some(number)) =
+        (item.value_type, payload::to_f64(&json))
+    {
+        // Compared as numbers; the bounds are small integers.
+        #[allow(clippy::cast_precision_loss)]
+        let (low, high) = (min as f64, max as f64);
+        if !number.is_finite() || number < low || number > high {
+            return Err(format!("the value is not within {min} to {max}"));
+        }
+    }
+    let value = Transform::default()
+        .inbound(item.value_type, Some(json))
+        .map_err(|rejected| rejected.to_string())?;
+    let Some(attribute) = item.attribute else {
+        // The `command` of a window covering.
+        return Ok(match u8::try_from(value) {
+            Ok(attributes::COMMAND_OPEN) => ControlledSet::Open,
+            Ok(attributes::COMMAND_CLOSE) => ControlledSet::Close,
+            _ => ControlledSet::Stop,
+        });
+    };
+    Ok(ControlledSet::Value { attribute, value })
+}
+
+/// Feeds arbitrary bytes to the readers of this module; for the fuzz target. `part` is a
+/// part of a node, `data` a topic and a payload separated by the first line feed.
+#[doc(hidden)]
+pub fn fuzz_set(part: &ControlledPart, data: &[u8]) {
+    let (topic, bytes) = match data.iter().position(|byte| *byte == b'\n') {
+        Some(at) => (&data[..at], &data[at + 1..]),
+        None => (data, &[][..]),
+    };
+    let topic = String::from_utf8_lossy(topic);
+    if let Ok(set) = parse_set_topic(&topic) {
+        // What was read names the same topic again.
+        assert_eq!(
+            format!("{}/{}/{}", set.node, set.endpoint.raw(), set.item),
+            topic
+        );
+        if let Ok(set) = set_of(part, set.item, bytes) {
+            // Whatever is read is something the part can be asked for or says why not.
+            let _ = part
+                .command_for(&set, |_| Some(Value::U16(0)))
+                .and_then(|command| part.requests(&command));
+        }
+    }
+    for item in items_of(part) {
+        let _ = set_of(part, item.item, bytes);
+    }
+}

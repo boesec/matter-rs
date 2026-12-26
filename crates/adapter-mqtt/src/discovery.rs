@@ -1,0 +1,476 @@
+//! Home Assistant discovery for the mirrored nodes: the pure part.
+//!
+//! With `ha_discovery` on, the instance announces every mirrored node to Home Assistant
+//! with one retained *device* discovery message
+//! (<https://www.home-assistant.io/integrations/mqtt/#device-discovery-payload>) on
+//! `<ha_prefix>/device/<id>/config`. [`document`] builds that message from a node and
+//! nothing else, so the same node always gives the same message; the adapter's runner
+//! publishes and deletes it.
+//!
+//! | Kind of the part | Component | What it carries |
+//! |---|---|---|
+//! | the four lights | `light` | on/off; brightness (`level`, 1 to 254) and colour temperature (mireds) where the part has them |
+//! | `on-off-plug-in-unit` | `switch` | on/off |
+//! | `contact-sensor` | `binary_sensor`, class `opening` | open when the contact is not closed |
+//! | `occupancy-sensor` | `binary_sensor`, class `occupancy` | |
+//! | `temperature-sensor`, `humidity-sensor` | `sensor` | hundredths become °C and % |
+//! | `pressure-sensor` | `sensor` | hPa as reported |
+//! | `light-sensor` | `sensor` | lux, from the logarithmic value of the Illuminance Measurement cluster |
+//! | `window-covering` | `cover` | open, close, stop; position and tilt in percent, where 100 is open |
+//! | `thermostat` | `climate` | modes by what the part does, setpoints and temperature in °C, what it does right now |
+//! | `generic-switch` | device triggers | one per action the part can report |
+//!
+//! The units are converted in templates: the topics keep the units of the items. Hue,
+//! saturation and the colour coordinates of a colour light are not announced: Home
+//! Assistant takes a colour as one value on one topic, and the items are separate.
+//!
+//! Every entity is available when the instance is connected (`<name>/connected` is not
+//! `0`) and the node is reachable (`.../reachable`).
+
+use matter_rs_adapter_api::controlled::{ControlledDevice, ControlledPart};
+use matter_rs_bridge::{DeviceKind, PartFeature};
+use matter_rs_engine::NodeId;
+use serde_json::{Map, Value as Json, json};
+
+use crate::nodes::{self, ACTION, REACHABLE};
+
+/// What the messages are made for: the instance and its settings.
+#[derive(Debug, Clone, Copy)]
+pub struct Instance<'a> {
+    /// The instance name, the first level of its topics.
+    pub name: &'a str,
+    /// Whether status items are `{"val": ...}` objects (`json_payloads`).
+    pub json_payloads: bool,
+    /// The version of the software, for the origin of the message.
+    pub version: &'a str,
+}
+
+/// The id of a node's device in Home Assistant: stable for as long as the node exists,
+/// whatever its topic name and label become.
+#[must_use]
+pub fn device_id(instance: &str, node: NodeId) -> String {
+    let instance: String = instance
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("{instance}_node_{}", node.raw())
+}
+
+/// What the ids of this instance's devices begin with.
+#[must_use]
+pub fn device_id_prefix(instance: &str) -> String {
+    let mut id = device_id(instance, NodeId::new(0));
+    id.pop();
+    id
+}
+
+/// The topic of a node's discovery message.
+#[must_use]
+pub fn config_topic(prefix: &str, instance: &str, node: NodeId) -> String {
+    format!("{prefix}/device/{}/config", device_id(instance, node))
+}
+
+/// The device id in a discovery topic of this instance below `prefix`; `None` for any
+/// other topic.
+#[must_use]
+pub fn own_device<'a>(prefix: &str, instance: &str, topic: &'a str) -> Option<&'a str> {
+    let id = topic
+        .strip_prefix(prefix)?
+        .strip_prefix("/device/")?
+        .strip_suffix("/config")?;
+    let own = device_id_prefix(instance);
+    let number = id.strip_prefix(own.as_str())?;
+    (!number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())).then_some(id)
+}
+
+struct Builder<'a> {
+    instance: Instance<'a>,
+    device: &'a ControlledDevice,
+    id: String,
+    components: Map<String, Json>,
+}
+
+impl Builder<'_> {
+    fn status(&self, part: &ControlledPart, item: &str) -> String {
+        format!(
+            "{}/status/{}",
+            self.instance.name,
+            nodes::part_topic(&self.device.topic, part.endpoint, item)
+        )
+    }
+
+    fn set(&self, part: &ControlledPart, item: &str) -> String {
+        format!(
+            "{}/set/{}",
+            self.instance.name,
+            nodes::part_topic(&self.device.topic, part.endpoint, item)
+        )
+    }
+
+    /// The expression for the value of a status item in a template: a boolean, a number
+    /// or null.
+    const fn value(&self) -> &'static str {
+        if self.instance.json_payloads {
+            "value_json.val"
+        } else {
+            "value_json"
+        }
+    }
+
+    fn name(part: &ControlledPart, what: Option<&str>) -> Json {
+        match (part.label.as_deref(), what) {
+            (Some(label), Some(what)) => json!(format!("{label} {what}")),
+            (Some(label), None) => json!(label),
+            (None, Some(what)) => json!(what),
+            // The entity is the device itself.
+            (None, None) => Json::Null,
+        }
+    }
+
+    /// Adds an entity of a part; `what` tells the entities of the part apart.
+    fn add(&mut self, part: &ControlledPart, what: &str, mut component: Json) {
+        let key = format!("e{}_{what}", part.endpoint.raw());
+        component["unique_id"] = json!(format!("{}_{key}", self.id));
+        self.components.insert(key, component);
+    }
+
+    /// A template that scales a number; null gives no value.
+    fn scaled(&self, expression: &str) -> String {
+        format!(
+            "{{% set v = {} %}}{{{{ ({expression}) if v is number else None }}}}",
+            self.value()
+        )
+    }
+
+    /// A template that turns a boolean into one of two words; null gives no value.
+    fn truth(&self, yes: &str, no: &str) -> String {
+        format!(
+            "{{% set v = {} %}}{{{{ ('{yes}' if v else '{no}') if v is boolean else None }}}}",
+            self.value()
+        )
+    }
+
+    /// A template for an item that is a word; null gives no value.
+    fn word(&self) -> String {
+        if self.instance.json_payloads {
+            String::from("{% set v = value_json.val %}{{ v if v is string else None }}")
+        } else {
+            String::from("{{ value if value != 'null' else None }}")
+        }
+    }
+
+    fn switchable(&self, part: &ControlledPart, platform: &str) -> Json {
+        json!({
+            "platform": platform,
+            "name": Self::name(part, None),
+            "state_topic": self.status(part, "on_off"),
+            // The words of the state are those of the command.
+            "state_value_template": self.truth("true", "false"),
+            "command_topic": self.set(part, "on_off"),
+            "payload_on": "true",
+            "payload_off": "false",
+        })
+    }
+
+    fn light(&mut self, part: &ControlledPart) {
+        let mut light = self.switchable(part, "light");
+        if nodes::item_of(part, "level").is_some() {
+            light["brightness_state_topic"] = json!(self.status(part, "level"));
+            light["brightness_value_template"] = json!(self.scaled("v"));
+            light["brightness_command_topic"] = json!(self.set(part, "level"));
+            light["brightness_scale"] = json!(254);
+            // The level alone does not switch a light on.
+            light["on_command_type"] = json!("first");
+        }
+        if nodes::item_of(part, "color_temperature").is_some() {
+            light["color_temp_state_topic"] = json!(self.status(part, "color_temperature"));
+            light["color_temp_value_template"] = json!(self.scaled("v"));
+            light["color_temp_command_topic"] = json!(self.set(part, "color_temperature"));
+        }
+        self.add(part, "light", light);
+    }
+
+    fn switch(&mut self, part: &ControlledPart) {
+        let mut switch = self.switchable(part, "switch");
+        // A switch names its state template differently from a light.
+        if let Some(template) = switch
+            .as_object_mut()
+            .and_then(|object| object.remove("state_value_template"))
+        {
+            switch["value_template"] = template;
+        }
+        self.add(part, "switch", switch);
+    }
+
+    fn binary_sensor(&mut self, part: &ControlledPart, item: &str, class: &str, on_when: bool) {
+        let (on, off) = if on_when {
+            ("ON", "OFF")
+        } else {
+            ("OFF", "ON")
+        };
+        let sensor = json!({
+            "platform": "binary_sensor",
+            "name": Self::name(part, None),
+            "device_class": class,
+            "state_topic": self.status(part, item),
+            "value_template": self.truth(on, off),
+        });
+        self.add(part, item, sensor);
+    }
+
+    fn sensor(
+        &mut self,
+        part: &ControlledPart,
+        item: &str,
+        class: &str,
+        unit: &str,
+        expression: &str,
+    ) {
+        let sensor = json!({
+            "platform": "sensor",
+            "name": Self::name(part, None),
+            "device_class": class,
+            "state_class": "measurement",
+            "unit_of_measurement": unit,
+            "state_topic": self.status(part, item),
+            "value_template": self.scaled(expression),
+        });
+        self.add(part, item, sensor);
+    }
+
+    fn cover(&mut self, part: &ControlledPart) {
+        let mut cover = json!({
+            "platform": "cover",
+            "name": Self::name(part, None),
+            "command_topic": self.set(part, "command"),
+            "payload_open": "open",
+            "payload_close": "close",
+            "payload_stop": "stop",
+        });
+        // Matter counts from open (0) to closed (10000), Home Assistant from closed (0) to
+        // open (100).
+        let percent = self.scaled("(100 - v / 100) | round(0) | int");
+        let hundredths = "{{ ((100 - position) * 100) | int }}";
+        if nodes::item_of(part, "position").is_some() {
+            cover["position_topic"] = json!(self.status(part, "position"));
+            cover["position_template"] = json!(percent);
+            cover["set_position_topic"] = json!(self.set(part, "position"));
+            cover["set_position_template"] = json!(hundredths);
+        }
+        if nodes::item_of(part, "tilt").is_some() {
+            cover["tilt_status_topic"] = json!(self.status(part, "tilt"));
+            cover["tilt_status_template"] = json!(percent);
+            cover["tilt_command_topic"] = json!(self.set(part, "tilt"));
+            cover["tilt_command_template"] = json!("{{ ((100 - tilt_position) * 100) | int }}");
+        }
+        self.add(part, "cover", cover);
+    }
+
+    fn climate(&mut self, part: &ControlledPart) {
+        let degrees = self.scaled("(v / 100) | round(2)");
+        let hundredths = "{{ (value * 100) | round(0) | int }}";
+        let heats = part.has_feature(PartFeature::Heating);
+        let cools = part.has_feature(PartFeature::Cooling);
+        let mut modes = vec!["off"];
+        if heats {
+            modes.push("heat");
+        }
+        if cools {
+            modes.push("cool");
+        }
+        if part.has_feature(PartFeature::AutoMode) {
+            modes.push("auto");
+        }
+        let mut climate = json!({
+            "platform": "climate",
+            "name": Self::name(part, None),
+            "temperature_unit": "C",
+            "temp_step": 0.5,
+            "modes": modes,
+            "mode_state_topic": self.status(part, "system_mode"),
+            "mode_state_template": self.word(),
+            "mode_command_topic": self.set(part, "system_mode"),
+            "current_temperature_topic": self.status(part, "local_temperature"),
+            "current_temperature_template": degrees,
+        });
+        let setpoint = |keys: [&str; 3], item: &str, climate: &mut Json| {
+            climate[keys[0]] = json!(self.status(part, item));
+            climate[keys[1]] = json!(degrees);
+            climate[keys[2]] = json!(self.set(part, item));
+        };
+        match (heats, cools) {
+            (true, true) => {
+                setpoint(
+                    [
+                        "temperature_low_state_topic",
+                        "temperature_low_state_template",
+                        "temperature_low_command_topic",
+                    ],
+                    "heating_setpoint",
+                    &mut climate,
+                );
+                climate["temperature_low_command_template"] = json!(hundredths);
+                setpoint(
+                    [
+                        "temperature_high_state_topic",
+                        "temperature_high_state_template",
+                        "temperature_high_command_topic",
+                    ],
+                    "cooling_setpoint",
+                    &mut climate,
+                );
+                climate["temperature_high_command_template"] = json!(hundredths);
+            }
+            (heats, _) => {
+                setpoint(
+                    [
+                        "temperature_state_topic",
+                        "temperature_state_template",
+                        "temperature_command_topic",
+                    ],
+                    if heats {
+                        "heating_setpoint"
+                    } else {
+                        "cooling_setpoint"
+                    },
+                    &mut climate,
+                );
+                climate["temperature_command_template"] = json!(hundredths);
+            }
+        }
+        if nodes::item_of(part, "running_state").is_some() {
+            climate["action_topic"] = json!(self.status(part, "running_state"));
+            climate["action_template"] = json!(self.word());
+        }
+        self.add(part, "climate", climate);
+    }
+
+    fn triggers(&mut self, part: &ControlledPart) {
+        let mut actions = vec![("press", "button_short_press")];
+        if part.has_feature(PartFeature::SwitchLongPress) {
+            actions.push(("long-press", "button_long_press"));
+            actions.push(("long-release", "button_long_release"));
+        }
+        if part.has_feature(PartFeature::SwitchMultiPress) {
+            actions.push(("multi-press-2", "button_double_press"));
+            actions.push(("multi-press-3", "button_triple_press"));
+        }
+        for (action, kind) in actions {
+            let trigger = json!({
+                "platform": "device_automation",
+                "automation_type": "trigger",
+                "topic": self.status(part, ACTION),
+                "value_template": self.word(),
+                "payload": action,
+                "type": kind,
+                "subtype": format!("button_{}", part.endpoint.raw()),
+            });
+            // A trigger is no entity and has no unique id.
+            let key = format!(
+                "e{}_{}",
+                part.endpoint.raw(),
+                kind.replacen("button_", "", 1)
+            );
+            self.components.insert(key, trigger);
+        }
+    }
+
+    fn part(&mut self, part: &ControlledPart) {
+        match part.kind {
+            DeviceKind::OnOffLight
+            | DeviceKind::DimmableLight
+            | DeviceKind::ColorTemperatureLight
+            | DeviceKind::ExtendedColorLight => self.light(part),
+            DeviceKind::OnOffPlugInUnit => self.switch(part),
+            // The contact is closed when the state is true: the opening is then not open.
+            DeviceKind::ContactSensor => self.binary_sensor(part, "state", "opening", false),
+            DeviceKind::OccupancySensor => {
+                self.binary_sensor(part, "occupancy", "occupancy", true);
+            }
+            DeviceKind::TemperatureSensor => {
+                self.sensor(
+                    part,
+                    "temperature",
+                    "temperature",
+                    "°C",
+                    "(v / 100) | round(2)",
+                );
+            }
+            DeviceKind::HumiditySensor => {
+                self.sensor(part, "humidity", "humidity", "%", "(v / 100) | round(2)");
+            }
+            DeviceKind::PressureSensor => self.sensor(part, "pressure", "pressure", "hPa", "v"),
+            // 10000 x log10(lux) + 1; 0 says that it is too dark to measure.
+            DeviceKind::LightSensor => self.sensor(
+                part,
+                "illuminance",
+                "illuminance",
+                "lx",
+                "(10 ** ((v - 1) / 10000)) | round(1) if v > 0 else 0",
+            ),
+            DeviceKind::WindowCovering => self.cover(part),
+            DeviceKind::Thermostat => self.climate(part),
+            DeviceKind::GenericSwitch => self.triggers(part),
+            // A kind added later is announced when this table names its component.
+            _ => {}
+        }
+    }
+}
+
+/// The discovery message of a node: `None` for a node that is not mirrored or has no part
+/// to announce, whose message is then deleted.
+#[must_use]
+pub fn document(instance: Instance<'_>, device: &ControlledDevice) -> Option<Json> {
+    if !device.mirrored {
+        return None;
+    }
+    let mut builder = Builder {
+        instance,
+        device,
+        id: device_id(instance.name, device.node),
+        components: Map::new(),
+    };
+    for part in &device.parts {
+        builder.part(part);
+    }
+    if builder.components.is_empty() {
+        return None;
+    }
+    let reachable = format!(
+        "{}/status/{}",
+        instance.name,
+        nodes::node_topic(&device.topic, REACHABLE)
+    );
+    Some(json!({
+        "device": {
+            "identifiers": [builder.id],
+            "name": device.name,
+        },
+        "origin": {
+            "name": "matter-rs",
+            "sw_version": instance.version,
+            "support_url": "https://github.com/boesec/matter-rs",
+        },
+        "availability": [
+            {
+                "topic": format!("{}/connected", instance.name),
+                "value_template": "{{ 'online' if value | int(0) > 0 else 'offline' }}",
+            },
+            {
+                "topic": reachable,
+                "value_template": format!(
+                    "{{{{ 'online' if {} is true else 'offline' }}}}",
+                    builder.value()
+                ),
+            },
+        ],
+        "availability_mode": "all",
+        "components": builder.components,
+    }))
+}

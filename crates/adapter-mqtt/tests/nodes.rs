@@ -1,0 +1,334 @@
+//! The devices a controller commissioned as topics of the instance: what is published for
+//! a node, how a `set` message is read, and the Home Assistant discovery message of every
+//! kind, compared with the golden files in `tests/fixtures/discovery/`.
+//!
+//! `UPDATE_GOLDEN=1 cargo test -p matter-rs-adapter-mqtt --all-features --test nodes`
+//! rewrites the golden files; the change is then reviewed like code.
+
+#![cfg(feature = "role-controller")]
+
+mod support;
+
+use std::path::PathBuf;
+
+use matter_rs_adapter_api::controlled::{ControlledSet, ControlledState};
+use matter_rs_adapter_mqtt::{discovery, nodes};
+use matter_rs_bridge::{Attribute, DeviceKind};
+use matter_rs_engine::{EndpointId, NodeId, Value};
+use serde_json::{Value as Json, json};
+
+use support::controlled::{device, values};
+
+fn state(kinds: &[DeviceKind], reported: &[(u16, Attribute, Value)]) -> ControlledState {
+    ControlledState {
+        device: device(7, "Hall", "hall", kinds).into(),
+        reachable: true,
+        values: values(reported),
+    }
+}
+
+fn published(state: &ControlledState) -> Vec<(String, Json)> {
+    nodes::status_of(state)
+}
+
+fn item(topic: &str, value: Json) -> (String, Json) {
+    (topic.to_owned(), value)
+}
+
+#[test]
+fn a_node_publishes_reachable_and_what_its_device_reported() {
+    let lamp = state(
+        &[DeviceKind::DimmableLight, DeviceKind::TemperatureSensor],
+        &[
+            (1, Attribute::OnOff, Value::Bool(true)),
+            (2, Attribute::Temperature, Value::Null),
+        ],
+    );
+    assert_eq!(
+        published(&lamp),
+        [
+            item("nodes/hall/reachable", json!(true)),
+            item("nodes/hall/1/on_off", json!(true)),
+            // The level was never reported: it has no topic. A null the device reported is
+            // null.
+            item("nodes/hall/2/temperature", Json::Null),
+        ]
+    );
+}
+
+#[test]
+fn a_node_that_is_not_mirrored_publishes_nothing() {
+    let mut hidden = state(
+        &[DeviceKind::OnOffLight],
+        &[(1, Attribute::OnOff, Value::Bool(true))],
+    );
+    let mut settings = (*hidden.device).clone();
+    settings.mirrored = false;
+    hidden.device = settings.into();
+    assert_eq!(published(&hidden), []);
+    let instance = discovery::Instance {
+        name: "matter",
+        json_payloads: true,
+        version: "1.0.0",
+    };
+    assert_eq!(discovery::document(instance, &hidden.device), None);
+}
+
+#[test]
+fn the_items_carry_the_units_of_the_device_mappings() {
+    let all = state(
+        &[
+            DeviceKind::ExtendedColorLight,
+            DeviceKind::ContactSensor,
+            DeviceKind::OccupancySensor,
+            DeviceKind::WindowCovering,
+            DeviceKind::Thermostat,
+            DeviceKind::HumiditySensor,
+        ],
+        &[
+            (1, Attribute::CurrentLevel, Value::U8(254)),
+            (1, Attribute::ColorTemperatureMireds, Value::U16(370)),
+            (2, Attribute::StateValue, Value::Bool(false)),
+            (3, Attribute::Occupancy, Value::U8(1)),
+            (4, Attribute::LiftPosition, Value::U16(2500)),
+            (4, Attribute::CoveringOperationalStatus, Value::U8(0b10)),
+            (5, Attribute::LocalTemperature, Value::I16(2150)),
+            (5, Attribute::SystemMode, Value::U8(4)),
+            (5, Attribute::ThermostatRunningState, Value::U16(1)),
+            (6, Attribute::Humidity, Value::U16(5540)),
+        ],
+    );
+    assert_eq!(
+        published(&all)[1..],
+        [
+            item("nodes/hall/1/level", json!(254)),
+            item("nodes/hall/1/color_temperature", json!(370)),
+            item("nodes/hall/2/state", json!(false)),
+            item("nodes/hall/3/occupancy", json!(true)),
+            item("nodes/hall/4/moving", json!("closing")),
+            item("nodes/hall/4/position", json!(2500)),
+            item("nodes/hall/5/local_temperature", json!(2150)),
+            item("nodes/hall/5/system_mode", json!("heat")),
+            item("nodes/hall/5/running_state", json!("heating")),
+            item("nodes/hall/6/humidity", json!(5540)),
+        ]
+    );
+
+    // A mode the item has no word for is null, never a word that is not true.
+    let odd = state(
+        &[DeviceKind::Thermostat],
+        &[(1, Attribute::SystemMode, Value::U8(7))],
+    );
+    assert_eq!(
+        published(&odd)[1..],
+        [item("nodes/hall/1/system_mode", Json::Null)]
+    );
+}
+
+#[test]
+fn a_set_topic_names_node_endpoint_and_item() {
+    let set = nodes::parse_set_topic("hall/12/on_off").expect("a set topic");
+    assert_eq!(
+        (set.node, set.endpoint, set.item),
+        ("hall", EndpointId::new(12), "on_off")
+    );
+    for bad in [
+        "",
+        "hall",
+        "hall/1",
+        "hall/on_off",
+        "hall/1/on_off/more",
+        "/1/on_off",
+        "hall/1/",
+        "hall/01/on_off",
+        "hall/+1/on_off",
+        "hall/65536/on_off",
+        "hall/-1/on_off",
+    ] {
+        assert!(nodes::parse_set_topic(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_set_is_read_plain_or_as_an_object_and_checked_against_the_item() {
+    let lamp = device(7, "Hall", "hall", &[DeviceKind::DimmableLight]);
+    let part = &lamp.parts[0];
+    let value = |attribute, value| ControlledSet::Value { attribute, value };
+    assert_eq!(
+        nodes::set_of(part, "on_off", b"true"),
+        Ok(value(Attribute::OnOff, Value::Bool(true)))
+    );
+    assert_eq!(
+        nodes::set_of(part, "on_off", br#"{"val": false}"#),
+        Ok(value(Attribute::OnOff, Value::Bool(false)))
+    );
+    assert_eq!(
+        nodes::set_of(part, "level", b"128"),
+        Ok(value(Attribute::CurrentLevel, Value::U8(128)))
+    );
+    // Refused with a reason that does not repeat the payload.
+    for (item, payload) in [
+        ("level", &b"300"[..]),
+        ("level", b"-1"),
+        ("level", b"null"),
+        ("level", b""),
+        ("level", b"bright-secret"),
+        ("on_off", b"perhaps-secret"),
+        ("color_temperature", b"370"),
+        ("reachable", b"true"),
+        ("no_such_item", b"1"),
+    ] {
+        let reason = nodes::set_of(part, item, payload).expect_err(item);
+        assert!(!reason.contains("secret"), "{reason}");
+    }
+
+    let cover = device(8, "Blind", "blind", &[DeviceKind::WindowCovering]);
+    let part = &cover.parts[0];
+    assert_eq!(
+        nodes::set_of(part, "command", b"open"),
+        Ok(ControlledSet::Open)
+    );
+    assert_eq!(
+        nodes::set_of(part, "command", b"close"),
+        Ok(ControlledSet::Close)
+    );
+    assert_eq!(
+        nodes::set_of(part, "command", b"stop"),
+        Ok(ControlledSet::Stop)
+    );
+    assert!(nodes::set_of(part, "command", b"sideways").is_err());
+    assert_eq!(
+        nodes::set_of(part, "position", b"10000"),
+        Ok(value(Attribute::LiftPosition, Value::U16(10000)))
+    );
+
+    // What a device only reports is read like any value; the part then says that it
+    // cannot be set.
+    let sensor = device(9, "Sensor", "sensor", &[DeviceKind::TemperatureSensor]);
+    let part = &sensor.parts[0];
+    let set = nodes::set_of(part, "temperature", b"2100").expect("a value of the item");
+    assert!(part.command_for(&set, |_| None).is_err());
+}
+
+fn golden(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/discovery")
+        .join(format!("{name}.json"))
+}
+
+fn check_golden(name: &str, document: &Json) {
+    let path = golden(name);
+    let text = format!(
+        "{}\n",
+        serde_json::to_string_pretty(document).expect("a JSON document")
+    );
+    if std::env::var_os("UPDATE_GOLDEN").is_some() {
+        std::fs::write(&path, &text).expect("write the golden file");
+        return;
+    }
+    let expected = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    // Compared as documents: the order of the keys in the file says nothing.
+    let expected: Json = serde_json::from_str(&expected)
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    assert_eq!(
+        *document,
+        expected,
+        "{name}: differs from {}",
+        path.display()
+    );
+}
+
+const INSTANCE: discovery::Instance<'static> = discovery::Instance {
+    name: "matter",
+    json_payloads: true,
+    version: "1.0.0",
+};
+
+#[test]
+fn every_kind_is_announced_as_its_golden_file_says() {
+    for kind in DeviceKind::ALL {
+        let node = device(7, "Hall", "hall", &[kind]);
+        let document = discovery::document(INSTANCE, &node)
+            .unwrap_or_else(|| panic!("{kind:?} is not announced"));
+        check_golden(kind.name(), &document);
+
+        // Every topic of the message is one of the node's own.
+        let components = document["components"].as_object().expect("components");
+        assert!(!components.is_empty(), "{kind:?}");
+        for (key, component) in components {
+            // An entity has an id that is unique and stable; a trigger is no entity.
+            if component["platform"] == "device_automation" {
+                assert_eq!(component.get("unique_id"), None, "{kind:?}: {key}");
+            } else {
+                assert_eq!(
+                    component["unique_id"],
+                    format!("matter_node_7_{key}"),
+                    "{kind:?}: {key}"
+                );
+            }
+            for (name, value) in component.as_object().expect("a component") {
+                if name == "topic" || name.ends_with("_topic") {
+                    let topic = value.as_str().expect("a topic");
+                    assert!(
+                        topic.starts_with("matter/status/nodes/hall/1/")
+                            || topic.starts_with("matter/set/nodes/hall/1/"),
+                        "{kind:?}: {name} = {topic}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn plain_payloads_and_several_parts_are_announced_too() {
+    let plain = discovery::Instance {
+        json_payloads: false,
+        ..INSTANCE
+    };
+    let node = device(
+        7,
+        "Hall",
+        "hall",
+        &[
+            DeviceKind::ColorTemperatureLight,
+            DeviceKind::Thermostat,
+            DeviceKind::GenericSwitch,
+        ],
+    );
+    let document = discovery::document(plain, &node).expect("announced");
+    check_golden("plain-three-parts", &document);
+}
+
+#[test]
+fn the_discovery_topic_follows_the_node_not_its_name() {
+    let node = NodeId::new(7);
+    assert_eq!(discovery::device_id("matter", node), "matter_node_7");
+    assert_eq!(
+        discovery::config_topic("homeassistant", "matter", node),
+        "homeassistant/device/matter_node_7/config"
+    );
+    // A name with characters an id cannot have.
+    assert_eq!(
+        discovery::device_id("my bridge.1", node),
+        "my_bridge_1_node_7"
+    );
+
+    let own = |topic| discovery::own_device("homeassistant", "matter", topic);
+    assert_eq!(
+        own("homeassistant/device/matter_node_7/config"),
+        Some("matter_node_7")
+    );
+    for foreign in [
+        "homeassistant/device/matter_node_/config",
+        "homeassistant/device/matter_node_7x/config",
+        "homeassistant/device/other_node_7/config",
+        "homeassistant/device/matter_node_7/state",
+        "homeassistant/light/matter_node_7/config",
+        "other/device/matter_node_7/config",
+        "homeassistantx/device/matter_node_7/config",
+    ] {
+        assert_eq!(own(foreign), None, "{foreign}");
+    }
+}

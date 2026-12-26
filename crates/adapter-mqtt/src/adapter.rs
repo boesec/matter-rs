@@ -323,6 +323,50 @@ impl Adapter for MqttAdapter {
     }
 }
 
+#[cfg(feature = "role-controller")]
+use crate::mirror::Mirror;
+
+/// The mirror of the devices a controller commissioned, in a build without the controller:
+/// there is none, and nothing of it is built.
+#[cfg(not(feature = "role-controller"))]
+enum Mirror {}
+
+#[cfg(not(feature = "role-controller"))]
+impl Mirror {
+    const fn start(_ctx: &AdapterContext, _config: &Config) -> Option<Self> {
+        None
+    }
+
+    async fn changed(_mirror: &mut Option<Self>) {
+        core::future::pending::<()>().await;
+    }
+
+    const fn on_connected(&mut self) {
+        match *self {}
+    }
+
+    const fn on_lost(&mut self) {
+        match *self {}
+    }
+
+    const fn pump(
+        &mut self,
+        _client: &AsyncClient,
+        _subscribe: &mut Vec<String>,
+        _unsubscribe: &mut VecDeque<String>,
+    ) {
+        match *self {}
+    }
+
+    const fn deadline(&self) -> Option<Instant> {
+        match *self {}
+    }
+
+    const fn on_message(&mut self, _topic: &str, _bytes: &[u8], _retained: bool) -> bool {
+        match *self {}
+    }
+}
+
 /// What the network task reports.
 enum Net {
     /// An event of the MQTT event loop.
@@ -577,6 +621,9 @@ struct Runner {
     started: SystemTime,
     /// The commands of devices in confirm mode that wait for the device's echo.
     confirming: Vec<Waiting>,
+    /// The devices the controller commissioned, as topics of the instance; `None` in a
+    /// bridge.
+    mirror: Option<Mirror>,
 }
 
 impl Runner {
@@ -609,6 +656,7 @@ impl Runner {
         let (stop_network, stop) = watch::channel(false);
         let client_id = config.client_id(&instance);
         let reconnect = config.reconnect.clone();
+        let mirror = Mirror::start(&ctx, &config);
         let mut runner = Self {
             ctx,
             config,
@@ -638,6 +686,7 @@ impl Runner {
             losses: 0,
             started: SystemTime::now(),
             confirming: Vec::new(),
+            mirror,
         };
         if runner.config.commissioning_set {
             // The one `set` item of the instance itself; subscribed only when it is asked for.
@@ -1076,6 +1125,7 @@ impl Runner {
         let mut commands = self.ctx.commands();
         loop {
             let echo_deadline = self.confirming.iter().map(|waiting| waiting.deadline).min();
+            let mirror_deadline = self.mirror.as_ref().and_then(Mirror::deadline);
             tokio::select! {
                 () = &mut shutdown => {
                     self.stop().await;
@@ -1118,7 +1168,28 @@ impl Runner {
                 {
                     self.give_up_echoes();
                 }
+                () = Mirror::changed(&mut self.mirror) => self.pump_mirror(),
+                () = sleep_until(mirror_deadline.unwrap_or(self.query_at)),
+                    if mirror_deadline.is_some() =>
+                {
+                    self.pump_mirror();
+                }
             }
+        }
+    }
+
+    /// Lets the mirror of the controlled devices send what is due, and passes its
+    /// subscriptions on.
+    fn pump_mirror(&mut self) {
+        if let Some(mirror) = &mut self.mirror {
+            mirror.pump(
+                &self.client,
+                &mut self.to_subscribe,
+                &mut self.to_unsubscribe,
+            );
+        }
+        if !self.to_subscribe.is_empty() || !self.to_unsubscribe.is_empty() {
+            self.flush_subscriptions();
         }
     }
 
@@ -1225,9 +1296,7 @@ impl Runner {
             }
             Event::Incoming(_) | Event::Outgoing(_) => {}
         }
-        if !self.to_subscribe.is_empty() || !self.to_unsubscribe.is_empty() {
-            self.flush_subscriptions();
-        }
+        self.pump_mirror();
     }
 
     fn on_connected(&mut self) {
@@ -1248,6 +1317,9 @@ impl Runner {
         self.to_unsubscribe.clear();
         self.to_subscribe = self.routes.keys().map(|topic| topic.to_string()).collect();
         self.flush_subscriptions();
+        if let Some(mirror) = &mut self.mirror {
+            mirror.on_connected();
+        }
         // Every device with a query is asked for its state, behind the subscriptions that
         // bring the answers.
         self.queries.clear();
@@ -1388,6 +1460,9 @@ impl Runner {
         self.replay.clear();
         self.to_subscribe.clear();
         self.to_unsubscribe.clear();
+        if let Some(mirror) = &mut self.mirror {
+            mirror.on_lost();
+        }
         for device in self.devices.indices() {
             self.update_reachable(device).await;
         }
@@ -1402,6 +1477,13 @@ impl Runner {
             if retained { " (retained)" } else { "" },
             payload_excerpt(bytes)
         );
+        if self
+            .mirror
+            .as_mut()
+            .is_some_and(|mirror| mirror.on_message(topic, bytes, retained))
+        {
+            return;
+        }
         let Some(routes) = recipients(&self.routes, &mut self.replay, topic, retained) else {
             log::debug!("{}: no route for topic {topic}", self.ctx.instance());
             return;

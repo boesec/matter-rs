@@ -470,6 +470,8 @@ async fn serve_bridge(
             )
         })?);
     let identity = identity(&config, unique_id(&*storage)?);
+    #[cfg(feature = "role-controller")]
+    let own_unique_id = identity.unique_id.clone();
     let network = network(&config);
     let engine = Arc::new(engine(&config));
     let endpoints = config.node.endpoints;
@@ -538,6 +540,27 @@ async fn serve_bridge(
     adapters
         .supervisor
         .set_commissioning_host(commissioning_host);
+    // In controller mode the adapters also see the devices the node controls: the picture
+    // is there before the first adapter starts and is filled by the controller. The parts
+    // the operator switched on are bridged on by a built-in adapter, a consumer of the same
+    // picture.
+    #[cfg(feature = "role-controller")]
+    let controlled = controller_engine.as_ref().map(|_| {
+        let hub = matter_rs_adapter_api::controlled::ControlledHub::new();
+        adapters.supervisor.set_controlled(Arc::clone(&hub));
+        if let Err(error) = adapters
+            .supervisor
+            .add_with_own_devices(crate::controller::bridged::adapter_id(), || {
+                Ok(Box::new(crate::controller::bridged::BridgedNodes))
+            })
+        {
+            warn!(
+                error = %error_chain(&error),
+                "the parts of controlled devices cannot be bridged on"
+            );
+        }
+        hub
+    });
     if let Err(error) = start_adapters(&adapters.supervisor, &config) {
         let _ = adapters.supervisor.bridge().stop().await;
         #[cfg(feature = "role-controller")]
@@ -552,7 +575,21 @@ async fn serve_bridge(
     #[cfg(feature = "role-controller")]
     let controller = match controller_engine {
         Some(engine) => {
-            Some(crate::controller::start(engine, &config, Arc::clone(&storage), &state_dir).await)
+            let outward = crate::controller::Outward {
+                hub: controlled
+                    .unwrap_or_else(matter_rs_adapter_api::controlled::ControlledHub::new),
+                own_unique_id: own_unique_id.clone(),
+            };
+            Some(
+                crate::controller::start(
+                    engine,
+                    &config,
+                    Arc::clone(&storage),
+                    &state_dir,
+                    outward,
+                )
+                .await,
+            )
         }
         None => None,
     };

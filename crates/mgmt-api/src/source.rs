@@ -265,9 +265,10 @@ pub trait ManagementSource: Send + Sync + 'static {
     /// Asks the running controller for the operation `op` with `arguments`, the members of
     /// a JSON object. The operations and their arguments are those of the service's control
     /// socket: `state`, `nodes`, `node` (`node`), `discover` (`window_s`, `discriminator`,
-    /// `vendor_id`, `product_id`), `commission` (`code`, `label`; answers at once with the
-    /// commissioning as it begins), `commissioning` (`id`), `cancel` (`id`), `label` (`node`,
-    /// `label`) and `remove` (`node`, `wait_s`). The API calls the ones that show what
+    /// `vendor_id`, `product_id`), `commission` (`code`, `label`, `exposure`; answers at once
+    /// with the commissioning as it begins), `commissioning` (`id`), `cancel` (`id`), `label`
+    /// (`node`, `label`), `remove` (`node`, `wait_s`), `exposure` (`node`) and `expose`
+    /// (`node`, `topic`, `mirrored`, `set`, `bridged`). The API calls the ones that show what
     /// devices reported or change something for clients that presented the token only.
     ///
     /// The default is a service without a controller.

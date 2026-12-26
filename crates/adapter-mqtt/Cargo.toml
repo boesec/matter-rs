@@ -13,6 +13,9 @@ default = []
 # Feeds a bridge: the device mapping and the adapter itself. Selected by the binary's
 # `role-bridge` feature. Without it the crate holds the configuration types only.
 role-bridge = ["dep:matter-rs-bridge", "matter-rs-adapter-api/role-bridge"]
+# Mirrors the devices a controller commissioned (`nodes`, `discovery`). Selected by the
+# binary's `role-controller` feature.
+role-controller = ["role-bridge", "matter-rs-adapter-api/role-controller"]
 # `mqtts://` and `tls_ca`: TLS to the broker through rustls (ring provider). Selected by the
 # binary's `mqtt-tls` feature. Without it both are refused by the configuration checks, never
 # replaced by plain MQTT.
@@ -50,6 +53,8 @@ tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 [dev-dependencies]
 matter-rs-engine = { workspace = true, features = ["std", "testing"] }
 matter-rs-adapter-api = { workspace = true, features = ["std", "role-bridge", "testing"] }
+# The tests of the mirror describe devices from their structure, as a controller does.
+matter-rs-controller = { workspace = true, features = ["std"] }
 # An in-process MQTT broker for the integration tests, from the same project as the client.
 rumqttd = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "macros", "net", "io-util"] }

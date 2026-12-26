@@ -1,0 +1,34 @@
+{
+  "device": {
+    "identifiers": [
+      "matter_node_7"
+    ],
+    "name": "Hall"
+  },
+  "origin": {
+    "name": "matter-rs",
+    "sw_version": "1.0.0",
+    "support_url": "https://github.com/boesec/matter-rs"
+  },
+  "availability": [
+    {
+      "topic": "matter/connected",
+      "value_template": "{{ 'online' if value | int(0) > 0 else 'offline' }}"
+    },
+    {
+      "topic": "matter/status/nodes/hall/reachable",
+      "value_template": "{{ 'online' if value_json.val is true else 'offline' }}"
+    }
+  ],
+  "availability_mode": "all",
+  "components": {
+    "e1_state": {
+      "platform": "binary_sensor",
+      "name": null,
+      "device_class": "opening",
+      "state_topic": "matter/status/nodes/hall/1/state",
+      "value_template": "{% set v = value_json.val %}{{ ('OFF' if v else 'ON') if v is boolean else None }}",
+      "unique_id": "matter_node_7_e1_state"
+    }
+  }
+}

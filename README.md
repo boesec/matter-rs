@@ -2,7 +2,7 @@
 
 A Matter bridge and controller written in Rust.
 
-> **Status: pre-release.** The bridge (release 1) is usable for testing and in pre-release; live acceptance with the smart-home ecosystems is still ongoing. Interfaces, including the config schema and the MQTT contract, may still change before the first release; the controller (release 2) is experimental: it commissions Matter devices and keeps their state, see [`doc/controller.md`](doc/controller.md).
+> **Status: pre-release.** The bridge (release 1) is usable for testing and in pre-release; live acceptance with the smart-home ecosystems is still ongoing. Interfaces, including the config schema and the MQTT contract, may still change before the first release; the controller (release 2) is experimental: it commissions Matter devices, keeps their state, shows them on MQTT and bridges them on to the ecosystems the node is paired with, see [`doc/controller.md`](doc/controller.md).
 
 ## What it is
 
@@ -240,7 +240,10 @@ Which ecosystems were tried with the bridge, and what each one showed, is in
 controller with a fabric of its own. `matter-rs nodes discover|commission|list|show|label|remove`
 operates it through a local socket in the state directory, the management API offers the same
 under `/api/v1/controller`. The pairing code of a device is asked for or read from standard
-input, never given as an argument. The state directory then also holds the keys of the
+input, never given as an argument. Every device of the controller is shown on MQTT with its
+values and `set` topics (`matter-rs nodes expose` names it there and switches it off), and its
+parts are bridged on to the ecosystems the node is paired with where that is switched on
+(`--bridge-all` at the commissioning does it in one step). The state directory then also holds the keys of the
 controller's fabric: [`doc/controller.md`](doc/controller.md) says what to back up, how device
 attestation is configured and what the controller does not do yet.
 
@@ -294,7 +297,9 @@ role, and a dependency check with [cargo-deny](https://github.com/EmbarkStudios/
 (licences, advisories, duplicate crates, sources).
 The parsers we write have fuzz targets that run in a separate workflow, briefly on every push and
 for longer every night; see [crates/config/fuzz](crates/config/fuzz/README.md). The lines of the
-controller's control socket are fuzzed from `crates/matter-rs/fuzz` (target `control_lines`).
+controller's control socket are fuzzed from `crates/matter-rs/fuzz` (target `control_lines`), the
+structures of its devices and the `set` messages for them from `crates/adapter-mqtt/fuzz`
+(target `mqtt_nodes`).
 
 ```sh
 cargo install --locked cargo-deny   # once

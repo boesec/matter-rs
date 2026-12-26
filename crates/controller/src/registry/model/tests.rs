@@ -20,6 +20,7 @@ use proptest::prelude::*;
 
 use super::{Model, WantedRead};
 use crate::error::Error;
+use crate::registry::exposure::{Bridged, Exposure, ExposureChange, TopicError};
 use crate::registry::record::{INDEX_KEY, RECORD_VERSION, RecordError, RecordKind};
 use crate::registry::structure::{
     ATTRIBUTE_LIST, CLUSTER_REVISION, DESCRIPTOR, DEVICE_TYPE_LIST, PARTS_LIST, SERVER_LIST,
@@ -860,6 +861,13 @@ fn a_record_that_cannot_be_read_costs_its_own_node_only() {
                     assert_eq!(read(&model, NODE, path(1, ON_OFF, ON)), None);
                     assert_eq!(node.watermark(), None);
                 }
+                RecordKind::Exposure => {
+                    // The node works with the defaults, and the record is left alone.
+                    assert_eq!(node.label(), Some("first"));
+                    assert_eq!(node.exposure(), &Exposure::with_topic("first".into()));
+                    assert_eq!(endpoints(&model, NODE), [0, 1, 2]);
+                    assert_eq!(storage.inner.load(&kind.key(NODE)).unwrap().unwrap(), bytes);
+                }
             }
             // The node is read again when it answers, and the record is replaced.
             let mut prime = root(&[1, 2]);
@@ -869,6 +877,13 @@ fn a_record_that_cannot_be_read_costs_its_own_node_only() {
             model.subscription_event(T0, NODE, established());
             model.set_label(NODE, Some(String::from("first"))).unwrap();
             model.flush().unwrap();
+            if kind == RecordKind::Exposure {
+                // Neither a report nor a flush replaces the settings: the operator does.
+                assert_eq!(storage.inner.load(&kind.key(NODE)).unwrap().unwrap(), bytes);
+                model
+                    .set_exposure(NODE, &ExposureChange::default())
+                    .unwrap();
+            }
             let (model, problems) = load(&storage);
             assert!(problems.is_empty(), "{kind:?}");
             assert_eq!(endpoints(&model, NODE), [0, 1, 2]);
@@ -1160,4 +1175,249 @@ proptest! {
             prop_assert!(!covered, "{:?} was lost although the structure has it", at);
         }
     }
+}
+
+fn topic(model: &Model, node: NodeId) -> String {
+    model.node(node).unwrap().exposure().topic.clone()
+}
+
+#[test]
+fn a_new_node_gets_the_default_exposure_with_its_topic_from_the_label() {
+    let storage = Arc::new(Counting::default());
+    let (mut model, _) = load(&storage);
+    model.add(NODE, Some(String::from("Hall lamp"))).unwrap();
+    assert_eq!(
+        model.node(NODE).unwrap().exposure(),
+        &Exposure {
+            topic: String::from("hall_lamp"),
+            mirrored: true,
+            set_allowed: true,
+            bridged: Bridged::NONE,
+        }
+    );
+    assert_eq!(storage.stores(&RecordKind::Exposure.key(NODE)), 1);
+    // Without a label the topic names the node; a label that is taken gets the id.
+    model.add(OTHER, None).unwrap();
+    assert_eq!(topic(&model, OTHER), "node-6");
+    let third = NodeId::new(7);
+    model.add(third, Some(String::from("hall lamp"))).unwrap();
+    assert_eq!(topic(&model, third), "hall_lamp-7");
+}
+
+#[test]
+fn a_node_starts_with_the_settings_it_was_commissioned_with() {
+    let storage = Arc::new(Counting::default());
+    let (mut model, _) = load(&storage);
+    let given = ExposureChange {
+        topic: Some(String::from("desk")),
+        mirrored: Some(false),
+        set_allowed: Some(false),
+        bridged: Some(Bridged::All),
+    };
+    assert_eq!(model.check_exposure(None, &given), Ok(()));
+    model
+        .add_exposed(NODE, Some(String::from("Lamp")), &given)
+        .unwrap();
+    let expected = Exposure {
+        topic: String::from("desk"),
+        mirrored: false,
+        set_allowed: false,
+        bridged: Bridged::All,
+    };
+    assert_eq!(model.node(NODE).unwrap().exposure(), &expected);
+    // A given topic that another node has is refused before anything starts ...
+    assert_eq!(
+        model.check_exposure(None, &given),
+        Err(Error::TopicTaken { node: NODE })
+    );
+    assert_eq!(
+        model.check_exposure(
+            None,
+            &ExposureChange {
+                topic: Some(String::from("a/b")),
+                ..ExposureChange::default()
+            }
+        ),
+        Err(Error::InvalidTopic(TopicError::Separator))
+    );
+    // ... and one that was taken in the meantime is replaced by a derived one.
+    model
+        .add_exposed(OTHER, Some(String::from("Lamp")), &given)
+        .unwrap();
+    assert_eq!(topic(&model, OTHER), "lamp");
+    assert_eq!(model.node(OTHER).unwrap().exposure().bridged, Bridged::All);
+    // The settings are read back as they were written.
+    let (model, problems) = load(&storage);
+    assert!(problems.is_empty());
+    assert_eq!(model.node(NODE).unwrap().exposure(), &expected);
+}
+
+#[test]
+fn the_exposure_is_changed_piece_by_piece_and_written_at_once() {
+    let storage = Arc::new(Counting::default());
+    let (mut model, _) = load(&storage);
+    model.add(NODE, Some(String::from("Lamp"))).unwrap();
+    model.add(OTHER, Some(String::from("Desk"))).unwrap();
+    let before = model
+        .set_exposure(
+            NODE,
+            &ExposureChange {
+                bridged: Some(Bridged::endpoints([EndpointId::new(2), EndpointId::new(1)])),
+                ..ExposureChange::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(before, Exposure::with_topic(String::from("lamp")));
+    assert_eq!(storage.stores(&RecordKind::Exposure.key(NODE)), 2);
+    // The topic of another node is refused and nothing changes; the node's own is fine.
+    let taken = ExposureChange {
+        topic: Some(String::from("desk")),
+        mirrored: Some(false),
+        ..ExposureChange::default()
+    };
+    assert_eq!(
+        model.set_exposure(NODE, &taken),
+        Err(Error::TopicTaken { node: OTHER })
+    );
+    assert!(model.node(NODE).unwrap().exposure().mirrored);
+    let own = ExposureChange {
+        topic: Some(String::from("lamp")),
+        set_allowed: Some(false),
+        ..ExposureChange::default()
+    };
+    model.set_exposure(NODE, &own).unwrap();
+    assert_eq!(
+        model.set_exposure(NodeId::new(9), &own),
+        Err(Error::UnknownNode(NodeId::new(9)))
+    );
+    // A write that fails leaves the settings as they were.
+    storage.fail(true);
+    assert!(matches!(
+        model.set_exposure(
+            NODE,
+            &ExposureChange {
+                topic: Some(String::from("new")),
+                ..ExposureChange::default()
+            }
+        ),
+        Err(Error::Storage(_))
+    ));
+    storage.fail(false);
+    let (model, _) = load(&storage);
+    let exposure = model.node(NODE).unwrap().exposure();
+    assert_eq!(exposure.topic, "lamp");
+    assert!(exposure.mirrored && !exposure.set_allowed);
+    assert_eq!(
+        exposure.bridged,
+        Bridged::Endpoints(vec![EndpointId::new(1), EndpointId::new(2)])
+    );
+}
+
+/// A node from before the settings existed: it has no record.
+#[test]
+fn a_node_without_a_record_gets_the_defaults_once_and_keeps_its_topic() {
+    let storage = two_nodes();
+    let key = RecordKind::Exposure.key(NODE);
+    storage.inner.remove(&key).unwrap();
+    storage
+        .inner
+        .remove(&RecordKind::Exposure.key(OTHER))
+        .unwrap();
+    let written = storage.stores(&key);
+
+    let (mut model, problems) = load(&storage);
+    assert!(problems.is_empty());
+    assert_eq!(
+        model.node(NODE).unwrap().exposure(),
+        &Exposure::with_topic(String::from("first"))
+    );
+    assert_eq!(topic(&model, OTHER), "second");
+    assert_eq!(storage.stores(&key), written + 1);
+
+    // A new label does not change the topic, also not over a restart.
+    model
+        .set_label(NODE, Some(String::from("renamed")))
+        .unwrap();
+    assert_eq!(topic(&model, NODE), "first");
+    let (mut model, problems) = load(&storage);
+    assert!(problems.is_empty());
+    assert_eq!(model.node(NODE).unwrap().label(), Some("renamed"));
+    assert_eq!(topic(&model, NODE), "first");
+    assert_eq!(storage.stores(&key), written + 1);
+
+    // The operator changes it.
+    model
+        .set_exposure(
+            NODE,
+            &ExposureChange {
+                topic: Some(String::from("renamed")),
+                ..ExposureChange::default()
+            },
+        )
+        .unwrap();
+    let (model, _) = load(&storage);
+    assert_eq!(topic(&model, NODE), "renamed");
+}
+
+#[test]
+fn defaults_that_cannot_be_written_are_written_with_the_next_flush() {
+    let storage = two_nodes();
+    let key = RecordKind::Exposure.key(NODE);
+    storage.inner.remove(&key).unwrap();
+    storage.fail(true);
+    let (mut model, problems) = load(&storage);
+    assert!(problems.is_empty());
+    assert_eq!(topic(&model, NODE), "first");
+    assert!(matches!(
+        model.poll_event(),
+        Some(RegistryEvent::StorageFailed {
+            node: Some(NODE),
+            ..
+        })
+    ));
+    assert_eq!(storage.inner.load(&key).unwrap(), None);
+    storage.fail(false);
+    model.flush().unwrap();
+    assert!(storage.inner.load(&key).unwrap().is_some());
+}
+
+#[test]
+fn two_stored_nodes_with_one_topic_are_told_apart() {
+    let storage = two_nodes();
+    let record = storage
+        .inner
+        .load(&RecordKind::Exposure.key(NODE))
+        .unwrap()
+        .unwrap();
+    storage
+        .inner
+        .store(&RecordKind::Exposure.key(OTHER), &record)
+        .unwrap();
+    let (model, problems) = load(&storage);
+    assert!(problems.is_empty());
+    // The first node was added without a label and named by its id.
+    assert_eq!(topic(&model, NODE), "node-5");
+    assert_eq!(topic(&model, OTHER), "second");
+}
+
+#[test]
+fn a_removed_node_leaves_no_settings_behind() {
+    let storage = two_nodes();
+    let (mut model, _) = load(&storage);
+    model.begin_removal(NODE).unwrap();
+    model.finish_removal(NODE, FabricRemoval::Removed);
+    assert_eq!(
+        storage.inner.load(&RecordKind::Exposure.key(NODE)).unwrap(),
+        None
+    );
+    // Its topic is free again.
+    model
+        .set_exposure(
+            OTHER,
+            &ExposureChange {
+                topic: Some(String::from("first")),
+                ..ExposureChange::default()
+            },
+        )
+        .unwrap();
 }

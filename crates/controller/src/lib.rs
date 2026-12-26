@@ -30,7 +30,9 @@
 //!   the last value of every attribute, from one subscription per node to everything it has.
 //!   The [`Registry`] writes both to the storage, serves them after a restart before any
 //!   device has answered, says of every value whether it is current or last known, follows
-//!   changes of structure, and removes a node also when its device is gone.
+//!   changes of structure, and removes a node also when its device is gone. It also keeps
+//!   the settings the operator makes per node: how the node is shown to the outside
+//!   ([`registry::exposure`]).
 //! - **Other administrators** ([`admin`]): what removing another administrator from a device
 //!   needs before the device is told: a confirmation that names the entry by more than its
 //!   index, a list read just now, and that the entry is not the controller's own.
@@ -84,8 +86,8 @@ pub use admin::AdminConfirmation;
 pub use error::Error;
 pub use node_id::{NODE_ID_KEY, NodeIdAllocator};
 pub use registry::{
-    FabricRemoval, Freshness, NodeState, NodeStructure, NodeView, Registry, RegistryConfig,
-    RegistryEvent,
+    Bridged, Exposure, ExposureChange, FabricRemoval, Freshness, NodeState, NodeStructure,
+    NodeView, Registry, RegistryConfig, RegistryEvent,
 };
 pub use subscription::{
     ManagerEvent, SubscriptionEvent, SubscriptionHandle, SubscriptionMachine, SubscriptionManager,

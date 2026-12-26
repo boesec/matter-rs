@@ -407,6 +407,12 @@ fn resolved_packages(feature_arguments: &[&str]) -> BTreeSet<String> {
 /// The features of the engine facade that a build of the binary with `feature_arguments`
 /// turns on.
 fn facade_features(feature_arguments: &[&str]) -> BTreeSet<String> {
+    features_of("matter-rs-engine", feature_arguments)
+}
+
+/// The features of the workspace crate `package` that a build of the binary with
+/// `feature_arguments` turns on.
+fn features_of(package: &str, feature_arguments: &[&str]) -> BTreeSet<String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let output = Command::new(cargo)
         .current_dir(workspace_root())
@@ -435,7 +441,10 @@ fn facade_features(feature_arguments: &[&str]) -> BTreeSet<String> {
     let text = String::from_utf8_lossy(&output.stdout);
     let features: Vec<&str> = text
         .lines()
-        .filter(|line| line.starts_with("matter-rs-engine "))
+        .filter(|line| {
+            line.strip_prefix(package)
+                .is_some_and(|rest| rest.starts_with(' '))
+        })
         .filter_map(|line| line.split('|').nth(1))
         // A repeated package is marked with a trailing `(*)`, which is no feature.
         .map(|features| features.split_whitespace().next().unwrap_or(""))
@@ -443,7 +452,7 @@ fn facade_features(feature_arguments: &[&str]) -> BTreeSet<String> {
         .collect();
     assert!(
         !features.is_empty(),
-        "the build {feature_arguments:?} contains the engine facade"
+        "the build {feature_arguments:?} contains {package}"
     );
     features
         .iter()
@@ -673,4 +682,41 @@ fn controller_contract_only_with_the_controller_role() {
         with.contains(CONTRACT),
         "`role-controller` turns the controller contract of the facade on"
     );
+}
+
+/// Showing the devices of a controller to the adapters (the contract's `controlled` module,
+/// the MQTT adapter's node topics and Home Assistant discovery) is compiled only into a
+/// build with the controller role: a bridge has no code of it.
+#[test]
+fn controlled_devices_only_with_the_controller_role() {
+    const FEATURE: &str = "role-controller";
+    const CRATES: [&str; 2] = ["matter-rs-adapter-api", "matter-rs-adapter-mqtt"];
+    let minimal = &[
+        "--no-default-features",
+        "--features",
+        "role-bridge,adapter-mqtt",
+    ][..];
+    for (profile, arguments) in [("minimal bridge", minimal), ("default", &[][..])] {
+        for package in CRATES {
+            let features = features_of(package, arguments);
+            assert!(
+                features.contains("role-bridge") && !features.contains(FEATURE),
+                "{profile}: {package} is built with {features:?}"
+            );
+        }
+    }
+    for package in CRATES {
+        let with = features_of(
+            package,
+            &[
+                "--no-default-features",
+                "--features",
+                "role-bridge,adapter-mqtt,role-controller",
+            ],
+        );
+        assert!(
+            with.contains(FEATURE),
+            "`role-controller` turns `{FEATURE}` of {package} on: {with:?}"
+        );
+    }
 }

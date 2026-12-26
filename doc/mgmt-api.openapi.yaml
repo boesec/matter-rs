@@ -684,6 +684,93 @@ paths:
                 $ref: "#/components/schemas/Error"
         "503":
           $ref: "#/components/responses/ControllerUnavailable"
+  /api/v1/controller/nodes/{node}/exposure:
+    get:
+      operationId: getControllerNodeExposure
+      summary: How a node is shown to the outside.
+      description: |
+        The settings of the node (its name in MQTT topics, whether it is mirrored there and
+        takes `set` messages, which of its parts are bridged on), its parts with their device
+        kinds, and the endpoints that are no part with their device types and the reason.
+        Always needs the token.
+      parameters:
+        - $ref: "#/components/parameters/Node"
+      responses:
+        "200":
+          description: The exposure of the node.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ControllerNodeExposure"
+        "400":
+          $ref: "#/components/responses/ControllerInvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/UnknownNode"
+        "409":
+          $ref: "#/components/responses/NotControllerMode"
+        "503":
+          $ref: "#/components/responses/ControllerUnavailable"
+    patch:
+      operationId: changeControllerNodeExposure
+      summary: Changes how a node is shown to the outside.
+      description: |
+        The members of the body are what changes; the others stay, and a body without any of
+        them changes nothing. The settings are kept with the node in the state directory and
+        apply at once: a new `topic` moves the node's retained MQTT topics, `mirrored: false`
+        deletes them, a part that is no longer bridged on is forgotten by the bridge and its
+        endpoint number is free again. Always needs the token.
+      parameters:
+        - $ref: "#/components/parameters/Node"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ControllerNodeExposureChange"
+      responses:
+        "200":
+          description: The exposure of the node after the change.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ControllerNodeExposure"
+        "400":
+          description: |
+            `invalid_request`: the body is no JSON object, a member has the wrong type, the
+            topic name is no single topic level, or `bridged` names an endpoint (`endpoint`)
+            that is no part of the node.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/UnknownNode"
+        "409":
+          description: |
+            `not_controller_mode`, or `topic_taken` (with `node`, the node that has the name):
+            every node has its own topic name.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/BodyTooLarge"
+        "500":
+          description: The settings could not be written (`storage`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/ControllerUnavailable"
   /api/v1/controller/nodes/{node}/window:
     post:
       operationId: openNodeCommissioningWindow
@@ -1010,6 +1097,13 @@ paths:
                   type: [string, "null"]
                   description: The label the node gets.
                   maxLength: 64
+                exposure:
+                  description: |
+                    How the node is shown to the outside, where that is not the default (a
+                    topic name made from the label, mirrored, `set` taken, no part bridged
+                    on). A topic name that another node has is refused with `409 topic_taken`
+                    before the device is contacted.
+                  $ref: "#/components/schemas/ControllerNodeExposureChange"
       responses:
         "202":
           description: The commissioning has begun.
@@ -1032,7 +1126,8 @@ paths:
         "409":
           description: |
             `commissioning_in_progress` (with `commissioning`, the id of the one that runs),
-            `too_many_nodes` (with `nodes` and `max_nodes`), or `not_controller_mode`.
+            `too_many_nodes` (with `nodes` and `max_nodes`), `topic_taken` (with `node`: the
+            topic name of `exposure` belongs to another node), or `not_controller_mode`.
           content:
             application/json:
               schema:
@@ -1796,6 +1891,110 @@ components:
           description: Seconds since the Unix epoch.
         message:
           type: string
+    ControllerNodeExposureChange:
+      description: |
+        What to change about how a node is shown to the outside. Every member is optional.
+      type: object
+      properties:
+        topic:
+          description: |
+            The name of the node in MQTT topics: one topic level of 1 to 64 bytes without
+            `/`, `+`, `#` and control characters, unique among the nodes.
+          type: string
+          minLength: 1
+          maxLength: 64
+        mirrored:
+          description: Whether the node is mirrored to MQTT.
+          type: boolean
+        set:
+          description: |
+            Whether `set` messages for the node are taken. Parts that are bridged on take the
+            commands of Matter controllers either way.
+          type: boolean
+        bridged:
+          description: |
+            The parts that are bridged on: `all` (also parts the device gets later), `none`,
+            or the endpoint numbers of parts.
+          oneOf:
+            - type: string
+              enum: [all, none]
+            - type: array
+              maxItems: 256
+              items:
+                type: integer
+                minimum: 0
+                maximum: 65535
+    ControllerNodeExposure:
+      description: How a node is shown to the outside.
+      type: object
+      required: [node, name, topic, mirrored, set, bridged, parts, not_exposed]
+      properties:
+        node:
+          type: integer
+        name:
+          description: |
+            The name of the node on the adapters and of its bridged parts: its label, else
+            what the device calls its product, else `Node <id>`.
+          type: string
+        topic:
+          description: The name of the node in MQTT topics.
+          type: string
+        mirrored:
+          type: boolean
+        set:
+          type: boolean
+        bridged:
+          oneOf:
+            - type: string
+              enum: [all, none]
+            - type: array
+              items:
+                type: integer
+        own_node:
+          description: |
+            Present and true when the device is this node itself, commissioned to its own
+            controller: its parts are never bridged on.
+          type: boolean
+        parts:
+          description: The endpoints of the device that are a device kind of the bridge.
+          type: array
+          items:
+            type: object
+            required: [endpoint, kind, features, label, bridged]
+            properties:
+              endpoint:
+                type: integer
+              kind:
+                description: The device kind, as the configuration names kinds.
+                type: string
+              features:
+                description: What the part can do beyond the least of its kind.
+                type: array
+                items:
+                  type: string
+              label:
+                description: The label the device gives the part, when it gives one.
+                type: [string, "null"]
+              bridged:
+                description: Whether the part is bridged on.
+                type: boolean
+        not_exposed:
+          description: The endpoints that are no part.
+          type: array
+          items:
+            type: object
+            required: [endpoint, device_types, reason]
+            properties:
+              endpoint:
+                type: integer
+              device_types:
+                description: The ids of the endpoint's device types.
+                type: array
+                items:
+                  type: integer
+              reason:
+                description: Why the endpoint is no part, for people.
+                type: string
     ControllerNodeSummary:
       type: object
       required: [node, label, state, freshness, endpoints, attributes]
@@ -1825,8 +2024,10 @@ components:
       allOf:
         - $ref: "#/components/schemas/ControllerNodeSummary"
         - type: object
-          required: [subscription, endpoints]
+          required: [subscription, endpoints, exposure]
           properties:
+            exposure:
+              $ref: "#/components/schemas/ControllerNodeExposure"
             subscription:
               type: [integer, "null"]
               description: |

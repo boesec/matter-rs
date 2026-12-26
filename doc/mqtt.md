@@ -25,6 +25,9 @@ and 6 of the specification and states `spec` `2.0` in its `info`.
 | `<name>/status/commissioning/fabric_count` | yes | status object with an integer | How many fabrics the node is part of |
 | `<name>/status/devices/<id>/reachable` | yes | status object with a boolean | Whether the bridged device `<id>` (the `[devices.<id>]` table) is reachable, as the bridge reports it to controllers |
 
+In controller mode the instance has more items, one set per commissioned device; see
+[The devices of the controller](#6-the-devices-of-the-controller).
+
 Status objects are `{ "val": ..., "ts": ..., "lc": ... }` (section 5.2) with `ts` and `lc` in
 milliseconds since the epoch; `lc` keeps the time of the last change when a value is republished
 unchanged. With `json_payloads = false` the same items carry plain values. `connected` is always
@@ -770,6 +773,9 @@ own words with a `map`), served as the heat and cool bits of `ThermostatRunningS
   and subscribes to every mapped topic again; the retained status items of the sources then
   arrive anew, and the devices with a [`query`](#asking-for-the-state-query) are asked for
   their state again.
+- In controller mode a reconnect also republishes every item of the
+  [nodes](#6-the-devices-of-the-controller), with the `ts` and `lc` they had, and cleans up
+  what the broker holds beyond them.
 - TLS (`mqtts://`) is described in [TLS](#tls) below.
 
 ### TLS
@@ -831,6 +837,11 @@ unsubscribed topics are logged at `debug`.
 A [confirmed command](#confirmed-commands-confirm_commands) that fails (no echo within the
 response timeout, an unreachable device, a `set` that could not be published) is logged with one
 line at `info` that names the device and nothing of the command.
+
+For the [nodes of the controller](#6-the-devices-of-the-controller): a `set` that is not
+carried out at `warn` with its topic and the reason; a leftover item that is deleted at `info`
+with its topic; a retained `set` and everything that is published at `debug`. No value of a
+node is logged above `debug`.
 
 ## 5. Importing the devices of Zigbee2MQTT
 
@@ -1175,6 +1186,100 @@ tables) is refused and left alone.
 - **Base topic.** The import expects the base topic to be one topic level, because the source of
   a mapping is two levels.
 
+## 6. The devices of the controller
+
+In [controller mode](controller.md) the instance also shows every device the controller
+commissioned (a "node") below its own name. Nothing is configured per node in the configuration
+file: the topic names are fixed, and what is shown is a setting of the node itself
+([Showing nodes to the outside](controller.md#showing-nodes-to-the-outside)): its name in the
+topics, whether it is mirrored at all, and whether it takes `set` messages. The adapter table has
+one switch for all of them, `mirror_nodes` (on by default); in bridge mode it has no effect.
+
+| Topic | Retained | Payload | Meaning |
+|---|---|---|---|
+| `<name>/status/nodes/<node>/reachable` | yes | status object with a boolean | Whether the device answers the controller |
+| `<name>/status/nodes/<node>/<endpoint>/<item>` | yes | status object with the item's value | A value of a part of the device, as the device reported it |
+| `<name>/status/nodes/<node>/<endpoint>/action` | **no** | status object with a word | What a button did: `press`, `multi-press-<n>`, `long-press`, `long-release` |
+| `<name>/set/nodes/<node>/<endpoint>/<item>` | – | the value, plain or `{ "val": ... }` | Asks the device for that value |
+
+- `<node>` is the node's topic name: one topic level, made from the node's label when it is
+  commissioned (`Hall lamp` becomes `hall_lamp`, with the node id appended when another node has that name; `node-<id>` without a label), or given by the
+  operator. It stays when the label changes; only the operator changes it.
+- `<endpoint>` is the number of the endpoint on the device. The level is always there, also
+  for a device with one part.
+- `<item>` and its payload are those of [section 2.1](#21-attributes-and-their-default-items)
+  for the kind of the part, with their default names, types and units and without transforms:
+  a temperature is hundredths of a degree here too. A part has the items its device serves; the
+  limits of a colour temperature and of a setpoint and the `name` are not among them.
+  `moving`, `running_state` and `occupancy` are published as their words and as a boolean, not
+  as the bitmaps of the clusters. A `system_mode` the device reports that is none of the four
+  words is published as `null`.
+- A part is an endpoint of the device whose device type is one of the [device
+  kinds](config.md#devicesid); other endpoints have no topics, and `matter-rs nodes expose`
+  lists them with the reason.
+
+**Values.** An item is published when the device reports it: a null it reports is `null`, and an
+attribute it never reported has no topic. `ts` is the moment the instance took the value, `lc`
+the moment it last changed; an unchanged report is not published again. After a start of the
+service every node is published at once with what was known last and `reachable` `false`, with
+the time of the start; the values follow when the device answers. `reachable` turns `false`
+when the device stops answering; its last values stay on the broker.
+
+**`set`.** A `set` message carries a value of the item's type, plain or as `{ "val": ... }`. The
+sets of one node are carried out in the order they arrive, one at a time; a node that does not
+answer delays no other, and when more than 16 wait for a node the next is refused. A `set` is
+**never echoed**: the status changes when the device reports the new value, and not at all when
+the device refuses. A `set` that is not carried out is logged at `warn` with its topic and the
+reason, never with its payload: a payload that is no value of the item (a number outside the
+item's range is refused, not clamped), an item the part does not have or that only reports
+(`moving`, a sensor's value), an unknown node or endpoint, a node whose `set` is switched off, a
+device that does not answer or that refuses. A retained `set` is ignored. The `command` of a
+window covering takes `open`, `close` and `stop` as in [section 2.8](#28-window-coverings).
+
+**Clean-up.** The retained items of a node are deleted (an empty retained message) when the node
+is removed, when its topic name changes and when it is no longer mirrored. What an earlier run
+left is deleted too: at every connect, once the controller has loaded its nodes, the instance
+subscribes to `<name>/status/nodes/#` for ten seconds and deletes every retained message whose
+topic is none of its nodes'. So a node that was removed while the broker was away or the
+service was stopped leaves nothing behind. Nothing outside `<name>/status/nodes/` is touched,
+apart from the instance's own discovery messages (below), and nothing is deleted before the
+nodes are loaded. With `mirror_nodes = false` no node is shown and what is there is deleted.
+
+`<name>/info` says nothing about the nodes.
+
+### 6.1 Home Assistant discovery
+
+With `ha_discovery = true` in the adapter table the instance announces every mirrored node to
+Home Assistant: one retained [device discovery
+message](https://www.home-assistant.io/integrations/mqtt/#device-discovery-payload) per node on
+`<ha_prefix>/device/<name>_node_<node id>/config` (`ha_prefix` is `homeassistant` by default;
+characters of `<name>` other than letters, digits, `-` and `_` become `_`). The id follows the
+node, not its topic name: renaming a node updates the message in place.
+
+| Kind of the part | Component | What it carries |
+|---|---|---|
+| the four lights | `light` | on/off; brightness (1 to 254) and colour temperature (mireds) where the part has them |
+| `on-off-plug-in-unit` | `switch` | on/off |
+| `contact-sensor` | `binary_sensor`, class `opening` | open when the contact is not closed |
+| `occupancy-sensor` | `binary_sensor`, class `occupancy` | |
+| `temperature-sensor`, `humidity-sensor` | `sensor` | °C and % |
+| `pressure-sensor` | `sensor` | hPa |
+| `light-sensor` | `sensor` | lux |
+| `window-covering` | `cover` | open, close, stop; position and tilt in percent, where 100 is open |
+| `thermostat` | `climate` | the modes the part has, setpoints and temperature in °C, what it does right now |
+| `generic-switch` | device triggers | one per action the part can report |
+
+The topics keep the units of the items; the messages convert them in templates. Every entity
+is available when `<name>/connected` is not `0` and the node's `reachable` is `true`. Hue,
+saturation and the colour coordinates of a colour light are not announced: Home Assistant
+takes a colour as one value on one topic, and the items are separate. A node whose `set` is
+switched off is announced like any other; its commands are then refused as described above.
+
+The message of a node is deleted when the node is removed or no longer mirrored. With
+`ha_discovery = false` the instance deletes its own messages below `ha_prefix` at the next
+connect (the ids that begin with `<name>_node_`); messages below a prefix that was configured
+earlier stay.
+
 ## Deviations from the specification
 
 | Specification | matter-rs | Reason |
@@ -1190,3 +1295,10 @@ tables) is refused and left alone.
 | Section 5.2, `ts` and `lc` of the sources | ignored | The bridge keeps no timestamps for attribute values. |
 | Section 4, a status item says the current state and is retained | the action topic of a `generic-switch` part (`events` in its mapping) is read as a stream of events: every live message is one press, and the retained message is ignored | A press is something that happened, not a state. Replaying the retained message at every subscription would report a press that nobody made, and comparing a message with the one before would lose the second of two equal presses. |
 | Section 3.1, `<adapter>/connected` says whether a source is there | a device mapping may name an availability topic with a payload map instead (`source_availability`), and one per device (`availability`); `<adapter>/connected` is then not read for that device | Sources that are not mqtt-smarthome instances publish no `connected` item: Zigbee2MQTT reports `online`/`offline` on `<base>/bridge/state` and on `<base>/<friendly name>/availability`, and without reading them its devices could never be reachable. The default is unchanged: a mapping without these keys follows `connected` as the specification says. |
+| Section 3.2, clearing items of a previous run | for the nodes of the controller the instance does clear them: at every connect it reads its own retained items below `<name>/status/nodes/` once and deletes those of nodes it no longer shows | The topic names of the nodes are fixed, so everything below that level is the instance's own; see [section 6](#6-the-devices-of-the-controller). |
+| Section 5.2, `ts` is the time of the last message | for the items of a node `ts` is the moment the value was taken and equals `lc`: a report that repeats the value is not published again | The controller keeps values, not the times of reports; a device repeats its values whenever its subscription is renewed, which says nothing about the value. |
+| Section 5.3, a number out of range in a `set` is clamped | a `set` for a node is refused when its number is outside the item's range | The value goes to a device as a command; a clamped value would do something nobody asked for. |
+| Section 3.3, a `set` is answered by the status | a `set` for a node is never echoed: the status follows only when the device reports the value | The device decides; an echo would show a value the device may have refused. |
+| Section 4, a status item is retained | `<name>/status/nodes/<node>/<endpoint>/action` is not retained | A press is something that happened, not a state (as for the buttons read from the broker). |
+| Section 8, the interface description (Home Assistant MQTT discovery) | published for the nodes of the controller only, and only with `ha_discovery = true`; off by default | A device that is paired with Home Assistant over Matter as well would show there twice. Whoever has Home Assistant on MQTT only switches it on. |
+| Section 8, units in the interface description | the items keep the units of the Matter clusters (hundredths of a degree, levels 1 to 254); the discovery messages convert them in templates | The same item reads the same whether a device is controlled here or mapped from another source. |

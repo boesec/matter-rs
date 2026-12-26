@@ -19,7 +19,7 @@ use matter_rs_engine::{
 use serde_json::{Value, json};
 
 use super::{CancelReason, ControllerService, Host, OWN_NODE, Settings};
-use crate::control::protocol::{ErrorCode, Failure, Request};
+use crate::control::protocol::{ErrorCode, ExposureArgs, Failure, Request};
 
 /// A storage that can be told to refuse every write.
 #[derive(Default)]
@@ -152,6 +152,7 @@ fn commission(device: &FakeDevice, label: Option<&str>) -> Request {
     Request::Commission {
         code: device.manual_code(),
         label: label.map(String::from),
+        exposure: ExposureArgs::default(),
     }
 }
 
@@ -340,6 +341,7 @@ async fn a_wrong_pairing_code_fails_by_name_and_leaves_the_device_commissionable
         .call(Request::Commission {
             code: Secret::new(String::from("12345")),
             label: None,
+            exposure: ExposureArgs::default(),
         })
         .await
         .expect("the commissioning starts");
@@ -355,6 +357,7 @@ async fn a_wrong_pairing_code_fails_by_name_and_leaves_the_device_commissionable
         .call(Request::Commission {
             code: other,
             label: None,
+            exposure: ExposureArgs::default(),
         })
         .await
         .expect("the commissioning starts");
@@ -483,7 +486,7 @@ async fn a_client_that_went_away_cancels_with_its_own_reason() {
     let device = world.light(1);
     device.set_step_delay(Duration::from_secs(1));
     let started = service
-        .commission(device.manual_code(), None)
+        .commission(device.manual_code(), None, ExposureArgs::default())
         .await
         .expect("the commissioning starts");
     service
@@ -870,6 +873,7 @@ async fn the_log_names_nodes_and_steps_and_never_a_code_or_a_value() {
         .call(Request::Commission {
             code: second.qr_text(),
             label: None,
+            exposure: ExposureArgs::default(),
         })
         .await
         .expect("the commissioning starts");
@@ -1386,3 +1390,5 @@ async fn the_codes_of_a_window_are_in_its_answer_and_nowhere_else() {
         }
     }
 }
+
+mod outward;

@@ -167,6 +167,18 @@ fn table() -> Vec<Entry> {
             put(controller::label),
         ),
         entry(
+            "/controller/nodes/{node}/exposure",
+            Method::GET,
+            Access::Token,
+            get(controller::exposure),
+        ),
+        entry(
+            "/controller/nodes/{node}/exposure",
+            Method::PATCH,
+            Access::Token,
+            axum::routing::patch(controller::expose),
+        ),
+        entry(
             "/controller/nodes/{node}/window",
             Method::POST,
             Access::Token,
@@ -971,7 +983,7 @@ mod tests {
         let routes = routes();
         assert_eq!(
             routes.len(),
-            if cfg!(feature = "controller") { 25 } else { 12 }
+            if cfg!(feature = "controller") { 27 } else { 12 }
         );
         for route in &routes {
             assert!(route.path.starts_with(API_PREFIX), "{route:?}");

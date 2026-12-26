@@ -17,6 +17,7 @@ default = ["std"]
 std = [
     "matter-rs-engine/std",
     "matter-rs-bridge?/std",
+    "matter-rs-controller?/std",
     "thiserror/std",
     "critical-section/std",
     "dep:log",
@@ -28,12 +29,17 @@ std = [
 # command stream of the context, and the supervisor under `std`. Selected by the binary's
 # `role-bridge` feature.
 role-bridge = ["dep:matter-rs-bridge"]
+# The second direction of the contract: the devices the product controls itself, described
+# in the bridge's terms, for adapters that show them to their side and for bridging them on.
+# Selected by the binary's `role-controller` feature.
+role-controller = ["role-bridge", "dep:matter-rs-controller"]
 # The mock adapter for tests of the supervisor and of adapter wiring; needs the bridge role.
 testing = ["std", "role-bridge"]
 
 [dependencies]
 matter-rs-engine = { workspace = true }
 matter-rs-bridge = { workspace = true, optional = true }
+matter-rs-controller = { workspace = true, optional = true }
 thiserror = { workspace = true }
 # The lock of the context's shared state on the `no_std` tier, as in the bridge role: a
 # critical-section mutex whose implementation the embedded target links in; under `std` the

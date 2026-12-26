@@ -25,8 +25,8 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 use super::lines::{Line, Lines};
 use super::protocol::{
-    ErrorCode, Failure, MAX_CODE_LEN, MAX_LINE, Reply, Request, check_code, fabric_id_text,
-    parse_fabric_id, parse_reply, request_line,
+    ErrorCode, ExposureArgs, Failure, MAX_CODE_LEN, MAX_LINE, Reply, Request, check_code,
+    fabric_id_text, parse_fabric_id, parse_reply, request_line,
 };
 use super::socket::{SOCKET_NAME, path_in};
 use crate::commissioning::cli::configured_state_dir;
@@ -46,6 +46,8 @@ pub(crate) enum Action {
         code_file: Option<PathBuf>,
         /// The label the node gets.
         label: Option<String>,
+        /// How the node is shown to the outside, where that is not the default.
+        exposure: ExposureArgs,
     },
     /// The removal of another administrator from a node; it is still to be confirmed.
     RemoveAdmin {
@@ -85,9 +87,14 @@ pub(crate) fn run(
         let mut connection = None;
         let request = match action {
             Action::Ask(request) => request,
-            Action::Commission { code_file, label } => Request::Commission {
+            Action::Commission {
+                code_file,
+                label,
+                exposure,
+            } => Request::Commission {
                 code: pairing_code(code_file.as_deref()).await?,
                 label,
+                exposure,
             },
             Action::RemoveAdmin {
                 node,
@@ -634,6 +641,7 @@ fn render(request: &Request, answer: &Value) -> String {
             format!("commissioning window of node {} closed\n", answer["node"])
         }
         Request::Admins(_) => render_admins(answer),
+        Request::Exposure(_) | Request::Expose { .. } => render_exposure(answer),
         Request::AdminRemove { .. } => {
             let removed = &answer["removed"];
             format!(
@@ -645,6 +653,79 @@ fn render(request: &Request, answer: &Value) -> String {
             )
         }
     }
+}
+
+/// How a node is shown to the outside: its settings, its parts and the endpoints that are
+/// no part.
+fn render_exposure(answer: &Value) -> String {
+    let on = |value: &Value| if *value == true { "on" } else { "off" };
+    let list = |value: &Value| -> String {
+        let items: Vec<String> = value
+            .as_array()
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .map(text)
+            .collect();
+        if items.is_empty() {
+            String::from("-")
+        } else {
+            items.join(", ")
+        }
+    };
+    let bridged = match &answer["bridged"] {
+        Value::Array(_) => format!("endpoints {}", list(&answer["bridged"])),
+        other => text(other),
+    };
+    let mut out = format!(
+        "node {}: {}\ntopic:    {}\nmirrored: {}\nset:      {}\nbridged:  {}\n",
+        answer["node"],
+        shown(&text(&answer["name"])),
+        shown(&text(&answer["topic"])),
+        on(&answer["mirrored"]),
+        on(&answer["set"]),
+        bridged,
+    );
+    if answer["own_node"] == true {
+        out.push_str("this is the node itself: its parts are never bridged on\n");
+    }
+    let parts = answer["parts"].as_array().map_or(&[][..], Vec::as_slice);
+    if parts.is_empty() {
+        out.push_str("parts: none\n");
+    } else {
+        let rows: Vec<Vec<String>> = parts
+            .iter()
+            .map(|part| {
+                vec![
+                    text(&part["endpoint"]),
+                    text(&part["kind"]),
+                    list(&part["features"]),
+                    String::from(if part["bridged"] == true { "yes" } else { "-" }),
+                    part["label"]
+                        .as_str()
+                        .map_or_else(|| String::from("-"), shown),
+                ]
+            })
+            .collect();
+        out.push_str(&table(
+            &["ENDPOINT", "KIND", "FEATURES", "BRIDGED", "LABEL"],
+            &rows,
+        ));
+    }
+    let others = answer["not_exposed"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    if !others.is_empty() {
+        out.push_str("not exposed:\n");
+        for entry in others {
+            out.push_str(&format!(
+                "  endpoint {} (device types: {}): {}\n",
+                entry["endpoint"],
+                list(&entry["device_types"]),
+                text(&entry["reason"])
+            ));
+        }
+    }
+    out
 }
 
 /// The pairing codes of a window the controller opened: this is where they are shown.
@@ -878,6 +959,23 @@ fn render_node(node: &Value) -> String {
     );
     if let Some(label) = node["label"].as_str() {
         out.push_str(&format!("label: {}\n", shown(label)));
+    }
+    let exposure = &node["exposure"];
+    if exposure.is_object() {
+        let on = |value: &Value| if *value == true { "on" } else { "off" };
+        out.push_str(&format!(
+            "topic: {}, mirrored {}, set {}, bridged {}\n",
+            shown(&text(&exposure["topic"])),
+            on(&exposure["mirrored"]),
+            on(&exposure["set"]),
+            match &exposure["bridged"] {
+                Value::Array(endpoints) => format!(
+                    "endpoints {}",
+                    endpoints.iter().map(text).collect::<Vec<_>>().join(", ")
+                ),
+                other => text(other),
+            }
+        ));
     }
     let attributes = |out: &mut String, list: &Value| {
         for attribute in list.as_array().map_or(&[][..], Vec::as_slice) {
