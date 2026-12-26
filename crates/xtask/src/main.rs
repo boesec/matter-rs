@@ -443,7 +443,7 @@ mod tests {
             .iter()
             .map(|profile| profile.mode.as_deref())
             .collect();
-        assert_eq!(modes, [None, None, Some("controller")]);
+        assert_eq!(modes, [None, Some("controller"), None, Some("controller")]);
 
         // The scale case: memory of the example and of the full bridge, on the host only.
         let host = &footprint.host_target;
@@ -462,7 +462,7 @@ mod tests {
                 ("onoff_node-scale", host.as_str(), Metric::HeapPeak),
             ]
         );
-        assert_eq!(plan.len(), 3 * 3 + 3 * 2 + 4 + 5);
-        assert_eq!(super::plan(&footprint, false).len(), 3 * 3 + 4 + 5);
+        assert_eq!(plan.len(), 4 * 3 + 4 * 2 + 4 + 5);
+        assert_eq!(super::plan(&footprint, false).len(), 4 * 3 + 4 + 5);
     }
 }
