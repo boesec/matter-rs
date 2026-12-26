@@ -80,5 +80,5 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # The Matter engine is pinned to a git revision of a fork of rs-matter, until upstream has the
-# fork's one change (see the workspace manifest).
+# fork's changes (see the workspace manifest).
 allow-git = ["https://github.com/boesec/rs-matter"]

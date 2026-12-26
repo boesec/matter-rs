@@ -772,12 +772,9 @@ fn renderings(bytes: &[u8]) -> Vec<String> {
 /// none, a commissioning by manual code, reads, a command and a restart, with every log level
 /// captured. The errors of the failed attempts carry none either.
 ///
-/// One key is excepted, at the levels `debug` and `trace` only, because rs-matter writes it
-/// there and this engine cannot keep it from doing so: the fabric's identity protection key.
-/// It travels to the device in the `AddNOC` command, and rs-matter logs the fields of every
-/// command it sends and receives at `debug` and every packet before encryption at `trace`.
-/// At `info` and above the key is in no line. The private keys of the certificate authority
-/// never leave the engine and are in no line of any level.
+/// The same holds for the fabric's identity protection key, which travels to the device in the
+/// `AddNOC` command: the pinned rs-matter hides the fields of commands and the content of
+/// messages at `debug` and `trace` too.
 #[test]
 fn controller_logs_contain_no_secret() {
     const NODE: NodeId = NodeId::new(0x23);
@@ -895,6 +892,12 @@ fn controller_logs_contain_no_secret() {
         lines.iter().any(|line| line.contains("commissioned")),
         "the commissioning logged nothing"
     );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("DEBUG") && line.contains("AddNOC")),
+        "the command with the identity protection key is not in the log"
+    );
     for line in &lines {
         for code in &codes {
             assert!(
@@ -907,17 +910,11 @@ fn controller_logs_contain_no_secret() {
                 assert!(!line.contains(&rendering), "private key in log: {line}");
             }
         }
-        let message_dump = (line.starts_with("TRACE") || line.starts_with("DEBUG"))
-            && ["AddNOC", "Invoke request", "packet", "payload"]
-                .iter()
-                .any(|marker| line.contains(marker));
-        if !message_dump {
-            for rendering in renderings(&ipk) {
-                assert!(
-                    !line.contains(&rendering),
-                    "identity protection key in log: {line}"
-                );
-            }
+        for rendering in renderings(&ipk) {
+            assert!(
+                !line.contains(&rendering),
+                "identity protection key in log: {line}"
+            );
         }
     }
 }
