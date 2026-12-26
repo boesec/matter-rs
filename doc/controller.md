@@ -221,6 +221,20 @@ node has room for a quarter more endpoints than the configured devices need, at 
 part that finds no room is not bridged on, which the log says at `warn`; the others are not
 concerned.
 
+Whether a part that is switched on really is bridged on is said by `matter-rs nodes expose
+<node>` in the column `BRIDGED`, by the management API as the part's `outcome` and by the web UI:
+
+| `BRIDGED` | `outcome` | Meaning |
+|---|---|---|
+| `yes` | `bridged` | The part is a bridged device of the node |
+| `no room` | `no-room` | Not bridged on: the node has no endpoint left. Raise `node.max_endpoints` and restart the service |
+| `refused` | `refused` | Not bridged on for another reason, which the log names |
+| `not known yet` | `unknown` | The service does not know yet: the setting was changed a moment ago, or the device has not reported the values the kind needs |
+| `-` | `null` | The part is not switched on |
+
+`matter-rs nodes expose` with an option prints the state right after the change, when the outcome
+is often not known yet; without an option it prints the state as it is then.
+
 After a restart of the service the parts are there again before the node answers the
 ecosystems, with the values the service stored last and marked unreachable until their device
 answers: an ecosystem that is shown a node without some of its devices may take them for

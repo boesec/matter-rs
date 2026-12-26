@@ -182,9 +182,10 @@ configuration file that validates, saves and reloads through the API, and forms 
 devices and mappings that are generated from the configuration schema and change the same
 files. It is off by default, never required, and described in [`doc/ui.md`](doc/ui.md). Where
 the build has to be as small as possible (small boards, a small controller), leave it out: just
-do not give the feature. With the default features on x86_64 (`release-small`, stripped), `ui`
-takes the binary from 5,959,552 to 7,544,576 bytes; the embedded browser application itself is
-1,019,177 bytes.
+do not give the feature. Measured on 2026-12-26 on x86_64 with
+`cargo build --profile release-small -p matter-rs`, without and with `--features ui`: the
+stripped binary grows from 6,025,344 to 7,745,792 bytes. The embedded browser application itself
+(`cat crates/ui/assets/* | wc -c`) is 1,153,080 bytes.
 
 **Reload.** A running service reads its configuration file again with `systemctl reload matter-rs`
 (`SIGHUP`), or with `POST /api/v1/config/reload` of the management API; the reload rules are in

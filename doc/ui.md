@@ -49,18 +49,18 @@ cargo build --profile release-small -p matter-rs                             # n
 cargo build --profile release-small -p matter-rs --features role-controller  # controller, no web UI
 ```
 
-What it costs, measured on `x86_64-unknown-linux-gnu` with the default features and the Cargo
-profile `release-small` (stripped):
+What it costs, measured on 2026-12-26 on `x86_64-unknown-linux-gnu` with the first command above
+(the default features, stripped) and the features named here added with `--features`:
 
 | Build | Binary |
 |---|---|
-| without `ui` | 6,008,832 bytes |
-| with `mgmt-api`, without `ui` | 6,566,784 bytes |
-| with `ui` (implies `mgmt-api`) | 7,724,544 bytes |
+| without `ui` | 6,025,344 bytes |
+| with `mgmt-api`, without `ui` | 6,583,936 bytes |
+| with `ui` (implies `mgmt-api`) | 7,745,792 bytes |
 
-The feature adds 1,715,712 bytes (about 1.7 MB) to the binary, of which 1,157,760 bytes are the web
+The feature adds 1,720,448 bytes (about 1.7 MB) to the binary, of which 1,161,856 bytes are the web
 UI and the rest the management API it needs. Most of that UI share is the embedded
-[bundle](#the-bundle), 1,149,678 bytes of files (1,102,113 of them the WebAssembly module). If the
+[bundle](#the-bundle), 1,153,080 bytes of files (1,105,515 of them the WebAssembly module). If the
 management API is wanted without the pages, build with `--features mgmt-api`. The figures are
 those of one revision and change with the code.
 
@@ -195,19 +195,25 @@ entered and whenever a page is opened.
   meaning they have in [the controller guide](controller.md#showing-nodes-to-the-outside): its
   topic name, "Show on MQTT", "Allow commands over MQTT", and which parts are bridged on: none,
   all of them (also those the device gets later), or single ones. Every part is listed with its
-  endpoint, kind, label and whether it is bridged on now, and every endpoint that is no part
-  with the reason.
+  endpoint, kind, label and what became of it, and every endpoint that is no part with the
+  reason.
   - Nothing is sent before "Save". It reads the settings once more and sends only what was
     changed on the page, so a change made meanwhile on the command line or in another browser
-    stays; that holds for each part, too. Then the page shows what the service answered.
+    stays; that holds for each part, too. The change names the version of the settings it was
+    made for. If they are changed even between that reading and the change, the service refuses
+    it; the page says so, reads the settings again and keeps what was changed in the form, to be
+    looked at and saved again. Otherwise the page shows what the service answered.
   - A new topic name and switching bridging off for a part are asked about first, with the old
     and the new name and the parts that disappear from the ecosystems. If the settings change
     elsewhere before the answer, so that something else would happen, the page asks again.
   - What the service refuses is said, and the changes stay in the form: a topic name another
     node has, an endpoint that is no part any more.
-  - A part that is switched on and that the service says it does not bridge on is shown as that.
-    A part that found no room on the node is not reported by the API; the
-    [log](controller.md#showing-nodes-to-the-outside) of the service names it.
+  - A part that is switched on is called bridged on only when the service says that it is. One
+    that found no room on the node is shown as "not bridged on: no room", with what to do about
+    it above the parts; one the bridge refused for another reason as "not bridged on: refused",
+    which the [log](controller.md#showing-nodes-to-the-outside) of the service explains. "Not
+    known yet" is what the page says until the service knows, for example while the device has
+    not reported its values.
 - **Share with another ecosystem:** "Open a window" opens a commissioning window on the device
   for 15 minutes, or for 3 to 15 as chosen, and shows its code as digits and as a QR code with
   the time left. The code is made for this window and the service gives it out once, so the

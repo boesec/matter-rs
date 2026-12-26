@@ -691,13 +691,16 @@ paths:
       description: |
         The settings of the node (its name in MQTT topics, whether it is mirrored there and
         takes `set` messages, which of its parts are bridged on), its parts with their device
-        kinds, and the endpoints that are no part with their device types and the reason.
-        Always needs the token.
+        kinds and what became of each, and the endpoints that are no part with their device
+        types and the reason. Always needs the token.
       parameters:
         - $ref: "#/components/parameters/Node"
       responses:
         "200":
           description: The exposure of the node.
+          headers:
+            ETag:
+              $ref: "#/components/headers/ExposureETag"
           content:
             application/json:
               schema:
@@ -723,8 +726,20 @@ paths:
         apply at once: a new `topic` moves the node's retained MQTT topics, `mirrored: false`
         deletes them, a part that is no longer bridged on is forgotten by the bridge and its
         endpoint number is free again. Always needs the token.
+
+        With an `If-Match` header nothing is changed unless the settings still are the version
+        it names. The comparison and the change are one step, also for changes that are made on
+        the command line at the same time.
       parameters:
         - $ref: "#/components/parameters/Node"
+        - name: If-Match
+          in: header
+          required: false
+          description: |
+            The entity tag of the settings the change was made for. `*` is not accepted. Without
+            the header the change is made whatever the settings are.
+          schema:
+            type: string
       requestBody:
         required: true
         content:
@@ -734,6 +749,9 @@ paths:
       responses:
         "200":
           description: The exposure of the node after the change.
+          headers:
+            ETag:
+              $ref: "#/components/headers/ExposureETag"
           content:
             application/json:
               schema:
@@ -757,6 +775,18 @@ paths:
           description: |
             `not_controller_mode`, or `topic_taken` (with `node`, the node that has the name):
             every node has its own topic name.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "412":
+          description: |
+            The settings are not the version `If-Match` names (`exposure_changed`): they were
+            changed, or the service restarted since they were read. Nothing was changed. The
+            `ETag` header names the current version.
+          headers:
+            ETag:
+              $ref: "#/components/headers/ExposureETag"
           content:
             application/json:
               schema:
@@ -1238,6 +1268,14 @@ components:
       description: |
         The entity tag of the configuration file: an opaque, quoted value that changes whenever
         the file's content does. It is valid until the service restarts.
+      schema:
+        type: string
+        examples: ['"3f9a1c0b5d2e7a44"']
+    ExposureETag:
+      description: |
+        The entity tag of the settings of a node (`topic`, `mirrored`, `set` and `bridged`): an
+        opaque, quoted value that changes whenever one of them does, and with nothing else. It
+        is valid until the service restarts.
       schema:
         type: string
         examples: ['"3f9a1c0b5d2e7a44"']
@@ -1927,8 +1965,11 @@ components:
     ControllerNodeExposure:
       description: How a node is shown to the outside.
       type: object
-      required: [node, name, topic, mirrored, set, bridged, parts, not_exposed]
+      required: [node, name, topic, mirrored, set, bridged, parts, not_exposed, etag]
       properties:
+        etag:
+          type: string
+          description: The entity tag of the settings, as in the `ETag` header.
         node:
           type: integer
         name:
@@ -1960,7 +2001,7 @@ components:
           type: array
           items:
             type: object
-            required: [endpoint, kind, features, label, bridged]
+            required: [endpoint, kind, features, label, bridged, outcome]
             properties:
               endpoint:
                 type: integer
@@ -1976,8 +2017,18 @@ components:
                 description: The label the device gives the part, when it gives one.
                 type: [string, "null"]
               bridged:
-                description: Whether the part is bridged on.
+                description: |
+                  Whether the part is to be bridged on, as the settings say. `outcome` says
+                  whether it is.
                 type: boolean
+              outcome:
+                description: |
+                  What became of a part that is to be bridged on: `bridged`; `no-room` when the
+                  node has no endpoint left for it; `refused` when the bridge did not take it
+                  for another reason, which the log names; `unknown` while that is not known.
+                  Null for a part that is not to be bridged on. Later versions may add values.
+                type: [string, "null"]
+                enum: [bridged, no-room, refused, unknown, null]
         not_exposed:
           description: The endpoints that are no part.
           type: array

@@ -120,7 +120,7 @@ Every error has the same shape; `error` is a stable code, `message` is for peopl
 | `403` | `token_required`, `not_local`, `host_not_allowed` |
 | `404`, `405` | `not_found`, `no_devices_file` (the configuration names none), `method_not_allowed`, `unknown_node`, `unknown_commissioning`, `unknown_admin` |
 | `409` | `reload_refused` (the reloaded file needs more endpoints than the node runs with), `not_controller_mode`, `commissioning_in_progress`, `too_many_nodes`, `window_already_open`, `no_window_open`, `own_fabric`, `admin_changed`, `topic_taken` (another node has the topic name) |
-| `412` | `config_changed`, `devices_file_changed` (the answer carries the current `ETag`) |
+| `412` | `config_changed`, `devices_file_changed`, `exposure_changed` (the answer carries the current `ETag`) |
 | `413` | `body_too_large` |
 | `422` | `invalid_config`, `invalid_devices_file` (with `diagnostics`), `invalid_pairing_code` |
 | `428` | `if_match_required` |
@@ -346,8 +346,8 @@ build without the feature has no such routes (`404`).
 | `GET /controller/nodes` | The nodes: `node` (the id), `label`, `state`, `freshness` (`current` or `last-known`), and how many `endpoints` and `attributes` the controller knows. Nothing a device reported |
 | `GET /controller/nodes/{node}` | One node with its endpoints, device types, clusters and the last value of every attribute, and its `exposure` (as the route below answers it). Always needs the token |
 | `PUT /controller/nodes/{node}/label` | Body: `{"label": <text or null>}`. Sets or clears the controller's own name for the node. Always needs the token |
-| `GET /controller/nodes/{node}/exposure` | How the node is shown to the outside: `topic` (its name in MQTT topics), `mirrored`, `set`, `bridged` (`"all"`, `"none"` or endpoint numbers), its `parts` (`endpoint`, `kind`, `features`, `label`, `bridged`) and the endpoints that are `not_exposed` with their `device_types` and the `reason`. Always needs the token |
-| `PATCH /controller/nodes/{node}/exposure` | Body: any of `{"topic": <name>, "mirrored": <bool>, "set": <bool>, "bridged": "all" \| "none" \| [<endpoints>]}`; what is absent stays. Answers the exposure after the change. See [Controlled devices on MQTT and on the bridge](controller.md#showing-nodes-to-the-outside). Always needs the token |
+| `GET /controller/nodes/{node}/exposure` | How the node is shown to the outside: `topic` (its name in MQTT topics), `mirrored`, `set`, `bridged` (`"all"`, `"none"` or endpoint numbers), its `parts` (`endpoint`, `kind`, `features`, `label`, `bridged` as the setting says, and the `outcome`), the endpoints that are `not_exposed` with their `device_types` and the `reason`, and the entity tag of the settings (`etag`, also the `ETag` header). Always needs the token |
+| `PATCH /controller/nodes/{node}/exposure` | Body: any of `{"topic": <name>, "mirrored": <bool>, "set": <bool>, "bridged": "all" \| "none" \| [<endpoints>]}`; what is absent stays. Header `If-Match` (optional) with the entity tag of the settings the change is made for. Answers the exposure after the change. See [Controlled devices on MQTT and on the bridge](controller.md#showing-nodes-to-the-outside). Always needs the token |
 | `DELETE /controller/nodes/{node}` | Removes the node; the query `wait_s` (default 30, 0 to 300) says how many seconds the answer may wait; `0` only starts the removal. `200` when it is gone, `202` while the device is still being told. Always needs the token |
 | `POST /controller/nodes/{node}/window` | Body (optional): `{"minutes": 15}` (3 to 15). Opens a commissioning window on the device and answers its pairing codes, `manual_code` and `qr_text`, this once. Always needs the token |
 | `DELETE /controller/nodes/{node}/window` | Closes the window that is open on the device. Always needs the token |
@@ -362,6 +362,20 @@ build without the feature has no such routes (`404`).
   name nodes, states and counts. Everything a device reported (`GET /controller/nodes/{node}`)
   may be private and needs the token, as does everything that looks for devices or changes
   something.
+- **What became of a part.** `bridged` of a part is the setting. Its `outcome` says what came of
+  it: `bridged`; `no-room` when the node has no endpoint left for it
+  ([`node.max_endpoints`](config.md#node)); `refused` when the bridge did not take it for another
+  reason, which the log names; `unknown` while the service does not know, which includes the
+  moment after a change and a device that has not reported its values; `null` for a part that is
+  not switched on. Later versions may add values: do not take one you do not know for `bridged`.
+- **No lost changes of the exposure.** `PATCH .../exposure` replaces the list in `bridged` as a
+  whole, so a client that adds one part to a list it read may undo what somebody else did
+  meanwhile. Send the `etag` you read in `If-Match`: if a setting was changed since, by another
+  client or on the command line, the answer is `412 exposure_changed` with the current `ETag`,
+  and nothing is changed. The tag stands for `topic`, `mirrored`, `set` and `bridged` only, not
+  for what the device has or what became of its parts. It is opaque and valid until the service
+  restarts, and `If-Match: *` is not accepted. Without the header the change is made whatever
+  the settings are.
 - **Commissioning** takes time and is a resource of its own: the `POST` answers at once, and the
   commissioning goes on when the client goes away. Poll its address until `state` is no longer
   `running`. The service keeps the commissioning that runs and the last one that ended. There is
