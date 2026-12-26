@@ -54,13 +54,13 @@ profile `release-small` (stripped):
 
 | Build | Binary |
 |---|---|
-| without `ui` | 5,959,552 bytes |
-| with `mgmt-api`, without `ui` | 6,513,664 bytes |
-| with `ui` (implies `mgmt-api`) | 7,544,576 bytes |
+| without `ui` | 6,008,832 bytes |
+| with `mgmt-api`, without `ui` | 6,566,784 bytes |
+| with `ui` (implies `mgmt-api`) | 7,724,544 bytes |
 
-The feature adds 1,585,024 bytes (about 1.6 MB) to the binary, of which 1,030,912 bytes are the web
+The feature adds 1,715,712 bytes (about 1.7 MB) to the binary, of which 1,157,760 bytes are the web
 UI and the rest the management API it needs. Most of that UI share is the embedded
-[bundle](#the-bundle), 1,019,177 bytes of files (972,374 of them the WebAssembly module). If the
+[bundle](#the-bundle), 1,149,678 bytes of files (1,102,113 of them the WebAssembly module). If the
 management API is wanted without the pages, build with `--features mgmt-api`. The figures are
 those of one revision and change with the code.
 
@@ -74,7 +74,7 @@ The UI follows the rules of the management API (see
 | Where the service may listen | loopback addresses only | any address |
 | Loading the page | browsers on the same machine, addressed as `localhost` or by a loopback address | anyone who reaches the address; the page holds no secret |
 | Status, devices, pairing data, the state of the controller and the list of its nodes, reading and validating the configuration and the devices file, the forms | open in that browser | after entering the token |
-| Pairing QR code and manual code, saving the configuration or the devices file, reloading the service; on the controller page looking at a node, finding, commissioning, labelling, sharing and removing devices | closed (`403 token_required`); the UI says so | after entering the token |
+| Pairing QR code and manual code, saving the configuration or the devices file, reloading the service; on the controller page looking at a node, finding, commissioning, labelling, sharing and removing devices, and how they are shown to the outside | closed (`403 token_required`); the UI says so | after entering the token |
 
 - While the token is missing or wrong, every page says so where its content would be, and
   what to do about it; the page then stops asking until a token is entered.
@@ -191,6 +191,23 @@ entered and whenever a page is opened.
   dropped, or possibly still there because the device could not be told, in which case it has
   to be reset to factory settings. "Removed nodes" lists the removals since the start of the
   service.
+- **Shown to the outside:** the settings of the node for MQTT and for the ecosystems, with the
+  meaning they have in [the controller guide](controller.md#showing-nodes-to-the-outside): its
+  topic name, "Show on MQTT", "Allow commands over MQTT", and which parts are bridged on: none,
+  all of them (also those the device gets later), or single ones. Every part is listed with its
+  endpoint, kind, label and whether it is bridged on now, and every endpoint that is no part
+  with the reason.
+  - Nothing is sent before "Save". It reads the settings once more and sends only what was
+    changed on the page, so a change made meanwhile on the command line or in another browser
+    stays; that holds for each part, too. Then the page shows what the service answered.
+  - A new topic name and switching bridging off for a part are asked about first, with the old
+    and the new name and the parts that disappear from the ecosystems. If the settings change
+    elsewhere before the answer, so that something else would happen, the page asks again.
+  - What the service refuses is said, and the changes stay in the form: a topic name another
+    node has, an endpoint that is no part any more.
+  - A part that is switched on and that the service says it does not bridge on is shown as that.
+    A part that found no room on the node is not reported by the API; the
+    [log](controller.md#showing-nodes-to-the-outside) of the service names it.
 - **Share with another ecosystem:** "Open a window" opens a commissioning window on the device
   for 15 minutes, or for 3 to 15 as chosen, and shows its code as digits and as a QR code with
   the time left. The code is made for this window and the service gives it out once, so the
@@ -210,7 +227,9 @@ entered and whenever a page is opened.
   entry whose ids the device does not say. See
   [the controller guide](controller.md#sharing-a-device-with-another-ecosystem).
 - **Commission a device:** the pairing code goes into a masked field that is emptied when the
-  code is sent; the page keeps no copy. While the commissioning runs the page asks for its
+  code is sent; the page keeps no copy. Three boxes say how the device is shown to the outside,
+  with the defaults of the command line: "Bridge all parts on to the ecosystems" (off), "Show on
+  MQTT" and "Allow commands over MQTT" (both on). While the commissioning runs the page asks for its
   progress every second and shows the steps, what the attestation check found and, at the end,
   the new node or the reason why there is none. It can be cancelled. It goes on when the page is
   closed, and a page that is opened or loaded again finds it, also one that was started on the

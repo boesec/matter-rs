@@ -176,8 +176,10 @@ during a removal ends the removal first and keeps no entry of the node.
 A node of the controller is shown in two ways, and each node has its own settings for them.
 They are kept with the node in the state directory, not in the configuration file, and are
 changed with `matter-rs nodes expose`, with the
-[management API](mgmt-api.md#the-controller) and, at the commissioning, with the options of
-`matter-rs nodes commission`.
+[management API](mgmt-api.md#the-controller) and on the
+[controller page](ui.md#the-controller-page) of the web UI. At the commissioning they are given
+with the options of `matter-rs nodes commission` or in the form of that page, which offers all
+of them but the topic name.
 
 | Setting | Default | Command | What it does |
 |---|---|---|---|
