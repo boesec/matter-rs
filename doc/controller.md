@@ -247,8 +247,9 @@ and only commissioning it there again brings it back. So the removal is confirme
 - **The controller's own entry is never removed this way** (`own_fabric`): `matter-rs nodes
   remove` takes the controller off a device and forgets the node.
 
-Windows and administrators are operated on the command line and through the management API
-only; there is no MQTT topic for either.
+Windows and administrators are operated on the command line, through the management API and on
+the [controller page](ui.md#the-controller-page) of the web UI; there is no MQTT topic for
+either.
 
 ## Device attestation
 

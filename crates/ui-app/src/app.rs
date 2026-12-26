@@ -41,7 +41,7 @@ pub(crate) fn App() -> impl IntoView {
             presence.update(|presence| *presence = std::mem::take(presence).after(&answer));
         });
     });
-    let has_controller = Memo::new(move |_| presence.with(Presence::is_controller));
+    let offers_controller = Memo::new(move |_| presence.with(Presence::is_offered));
 
     view! {
         <header>
@@ -50,7 +50,7 @@ pub(crate) fn App() -> impl IntoView {
                 {Page::ALL
                     .map(|target| {
                         view! {
-                            <Show when=move || target.is_offered(has_controller.get())>
+                            <Show when=move || target.is_offered(offers_controller.get())>
                                 <a
                                     href=target.fragment()
                                     class:current=move || page.get() == target

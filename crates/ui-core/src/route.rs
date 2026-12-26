@@ -11,7 +11,7 @@ pub enum Page {
     Status,
     /// The bridged devices and whether they are reachable.
     Devices,
-    /// The controller and its nodes; only a service in controller mode has it.
+    /// The controller and its nodes; a service in bridge mode has none.
     Controller,
     /// The pairing data and, on request, the pairing codes.
     Pairing,
@@ -63,11 +63,14 @@ impl Page {
         }
     }
 
-    /// Whether the navigation offers the page: the controller's only while the service has a
-    /// controller. Its address stays what it is, and the page then says why it is empty.
+    /// Whether the navigation offers the page: the controller's only while
+    /// [`Presence::is_offered`] says so. Its address stays what it is, and the page then says
+    /// why it is empty.
+    ///
+    /// [`Presence::is_offered`]: crate::controller::Presence::is_offered
     #[must_use]
-    pub const fn is_offered(self, has_controller: bool) -> bool {
-        has_controller || !matches!(self, Self::Controller)
+    pub const fn is_offered(self, controller: bool) -> bool {
+        controller || !matches!(self, Self::Controller)
     }
 
     /// The page a fragment addresses; the status page for none or an unknown one.

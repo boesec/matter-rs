@@ -4,8 +4,7 @@
 use super::{Commissioning, Controller};
 use crate::api::{Failure, Status};
 
-/// Whether the service has a controller. The page and its entry in the navigation are there
-/// only when it says so.
+/// Whether the service has a controller, as far as it says.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Presence {
     /// The service was not asked yet.
@@ -37,10 +36,12 @@ impl Presence {
         }
     }
 
-    /// Whether the page is offered.
+    /// Whether the navigation offers the page: unless the service says that it is a bridge, or
+    /// was not asked yet. One that refuses to say, for want of the token, may well have a
+    /// controller, and the page then says what is missing.
     #[must_use]
-    pub fn is_controller(&self) -> bool {
-        *self == Self::Controller
+    pub fn is_offered(&self) -> bool {
+        matches!(self, Self::Controller | Self::Unknown(_))
     }
 }
 
@@ -175,29 +176,46 @@ mod tests {
     #[test]
     fn the_page_is_there_in_controller_mode_only() {
         let asking = Presence::default();
-        assert!(!asking.is_controller());
+        assert!(!asking.is_offered());
         let controller = asking
             .clone()
             .after(&status(&json!({"mode": "controller"})));
-        assert!(controller.is_controller());
+        assert!(controller.is_offered());
         // A bridge, a service that says no mode, and a mode this version does not know.
         for body in [
             json!({"mode": "bridge", "controller": null}),
             json!({"version": "0.1.0"}),
             json!({"mode": "relay"}),
         ] {
-            assert_eq!(controller.clone().after(&status(&body)), Presence::Bridge);
+            let bridge = controller.clone().after(&status(&body));
+            assert_eq!(bridge, Presence::Bridge);
+            assert!(!bridge.is_offered());
         }
         // A service that does not answer for a moment is what it was; one that refuses is not
         // known.
         let down = Err(Failure::unreachable("down"));
-        assert!(controller.clone().after(&down).is_controller());
+        assert!(controller.clone().after(&down).is_offered());
         assert!(matches!(asking.after(&down), Presence::Unknown(_)));
         let unauthorized = refused(401, "unauthorized");
         assert_eq!(
             controller.after(&Err(unauthorized.clone())),
             Presence::Unknown(unauthorized)
         );
+    }
+
+    #[test]
+    fn a_service_that_wants_a_token_is_offered_the_page_before_it_has_answered() {
+        let unauthorized = Err(refused(401, "unauthorized"));
+        let locked = Presence::default().after(&unauthorized);
+        assert!(
+            locked.is_offered(),
+            "the page says that the token is missing"
+        );
+        // The token shows what the service is.
+        for (mode, offered) in [("controller", true), ("bridge", false)] {
+            let known = locked.clone().after(&status(&json!({"mode": mode})));
+            assert_eq!(known.is_offered(), offered, "{mode}");
+        }
     }
 
     #[test]

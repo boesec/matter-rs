@@ -396,6 +396,16 @@ form.actions {
   align-items: center;
 }
 
+/* Controls of a form that are shown and hidden together. */
+form.actions .actions {
+  align-items: center;
+  margin: 0;
+}
+
+form.actions .actions[hidden] {
+  display: none;
+}
+
 ol.steps {
   margin: 0.5rem 0;
   padding-left: 1.6rem;

@@ -5,14 +5,16 @@ mod controller;
 mod devices;
 mod forms;
 mod pairing;
+mod sharing;
 mod status;
 
 use std::time::Duration;
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use matter_rs_ui_core::api::{Diagnostic, Failure, Request};
+use matter_rs_ui_core::api::{Diagnostic, Failure, PairingCode, Request};
 use matter_rs_ui_core::editor::{Editor, Level};
+use matter_rs_ui_core::qr::Modules;
 use matter_rs_ui_core::text::Tone;
 use serde::de::DeserializeOwned;
 
@@ -240,5 +242,41 @@ fn EditorBar(
                 None => view! { <Diagnostics diagnostics shown /> }.into_any(),
             }
         }}
+    }
+}
+
+/// A pairing code: its QR code, drawn here from the payload, and its digits.
+fn code_view(code: &PairingCode) -> impl IntoView + use<> {
+    let picture = match Modules::encode(&code.qr_payload) {
+        Some(modules) => {
+            let side = modules.view_size();
+            view! {
+                <svg
+                    class="qr"
+                    role="img"
+                    aria-label="Pairing QR code"
+                    viewBox=format!("0 0 {side} {side}")
+                >
+                    <rect class="qr-light" width=side height=side />
+                    <path class="qr-dark" d=modules.svg_path() />
+                </svg>
+            }
+            .into_any()
+        }
+        None => view! {
+            <p class="notice bad">"The QR payload does not fit a QR code."</p>
+        }
+        .into_any(),
+    };
+    view! {
+        <div class="pairing-code">
+            {picture}
+            <dl>
+                <dt>"Manual pairing code"</dt>
+                <dd class="code">{code.manual_code.clone()}</dd>
+                <dt>"QR payload"</dt>
+                <dd class="code">{code.qr_payload.clone()}</dd>
+            </dl>
+        </div>
     }
 }

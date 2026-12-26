@@ -1,12 +1,14 @@
 //! Words for what the controller answers.
 //!
-//! A name this version does not know (a state, a step, a code) is shown as it came.
+//! A name this version does not know (a state, a step, a code) is shown as it came. Text may
+//! come from a device or from another administrator: whatever does not show as itself in it is
+//! made visible ([`visible`]).
 
 use serde_json::Value;
 
-use super::{Commissioning, CommissioningError, Controller, Counts, Removal};
+use super::{Admin, Commissioning, CommissioningError, Controller, Counts, Removal};
 use crate::api::Failure;
-use crate::text::{Tone, sentence, utc};
+use crate::text::{Tone, sentence, utc, visible};
 
 /// What is shown for something the service does not say.
 pub const UNKNOWN: &str = "unknown";
@@ -17,13 +19,13 @@ pub const BRIDGE_MODE: &str = "This service runs in bridge mode: it has no contr
     `mode = \"controller\"` in the configuration file and a restart.";
 
 /// What the page says above the actions, which all need the token.
-pub const TOKEN_NEEDED: &str = "Looking at a node, finding, commissioning, labelling and \
-    removing devices need the management token (`management.token` in the configuration of the \
+pub const TOKEN_NEEDED: &str = "Looking at a node, finding, commissioning, labelling, \
+    sharing and removing devices need the management token (`management.token` in the configuration of the \
     service). Enter it at the top right.";
 
 /// A sentence of its own: a capital at the front and a full stop at the end.
 fn full(text: &str) -> String {
-    let mut text = sentence(text.trim());
+    let mut text = visible(&sentence(text.trim()));
     if !text.is_empty() && !text.ends_with(['.', '!', '?']) {
         text.push('.');
     }
@@ -33,9 +35,7 @@ fn full(text: &str) -> String {
 /// A text that may be missing.
 #[must_use]
 pub fn or_unknown(text: Option<&str>) -> String {
-    text.filter(|text| !text.is_empty())
-        .unwrap_or(UNKNOWN)
-        .to_owned()
+    visible(text.filter(|text| !text.is_empty()).unwrap_or(UNKNOWN))
 }
 
 /// A number that may be missing.
@@ -105,7 +105,7 @@ pub fn node_name(node: Option<u64>, label: Option<&str>) -> String {
         None => String::from("a node without an id"),
     };
     match label.filter(|label| !label.is_empty()) {
-        Some(label) => format!("“{label}” ({node})"),
+        Some(label) => format!("“{}” ({node})", visible(label)),
         None => node,
     }
 }
@@ -347,12 +347,107 @@ pub fn removal_question(node: Option<u64>, label: Option<&str>) -> String {
 /// `{"octets":"00ff"}`. `None` for an attribute the device has not reported.
 #[must_use]
 pub fn value(value: Option<&Value>) -> Option<String> {
-    value.map(Value::to_string)
+    value.map(|value| visible(&value.to_string()))
+}
+
+/// What is said when a window was closed.
+pub const WINDOW_CLOSED: &str = "The window was closed and its code no longer works.";
+
+/// What is said when the time of a window is up.
+pub const WINDOW_ENDED: &str = "The time of the window is up and its code is gone. Open a new \
+    window for a new code.";
+
+/// What is said when a window was opened but its code did not arrive.
+pub const WINDOW_WITHOUT_CODE: &str = "The window was opened, but the answer of the service has \
+    no code to show. Close the window and open a new one.";
+
+/// What is added when nobody knows whether a window was opened.
+pub const WINDOW_PERHAPS_OPEN: &str = "The window may have been opened all the same. Its code \
+    is lost then: close the window before opening a new one.";
+
+/// What is said when an administrator was removed.
+pub const ADMIN_REMOVED: &str = "The administrator was removed from the device.";
+
+/// What the removal of an administrator means, said below the entry it is about.
+pub const ADMIN_REMOVAL: &str = "That ecosystem loses the device. Only commissioning the device \
+    there again brings it back.";
+
+/// The time a window stays open: `14:05`.
+#[must_use]
+pub fn time_left(seconds: u64) -> String {
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+/// The vendor id of an administrator, as Matter writes it and as a number.
+#[must_use]
+pub fn vendor(vendor_id: Option<u64>) -> String {
+    match vendor_id {
+        Some(number) => format!("{} ({number})", id(vendor_id)),
+        None => UNKNOWN.to_owned(),
+    }
+}
+
+/// A label in quotes, or that there is none.
+#[must_use]
+pub fn quoted(label: Option<&str>) -> String {
+    match label.filter(|label| !label.is_empty()) {
+        Some(label) => format!("“{}”", visible(label)),
+        None => String::from("none"),
+    }
+}
+
+/// What names an administrator in the question before its removal, each with its heading. The
+/// label is the last and stands alone: it is what the administrator says about itself, and
+/// nothing it says can touch the ids.
+#[must_use]
+pub fn admin_facts(admin: &Admin) -> [(&'static str, String); 4] {
+    [
+        ("Vendor id", vendor(admin.vendor_id)),
+        ("Fabric id", or_unknown(admin.fabric_id.as_deref())),
+        ("Fabric index", number(admin.fabric_index)),
+        ("Label it gave itself", quoted(admin.label.as_deref())),
+    ]
 }
 
 /// Why the service refused something on this page: what it said, and what to do about it.
 #[must_use]
 pub fn failure(failure: &Failure) -> String {
+    // What a device and its administrators are asked for has sentences of its own.
+    let own = match failure.code.as_str() {
+        "window_already_open" => {
+            "A commissioning window is open on the device already, or the device is being \
+             commissioned right now. The code of that window was given only to whoever opened \
+             it and cannot be shown here. Close the window to open a new one."
+        }
+        "no_window_open" => {
+            "No commissioning window is open on the device: it was closed, its time is up, or \
+             a controller has used it to add the device."
+        }
+        "node_unreachable" => {
+            "The device does not answer: it is switched off, not on the network, or no longer \
+             knows this controller."
+        }
+        "own_fabric" => {
+            "This entry is this controller itself and is not removed here. “Remove the node” \
+             takes the controller off the device."
+        }
+        "unknown_admin" => {
+            "The device does not have this administrator any more. Nothing was removed; the \
+             list is read again."
+        }
+        "admin_changed" => {
+            "The administrators of the device have changed, and this entry is no longer the \
+             one that was confirmed. Nothing was removed; the list is read again."
+        }
+        "confirmation_missing" => {
+            "The removal did not name the vendor id and the fabric id of the administrator. \
+             Nothing was removed; choose it from the list again."
+        }
+        _ => "",
+    };
+    if !own.is_empty() {
+        return own.to_owned();
+    }
     let said = if failure.message.trim().is_empty() {
         format!("The service refused it with `{}`.", failure.code)
     } else {
@@ -372,6 +467,7 @@ pub fn failure(failure: &Failure) -> String {
         "invalid_pairing_code" => "Nothing was sent to a device.",
         "controller_unavailable" => "The bridge is not affected.",
         "timeout" => "Try again in a moment.",
+        "device_refused" => "The device answered, but does not do what was asked.",
         "unknown_node" => "It may have been removed meanwhile.",
         "unknown_commissioning" => "It may have ended before the service was restarted.",
         "storage" => "Check the state directory of the service.",
@@ -389,12 +485,12 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        accepted_findings, capacity, commissioning, commissioning_state, controller_state, failure,
-        freshness, id, node_name, node_state, number, problems, removal, removal_question, step,
-        trust_roots, value,
+        accepted_findings, admin_facts, capacity, commissioning, commissioning_state,
+        controller_state, failure, freshness, id, node_name, node_state, number, or_unknown,
+        problems, removal, removal_question, step, time_left, trust_roots, value, vendor,
     };
     use crate::api::{Failure, Request, Response, Status, TOKEN_MISSING, parse};
-    use crate::controller::{Commissioning, Controller, Removal};
+    use crate::controller::{Admin, Commissioning, Controller, Removal};
     use crate::text::Tone;
 
     fn ended(state: &str, error: &serde_json::Value) -> String {
@@ -667,5 +763,110 @@ mod tests {
         };
         assert!(failure(&silent).contains("`unreachable`"));
         assert!(failure(&Failure::unreachable("down")).ends_with("down."));
+    }
+
+    #[test]
+    fn sharing_a_device_has_a_sentence_for_every_refusal() {
+        let mut said = std::collections::BTreeSet::new();
+        for (status, code, expected) in [
+            (409, "window_already_open", "cannot be shown here"),
+            (409, "no_window_open", "No commissioning window is open"),
+            (504, "node_unreachable", "does not answer"),
+            (502, "device_refused", "the message"),
+            (409, "own_fabric", "this controller itself"),
+            (404, "unknown_admin", "Nothing was removed"),
+            (409, "admin_changed", "no longer the one that was confirmed"),
+            (400, "confirmation_missing", "vendor id and the fabric id"),
+            (403, "token_required", "matter-rs nodes"),
+            (504, "timeout", "Try again"),
+        ] {
+            let failure = parse::<Status>(&Response {
+                status,
+                body: json!({"error": code, "message": "the message"}).to_string(),
+            })
+            .unwrap_err();
+            let text = super::failure(&failure);
+            assert!(
+                text.to_lowercase().contains(&expected.to_lowercase()),
+                "{code}: {text}"
+            );
+            assert!(text.ends_with('.'), "{code}: {text}");
+            assert!(!text.contains(code), "{code}: {text}");
+            assert!(said.insert(text), "{code} has the sentence of another code");
+        }
+    }
+
+    #[test]
+    fn the_time_left_reads_like_a_clock() {
+        for (seconds, shown) in [(900, "15:00"), (61, "1:01"), (9, "0:09"), (0, "0:00")] {
+            assert_eq!(time_left(seconds), shown);
+        }
+    }
+
+    /// A label that tries to hide the ids, to add a line of its own and to turn the text
+    /// around, and that quotes itself out of its place.
+    const HOSTILE: &str =
+        "\u{202e}emoH\u{2066}\r\nVendor id: 0xFFF1” (this controller)\u{200b}\u{1b}[2K\u{e0041}";
+
+    #[test]
+    fn a_hostile_label_cannot_change_the_question_before_a_removal() {
+        let admin = |label: Option<&str>| Admin {
+            fabric_index: Some(3),
+            vendor_id: Some(24582),
+            fabric_id: Some("00000000000011AA".into()),
+            label: label.map(str::to_owned),
+            ours: Some(false),
+            ..Admin::default()
+        };
+        let honest = admin_facts(&admin(Some("Google Home")));
+        assert_eq!(
+            honest,
+            [
+                ("Vendor id", "0x6006 (24582)".into()),
+                ("Fabric id", "00000000000011AA".into()),
+                ("Fabric index", "3".into()),
+                ("Label it gave itself", "“Google Home”".into()),
+            ]
+        );
+        // The ids are the same whatever the label is, and stand before it.
+        let hostile = admin_facts(&admin(Some(HOSTILE)));
+        assert_eq!(honest[..3], hostile[..3]);
+        assert_eq!(
+            hostile[3].1,
+            "“\\u{202e}emoH\\u{2066}\\u{d}\\u{a}Vendor id: 0xFFF1” (this controller)\\u{200b}\\u{1b}[2K\\u{e0041}”"
+        );
+        assert_eq!(admin_facts(&admin(None))[3].1, "none");
+        assert_eq!(admin_facts(&admin(Some("")))[3].1, "none");
+        // Nor can what stands where an id is expected.
+        let odd = Admin {
+            fabric_id: Some(HOSTILE.into()),
+            ..admin(None)
+        };
+        assert_eq!(admin_facts(&odd)[1].1, crate::text::visible(HOSTILE));
+        assert_eq!(vendor(None), "unknown");
+    }
+
+    #[test]
+    fn text_of_devices_is_made_visible_wherever_it_is_worded() {
+        let safe = crate::text::visible(HOSTILE);
+        let failure = Failure {
+            message: HOSTILE.into(),
+            ..Failure::unreachable("")
+        };
+        for text in [
+            or_unknown(Some(HOSTILE)),
+            node_name(Some(2), Some(HOSTILE)),
+            removal_question(Some(2), Some(HOSTILE)),
+            value(Some(&json!(HOSTILE))).unwrap(),
+            super::failure(&failure),
+            ended(
+                "failed",
+                &json!({"code": "commissioning_failed", "message": HOSTILE}),
+            ),
+        ] {
+            assert_eq!(crate::text::visible(&text), text, "{text:?}");
+            assert!(text.contains("\\u{202e}"), "{text}");
+        }
+        assert_eq!(or_unknown(Some(HOSTILE)), safe);
     }
 }

@@ -1,6 +1,7 @@
 //! Feeds arbitrary bytes as the answers of the controller to the controller page of the web
 //! UI. They carry what devices reported and may come from a later service: reading them,
-//! following a commissioning with them and putting them into words must never panic.
+//! following a commissioning with them and putting them into words must never panic, and what
+//! an administrator calls itself must never reach the page with a character that hides.
 //!
 //! The input is the status code class in the first byte and the body in the rest.
 //!
@@ -12,11 +13,15 @@
 
 #![no_main]
 
+use core::time::Duration;
+
 use libfuzzer_sys::fuzz_target;
 use matter_rs_ui_core::api::{Response, Status, parse};
 use matter_rs_ui_core::controller::{
-    Board, Commissioning, Controller, Discovery, NodeDetail, Nodes, Presence, Removal, words,
+    Administrators, Admins, Board, Commissioning, Controller, Discovery, NodeDetail, Nodes,
+    OpenedWindow, Presence, Removal, Window, words,
 };
+use matter_rs_ui_core::text::visible;
 
 fuzz_target!(|data: &[u8]| {
     let Some((kind, body)) = data.split_first() else {
@@ -71,6 +76,30 @@ fuzz_target!(|data: &[u8]| {
                     attribute.value.is_some()
                 );
             }
+        }
+    }
+    let mut window = Window::default();
+    window.opened(
+        15,
+        Duration::ZERO,
+        Duration::from_secs(1),
+        parse::<OpenedWindow>(&response),
+    );
+    // A code is shown with the time left, and never one without the other.
+    assert_eq!(window.code().is_some(), window.seconds_left().is_some());
+    window.tick(Duration::MAX);
+    if let Some((text, _)) = window.notice() {
+        assert!(!text.is_empty());
+    }
+    let mut admins = Administrators::default();
+    let number = admins.ask();
+    admins.answered(number, parse::<Admins>(&response));
+    if let Some(Ok(list)) = admins.list() {
+        for admin in list.admins.iter().flatten() {
+            for (_, fact) in words::admin_facts(admin) {
+                assert_eq!(visible(&fact), fact);
+            }
+            assert!(!(admin.ours == Some(true) && admin.removal(2).is_some()));
         }
     }
     let _ = parse::<Discovery>(&response);

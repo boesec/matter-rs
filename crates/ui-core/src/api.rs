@@ -263,6 +263,45 @@ impl Request {
         Self::new(Method::Delete, &format!("/controller/nodes/{node}"))
     }
 
+    /// `POST /controller/nodes/{node}/window`: opens a commissioning window on the device for
+    /// `minutes`. The answer carries its code, this once.
+    #[must_use]
+    pub fn open_window(node: u64, minutes: u64) -> Self {
+        Self::new(Method::Post, &format!("/controller/nodes/{node}/window"))
+            .with_json(&json!({ "minutes": minutes }))
+    }
+
+    /// `DELETE /controller/nodes/{node}/window`: closes the window that is open on the device.
+    #[must_use]
+    pub fn close_window(node: u64) -> Self {
+        Self::new(Method::Delete, &format!("/controller/nodes/{node}/window"))
+    }
+
+    /// `GET /controller/nodes/{node}/admins`: the administrators the device has now.
+    #[must_use]
+    pub fn admins(node: u64) -> Self {
+        Self::new(Method::Get, &format!("/controller/nodes/{node}/admins"))
+    }
+
+    /// `DELETE /controller/nodes/{node}/admins/{fabric_index}`: takes an administrator off the
+    /// device. `fabric_id` are hexadecimal digits; [`Admin::removal`] sees to that.
+    ///
+    /// [`Admin::removal`]: crate::controller::Admin::removal
+    pub(crate) fn remove_admin(
+        node: u64,
+        fabric_index: u64,
+        vendor_id: u64,
+        fabric_id: &str,
+    ) -> Self {
+        Self::new(
+            Method::Delete,
+            &format!(
+                "/controller/nodes/{node}/admins/{fabric_index}?vendor_id={vendor_id}\
+                 &fabric_id={fabric_id}"
+            ),
+        )
+    }
+
     /// `POST /controller/discover`: what announces itself within `seconds`.
     #[must_use]
     pub fn discover(seconds: u32) -> Self {
@@ -341,13 +380,23 @@ impl File {
     }
 }
 
-/// An answer of the management API, as the browser hands it over.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// An answer of the management API, as the browser hands it over. Its `Debug` output does not
+/// show the body, which may hold a pairing code.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Response {
     /// The status code.
     pub status: u16,
     /// The body as text.
     pub body: String,
+}
+
+impl fmt::Debug for Response {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Response")
+            .field("status", &self.status)
+            .field("body", &self.body.len())
+            .finish()
+    }
 }
 
 /// Why a request did not give what was asked for.
@@ -912,6 +961,22 @@ mod tests {
         assert_eq!(
             shown(Request::discover(15)),
             with("POST /api/v1/controller/discover", r#"{"window_s":15}"#)
+        );
+
+        assert_eq!(
+            shown(Request::open_window(7, 15)),
+            with(
+                "POST /api/v1/controller/nodes/7/window",
+                r#"{"minutes":15}"#
+            )
+        );
+        assert_eq!(
+            shown(Request::close_window(7)),
+            plain("DELETE /api/v1/controller/nodes/7/window")
+        );
+        assert_eq!(
+            shown(Request::admins(7)),
+            plain("GET /api/v1/controller/nodes/7/admins")
         );
 
         // The code goes into the body and nowhere else; without one there is no request.

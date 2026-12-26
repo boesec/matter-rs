@@ -3,10 +3,9 @@
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use matter_rs_ui_core::api::{Failure, Pairing, PairingCode, Request};
-use matter_rs_ui_core::qr::Modules;
 use matter_rs_ui_core::text::yes_no;
 
-use super::{FailureNote, Loaded, keep_current};
+use super::{FailureNote, Loaded, code_view, keep_current};
 use crate::session::Session;
 
 /// The pairing page.
@@ -95,40 +94,5 @@ fn code_failure(failure: Failure) -> impl IntoView {
     view! {
         <FailureNote failure />
         {hint}
-    }
-}
-
-fn code_view(code: &PairingCode) -> impl IntoView {
-    let picture = match Modules::encode(&code.qr_payload) {
-        Some(modules) => {
-            let side = modules.view_size();
-            view! {
-                <svg
-                    class="qr"
-                    role="img"
-                    aria-label="Pairing QR code"
-                    viewBox=format!("0 0 {side} {side}")
-                >
-                    <rect class="qr-light" width=side height=side />
-                    <path class="qr-dark" d=modules.svg_path() />
-                </svg>
-            }
-            .into_any()
-        }
-        None => view! {
-            <p class="notice bad">"The QR payload does not fit a QR code."</p>
-        }
-        .into_any(),
-    };
-    view! {
-        <div class="pairing-code">
-            {picture}
-            <dl>
-                <dt>"Manual pairing code"</dt>
-                <dd class="code">{code.manual_code.clone()}</dd>
-                <dt>"QR payload"</dt>
-                <dd class="code">{code.qr_payload.clone()}</dd>
-            </dl>
-        </div>
     }
 }

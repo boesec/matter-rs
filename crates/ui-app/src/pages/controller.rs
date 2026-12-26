@@ -1,5 +1,5 @@
 //! The controller page: the state of the controller, its nodes, and what can be done with
-//! them: finding, commissioning, labelling and removing devices.
+//! them: finding, commissioning, labelling, sharing and removing devices.
 //!
 //! What is shown and in which words is decided in `matter-rs-ui-core`; so is how a
 //! commissioning is followed ([`Board`]). The pairing code of a device is read from its field
@@ -17,8 +17,9 @@ use matter_rs_ui_core::controller::{
     Attribute, Board, Commissioning, Controller, Discovery, Endpoint, NodeDetail, NodeSummary,
     Nodes, Presence, Removal, words,
 };
-use matter_rs_ui_core::text::{Tone, utc};
+use matter_rs_ui_core::text::{Tone, utc, visible};
 
+use super::sharing::{AdminsView, WindowView};
 use super::{Badge, Loaded, REFRESH, keep_current};
 use crate::session::Session;
 
@@ -48,11 +49,11 @@ pub(crate) fn ControllerPage() -> impl IntoView {
 }
 
 /// Why the service refused something, with what to do about it.
-fn refusal(failure: &Failure) -> (String, Tone) {
+pub(super) fn refusal(failure: &Failure) -> (String, Tone) {
     (words::failure(failure), Tone::Bad)
 }
 
-fn note((text, tone): (String, Tone)) -> impl IntoView {
+pub(super) fn note((text, tone): (String, Tone)) -> impl IntoView {
     view! { <p class=format!("notice {}", tone.class())>{text}</p> }
 }
 
@@ -168,7 +169,7 @@ fn state_view(controller: &Controller) -> impl IntoView + use<> {
     let reason = controller.reason.clone().map(|reason| {
         view! {
             <dt>"Reason"</dt>
-            <dd>{reason}</dd>
+            <dd>{visible(&reason)}</dd>
         }
     });
     let bridge = (controller.state.as_deref() == Some("failed"))
@@ -301,7 +302,7 @@ fn node_row(
 
 fn label_view(label: Option<String>) -> AnyView {
     match label {
-        Some(label) => label.into_any(),
+        Some(label) => visible(&label).into_any(),
         None => view! { <span class="muted">"none"</span> }.into_any(),
     }
 }
@@ -335,6 +336,8 @@ fn NodeView(
     let busy = RwSignal::new(false);
     let asking = RwSignal::new(false);
     let outcome: Outcome = RwSignal::new(None);
+    // Counts what may have changed the administrators of the device.
+    let shared = RwSignal::new(0_u32);
     let idle = move || !busy.get() && has_token.get();
     let set_label = move |text: String| {
         busy.set(true);
@@ -445,6 +448,9 @@ fn NodeView(
                     </div>
                 </div>
             </Show>
+            <WindowView node has_token changed=shared />
+            <AdminsView node has_token changed=shared />
+            <h4>"What the device reported"</h4>
             {move || match shown.get() {
                 None => view! { <p class="muted">"Asking the service…"</p> }.into_any(),
                 // While the node is being removed the service may not know it any more.
@@ -602,6 +608,26 @@ fn cluster_view(
     }
 }
 
+/// Takes the answer to starting or cancelling a commissioning. It may come after the page was
+/// left: the signals are gone then, which setting them does not mind, and so is the callback,
+/// which `run` would panic about.
+fn commissioning_answered(
+    answer: Result<Commissioning, Failure>,
+    board: RwSignal<Board>,
+    outcome: Outcome,
+    on_change: Callback<()>,
+    busy: RwSignal<bool>,
+) {
+    match answer {
+        Ok(commissioning) => {
+            board.update(|board| board.commissioning_answered(commissioning));
+        }
+        Err(failure) => outcome.set(Some(refusal(&failure))),
+    }
+    let _ = on_change.try_run(());
+    busy.set(false);
+}
+
 /// Commissioning a device: the form, and the commissioning that runs or ended last.
 #[component]
 fn CommissionView(
@@ -618,16 +644,7 @@ fn CommissionView(
     let lost = Memo::new(move |_| board.with(Board::is_lost));
     let commissioning = Memo::new(move |_| board.with(|board| board.commissioning().cloned()));
 
-    let started = move |answer: Result<Commissioning, Failure>| {
-        match answer {
-            Ok(commissioning) => {
-                board.update(|board| board.commissioning_answered(commissioning));
-            }
-            Err(failure) => outcome.set(Some(refusal(&failure))),
-        }
-        on_change.run(());
-        busy.set(false);
-    };
+    let started = move |answer| commissioning_answered(answer, board, outcome, on_change, busy);
     let submit = move |event: ev::SubmitEvent| {
         event.prevent_default();
         let (Some(code), Some(label)) = (code.get_untracked(), label.get_untracked()) else {
@@ -717,7 +734,7 @@ fn progress_view(commissioning: &Commissioning) -> impl IntoView + use<> {
         .iter()
         .enumerate()
         .map(|(index, step)| {
-            view! { <li class:current=running && index == last>{words::step(step).to_owned()}</li> }
+            view! { <li class:current=running && index == last>{visible(words::step(step))}</li> }
         })
         .collect_view();
     let findings = (!commissioning.findings.is_empty()).then(|| {
@@ -832,7 +849,7 @@ fn discovery_view(found: Discovery) -> AnyView {
             let addresses = if device.addresses.is_empty() {
                 String::from(words::UNKNOWN)
             } else {
-                device.addresses.join(", ")
+                visible(&device.addresses.join(", "))
             };
             view! {
                 <tr>
@@ -884,5 +901,45 @@ fn removals_view(removals: Vec<Removal>) -> impl IntoView {
             <h3>"Removed nodes"</h3>
             <ul class="diagnostics">{rows}</ul>
         </section>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use leptos::prelude::*;
+    use matter_rs_ui_core::api::Failure;
+    use matter_rs_ui_core::controller::{Board, Commissioning};
+
+    use super::commissioning_answered;
+
+    #[test]
+    fn an_answer_that_comes_after_the_page_was_left_does_no_harm() {
+        let asked = Arc::new(AtomicU32::new(0));
+        let count = Arc::clone(&asked);
+        let owner = Owner::new();
+        let (board, outcome, on_change, busy) = owner.with(|| {
+            (
+                RwSignal::new(Board::default()),
+                RwSignal::new(None),
+                Callback::new(move |()| {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }),
+                RwSignal::new(true),
+            )
+        });
+        let answer = |answer| commissioning_answered(answer, board, outcome, on_change, busy);
+        // While the page is there, the state is asked for again and the form is free.
+        answer(Ok(Commissioning::default()));
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+        assert!(!busy.get_untracked());
+
+        owner.cleanup();
+        assert!(busy.is_disposed(), "the page was not left");
+        answer(Ok(Commissioning::default()));
+        answer(Err(Failure::unreachable("down")));
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
     }
 }

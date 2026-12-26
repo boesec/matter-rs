@@ -3328,8 +3328,9 @@ mod controller {
 
         use matter_rs_ui_core::api::{DeviceCode, Request, Response, Status, Token, parse};
         use matter_rs_ui_core::controller::{
-            Board, Commissioning, Controller, Discovery, NodeDetail, NodeSummary, Nodes, Presence,
-            Removal, words,
+            Administrators, Admins, Board, Commissioning, Controller, DEFAULT_WINDOW_MINUTES,
+            Discovery, NodeDetail, NodeSummary, Nodes, OpenedWindow, Presence, Removal,
+            WINDOW_MINUTES, Window, words,
         };
         use matter_rs_ui_core::route::Page;
 
@@ -3409,11 +3410,13 @@ mod controller {
             let token = Token::new(TOKEN);
             let call = |request: Request| send(address, &request.with_token(token.as_ref()));
 
-            // Without the token the page is not known to exist; with it, it is offered.
+            // Without the token the service does not say what it is: the page is offered and
+            // asks for the token. With it, the service says so.
             let presence = Presence::default().after(&parse(&send(address, &Request::status())));
             assert!(matches!(&presence, Presence::Unknown(why) if why.is_unauthorized()));
+            assert!(Page::Controller.is_offered(presence.is_offered()));
             let presence = presence.after(&parse(&call(Request::status())));
-            assert!(Page::Controller.is_offered(presence.is_controller()));
+            assert_eq!(presence, Presence::Controller);
 
             // The state and the empty list.
             let mut board = Board::default();
@@ -3442,6 +3445,37 @@ mod controller {
                 assert_eq!(failure.code, "unknown_node", "{failure:?}");
                 assert!(words::failure(&failure).contains("node 7"), "{failure:?}");
             }
+
+            // Nor can such a node be shared: the page says so and has no code. The minutes it
+            // offers are those the service takes.
+            for minutes in WINDOW_MINUTES {
+                let asked = call(Request::open_window(7, minutes));
+                let refused = parse::<OpenedWindow>(&asked).unwrap_err();
+                assert_eq!(refused.code, "unknown_node", "{minutes}: {refused:?}");
+                let mut window = Window::default();
+                window.opened(minutes, Duration::ZERO, Duration::ZERO, Err(refused));
+                assert!(window.code().is_none() && window.notice().is_some());
+            }
+            assert_eq!(DEFAULT_WINDOW_MINUTES, *WINDOW_MINUTES.end());
+            for minutes in [WINDOW_MINUTES.start() - 1, WINDOW_MINUTES.end() + 1] {
+                let refused = parse::<OpenedWindow>(&call(Request::open_window(7, minutes)));
+                assert_eq!(refused.unwrap_err().code, "invalid_request", "{minutes}");
+            }
+            let refused = parse::<serde_json::Value>(&call(Request::close_window(7)));
+            assert_eq!(refused.unwrap_err().code, "unknown_node");
+            let mut admins = Administrators::default();
+            let number = admins.ask();
+            admins.answered(number, parse::<Admins>(&call(Request::admins(7))));
+            let refused = admins.list().and_then(|list| list.as_ref().err());
+            assert_eq!(refused.expect("a refusal").code, "unknown_node");
+            // The removal of an entry is understood as the page writes it.
+            let entry = serde_json::json!({"admins": [{"fabric_index": 2, "vendor_id": 24582,
+                "fabric_id": "00000000000011AA", "label": "Hall", "ours": false}]});
+            let shown: Admins = serde_json::from_value(entry).expect("a list");
+            admins.confirm(shown.admins.expect("its entries").remove(0));
+            let request = admins.confirmed(7).expect("a request");
+            let refused = parse::<serde_json::Value>(&call(request));
+            assert_eq!(refused.unwrap_err().code, "unknown_node");
 
             // A text that is no pairing code ends the commissioning, and the page says why.
             let wrong = DeviceCode::new("12").expect("something typed");
@@ -3512,7 +3546,7 @@ mod controller {
             let status = parse::<Status>(&send(address, &Request::status()));
             let presence = Presence::default().after(&status);
             assert_eq!(presence, Presence::Bridge);
-            assert!(!Page::Controller.is_offered(presence.is_controller()));
+            assert!(!Page::Controller.is_offered(presence.is_offered()));
             // A page that was open before the service was restarted as a bridge.
             let mut board = Board::default();
             let number = board.ask();
