@@ -211,7 +211,7 @@
       "properties": {
         "interface": {
           "type": "string",
-          "description": "Network interface to use, by name. All interfaces when absent.",
+          "description": "Network interface to use, by name. When absent the node chooses one as it starts: the\nfirst with an IPv4 and a link-local IPv6 address. The node announces the addresses of\nthis interface over DNS-SD and follows them while it runs: a new IPv6 prefix or a new\nIPv4 address is announced within some seconds, without a restart. An interface chosen by\nthe node is given up for another one only after five minutes without an address, and\nonly until it has one again; a named one never.",
           "minLength": 1
         },
         "ipv4": {
