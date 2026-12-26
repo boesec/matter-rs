@@ -2,7 +2,7 @@
 //!
 //! The actor owns the registry; the consumers (the MQTT adapter's mirror, the adapter that
 //! bridges parts on) read the picture in a
-//! [`ControlledHub`](matter_rs_adapter_api::controlled::ControlledHub). [`Outward`] keeps
+//! [`ControlledHub`]. [`Outward`] keeps
 //! that picture current from the registry's events, and [`Requests`] carries out what the
 //! consumers ask the devices for.
 //!
