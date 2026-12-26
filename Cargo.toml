@@ -83,8 +83,8 @@ critical-section = { version = "1.2", default-features = false }
 # `max-changed-attrs-256` is the room for the attributes that changed and are not reported to
 # every subscriber yet: with the default of 16 a bridge with many devices runs out of it and
 # reports whole endpoints, and then everything, instead of the values that changed.
-rs-matter = { git = "https://github.com/boesec/rs-matter", rev = "752cffce7b38fd802a14712b8b9af7b4ff29e5d1", default-features = false, features = ["os", "rustcrypto", "log", "persistent-subscriptions", "max-changed-attrs-256"] }
-rs-matter-macros = { git = "https://github.com/boesec/rs-matter", rev = "752cffce7b38fd802a14712b8b9af7b4ff29e5d1" }
+rs-matter = { git = "https://github.com/boesec/rs-matter", rev = "8cdd66e8de1eb0ac7504b85a58f1a6020a6c5029", default-features = false, features = ["os", "rustcrypto", "log", "persistent-subscriptions", "max-changed-attrs-256"] }
+rs-matter-macros = { git = "https://github.com/boesec/rs-matter", rev = "8cdd66e8de1eb0ac7504b85a58f1a6020a6c5029" }
 # What the rs-matter engine implementation needs around rs-matter: the embassy time driver and
 # timer queue that rs-matter's timers run on under std, the async-io reactor for its UDP
 # sockets, socket2 for the explicit dual-stack bind, if-addrs for interface selection (with

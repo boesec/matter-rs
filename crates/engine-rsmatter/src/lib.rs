@@ -70,7 +70,7 @@
 //! # The rs-matter pin and how to upgrade it
 //!
 //! The workspace manifest pins `rs-matter` and `rs-matter-macros` to one git revision of the
-//! fork <https://github.com/boesec/rs-matter>: `752cffce7b38fd802a14712b8b9af7b4ff29e5d1`, the
+//! fork <https://github.com/boesec/rs-matter>: `8cdd66e8de1eb0ac7504b85a58f1a6020a6c5029`, the
 //! head of its branch `matter-rs`. That is `a6785099f09055d57bb6185b69c4f67f34b3daf3` of
 //! 2026-12-22 of <https://github.com/project-chip/rs-matter>, 0.5.1 plus the unreleased changes
 //! up to that commit, with the fork's own changes merged on top. "Why a fork" below lists
@@ -119,6 +119,8 @@
 //! | `feat/concurrent-reports` | `InteractionModel::run_with_reporters`: reports to several subscribers at the same time, each stamped with its own time; the table of changed attributes is purged while reports are under way |
 //! | `fix/changed-attrs-recovery` | A wildcard in the table of changed attributes leaves it once every subscription has reported it; the Cargo features `max-changed-attrs-32` to `max-changed-attrs-256` |
 //! | `fix/repeat-resolve-query` | The DNS-SD query of a lookup that is not answered is repeated after about 1 and 3 seconds |
+//! | `fix/resolve-answer-sender` | A node that does not answer at any address it announces is also tried at the link-local address its DNS-SD answer came from |
+//! | `fix/persist-fabric-label` | The label that `UpdateFabricLabel` sets is stored; a label that is too long no longer empties the one before it |
 //!
 //! The pin goes back to upstream with the first upgrade to a revision that has all of them.
 //!
@@ -303,7 +305,7 @@
 //! - No `max-mdns-resolves-*` feature was selected with the upgrade, so one DNS-SD lookup
 //!   ran at a time as before; `Matter` is 24 bytes larger in every build. The feature
 //!   `controller` selects `max-mdns-resolves-16` since, which adds 2 280 bytes to the
-//!   `Matter` of a controller build (152 for each further lookup) and nothing to a bridge.
+//!   `Matter` of a controller build (152 for each further lookup at that revision) and nothing to a bridge.
 //!
 //! **The fork's `da5f5c2` to its `26c4515` (2026-12-26).** No upstream change; two more
 //! changes of the fork, both for a subscriber that is slow with a long report. A controller
@@ -371,6 +373,35 @@
 //! a lookup sends three queries at most. The five seconds are as before, and so is the size
 //! of `Matter`. A lookup that is given up within its first second, as the controller does
 //! with a device it knows nothing about (see "Many devices"), still sends one.
+//!
+//! **The fork's `752cffc` to its `e421c4d` (2026-12-26).** No upstream change; one more change
+//! of the fork. A peer can announce only an address at which it does not answer Matter
+//! messages, while its DNS-SD answer, and its own messages, come from its link-local one.
+//! rs-matter tried the announced address, had no other, and failed with `TxTimeout`. It now
+//! tries the address the answer came from after all announced ones. What to know about it:
+//!
+//! - **A silent announced address holds up the next one for 9 to 12 seconds**: the first
+//!   message is sent six times at the default intervals of a peer that advertises none
+//!   (9.2 to 11.6 seconds, with the random share), and only then the next address is tried.
+//!   That holds for every address of the list, as before. A peer that answers nowhere now
+//!   takes that much longer to be given up, if the address of its answer counts.
+//! - An answer may come from a proxy, such as a Thread border router. So its address counts
+//!   only if it is link-local, and if the peer announces no link-local address, but one with
+//!   the prefix (/64) of an address of this node's interface. The node takes the addresses of
+//!   its interface once, when it starts: after a change of the prefix the rule finds none in
+//!   common, and the peer is tried at its announced addresses only, as before.
+//! - It is used for CASE, which proves who answers, and not for commissioning.
+//! - `Matter` is larger by 32 bytes for every lookup it has room for: 32 in a bridge build,
+//!   512 in a build with `controller`.
+//!
+//! **The fork's `e421c4d` to its `8cdd66e` (2026-12-26).** No upstream change; one more change
+//! of the fork, for the label an administrator gives its fabric. It was changed in memory only,
+//! so a node listed the administrator without its name after a restart, unless something else
+//! had stored the fabric meanwhile. It is now stored with the command; while the fabric is being
+//! added or updated, `CommissioningComplete` stores it with the rest. A store that fails is
+//! logged, and the command succeeds all the same, as with the other changes to a fabric. A label
+//! longer than 32 bytes is refused, as before, but no longer empties the one before it. No API
+//! this crate uses changed, and no log line was added.
 //!
 //! # Node bring-up
 //!
@@ -449,7 +480,9 @@
 //!   C++ SDK and matter.js move to the newest session of a peer. In the in-process tests the
 //!   report is there half a second after the start. A subscriber that is not found within
 //!   five seconds, in which it is asked for up to three times, or does not answer, is given
-//!   up at once and its record removed. The node
+//!   up at once and its record removed. One that is found and answers at the second address
+//!   tried, which can be the one its DNS-SD answer came from, gets its report 9 to 12
+//!   seconds later, as long as the first address is waited for. The node
 //!   reports to four subscribers at the same time, so the others do not wait for it unless
 //!   four are being waited for. Records of a
 //!   removed fabric are removed with it, a factory reset removes all, and a record that
@@ -846,7 +879,7 @@
 //! # Secrets
 //!
 //! No log line of this crate contains the passcode, the pairing code or key material. rs-matter's
-//! log statements are audited at every pinned revision (last at `752cffc`): the only ones that
+//! log statements are audited at every pinned revision (last at `8cdd66e`): the only ones that
 //! print the pairing code or the QR text are `Matter::print_standard_qr_text`,
 //! `print_standard_qr_code` and `print_standard_nfc_ndef`, which this crate never calls; the
 //! commissioning data's `Debug` output is rs-matter's redacting `CryptoSensitive` wrapper.
