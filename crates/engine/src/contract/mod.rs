@@ -577,7 +577,7 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), CASES.len(), "every case is listed once");
-        assert_eq!(CASES.len(), 22);
+        assert_eq!(CASES.len(), 23);
     }
 
     #[test]
