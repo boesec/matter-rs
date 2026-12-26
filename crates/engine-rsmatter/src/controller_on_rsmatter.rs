@@ -524,6 +524,20 @@ impl Fixture {
         }
     }
 
+    /// A fixture whose engine has `radio` and not the fake one; nothing is in the range of
+    /// its `air`, which is only the world a device joins.
+    #[cfg(feature = "ble")]
+    pub(crate) fn on_radio(radio: Arc<dyn crate::ble::Radio>) -> Self {
+        let engine = RsMatterEngine::new()
+            .with_controller_subscriptions(SUBSCRIPTIONS)
+            .with_radio(radio);
+        Self {
+            engine: FixtureEngine::new(engine),
+            identity: identity("controller"),
+            air: crate::ble_fake::Air::new(),
+        }
+    }
+
     /// A fixture whose controller holds up to `subscriptions` subscriptions.
     pub(crate) fn holding(subscriptions: usize) -> Self {
         Self::with(RsMatterEngine::new().with_controller_subscriptions(subscriptions))

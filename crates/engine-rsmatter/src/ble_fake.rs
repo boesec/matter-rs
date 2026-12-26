@@ -501,6 +501,18 @@ struct LampShared {
     /// Whether the lamp is on its network.
     joined: AtomicBool,
     kind: LampKind,
+    /// Where the lamp's Bluetooth is when it is not the fake radio.
+    #[cfg(feature = "ble")]
+    bluez: Option<OnBluez>,
+}
+
+/// The Bluetooth of a lamp that is a peripheral of a `BlueZ`: rs-matter's own GATT
+/// peripheral, on the adapter `adapter` of the service on the bus at `bus`.
+#[cfg(feature = "ble")]
+#[derive(Clone)]
+pub(crate) struct OnBluez {
+    pub(crate) bus: String,
+    pub(crate) adapter: String,
 }
 
 /// A lamp in radio range.
@@ -513,6 +525,26 @@ pub(crate) struct BluetoothLamp {
 impl BluetoothLamp {
     /// Builds a lamp and puts it into the range of the radio of `air`.
     pub(crate) fn new(air: &Arc<Air>, kind: LampKind) -> Self {
+        Self::build(
+            air,
+            kind,
+            #[cfg(feature = "ble")]
+            None,
+        )
+    }
+
+    /// Builds a lamp whose Bluetooth is a peripheral of a `BlueZ` instead of the fake
+    /// radio. Its network is still the world of `air`.
+    #[cfg(feature = "ble")]
+    pub(crate) fn on_bluez(air: &Arc<Air>, kind: LampKind, bluez: OnBluez) -> Self {
+        Self::build(air, kind, Some(bluez))
+    }
+
+    fn build(
+        air: &Arc<Air>,
+        kind: LampKind,
+        #[cfg(feature = "ble")] bluez: Option<OnBluez>,
+    ) -> Self {
         let identity = identity("bluetooth-lamp");
         let [low, high] = identity.discriminator.to_le_bytes();
         let [vendor_low, vendor_high] = identity.vendor_id.raw().to_le_bytes();
@@ -536,7 +568,13 @@ impl BluetoothLamp {
             written: Pipe::default(),
             indicated: Pipe::default(),
         });
-        lock(&air.antennas).push(Arc::clone(&antenna));
+        #[cfg(feature = "ble")]
+        let in_range = bluez.is_none();
+        #[cfg(not(feature = "ble"))]
+        let in_range = true;
+        if in_range {
+            lock(&air.antennas).push(Arc::clone(&antenna));
+        }
         let shared = Arc::new(LampShared {
             antenna,
             air: Arc::clone(air),
@@ -545,6 +583,8 @@ impl BluetoothLamp {
             // A cable is plugged in from the start.
             joined: AtomicBool::new(kind.network == LightNetwork::Cable),
             kind,
+            #[cfg(feature = "ble")]
+            bluez,
         });
         let thread_shared = Arc::clone(&shared);
         let thread_identity = identity.clone();
@@ -945,7 +985,37 @@ where
             Timer::after(TICK).await;
         }
     };
-    let radio = select3(written, indicated, watch).coalesce();
+    let radio = async {
+        #[cfg(feature = "ble")]
+        if let Some(side) = &shared.bluez {
+            use rs_matter::transport::network::btp::{AdvData, bluez};
+            use rs_matter::utils::zbus;
+
+            let bus = |_: zbus::Error| RsError::from(ErrorCode::BtpError);
+            let connection = zbus::connection::Builder::address(side.bus.as_str())
+                .map_err(bus)?
+                .build()
+                .await
+                .map_err(bus)?;
+            let advertised = AdvData::new(
+                &BasicInfoConfig {
+                    vid: identity.vendor_id.raw(),
+                    pid: identity.product_id.raw(),
+                    ..BasicInfoConfig::new()
+                },
+                identity.discriminator,
+            );
+            let peripheral = bluez::run_peripheral(
+                &connection,
+                Some(side.adapter.as_str()),
+                "MT",
+                &advertised,
+                &btp,
+            );
+            return select(peripheral, watch).coalesce().await;
+        }
+        select3(written, indicated, watch).coalesce().await
+    };
     let mut respond = pin!(responder.run::<4, 4>());
     let mut im_job = pin!(im.run());
     let jobs = select4(

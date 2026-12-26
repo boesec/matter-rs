@@ -36,7 +36,9 @@ use std::time::Duration;
 
 use futures_lite::StreamExt as _;
 use matter_rs_engine::BluetoothFault;
-use rs_matter::utils::zbus::fdo::{ManagedObjects, ObjectManagerProxy};
+use rs_matter::utils::zbus::fdo::{
+    ManagedObjects, ObjectManagerProxy, PropertiesChanged, PropertiesProxy,
+};
 use rs_matter::utils::zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use rs_matter::utils::zbus::{self, Connection, Task};
 use rs_matter::utils::zbus_proxies::bluez::adapter::AdapterProxy;
@@ -399,6 +401,20 @@ impl Indications {
     }
 }
 
+/// The value of the indication a change of properties of the characteristic carries, if it
+/// is one: `BlueZ` reports each indication as a change of the property `Value`.
+fn indicated_value(signal: &PropertiesChanged) -> Option<Vec<u8>> {
+    let args = signal.args().ok()?;
+    if args.interface_name().as_str() != CHARACTERISTIC {
+        return None;
+    }
+    let value = args.changed_properties().get("Value")?;
+    // An empty value is no indication: no segment is empty.
+    Vec::<u8>::try_from(value.try_clone().ok()?)
+        .ok()
+        .filter(|value| !value.is_empty())
+}
+
 struct BluezLink {
     connection: Connection,
     /// The device while it is connected, or being connected to.
@@ -475,15 +491,28 @@ impl BluezLink {
         self.mtu = c1.mtu().await.ok().filter(|mtu| *mtu > 0);
 
         // The listener exists before the engine subscribes, so that the first indication,
-        // the answer to the handshake, is not missed.
-        let mut values = c2.receive_value_changed().await;
+        // the answer to the handshake, is not missed. It hears the signals themselves: each
+        // carries the value of one indication. The proxy's view of the property would only
+        // know the latest value, and of two segments that arrive together one would be
+        // heard twice and the other never.
+        let properties = PropertiesProxy::builder(&self.connection)
+            .destination(BLUEZ)
+            .and_then(|builder| builder.path(c2.inner().path().to_owned()))
+            .map_err(|error| bus_error(&error))?
+            .build()
+            .await
+            .map_err(|error| bus_error(&error))?;
+        let mut values = properties
+            .receive_properties_changed()
+            .await
+            .map_err(|error| bus_error(&error))?;
         let mut connected = device.receive_connected_changed().await;
         let indications = Arc::clone(&self.indications);
         let listener = self.connection.executor().spawn(
             async move {
                 let hear = async {
-                    while let Some(change) = values.next().await {
-                        if let Ok(value) = change.get().await {
+                    while let Some(signal) = values.next().await {
+                        if let Some(value) = indicated_value(&signal) {
                             indications.push(value);
                         }
                     }

@@ -470,3 +470,75 @@ fn bluetooth_logs_contain_no_secret() {
         }
     }
 }
+
+/// The variable that names the bus of the test below.
+#[cfg(feature = "ble")]
+const BLUEZ_BUS: &str = "MATTER_RS_TEST_BLUEZ_BUS";
+
+/// The radio of this machine for real, as far as the engine can tell: the engine talks to a
+/// `BlueZ` over D-Bus, scans with one adapter, finds the lamp that rs-matter's own GATT
+/// peripheral advertises on another, connects, and commissions it. The `BlueZ` is the mock
+/// `bluezoo` with two virtual adapters on a bus of its own, so no Bluetooth hardware and
+/// no Bluetooth of the machine is touched: the test takes its bus from the environment and
+/// never falls back to the system bus.
+#[cfg(feature = "ble")]
+#[test]
+#[ignore = "needs bluezoo with two virtual adapters on a private bus, named in MATTER_RS_TEST_BLUEZ_BUS"]
+fn a_lamp_is_commissioned_through_the_bluetooth_service_of_linux() {
+    use crate::ble::BluezRadio;
+    use crate::ble_fake::OnBluez;
+
+    const NODE: NodeId = NodeId::new(0x5A);
+    const TIMEOUT: Duration = Duration::from_secs(150);
+    // Installed for what it remembers: the last lines say why a commissioning failed.
+    let _ = capture();
+    let bus = std::env::var(BLUEZ_BUS)
+        .unwrap_or_else(|_| panic!("{BLUEZ_BUS} names no bus; the system bus is never used"));
+    let radio = BluezRadio::new().on_bus(bus.as_str()).with_adapter("hci1");
+    let fixture = Fixture::on_radio(Arc::new(radio));
+    let (node, controller) = started(&fixture, Arc::new(MemoryStorage::new()));
+    assert_eq!(
+        block_on_within(controller.bluetooth(), TIMEOUT),
+        Ok(BluetoothState::Ready)
+    );
+    let lamp = BluetoothLamp::on_bluez(
+        &fixture.air,
+        LampKind {
+            network: LightNetwork::Wifi,
+            drops_link: false,
+        },
+        OnBluez {
+            bus,
+            adapter: String::from("hci0"),
+        },
+    );
+
+    let commissioned = block_on_within(
+        controller.commission_with(
+            lamp.pairing_target(),
+            NODE,
+            accepting(),
+            over_bluetooth(&fixture),
+        ),
+        TIMEOUT,
+    )
+    .unwrap_or_else(|error| {
+        panic!(
+            "the lamp is not commissioned: {error}\n{}",
+            capture().recent()
+        )
+    });
+    assert_eq!(commissioned.node, NODE);
+    assert!(lamp.joined(), "the lamp is on its network");
+    let reported = steps(&pending_events(&*controller), NODE);
+    for step in [
+        CommissioningStep::ConnectingBluetooth,
+        CommissioningStep::ConfiguringNetwork,
+        CommissioningStep::JoiningNetwork,
+        CommissioningStep::Completing,
+    ] {
+        assert!(reported.contains(&step), "{step} in {reported:?}");
+    }
+    assert_eq!(on_off(&*controller, NODE), Value::Bool(false));
+    stop(&*node);
+}
