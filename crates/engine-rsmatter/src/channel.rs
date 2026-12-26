@@ -137,6 +137,8 @@ impl<T> Drop for ReplyFuture<T> {
 pub(crate) enum Request {
     AddEndpoint(EndpointDescription, Reply<Result<(), Error>>),
     RemoveEndpoint(EndpointId, Reply<Result<(), Error>>),
+    /// The product has added its endpoints: the node may answer.
+    EndpointsReady(Reply<Result<(), Error>>),
     SetAttributes(Vec<AttributeValue>, Reply<Result<(), Error>>),
     EmitEvent {
         endpoint: EndpointId,
@@ -177,6 +179,7 @@ impl Request {
         match self {
             Self::AddEndpoint(_, reply)
             | Self::RemoveEndpoint(_, reply)
+            | Self::EndpointsReady(reply)
             | Self::SetAttributes(_, reply)
             | Self::EmitEvent { reply, .. }
             | Self::SetReachable(_, _, reply)

@@ -75,7 +75,7 @@ use std::time::Instant;
 pub use cases::{
     basic_window_open_close_are_events, capacity_matches_capabilities,
     commissioning_state_readable, duplicate_endpoint_rejected, endpoint_can_be_re_added,
-    engine_keys_are_namespaced, errors_never_contain_the_passcode,
+    endpoints_ready_at_any_time, engine_keys_are_namespaced, errors_never_contain_the_passcode,
     factory_reset_reopens_window_and_clears_engine_keys, global_attribute_in_list_rejected,
     manage_write_of_unlisted_attribute_rejected, missing_initial_value_rejected,
     pairing_info_redacted_and_stable, remove_cascades_to_composed_parts,
@@ -209,6 +209,7 @@ pub const CASES: &[(&str, Case)] = &[
         manage_write_of_unlisted_attribute_rejected,
     ),
     ("endpoint_can_be_re_added", endpoint_can_be_re_added),
+    ("endpoints_ready_at_any_time", endpoints_ready_at_any_time),
     (
         "remove_cascades_to_composed_parts",
         remove_cascades_to_composed_parts,
@@ -277,6 +278,7 @@ macro_rules! contract_tests {
             global_attribute_in_list_rejected,
             manage_write_of_unlisted_attribute_rejected,
             endpoint_can_be_re_added,
+            endpoints_ready_at_any_time,
             remove_cascades_to_composed_parts,
             set_attribute_on_unknown_path_rejected,
             set_attributes_is_atomic,

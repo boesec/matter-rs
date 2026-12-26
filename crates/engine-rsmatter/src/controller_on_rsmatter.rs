@@ -103,9 +103,9 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn light_endpoint(on: bool) -> EndpointDescription {
+pub(crate) fn light_endpoint(id: EndpointId, on: bool) -> EndpointDescription {
     EndpointDescription {
-        id: LIGHT,
+        id,
         device_types: vec![DeviceType {
             id: DeviceTypeId::new(0x0100),
             revision: 3,
@@ -239,6 +239,12 @@ impl Light {
         self.start();
     }
 
+    /// Starts the light, which was stopped; `add_others` adds its other endpoints before the
+    /// product says that the endpoints are there.
+    pub(crate) fn start_adding(&self, add_others: impl FnOnce(&dyn Running)) {
+        self.try_start_adding(add_others).expect("the light starts");
+    }
+
     /// Starts the light and gives the error of a start that fails.
     pub(crate) fn try_start_again(&self) -> Result<(), Error> {
         self.try_start()
@@ -249,6 +255,10 @@ impl Light {
     }
 
     fn try_start(&self) -> Result<(), Error> {
+        self.try_start_adding(|_| {})
+    }
+
+    fn try_start_adding(&self, add_others: impl FnOnce(&dyn Running)) -> Result<(), Error> {
         let state = &self.state;
         let node = block_on_within(
             state.engine.start(
@@ -273,8 +283,14 @@ impl Light {
             state.port.store(port, Ordering::SeqCst);
         }
         let node: Arc<dyn Running> = Arc::from(node);
-        block_on(node.add_endpoint(light_endpoint(state.on.load(Ordering::SeqCst))))
+        block_on(node.add_endpoint(light_endpoint(LIGHT, state.on.load(Ordering::SeqCst))))
             .expect("the light endpoint is added");
+        add_others(&*node);
+        match block_on(node.endpoints_ready()) {
+            // A test may have stopped the node while it added endpoints.
+            Ok(()) | Err(Error::NotRunning) => {}
+            Err(error) => return Err(error),
+        }
         *lock(&state.node) = Some(Arc::clone(&node));
         let state = Arc::clone(state);
         let product = thread::Builder::new()

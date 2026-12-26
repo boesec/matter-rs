@@ -58,6 +58,7 @@ fn every_case_is_in_the_table() {
         "global_attribute_in_list_rejected",
         "manage_write_of_unlisted_attribute_rejected",
         "endpoint_can_be_re_added",
+        "endpoints_ready_at_any_time",
         "remove_cascades_to_composed_parts",
         "set_attribute_on_unknown_path_rejected",
         "set_attributes_is_atomic",
@@ -137,6 +138,10 @@ impl Running for BrokenRunning {
 
     fn remove_endpoint(&self, endpoint: EndpointId) -> BoxFuture<'_, Result<(), Error>> {
         self.0.remove_endpoint(endpoint)
+    }
+
+    fn endpoints_ready(&self) -> BoxFuture<'_, Result<(), Error>> {
+        self.0.endpoints_ready()
     }
 
     fn set_attribute(
