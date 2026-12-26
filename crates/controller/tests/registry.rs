@@ -569,7 +569,7 @@ fn removing_a_reachable_node_removes_our_fabric_and_every_record() {
     let controller = world.start();
     let mut registry = world.registry(&*controller);
     world.drain(&mut registry);
-    assert_eq!(world.storage.keys_of(first).len(), 3);
+    assert_eq!(world.storage.keys_of(first).len(), 4);
 
     registry.remove(first).expect("the removal starts");
     assert_eq!(state(&registry, first), NodeState::Removing);
@@ -712,7 +712,7 @@ fn a_stop_during_a_removal_ends_it_and_leaves_no_record() {
     let events = world.drain(&mut registry);
     assert!(removed(&events).is_empty());
     assert_eq!(state(&registry, first), NodeState::Removing);
-    assert_eq!(world.storage.keys_of(first).len(), 3);
+    assert_eq!(world.storage.keys_of(first).len(), 4);
 
     block_on(controller.stop()).expect("the controller stops");
     let events = until_the_end(&mut registry);
@@ -897,7 +897,7 @@ fn a_product_that_stops_without_the_engines_stop_event_finishes_its_removals() {
 
     // Writing what is unsaved does not end a removal.
     registry.flush().expect("the registry is written");
-    assert_eq!(world.storage.keys_of(first).len(), 3);
+    assert_eq!(world.storage.keys_of(first).len(), 4);
     assert_eq!(state(&registry, first), NodeState::Removing);
 
     registry.finish_removals();

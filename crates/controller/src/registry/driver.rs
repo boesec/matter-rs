@@ -15,6 +15,7 @@ use matter_rs_engine::{
     ControllerRunning, EventPath, NodeId, Storage, SubscribeRequest,
 };
 
+use super::exposure::{Exposure, ExposureChange};
 use super::model::{Entry, Model};
 use super::structure::NodeStructure;
 use super::{AttributeView, FabricRemoval, Freshness, NodeState, RecordProblem, RegistryEvent};
@@ -117,6 +118,13 @@ impl<'a> NodeView<'a> {
     #[must_use]
     pub const fn state(&self) -> NodeState {
         self.entry.state()
+    }
+
+    /// How the node is shown to the outside: the stored settings, or the defaults while
+    /// the node's record cannot be read (see [`Registry::load_problems`]).
+    #[must_use]
+    pub const fn exposure(&self) -> &'a Exposure {
+        self.entry.exposure()
     }
 
     /// Whether the node's values are current or last known.
@@ -277,6 +285,56 @@ impl<'a, R: RandomSource> Registry<'a, R> {
         self.model.add(node, label)?;
         self.fill_slots();
         Ok(())
+    }
+
+    /// As [`add`](Self::add), with the settings the node starts with
+    /// ([`exposure`](super::exposure)); what `exposure` leaves out gets its default. A
+    /// topic name that another node has taken since it was checked
+    /// ([`check_exposure`](Self::check_exposure)) is replaced by a derived one.
+    ///
+    /// # Errors
+    ///
+    /// As [`add`](Self::add).
+    pub fn add_exposed(
+        &mut self,
+        node: NodeId,
+        label: Option<String>,
+        exposure: &ExposureChange,
+    ) -> Result<(), Error> {
+        self.ids.mark_used(node)?;
+        self.model.add_exposed(node, label, exposure)?;
+        self.fill_slots();
+        Ok(())
+    }
+
+    /// Checks a change of the settings of `node` without making it, or with `None` the
+    /// settings of a device that is still to be commissioned.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidTopic`] for a topic that is no topic name, [`Error::TopicTaken`]
+    /// when another node has it.
+    pub fn check_exposure(
+        &self,
+        node: Option<NodeId>,
+        change: &ExposureChange,
+    ) -> Result<(), Error> {
+        self.model.check_exposure(node, change)
+    }
+
+    /// Changes how a node is shown to the outside; what `change` leaves out stays. The
+    /// settings are written before the call returns, which returns the settings before.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::UnknownNode`], what [`check_exposure`](Self::check_exposure) refuses, and
+    /// [`Error::Storage`] when the settings cannot be written; they are unchanged then.
+    pub fn set_exposure(
+        &mut self,
+        node: NodeId,
+        change: &ExposureChange,
+    ) -> Result<Exposure, Error> {
+        self.model.set_exposure(node, change)
     }
 
     /// Sets or clears the label of a node; it is written before the call returns.

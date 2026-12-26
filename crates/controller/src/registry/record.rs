@@ -7,6 +7,7 @@
 //! | [`INDEX_KEY`] | The node ids of the registry: a count (`u32`), then each id (`u64`), ascending. |
 //! | `controller/nodes/<id>/label` | The label of a node as UTF-8; no record for a node without one. |
 //! | `controller/nodes/<id>/structure` | The attributes a node's structure is read from: a count (`u32`), then per attribute the endpoint (`u16`), the cluster (`u32`), the attribute (`u32`) and the value. |
+//! | `controller/nodes/<id>/exposure` | How the node is shown to the outside ([`Exposure`]): a flag byte (bit 0: mirrored, bit 1: `set` allowed, bit 2: every endpoint is bridged on), the topic name (a `u32` length and its UTF-8), a count (`u32`) and the endpoints that are bridged on (`u16` each, ascending; none with bit 2). |
 //! | `controller/nodes/<id>/values` | The last values: a flag byte (bit 0: an event watermark follows), the watermark (`u64`), a cluster count (`u32`), then per cluster the endpoint (`u16`), the cluster (`u32`), a flag byte (bit 0: a data version follows), the data version (`u32`), an attribute count (`u32`) and per attribute its id (`u32`) and the value. |
 //!
 //! `<id>` is the node id as sixteen lower-case hex digits. A value is a tag byte and its
@@ -28,6 +29,8 @@ use alloc::vec::Vec;
 
 use matter_rs_engine::{AttributeId, ClusterId, EndpointId, NodeId, Value};
 
+use super::exposure::{Bridged, Exposure, check_topic};
+
 /// The storage key of the registry's index: the ids of its nodes.
 pub const INDEX_KEY: &str = "controller/nodes/index";
 
@@ -47,11 +50,13 @@ pub enum RecordKind {
     Structure,
     /// The last values of the node.
     Values,
+    /// How the node is shown to the outside.
+    Exposure,
 }
 
 impl RecordKind {
     /// Every kind.
-    pub const ALL: [RecordKind; 3] = [Self::Label, Self::Structure, Self::Values];
+    pub const ALL: [RecordKind; 4] = [Self::Label, Self::Structure, Self::Values, Self::Exposure];
 
     /// The last part of the record's storage key.
     #[must_use]
@@ -60,6 +65,7 @@ impl RecordKind {
             Self::Label => "label",
             Self::Structure => "structure",
             Self::Values => "values",
+            Self::Exposure => "exposure",
         }
     }
 
@@ -485,6 +491,75 @@ pub(crate) fn decode_values(bytes: &[u8]) -> Result<StoredValues, RecordError> {
     })
 }
 
+/// The flag of an exposure record for a mirrored node.
+const EXPOSURE_MIRRORED: u8 = 1 << 0;
+/// The flag of an exposure record for a node the adapters may control.
+const EXPOSURE_SET_ALLOWED: u8 = 1 << 1;
+/// The flag of an exposure record for a node whose every endpoint is bridged on.
+const EXPOSURE_BRIDGED_ALL: u8 = 1 << 2;
+
+/// The exposure record for `exposure`.
+pub(crate) fn encode_exposure(exposure: &Exposure) -> Vec<u8> {
+    let mut flags = 0;
+    if exposure.mirrored {
+        flags |= EXPOSURE_MIRRORED;
+    }
+    if exposure.set_allowed {
+        flags |= EXPOSURE_SET_ALLOWED;
+    }
+    let endpoints: &[EndpointId] = match &exposure.bridged {
+        Bridged::All => {
+            flags |= EXPOSURE_BRIDGED_ALL;
+            &[]
+        }
+        Bridged::Endpoints(endpoints) => endpoints,
+    };
+    let mut out = alloc::vec![RECORD_VERSION, flags];
+    out.extend(length(exposure.topic.len()));
+    out.extend(exposure.topic.as_bytes());
+    out.extend(length(endpoints.len()));
+    for endpoint in endpoints {
+        out.extend(endpoint.raw().to_be_bytes());
+    }
+    out
+}
+
+/// Reads an exposure record. A topic that is no topic name and endpoints that are not in
+/// ascending order make the record damaged.
+pub(crate) fn decode_exposure(bytes: &[u8]) -> Result<Exposure, RecordError> {
+    let mut reader = Reader::open(bytes)?;
+    let flags = reader.u8()?;
+    if flags & !(EXPOSURE_MIRRORED | EXPOSURE_SET_ALLOWED | EXPOSURE_BRIDGED_ALL) != 0 {
+        return Err(RecordError::Damaged);
+    }
+    let length = reader.count(1)?;
+    let topic = core::str::from_utf8(reader.take(length)?).map_err(|_| RecordError::Damaged)?;
+    check_topic(topic).map_err(|_| RecordError::Damaged)?;
+    let count = reader.count(2)?;
+    let mut endpoints: Vec<EndpointId> = Vec::with_capacity(count);
+    for _ in 0..count {
+        let endpoint = EndpointId::new(reader.u16()?);
+        if endpoints.last().is_some_and(|last| *last >= endpoint) {
+            return Err(RecordError::Damaged);
+        }
+        endpoints.push(endpoint);
+    }
+    reader.close()?;
+    let bridged = if flags & EXPOSURE_BRIDGED_ALL == 0 {
+        Bridged::Endpoints(endpoints)
+    } else if endpoints.is_empty() {
+        Bridged::All
+    } else {
+        return Err(RecordError::Damaged);
+    };
+    Ok(Exposure {
+        topic: String::from(topic),
+        mirrored: flags & EXPOSURE_MIRRORED != 0,
+        set_allowed: flags & EXPOSURE_SET_ALLOWED != 0,
+        bridged,
+    })
+}
+
 /// Reads `data` as every record of the registry and writes what could be read again. For the
 /// fuzz target and the property tests: it must return for every input, and what a reader
 /// accepted must survive being written and read again.
@@ -514,6 +589,40 @@ pub fn fuzz_records(data: &[u8]) {
         let again = decode_values(&written).map(|values| encode_values(&values));
         assert_eq!(again, Ok(written));
     }
+    if let Ok(exposure) = decode_exposure(data) {
+        assert_eq!(decode_exposure(&encode_exposure(&exposure)), Ok(exposure));
+    }
+}
+
+/// A node as a fuzz target gets it: its structure and the values it was derived from.
+#[doc(hidden)]
+pub type FuzzNode = (
+    super::structure::NodeStructure,
+    BTreeMap<(EndpointId, ClusterId, AttributeId), Value>,
+);
+
+/// Reads `data` as a structure record and derives the structure of a node from it, with
+/// every attribute of the record as a value of the node. For fuzz targets of what is
+/// computed from a node's structure: the input is any structure a device could report.
+#[doc(hidden)]
+#[must_use]
+pub fn fuzz_node(data: &[u8]) -> Option<FuzzNode> {
+    let entries = decode_structure(data).ok()?;
+    let mut values = BTreeMap::new();
+    let mut clusters: BTreeMap<ClusterKey, Vec<AttributeId>> = BTreeMap::new();
+    for (endpoint, cluster, attribute, value) in entries {
+        if values
+            .insert((endpoint, cluster, attribute), value)
+            .is_none()
+        {
+            clusters
+                .entry((endpoint, cluster))
+                .or_default()
+                .push(attribute);
+        }
+    }
+    let structure = super::structure::derive(|e, c, a| values.get(&(e, c, a)), &clusters);
+    Some((structure, values))
 }
 
 #[cfg(test)]
@@ -528,9 +637,89 @@ mod tests {
 
     use super::{
         INDEX_KEY, MAX_DEPTH, RECORD_VERSION, RecordError, RecordKind, StoredCluster, StoredValues,
-        decode_index, decode_label, decode_structure, decode_values, encode_index, encode_label,
-        encode_structure, encode_values, fuzz_records, is_storable,
+        decode_exposure, decode_index, decode_label, decode_structure, decode_values,
+        encode_exposure, encode_index, encode_label, encode_structure, encode_values, fuzz_node,
+        fuzz_records, is_storable,
     };
+    use crate::registry::exposure::{Bridged, Exposure};
+
+    fn any_exposure() -> impl Strategy<Value = Exposure> {
+        (
+            "[^/+#\\p{Cc}]{1,16}",
+            any::<bool>(),
+            any::<bool>(),
+            proptest::option::of(proptest::collection::btree_set(any::<u16>(), 0..6)),
+        )
+            .prop_map(|(topic, mirrored, set_allowed, endpoints)| Exposure {
+                topic,
+                mirrored,
+                set_allowed,
+                bridged: endpoints.map_or(Bridged::All, |endpoints| {
+                    Bridged::endpoints(endpoints.into_iter().map(EndpointId::new))
+                }),
+            })
+    }
+
+    proptest! {
+        #[test]
+        fn exposure_survives_writing_and_reading(exposure in any_exposure()) {
+            let written = encode_exposure(&exposure);
+            prop_assert_eq!(decode_exposure(&written), Ok(exposure));
+            // Cut anywhere it is damaged, never something else.
+            for end in 0..written.len() {
+                prop_assert_eq!(decode_exposure(&written[..end]), Err(RecordError::Damaged));
+            }
+        }
+
+        #[test]
+        fn any_bytes_are_a_node_or_none(bytes in proptest::collection::vec(any::<u8>(), 0..96)) {
+            let _ = fuzz_node(&bytes);
+        }
+    }
+
+    #[test]
+    fn an_exposure_record_says_what_is_wrong_with_it() {
+        let exposure = Exposure {
+            topic: String::from("lamp"),
+            mirrored: true,
+            set_allowed: false,
+            bridged: Bridged::endpoints([EndpointId::new(1), EndpointId::new(4)]),
+        };
+        let written = encode_exposure(&exposure);
+        assert_eq!(
+            written,
+            [
+                1, 0b001, 0, 0, 0, 4, b'l', b'a', b'm', b'p', 0, 0, 0, 2, 0, 1, 0, 4
+            ]
+        );
+        let all = Exposure {
+            bridged: Bridged::All,
+            ..exposure
+        };
+        assert_eq!(encode_exposure(&all)[1], 0b101);
+        assert_eq!(decode_exposure(&encode_exposure(&all)), Ok(all));
+
+        let with = |change: &dyn Fn(&mut Vec<u8>)| {
+            let mut bytes = written.clone();
+            change(&mut bytes);
+            decode_exposure(&bytes)
+        };
+        assert_eq!(with(&|b| b[0] = 2), Err(RecordError::Newer(2)));
+        assert_eq!(with(&|b| b[0] = 0), Err(RecordError::Damaged));
+        // An unknown flag, a topic that is none, endpoints out of order or twice, endpoints
+        // next to "all", bytes after the end.
+        assert_eq!(with(&|b| b[1] = 0b1000), Err(RecordError::Damaged));
+        assert_eq!(with(&|b| b[6] = b'/'), Err(RecordError::Damaged));
+        assert_eq!(with(&|b| b[6] = 0xFF), Err(RecordError::Damaged));
+        assert_eq!(with(&|b| b[17] = 1), Err(RecordError::Damaged));
+        assert_eq!(with(&|b| b[17] = 0), Err(RecordError::Damaged));
+        assert_eq!(with(&|b| b[1] |= 0b100), Err(RecordError::Damaged));
+        assert_eq!(with(&|b| b.push(0)), Err(RecordError::Damaged));
+        assert_eq!(
+            RecordKind::Exposure.key(NodeId::new(0x1F)),
+            "controller/nodes/000000000000001f/exposure"
+        );
+    }
 
     /// Any value, floats that are no number included, nested up to four deep.
     fn any_value() -> impl Strategy<Value = Value> {

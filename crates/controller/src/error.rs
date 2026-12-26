@@ -51,6 +51,15 @@ pub enum Error {
     /// The registry does not have the node, or is removing it.
     #[error("node {0} is not in the registry")]
     UnknownNode(NodeId),
+    /// The text is no topic name of a node.
+    #[error("invalid topic name: {0}")]
+    InvalidTopic(crate::registry::exposure::TopicError),
+    /// Another node has the topic name.
+    #[error("node {node} has that topic name already")]
+    TopicTaken {
+        /// The node that has it.
+        node: NodeId,
+    },
     /// An administrator was to be removed from a device without the confirmation: the vendor
     /// id and the fabric id of the entry, repeated next to its index.
     #[error(

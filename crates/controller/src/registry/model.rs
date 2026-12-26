@@ -12,6 +12,7 @@ use matter_rs_engine::{
     EventOutcome, EventReport, NodeId, Storage, StorageError, Value,
 };
 
+use super::exposure::{self, Exposure, ExposureChange};
 use super::record::{
     self, ClusterKey, INDEX_KEY, RecordError, RecordKind, StoredCluster, StoredValues,
 };
@@ -66,11 +67,18 @@ pub(crate) struct Entry {
     structure_unsaved: bool,
     /// When the first change since the values record was written happened.
     values_unsaved_since: Option<Duration>,
+    /// How the node is shown to the outside.
+    exposure: Exposure,
+    /// Whether the exposure differs from its record: a default that could not be written
+    /// yet. A record that could not be read is not replaced by a default and does not count.
+    exposure_unsaved: bool,
 }
 
 impl Entry {
     fn new(label: Option<String>) -> Self {
         Self {
+            exposure: Exposure::with_topic(String::new()),
+            exposure_unsaved: false,
             label,
             state: NodeState::Subscribing,
             phase: Phase::Idle,
@@ -90,6 +98,10 @@ impl Entry {
 
     pub(crate) const fn state(&self) -> NodeState {
         self.state
+    }
+
+    pub(crate) const fn exposure(&self) -> &Exposure {
+        &self.exposure
     }
 
     pub(crate) const fn structure(&self) -> &NodeStructure {
@@ -484,6 +496,9 @@ impl Model {
         };
         let mut problems = Vec::new();
         let mut nodes = BTreeMap::new();
+        // The nodes whose exposure is to be derived, each with whether the default is to be
+        // written: not when a record is there that could not be read.
+        let mut underived = Vec::new();
         for node in ids {
             let mut entry = Entry::new(load_record(
                 &*storage,
@@ -546,6 +561,17 @@ impl Model {
                     .clusters
                     .retain(|_, content| !content.attributes.is_empty());
             }
+            let known = problems.len();
+            match load_record(
+                &*storage,
+                &mut problems,
+                node,
+                RecordKind::Exposure,
+                record::decode_exposure,
+            ) {
+                Some(exposure) => entry.exposure = exposure,
+                None => underived.push((node, problems.len() == known)),
+            }
             entry.structure = entry.derive();
             if entry.prune_uncovered() {
                 // The values record is older than the structure record: it still held values
@@ -559,15 +585,116 @@ impl Model {
             );
             nodes.insert(node, entry);
         }
-        Ok((
-            Self {
-                storage,
-                nodes,
-                events: VecDeque::new(),
-                reads: Vec::new(),
-            },
-            problems,
-        ))
+        let mut model = Self {
+            storage,
+            nodes,
+            events: VecDeque::new(),
+            reads: Vec::new(),
+        };
+        // Two stored nodes with one topic: the later one gets a derived name.
+        let mut seen: Vec<&str> = Vec::new();
+        let mut doubles = Vec::new();
+        for (node, entry) in &model.nodes {
+            if underived.iter().any(|(other, _)| other == node) {
+                continue;
+            }
+            if seen.contains(&entry.exposure.topic.as_str()) {
+                doubles.push(*node);
+            } else {
+                seen.push(&entry.exposure.topic);
+            }
+        }
+        for node in doubles {
+            log::warn!("node {node} has the topic name of another node and gets a new one");
+            if let Some(entry) = model.nodes.get_mut(&node) {
+                entry.exposure.topic = String::new();
+            }
+            underived.push((node, true));
+        }
+        // Nodes without a record, from before these settings existed: the defaults, the
+        // topic from the label they have now, written at once.
+        for (node, store) in underived {
+            let Some(entry) = model.nodes.get(&node) else {
+                continue;
+            };
+            let topic = exposure::derive_topic(node, entry.label(), |topic| {
+                model.topic_owner(topic).is_some()
+            });
+            let Some(entry) = model.nodes.get_mut(&node) else {
+                continue;
+            };
+            entry.exposure.topic = topic;
+            entry.exposure_unsaved = store;
+            if store {
+                model.save_exposure(node);
+            }
+        }
+        Ok((model, problems))
+    }
+
+    /// The node that has this topic name.
+    fn topic_owner(&self, topic: &str) -> Option<NodeId> {
+        self.nodes
+            .iter()
+            .find(|(_, entry)| entry.exposure.topic == topic)
+            .map(|(node, _)| *node)
+    }
+
+    /// Writes the exposure record of a node whose record is behind.
+    fn save_exposure(&mut self, node: NodeId) {
+        let Some(entry) = self.nodes.get_mut(&node) else {
+            return;
+        };
+        if !entry.exposure_unsaved {
+            return;
+        }
+        match self.storage.store(
+            &RecordKind::Exposure.key(node),
+            &record::encode_exposure(&entry.exposure),
+        ) {
+            Ok(()) => entry.exposure_unsaved = false,
+            Err(error) => self.storage_failed(Some(node), error),
+        }
+    }
+
+    /// Checks a change of the exposure of `node`, or with `None` the settings of a node
+    /// that is still to be added: the topic it names is a topic name and no other node has
+    /// it.
+    pub(crate) fn check_exposure(
+        &self,
+        node: Option<NodeId>,
+        change: &ExposureChange,
+    ) -> Result<(), Error> {
+        let Some(topic) = &change.topic else {
+            return Ok(());
+        };
+        exposure::check_topic(topic).map_err(Error::InvalidTopic)?;
+        match self.topic_owner(topic) {
+            Some(owner) if Some(owner) != node => Err(Error::TopicTaken { node: owner }),
+            _ => Ok(()),
+        }
+    }
+
+    /// Changes the exposure of a node; written at once. Returns the settings before.
+    pub(crate) fn set_exposure(
+        &mut self,
+        node: NodeId,
+        change: &ExposureChange,
+    ) -> Result<Exposure, Error> {
+        let Some(entry) = self.nodes.get(&node) else {
+            return Err(Error::UnknownNode(node));
+        };
+        self.check_exposure(Some(node), change)?;
+        let exposure = entry.exposure.changed(change);
+        self.storage.store(
+            &RecordKind::Exposure.key(node),
+            &record::encode_exposure(&exposure),
+        )?;
+        let Some(entry) = self.nodes.get_mut(&node) else {
+            return Err(Error::UnknownNode(node));
+        };
+        entry.exposure_unsaved = false;
+        Ok(core::mem::replace(&mut entry.exposure, exposure))
     }
 
     pub(crate) fn nodes(&self) -> impl Iterator<Item = (NodeId, &Entry)> {
@@ -591,8 +718,20 @@ impl Model {
         }
     }
 
-    /// Adds a node. The index and the label are written before the node counts as known.
+    /// Adds a node with the default exposure.
     pub(crate) fn add(&mut self, node: NodeId, label: Option<String>) -> Result<(), Error> {
+        self.add_exposed(node, label, &ExposureChange::default())
+    }
+
+    /// Adds a node. The index, the label and the exposure are written before the node counts
+    /// as known. A topic `exposure` names is taken as it is when it is a topic name no other
+    /// node has; otherwise, and without one, the topic is derived from the label.
+    pub(crate) fn add_exposed(
+        &mut self,
+        node: NodeId,
+        label: Option<String>,
+        exposure: &ExposureChange,
+    ) -> Result<(), Error> {
         if !node.is_operational() {
             return Err(Error::InvalidNodeId(node));
         }
@@ -603,8 +742,24 @@ impl Model {
         for kind in [RecordKind::Structure, RecordKind::Values] {
             self.storage.remove(&kind.key(node))?;
         }
+        let topic = match &exposure.topic {
+            Some(topic) if self.check_exposure(None, exposure).is_ok() => topic.clone(),
+            _ => exposure::derive_topic(node, label.as_deref(), |topic| {
+                self.topic_owner(topic).is_some()
+            }),
+        };
+        let exposure = Exposure::with_topic(topic).changed(&ExposureChange {
+            topic: None,
+            ..exposure.clone()
+        });
+        self.storage.store(
+            &RecordKind::Exposure.key(node),
+            &record::encode_exposure(&exposure),
+        )?;
         self.store_label(node, label.as_deref())?;
-        self.nodes.insert(node, Entry::new(label));
+        let mut entry = Entry::new(label);
+        entry.exposure = exposure;
+        self.nodes.insert(node, entry);
         if let Err(error) = self.store_index() {
             self.nodes.remove(&node);
             return Err(error.into());
@@ -955,6 +1110,15 @@ impl Model {
                     .store(&RecordKind::Structure.key(node), &entry.structure_record())
                 {
                     Ok(()) => entry.structure_unsaved = false,
+                    Err(error) => first = first.and(Err(error)),
+                }
+            }
+            if entry.exposure_unsaved {
+                match self.storage.store(
+                    &RecordKind::Exposure.key(node),
+                    &record::encode_exposure(&entry.exposure),
+                ) {
+                    Ok(()) => entry.exposure_unsaved = false,
                     Err(error) => first = first.and(Err(error)),
                 }
             }

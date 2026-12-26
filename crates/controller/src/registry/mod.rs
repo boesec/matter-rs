@@ -56,6 +56,7 @@
 //! | What | When |
 //! |---|---|
 //! | The list of nodes and a node's label | At once, before [`Registry::add`] or [`Registry::set_label`] returns. |
+//! | How a node is shown to the outside ([`exposure`]) | At once, before [`Registry::add_exposed`] or [`Registry::set_exposure`] returns; the defaults of a node that has no record when the registry is loaded. |
 //! | The structure of a node (the attributes it is read from) | At once when it changes; after a priming, when the priming ends. |
 //! | The last values of a node, the data versions and the event watermark | Collected: [`VALUE_SAVE_INTERVAL`] after the first change since the last write, and by [`Registry::flush`]. A report never writes by itself, and nothing is written while nothing changed. |
 //!
@@ -81,7 +82,7 @@
 //! # Removing a node
 //!
 //! [`Registry::remove`] always ends with the node gone from the registry and from the
-//! storage. It first asks the device to drop the controller's fabric. When the device cannot
+//! storage, its settings included. It first asks the device to drop the controller's fabric. When the device cannot
 //! be reached or refuses, the node is forgotten all the same and
 //! [`RegistryEvent::Removed`] says that the fabric may remain on the device
 //! ([`FabricRemoval::MayRemain`], with the engine's error) until the device is reset. A node
@@ -118,11 +119,13 @@ use matter_rs_engine::{
 };
 
 mod driver;
+pub mod exposure;
 mod model;
 pub mod record;
 pub mod structure;
 
 pub use driver::{NodeView, Registry, RegistryConfig};
+pub use exposure::{Bridged, Exposure, ExposureChange, TopicError};
 pub use record::{RecordError, RecordKind};
 pub use structure::{ClusterStructure, EndpointStructure, NodeStructure};
 
