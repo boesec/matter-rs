@@ -10,9 +10,12 @@
 mod common;
 
 use std::fs;
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,6 +25,8 @@ use rumqttc::{Client, Event, Incoming, MqttOptions, QoS};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_matter-rs");
 const WAIT: Duration = Duration::from_secs(10);
+/// The pause after a lost connection to the test broker.
+const RETRY: Duration = Duration::from_millis(50);
 
 fn scratch(name: &str) -> PathBuf {
     let directory =
@@ -76,29 +81,149 @@ fn the_helper_refuses_a_broker_that_lost_its_port() {
 /// Plays `Zigbee2MQTT`: publishes `payload` retained on `topic` and returns once the broker has
 /// acknowledged it.
 fn retain(port: u16, topic: &str, payload: Vec<u8>) {
-    let mut options = MqttOptions::new("zigbee2mqtt", "127.0.0.1", port);
+    if let Err(failure) = retain_within(port, topic, payload, WAIT) {
+        panic!("{failure}");
+    }
+}
+
+/// [`retain`] with its deadline `limit` from now. A lost connection does not end the wait: the
+/// client connects again and publishes again, because the message of the old session is gone
+/// and a repeated retained publish changes nothing. The error names the last connection error.
+fn retain_within(port: u16, topic: &str, payload: Vec<u8>, limit: Duration) -> Result<(), String> {
+    static CLIENTS: AtomicU64 = AtomicU64::new(0);
+
+    let deadline = Instant::now() + limit;
+    // An id of its own for every call: rumqttd replaces a connection whose id connects again,
+    // and the late end of the replaced one can then close the new one.
+    let id = format!("zigbee2mqtt-{}", CLIENTS.fetch_add(1, Ordering::Relaxed));
+    let mut options = MqttOptions::new(id, "127.0.0.1", port);
     options.set_keep_alive(Duration::from_secs(5));
     options.set_max_packet_size(1024 * 1024, 1024 * 1024);
+    // The connection is driven here, so every error it meets is seen here. No `DISCONNECT` is
+    // sent at the end, the socket is just closed: rumqttd takes both as ends of the connection
+    // and can apply the second one to the next client.
     let (client, mut connection) = Client::new(options, 16);
-    let (acknowledged_tx, acknowledged) = mpsc::channel();
-    thread::spawn(move || {
-        for event in connection.iter() {
-            match event {
-                Ok(Event::Incoming(Incoming::PubAck(_))) => {
-                    let _ = acknowledged_tx.send(());
-                }
-                Ok(_) => {}
-                Err(_) => return,
+    let mut last_error = None;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match connection.recv_timeout(remaining) {
+            Ok(Ok(Event::Incoming(Incoming::ConnAck(_)))) => client
+                .try_publish(topic, QoS::AtLeastOnce, true, payload.clone())
+                .map_err(|error| format!("cannot queue the message for {topic}: {error}"))?,
+            Ok(Ok(Event::Incoming(Incoming::PubAck(_)))) => return Ok(()),
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                last_error = Some(error.to_string());
+                // The next call connects again at once; do not spin while that keeps failing.
+                thread::sleep(RETRY.min(deadline.saturating_duration_since(Instant::now())));
             }
+            Err(_) => break,
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+    }
+    Err(format!(
+        "the broker did not acknowledge the retained message on {topic} within {limit:?}; \
+         last connection error: {}",
+        last_error.as_deref().unwrap_or("none")
+    ))
+}
+
+/// Reads the `CONNECT` packet of a client and answers it with `CONNACK` and `code`.
+fn answer_connect(stream: &mut TcpStream, code: u8) -> io::Result<()> {
+    let mut header = [0_u8; 2];
+    stream.read_exact(&mut header)?;
+    // The test clients send less than 128 bytes, so the length is the one byte.
+    stream.read_exact(&mut vec![0_u8; usize::from(header[1])])?;
+    stream.write_all(&[0x20, 2, 0, code])
+}
+
+/// Listens on a free loopback port and hands every connection, numbered from 0, to `serve`.
+fn front(mut serve: impl FnMut(usize, TcpStream) + Send + 'static) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind the front");
+    let port = listener.local_addr().expect("local address").port();
+    thread::spawn(move || {
+        for (number, stream) in listener.incoming().enumerate() {
+            serve(number, stream.expect("accept a connection"));
         }
     });
+    port
+}
+
+/// Passes the bytes of `client` to the broker at `port` and back, until either side closes.
+fn forward(client: TcpStream, port: u16) {
+    let broker = TcpStream::connect(("127.0.0.1", port)).expect("connect to the broker");
+    for (from, to) in [(&client, &broker), (&broker, &client)] {
+        let mut from = from.try_clone().expect("clone the stream");
+        let mut to = to.try_clone().expect("clone the stream");
+        thread::spawn(move || {
+            let _ = io::copy(&mut from, &mut to);
+            let _ = to.shutdown(Shutdown::Both);
+        });
+    }
+}
+
+#[test]
+fn retain_publishes_again_after_a_connection_lost_before_the_acknowledgement() {
+    let broker = start_broker();
+    let (lost_tx, lost) = mpsc::channel();
+    let port = front(move |number, mut stream| {
+        if number > 0 {
+            forward(stream, broker);
+            return;
+        }
+        // The first connection is accepted and dropped once the message is on its way.
+        answer_connect(&mut stream, 0).expect("accept the first client");
+        stream.read_exact(&mut [0_u8]).expect("the publish starts");
+        lost_tx.send(()).expect("report the lost connection");
+    });
+    retain(port, "lost/first", b"kept".to_vec());
+    lost.try_recv().expect("the first connection was lost");
+
+    // The broker itself has the message: a new subscriber gets it.
+    let options = MqttOptions::new("reader", "127.0.0.1", broker);
+    let (client, mut connection) = Client::new(options, 16);
     client
-        .publish(topic, QoS::AtLeastOnce, true, payload)
-        .expect("queue the device list");
-    acknowledged
-        .recv_timeout(WAIT)
-        .expect("the broker acknowledges the retained device list");
-    client.disconnect().expect("disconnect");
+        .subscribe("lost/first", QoS::AtMostOnce)
+        .expect("subscribe");
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let event = connection
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("the retained message arrives")
+            .expect("the reader stays connected");
+        if let Event::Incoming(Incoming::Publish(publish)) = event {
+            assert_eq!(&publish.payload[..], b"kept");
+            break;
+        }
+    }
+}
+
+#[test]
+fn retain_names_the_last_connection_error_at_its_deadline() {
+    let attempts = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&attempts);
+    // Every client is refused, with a reason that reads the same on every platform.
+    let port = front(move |_, mut stream| {
+        counted.fetch_add(1, Ordering::Relaxed);
+        // 5: not authorized.
+        let _ = answer_connect(&mut stream, 5);
+    });
+    let limit = Duration::from_millis(500);
+    let failure = retain_within(port, "never/acknowledged", b"lost".to_vec(), limit)
+        .expect_err("nothing acknowledges");
+    assert!(
+        failure.contains("never/acknowledged") && failure.contains("NotAuthorized"),
+        "{failure}"
+    );
+    // It kept trying, with a pause between the attempts.
+    let attempts = attempts.load(Ordering::Relaxed);
+    let most = limit.as_millis() / RETRY.as_millis() + 1;
+    assert!(
+        attempts > 1 && u128::from(attempts) <= most,
+        "{attempts} attempts"
+    );
 }
 
 /// A starter configuration with an MQTT adapter on the broker at `port`; `head` goes before the
