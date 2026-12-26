@@ -608,6 +608,26 @@ fn cluster_view(
     }
 }
 
+/// Takes the answer to starting or cancelling a commissioning. It may come after the page was
+/// left: the signals are gone then, which setting them does not mind, and so is the callback,
+/// which `run` would panic about.
+fn commissioning_answered(
+    answer: Result<Commissioning, Failure>,
+    board: RwSignal<Board>,
+    outcome: Outcome,
+    on_change: Callback<()>,
+    busy: RwSignal<bool>,
+) {
+    match answer {
+        Ok(commissioning) => {
+            board.update(|board| board.commissioning_answered(commissioning));
+        }
+        Err(failure) => outcome.set(Some(refusal(&failure))),
+    }
+    let _ = on_change.try_run(());
+    busy.set(false);
+}
+
 /// Commissioning a device: the form, and the commissioning that runs or ended last.
 #[component]
 fn CommissionView(
@@ -624,16 +644,7 @@ fn CommissionView(
     let lost = Memo::new(move |_| board.with(Board::is_lost));
     let commissioning = Memo::new(move |_| board.with(|board| board.commissioning().cloned()));
 
-    let started = move |answer: Result<Commissioning, Failure>| {
-        match answer {
-            Ok(commissioning) => {
-                board.update(|board| board.commissioning_answered(commissioning));
-            }
-            Err(failure) => outcome.set(Some(refusal(&failure))),
-        }
-        on_change.run(());
-        busy.set(false);
-    };
+    let started = move |answer| commissioning_answered(answer, board, outcome, on_change, busy);
     let submit = move |event: ev::SubmitEvent| {
         event.prevent_default();
         let (Some(code), Some(label)) = (code.get_untracked(), label.get_untracked()) else {
@@ -890,5 +901,45 @@ fn removals_view(removals: Vec<Removal>) -> impl IntoView {
             <h3>"Removed nodes"</h3>
             <ul class="diagnostics">{rows}</ul>
         </section>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use leptos::prelude::*;
+    use matter_rs_ui_core::api::Failure;
+    use matter_rs_ui_core::controller::{Board, Commissioning};
+
+    use super::commissioning_answered;
+
+    #[test]
+    fn an_answer_that_comes_after_the_page_was_left_does_no_harm() {
+        let asked = Arc::new(AtomicU32::new(0));
+        let count = Arc::clone(&asked);
+        let owner = Owner::new();
+        let (board, outcome, on_change, busy) = owner.with(|| {
+            (
+                RwSignal::new(Board::default()),
+                RwSignal::new(None),
+                Callback::new(move |()| {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }),
+                RwSignal::new(true),
+            )
+        });
+        let answer = |answer| commissioning_answered(answer, board, outcome, on_change, busy);
+        // While the page is there, the state is asked for again and the form is free.
+        answer(Ok(Commissioning::default()));
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+        assert!(!busy.get_untracked());
+
+        owner.cleanup();
+        assert!(busy.is_disposed(), "the page was not left");
+        answer(Ok(Commissioning::default()));
+        answer(Err(Failure::unreachable("down")));
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
     }
 }
