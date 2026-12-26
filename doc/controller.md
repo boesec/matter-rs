@@ -210,19 +210,23 @@ discovery are described in the [MQTT contract](mqtt.md#6-the-devices-of-the-cont
 **Bridged on.** A part that is bridged on is a bridged device of the node, like a device of an
 adapter: one bridged device per part, named after the node (and the part's label, where the
 device gives one). It has the values the device reports and is reachable while the device
-answers. A command of a controller of an ecosystem is passed on to the device and answered
-when the device has answered: what the device refuses, and what does not reach it, fails at
-that controller. The bridged device keeps its endpoint number over restarts of the service
-and when the node gets another name, and it is gone when bridging is switched off for the part or the node is removed. A part
-appears once the device has reported the values its kind needs. Every part that is bridged on
-takes an endpoint of the node, as a configured device does. Without `node.max_endpoints` the
-node has room for a quarter more endpoints than the configured devices need, at least 16; set
-[`node.max_endpoints`](config.md#node) with room for the parts that are to be bridged on. A
-part that finds no room is not bridged on, which the log says at `warn`, once; the others are
-not concerned. It is tried again when room appears, whether or not its device reports anything:
-at once when another part of a controlled device is taken off the node, and once a minute for
-endpoints that configured devices have given up. Parts that wait are tried in the order of
-their node id and endpoint, and come before a part that is switched on at that moment.
+answers. When the node gets another name (`matter-rs nodes label`), so do its bridged devices:
+they stay on the node, and the ecosystems are told the new name. A name an ecosystem gave a
+bridged device itself, where it writes the name to the device, stays instead, whatever the node
+is called from then on; it ends when bridging is switched off for the part or the node is
+removed. A command of a controller of an ecosystem is passed on to the device and answered when
+the device has answered: what the device refuses, and what does not reach it, fails at that
+controller. The bridged device keeps its endpoint number over restarts of the service, and it is
+gone when bridging is switched off for the part or the node is removed. A part appears once the
+device has reported the values its kind needs. Every part that is bridged on takes an endpoint
+of the node, as a configured device does. Without `node.max_endpoints` the node has room for a
+quarter more endpoints than the configured devices need, at least 16; set
+[`node.max_endpoints`](config.md#node) with room for the parts that are to be bridged on. A part
+that finds no room is not bridged on, which the log says at `warn`, once; the others are not
+concerned. It is tried again when room appears, whether or not its device reports anything: at
+once when another part of a controlled device is taken off the node, and once a minute for
+endpoints that configured devices have given up. Parts that wait are tried in the order of their
+node id and endpoint, and come before a part that is switched on at that moment.
 
 Whether a part that is switched on really is bridged on is said by `matter-rs nodes expose
 <node>` in the column `BRIDGED`, by the management API as the part's `outcome` and by the web UI:

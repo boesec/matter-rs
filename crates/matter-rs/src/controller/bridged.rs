@@ -16,8 +16,9 @@
 //! - A part that is switched off, whose node is removed or whose endpoint is gone is
 //!   *forgotten*: its endpoint number is free again. A device that is merely absent stays,
 //!   marked unreachable.
-//! - A node that gets another name keeps the endpoints of its parts: the bridged device is
-//!   added anew under its key. A part that becomes another kind is a new device.
+//! - A node that gets another name gives it to the bridged devices of its parts, which stay
+//!   on the node. A name an ecosystem wrote on one of them stays, as the bridge keeps it
+//!   ([`DeviceHandle::set_name`]). A part that becomes another kind is a new device.
 //! - Commands of the Matter controllers are passed to the device and answered only when the
 //!   device has taken them (`confirm_commands`), so a refusal arrives at the ecosystem. A
 //!   command does not wait for another node's: every command is carried in a task of its
@@ -96,8 +97,9 @@ fn status_of(error: &SetError) -> Status {
     }
 }
 
-/// What a bridged device was added as; it is added anew when this changes.
-#[derive(Debug, Clone, PartialEq)]
+/// What a bridged device was added as. It takes another name while it is there; with another
+/// kind or other features it is a new device.
+#[derive(Debug, Clone)]
 struct Shape {
     kind: DeviceKind,
     features: Vec<PartFeature>,
@@ -179,20 +181,20 @@ impl Bridging {
         }
     }
 
-    /// Takes the bridged device of a part off the node; its endpoint number stays its own.
-    async fn take_off(&mut self, node: NodeId, endpoint: EndpointId) {
-        self.added.remove(&(node, endpoint));
-        self.outcomes.forget(node, endpoint);
-        let Some(key) = key_of(node, endpoint) else {
+    /// Gives the bridged device of a part another name while it stays on the node. When the
+    /// bridge does not take it, the next state of the node tries it again.
+    async fn rename(&mut self, node: NodeId, endpoint: EndpointId, name: String) {
+        let Some(added) = self.added.get_mut(&(node, endpoint)) else {
             return;
         };
-        if let Err(error) = self.registrar.remove(&key).await {
-            debug!(
+        match added.handle.set_name(name.as_str()).await {
+            Ok(()) => added.shape.name = name,
+            Err(error) => debug!(
                 node = node.raw(),
                 endpoint = endpoint.raw(),
                 %error,
-                "a bridged part could not be taken off"
-            );
+                "a bridged part did not get its new name"
+            ),
         }
     }
 
@@ -323,16 +325,13 @@ impl Bridging {
             let shape = shape_of(state, part);
             let current = self.added.get(&(node, part.endpoint));
             match current {
-                Some(added) if added.shape == shape => {
-                    self.values_of(state, part.endpoint).await;
-                }
                 Some(added)
                     if added.shape.kind == shape.kind && added.shape.features == shape.features =>
                 {
-                    // Another name only: the same device, added anew on the endpoint it has,
-                    // so that an ecosystem keeps what it knows about it.
-                    self.take_off(node, part.endpoint).await;
-                    self.add(state, part, shape).await;
+                    if added.shape.name != shape.name {
+                        self.rename(node, part.endpoint, shape.name).await;
+                    }
+                    self.values_of(state, part.endpoint).await;
                 }
                 Some(_) => {
                     // Another kind or other features: a new device.

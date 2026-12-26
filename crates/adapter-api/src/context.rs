@@ -471,7 +471,9 @@ mod bridge {
         ///
         /// - `added`: add the device ([`add`](Self::add)) and serve it.
         /// - `changed`: the definition of a device it serves differs. [`add`](Self::add) with
-        ///   the new specification replaces the device and keeps its endpoint numbers.
+        ///   the new specification replaces the device and keeps its endpoint numbers. Where
+        ///   only the name differs, [`DeviceHandle::set_name`] is enough: the device stays on
+        ///   the node.
         /// - `removed`: the host has forgotten these devices already (their endpoints, numbers
         ///   and persisted values are gone, and so is this adapter's ownership); the adapter
         ///   drops what it keeps for them. A value it still reports for one in the meantime

@@ -26,7 +26,7 @@ use matter_rs_engine::testing::{EmittedEvent, FakeEngine, block_on};
 use matter_rs_engine::{
     Attestation, AttributeId, BoxFuture, ClusterDescription, ClusterId, CommandId,
     EndpointDescription, EndpointId, MemoryStorage, NetworkConfig, NodeIdentity, ProductId,
-    Response, Secret, Status, Storage, Value, VendorId, bridged_device,
+    Response, Secret, Status, Storage, StorageError, Value, VendorId, bridged_device,
 };
 
 fn identity() -> NodeIdentity {
@@ -106,13 +106,23 @@ impl Harness {
     }
 
     fn start_on(storage: Arc<MemoryStorage>, options: Options) -> Self {
+        let used = Arc::clone(&storage) as Arc<dyn Storage>;
+        Self::start_through(used, storage, options)
+    }
+
+    /// Starts the bridge on `used`, which keeps what it is given in `storage`.
+    fn start_through(
+        used: Arc<dyn Storage>,
+        storage: Arc<MemoryStorage>,
+        options: Options,
+    ) -> Self {
         let fake = FakeEngine::new();
         let bridge = block_on(Bridge::start_with(
             Box::new(fake.clone()),
             identity(),
             NetworkConfig::default(),
             Attestation::Test,
-            Arc::clone(&storage) as Arc<dyn Storage>,
+            used,
             options,
         ))
         .expect("the bridge starts");
@@ -1171,6 +1181,213 @@ fn node_label_write_is_rename() {
         Some(Value::from("Kitchen strip"))
     );
     second.stop();
+}
+
+/// What a subscriber is told about since `mark`, a length of the engine's attribute log.
+fn told_since(harness: &Harness, mark: usize) -> Vec<(EndpointId, ClusterId, AttributeId, Value)> {
+    harness.fake.attribute_log()[mark..]
+        .iter()
+        .map(|a| (a.endpoint, a.cluster, a.attribute, a.value.clone()))
+        .collect()
+}
+
+fn name_on(harness: &Harness, endpoint: u16) -> Option<Value> {
+    harness
+        .fake
+        .read(ep(endpoint), bdbi::CLUSTER, bdbi::NODE_LABEL)
+}
+
+/// Another name for a device on the node: its `NodeLabel` changes, and nothing else does.
+#[test]
+fn a_device_gets_another_name_in_place() {
+    let harness = Harness::start();
+    let lamp = harness.on_off_light("lamp", true);
+    let (spec, initial) = composed_strip();
+    let strip = harness.add(spec, initial);
+    let before = harness.fake.endpoints();
+    let mark = harness.fake.attribute_log().len();
+
+    block_on(lamp.set_name("Hall lamp")).unwrap();
+    block_on(strip.set_name("Kitchen strip")).unwrap();
+    // On the one endpoint of the lamp and on the parent of the composed device.
+    let label = |endpoint, name| (ep(endpoint), bdbi::CLUSTER, bdbi::NODE_LABEL, name);
+    assert_eq!(
+        told_since(&harness, mark),
+        vec![
+            label(2, Value::from("Hall lamp")),
+            label(3, Value::from("Kitchen strip")),
+        ]
+    );
+    let numbers = |endpoints: Vec<EndpointDescription>| -> Vec<EndpointId> {
+        endpoints.iter().map(|e| e.id).collect()
+    };
+    assert_eq!(numbers(harness.fake.endpoints()), numbers(before));
+    assert_eq!(lamp.value(0, Attribute::OnOff), Some(Value::Bool(true)));
+    assert_eq!(lamp.spec().unwrap().name, "Hall lamp");
+    assert_eq!(strip.spec().unwrap().name, "Kitchen strip");
+    harness.no_command();
+
+    // The name it has: nothing to tell. 32 characters are a name, 33 are none, as for a
+    // device that is added.
+    let mark = harness.fake.attribute_log().len();
+    block_on(lamp.set_name("Hall lamp")).unwrap();
+    assert!(told_since(&harness, mark).is_empty());
+    let error = block_on(lamp.set_name("ü".repeat(33))).unwrap_err();
+    let refused = DeviceSpec::single(key("other"), "ü".repeat(33), DeviceKind::OnOffLight);
+    let initial = InitialValues::new().value(Attribute::OnOff, true);
+    let Err(Error::InvalidSpec { reason, .. }) =
+        block_on(harness.bridge.add_device(refused, initial))
+    else {
+        panic!("a name of 33 characters was added");
+    };
+    assert_eq!(
+        error,
+        Error::InvalidSpec {
+            key: key("lamp"),
+            reason
+        }
+    );
+    assert_eq!(name_on(&harness, 2), Some(Value::from("Hall lamp")));
+    assert_eq!(lamp.spec().unwrap().name, "Hall lamp");
+    let longest = "ü".repeat(32);
+    block_on(lamp.set_name(longest.as_str())).unwrap();
+    assert_eq!(name_on(&harness, 2), Some(Value::from(longest.as_str())));
+
+    block_on(harness.bridge.remove_device(&key("lamp"))).unwrap();
+    assert_eq!(
+        block_on(lamp.set_name("Gone")),
+        Err(Error::UnknownDevice(key("lamp")))
+    );
+    // The name is the adapter's to keep: the device has the one it is added with.
+    harness.on_off_light("lamp", true);
+    assert_eq!(name_on(&harness, 2), Some(Value::from("lamp")));
+    harness.stop();
+}
+
+/// The name a controller wrote goes before every name of the adapter: when the device is added
+/// again with another one, when it gets another one in place, and over a restart. It ends with
+/// the device or with a reset of the node.
+#[test]
+fn a_name_a_controller_wrote_goes_before_the_adapters() {
+    let storage = Arc::new(MemoryStorage::new());
+    let harness = Harness::start_on(Arc::clone(&storage), Options::default());
+    let named = |harness: &Harness, name: &str| {
+        harness.add(
+            DeviceSpec::single(key("lamp"), name, DeviceKind::OnOffLight),
+            InitialValues::new().value(Attribute::OnOff, false),
+        )
+    };
+    named(&harness, "Lamp");
+    let written = Value::from("Reading lamp");
+    let status = harness.write(2, bdbi::CLUSTER, bdbi::NODE_LABEL, written.clone());
+    assert_eq!(status, Status::Success);
+    harness.next_command();
+
+    // Added again with another name.
+    block_on(harness.bridge.remove_device(&key("lamp"))).unwrap();
+    let lamp = named(&harness, "Desk");
+    assert_eq!(name_on(&harness, 2), Some(written.clone()));
+    // Another name in place: the same, and there is nothing to tell.
+    let mark = harness.fake.attribute_log().len();
+    block_on(lamp.set_name("Shelf")).unwrap();
+    assert_eq!(name_on(&harness, 2), Some(written.clone()));
+    assert!(told_since(&harness, mark).is_empty());
+    assert_eq!(lamp.spec().unwrap().name, "Shelf");
+    harness.stop();
+
+    let second = Harness::start_on(Arc::clone(&storage), Options::default());
+    let lamp = named(&second, "Shelf");
+    assert_eq!(name_on(&second, 2), Some(written.clone()));
+    block_on(lamp.set_name("Window")).unwrap();
+    assert_eq!(name_on(&second, 2), Some(written.clone()));
+    // A forgotten device is a new one.
+    block_on(second.bridge.forget_device(&key("lamp"))).unwrap();
+    let lamp = named(&second, "Window");
+    let endpoint = lamp.endpoints().unwrap()[0].endpoint.raw();
+    assert_eq!(name_on(&second, endpoint), Some(Value::from("Window")));
+    // So is every device after a reset of the node.
+    second.write(endpoint, bdbi::CLUSTER, bdbi::NODE_LABEL, written);
+    block_on(second.bridge.factory_reset()).unwrap();
+    block_on(lamp.set_name("Window")).unwrap();
+    assert_eq!(name_on(&second, endpoint), Some(Value::from("Window")));
+    second.stop();
+}
+
+/// The parts of a split device are called after it, except one with a name of its own and one
+/// a controller renamed.
+#[test]
+fn another_name_of_a_split_device_renames_the_parts_called_after_it() {
+    let harness = Harness::start();
+    let (mut spec, initial) = split_strip();
+    spec.parts.push(PartSpec::new(DeviceKind::OnOffPlugInUnit));
+    let strip = harness.add(spec, initial.with(3, Attribute::OnOff, false));
+    harness.write(3, bdbi::CLUSTER, bdbi::NODE_LABEL, Value::from("Desk"));
+    let mark = harness.fake.attribute_log().len();
+    block_on(strip.set_name("Hall")).unwrap();
+    let label = |endpoint, name| (ep(endpoint), bdbi::CLUSTER, bdbi::NODE_LABEL, name);
+    assert_eq!(
+        told_since(&harness, mark),
+        vec![
+            label(2, Value::from("Hall 1")),
+            label(5, Value::from("Hall 4")),
+        ]
+    );
+    assert_eq!(name_on(&harness, 3), Some(Value::from("Desk")));
+    assert_eq!(name_on(&harness, 4), Some(Value::from("Strip temperature")));
+    harness.stop();
+}
+
+/// A storage that can refuse to write.
+#[derive(Default)]
+struct RefusingStorage {
+    inner: Arc<MemoryStorage>,
+    refuse: std::sync::atomic::AtomicBool,
+}
+
+impl Storage for RefusingStorage {
+    fn load(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        self.inner.load(key)
+    }
+
+    fn store(&self, key: &str, value: &[u8]) -> Result<(), StorageError> {
+        if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(StorageError::Backend {
+                message: "refused by the test".into(),
+            });
+        }
+        self.inner.store(key, value)
+    }
+
+    fn remove(&self, key: &str) -> Result<(), StorageError> {
+        self.inner.remove(key)
+    }
+}
+
+/// A name that could not be stored was refused to the controller, so it is no name of the
+/// device: the one written before holds, or else the adapter's.
+#[test]
+fn a_refused_name_does_not_go_before_the_adapters() {
+    let storage = Arc::new(RefusingStorage::default());
+    let used = Arc::clone(&storage) as Arc<dyn Storage>;
+    let kept = Arc::clone(&storage.inner);
+    let harness = Harness::start_through(used, kept, Options::default());
+    let first = harness.on_off_light("first", false);
+    let second = harness.on_off_light("second", false);
+    let write = |endpoint, name| {
+        harness.write(endpoint, bdbi::CLUSTER, bdbi::NODE_LABEL, Value::from(name))
+    };
+    assert_eq!(write(3, "Kept"), Status::Success);
+    storage
+        .refuse
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    for endpoint in [2, 3] {
+        assert_eq!(write(endpoint, "Refused"), Status::Failure);
+    }
+    block_on(first.set_name("Hall")).unwrap();
+    block_on(second.set_name("Hall")).unwrap();
+    assert_eq!(name_on(&harness, 2), Some(Value::from("Hall")));
+    assert_eq!(name_on(&harness, 3), Some(Value::from("Kept")));
+    harness.stop();
 }
 
 #[test]

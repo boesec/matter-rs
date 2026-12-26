@@ -349,9 +349,7 @@ fn validate_spec(spec: &DeviceSpec, specs: &mut SharedSpecs) -> Result<(), Error
     if spec.parts.len() > MAX_PARTS {
         return Err(invalid("a device has at most 64 parts"));
     }
-    if spec.name.chars().count() > bdbi::MAX_LABEL_LENGTH {
-        return Err(invalid("the name is longer than 32 characters"));
-    }
+    check_name(&spec.key, &spec.name)?;
     for (index, part) in spec.parts.iter().enumerate() {
         if part
             .label
@@ -406,6 +404,18 @@ fn validate_spec(spec: &DeviceSpec, specs: &mut SharedSpecs) -> Result<(), Error
                 });
             }
         }
+    }
+    Ok(())
+}
+
+/// Whether a device may have this name: the rule for a device that is added and for one that
+/// gets another name.
+pub(crate) fn check_name(key: &DeviceKey, name: &str) -> Result<(), Error> {
+    if name.chars().count() > bdbi::MAX_LABEL_LENGTH {
+        return Err(Error::InvalidSpec {
+            key: key.clone(),
+            reason: String::from("the name is longer than 32 characters"),
+        });
     }
     Ok(())
 }
@@ -488,6 +498,16 @@ fn bdbi_cluster() -> ClusterSpec {
     }
 }
 
+/// The name the specification gives a top endpoint of the device, served as its `NodeLabel`
+/// unless a controller wrote one: the part's own on the endpoint of a part of a split device,
+/// the device's otherwise.
+pub(crate) fn top_name(spec: &DeviceSpec, part: Option<PartIndex>) -> Option<Value> {
+    match part.filter(|_| spec.is_split()) {
+        Some(part) => spec.part_name(part).map(Value::Utf8),
+        None => Some(Value::from(spec.name.as_str())),
+    }
+}
+
 /// The value of an attribute whose initial value follows from the device
 /// ([`Initial::Device`]): the name as `NodeLabel`, the reachability the adapter starts with as
 /// `Reachable`, the [`unique_id`] of the key as `UniqueID`. On the endpoint of a part of a
@@ -504,10 +524,7 @@ fn device_value(
     }
     let split_part = part.filter(|_| spec.is_split());
     if attribute == bdbi::NODE_LABEL {
-        match split_part {
-            Some(part) => spec.part_name(part).map(Value::Utf8),
-            None => Some(Value::from(spec.name.as_str())),
-        }
+        top_name(spec, part)
     } else if attribute == bdbi::REACHABLE {
         Some(Value::Bool(initial.is_reachable()))
     } else if attribute == bdbi::UNIQUE_ID {
