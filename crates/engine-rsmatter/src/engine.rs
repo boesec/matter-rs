@@ -133,6 +133,19 @@ impl RsMatterEngine {
             .flatten()
     }
 
+    /// Ends the running node the way a killed process ends: no shut-down event, no word to
+    /// any peer. For the in-process tests of a restart after a crash.
+    #[cfg(test)]
+    pub(crate) fn halt(&self) {
+        let Some(shared) = self.lock().shared.clone() else {
+            return;
+        };
+        let (reply, done) = Reply::new();
+        if shared.enqueue(Request::Halt(reply)).is_ok() {
+            let _ = matter_rs_engine::testing::block_on(done);
+        }
+    }
+
     /// The UDP port the running node listens on and announces over DNS-SD: the configured
     /// port, or the one the system assigned when the configuration asked for port 0. `None`
     /// when no node runs.

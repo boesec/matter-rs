@@ -46,10 +46,13 @@ use rs_matter::sc::pase::{
     CommWindowState, MAX_COMM_WINDOW_TIMEOUT_SECS, MIN_COMM_WINDOW_TIMEOUT_SECS,
 };
 use rs_matter::transport::MatterBuffers;
+use rs_matter::transport::exchange::Exchange;
 use rs_matter::transport::network::MatterLocalService;
 use rs_matter::transport::network::mdns::builtin::{BuiltinMdns, Host};
+use rs_matter::transport::proto::sc::{SCStatusCodes, sc_write};
+use rs_matter::transport::session::{Session, SessionMode, SessionState};
 use rs_matter::utils::futures::{Coalesce, Either, select, select4};
-use rs_matter::utils::storage::pooled::ByteBuffers;
+use rs_matter::utils::storage::pooled::{Buffers, ByteBuffers};
 
 use crate::attestation::NodeAttestation;
 use crate::changes::{ChangeWatch, Snapshot};
@@ -78,6 +81,11 @@ use crate::tlv::write_event_fields;
 /// How long the interaction model keeps running after the shut-down event, so that subscribers
 /// receive it and deferred persistence can flush.
 const SHUTDOWN_GRACE: embassy_time::Duration = embassy_time::Duration::from_millis(500);
+
+/// How long telling the peers that their sessions are closed may take when the node stops.
+/// The messages are not acknowledged, so this bounds nothing but the time the network takes
+/// to accept them; a peer that is gone costs nothing.
+const GOODBYE_LIMIT: embassy_time::Duration = embassy_time::Duration::from_millis(500);
 
 /// The size of the engine thread's stack: rs-matter's objects live on it.
 pub(crate) const THREAD_STACK_SIZE: usize = 16 * 1024 * 1024;
@@ -346,7 +354,7 @@ fn run_node(
         snapshot(matter, hidden)
     });
     let mut service = pin!(service_loop(
-        shared, &im, matter, &kv, &table, &index, &identity, &changes, &side, stop_reply
+        shared, &im, matter, &crypto, &kv, &table, &index, &identity, &changes, &side, stop_reply
     ));
     let mut side_jobs = pin!(side.run());
     let jobs = select4(&mut transport, &mut mdns_job, &mut respond, &mut im_job).coalesce();
@@ -579,10 +587,11 @@ fn snapshot(matter: &Matter<'_>, hidden: Option<NonZeroU8>) -> Snapshot {
 /// Drains the product's requests, next to rs-matter's jobs, and reports what each request
 /// changed before the next one is handled. Returns when the product stops the node.
 #[allow(clippy::too_many_arguments)]
-async fn service_loop<C, B, T, K, R, O, S, const NS: usize, const NE: usize>(
+async fn service_loop<C, G, B, T, K, R, O, S, const NS: usize, const NE: usize>(
     shared: &Arc<Shared>,
     im: &InteractionModel<'_, C, B, T, K, R, NS, NE>,
     matter: &Matter<'_>,
+    crypto: &G,
     kv: K,
     table: &Rc<RefCell<Table>>,
     index: &KeyIndex,
@@ -593,6 +602,7 @@ async fn service_loop<C, B, T, K, R, O, S, const NS: usize, const NE: usize>(
 ) -> Result<(), rs_matter::error::Error>
 where
     C: Crypto,
+    G: Crypto,
     B: ByteBuffers,
     T: DataModel,
     K: KvBlobStoreAccess + Copy,
@@ -608,6 +618,12 @@ where
                     log::debug!("shut-down event not emitted: {error:?}");
                 }
                 Timer::after(SHUTDOWN_GRACE).await;
+                close_sessions(matter, crypto).await;
+                *stop_reply = Some(reply);
+                return Ok(());
+            }
+            #[cfg(test)]
+            Request::Halt(reply) => {
                 *stop_reply = Some(reply);
                 return Ok(());
             }
@@ -616,6 +632,64 @@ where
             }
         }
         changes.report();
+    }
+}
+
+/// Tells every peer the node has a secure session with that the session is closed.
+///
+/// A node that stops forgets its sessions, and a peer cannot see that: a message on a session
+/// the receiver does not know is dropped without an answer, so a controller would send its
+/// next command into the void and find out when its retransmissions have run out, seconds
+/// later. Told that the session is closed, it sets up a new one for its next message.
+///
+/// The message is the secure channel's `CloseSession` status report, which is sent once and
+/// not acknowledged. The whole of it ends after [`GOODBYE_LIMIT`] at the latest.
+async fn close_sessions<C: Crypto>(matter: &Matter<'_>, crypto: &C) {
+    let sessions: Vec<u32> = matter.with_state(|state| {
+        state
+            .sessions
+            .iter()
+            .filter(|session| {
+                matches!(
+                    session.get_session_mode(),
+                    SessionMode::Case { .. } | SessionMode::Pase { .. }
+                ) && session.state() == SessionState::Active
+            })
+            .map(Session::id)
+            .collect()
+    });
+    if sessions.is_empty() {
+        return;
+    }
+    let transport = matter.transport();
+    let goodbye = async {
+        let mut told = 0_usize;
+        for session in &sessions {
+            let Ok(mut exchange) = Exchange::initiate_for_session(transport, crypto, *session)
+            else {
+                // The session ended by itself in the meantime.
+                continue;
+            };
+            let sent = exchange
+                .send_with(|_, buffer| sc_write(buffer, SCStatusCodes::CloseSession, &[]))
+                .await;
+            match sent {
+                Ok(()) => told += 1,
+                Err(error) => log::debug!("a session not closed: {:?}", error.code()),
+            }
+            // The message is on the network once the transport has given its buffer back.
+            // Its exchange lives until then: the transport encrypts the message when it
+            // sends it, and drops one whose exchange is gone.
+            drop(transport.tx_buffer().get().await);
+        }
+        told
+    };
+    match select(goodbye, Timer::after(GOODBYE_LIMIT)).await {
+        Either::First(told) => log::info!("{told} session(s) closed"),
+        Either::Second(()) => log::warn!(
+            "not every one of {} session(s) was closed in time",
+            sessions.len()
+        ),
     }
 }
 
@@ -765,6 +839,8 @@ async fn handle_request<C, B, T, K, R, S, const NS: usize, const NE: usize>(
             // Handled by the service loop; a stop that lands here would be a logic error.
             reply.complete(Err(Error::NotRunning));
         }
+        #[cfg(test)]
+        Request::Halt(reply) => reply.complete(Err(Error::NotRunning)),
         #[cfg(feature = "controller")]
         Request::Controller(command) => side.handle(command, kv).await,
         #[cfg(test)]
