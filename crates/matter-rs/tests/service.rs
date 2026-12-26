@@ -408,6 +408,60 @@ fn run_on_port_zero_logs_the_bound_port() {
     );
 }
 
+/// What the service says about a bridge that nothing can put a device on.
+const NO_SOURCE: &str = "the bridge has no source of devices";
+
+/// A bridge-mode configuration, whatever mode the other scenarios run in, with `extra`
+/// appended.
+fn bridge_config(directory: &Path, extra: &str) -> PathBuf {
+    let path = directory.join("config.toml");
+    let text = format!(
+        "[node]\npasscode = {PASSCODE}\ndiscriminator = 2049\n\n\
+         [network]\nipv4 = true\nipv6 = false\nport = 0\n\n\
+         [state]\ndir = \"state\"\n\n\
+         [bridge]\n{extra}"
+    );
+    write_private(&path, &text);
+    path
+}
+
+#[test]
+fn a_bridge_without_a_source_of_devices_starts_and_says_so_once() {
+    let directory = scratch("no-source");
+    let config = bridge_config(&directory, "");
+    let service = Service::start(&config);
+    service.wait_for(READY, START_TIMEOUT);
+    let output = service.kill();
+    let said: Vec<&String> = output
+        .iter()
+        .filter(|line| line.contains(NO_SOURCE))
+        .collect();
+    assert_eq!(said.len(), 1, "{}", output.join("\n"));
+    assert!(said[0].contains("WARN"), "{}", said[0]);
+    let reason = if cfg!(feature = "adapter-mqtt") {
+        "no adapter is configured"
+    } else {
+        "this build contains no adapter"
+    };
+    assert!(said[0].contains(reason), "{}", said[0]);
+}
+
+/// The hint comes before the ready line, so that its absence shows once that is there.
+#[cfg(feature = "adapter-mqtt")]
+#[test]
+fn a_bridge_with_an_adapter_says_nothing_about_its_source() {
+    let directory = scratch("with-source");
+    // No broker listens there: the adapter is configured, which is what counts.
+    let config = bridge_config(
+        &directory,
+        "\n[adapters.home]\nkind = \"mqtt\"\nurl = \"mqtt://127.0.0.1:1\"\n",
+    );
+    let service = Service::start(&config);
+    service.wait_for(READY, START_TIMEOUT);
+    let output = service.kill().join("\n");
+    assert!(!output.contains(NO_SOURCE), "{output}");
+}
+
 #[test]
 fn run_keeps_the_unique_id_across_restarts() {
     let directory = scratch("unique-id");
@@ -2553,6 +2607,80 @@ mod controller {
         let (code, text) = run_once(nodes(&state).arg("status"));
         assert_eq!(code, Some(0), "{text}");
         drop(service.kill());
+    }
+
+    /// The controller's own devices are a source: no hint in controller mode, though no
+    /// adapter is configured.
+    #[test]
+    fn controller_mode_without_adapters_is_not_told_it_has_no_source() {
+        let directory = scratch("controller-no-adapter");
+        let config = controller_config(&directory, "");
+        let service = Service::start(&config);
+        service.wait_for(READY, START_TIMEOUT);
+        let output = service.kill().join("\n");
+        assert!(!output.contains(super::NO_SOURCE), "{output}");
+    }
+
+    /// The controller, without any adapter, commissions a device over the network of the
+    /// test: a second service of the same binary, a bridge with the test attestation.
+    #[test]
+    fn controller_mode_commissions_a_device() {
+        const DEVICE_PASSCODE: u32 = 52_184_637;
+        let device_directory = scratch("controller-commission-device");
+        let device_config = device_directory.join("config.toml");
+        write_private(
+            &device_config,
+            &format!(
+                "[node]\npasscode = {DEVICE_PASSCODE}\ndiscriminator = 3331\n\n\
+                 [network]\nipv4 = true\nipv6 = false\nport = 0\n\n\
+                 [state]\ndir = \"state\"\n\n\
+                 [bridge]\n"
+            ),
+        );
+        let (manual_code, _) = pairing_codes(&device_config);
+        let device = Service::start(&device_config);
+        device.wait_for(READY, START_TIMEOUT);
+
+        let directory = scratch("controller-commission");
+        // The device is a development device: its certificates are the test ones.
+        let config = controller_config(
+            &directory,
+            "\n[controller.attestation]\naccept = [\"unknown-root\", \"certificate-expired\", \
+             \"test-declaration-signer\", \"unknown-declaration-signer\"]\n",
+        );
+        let state = directory.join("state");
+        let service = Service::start(&config);
+        service.wait_for(STARTED, START_TIMEOUT);
+
+        let code_file = directory.join("code");
+        write_private(&code_file, &format!("{manual_code}\n"));
+        // The service gives a commissioning up after three minutes, so this ends.
+        let (code, text) = run_once(
+            nodes(&state)
+                .args(["commission", "--label", "device", "--code-file"])
+                .arg(&code_file),
+        );
+        assert_eq!(code, Some(0), "{text}\n{}", service.describe());
+
+        // The node is on the controller's list, and its structure and values arrive.
+        let deadline = Instant::now() + START_TIMEOUT;
+        loop {
+            let (code, list) = json_of(nodes(&state).args(["--json", "list"]));
+            assert_eq!(code, Some(0), "{list}");
+            let entry = &list["nodes"][0];
+            if entry["label"] == "device" && entry["state"] == "subscribed" {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{list}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let (_, status) = json_of(nodes(&state).args(["--json", "status"]));
+        assert_eq!(status["nodes"]["count"], 1, "{status}");
+
+        // The device knows it has been commissioned.
+        device.wait_for("commissioning state changed", START_TIMEOUT);
+        drop(service.kill());
+        drop(device.kill());
     }
 
     #[test]

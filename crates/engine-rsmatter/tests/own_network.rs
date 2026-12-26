@@ -194,7 +194,7 @@ fn the_gate_runs_only_the_tests_in_a_network_of_their_own() {
         "{stdout}"
     );
     let (tests, others) = runners(&stdout);
-    assert_eq!(tests.len(), 4, "{stdout}");
+    assert_eq!(tests.len(), 5, "{stdout}");
     for runner in tests {
         assert!(runner.ends_with("/scripts/own-network.sh"), "{runner}");
         assert!(Path::new(runner).is_absolute(), "{runner}");
@@ -222,7 +222,7 @@ fn the_gate_falls_back_to_the_network_of_the_host() {
             .unwrap_or_else(|| panic!("the gate says what it does: {stdout}"));
         assert!(said.contains(reason), "{said}");
         let (tests, _) = runners(&stdout);
-        assert_eq!(tests, ["none"; 4], "{stdout}");
+        assert_eq!(tests, ["none"; 5], "{stdout}");
     }
 }
 
@@ -230,7 +230,7 @@ fn the_gate_falls_back_to_the_network_of_the_host() {
 fn the_gate_keeps_a_runner_the_caller_chose() {
     let (output, stdout) = gate("preset", &[], true, Some("/my/runner"));
     assert!(output.status.success(), "{stdout}{}", text(&output.stderr));
-    assert_eq!(runners(&stdout).0, ["/my/runner"; 4], "{stdout}");
+    assert_eq!(runners(&stdout).0, ["/my/runner"; 5], "{stdout}");
     assert!(stdout.contains(RUNNER), "{stdout}");
 }
 

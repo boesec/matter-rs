@@ -720,3 +720,42 @@ fn controlled_devices_only_with_the_controller_role() {
         );
     }
 }
+
+/// The MQTT client and broker and the adapter built on them.
+const MQTT_STACK: [&str; 3] = ["matter-rs-adapter-mqtt", "rumqttc", "rumqttd"];
+
+/// The crates that talk D-Bus, and those that bring a Bluetooth host through it.
+const DBUS_STACK: [&str; 8] = [
+    "zbus",
+    "zbus_names",
+    "zvariant",
+    "bluer",
+    "btleplug",
+    "dbus",
+    "dbus-tokio",
+    "libdbus-sys",
+];
+
+/// The minimal controller, the build of `--no-default-features --features role-controller`,
+/// handles devices on the IP network only: it links neither MQTT nor D-Bus.
+#[test]
+fn minimal_controller_has_no_mqtt_and_no_dbus() {
+    let packages = resolved_packages(&["--no-default-features", "--features", "role-controller"]);
+    // Guard against a vacuous pass: this is the controller, and the names are the ones cargo
+    // lists (the default build has the MQTT stack).
+    assert!(packages.contains("matter-rs-controller"), "{packages:?}");
+    let default = resolved_packages(&[]);
+    for name in ["matter-rs-adapter-mqtt", "rumqttc"] {
+        assert!(default.contains(name), "{name} is not what cargo calls it");
+    }
+    let found: Vec<&str> = MQTT_STACK
+        .iter()
+        .chain(&DBUS_STACK)
+        .copied()
+        .filter(|name| packages.contains(*name))
+        .collect();
+    assert!(
+        found.is_empty(),
+        "the minimal controller resolves {found:?}"
+    );
+}

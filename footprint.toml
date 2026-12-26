@@ -32,6 +32,26 @@ max_binary_bytes = 3_437_568
 max_binary_bytes = 3_428_352
 
 [[profile]]
+name = "minimal-controller"
+description = "Controller role without adapters or other optional parts, measured in controller mode with the ledger off (--no-default-features --features role-controller)"
+default_features = false
+features = ["role-controller"]
+mode = "controller"
+
+# The stripped binary, and the resident set size of `matter-rs run` with the starter
+# configuration and no devices, a few seconds after the node is running. Cross targets: the
+# stripped binary only.
+[profile.budget.x86_64-unknown-linux-gnu]
+max_binary_bytes = 8_306_688
+max_rss_bytes = 9_065_472
+
+[profile.budget.aarch64-unknown-linux-musl]
+max_binary_bytes = 6_796_288
+
+[profile.budget.armv7-unknown-linux-musleabihf]
+max_binary_bytes = 6_656_000
+
+[[profile]]
 name = "full-bridge"
 description = "The default features: bridge role, MQTT adapter, journald, JSON logging, schema export"
 default_features = true
