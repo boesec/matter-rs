@@ -44,6 +44,7 @@ mode = "controller"
 
 [controller]
 max_nodes = 128          # the default
+fabric_label = "matter-rs"  # the default: what other ecosystems call this controller
 
 [controller.attestation]
 trust_dir = "paa"        # optional: more trusted root certificates
@@ -280,6 +281,26 @@ ecosystem.
   `device_refused`, with the status it gave. A node the controller does not have is
   `unknown_node`.
 
+### The name of the controller on a device
+
+Other ecosystems list the administrators of a device with the name each one gave its fabric.
+The controller names its own fabric `matter-rs`, or what `controller.fabric_label` says (at
+most 32 bytes of UTF-8 without control characters):
+
+```toml
+[controller]
+fabric_label = "Cellar controller"
+```
+
+- The name is set whenever the subscription of a node stands and the device reports another
+  one: right after a commissioning, for devices that were commissioned earlier and after the
+  key was changed (which takes a restart). A device that has the name already is sent nothing.
+- A device takes a name once: it refuses one that another of its fabrics has. So give each
+  controller of a household a name of its own. A device that refuses stays as it is, is named
+  once in a warning with the reason, and is asked again after the next start.
+- A device that cannot be reached gets the name with its next subscription.
+- `fabric_label = ""` leaves the names on the devices alone, whatever they are.
+
 ### The administrators of a device
 
 ```sh
@@ -289,13 +310,14 @@ matter-rs nodes admins remove 2 3            # asks before it removes
 
 ```text
 INDEX  VENDOR  FABRIC            NODE ID           OURS  LABEL
-1      65521   5A1C0F3E9B2D4471  0000000000000002  yes   -
+1      65521   5A1C0F3E9B2D4471  0000000000000002  yes   matter-rs
 3      24582   00000000000011AA  89ABCDEF01234567  -     Google Home
 ```
 
 `INDEX` is the device's own number for the entry (its fabric index), `VENDOR` the vendor id of
 the administrator, `FABRIC` its fabric id, `NODE ID` the id the device has there and `LABEL`
-what the administrator called its fabric, which many leave empty (this controller does). The
+what the administrator called its fabric, which many leave empty; this controller's is the one
+it [set](#the-name-of-the-controller-on-a-device). The
 entry marked `OURS` is this controller. What a device does not say, and an empty label, is shown
 as `-`; nothing is guessed.
 

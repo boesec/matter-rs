@@ -78,6 +78,7 @@ from harness.controllerservice import (
     summary,
     wait_current,
     wait_for,
+    wait_named,
 )
 from harness.docker import docker_available, image_present, remove_volume, signal_container
 from harness.enginedut import EngineDut
@@ -569,6 +570,9 @@ def test_device_lives_its_whole_life_through_the_command_line(service: Controlle
     shown = cli.node(node)
     assert attribute(shown, ROOT, BASIC_INFORMATION_CLUSTER, VENDOR_ID_ATTRIBUTE) == device.device.vendor_id
     assert attribute(shown, ROOT, BASIC_INFORMATION_CLUSTER, PRODUCT_ID_ATTRIBUTE) == device.device.product_id
+
+    # The device lists our fabric with the label of the configuration, not without a name.
+    wait_named(cli, node, REPORT_TIMEOUT)
 
     since = device.process.mark()
     check_removed(cli, node, cli.remove(node))
