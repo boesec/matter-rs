@@ -153,10 +153,20 @@ either. The handle:
 - `set(part, attribute, value)` reports a new value; the bridge checks type and range and
   notifies subscribed controllers.
 - `set_reachable(bool)` toggles the `Reachable` flag controllers show as "unavailable".
+- `set_name(name)` gives the device another name while it stays on the node; see below.
 - `emit(part, event)` reports switch presses (`DeviceEvent::InitialPress`, `ShortRelease`, ...)
   for a generic switch.
 - `value(part, attribute)` reads what the bridge currently serves, for a resync after restart.
 - `awaited()` lists the attributes added as unknown (see below) that still have no value.
+
+A device that is only called differently from now on needs no second `add`: `set_name` changes
+its `NodeLabel` in place and tells the subscribed controllers, without taking an endpoint off the
+node. The name follows the rules of `DeviceSpec::name` (at most 32 characters); in the split
+layout the parts without a `name` of their own are called after it. **A name a controller wrote
+goes before the adapter's**, whether the adapter adds the device again with another name or calls
+`set_name`: the controller's name stays, also over a restart, until the device is forgotten or
+the node is reset. In the split layout that holds for each part on its own. The bridge does not
+store the adapter's name; after a restart it is the one the device is added with.
 
 A source does not always know a device's state when the adapter adds it (a broker that keeps no
 retained state, for example). Supply such an attribute with

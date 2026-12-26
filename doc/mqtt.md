@@ -460,7 +460,8 @@ applies the change itself, between two messages:
   parts are the same as before, without any when they changed, and unreachable until nothing
   it needs is missing. The topics only this device reads are unsubscribed and subscribed anew,
   so the broker sends their retained messages again, also when the topics are the same as
-  before, and its `query` is published again.
+  before, and its `query` is published again. A name a controller gave the device stays, whatever
+  the new definition calls it.
 - **Every other device is not touched**: no endpoint change, no report to controllers, no new
   subscription, and no message to it is lost or reaches another device because of the change.
 

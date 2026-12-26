@@ -32,8 +32,8 @@ use crate::model::{
 };
 use crate::numbering::{AGGREGATOR, MAP_KEY, NEXT_KEY, Numbering, Slot};
 use crate::plan::{
-    DevicePlan, EndpointPlan, Numbers, PlannedEndpoint, SharedSpecs, Stored, canonical,
-    plan_device_with,
+    DevicePlan, EndpointPlan, Numbers, PlannedEndpoint, SharedSpecs, Stored, canonical, check_name,
+    plan_device_with, top_name,
 };
 use crate::remembered::{self, REMEMBER_INTERVAL, REMEMBERED_KEY, Remembered};
 use crate::semantics::{
@@ -205,6 +205,15 @@ impl Device {
         self.endpoints
             .iter()
             .filter(move |e| !composed || e.plan.part.is_none())
+    }
+
+    /// The name the device has on a top endpoint: what a controller wrote there, else what the
+    /// specification says.
+    fn name_on(&self, top: &PlannedEndpoint) -> Option<Value> {
+        self.persisted
+            .get(&(top.slot_part, bdbi::CLUSTER, bdbi::NODE_LABEL))
+            .cloned()
+            .or_else(|| top_name(&self.spec, top.plan.part))
     }
 
     /// Whether the device is marked reachable. Every top endpoint carries the same flag.
@@ -1667,7 +1676,8 @@ impl DeviceHandle {
         &self.key
     }
 
-    /// The specification the device was added with; the bridge's own reference, not a copy.
+    /// The specification the device was added with, with the name
+    /// [`set_name`](Self::set_name) gave it since; the bridge's own reference, not a copy.
     ///
     /// # Errors
     ///
@@ -1856,6 +1866,81 @@ impl DeviceHandle {
                 .await?;
         }
         Ok(())
+    }
+
+    /// Gives the device another name while it stays on the node: `NodeLabel` changes in place
+    /// and subscribers of the node are told. No endpoint, value or number changes.
+    ///
+    /// The name replaces the one of the [specification](DeviceSpec::name) and is treated like
+    /// it in every respect. It has at most 32 characters. In the split layout it is the name
+    /// the parts without a name of their own are called after ([`DeviceSpec::part_name`]).
+    ///
+    /// A name a controller wrote ([`DeviceCommand::Rename`]) goes before it, exactly as when a
+    /// device is added again with another name: the controller's name stays served, over
+    /// restarts too, until the device is forgotten ([`Bridge::forget_device`]) or the node is
+    /// reset, and nothing is reported. In the split layout that holds for each part on its own.
+    ///
+    /// The bridge does not store the name: after a restart it is the one the adapter adds the
+    /// device with.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::UnknownDevice`]; [`Error::InvalidSpec`] for a name that is too long, which
+    /// changes nothing; the engine's errors, wrapped. After one of those the call may be
+    /// repeated.
+    pub async fn set_name(&self, name: impl Into<String>) -> Result<(), Error> {
+        let name = name.into();
+        check_name(&self.key, &name)?;
+        self.inner.state.with(|state| {
+            let device = state
+                .devices
+                .get_mut(&self.key)
+                .ok_or_else(|| Error::UnknownDevice(self.key.clone()))?;
+            if device.spec.name != name {
+                Arc::make_mut(&mut device.spec).name = name;
+            }
+            Ok::<_, Error>(())
+        })?;
+        for endpoint in self.top_endpoints()? {
+            // Asked again after every change of the engine: a controller may write a name, or
+            // another task set one, while the engine takes this one, and an older name must not
+            // have the last word.
+            let mut sent = None;
+            while let Some(name) = self.name_to_send(endpoint, sent.as_ref())? {
+                self.inner
+                    .node
+                    .set_attribute(endpoint, bdbi::CLUSTER, bdbi::NODE_LABEL, name.clone())
+                    .await?;
+                self.inner.state.with(|state| {
+                    state.store_value(endpoint, bdbi::CLUSTER, bdbi::NODE_LABEL, name.clone());
+                });
+                sent = Some(name);
+            }
+        }
+        Ok(())
+    }
+
+    /// The name a top endpoint is to serve, unless it is the one `sent` to the engine last or,
+    /// when none was sent yet, the one it serves.
+    fn name_to_send(
+        &self,
+        endpoint: EndpointId,
+        sent: Option<&Value>,
+    ) -> Result<Option<Value>, Error> {
+        self.inner.state.with(|state| {
+            let device = state
+                .devices
+                .get(&self.key)
+                .ok_or_else(|| Error::UnknownDevice(self.key.clone()))?;
+            Ok(device
+                .tops()
+                .find(|top| top.plan.endpoint == endpoint)
+                .and_then(|top| {
+                    let name = device.name_on(top)?;
+                    let served = top.values.get(&(bdbi::CLUSTER, bdbi::NODE_LABEL));
+                    (sent.or(served) != Some(&name)).then_some(name)
+                }))
+        })
     }
 
     /// Marks the device reachable or unreachable: sets `Reachable` and emits `ReachableChanged`

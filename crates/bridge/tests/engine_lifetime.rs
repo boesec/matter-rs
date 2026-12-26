@@ -3,17 +3,17 @@
 //! Some engines stop their node when they are dropped. The test imitates such an engine with a
 //! wrapper around the fake engine and checks that the bridge does not drop it early.
 
+mod common;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
+use common::Forward;
 use matter_rs_bridge::Bridge;
 use matter_rs_engine::testing::{FakeEngine, block_on};
 use matter_rs_engine::{
-    Attestation, AttributeId, AttributeValue, BoxFuture, Capabilities, ClusterId,
-    CommissioningState, Correlation, EndpointDescription, EndpointId, Engine, Error, Event,
-    EventId, FabricIndex, FabricInfo, MemoryStorage, NetworkConfig, NodeIdentity, NodeRole,
-    PairingInfo, ProductId, Response, Running, Secret, Storage, Value, VendorId, Window,
+    Attestation, BoxFuture, Capabilities, Engine, Error, MemoryStorage, NetworkConfig,
+    NodeIdentity, NodeRole, ProductId, Running, Secret, Storage, VendorId,
 };
 
 fn identity() -> NodeIdentity {
@@ -68,97 +68,13 @@ impl Engine for StopsOnDrop {
                 .await?;
             let running: Arc<dyn Running> = Arc::from(running);
             *self.node.lock().unwrap() = Some(Arc::clone(&running));
-            let forward: Box<dyn Running> = Box::new(Forward(running));
+            let forward: Box<dyn Running> = Box::new(Forward::new(running));
             Ok(forward)
         })
     }
 
     fn capabilities(&self) -> Capabilities {
         self.inner.capabilities()
-    }
-}
-
-/// Hands every call to the wrapped node, so that the engine can keep a handle to stop it.
-struct Forward(Arc<dyn Running>);
-
-impl Running for Forward {
-    fn add_endpoint(&self, description: EndpointDescription) -> BoxFuture<'_, Result<(), Error>> {
-        self.0.add_endpoint(description)
-    }
-    fn remove_endpoint(&self, endpoint: EndpointId) -> BoxFuture<'_, Result<(), Error>> {
-        self.0.remove_endpoint(endpoint)
-    }
-    fn endpoints_ready(&self) -> BoxFuture<'_, Result<(), Error>> {
-        self.0.endpoints_ready()
-    }
-    fn set_attribute(
-        &self,
-        endpoint: EndpointId,
-        cluster: ClusterId,
-        attribute: AttributeId,
-        value: Value,
-    ) -> BoxFuture<'_, Result<(), Error>> {
-        self.0.set_attribute(endpoint, cluster, attribute, value)
-    }
-    fn set_attributes(&self, values: Vec<AttributeValue>) -> BoxFuture<'_, Result<(), Error>> {
-        self.0.set_attributes(values)
-    }
-    fn emit_event(
-        &self,
-        endpoint: EndpointId,
-        cluster: ClusterId,
-        event: EventId,
-        payload: Value,
-    ) -> BoxFuture<'_, Result<(), Error>> {
-        self.0.emit_event(endpoint, cluster, event, payload)
-    }
-    fn set_reachable(
-        &self,
-        endpoint: EndpointId,
-        reachable: bool,
-    ) -> BoxFuture<'_, Result<(), Error>> {
-        self.0.set_reachable(endpoint, reachable)
-    }
-    fn respond(
-        &self,
-        correlation: Correlation,
-        response: Response,
-    ) -> BoxFuture<'_, Result<(), Error>> {
-        self.0.respond(correlation, response)
-    }
-    fn commissioning_state(&self) -> BoxFuture<'_, Result<CommissioningState, Error>> {
-        self.0.commissioning_state()
-    }
-    fn open_commissioning_window(
-        &self,
-        window: Window,
-        timeout: Duration,
-    ) -> BoxFuture<'_, Result<(), Error>> {
-        self.0.open_commissioning_window(window, timeout)
-    }
-    fn close_commissioning_window(&self) -> BoxFuture<'_, Result<(), Error>> {
-        self.0.close_commissioning_window()
-    }
-    fn fabrics(&self) -> BoxFuture<'_, Result<Vec<FabricInfo>, Error>> {
-        self.0.fabrics()
-    }
-    fn remove_fabric(&self, fabric: FabricIndex) -> BoxFuture<'_, Result<(), Error>> {
-        self.0.remove_fabric(fabric)
-    }
-    fn pairing_info(&self) -> BoxFuture<'_, Result<PairingInfo, Error>> {
-        self.0.pairing_info()
-    }
-    fn factory_reset(&self) -> BoxFuture<'_, Result<(), Error>> {
-        self.0.factory_reset()
-    }
-    fn capabilities(&self) -> Capabilities {
-        self.0.capabilities()
-    }
-    fn next_event(&self) -> BoxFuture<'_, Result<Event, Error>> {
-        self.0.next_event()
-    }
-    fn stop(&self) -> BoxFuture<'_, Result<(), Error>> {
-        self.0.stop()
     }
 }
 
