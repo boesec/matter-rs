@@ -20,7 +20,8 @@ use common::{
 use matter_rs_engine::Secret;
 use matter_rs_mgmt_api::{ReloadReport, ReloadResult, router_with_site};
 use matter_rs_ui_core::api::{
-    Devices, Document, Failure, File, Pairing, PairingCode, Request, Response, Status, Token, parse,
+    Devices, Document, Failure, File, Pairing, PairingCode, Request, Response, Status,
+    TOKEN_MISSING, TOKEN_WRONG, Token,
 };
 use matter_rs_ui_core::editor::{Editor, Level};
 use matter_rs_ui_core::qr::Modules;
@@ -90,7 +91,8 @@ impl Service {
         request: Request,
         token: Option<&Token>,
     ) -> Result<T, Failure> {
-        parse(&self.send(&request.with_token(token)).await)
+        let request = request.with_token(token);
+        request.answer(&self.send(&request).await)
     }
 }
 
@@ -173,12 +175,14 @@ async fn the_pairing_code_and_its_qr_code_come_with_the_token_only() {
         .await
         .unwrap_err();
     assert!(refused.is_unauthorized());
+    assert_eq!(refused.message, TOKEN_MISSING);
     let wrong = Token::new("not-the-token").unwrap();
     let refused = with_token
         .call::<PairingCode>(Request::pairing_code(), Some(&wrong))
         .await
         .unwrap_err();
     assert!(refused.is_unauthorized());
+    assert_eq!(refused.message, TOKEN_WRONG);
     assert_no_secret(&format!("{refused:?}"), "the refusal");
 
     let code: PairingCode = with_token

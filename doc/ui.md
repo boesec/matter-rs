@@ -37,6 +37,33 @@ without the feature contains nothing of the UI and answers `404` there.
 No WebAssembly toolchain is needed to build the service: the built browser application is part
 of the repository (see [the bundle](#the-bundle)).
 
+## Size: leave it out on small systems
+
+The web UI is optional. Where the build has to be as small as possible (small Linux boards, a
+small controller), leave it out: everything it does can be done with the configuration file and
+the command line. It is off unless the Cargo feature `ui` is given, so a plain build, and one
+with `role-controller` alone, has none of it:
+
+```sh
+cargo build --profile release-small -p matter-rs                             # no web UI
+cargo build --profile release-small -p matter-rs --features role-controller  # controller, no web UI
+```
+
+What it costs, measured on `x86_64-unknown-linux-gnu` with the default features and the Cargo
+profile `release-small` (stripped):
+
+| Build | Binary |
+|---|---|
+| without `ui` | 6,019,712 bytes |
+| with `mgmt-api`, without `ui` | 6,573,440 bytes |
+| with `ui` (implies `mgmt-api`) | 7,534,592 bytes |
+
+The feature adds 1,514,880 bytes (about 1.5 MB) to the binary, of which 961,152 bytes are the web
+UI and the rest the management API it needs. Most of that UI share is the embedded
+[bundle](#the-bundle), 944,085 bytes of files (897,578 of them the WebAssembly module). If the
+management API is wanted without the pages, build with `--features mgmt-api`. The figures are
+those of one revision and change with the code.
+
 ## The token
 
 The UI follows the rules of the management API (see
@@ -49,6 +76,8 @@ The UI follows the rules of the management API (see
 | Status, devices, pairing data, the state of the controller and the list of its nodes, reading and validating the configuration and the devices file, the forms | open in that browser | after entering the token |
 | Pairing QR code and manual code, saving the configuration or the devices file, reloading the service; on the controller page looking at a node, finding, commissioning, labelling and removing devices | closed (`403 token_required`); the UI says so | after entering the token |
 
+- While the token is missing or wrong, every page says so where its content would be, and
+  what to do about it; the page then stops asking until a token is entered.
 - Enter the token in the field at the top right. It is kept in the browser's session storage:
   for this tab, until the tab is closed. It is not stored anywhere else, not in a cookie and
   not in the storage that outlives the tab, and "Forget" removes it at once.

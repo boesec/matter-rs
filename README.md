@@ -180,7 +180,11 @@ default and described in [`doc/mgmt-api.md`](doc/mgmt-api.md).
 on the management API's address: status, devices, the pairing QR code, an editor for the
 configuration file that validates, saves and reloads through the API, and forms for adapters,
 devices and mappings that are generated from the configuration schema and change the same
-files. It is off by default, never required, and described in [`doc/ui.md`](doc/ui.md).
+files. It is off by default, never required, and described in [`doc/ui.md`](doc/ui.md). Where
+the build has to be as small as possible (small boards, a small controller), leave it out: just
+do not give the feature. With the default features on x86_64 (`release-small`, stripped), `ui`
+takes the binary from 6,019,712 to 7,534,592 bytes; the embedded browser application itself is
+944,085 bytes.
 
 **Reload.** A running service reads its configuration file again with `systemctl reload matter-rs`
 (`SIGHUP`), or with `POST /api/v1/config/reload` of the management API; the reload rules are in
@@ -301,9 +305,9 @@ cargo install --locked cargo-deny   # once
 The binary is measured against budgets so that it keeps fitting small Linux boards. Two build
 profiles of the binary are measured: `minimal-bridge` (`--no-default-features --features
 role-bridge`: no MQTT adapter, no journald, no JSON logging, no schema export; under 4 MB on
-armv7 and aarch64) and `full-bridge` (the default features), both with budgets, and `controller` (the
-default features and `role-controller`, run in controller mode), which is measured without a
-budget yet. `cargo xtask footprint` builds them with the Cargo profile `release-small`
+armv7 and aarch64), `full-bridge` (the default features) and `controller` (the default
+features and `role-controller`, run in controller mode), each with budgets. None of them contains
+the web UI, which has no budget. `cargo xtask footprint` builds them with the Cargo profile `release-small`
 (optimised for size, stripped, fat LTO, one codegen unit), measures the binary
 size, the idle memory of `matter-rs run`, and the memory and heap peak of the engine example
 with 20 bridged devices, and compares the numbers with the budgets in
