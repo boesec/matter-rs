@@ -9,21 +9,29 @@
 //! from being that message. A node that stops tells every peer that its session is closed, and
 //! a node that starts reaches out to its subscribers over sessions of its own, so that a
 //! controller with a subscription has a session the node knows before it sends anything.
+//!
+//! A node that starts has no endpoints until the product has added them. Neither the first
+//! report of a stored subscription nor the answer to a controller that asks by itself may show
+//! the list of endpoints before it is complete.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use matter_rs_engine::contract::block_on_within;
 use matter_rs_engine::contract::controller::{ControllerFixture, DeviceUnderControl};
+use matter_rs_engine::testing::block_on;
 use matter_rs_engine::{
-    CommandId, CommandPath, ConcreteAttributePath, ControllerEvent, ControllerRunning, Error,
-    EventPath, InvokeResult, MemoryStorage, NodeId, Running, Storage, SubscribeRequest,
-    SubscriptionId, Value,
+    AttributeReport, CommandId, CommandPath, ConcreteAttributePath, ControllerEvent,
+    ControllerRunning, EndpointId, Error, EventPath, InvokeResult, MemoryStorage, NodeId, Running,
+    Storage, SubscribeRequest, SubscriptionId, Value,
 };
 
 use crate::contract_on_rsmatter::capture;
-use crate::controller_on_rsmatter::{Fixture, LIGHT, Light, ON_OFF, ON_OFF_ATTRIBUTE};
+use crate::controller_on_rsmatter::{
+    AGGREGATOR, Fixture, LIGHT, Light, ON_OFF, ON_OFF_ATTRIBUTE, light_endpoint,
+};
 use crate::store::KEY_PREFIX;
+use crate::table::{DESCRIPTOR, PARTS_LIST};
 
 const TOGGLE: CommandId = CommandId::new(0x02);
 
@@ -416,5 +424,197 @@ fn damaged_stored_subscriptions_do_not_stop_the_start() {
         });
         world.light.stop_cleanly();
     }
+    world.end();
+}
+
+/// How many endpoints the light has besides its own in the tests of a slow start.
+const OTHERS: u16 = 60;
+
+/// How long the product is held up with only half of its endpoints added. A node that is not
+/// held back reports to its subscribers half a second after its start.
+const HELD_UP: Duration = Duration::from_secs(3);
+
+/// Adds `range` of the light's other endpoints.
+fn add_others(node: &dyn Running, range: std::ops::Range<u16>) {
+    for number in range {
+        let id = EndpointId::new(LIGHT.raw() + 1 + number);
+        block_on(node.add_endpoint(light_endpoint(id, false))).expect("an endpoint is added");
+    }
+}
+
+/// The list of endpoints a controller knows of the light with all its endpoints.
+fn all_endpoints() -> Vec<u16> {
+    (LIGHT.raw()..=LIGHT.raw() + OTHERS).collect()
+}
+
+fn parts_list() -> ConcreteAttributePath {
+    ConcreteAttributePath::new(AGGREGATOR, DESCRIPTOR, PARTS_LIST)
+}
+
+/// The endpoints a report of the aggregator's `PartsList` names; `None` for any other report.
+fn reported_parts(report: &AttributeReport) -> Option<Vec<u16>> {
+    if report.path != parts_list() {
+        return None;
+    }
+    let Some(Value::List(parts)) = report.value() else {
+        panic!("the list of parts is no list: {report:?}");
+    };
+    let mut parts: Vec<u16> = parts
+        .iter()
+        .map(|part| match part {
+            Value::U8(id) => u16::from(*id),
+            Value::U16(id) => *id,
+            Value::U32(id) => u16::try_from(*id).expect("an endpoint number"),
+            Value::U64(id) => u16::try_from(*id).expect("an endpoint number"),
+            other => panic!("an endpoint number is {other:?}"),
+        })
+        .collect();
+    parts.sort_unstable();
+    Some(parts)
+}
+
+impl World {
+    /// Every list of endpoints that is reported within `limit`, or until `enough` holds.
+    fn reported_lists(
+        &self,
+        limit: Duration,
+        enough: impl Fn(&[Vec<u16>]) -> bool,
+    ) -> Vec<Vec<u16>> {
+        let deadline = Instant::now() + limit;
+        let mut lists = Vec::new();
+        while !enough(&lists)
+            && let Some(left) = deadline.checked_duration_since(Instant::now())
+        {
+            match self.event_within(left) {
+                Some(ControllerEvent::Report { attributes, .. }) => {
+                    lists.extend(attributes.iter().filter_map(reported_parts));
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        lists
+    }
+
+    /// The light's list of endpoints as the controller reads it.
+    fn read_parts(&self) -> Vec<u16> {
+        block_on_within(
+            self.controller.read(self.id, vec![parts_list().into()]),
+            STEP_TIMEOUT,
+        )
+        .expect("the list of endpoints is read")
+        .iter()
+        .find_map(reported_parts)
+        .expect("the list of endpoints is in the answer")
+    }
+}
+
+/// The product adds the endpoints of a restarted node slowly, and a stored subscriber answers
+/// at once: it is reported the whole list or nothing.
+#[test]
+fn a_stored_subscriber_is_never_reported_an_incomplete_list_of_endpoints() {
+    let storage = Arc::new(MemoryStorage::new());
+    let world = World::new(NodeId::new(0xB28_0001), storage.clone());
+    add_others(&*world.light.node(), 0..OTHERS);
+    block_on_within(
+        world.controller.subscribe(
+            world.id,
+            SubscribeRequest {
+                attributes: vec![parts_list().into()],
+                events: vec![],
+                min_interval: Duration::ZERO,
+                max_interval: Duration::from_secs(600),
+                event_min: None,
+                keep_subscriptions: false,
+            },
+        ),
+        STEP_TIMEOUT,
+    )
+    .expect("the light accepts the subscription");
+    stored_subscription(storage.as_ref());
+    world.settle();
+
+    world.light.kill();
+    let mut early = Vec::new();
+    world.light.start_adding(|node| {
+        add_others(node, 0..OTHERS / 2);
+        early = world.reported_lists(HELD_UP, |lists| !lists.is_empty());
+        add_others(node, OTHERS / 2..OTHERS);
+    });
+    assert_eq!(
+        early,
+        Vec::<Vec<u16>>::new(),
+        "the subscriber is reported a node that has lost endpoints"
+    );
+
+    let lists = world.reported_lists(Duration::from_secs(60), |lists| !lists.is_empty());
+    assert_eq!(
+        lists,
+        vec![all_endpoints()],
+        "the first report after the restart does not have every endpoint"
+    );
+
+    // Endpoints that come and go while the node runs are reported as ever.
+    block_on(world.light.node().remove_endpoint(EndpointId::new(3))).expect("removed");
+    let shorter: Vec<u16> = all_endpoints().into_iter().filter(|id| *id != 3).collect();
+    let lists = world.reported_lists(Duration::from_secs(60), |lists| lists.contains(&shorter));
+    assert_eq!(
+        lists,
+        vec![shorter],
+        "a removal at run time is not reported"
+    );
+    world.end();
+}
+
+/// The same for a controller that connects by itself while the endpoints are being added: its
+/// request is answered once the list is complete.
+#[test]
+fn a_controller_that_asks_during_the_start_never_reads_an_incomplete_list_of_endpoints() {
+    let world = World::new(NodeId::new(0xB28_0002), memory());
+    add_others(&*world.light.node(), 0..OTHERS);
+    assert_eq!(world.read_parts(), all_endpoints(), "before the restart");
+    world.settle();
+
+    // Told that its session is closed, the controller sets up a new one with its request.
+    world.light.stop_cleanly();
+    let (answered, answer) = std::sync::mpsc::channel();
+    let read = std::thread::scope(|scope| {
+        world.light.start_adding(|node| {
+            add_others(node, 0..OTHERS / 2);
+            scope.spawn(|| {
+                let _ = answered.send(world.read_parts());
+            });
+            let early = answer.recv_timeout(HELD_UP);
+            assert!(
+                early.is_err(),
+                "the controller reads a node that has lost endpoints: {early:?}"
+            );
+            add_others(node, OTHERS / 2..OTHERS);
+        });
+        answer
+            .recv_timeout(STEP_TIMEOUT)
+            .expect("the controller has its answer")
+    });
+    assert_eq!(read, all_endpoints());
+    world.end();
+}
+
+/// A commissioned node whose product never says that its endpoints are there still does what
+/// the product asks, and stops; one that nobody has commissioned is held back by nothing, as
+/// every commissioning in these tests shows.
+#[test]
+fn a_node_that_is_held_back_serves_its_product_and_stops() {
+    let world = World::new(NodeId::new(0xB28_0003), memory());
+    world.light.stop_cleanly();
+    world.light.start_adding(|node| {
+        let state = block_on_within(node.commissioning_state(), STEP_TIMEOUT).unwrap();
+        assert!(state.commissioned);
+        block_on_within(
+            node.set_attribute(LIGHT, ON_OFF, ON_OFF_ATTRIBUTE, Value::Bool(true)),
+            STEP_TIMEOUT,
+        )
+        .expect("a value is taken");
+        block_on_within(node.stop(), STEP_TIMEOUT).expect("the node stops");
+    });
     world.end();
 }

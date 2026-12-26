@@ -550,6 +550,22 @@ impl Bridge {
         })
     }
 
+    /// Says that the devices are added that the node had before it was restarted, as far as
+    /// they will be: from now on the node reports to its subscribers and answers controllers.
+    ///
+    /// A node that starts commissioned is silent until this call, because a controller that
+    /// is shown only some of its devices may take the others for removed. Every host makes
+    /// it once after the start, also when a device could not be added; the supervisor of
+    /// `matter-rs-adapter-api` does it for its adapters. On a node that is not commissioned,
+    /// and when it is made again, it changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// The engine's errors, wrapped.
+    pub async fn devices_ready(&self) -> Result<(), Error> {
+        Ok(self.inner.node.endpoints_ready().await?)
+    }
+
     /// Numbers the endpoints of a batch of devices before they are added, and writes the
     /// numbering once for the whole batch.
     ///

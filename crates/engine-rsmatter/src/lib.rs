@@ -367,6 +367,20 @@
 //!   removed fabric are removed with it, a factory reset removes all, and a record that
 //!   cannot be read is skipped.
 //!
+//! **A commissioned node is silent until its endpoints are there.** The product adds the
+//! endpoints after the start, one by one, and a report or an answer in between would show a
+//! node that has lost some of them. So a node that starts with a fabric other than its own
+//! controller's runs none of rs-matter's network jobs (transport, mDNS, responders,
+//! interaction model) until the product calls [`Running::endpoints_ready`]: it announces
+//! nothing, resumes no subscription and takes no datagram from its socket. What a controller
+//! sends meanwhile stays in the socket's buffer and is answered as soon as the node is
+//! released, without waiting for a retransmission. Requests of the product are handled all the
+//! while. Holding back only the resumption would leave out a controller that connects by
+//! itself, and starting the engine later is not possible, because endpoints are added to a
+//! running node. With the feature `controller` the node's own controller reaches no device
+//! until then either: what it is asked for runs and may time out. The engine sets no time
+//! limit; the supervisor of `matter-rs-adapter-api` does.
+//!
 //! What is left: a node that was killed says nothing, and a controller that held a session
 //! without a subscription is not known to the node that comes back. Its first command is
 //! lost as described above.
@@ -757,6 +771,7 @@
 //! is the one place that shows them.
 //!
 //! [`Running`]: matter_rs_engine::Running
+//! [`Running::endpoints_ready`]: matter_rs_engine::Running::endpoints_ready
 //! [`Running::next_event`]: matter_rs_engine::Running::next_event
 //! [`Running::respond`]: matter_rs_engine::Running::respond
 //! [`Running::stop`]: matter_rs_engine::Running::stop
@@ -809,6 +824,7 @@ mod engine;
 mod error;
 mod events;
 mod handler;
+mod hold;
 mod matter;
 mod network;
 mod node;

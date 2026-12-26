@@ -203,6 +203,11 @@ bridge's endpoint numbers and a generated unique id of the node are kept in the 
 on Linux, `%ProgramData%\matter-rs` or `%LOCALAPPDATA%\matter-rs` on Windows), so a restart
 keeps the fabrics without commissioning again.
 
+After a restart a commissioned node answers its controllers once every configured device is
+added, normally within a second, so that none of them sees a node that has lost devices. If an
+adapter cannot add its devices, the node waits for it for at most 30 seconds, names what is
+missing in the log and goes on without it.
+
 **Adding another controller.** A node that is commissioned keeps its commissioning window
 closed. To add a second ecosystem, open a window on the running service and pair within its
 time with the setup code of the bridge (`matter-rs pairing-info`):

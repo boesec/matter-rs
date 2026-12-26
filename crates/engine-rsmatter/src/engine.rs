@@ -376,6 +376,10 @@ impl Running for RunningNode {
         self.request(|reply| Request::RemoveEndpoint(endpoint, reply))
     }
 
+    fn endpoints_ready(&self) -> BoxFuture<'_, Result<(), Error>> {
+        self.request(Request::EndpointsReady)
+    }
+
     fn set_attribute(
         &self,
         endpoint: EndpointId,
