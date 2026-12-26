@@ -360,6 +360,7 @@ mod tests {
             profiles,
             vec![
                 ("minimal-bridge", false, false, vec!["role-bridge"]),
+                ("minimal-controller", false, false, vec!["role-controller"]),
                 ("full-bridge", false, true, vec![]),
                 ("controller", false, true, vec!["role-controller"]),
             ]
@@ -411,7 +412,12 @@ mod tests {
 
         // Every active profile is measured on every target; the example on the host.
         let plan = plan(&footprint, true);
-        for profile in ["minimal-bridge", "full-bridge", "controller"] {
+        for profile in [
+            "minimal-bridge",
+            "minimal-controller",
+            "full-bridge",
+            "controller",
+        ] {
             for target in std::iter::once(&footprint.host_target).chain(&footprint.cross_targets) {
                 assert!(
                     plan.contains(&(profile.to_owned(), target.clone(), Metric::BinarySize)),

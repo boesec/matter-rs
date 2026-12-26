@@ -65,11 +65,14 @@ $steps = @(
     # controller code. The engine's tests run in that build here.
     @{ Name = 'engine-bridge-test'; Args = @('test', '-p', 'matter-rs-engine-rsmatter') },
     @{ Name = 'default-build'; Args = @('check', '-p', 'matter-rs') },
-    # The controller is a feature of the binary that the default build leaves out. It is linted
-    # on its own, and the scenarios of the service run a second time in controller mode: that
-    # mode is the bridge and more, so each of them has to pass in it unchanged.
-    @{ Name = 'role-controller-clippy'; Args = @('clippy', '-p', 'matter-rs', '--no-default-features', '--features', 'role-controller', '--all-targets', '--', '-D', 'warnings') },
+    # The controller is a feature of the binary that the default build leaves out. The scenarios
+    # of the service run a second time in controller mode: that mode is the bridge and more, so
+    # each of them has to pass in it unchanged.
     @{ Name = 'controller-mode-test'; Args = @('test', '-p', 'matter-rs', '--all-features', '--test', 'service'); TestMode = 'controller' },
+    # The minimal controller, the controller without any adapter or other optional part, is a
+    # build of its own: its tests run in it, the service scenarios in controller mode.
+    @{ Name = 'minimal-controller-clippy'; Args = @('clippy', '-p', 'matter-rs', '-p', 'matter-rs-config', '--no-default-features', '--features', 'role-controller', '--all-targets', '--', '-D', 'warnings') },
+    @{ Name = 'minimal-controller-test';   Args = @('test', '-p', 'matter-rs', '-p', 'matter-rs-config', '--no-default-features', '--features', 'role-controller'); TestMode = 'controller' },
     @{ Name = 'deny';          Args = @('deny', 'check') }
 )
 

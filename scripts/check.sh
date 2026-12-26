@@ -119,13 +119,17 @@ run_tests role-bridge-test test -p matter-rs -p matter-rs-config --no-default-fe
 # controller code. The engine's tests run in that build here.
 run_tests engine-bridge-test test -p matter-rs-engine-rsmatter
 run default-build check -p matter-rs
-# The controller is a feature of the binary that the default build leaves out. It is linted on
-# its own, and the scenarios of the service run a second time in controller mode: that mode is
-# the bridge and more, so each of them has to pass in it unchanged.
-run role-controller-clippy clippy -p matter-rs --no-default-features --features role-controller \
-    --all-targets -- -D warnings
+# The controller is a feature of the binary that the default build leaves out. The scenarios of
+# the service run a second time in controller mode: that mode is the bridge and more, so each of
+# them has to pass in it unchanged.
 MATTER_RS_TEST_MODE=controller run_tests controller-mode-test test -p matter-rs --all-features \
     --test service
+# The minimal controller, the controller without any adapter or other optional part, is a build
+# of its own: its tests run in it, the service scenarios in controller mode.
+run minimal-controller-clippy clippy -p matter-rs -p matter-rs-config --no-default-features \
+    --features role-controller --all-targets -- -D warnings
+MATTER_RS_TEST_MODE=controller run_tests minimal-controller-test test -p matter-rs \
+    -p matter-rs-config --no-default-features --features role-controller
 run deny deny check
 # The committed bundle of the web UI must be what the sources of the browser application
 # build. Rebuilding it needs the `wasm-bindgen` command, which nothing else here needs: without
