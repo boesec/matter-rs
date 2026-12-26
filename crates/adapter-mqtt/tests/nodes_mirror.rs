@@ -827,3 +827,104 @@ async fn many_nodes_are_published_whole_through_a_small_request_queue() {
     follow(&mut levels, &mut seen, 128, |level| *level == json!(30)).await;
     harness.shutdown().await;
 }
+
+/// A light on endpoint 1.
+fn light(node: u64, topic: &str) -> ControlledDevice {
+    device(node, "Light", topic, &[DeviceKind::OnOffLight])
+}
+
+/// More changes than a watcher's queue holds, made in one go: the mirror, which runs on the
+/// same thread, sees none of what was made before them and is told that it lagged.
+fn overflow(hub: &ControlledHub, node: u64) {
+    for round in 0..=matter_rs_adapter_api::controlled::WATCH_CAPACITY + 1 {
+        hub.reachable(NodeId::new(node), round % 2 == 0);
+    }
+}
+
+/// The topics of the lights that are expected on the broker, by their names.
+fn items_of(names: &[&str]) -> Vec<String> {
+    names
+        .iter()
+        .flat_map(|name| {
+            [
+                format!("matter/status/nodes/{name}/reachable"),
+                format!("matter/status/nodes/{name}/1/on_off"),
+            ]
+        })
+        .collect()
+}
+
+async fn wait_items(port: u16, names: &[&str]) -> Vec<(String, String)> {
+    let wanted = items_of(names);
+    let wanted: Vec<&str> = wanted.iter().map(String::as_str).collect();
+    wait_retained(port, "matter/status/nodes/#", &wanted).await;
+    // Still so a moment later: nothing that was queued behind takes an item away again.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    wait_retained(port, "matter/status/nodes/#", &wanted).await;
+    retained(port, "items", "matter/status/nodes/#").await
+}
+
+fn val_of(held: &[(String, String)], topic: &str) -> Json {
+    let text = &held
+        .iter()
+        .find(|(held, _)| held == topic)
+        .unwrap_or_else(|| panic!("{topic} is not held"))
+        .1;
+    serde_json::from_str::<Json>(text).expect("a status object")["val"].clone()
+}
+
+/// A topic name that went from one node to another while the mirror did not keep up belongs
+/// to the node that has it now, whichever of the two has the lower id, and also when the
+/// node that had it is gone.
+#[tokio::test]
+async fn a_topic_name_that_moved_while_the_mirror_lagged_belongs_to_its_new_node() {
+    let port = start_broker();
+    let hub = ControlledHub::new();
+    let host = Host::new();
+    hub.set_host(Some(host.clone()));
+    let on = |on: bool| values(&[(1, Attribute::OnOff, Value::Bool(on))]);
+    hub.put(light(3, "desk"), true, on(true));
+    hub.put(light(9, "lamp"), true, on(false));
+    hub.put(light(20, "other"), true, on(false));
+    hub.set_ready();
+    let harness = Harness::start_controlling(config(port, ""), Vec::new(), hub.clone()).await;
+    harness.wait_health(&Health::Healthy).await;
+    wait_items(port, &["desk", "lamp", "other"]).await;
+    let lamp = "matter/status/nodes/lamp/1/on_off";
+
+    // To a node with a lower id.
+    hub.put(light(9, "old"), true, on(false));
+    hub.put(light(3, "lamp"), true, on(true));
+    overflow(&hub, 20);
+    let held = wait_items(port, &["lamp", "old", "other"]).await;
+    assert_eq!(val_of(&held, lamp), json!(true), "the value of node 3");
+
+    // To a node with a higher id.
+    hub.put(light(3, "desk"), true, on(true));
+    hub.put(light(9, "lamp"), true, on(false));
+    overflow(&hub, 20);
+    let held = wait_items(port, &["desk", "lamp", "other"]).await;
+    assert_eq!(val_of(&held, lamp), json!(false), "the value of node 9");
+
+    // The node is removed and a new one has its name: one with a lower id, then one with
+    // a higher id.
+    hub.remove(NodeId::new(9));
+    hub.put(light(5, "lamp"), true, on(true));
+    overflow(&hub, 20);
+    let held = wait_items(port, &["desk", "lamp", "other"]).await;
+    assert_eq!(val_of(&held, lamp), json!(true), "the value of node 5");
+    hub.remove(NodeId::new(5));
+    hub.put(light(12, "lamp"), true, on(false));
+    overflow(&hub, 20);
+    let held = wait_items(port, &["desk", "lamp", "other"]).await;
+    assert_eq!(val_of(&held, lamp), json!(false), "the value of node 12");
+
+    // A set on the name is for the node that has it now.
+    let sender = TestClient::connect(port, "sender").await;
+    sender
+        .publish("matter/set/nodes/lamp/1/on_off", "true", false)
+        .await;
+    wait_asked(&harness, &host, 1).await;
+    assert_eq!(host.asked()[0].0, NodeId::new(12));
+    harness.shutdown().await;
+}

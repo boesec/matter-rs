@@ -57,6 +57,9 @@ enum Sweep {
     Done,
 }
 
+/// A retained topic a node has: the topic, its value, and whether it is a status.
+type Wanted = (String, Json, bool);
+
 pub(crate) struct Mirror {
     /// The adapter instance, for the log.
     label: String,
@@ -210,20 +213,34 @@ impl Mirror {
         nodes.extend(self.nodes.keys().copied());
         nodes.sort_unstable();
         nodes.dedup();
-        for node in nodes {
-            self.refresh(node);
+        // First every node gives up what it no longer has, then every node publishes what
+        // it has: a topic name that went from one node to another in the meantime is the
+        // new node's, whichever of the two comes first.
+        let wanted: Vec<(NodeId, Vec<Wanted>)> = nodes
+            .into_iter()
+            .map(|node| {
+                let wanted = self.wanted(node);
+                self.give_up(node, &wanted);
+                (node, wanted)
+            })
+            .collect();
+        for (node, wanted) in wanted {
+            self.publish(node, wanted);
         }
     }
 
     /// Brings the topics of a node in line with its state: what it no longer has is
     /// deleted, what changed is published.
     fn refresh(&mut self, node: NodeId) {
-        self.by_topic.retain(|_, owner| *owner != node);
-        let mut wanted: Vec<(String, Json, bool)> = Vec::new();
+        let wanted = self.wanted(node);
+        self.give_up(node, &wanted);
+        self.publish(node, wanted);
+    }
+
+    /// The retained topics a node has by its state, with their values.
+    fn wanted(&self, node: NodeId) -> Vec<Wanted> {
+        let mut wanted: Vec<Wanted> = Vec::new();
         if let Some(state) = self.nodes.get(&node).filter(|_| self.shown) {
-            if state.device.mirrored {
-                self.by_topic.insert(state.device.topic.clone(), node);
-            }
             for (topic, value) in nodes::status_of(state) {
                 wanted.push((format!("{}/status/{topic}", self.name), value, true));
             }
@@ -239,12 +256,40 @@ impl Mirror {
                 }
             }
         }
-        for topic in self.owned.remove(&node).unwrap_or_default() {
-            if !wanted.iter().any(|(wanted, _, _)| *wanted == topic) {
+        wanted
+    }
+
+    /// Takes from the picture what the node had and no longer has, and its topic name.
+    /// What it keeps stays its own until [`publish`](Self::publish) says what it has now.
+    fn give_up(&mut self, node: NodeId, wanted: &[Wanted]) {
+        self.by_topic.retain(|_, owner| *owner != node);
+        let Some(owned) = self.owned.remove(&node) else {
+            return;
+        };
+        let mut kept = Vec::new();
+        for topic in owned {
+            if wanted.iter().any(|(wanted, _, _)| *wanted == topic) {
+                kept.push(topic);
+            } else {
                 self.retained.remove(&topic);
                 self.mark(topic);
             }
         }
+        if !kept.is_empty() {
+            self.owned.insert(node, kept);
+        }
+    }
+
+    /// Puts what the node has into the picture, with its topic name.
+    fn publish(&mut self, node: NodeId, wanted: Vec<Wanted>) {
+        if let Some(state) = self
+            .nodes
+            .get(&node)
+            .filter(|state| self.shown && state.device.mirrored)
+        {
+            self.by_topic.insert(state.device.topic.clone(), node);
+        }
+        self.owned.remove(&node);
         let mut topics = Vec::with_capacity(wanted.len());
         for (topic, value, status) in wanted {
             topics.push(topic.clone());
