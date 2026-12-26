@@ -423,13 +423,12 @@ takes more:
 
 | Devices | Memory of the service per device | State on disk per device | Service running after its start | All subscribed again after a restart of the service | The same with two fifths of the devices switched off: the others subscribed again |
 |---|---|---|---|---|---|
-| 50 | about 75 KB | 4.3 KB | under 0.1 s | within 3 s | within 3 s |
-| 128 | about 57 KB | 4.3 KB | under 0.1 s | within 6 s | within 7 s |
+| 50 | about 79 KB | 4.3 KB | under 0.1 s | within 3 s | within 3 s |
+| 128 | about 55 KB | 4.3 KB | under 0.1 s | within 7 s | within 6 s |
 
-With 128 devices the service takes about 22 MB. Showing the devices on a broker costs about
-2 KB per device of that, and bridging every one of them on about 4 KB more. The service answers
-with what it last knew of every device as soon as it runs; the time until all are subscribed
-again is spent on finding the devices and opening their sessions, not on the broker.
+With 128 devices the service takes about 23 MB. Showing the devices on a broker costs about
+2 KB per device of that, and bridging every one of them on about 8 KB more; neither changes
+the times. The service answers with what it last knew of every device as soon as it runs.
 
 The interop suite repeats the measurement with 50 devices on every push
 (`tests/interop/scenarios/test_service_controller_scale.py`), and restarts the service once
