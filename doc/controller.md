@@ -119,6 +119,15 @@ matter-rs nodes show 2
 matter-rs nodes remove 2
 ```
 
+### Searching
+
+`discover` asks the network at once, again after 1.25 seconds and then at doubling intervals
+until its window ends. It asks more than once because a device does not repeat an answer within
+a second: one that has just answered somebody else says nothing to the first question. A window
+shorter than 1.5 seconds has room for one question only (`--window 1`, or `window_s` 1 in the
+management API) and can therefore miss a device that is there; so can a lost packet. The
+default of 5 seconds asks three times.
+
 ### Commissioning
 
 - The steps are printed as they happen. Ctrl-C cancels the commissioning; so does a command
