@@ -5,7 +5,8 @@
 //!
 //! 1. the device is found by the discriminator of its pairing code (unless its address is
 //!    given),
-//! 2. a passcode session is established with it,
+//! 2. a passcode session is established with it; when it refuses the passcode, the search
+//!    goes on, because several devices may have the same discriminator,
 //! 3. its vendor and product ids are read,
 //! 4. the fail-safe is armed, the device is asked for its attestation, and the attestation
 //!    is checked ([`attestation`]),
@@ -350,13 +351,13 @@ pub(crate) async fn commission<C: Crypto>(
         findings: RefCell::new(Vec::new()),
     };
 
-    let addresses = match pairing.place {
+    let mut search = None;
+    let mut addresses = match pairing.place {
         Place::At(address) => vec![address],
         Place::Announced(discriminator) => {
             progress.reach(CommissioningStep::Discovering);
-            let found = progress
-                .unless_cancelled(link.find_commissionable(discriminator))
-                .await?;
+            let search = search.insert(link.search(discriminator));
+            let found = progress.unless_cancelled(search.next()).await?;
             if found.is_empty() {
                 return Err(progress.failed(
                     "no commissionable device with the discriminator of the pairing code was found",
@@ -368,29 +369,38 @@ pub(crate) async fn commission<C: Crypto>(
 
     progress.reach(CommissioningStep::EstablishingPase);
     let mut session = Err(progress.failed("the device has no address"));
-    for address in addresses {
-        let established = progress
-            .unless_cancelled(Exchange::establish_pase(
-                link.matter,
-                link.crypto,
-                Address::Udp(address),
-                *pairing.passcode.expose(),
-            ))
-            .await?;
-        match established {
-            Ok(id) => {
-                session = Ok(id);
-                break;
-            }
-            Err(error) => {
-                log::debug!(
-                    "no passcode session with the device at {address}: {:?}",
-                    error.code()
-                );
-                session = Err(progress.failed(reason(&error)));
+    'devices: while !addresses.is_empty() {
+        for address in addresses {
+            let established = progress
+                .unless_cancelled(Exchange::establish_pase(
+                    link.matter,
+                    link.crypto,
+                    Address::Udp(address),
+                    *pairing.passcode.expose(),
+                ))
+                .await?;
+            match established {
+                Ok(id) => {
+                    session = Ok(id);
+                    break 'devices;
+                }
+                Err(error) => {
+                    log::debug!(
+                        "no passcode session with the device at {address}: {:?}",
+                        error.code()
+                    );
+                    session = Err(progress.failed(reason(&error)));
+                }
             }
         }
+        // None of them is the device of the pairing code: another one may have the same
+        // discriminator, and is looked for in what is left of the time.
+        addresses = match &mut search {
+            Some(search) => progress.unless_cancelled(search.next()).await?,
+            None => Vec::new(),
+        };
     }
+    drop(search);
     let session = session?;
 
     // The certificates of one device are signed with a copy of the signing key that lives as
