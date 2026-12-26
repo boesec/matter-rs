@@ -70,7 +70,7 @@
 //! # The rs-matter pin and how to upgrade it
 //!
 //! The workspace manifest pins `rs-matter` and `rs-matter-macros` to one git revision of the
-//! fork <https://github.com/boesec/rs-matter>: `da5f5c22e8e084cc43d87d45e5c250c370e02e3e`, the
+//! fork <https://github.com/boesec/rs-matter>: `26c4515068029fc825b24307b11680e3c49a3094`, the
 //! head of its branch `matter-rs`. That is `a6785099f09055d57bb6185b69c4f67f34b3daf3` of
 //! 2026-12-22 of <https://github.com/project-chip/rs-matter>, 0.5.1 plus the unreleased changes
 //! up to that commit, with the fork's own changes merged on top. "Why a fork" below lists
@@ -115,6 +115,8 @@
 //! | `feat/vid-pid-common-name-fallback` | Vendor and product ids are also read from the common name of a certificate |
 //! | `feat/parallel-mdns-resolve` | The Cargo features `max-mdns-resolves-2` to `max-mdns-resolves-32`: several DNS-SD lookups of operational nodes at the same time |
 //! | `fix/unsolicited-close-session` | A `CloseSession` that a peer sends in an exchange of its own removes the session |
+//! | `fix/slow-subscriber-timeouts` | A report that its subscriber answers without acknowledging it first is not given up when the retransmissions ran out |
+//! | `feat/concurrent-reports` | `InteractionModel::run_with_reporters`: reports to several subscribers at the same time, each stamped with its own time |
 //!
 //! The pin goes back to upstream with the first upgrade to a revision that has all of them.
 //!
@@ -301,6 +303,35 @@
 //!   `controller` selects `max-mdns-resolves-16` since, which adds 2 280 bytes to the
 //!   `Matter` of a controller build (152 for each further lookup) and nothing to a bridge.
 //!
+//! **The fork's `da5f5c2` to its `26c4515` (2026-12-26).** No upstream change; two more
+//! changes of the fork, both for a subscriber that is slow with a long report. A controller
+//! that works through a report of a node with many endpoints before it answers does not
+//! acknowledge the last part on its own: its answer, the status response, carries the
+//! acknowledgement, seconds later. What the changes meant here:
+//!
+//! - rs-matter gave such a report up when its retransmissions ran out, after 5.5 to 6.9
+//!   seconds at the default intervals, closed the session, and refused the answer that came
+//!   a moment later as a message it did not expect (`InvalidOpcode`). Such a subscriber
+//!   never got its subscription. The pinned revision goes on waiting for the answer, as the
+//!   C++ SDK and matter.js do: for the time rs-matter gives a peer to answer any message
+//!   (30 seconds and the peer's own retransmissions, about 4 seconds), then the exchange
+//!   fails as before. It logs "Not acknowledged by the peer; waiting for its answer" at
+//!   `info` when it does. This holds only for a message that is sent inside an exchange and
+//!   is answered by a message of the peer, which the sender says with
+//!   `Exchange::expect_answer`; the Interaction Model says it for the parts of a report. The
+//!   first message of an exchange, and one that only an acknowledgement follows, are given
+//!   up with the last retransmission as before, so a subscriber that is gone still costs a
+//!   report no more than the retransmissions (the report is the first message of its
+//!   exchange), and one that vanishes in the middle of a report at most about 45 seconds
+//!   at the default intervals: its retransmissions, up to 11.5 seconds, and that wait.
+//! - rs-matter reported to one subscriber after the other, so the others waited for a slow
+//!   one, and it stamped every report of a round with the time the round began, so a
+//!   subscription with a short maximum interval could expire right after a report that had
+//!   just arrived. The node now runs `InteractionModel::run_with_reporters` with four
+//!   reporters, each report is stamped when it is sent, and the buffer pool has one buffer
+//!   for each reporter (12 instead of 9 buffers of a UDP message each). `run` still has one
+//!   reporter.
+//!
 //! # Node bring-up
 //!
 //! [`NodeIdentity`] becomes rs-matter's basic information (vendor and product ids and names,
@@ -362,8 +393,9 @@
 //!   subscriber knows. The subscriber then has a session the node knows, and uses it: the
 //!   C++ SDK and matter.js move to the newest session of a peer. In the in-process tests the
 //!   report is there half a second after the start. A subscriber that is not found within
-//!   five seconds, or does not answer, is given up at once and its record removed; while the
-//!   node waits for it, the reports to the subscribers after it wait as well. Records of a
+//!   five seconds, or does not answer, is given up at once and its record removed. The node
+//!   reports to four subscribers at the same time, so the others do not wait for it unless
+//!   four are being waited for. Records of a
 //!   removed fabric are removed with it, a factory reset removes all, and a record that
 //!   cannot be read is skipped.
 //!
@@ -703,6 +735,9 @@
 //!   not be described, the engine serves it.
 //! - Writes of single list elements (chunked list writes) are refused with `InvalidAction`;
 //!   whole-list writes reach the product.
+//! - Reports go to four subscribers at the same time. A fifth waits until one of them has
+//!   answered or was given up, which is about 45 seconds in the worst case (see the upgrade to
+//!   `26c4515`); a subscription whose maximum interval is shorter can be lost in that time.
 //! - 5 fabrics and 15 subscriptions are compile-time limits of rs-matter's defaults, and so are
 //!   16 sessions and one DNS-SD lookup of an operational node at a time, or 256 and 16 with
 //!   the feature `controller`. The
@@ -751,7 +786,7 @@
 //! # Secrets
 //!
 //! No log line of this crate contains the passcode, the pairing code or key material. rs-matter's
-//! log statements are audited at every pinned revision (last at `da5f5c2`): the only ones that
+//! log statements are audited at every pinned revision (last at `26c4515`): the only ones that
 //! print the pairing code or the QR text are `Matter::print_standard_qr_text`,
 //! `print_standard_qr_code` and `print_standard_nfc_ndef`, which this crate never calls; the
 //! commissioning data's `Debug` output is rs-matter's redacting `CryptoSensitive` wrapper.
