@@ -352,6 +352,16 @@ impl Shared {
     fn pop_action(&self) -> Option<Action> {
         lock(&self.actions).pop_front()
     }
+
+    /// Runs the check of [`MockControl::require_settings`] on every device definition.
+    fn check_settings(&self, ctx: &AdapterContext) -> Result<(), Error> {
+        if let Some(check) = &*lock(&self.settings_check) {
+            for definition in ctx.devices().definitions().iter() {
+                check(definition)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -392,21 +402,18 @@ impl Adapter for MockAdapter {
         Box::pin(async move {
             let shared = self.shared;
             *lock(&shared.context) = Some(ctx.clone());
-            shared.status.send_modify(|status| status.runs += 1);
-            let _guard = EndGuard(Arc::clone(&shared));
-            if let Some(check) = &*lock(&shared.settings_check) {
-                for definition in ctx.devices().definitions().iter() {
-                    check(definition)?;
-                }
-            }
+            let checked = shared.check_settings(&ctx);
+            // Counting the run is what a waiting test sees, so what the run takes from the
+            // host is taken before that: a test may change the devices right away.
             let mut node = ctx.node().state();
             shared.node_state.send_replace(node.current());
+            let mut changes = (checked.is_ok() && shared.watch_definitions.load(Ordering::SeqCst))
+                .then(|| ctx.devices().watch_definitions().1);
+            shared.status.send_modify(|status| status.runs += 1);
+            let _guard = EndGuard(Arc::clone(&shared));
+            checked?;
             let mut commands = ctx.commands();
             let mut shutdown = ctx.shutdown();
-            let mut changes = shared
-                .watch_definitions
-                .load(Ordering::SeqCst)
-                .then(|| ctx.devices().watch_definitions().1);
             loop {
                 while let Some(action) = shared.pop_action() {
                     match action {
@@ -551,8 +558,10 @@ impl RecordingCommissioning {
     }
 
     fn record(&self, request: CommissioningRequest) -> Result<(), Error> {
+        // Decided before the request shows: a test that waits for it may change `refuse`.
+        let refuse = self.refuse.load(Ordering::SeqCst);
         self.requests.send_modify(|requests| requests.push(request));
-        if self.refuse.load(Ordering::SeqCst) {
+        if refuse {
             return Err(Error::Internal(String::from("the test host refuses")));
         }
         Ok(())
