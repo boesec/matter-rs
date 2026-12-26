@@ -7,6 +7,9 @@ controller mode through its management API. The scenario shows that
 - every one of them is subscribed to at the same time, and a change on a device arrives;
 - after a restart of the service all of them are served from disk at once and all of them are
   subscribed to again without a step from outside;
+- after a restart of the service with two fifths of the devices gone, those that are there are
+  subscribed to again within a bound that is far from one DNS-SD lookup for every absent
+  device, and those that are gone are shown as not subscribed;
 - what a node costs: the resident memory of the service with all devices subscribed, less its
   memory before the first one, per device, and the bytes of its records on disk.
 
@@ -63,9 +66,17 @@ ON_OFF_ATTRIBUTE = 0x0000
 # One device: found, commissioned and subscribed to.
 PER_DEVICE_TIMEOUT = 120.0
 REPORT_TIMEOUT = 60.0
-# All devices at once after a restart of the service: the engine finds nodes one at a time.
+# All devices at once after a restart of the service. Far more than it takes: the limit is for
+# a run that does not recover at all.
 RECOVERY_PER_DEVICE = 20.0
 RECOVERY_MARGIN = 300.0
+# The part of the devices that is gone at the last start of the service, in fifths.
+ABSENT_FIFTHS = 2
+# How long the devices that are there may take to be subscribed to again while the others are
+# gone. A lookup of a device that is gone lasts 5 s; one lookup after the other would take the
+# controller 100 s for 20 absent devices, the ones it asks first. With all devices there the
+# recovery takes about 5 s on the CI runner.
+PRESENT_RECOVERY_BOUND = 40.0
 
 
 def nodes_wanted(env: dict[str, str] | None = None) -> int:
@@ -98,6 +109,11 @@ def device_spec(config: HarnessConfig, index: int, state_dir: Path) -> DutSpec:
         endpoint=ENGINE_ENDPOINT,
         stdin=True,
     )
+
+
+def absent_wanted(nodes: int) -> int:
+    """How many of ``nodes`` devices are gone at the last start of the service."""
+    return nodes * ABSENT_FIFTHS // 5
 
 
 def counts(api: ApiOperator) -> tuple[int, int]:
@@ -226,12 +242,40 @@ def test_many_devices_are_subscribed_at_once_and_recover_after_a_restart(
             assert attribute(api.node(node), by_node[node].endpoint, ON_OFF_CLUSTER, ON_OFF_ATTRIBUTE) is True
         after = service.rss_bytes()
 
+        # The service starts once more, and this time some devices are gone: the ones with the
+        # lowest node ids, which the controller asks first.
+        code_, seconds, lines = service.terminate()
+        assert code_ == 0, f"the service exited with {code_}:\n" + "\n".join(lines[-40:])
+        gone = sorted(by_node)[: absent_wanted(wanted)]
+        for node in gone:
+            by_node[node].stop()
+        there = wanted - len(gone)
+        restarted = time.monotonic()
+        service.start()
+        try:
+            wait_for(
+                f"the {there} nodes whose devices are there are subscribed again",
+                lambda: counts(api) == (wanted, there),
+                PRESENT_RECOVERY_BOUND,
+                poll=0.5,
+            )
+        except HarnessError:
+            states = api.state()["nodes"]
+            pytest.fail(
+                f"with {len(gone)} devices gone only {states['subscribed']} of {there} nodes recovered "
+                f"within {PRESENT_RECOVERY_BOUND:.0f} s: {states}"
+            )
+        with_absent = time.monotonic() - restarted
+        subscribed_nodes = {node["node"] for node in api.nodes() if node["state"] == SUBSCRIBED}
+        assert subscribed_nodes == set(by_node) - set(gone), "a device that is gone is shown as subscribed"
+
         report = (
             f"controller scale: {wanted} simulated devices commissioned in {commissioned:.0f} s, all subscribed "
             f"after {subscribed:.0f} s; RSS idle {idle} bytes, with all subscribed {loaded} bytes: "
             f"{per_node:.0f} bytes per node; records on disk {on_disk} bytes: {on_disk / wanted:.0f} bytes per "
             f"node; after a restart all {wanted} subscribed again within {recovered:.0f} s "
-            f"({len(first)} served as last known at once), RSS then {after} bytes"
+            f"({len(first)} served as last known at once), RSS then {after} bytes; after a restart with "
+            f"{len(gone)} devices gone the other {there} subscribed again within {with_absent:.1f} s"
         )
         harness_logger.info(report)
         print(report)
@@ -253,3 +297,4 @@ def test_device_specs_do_not_collide() -> None:
     assert max(discriminators) <= 0xFFF
     assert nodes_wanted({}) == DEFAULT_NODES
     assert nodes_wanted({"INTEROP_CONTROLLER_NODES": "7"}) == 7
+    assert [absent_wanted(nodes) for nodes in (50, 7, 2, 1)] == [20, 2, 0, 0]
