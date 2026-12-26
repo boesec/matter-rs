@@ -335,7 +335,11 @@ async fn a_set_reaches_the_device_and_is_never_echoed() {
     let (hub, host) = hub_with_hall();
     // A retained `set` of long ago waits on the broker.
     sender
-        .publish("sets/set/nodes/hall/1/on_off", "true", true)
+        .publish(
+            "sets/set/nodes/hall/1/on_off",
+            r#"{"val": true, "note": "kept-since-long-ago"}"#,
+            true,
+        )
         .await;
     let harness =
         Harness::start_controlling(config(port, "name = \"sets\"\n"), Vec::new(), hub.clone())
@@ -356,7 +360,16 @@ async fn a_set_reaches_the_device_and_is_never_echoed() {
         .await;
     wait_asked(&harness, &host, 3).await;
     let asked = host.asked();
-    // The retained set was not carried out: the first request is the live one.
+    // The retained set was not carried out: the first request is the live one. It is
+    // worth a warning, which names the topic and never the payload.
+    let line = wait_warning(
+        &harness,
+        capture,
+        &["sets/set/nodes/hall/1/on_off", "ignored the retained set"],
+    )
+    .await;
+    assert!(line.starts_with("WARN"), "{line}");
+    assert!(!line.contains("kept-since-long-ago"), "{line}");
     assert_eq!(asked[0], (HALL, vec![invoke(0x01)]));
     assert_eq!(asked[1], (HALL, vec![invoke(0x00)]));
     assert_eq!(asked[2].0, HALL);
