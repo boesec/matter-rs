@@ -16,6 +16,8 @@
 //! - A part that is switched off, whose node is removed or whose endpoint is gone is
 //!   *forgotten*: its endpoint number is free again. A device that is merely absent stays,
 //!   marked unreachable.
+//! - A node that gets another name keeps the endpoints of its parts: the bridged device is
+//!   added anew under its key. A part that becomes another kind is a new device.
 //! - Commands of the Matter controllers are passed to the device and answered only when the
 //!   device has taken them (`confirm_commands`), so a refusal arrives at the ecosystem. A
 //!   command does not wait for another node's: every command is carried in a task of its
@@ -149,6 +151,22 @@ impl Bridging {
         }
     }
 
+    /// Takes the bridged device of a part off the node; its endpoint number stays its own.
+    async fn take_off(&mut self, node: NodeId, endpoint: EndpointId) {
+        self.added.remove(&(node, endpoint));
+        let Some(key) = key_of(node, endpoint) else {
+            return;
+        };
+        if let Err(error) = self.registrar.remove(&key).await {
+            debug!(
+                node = node.raw(),
+                endpoint = endpoint.raw(),
+                %error,
+                "a bridged part could not be taken off"
+            );
+        }
+    }
+
     /// Adds the part as a bridged device, if the device has reported what its kind requires.
     async fn add(&mut self, state: &ControlledState, part: &ControlledPart, shape: Shape) {
         let node = state.device.node;
@@ -242,8 +260,16 @@ impl Bridging {
                 Some(added) if added.shape == shape => {
                     self.values_of(state, part.endpoint).await;
                 }
+                Some(added)
+                    if added.shape.kind == shape.kind && added.shape.features == shape.features =>
+                {
+                    // Another name only: the same device, added anew on the endpoint it has,
+                    // so that an ecosystem keeps what it knows about it.
+                    self.take_off(node, part.endpoint).await;
+                    self.add(state, part, shape).await;
+                }
                 Some(_) => {
-                    // Another kind, other features or another name: a new device.
+                    // Another kind or other features: a new device.
                     self.forget(node, part.endpoint).await;
                     self.add(state, part, shape).await;
                 }

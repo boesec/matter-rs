@@ -697,6 +697,29 @@ async fn a_switched_on_part_is_a_bridged_device_that_passes_commands_and_refusal
     // Only the part that was switched on.
     assert_eq!(bridge.supervisor.bridge().devices().len(), 1);
 
+    // Another name for the node is another name for the bridged device, on the endpoint it
+    // has: an ecosystem keeps what it knows about it.
+    service
+        .call(Request::Label {
+            node,
+            label: Some(String::from("Hallway")),
+        })
+        .await
+        .expect("labelled");
+    let name = |bridge: &BridgeSide| {
+        bridge
+            .fake
+            .read(endpoint, ClusterId::new(0x0039), AttributeId::new(0x0005))
+    };
+    bridge
+        .until("the new name", |bridge| {
+            name(bridge) == Some(Value::Utf8(String::from("Hallway")))
+        })
+        .await;
+    assert_eq!(bridge.bridged(node, 1).await, endpoint);
+    assert_eq!(bridge.on(endpoint), Some(Value::Bool(false)));
+    assert_eq!(bridge.reachable(endpoint), Some(Value::Bool(true)));
+
     // A command of a Matter controller reaches the device, and is answered when the device
     // took it; the value follows the device's report.
     assert_eq!(bridge.invoke(endpoint, light::ON).await, Status::Success);

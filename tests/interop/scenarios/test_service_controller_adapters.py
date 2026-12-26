@@ -459,8 +459,21 @@ def test_a_new_topic_name_moves_the_items(service: ControllerService, shared: Sh
     wait_item(shared, shared.reachable, True)
     wait_item(shared, shared.item("on_off"), on_off(service, node, shared.light))
     # A new label is no new name.
-    api.label(node, "Hall light")
+    api.label(node, "Hallway")
     assert api.exposure(node)["topic"] == "flur"
+    # It is another name for the bridged device, which stays on its endpoint.
+    if shared.paired:
+
+        def renamed() -> bool:
+            try:
+                name = shared.chiptool.read_value(
+                    "bridgeddevicebasicinformation", "node-label", "NodeLabel", CHIPTOOL_NODE_ID, shared.bridged
+                )
+            except HarnessError:
+                return False
+            return name.strip('"') == "Hallway"
+
+        wait_for("chip-tool reads the new name on the endpoint of the bridged light", renamed, 60.0, poll=1.0)
 
     assert api.expose(node, {"mirrored": False})["mirrored"] is False
     wait_gone(shared, shared.reachable)

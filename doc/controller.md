@@ -206,8 +206,8 @@ adapter: one bridged device per part, named after the node (and the part's label
 device gives one). It has the values the device reports and is reachable while the device
 answers. A command of a controller of an ecosystem is passed on to the device and answered
 when the device has answered: what the device refuses, and what does not reach it, fails at
-that controller. The bridged device keeps its endpoint number over restarts of the service,
-and it is gone when bridging is switched off for the part or the node is removed. A part
+that controller. The bridged device keeps its endpoint number over restarts of the service
+and when the node gets another name, and it is gone when bridging is switched off for the part or the node is removed. A part
 appears once the device has reported the values its kind needs. Every part that is bridged on
 takes an endpoint of the node, as a configured device does. Without `node.max_endpoints` the
 node has room for a quarter more endpoints than the configured devices need, at least 16; set
