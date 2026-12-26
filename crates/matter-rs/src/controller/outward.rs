@@ -36,6 +36,8 @@ use matter_rs_engine::{
 use serde_json::{Value as Json, json};
 use tokio::sync::{mpsc, oneshot};
 
+use super::outcome::Outcomes;
+
 /// How many requests may wait for one node.
 pub(crate) const QUEUE: usize = 16;
 
@@ -88,6 +90,7 @@ pub(super) struct Outward {
     /// The unique id of this node itself: a commissioned device that reports it is this
     /// node, and none of its parts is bridged on.
     own_unique_id: String,
+    outcomes: Arc<Outcomes>,
 }
 
 impl Outward {
@@ -96,6 +99,7 @@ impl Outward {
         hub: Arc<ControlledHub>,
         controller: Arc<dyn ControllerRunning>,
         own_unique_id: String,
+        outcomes: Arc<Outcomes>,
     ) -> Self {
         let requests = Arc::new(Requests {
             controller,
@@ -107,6 +111,7 @@ impl Outward {
             hub,
             requests,
             own_unique_id,
+            outcomes,
         }
     }
 
@@ -244,7 +249,7 @@ impl Outward {
     }
 
     /// How the node is shown to the outside, as answers carry it: the settings, the parts
-    /// and the endpoints that are none.
+    /// with what became of each, and the endpoints that are none.
     pub(super) fn exposure(&self, view: &NodeView<'_>) -> Json {
         let exposure = view.exposure();
         let (device, _) = self.describe(view);
@@ -264,7 +269,7 @@ impl Outward {
             "mirrored": exposure.mirrored,
             "set": exposure.set_allowed,
             "bridged": bridged,
-            "parts": device.parts.iter().map(part).collect::<Vec<_>>(),
+            "parts": device.parts.iter().map(|part| self.part(view.id(), part)).collect::<Vec<_>>(),
             "not_exposed": device.not_exposed.iter().map(|entry| json!({
                 "endpoint": entry.endpoint.raw(),
                 "device_types": entry.device_types.iter().map(|listed| listed.id.raw()).collect::<Vec<_>>(),
@@ -276,6 +281,22 @@ impl Outward {
             value["own_node"] = json!(true);
         }
         value
+    }
+
+    /// A part as answers carry it: `bridged` is the setting, `outcome` what became of it. A
+    /// part that is not to be bridged on has no outcome.
+    fn part(&self, node: NodeId, part: &ControlledPart) -> Json {
+        let outcome = part
+            .bridged
+            .then(|| self.outcomes.get(node, part.endpoint).name());
+        json!({
+            "endpoint": part.endpoint.raw(),
+            "kind": part.kind.name(),
+            "features": part.features.iter().map(|feature| kebab_case(&format!("{feature:?}"))).collect::<Vec<_>>(),
+            "label": part.label,
+            "bridged": part.bridged,
+            "outcome": outcome,
+        })
     }
 }
 
@@ -289,16 +310,6 @@ fn kebab_case(name: &str) -> String {
         out.push(c.to_ascii_lowercase());
     }
     out
-}
-
-fn part(part: &ControlledPart) -> Json {
-    json!({
-        "endpoint": part.endpoint.raw(),
-        "kind": part.kind.name(),
-        "features": part.features.iter().map(|feature| kebab_case(&format!("{feature:?}"))).collect::<Vec<_>>(),
-        "label": part.label,
-        "bridged": part.bridged,
-    })
 }
 
 /// One thing a consumer asked a device for, with the place for its answer.

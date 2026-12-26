@@ -15,8 +15,8 @@ use matter_rs_engine::testing::{
     FakeEndpoint, FakeEngine, light,
 };
 use matter_rs_engine::{
-    Attestation, AttestationPolicy, AttestationTrust, AttributeId, ClusterId, CommandId,
-    ConcreteAttributePath, ConcreteEventPath, ControllerEngine as _, ControllerIdentity,
+    Attestation, AttestationPolicy, AttestationTrust, AttributeId, Capabilities, ClusterId,
+    CommandId, ConcreteAttributePath, ConcreteEventPath, ControllerEngine as _, ControllerIdentity,
     ControllerRunning, EndpointId, EventId, EventPriority, FabricIndex, FabricInfo, InvokeResult,
     MemoryStorage, NetworkConfig, NodeId, NodeIdentity, PeerStatus, ProductId, Secret, Status,
     Storage, Value, VendorId,
@@ -26,6 +26,7 @@ use serde_json::json;
 use super::{ended, settings};
 use crate::control::protocol::{BridgedArg, ErrorCode, ExposureArgs, Request};
 use crate::controller::bridged::{BridgedNodes, adapter_id};
+use crate::controller::outcome::Outcomes;
 use crate::controller::{ControllerService, Host, OWN_NODE, Outward};
 
 const DESCRIPTOR: ClusterId = ClusterId::new(0x001D);
@@ -97,6 +98,7 @@ struct World {
     fake: FakeControllerEngine,
     storage: Arc<MemoryStorage>,
     hub: Arc<ControlledHub>,
+    outcomes: Arc<Outcomes>,
 }
 
 impl World {
@@ -105,6 +107,7 @@ impl World {
             fake: FakeControllerEngine::new(),
             storage: Arc::new(MemoryStorage::new()),
             hub: ControlledHub::new(),
+            outcomes: Arc::default(),
         }
     }
 
@@ -147,6 +150,7 @@ impl World {
             Outward {
                 hub: Arc::clone(&self.hub),
                 own_unique_id: String::from(UNIQUE_ID),
+                outcomes: Arc::clone(&self.outcomes),
             },
         )
     }
@@ -405,6 +409,7 @@ async fn the_settings_of_a_node_are_changed_checked_and_kept() {
                 set: Some(true),
                 ..ExposureArgs::default()
             },
+            expected: None,
         })
         .await
         .expect("changed");
@@ -436,7 +441,11 @@ async fn the_settings_of_a_node_are_changed_checked_and_kept() {
         ),
     ] {
         let refused = service
-            .call(Request::Expose { node, change })
+            .call(Request::Expose {
+                node,
+                change,
+                expected: None,
+            })
             .await
             .expect_err("refused");
         assert_eq!(refused.code, code, "{refused:?}");
@@ -458,6 +467,7 @@ async fn the_settings_of_a_node_are_changed_checked_and_kept() {
                 bridged: Some(BridgedArg::Endpoints(vec![1])),
                 ..ExposureArgs::default()
             },
+            expected: None,
         })
         .await
         .expect("changed");
@@ -570,6 +580,16 @@ impl BridgeSide {
         storage: Arc<MemoryStorage>,
         hub: &Arc<ControlledHub>,
     ) -> Self {
+        Self::start_telling(fake, storage, hub, &Arc::default()).await
+    }
+
+    /// Starts the bridge, which writes down in `outcomes` what became of the parts.
+    async fn start_telling(
+        fake: FakeEngine,
+        storage: Arc<MemoryStorage>,
+        hub: &Arc<ControlledHub>,
+        outcomes: &Arc<Outcomes>,
+    ) -> Self {
         let bridge = Bridge::start_with(
             Box::new(fake.clone()),
             identity(),
@@ -586,7 +606,14 @@ impl BridgeSide {
         let supervisor = Supervisor::new(bridge, SupervisorOptions::default());
         supervisor.set_controlled(Arc::clone(hub));
         supervisor
-            .add_with_own_devices(adapter_id(), || Ok(Box::new(BridgedNodes)))
+            .add_with_own_devices(adapter_id(), {
+                let outcomes = Arc::clone(outcomes);
+                move || {
+                    Ok(Box::new(BridgedNodes {
+                        outcomes: Arc::clone(&outcomes),
+                    }))
+                }
+            })
             .expect("added");
         let run = tokio::spawn({
             let supervisor = supervisor.clone();
@@ -682,6 +709,7 @@ async fn a_switched_on_part_is_a_bridged_device_that_passes_commands_and_refusal
                 bridged: Some(BridgedArg::Endpoints(vec![1])),
                 ..ExposureArgs::default()
             },
+            expected: None,
         })
         .await
         .expect("switched on");
@@ -760,6 +788,7 @@ async fn a_switched_on_part_is_a_bridged_device_that_passes_commands_and_refusal
                 set: Some(false),
                 ..ExposureArgs::default()
             },
+            expected: None,
         })
         .await
         .expect("read-only");
@@ -790,6 +819,7 @@ async fn a_switched_on_part_is_a_bridged_device_that_passes_commands_and_refusal
                 bridged: Some(BridgedArg::All),
                 ..ExposureArgs::default()
             },
+            expected: None,
         })
         .await
         .expect("all");
@@ -824,6 +854,7 @@ async fn a_switched_on_part_is_a_bridged_device_that_passes_commands_and_refusal
                 bridged: Some(BridgedArg::Endpoints(vec![2])),
                 ..ExposureArgs::default()
             },
+            expected: None,
         })
         .await
         .expect("switched off");
@@ -1078,4 +1109,175 @@ async fn a_picture_that_was_loaded_faster_than_it_was_read_releases_the_node_too
     assert!(after < Duration::from_secs(1), "{after:?}");
     assert_eq!(bridge.supervisor.bridge().devices().len(), 2);
     bridge.stop().await;
+}
+
+/// What the answers say became of the node's parts on the endpoints 1 and 2, once it is
+/// `expected`; the settings say `bridged` for a part that has an outcome at all.
+async fn outcomes_are(service: &ControllerService, node: u64, expected: [serde_json::Value; 2]) {
+    let mut said = json!(null);
+    for _ in 0..1_000 {
+        let exposure = service.call(Request::Exposure(node)).await.expect("shown");
+        said = json!([
+            exposure["parts"][0]["outcome"],
+            exposure["parts"][1]["outcome"]
+        ]);
+        for part in exposure["parts"].as_array().expect("the parts") {
+            assert_eq!(
+                part["bridged"] == true,
+                !part["outcome"].is_null(),
+                "{part}"
+            );
+        }
+        if said == json!(expected) {
+            // The node's detail says the same.
+            let detail = service.call(Request::Node(node)).await.expect("the node");
+            assert_eq!(detail["exposure"], exposure);
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the outcomes stayed {said}, not {expected:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_part_without_room_on_the_node_is_said_to_be_left_out() {
+    let mut world = World::new();
+    let host = world.start().await;
+    let service = host.service();
+    let expose = |node, bridged| {
+        let service = service.clone();
+        async move {
+            let change = ExposureArgs {
+                bridged: Some(bridged),
+                ..ExposureArgs::default()
+            };
+            service
+                .call(Request::Expose {
+                    node,
+                    change,
+                    expected: None,
+                })
+                .await
+                .expect("changed")
+        }
+    };
+    let device = world.fake.add_device(lamp(1, false));
+    let node = commission_with(&service, &device, Some("Hall"), ExposureArgs::default()).await;
+    shown(&world.devices(), node, |state| {
+        state.reachable && on(state).is_some() && state.device.parts.len() == 2
+    })
+    .await;
+    outcomes_are(&service, node, [json!(null), json!(null)]).await;
+
+    // Switched on while nothing bridges parts on: what comes of it is not known.
+    let answer = expose(node, BridgedArg::All).await;
+    assert_eq!(answer["parts"][0]["bridged"], true);
+    outcomes_are(&service, node, [json!("unknown"), json!("unknown")]).await;
+
+    // A node with room for one device: the limit counts what the bridge adds only.
+    let engine = FakeEngine::with_capabilities(Capabilities {
+        max_endpoints: Some(1),
+        ..Capabilities::unbounded()
+    });
+    let bridge = BridgeSide::start_telling(
+        engine,
+        Arc::new(MemoryStorage::new()),
+        &world.hub,
+        &world.outcomes,
+    )
+    .await;
+    outcomes_are(&service, node, [json!("bridged"), json!("no-room")]).await;
+    bridge.bridged(node, 1).await;
+    assert_eq!(bridge.supervisor.bridge().devices().len(), 1);
+    // The setting is what it was.
+    let exposure = service.call(Request::Exposure(node)).await.expect("shown");
+    assert_eq!(exposure["bridged"], "all");
+    assert_eq!(exposure["parts"][1]["bridged"], true);
+
+    // The other part gives its room up.
+    expose(node, BridgedArg::Endpoints(vec![2])).await;
+    outcomes_are(&service, node, [json!(null), json!("bridged")]).await;
+    bridge.bridged(node, 2).await;
+    expose(node, BridgedArg::Endpoints(Vec::new())).await;
+    outcomes_are(&service, node, [json!(null), json!(null)]).await;
+
+    // Without the adapter nothing is claimed about a part any more.
+    expose(node, BridgedArg::Endpoints(vec![1])).await;
+    outcomes_are(&service, node, [json!("bridged"), json!(null)]).await;
+    bridge.stop().await;
+    outcomes_are(&service, node, [json!("unknown"), json!(null)]).await;
+    host.stop().await;
+}
+
+/// Two operators read the same settings, and both change the list of parts.
+#[tokio::test(start_paused = true)]
+async fn a_change_made_for_settings_that_are_gone_is_refused_and_loses_nothing() {
+    let mut world = World::new();
+    let host = world.start().await;
+    let service = host.service();
+    let device = world.fake.add_device(lamp(1, false));
+    let node = commission_with(&service, &device, Some("Hall"), ExposureArgs::default()).await;
+    shown(&world.devices(), node, |state| {
+        state.device.parts.len() == 2
+    })
+    .await;
+    let read = ExposureArgs {
+        topic: Some(String::from("hall")),
+        mirrored: Some(true),
+        set: Some(true),
+        bridged: Some(BridgedArg::Endpoints(Vec::new())),
+    };
+    let expose = |endpoint, expected: Option<&ExposureArgs>| {
+        service.call(Request::Expose {
+            node,
+            change: ExposureArgs {
+                bridged: Some(BridgedArg::Endpoints(vec![endpoint])),
+                ..ExposureArgs::default()
+            },
+            expected: expected.cloned(),
+        })
+    };
+
+    // Both are on their way at once; the first one that arrives wins.
+    let (first, second) = tokio::join!(expose(1, Some(&read)), expose(2, Some(&read)));
+    assert_eq!(first.expect("the first")["bridged"], json!([1]));
+    let refused = second.expect_err("the second");
+    assert_eq!(refused.code, ErrorCode::ExposureChanged);
+    assert_eq!(refused.details["node"], node);
+    let now = service.call(Request::Exposure(node)).await.expect("shown");
+    assert_eq!(now["bridged"], json!([1]));
+
+    // Every setting counts, and one that is not named does not.
+    for expected in [
+        ExposureArgs {
+            topic: Some(String::from("attic")),
+            ..ExposureArgs::default()
+        },
+        ExposureArgs {
+            mirrored: Some(false),
+            ..ExposureArgs::default()
+        },
+        ExposureArgs {
+            set: Some(false),
+            ..ExposureArgs::default()
+        },
+        ExposureArgs {
+            bridged: Some(BridgedArg::All),
+            ..ExposureArgs::default()
+        },
+    ] {
+        let refused = expose(2, Some(&expected)).await.expect_err("others");
+        assert_eq!(refused.code, ErrorCode::ExposureChanged, "{expected:?}");
+    }
+    let named = ExposureArgs {
+        bridged: Some(BridgedArg::Endpoints(vec![1])),
+        ..ExposureArgs::default()
+    };
+    let answer = expose(2, Some(&named)).await.expect("still so");
+    assert_eq!(answer["bridged"], json!([2]));
+
+    // Without expected settings the last change wins, as ever.
+    let answer = expose(1, None).await.expect("changed");
+    assert_eq!(answer["bridged"], json!([1]));
+    host.stop().await;
 }

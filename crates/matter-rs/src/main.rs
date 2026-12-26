@@ -625,7 +625,11 @@ fn nodes(
             Action::Ask(if change.is_empty() {
                 Request::Exposure(node)
             } else {
-                Request::Expose { node, change }
+                Request::Expose {
+                    node,
+                    change,
+                    expected: None,
+                }
             })
         }
         NodesCommand::List => Action::Ask(Request::Nodes),

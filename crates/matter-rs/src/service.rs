@@ -545,14 +545,22 @@ async fn serve_bridge(
     // the operator switched on are bridged on by a built-in adapter, a consumer of the same
     // picture.
     #[cfg(feature = "role-controller")]
+    let outcomes = Arc::<crate::controller::outcome::Outcomes>::default();
+    #[cfg(feature = "role-controller")]
     let controlled = controller_engine.as_ref().map(|_| {
         let hub = matter_rs_adapter_api::controlled::ControlledHub::new();
         adapters.supervisor.set_controlled(Arc::clone(&hub));
-        if let Err(error) = adapters
-            .supervisor
-            .add_with_own_devices(crate::controller::bridged::adapter_id(), || {
-                Ok(Box::new(crate::controller::bridged::BridgedNodes))
-            })
+        if let Err(error) =
+            adapters
+                .supervisor
+                .add_with_own_devices(crate::controller::bridged::adapter_id(), {
+                    let outcomes = Arc::clone(&outcomes);
+                    move || {
+                        Ok(Box::new(crate::controller::bridged::BridgedNodes {
+                            outcomes: Arc::clone(&outcomes),
+                        }))
+                    }
+                })
         {
             warn!(
                 error = %error_chain(&error),
@@ -579,6 +587,7 @@ async fn serve_bridge(
                 hub: controlled
                     .unwrap_or_else(matter_rs_adapter_api::controlled::ControlledHub::new),
                 own_unique_id: own_unique_id.clone(),
+                outcomes: Arc::clone(&outcomes),
             };
             Some(
                 crate::controller::start(

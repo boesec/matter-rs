@@ -26,12 +26,12 @@ use std::net::SocketAddr;
 
 use axum::Extension;
 use axum::extract::{ConnectInfo, Path, State};
-use axum::http::header::{HeaderValue, LOCATION};
-use axum::http::{StatusCode, Uri};
+use axum::http::header::{ETAG, HeaderValue, IF_MATCH, LOCATION};
+use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 
-use super::{API_PREFIX, AppState, MAX_BODY_BYTES, peer_text};
+use super::{API_PREFIX, AppState, MAX_BODY_BYTES, etag_of, if_match_names, peer_text};
 use crate::source::ControllerFailure;
 
 /// The HTTP status a failure code stands for. A code this crate does not know is a 500.
@@ -53,6 +53,7 @@ pub fn status_of(code: &str) -> StatusCode {
         | "own_fabric"
         | "admin_changed"
         | "topic_taken" => StatusCode::CONFLICT,
+        "exposure_changed" => StatusCode::PRECONDITION_FAILED,
         "invalid_pairing_code" => StatusCode::UNPROCESSABLE_ENTITY,
         // A device of the controller answered and refused.
         "device_refused" => StatusCode::BAD_GATEWAY,
@@ -136,7 +137,11 @@ pub(super) async fn node(State(state): State<AppState>, Path(node): Path<String>
     let result = async {
         let mut arguments = Map::new();
         arguments.insert(String::from("node"), id(&node, "the node id")?);
-        call(&state, "node", arguments).await
+        let mut detail = call(&state, "node", arguments).await?;
+        if let Some(exposure) = detail.get_mut("exposure") {
+            tag(&state, exposure);
+        }
+        Ok(detail)
     };
     answer(result.await)
 }
@@ -232,31 +237,120 @@ pub(super) async fn label(
     answer(result.await)
 }
 
+/// The members of an exposure that are settings. The others say what the device has and what
+/// became of its parts, and change without anybody changing a setting.
+const SETTINGS: [&str; 4] = ["topic", "mirrored", "set", "bridged"];
+
+/// The settings of an exposure, as a change names them.
+fn settings(exposure: &Value) -> Map<String, Value> {
+    SETTINGS
+        .into_iter()
+        .filter_map(|name| Some((String::from(name), exposure.get(name)?.clone())))
+        .collect()
+}
+
+/// Puts the entity tag of the settings into an exposure and returns it. `None` for an answer
+/// that is no object.
+fn tag(state: &AppState, exposure: &mut Value) -> Option<String> {
+    let settings = Value::Object(settings(exposure)).to_string();
+    let etag = etag_of(state, settings.as_bytes());
+    exposure
+        .as_object_mut()?
+        .insert(String::from("etag"), json!(etag));
+    Some(etag)
+}
+
+fn set_etag(response: &mut Response, etag: Option<&str>) {
+    if let Some(Ok(value)) = etag.map(HeaderValue::from_str) {
+        response.headers_mut().insert(ETAG, value);
+    }
+}
+
+/// An exposure as the answer, with its entity tag in the body and as the `ETag` header.
+fn exposure_answer(state: &AppState, result: Result<Value, ControllerFailure>) -> Response {
+    match result {
+        Ok(mut exposure) => {
+            let etag = tag(state, &mut exposure);
+            let mut response = Json(exposure).into_response();
+            set_etag(&mut response, etag.as_deref());
+            response
+        }
+        Err(refused) => failure(refused),
+    }
+}
+
+/// Asks the source for the exposure of the node.
+async fn read_exposure(state: &AppState, node: &Value) -> Result<Value, ControllerFailure> {
+    let mut arguments = Map::new();
+    arguments.insert(String::from("node"), node.clone());
+    call(state, "exposure", arguments).await
+}
+
 /// How a node is shown to the outside: its settings, its parts and the endpoints that are
 /// no part.
 pub(super) async fn exposure(State(state): State<AppState>, Path(node): Path<String>) -> Response {
-    let result = async {
-        let mut arguments = Map::new();
-        arguments.insert(String::from("node"), id(&node, "the node id")?);
-        call(&state, "exposure", arguments).await
-    };
-    answer(result.await)
+    let result = async { read_exposure(&state, &id(&node, "the node id")?).await };
+    exposure_answer(&state, result.await)
 }
 
 /// Changes how a node is shown to the outside: the members of the body are what changes,
 /// the others stay; a body without any of them changes nothing. The answer is the state
 /// afterwards.
+///
+/// An `If-Match` header names the settings the change was made for. They are compared twice:
+/// here with the entity tag, which only this API knows, and then by the controller itself,
+/// which is told the settings the tag stood for and compares and changes them in one step.
+/// So a change that arrives in between, also one of the command line, is not lost.
 pub(super) async fn expose(
     State(state): State<AppState>,
     Path(node): Path<String>,
+    headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let result = async {
         let mut arguments = arguments(body)?;
-        arguments.insert(String::from("node"), id(&node, "the node id")?);
+        let node = id(&node, "the node id")?;
+        // The condition is the header; a member of this name is one the API does not know.
+        arguments.remove("expected");
+        if let Some(if_match) = headers.get(IF_MATCH) {
+            let mut current = read_exposure(&state, &node).await?;
+            let etag = tag(&state, &mut current);
+            if !etag.is_some_and(|etag| if_match_names(if_match, &etag)) {
+                return Err(exposure_changed(node));
+            }
+            arguments.insert(String::from("expected"), Value::Object(settings(&current)));
+        }
+        arguments.insert(String::from("node"), node);
         call(&state, "expose", arguments).await
     };
-    answer(result.await)
+    match result.await {
+        Err(refused) if refused.code == "exposure_changed" => {
+            // The entity tag of the settings as they are now, as for a changed file.
+            let etag = match refused.details.get("node") {
+                Some(node) => read_exposure(&state, node).await.ok(),
+                None => None,
+            }
+            .and_then(|mut current| tag(&state, &mut current));
+            let mut response = failure(refused);
+            set_etag(&mut response, etag.as_deref());
+            response
+        }
+        result => exposure_answer(&state, result),
+    }
+}
+
+fn exposure_changed(node: Value) -> ControllerFailure {
+    let mut details = Map::new();
+    details.insert(String::from("node"), node);
+    ControllerFailure {
+        code: String::from("exposure_changed"),
+        message: String::from(
+            "the settings of the node are not the version the `If-Match` header names: they \
+             changed since they were read, or the service restarted. Nothing was changed; read \
+             them again",
+        ),
+        details,
+    }
 }
 
 /// Removes a node: `200` when it is gone, `202` while the device is still being told. The
@@ -403,6 +497,7 @@ mod tests {
             ("no_window_open", StatusCode::CONFLICT),
             ("own_fabric", StatusCode::CONFLICT),
             ("admin_changed", StatusCode::CONFLICT),
+            ("exposure_changed", StatusCode::PRECONDITION_FAILED),
             ("unknown_admin", StatusCode::NOT_FOUND),
             ("confirmation_missing", StatusCode::BAD_REQUEST),
             ("device_refused", StatusCode::BAD_GATEWAY),

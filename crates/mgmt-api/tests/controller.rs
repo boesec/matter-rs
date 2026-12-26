@@ -763,3 +763,188 @@ async fn the_exposure_of_a_node_is_shown_and_changed() {
         json!({"topic": "desk", "bridged": "all"})
     );
 }
+
+/// A controller with one node whose settings are kept, that compares and changes them in one
+/// step as the service does. `on_expose` runs right before that step: what somebody else
+/// changes between the reading and the writing of the API.
+struct Kept {
+    settings: Value,
+    outcome: &'static str,
+    asked: Vec<(String, Value)>,
+    on_expose: Option<fn(&mut Value)>,
+}
+
+fn kept_app(name: &str) -> (Router, Arc<Mutex<Kept>>) {
+    let kept = Arc::new(Mutex::new(Kept {
+        settings: json!({"topic": "hall", "mirrored": true, "set": true, "bridged": [1]}),
+        outcome: "unknown",
+        asked: Vec::new(),
+        on_expose: None,
+    }));
+    let state = Arc::clone(&kept);
+    let controller: FakeController = Box::new(move |op, arguments| {
+        let mut kept = state.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.asked
+            .push((String::from(op), Value::Object(arguments.clone())));
+        if op == "expose" {
+            if let Some(elsewhere) = kept.on_expose.take() {
+                elsewhere(&mut kept.settings);
+            }
+            if arguments
+                .get("expected")
+                .is_some_and(|expected| *expected != kept.settings)
+            {
+                let mut refused = failure("exposure_changed");
+                refused.details.insert(String::from("node"), json!(2));
+                return Err(refused);
+            }
+            for name in ["topic", "mirrored", "set", "bridged"] {
+                if let Some(value) = arguments.get(name) {
+                    kept.settings[name] = value.clone();
+                }
+            }
+        }
+        let mut exposure = kept.settings.clone();
+        exposure["node"] = json!(2);
+        exposure["parts"] = json!([{"endpoint": 1, "bridged": true, "outcome": kept.outcome}]);
+        Ok(match op {
+            "node" => json!({"node": 2, "exposure": exposure}),
+            _ => exposure,
+        })
+    });
+    let source = ControllerSource {
+        service: FakeSource::new(&scratch(name)),
+        controller,
+    };
+    let token = Some(Secret::new(String::from(TOKEN)));
+    (router(Arc::new(source), token), kept)
+}
+
+const EXPOSURE: &str = "/api/v1/controller/nodes/2/exposure";
+
+fn etag_header(answer: &common::Answer) -> String {
+    answer
+        .headers
+        .get("etag")
+        .expect("an entity tag")
+        .to_str()
+        .expect("text")
+        .to_owned()
+}
+
+#[tokio::test]
+async fn the_entity_tag_of_an_exposure_stands_for_the_settings_only() {
+    let (app, kept) = kept_app("controller-exposure-etag");
+    let read = || get(EXPOSURE).authorized().send(&app);
+    let answer = read().await;
+    let etag = etag_header(&answer);
+    assert_eq!(answer.json()["etag"], json!(etag));
+    assert_eq!(answer.json()["parts"][0]["outcome"], "unknown");
+
+    // What became of a part is news, but no other version of the settings.
+    kept.lock().unwrap().outcome = "no-room";
+    let answer = read().await;
+    assert_eq!(answer.json()["parts"][0]["outcome"], "no-room");
+    assert_eq!(etag_header(&answer), etag);
+    // The node's detail carries the same tag for them.
+    let detail = get("/api/v1/controller/nodes/2")
+        .authorized()
+        .send(&app)
+        .await;
+    assert_eq!(detail.json()["exposure"], answer.json());
+
+    // Every setting is part of the version.
+    for (name, value) in [
+        ("topic", json!("attic")),
+        ("mirrored", json!(false)),
+        ("set", json!(false)),
+        ("bridged", json!("all")),
+    ] {
+        let before = kept.lock().unwrap().settings.clone();
+        kept.lock().unwrap().settings[name] = value;
+        assert_ne!(etag_header(&read().await), etag, "{name}");
+        kept.lock().unwrap().settings = before;
+        assert_eq!(etag_header(&read().await), etag, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn of_two_changes_from_the_same_settings_the_second_is_refused() {
+    let (app, kept) = kept_app("controller-exposure-if-match");
+    let patch = |etag: Option<&str>, body: &str| {
+        let mut request = call(Method::PATCH, EXPOSURE).authorized().body(body);
+        if let Some(etag) = etag {
+            request = request.if_match(etag);
+        }
+        request.send(&app)
+    };
+    let etag = etag_header(&get(EXPOSURE).authorized().send(&app).await);
+
+    let first = patch(Some(&etag), r#"{"bridged": [1, 2]}"#).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text);
+    let after = etag_header(&first);
+    assert_eq!(first.json()["etag"], json!(after));
+    assert_ne!(after, etag);
+    // The controller was told which settings the change was made for.
+    assert_eq!(
+        kept.lock().unwrap().asked.last().unwrap().1,
+        json!({"node": 2, "bridged": [1, 2], "expected":
+            {"topic": "hall", "mirrored": true, "set": true, "bridged": [1]}})
+    );
+
+    let second = patch(Some(&etag), r#"{"bridged": [1, 3]}"#).await;
+    assert_eq!(
+        second.status,
+        StatusCode::PRECONDITION_FAILED,
+        "{}",
+        second.text
+    );
+    assert_eq!(second.json()["error"], "exposure_changed");
+    assert_eq!(second.json()["node"], 2);
+    // With the current tag, as for a changed file.
+    assert_eq!(etag_header(&second), after);
+    assert_eq!(kept.lock().unwrap().settings["bridged"], json!([1, 2]));
+
+    // What names no version is refused as well.
+    for other in ["*", "\"0\"", "", "W/\"0\""] {
+        let answer = patch(Some(other), r#"{"set": false}"#).await;
+        assert_eq!(answer.status, StatusCode::PRECONDITION_FAILED, "{other:?}");
+    }
+    assert_eq!(kept.lock().unwrap().settings["set"], true);
+
+    // Without the header the change is made whatever the settings are, and the controller is
+    // asked for that alone. The condition is no member of the body.
+    let asked = kept.lock().unwrap().asked.len();
+    let answer = patch(None, r#"{"bridged": [3], "expected": {"set": false}}"#).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    assert_eq!(answer.json()["bridged"], json!([3]));
+    let kept = kept.lock().unwrap();
+    assert_eq!(
+        kept.asked[asked..],
+        [(String::from("expose"), json!({"node": 2, "bridged": [3]}))]
+    );
+}
+
+#[tokio::test]
+async fn a_change_that_arrives_after_the_tag_was_compared_is_not_lost_either() {
+    let (app, kept) = kept_app("controller-exposure-race");
+    let etag = etag_header(&get(EXPOSURE).authorized().send(&app).await);
+    // The command line is a moment faster.
+    kept.lock().unwrap().on_expose = Some(|settings| settings["bridged"] = json!([1, 2]));
+    let answer = call(Method::PATCH, EXPOSURE)
+        .authorized()
+        .if_match(&etag)
+        .body(r#"{"bridged": [1, 3]}"#)
+        .send(&app)
+        .await;
+    assert_eq!(
+        answer.status,
+        StatusCode::PRECONDITION_FAILED,
+        "{}",
+        answer.text
+    );
+    assert_eq!(answer.json()["error"], "exposure_changed");
+    assert_eq!(kept.lock().unwrap().settings["bridged"], json!([1, 2]));
+    let now = etag_header(&get(EXPOSURE).authorized().send(&app).await);
+    assert_eq!(etag_header(&answer), now);
+}

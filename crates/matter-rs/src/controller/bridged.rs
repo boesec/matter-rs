@@ -27,7 +27,8 @@
 //!
 //! One part that cannot be added (the endpoints are used up, a value the bridge does not
 //! take) is logged and left out; the others are not concerned. The log names nodes,
-//! endpoints and reasons, never a value.
+//! endpoints and reasons, never a value. What became of every part is written down in
+//! [`Outcomes`], where the answers to the operator read it.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -44,6 +45,8 @@ use matter_rs_bridge::{
 };
 use matter_rs_engine::{EndpointId, NodeId, Status, Value};
 use tracing::{debug, info, warn};
+
+use super::outcome::{Outcome, Outcomes};
 
 /// What the keys of bridged parts begin with. No configured device may.
 pub(crate) const KEY_PREFIX: &str = "node:";
@@ -97,11 +100,14 @@ struct Added {
 }
 
 /// The built-in adapter; see the [module documentation](self).
-pub(crate) struct BridgedNodes;
+pub(crate) struct BridgedNodes {
+    /// Where it writes down what became of every part.
+    pub(crate) outcomes: Arc<Outcomes>,
+}
 
 impl Adapter for BridgedNodes {
     fn run(self: Box<Self>, ctx: AdapterContext) -> BoxFuture<'static, Result<(), Error>> {
-        Box::pin(run(ctx))
+        Box::pin(run(ctx, self.outcomes))
     }
 }
 
@@ -111,6 +117,14 @@ struct Bridging {
     /// The parts that could not be added, with the reason that was logged for them: said
     /// once per reason, not with every report.
     refused: BTreeMap<(NodeId, EndpointId), String>,
+    outcomes: Arc<Outcomes>,
+}
+
+impl Drop for Bridging {
+    /// Whatever ended the adapter: what it wrote down is not true for longer than it runs.
+    fn drop(&mut self) {
+        self.outcomes.clear();
+    }
 }
 
 fn shape_of(state: &ControlledState, part: &ControlledPart) -> Shape {
@@ -128,6 +142,7 @@ fn shape_of(state: &ControlledState, part: &ControlledPart) -> Shape {
 impl Bridging {
     async fn forget(&mut self, node: NodeId, endpoint: EndpointId) {
         self.refused.remove(&(node, endpoint));
+        self.outcomes.forget(node, endpoint);
         let was_added = self.added.remove(&(node, endpoint)).is_some();
         let Some(key) = key_of(node, endpoint) else {
             return;
@@ -154,6 +169,7 @@ impl Bridging {
     /// Takes the bridged device of a part off the node; its endpoint number stays its own.
     async fn take_off(&mut self, node: NodeId, endpoint: EndpointId) {
         self.added.remove(&(node, endpoint));
+        self.outcomes.forget(node, endpoint);
         let Some(key) = key_of(node, endpoint) else {
             return;
         };
@@ -217,8 +233,11 @@ impl Bridging {
                     "part bridged on"
                 );
                 self.added.insert((node, endpoint), Added { shape, handle });
+                self.outcomes.set(node, endpoint, Outcome::Bridged);
             }
             Err(error) => {
+                self.outcomes
+                    .set(node, endpoint, Outcome::of_refusal(&error));
                 let reason = chain(&error);
                 if self.refused.get(&(node, endpoint)) != Some(&reason) {
                     warn!(
@@ -486,7 +505,7 @@ fn command(event: CommandEvent, devices: &ControlledDevices) {
     });
 }
 
-async fn run(ctx: AdapterContext) -> Result<(), Error> {
+async fn run(ctx: AdapterContext, outcomes: Arc<Outcomes>) -> Result<(), Error> {
     let mut shutdown = ctx.shutdown();
     let Some(devices) = ctx.controlled() else {
         // No controller: nothing to bridge on.
@@ -504,6 +523,7 @@ async fn run(ctx: AdapterContext) -> Result<(), Error> {
         registrar: ctx.devices(),
         added: BTreeMap::new(),
         refused: BTreeMap::new(),
+        outcomes,
     };
     bridging.resync(&snapshot, through).await;
     drop(snapshot);
