@@ -70,7 +70,7 @@
 //! # The rs-matter pin and how to upgrade it
 //!
 //! The workspace manifest pins `rs-matter` and `rs-matter-macros` to one git revision of the
-//! fork <https://github.com/boesec/rs-matter>: `e421c4dc6be569145f32a666a8b748776579f52e`, the
+//! fork <https://github.com/boesec/rs-matter>: `8cdd66e8de1eb0ac7504b85a58f1a6020a6c5029`, the
 //! head of its branch `matter-rs`. That is `a6785099f09055d57bb6185b69c4f67f34b3daf3` of
 //! 2026-12-22 of <https://github.com/project-chip/rs-matter>, 0.5.1 plus the unreleased changes
 //! up to that commit, with the fork's own changes merged on top. "Why a fork" below lists
@@ -120,6 +120,7 @@
 //! | `fix/changed-attrs-recovery` | A wildcard in the table of changed attributes leaves it once every subscription has reported it; the Cargo features `max-changed-attrs-32` to `max-changed-attrs-256` |
 //! | `fix/repeat-resolve-query` | The DNS-SD query of a lookup that is not answered is repeated after about 1 and 3 seconds |
 //! | `fix/resolve-answer-sender` | A node that does not answer at any address it announces is also tried at the link-local address its DNS-SD answer came from |
+//! | `fix/persist-fabric-label` | The label that `UpdateFabricLabel` sets is stored; a label that is too long no longer empties the one before it |
 //!
 //! The pin goes back to upstream with the first upgrade to a revision that has all of them.
 //!
@@ -392,6 +393,15 @@
 //! - It is used for CASE, which proves who answers, and not for commissioning.
 //! - `Matter` is larger by 32 bytes for every lookup it has room for: 32 in a bridge build,
 //!   512 in a build with `controller`.
+//!
+//! **The fork's `e421c4d` to its `8cdd66e` (2026-12-26).** No upstream change; one more change
+//! of the fork, for the label an administrator gives its fabric. It was changed in memory only,
+//! so a node listed the administrator without its name after a restart, unless something else
+//! had stored the fabric meanwhile. It is now stored with the command; while the fabric is being
+//! added or updated, `CommissioningComplete` stores it with the rest. A store that fails is
+//! logged, and the command succeeds all the same, as with the other changes to a fabric. A label
+//! longer than 32 bytes is refused, as before, but no longer empties the one before it. No API
+//! this crate uses changed, and no log line was added.
 //!
 //! # Node bring-up
 //!
@@ -869,7 +879,7 @@
 //! # Secrets
 //!
 //! No log line of this crate contains the passcode, the pairing code or key material. rs-matter's
-//! log statements are audited at every pinned revision (last at `e421c4d`): the only ones that
+//! log statements are audited at every pinned revision (last at `8cdd66e`): the only ones that
 //! print the pairing code or the QR text are `Matter::print_standard_qr_text`,
 //! `print_standard_qr_code` and `print_standard_nfc_ndef`, which this crate never calls; the
 //! commissioning data's `Debug` output is rs-matter's redacting `CryptoSensitive` wrapper.
