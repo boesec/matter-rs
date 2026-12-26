@@ -513,6 +513,7 @@ impl ControlledHub {
 pub(crate) struct HubCell(Lock<Option<Arc<ControlledHub>>>);
 
 impl HubCell {
+    #[cfg(any(feature = "std", test))]
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self(Lock::new(None)))
     }
