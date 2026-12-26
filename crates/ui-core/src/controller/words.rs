@@ -6,7 +6,10 @@
 
 use serde_json::Value;
 
-use super::{Admin, Commissioning, CommissioningError, Controller, Counts, Removal};
+use super::{
+    Admin, Commissioning, CommissioningError, Controller, Counts, ExposedPart, MAX_TOPIC_BYTES,
+    NotExposed, Question, Removal,
+};
 use crate::api::Failure;
 use crate::text::{Tone, sentence, utc, visible};
 
@@ -20,8 +23,8 @@ pub const BRIDGE_MODE: &str = "This service runs in bridge mode: it has no contr
 
 /// What the page says above the actions, which all need the token.
 pub const TOKEN_NEEDED: &str = "Looking at a node, finding, commissioning, labelling, \
-    sharing and removing devices need the management token (`management.token` in the configuration of the \
-    service). Enter it at the top right.";
+    sharing and removing devices, and how they are shown to the outside, need the management \
+    token (`management.token` in the configuration of the service). Enter it at the top right.";
 
 /// A sentence of its own: a capital at the front and a full stop at the end.
 fn full(text: &str) -> String {
@@ -409,9 +412,165 @@ pub fn admin_facts(admin: &Admin) -> [(&'static str, String); 4] {
     ]
 }
 
+/// What is added when an attempt to save ended before anything was sent.
+pub const NOTHING_CHANGED: &str = "Nothing was changed.";
+
+/// What is said when the settings of a node were saved.
+pub const EXPOSURE_SAVED: &str = "The settings were saved. What is shown is what the service \
+    has now.";
+
+/// What is said when the settings already are what the user wanted.
+pub const EXPOSURE_AS_WANTED: &str = "There is nothing to save: the settings are as you want \
+    them already, changed elsewhere in the meantime.";
+
+/// What is added when nobody knows whether the settings were changed.
+pub const EXPOSURE_PERHAPS_SAVED: &str = "The settings may have been changed all the same; they \
+    are read again.";
+
+/// What is said when the settings were changed elsewhere between question and answer.
+pub const QUESTION_CHANGED: &str = "The settings of the node were changed elsewhere in the \
+    meantime, so what you confirmed is no longer what would happen. Nothing was sent; look at \
+    the question again.";
+
+/// What is said about the parts of a node that is the service itself.
+pub const OWN_NODE: &str = "This device is this service itself. Its parts are never bridged on: \
+    they would be its own devices a second time.";
+
+/// What is wrong with a topic name, before it is sent.
+pub(super) fn topic_problem(topic: &str) -> Option<&'static str> {
+    if topic.len() > MAX_TOPIC_BYTES {
+        Some(
+            "The topic name is too long: it has at most 64 bytes, and letters beyond ASCII take \
+             more than one. Nothing was sent.",
+        )
+    } else if topic.contains('/') {
+        Some("A topic name is one topic level and has no `/`. Nothing was sent.")
+    } else if topic.contains(['+', '#']) {
+        Some("A topic name has no `+` and no `#`: MQTT uses them as wildcards. Nothing was sent.")
+    } else if topic.chars().any(char::is_control) {
+        Some("A topic name has no control characters. Nothing was sent.")
+    } else {
+        None
+    }
+}
+
+/// Whether a part is bridged on, and the tone of it. `chosen` is what the settings say, and
+/// the part says what the service does: one that is switched on may still not be there.
+#[must_use]
+pub const fn part_state(part: &ExposedPart, chosen: Option<bool>) -> (&'static str, Tone) {
+    match (chosen, part.bridged) {
+        (Some(true), Some(false)) => ("switched on, but not bridged on", Tone::Warning),
+        (_, Some(true)) => ("bridged on", Tone::Good),
+        (_, Some(false)) => ("not bridged on", Tone::Neutral),
+        (_, None) => (UNKNOWN, Tone::Neutral),
+    }
+}
+
+/// The endpoints that are set to be bridged on without being a part, in a sentence.
+#[must_use]
+pub fn without_part(endpoints: &[u64]) -> Option<String> {
+    let (first, more) = endpoints.split_first()?;
+    let listed = more.iter().fold(first.to_string(), |listed, endpoint| {
+        format!("{listed}, {endpoint}")
+    });
+    let (noun, verb) = if more.is_empty() {
+        ("Endpoint", "is")
+    } else {
+        ("Endpoints", "are")
+    };
+    Some(format!(
+        "{noun} {listed} {verb} set to be bridged on, but no part of the device as far as is \
+         known now. Saving another choice of parts drops this."
+    ))
+}
+
+/// The device types of an endpoint that is no part.
+#[must_use]
+pub fn device_types(endpoint: &NotExposed) -> String {
+    if endpoint.device_types.is_empty() {
+        return String::from("none");
+    }
+    let types = endpoint.device_types.iter();
+    types
+        .map(|device_type| id(Some(*device_type)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A paragraph of the question before the settings are saved: what happens, and below it
+/// what it happens to, each with its heading.
+pub type Consequence = (&'static str, Vec<(String, String)>);
+
+/// What the page asks before it saves the settings of a node. The sentences are ours; names
+/// and labels stand below them, each alone and in quotes, and nothing they say can change a
+/// sentence.
+#[must_use]
+pub fn exposure_question(question: &Question) -> Vec<Consequence> {
+    let mut out: Vec<Consequence> = Vec::new();
+    if let Some((old, new)) = &question.topic {
+        out.push((
+            "The topics of the node move to the new name, and those under the old one are \
+             deleted. Whatever reads or sets the old topics has to be changed.",
+            vec![
+                (String::from("Topic name now"), topic(old.as_deref())),
+                (String::from("New topic name"), topic(Some(new))),
+            ],
+        ));
+    }
+    if !question.parts.is_empty() {
+        let parts = question.parts.iter().map(|part| {
+            (
+                format!("Endpoint {}", number(part.endpoint)),
+                format!(
+                    "{}, label: {}",
+                    or_unknown(part.kind.as_deref()),
+                    quoted(part.label.as_deref())
+                ),
+            )
+        });
+        out.push((
+            "These parts disappear from the ecosystems this service is paired with, with the \
+             names, rooms and automations they have there. Switched on again they come back as \
+             new devices.",
+            parts.collect(),
+        ));
+        if question.later {
+            out.push((
+                "Parts the device gets later are no longer bridged on by themselves.",
+                Vec::new(),
+            ));
+        }
+    }
+    out
+}
+
+/// A topic name in quotes; one the service does not say is unknown.
+#[must_use]
+pub fn topic(topic: Option<&str>) -> String {
+    topic.map_or_else(|| UNKNOWN.to_owned(), |topic| quoted(Some(topic)))
+}
+
 /// Why the service refused something on this page: what it said, and what to do about it.
 #[must_use]
 pub fn failure(failure: &Failure) -> String {
+    // What the settings of a node are refused for names what it is about.
+    match (failure.code.as_str(), failure.endpoint) {
+        ("topic_taken", _) => {
+            let node = node_name(failure.node, None);
+            let other = failure.node.map_or("another node", |_| node.as_str());
+            return full(&format!(
+                "{other} has this topic name already, and every node has its own. Nothing was \
+                 changed; choose another name"
+            ));
+        }
+        ("invalid_request", Some(endpoint)) => {
+            return format!(
+                "Endpoint {endpoint} is no part of the device any more and cannot be bridged \
+                 on. Nothing was changed; look at the parts and save again."
+            );
+        }
+        _ => {}
+    }
     // What a device and its administrators are asked for has sentences of its own.
     let own = match failure.code.as_str() {
         "window_already_open" => {
@@ -486,11 +645,14 @@ mod tests {
 
     use super::{
         accepted_findings, admin_facts, capacity, commissioning, commissioning_state,
-        controller_state, failure, freshness, id, node_name, node_state, number, or_unknown,
-        problems, removal, removal_question, step, time_left, trust_roots, value, vendor,
+        controller_state, device_types, exposure_question, failure, freshness, id, node_name,
+        node_state, number, or_unknown, part_state, problems, removal, removal_question, step,
+        time_left, topic_problem, trust_roots, value, vendor, without_part,
     };
     use crate::api::{Failure, Request, Response, Status, TOKEN_MISSING, parse};
-    use crate::controller::{Admin, Commissioning, Controller, Removal};
+    use crate::controller::{
+        Admin, Commissioning, Controller, ExposedPart, NotExposed, Question, Removal,
+    };
     use crate::text::Tone;
 
     fn ended(state: &str, error: &serde_json::Value) -> String {
@@ -797,6 +959,126 @@ mod tests {
     }
 
     #[test]
+    fn the_settings_of_a_node_have_a_sentence_for_every_refusal() {
+        let refused = |status: u16, body: serde_json::Value| {
+            let answer = Response {
+                status,
+                body: body.to_string(),
+            };
+            super::failure(&parse::<Status>(&answer).unwrap_err())
+        };
+        let mut said = std::collections::BTreeSet::new();
+        for (status, body, expected) in [
+            (
+                409,
+                json!({"error": "topic_taken", "message": "the message", "node": 3}),
+                "Node 3 has this topic name already",
+            ),
+            (
+                400,
+                json!({"error": "invalid_request", "message": "see `matter-rs nodes expose`",
+                       "node": 2, "endpoint": 7}),
+                "Endpoint 7 is no part of the device any more",
+            ),
+            (
+                400,
+                json!({"error": "invalid_request", "message": "the topic name is not usable"}),
+                "The topic name is not usable.",
+            ),
+            (
+                404,
+                json!({"error": "unknown_node", "message": "no node 2"}),
+                "removed meanwhile",
+            ),
+            (
+                409,
+                json!({"error": "not_controller_mode", "message": "a bridge"}),
+                "A bridge.",
+            ),
+            (
+                413,
+                json!({"error": "body_too_large", "message": "too large"}),
+                "Too large.",
+            ),
+            (
+                500,
+                json!({"error": "storage", "message": "disk full"}),
+                "state directory",
+            ),
+            (
+                503,
+                json!({"error": "controller_unavailable", "message": "no"}),
+                "not affected",
+            ),
+            (
+                504,
+                json!({"error": "timeout", "message": "no answer"}),
+                "Try again",
+            ),
+            (
+                403,
+                json!({"error": "token_required", "message": "no"}),
+                "without a token",
+            ),
+        ] {
+            let text = refused(status, body);
+            assert!(text.contains(expected), "{text}");
+            assert!(text.ends_with('.'), "{text}");
+            assert!(said.insert(text.clone()), "said twice: {text}");
+        }
+        // What the refusal is about may be missing, or be anything.
+        for node in [json!(null), json!("7"), json!({"a": 1})] {
+            let body = json!({"error": "topic_taken", "message": "m", "node": node});
+            assert!(refused(409, body).starts_with("Another node has this topic name"));
+        }
+    }
+
+    #[test]
+    fn a_topic_name_that_cannot_be_one_is_said_before_it_is_sent() {
+        let mut said = std::collections::BTreeSet::new();
+        for topic in ["a/b", "a+", "a\nb", &"ä".repeat(33)] {
+            let problem = topic_problem(topic).expect(topic);
+            assert!(said.insert(problem), "{topic}");
+        }
+        assert_eq!(topic_problem("#"), topic_problem("a+"));
+        for topic in ["hall_lamp", "Büro Lampe 2", &"ä".repeat(32)] {
+            assert_eq!(topic_problem(topic), None, "{topic}");
+        }
+    }
+
+    #[test]
+    fn a_part_that_is_switched_on_without_being_there_is_not_called_bridged_on() {
+        let part = |bridged| ExposedPart {
+            bridged,
+            ..ExposedPart::default()
+        };
+        assert_eq!(part_state(&part(Some(true)), Some(true)).1, Tone::Good);
+        let (text, tone) = part_state(&part(Some(false)), Some(true));
+        assert_eq!(
+            (text, tone),
+            ("switched on, but not bridged on", Tone::Warning)
+        );
+        assert_eq!(
+            part_state(&part(Some(false)), Some(false)).0,
+            "not bridged on"
+        );
+        assert_eq!(part_state(&part(Some(false)), None).0, "not bridged on");
+        assert_eq!(part_state(&part(None), Some(true)).0, "unknown");
+
+        assert_eq!(without_part(&[]), None);
+        assert!(without_part(&[7]).unwrap().starts_with("Endpoint 7 is set"));
+        assert!(
+            without_part(&[7, 9])
+                .unwrap()
+                .starts_with("Endpoints 7, 9 are set")
+        );
+        let mut endpoint = NotExposed::default();
+        assert_eq!(device_types(&endpoint), "none");
+        endpoint.device_types = vec![0x16, 0x2B];
+        assert_eq!(device_types(&endpoint), "0x0016, 0x002B");
+    }
+
+    #[test]
     fn the_time_left_reads_like_a_clock() {
         for (seconds, shown) in [(900, "15:00"), (61, "1:01"), (9, "0:09"), (0, "0:00")] {
             assert_eq!(time_left(seconds), shown);
@@ -844,6 +1126,54 @@ mod tests {
         };
         assert_eq!(admin_facts(&odd)[1].1, crate::text::visible(HOSTILE));
         assert_eq!(vendor(None), "unknown");
+    }
+
+    #[test]
+    fn a_hostile_label_or_topic_cannot_change_the_question_before_saving() {
+        let question = |topic: &str, new: &str, kind: &str, label: Option<&str>| {
+            exposure_question(&Question {
+                topic: Some((Some(topic.into()), new.into())),
+                parts: vec![ExposedPart {
+                    endpoint: Some(1),
+                    kind: Some(kind.into()),
+                    label: label.map(str::to_owned),
+                    bridged: Some(true),
+                }],
+                later: true,
+            })
+        };
+        let honest = question("hall", "attic", "on-off-light", Some("Left"));
+        assert_eq!(honest.len(), 3);
+        assert_eq!(
+            honest[0].1,
+            [
+                ("Topic name now".into(), "“hall”".into()),
+                ("New topic name".into(), "“attic”".into()),
+            ]
+        );
+        assert_eq!(
+            honest[1].1,
+            [(
+                "Endpoint 1".into(),
+                "on-off-light, label: “Left”".to_owned()
+            )]
+        );
+        assert!(honest[2].1.is_empty());
+
+        let hostile = question(HOSTILE, HOSTILE, HOSTILE, Some(HOSTILE));
+        let safe = crate::text::visible(HOSTILE);
+        for (honest, hostile) in honest.iter().zip(&hostile) {
+            // The sentences and the headings are the same, whatever stands below them.
+            assert_eq!(honest.0, hostile.0);
+            assert_eq!(honest.1.len(), hostile.1.len());
+            for ((honest, _), (heading, fact)) in honest.1.iter().zip(&hostile.1) {
+                assert_eq!(honest, heading);
+                assert_eq!(&crate::text::visible(fact), fact);
+                assert!(fact.contains(&safe), "{fact}");
+            }
+        }
+        assert_eq!(hostile[0].1[0].1, format!("“{safe}”"));
+        assert_eq!(super::topic(None), "unknown");
     }
 
     #[test]

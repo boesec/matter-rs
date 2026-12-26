@@ -1394,7 +1394,7 @@ mapping = { source = "hue/lamp" }
             status,
             code: code.to_owned(),
             message: String::new(),
-            diagnostics: Vec::new(),
+            ..Failure::unreachable("")
         };
         let none = || Err(failure(404, "no_devices_file"));
 

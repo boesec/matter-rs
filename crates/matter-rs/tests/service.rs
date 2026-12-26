@@ -3392,9 +3392,9 @@ mod controller {
 
         use matter_rs_ui_core::api::{DeviceCode, Request, Response, Status, Token, parse};
         use matter_rs_ui_core::controller::{
-            Administrators, Admins, Board, Commissioning, Controller, DEFAULT_WINDOW_MINUTES,
-            Discovery, NodeDetail, NodeSummary, Nodes, OpenedWindow, Presence, Removal,
-            WINDOW_MINUTES, Window, words,
+            Administrators, Admins, Board, Bridged, Choice, Commissioning, Controller,
+            DEFAULT_WINDOW_MINUTES, Discovery, Exposure, NewNode, NodeDetail, NodeSummary, Nodes,
+            OpenedWindow, Outside, Presence, Removal, Switch, WINDOW_MINUTES, Window, words,
         };
         use matter_rs_ui_core::route::Page;
 
@@ -3543,7 +3543,8 @@ mod controller {
 
             // A text that is no pairing code ends the commissioning, and the page says why.
             let wrong = DeviceCode::new("12").expect("something typed");
-            let begun = parse(&call(Request::commission(&wrong, ""))).expect("it begins");
+            let begun = parse(&call(Request::commission(&wrong, "", NewNode::default())))
+                .expect("it begins");
             board.commissioning_answered(begun);
             let end = follow(&mut board, &call);
             assert_eq!(end.state.as_deref(), Some("failed"));
@@ -3555,11 +3556,13 @@ mod controller {
 
             // The code of a device that is not there: it is looked for until it is cancelled.
             let code = DeviceCode::new(DEVICE_CODE).expect("a code");
-            let begun = call(Request::commission(&code, "lamp"));
+            let begun = call(Request::commission(&code, "lamp", NewNode::default()));
             assert_eq!(begun.status, 202, "{}", begun.body);
             board.commissioning_answered(parse(&begun).expect("it begins"));
             assert!(board.is_following());
-            let busy = parse::<Commissioning>(&call(Request::commission(&code, ""))).unwrap_err();
+            let busy =
+                parse::<Commissioning>(&call(Request::commission(&code, "", NewNode::default())))
+                    .unwrap_err();
             assert_eq!(busy.code, "commissioning_in_progress");
 
             // A page that is loaded meanwhile finds it.
@@ -3589,6 +3592,170 @@ mod controller {
             for (what, text) in [("page", format!("{board:?}")), ("answer", begun.body)] {
                 assert!(!text.contains(DEVICE_CODE), "the {what} holds the code");
             }
+        }
+
+        #[test]
+        fn the_page_of_a_node_changes_how_it_is_shown_to_the_outside() {
+            let directory = scratch("controller-ui-exposure");
+            let config = controller_config(
+                &directory,
+                &format!(
+                    "\n[management]\nenabled = true\nlisten = \"127.0.0.1:0\"\n\
+                     token = \"{TOKEN}\"\n"
+                ),
+            );
+            let state = directory.join("state");
+            // A device may call its parts what it likes.
+            let hostile = "\u{202e}llaH\u{200b}” Nothing disappears.";
+            let known = crate::common::nodes::seed(
+                &state,
+                &[("Hall lamp", ["Left", hostile]), ("Attic", ["", ""])],
+            );
+            let [node, other] = known[..] else {
+                panic!("two nodes: {known:?}");
+            };
+            let service = Service::start(&config);
+            let address = address(&service);
+            service.wait_for(STARTED, START_TIMEOUT);
+            let token = Token::new(TOKEN).expect("a token");
+            let call = |request: Request| send(address, &request.with_token(Some(&token)));
+            let get = || parse::<Exposure>(&call(Request::exposure(node)));
+            // Saves as the page does: reads the settings, and sends what is to be changed
+            // unless the user has to be asked first.
+            let save = |form: &mut Outside| {
+                let number = form.save().expect("nothing wrong with what was typed");
+                match form.read_before_saving(node, number, get()) {
+                    Some(request) => {
+                        form.saved(parse(&call(request)));
+                        true
+                    }
+                    None => false,
+                }
+            };
+
+            // Without the token nothing is said.
+            let answer = parse::<Exposure>(&send(address, &Request::exposure(node)));
+            assert!(answer.unwrap_err().is_unauthorized());
+
+            let mut form = Outside::default();
+            let number = form.ask();
+            form.answered(number, get());
+            let current = form.current().expect("the settings").clone();
+            assert_eq!(current.topic.as_deref(), Some("hall_lamp"));
+            let parts = current.parts.as_ref().expect("the parts");
+            let endpoints: Vec<_> = parts.iter().filter_map(|part| part.endpoint).collect();
+            assert_eq!(endpoints, [1, 2, 3]);
+            assert_eq!(parts[0].kind.as_deref(), Some("on-off-light"));
+            assert_eq!(parts[0].label.as_deref(), Some("Left"));
+            assert_eq!(parts[2].label.as_deref(), Some(hostile));
+            let others: Vec<_> = current.not_exposed.iter().map(|o| o.endpoint).collect();
+            assert_eq!(others, [Some(0), Some(4)]);
+            assert!(
+                current
+                    .not_exposed
+                    .iter()
+                    .all(|other| other.reason.is_some())
+            );
+            // The nodes were added as `nodes commission` adds them without an option: the form
+            // for a new device begins with the same.
+            let new = NewNode::default();
+            assert_eq!(current.mirrored, Some(new.mirrored));
+            assert_eq!(current.set, Some(new.set));
+            assert_eq!(current.bridged, Some(Bridged::Endpoints([].into())));
+            assert!(!new.bridge_all);
+
+            // One setting is changed here and another on the command line meanwhile.
+            form.turn(Switch::Set, false);
+            let id = node.to_string();
+            let (code, _) = json_of(
+                nodes(&state).args(["--json", "expose", &id, "--mirror", "off", "--bridge", "1"]),
+            );
+            assert_eq!(code, Some(0));
+            assert!(save(&mut form), "{:?}", form.notice());
+            assert_eq!(form.switch(Switch::Set), Some(false));
+            assert_eq!(form.switch(Switch::Mirrored), Some(false));
+            assert_eq!(
+                [1, 2, 3].map(|part| form.is_ticked(part)),
+                [true, false, false]
+            );
+            assert!(!form.is_changed());
+
+            // Single parts, then all of them.
+            form.tick(3, true);
+            assert!(save(&mut form), "{:?}", form.notice());
+            let bridged = Some(Bridged::Endpoints([1, 3].into()));
+            assert_eq!(get().expect("the settings").bridged, bridged);
+            form.choose(Choice::All);
+            form.turn(Switch::Mirrored, true);
+            assert!(save(&mut form), "{:?}", form.notice());
+            assert_eq!(form.choice(), Some(Choice::All));
+            assert_eq!(form.switch(Switch::Mirrored), Some(true));
+
+            // Switching bridging off and a new topic name are asked about, and what the
+            // device calls its part cannot change the question.
+            form.choose(Choice::Nothing);
+            form.type_topic("hall");
+            assert!(!save(&mut form));
+            let question = words::exposure_question(form.asking().expect("a question"));
+            assert_eq!(question.len(), 3, "{question:?}");
+            assert!(question[1].0.starts_with("These parts disappear"));
+            assert_eq!(question[1].1.len(), 3);
+            assert_eq!(
+                question[1].1[2],
+                (
+                    String::from("Endpoint 3"),
+                    String::from(
+                        "on-off-light, label: “\\u{202e}llaH\\u{200b}” Nothing disappears.”"
+                    )
+                )
+            );
+            let unchanged = get().expect("the settings");
+            assert_eq!(unchanged.topic.as_deref(), Some("hall_lamp"));
+            assert_eq!(unchanged.bridged, Some(Bridged::All));
+            assert!(save(&mut form), "{:?}", form.notice());
+            let now = get().expect("the settings");
+            assert_eq!(form.current(), Some(&now));
+            assert_eq!(now.topic.as_deref(), Some("hall"));
+            assert_eq!(form.choice(), Some(Choice::Nothing));
+
+            // The name of another node is refused, says whose it is, and changes nothing.
+            form.type_topic("attic");
+            form.turn(Switch::Set, true);
+            assert!(!save(&mut form));
+            assert!(save(&mut form));
+            let (text, _) = form.notice().expect("the refusal");
+            assert!(
+                text.starts_with(&format!("Node {other} has this topic name")),
+                "{text}"
+            );
+            assert_eq!(form.typed_topic(), "attic");
+            assert_eq!(get().expect("the settings"), now);
+            form.discard();
+
+            // An endpoint that is no part is refused by name.
+            let mut wrong = Request::exposure(node);
+            wrong.method = matter_rs_ui_core::api::Method::Patch;
+            wrong.body = Some(String::from("{\"bridged\":[1,4]}"));
+            let refused = parse::<Exposure>(&call(wrong.clone())).unwrap_err();
+            assert_eq!(refused.endpoint, Some(4));
+            assert!(words::failure(&refused).contains("Endpoint 4 is no part"));
+            // What this page finds wrong with a topic name the service refuses as well, and it
+            // takes the longest one.
+            for topic in ["a/b", "a+b", "#", "a\u{7}", &"x".repeat(65)] {
+                form.type_topic(topic);
+                assert_eq!(form.save(), None, "{topic:?}");
+                wrong.body = Some(serde_json::json!({"topic": topic}).to_string());
+                let refused = parse::<Exposure>(&call(wrong.clone())).unwrap_err();
+                assert_eq!(refused.code, "invalid_request", "{topic:?}");
+            }
+            form.type_topic(&"x".repeat(64));
+            assert!(!save(&mut form) && save(&mut form), "{:?}", form.notice());
+            assert_eq!(form.current().unwrap().topic, Some("x".repeat(64)));
+
+            // A node the controller does not have.
+            let refused = parse::<Exposure>(&call(Request::exposure(77))).unwrap_err();
+            assert_eq!(refused.code, "unknown_node");
+            drop(service.kill());
         }
 
         #[test]

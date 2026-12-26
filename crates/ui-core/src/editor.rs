@@ -253,7 +253,7 @@ mod tests {
             status,
             code: code.to_owned(),
             message: format!("{code} happened"),
-            diagnostics: Vec::new(),
+            ..Failure::unreachable("")
         }
     }
 

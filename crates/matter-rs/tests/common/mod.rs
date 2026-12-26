@@ -1,7 +1,7 @@
 //! Shared helpers of the workspace tests: locating the workspace, reading its manifests and
 //! listing the direct dependencies of every member package; an in-process MQTT broker
-//! ([`broker`]) for the tests that run the binary against one; and the MQTT client of those
-//! tests ([`client`]).
+//! ([`broker`]) for the tests that run the binary against one; the MQTT client of those
+//! tests ([`client`]); and nodes of the controller in a state directory (`nodes`).
 //!
 //! Each integration test is its own crate and uses only part of this module, hence the
 //! dead-code allowance.
@@ -10,6 +10,8 @@
 
 pub mod broker;
 pub mod client;
+#[cfg(feature = "role-controller")]
+pub mod nodes;
 
 use std::fs;
 use std::path::{Path, PathBuf};

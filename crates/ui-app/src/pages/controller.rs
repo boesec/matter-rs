@@ -14,11 +14,12 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use matter_rs_ui_core::api::{DeviceCode, Failure, Request};
 use matter_rs_ui_core::controller::{
-    Attribute, Board, Commissioning, Controller, Discovery, Endpoint, NodeDetail, NodeSummary,
-    Nodes, Presence, Removal, words,
+    Attribute, Board, Commissioning, Controller, Discovery, Endpoint, NewNode, NodeDetail,
+    NodeSummary, Nodes, Presence, Removal, words,
 };
 use matter_rs_ui_core::text::{Tone, utc, visible};
 
+use super::exposure::ExposureView;
 use super::sharing::{AdminsView, WindowView};
 use super::{Badge, Loaded, REFRESH, keep_current};
 use crate::session::Session;
@@ -448,6 +449,7 @@ fn NodeView(
                     </div>
                 </div>
             </Show>
+            <ExposureView node has_token changed leaving=busy />
             <WindowView node has_token changed=shared />
             <AdminsView node has_token changed=shared />
             <h4>"What the device reported"</h4>
@@ -638,6 +640,10 @@ fn CommissionView(
     let session = expect_context::<Session>();
     let code = NodeRef::<Input>::new();
     let label = NodeRef::<Input>::new();
+    let bridge_all = NodeRef::<Input>::new();
+    let mirrored = NodeRef::<Input>::new();
+    let set = NodeRef::<Input>::new();
+    let ticked = |field: NodeRef<Input>| field.get_untracked().map(|field| field.checked());
     let busy = RwSignal::new(false);
     let outcome: Outcome = RwSignal::new(None);
     let following = Memo::new(move |_| board.with(Board::is_following));
@@ -650,6 +656,11 @@ fn CommissionView(
         let (Some(code), Some(label)) = (code.get_untracked(), label.get_untracked()) else {
             return;
         };
+        let (Some(bridge_all), Some(mirrored), Some(set)) =
+            (ticked(bridge_all), ticked(mirrored), ticked(set))
+        else {
+            return;
+        };
         let typed = DeviceCode::new(&code.value());
         code.set_value("");
         let Some(typed) = typed else {
@@ -657,12 +668,18 @@ fn CommissionView(
             outcome.set(Some((missing, Tone::Bad)));
             return;
         };
-        let request = Request::commission(&typed, &label.value());
+        let shown = NewNode {
+            mirrored,
+            set,
+            bridge_all,
+        };
+        let request = Request::commission(&typed, &label.value(), shown);
         label.set_value("");
         outcome.set(None);
         busy.set(true);
         spawn_local(async move { started(session.call(request).await) });
     };
+    let usual = NewNode::default();
     let cancel = move |id: u64| {
         outcome.set(None);
         busy.set(true);
@@ -692,6 +709,18 @@ fn CommissionView(
                         autocomplete="off"
                         maxlength="64"
                     />
+                    <label class="check">
+                        <input node_ref=bridge_all type="checkbox" checked=usual.bridge_all />
+                        <span>"Bridge all parts on to the ecosystems"</span>
+                    </label>
+                    <label class="check">
+                        <input node_ref=mirrored type="checkbox" checked=usual.mirrored />
+                        <span>"Show on MQTT"</span>
+                    </label>
+                    <label class="check">
+                        <input node_ref=set type="checkbox" checked=usual.set />
+                        <span>"Allow commands over MQTT"</span>
+                    </label>
                     <button type="submit" disabled=move || busy.get() || !has_token.get()>
                         "Commission"
                     </button>
@@ -699,7 +728,8 @@ fn CommissionView(
                 <p class="hint">
                     "The 11 or 21 digits of the manual code, or the text of the QR code \
                      (MT:…). The field is emptied when the code is sent, and the page keeps no \
-                     copy."
+                     copy. How the device is shown to the outside can be changed later on the \
+                     page of the node."
                 </p>
             </Show>
             {move || outcome.get().map(note)}

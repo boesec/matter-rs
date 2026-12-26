@@ -392,6 +392,49 @@ form.fields input {
   margin-bottom: 0.4rem;
 }
 
+/* A box to tick, or a choice, with its text. */
+label.check {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  margin: 0.3rem 0 0;
+}
+
+label.check input,
+form.fields label.check input {
+  flex: none;
+  width: auto;
+  margin: 0;
+}
+
+form.outside .hint {
+  margin-bottom: 0.5rem;
+}
+
+form.outside .scroll {
+  margin-bottom: 0.8rem;
+}
+
+form.fields button {
+  margin: 0.5rem 0;
+}
+
+form.outside fieldset {
+  min-width: 0;
+  margin: 0.8rem 0;
+  padding: 0.3rem 0.9rem 0.7rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+form.outside legend {
+  padding: 0 0.3rem;
+}
+
+form.outside .actions {
+  align-items: center;
+}
+
 form.actions {
   align-items: center;
 }
