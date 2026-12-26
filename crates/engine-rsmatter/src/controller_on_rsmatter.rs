@@ -29,6 +29,7 @@ use matter_rs_engine::{
 
 use crate::contract_on_rsmatter::{capture, install_fabric};
 
+use crate::addresses::Interfaces;
 use crate::engine::RsMatterEngine;
 use crate::pairing::pairing_info_for;
 
@@ -220,10 +221,29 @@ impl Light {
         Self::built(identity("light"), storage, true)
     }
 
+    /// A light that takes its addresses from `interfaces`.
+    pub(crate) fn on_interfaces(interfaces: Interfaces) -> Self {
+        Self::built_on(
+            RsMatterEngine::new().with_interfaces(interfaces),
+            identity("light"),
+            Arc::new(MemoryStorage::new()),
+            false,
+        )
+    }
+
     fn built(identity: NodeIdentity, storage: Arc<dyn Storage>, keeps_port: bool) -> Self {
+        Self::built_on(RsMatterEngine::new(), identity, storage, keeps_port)
+    }
+
+    fn built_on(
+        engine: RsMatterEngine,
+        identity: NodeIdentity,
+        storage: Arc<dyn Storage>,
+        keeps_port: bool,
+    ) -> Self {
         let light = Self {
             state: Arc::new(LightState {
-                engine: RsMatterEngine::new(),
+                engine,
                 identity,
                 storage,
                 on: AtomicBool::new(false),
@@ -430,6 +450,14 @@ impl Fixture {
         }
     }
 
+    /// A fixture whose node takes its addresses from `interfaces`.
+    pub(crate) fn on_interfaces(interfaces: Interfaces) -> Self {
+        Self {
+            engine: RsMatterEngine::new().with_interfaces(interfaces),
+            identity: identity("controller"),
+        }
+    }
+
     /// Starts the engine's node as a bridge without endpoints.
     pub(crate) fn start(&self, storage: Arc<dyn Storage>) -> Box<dyn Running> {
         block_on_within(
@@ -607,7 +635,7 @@ impl ControllerUnderTest for RsMatterController {
 matter_rs_engine::controller_contract_tests!(RsMatterController);
 
 /// A started node with its controller.
-fn started(
+pub(crate) fn started(
     fixture: &Fixture,
     storage: Arc<dyn Storage>,
 ) -> (Box<dyn Running>, Box<dyn ControllerRunning>) {

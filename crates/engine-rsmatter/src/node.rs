@@ -19,7 +19,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_io::Async;
 use embassy_time::Timer;
@@ -54,6 +54,7 @@ use rs_matter::transport::session::{Session, SessionMode, SessionState};
 use rs_matter::utils::futures::{Coalesce, Either, select, select4};
 use rs_matter::utils::storage::pooled::{Buffers, ByteBuffers};
 
+use crate::addresses::{AddressWatch, Interfaces, Step};
 use crate::attestation::NodeAttestation;
 use crate::changes::{ChangeWatch, Snapshot};
 use crate::channel::{Reply, Request, Shared};
@@ -129,6 +130,7 @@ pub(crate) struct NodeConfig {
     pub(crate) storage: Arc<dyn Storage>,
     pub(crate) response_timeout: Duration,
     pub(crate) endpoint_capacity: usize,
+    pub(crate) interfaces: Interfaces,
 }
 
 /// The body of the engine thread.
@@ -203,6 +205,7 @@ fn run_node(
         storage,
         response_timeout,
         endpoint_capacity,
+        interfaces,
     } = config;
     let NodeRole::Bridge { aggregator } = role else {
         return Err(Error::Unsupported {
@@ -210,7 +213,7 @@ fn run_node(
         });
     };
     let attestation = NodeAttestation::from_facade(attestation)?;
-    let interface = network::select_interface(&network)?;
+    let interface = interfaces.select(&network)?;
 
     let serial_number = identity.serial_number.clone().unwrap_or_default();
     let basic_info = BasicInfoConfig {
@@ -313,11 +316,6 @@ fn run_node(
     #[cfg(not(feature = "controller"))]
     let side = ();
     let hostname = network::hostname(&identity.unique_id);
-    let host = Host {
-        hostname: &hostname,
-        ip: interface.ipv4.unwrap_or(Ipv4Addr::UNSPECIFIED),
-        ipv6: &interface.ipv6,
-    };
     let mut mdns = BuiltinMdns::new();
 
     // Uncommissioned is a node nobody else has commissioned: the fabric of its own
@@ -331,16 +329,7 @@ fn run_node(
     // them. Nobody knows those of any other node.
     let hold = Hold::new(own_fabrics(matter, side.hidden_fabric()) > 0);
     log::info!(
-        "node started on interface {} (IPv4 {}, IPv6 {}), port {}, {} fabric(s)",
-        interface.name,
-        interface
-            .ipv4
-            .map_or_else(|| String::from("none"), |ip| ip.to_string()),
-        if interface.ipv6.is_empty() {
-            String::from("none")
-        } else {
-            format!("{} address(es)", interface.ipv6.len())
-        },
+        "node started on {interface}, port {}, {} fabric(s)",
         port,
         own_fabrics(matter, side.hidden_fabric()),
     );
@@ -354,27 +343,53 @@ fn run_node(
         SocketReceive::new(&matter_socket),
         &matter_socket,
     ));
-    // The controller looks at what the responder receives: that is where it sees the
-    // commissionable devices and the nodes of its fabric.
-    #[cfg(feature = "controller")]
-    let mdns_receive = Tee {
-        inner: SocketReceive::new(&mdns_socket)
-            .on_interface(ipv6_joined.then_some(interface.index)),
-        controller: &controller,
-        matter,
+    let mdns_job = async {
+        let mut watch = AddressWatch::new(network.clone(), interfaces, interface);
+        let (mut socket, mut ipv6_joined) = (mdns_socket, ipv6_joined);
+        // The responder borrows the addresses it announces, so it ends with them and another
+        // one takes over: it announces everything at once, and rs-matter gives it the lookups
+        // the last one was asked for. Sessions and subscriptions are none of its business;
+        // they live on the Matter socket, which is bound to every address.
+        loop {
+            let served = watch.served().clone();
+            let scope = ipv6_joined.then_some(served.index);
+            let host = Host {
+                hostname: &hostname,
+                ip: served.ipv4.unwrap_or(Ipv4Addr::UNSPECIFIED),
+                ipv6: &served.ipv6,
+            };
+            let mdns_receive = SocketReceive::new(&socket).on_interface(scope);
+            // The controller looks at what the responder receives: that is where it sees the
+            // commissionable devices and the nodes of its fabric.
+            #[cfg(feature = "controller")]
+            let mdns_receive = {
+                controller.listens_on(scope);
+                Tee {
+                    inner: mdns_receive,
+                    controller: &controller,
+                    matter,
+                }
+            };
+            let changed = {
+                let mut respond = pin!(mdns.run(
+                    &socket,
+                    mdns_receive,
+                    &host,
+                    served.ipv4,
+                    scope,
+                    matter,
+                    &crypto,
+                ));
+                let mut change = pin!(address_change(&network, &mut watch));
+                match select(&mut respond, &mut change).await {
+                    Either::First(ended) => return ended,
+                    Either::Second(changed) => changed,
+                }
+            };
+            (socket, ipv6_joined) = changed;
+        }
     };
-    #[cfg(not(feature = "controller"))]
-    let mdns_receive =
-        SocketReceive::new(&mdns_socket).on_interface(ipv6_joined.then_some(interface.index));
-    let mut mdns_job = pin!(mdns.run(
-        &mdns_socket,
-        mdns_receive,
-        &host,
-        interface.ipv4,
-        ipv6_joined.then_some(interface.index),
-        matter,
-        &crypto,
-    ));
+    let mut mdns_job = pin!(mdns_job);
     let mut respond = pin!(responder.run::<RESPONDERS, RESPONDERS>());
     let mut im_job = pin!(im.run_with_reporters::<REPORTERS>());
     let keep = KeepCommissionable::new(matter, side.hidden_fabric());
@@ -409,6 +424,45 @@ fn run_node(
         Either::First(Ok(())) => Err(Error::Engine(String::from(
             "an rs-matter job ended unexpectedly",
         ))),
+    }
+}
+
+/// Waits until the node has other addresses than those `watch` serves, and returns an mDNS
+/// socket for them and whether it joined the IPv6 group.
+///
+/// The socket is a new one: the source address of its IPv4 multicasts and its memberships
+/// belong to the old addresses, and a new interface of the same name has none of them. The
+/// old socket keeps answering until the new one is there.
+async fn address_change(
+    network: &NetworkConfig,
+    watch: &mut AddressWatch,
+) -> (Async<UdpSocket>, bool) {
+    let mut failed = false;
+    loop {
+        let wait = match watch.read(Instant::now()) {
+            Step::Wait(wait) => wait,
+            Step::Change(addresses) => {
+                let bound = network::bind_mdns_socket(network, &addresses)
+                    .and_then(|(socket, joined)| Ok((network::register(socket)?, joined)));
+                match bound {
+                    Ok(bound) => {
+                        log::info!("the node's addresses changed: {addresses}");
+                        watch.serve(addresses);
+                        return bound;
+                    }
+                    Err(error) => {
+                        // Once, not with every attempt.
+                        if !failed {
+                            log::warn!("the mDNS socket for {addresses} cannot be bound: {error}");
+                        }
+                        failed = true;
+                        watch.retry_after()
+                    }
+                }
+            }
+        };
+        let wait = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+        Timer::after(embassy_time::Duration::from_millis(wait)).await;
     }
 }
 

@@ -32,6 +32,22 @@ pub(crate) struct InterfaceAddresses {
     pub(crate) ipv6: Vec<Ipv6Addr>,
 }
 
+impl InterfaceAddresses {
+    /// Whether both are the same addresses on the same interface; the order in which the
+    /// system lists them says nothing.
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        let sorted = |addresses: &[Ipv6Addr]| {
+            let mut addresses = addresses.to_vec();
+            addresses.sort_unstable();
+            addresses
+        };
+        self.name == other.name
+            && self.index == other.index
+            && self.ipv4 == other.ipv4
+            && sorted(&self.ipv6) == sorted(&other.ipv6)
+    }
+}
+
 /// One interface as the system reports it, before the configuration is applied.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SystemInterface {
@@ -40,11 +56,15 @@ pub(crate) struct SystemInterface {
     pub(crate) loopback: bool,
     pub(crate) ipv4: Vec<Ipv4Addr>,
     pub(crate) ipv6: Vec<Ipv6Addr>,
+    /// Those of `ipv6` that are not meant to be handed to others, as far as the system says:
+    /// see [`unsettled_addresses`].
+    pub(crate) unsettled: Vec<Ipv6Addr>,
 }
 
 /// The interfaces of this host, grouped by name.
-fn system_interfaces() -> io::Result<Vec<SystemInterface>> {
+pub(crate) fn system_interfaces() -> io::Result<Vec<SystemInterface>> {
     let mut interfaces: Vec<SystemInterface> = Vec::new();
+    let unsettled = unsettled_addresses();
     for entry in if_addrs::get_if_addrs()? {
         let interface = match interfaces.iter_mut().find(|i| i.name == entry.name) {
             Some(interface) => interface,
@@ -64,10 +84,59 @@ fn system_interfaces() -> io::Result<Vec<SystemInterface>> {
         interface.loopback |= entry.is_loopback();
         match entry.addr {
             if_addrs::IfAddr::V4(v4) => interface.ipv4.push(v4.ip),
-            if_addrs::IfAddr::V6(v6) => interface.ipv6.push(v6.ip),
+            if_addrs::IfAddr::V6(v6) => {
+                interface.ipv6.push(v6.ip);
+                if unsettled
+                    .iter()
+                    .any(|(name, ip)| *name == entry.name && *ip == v6.ip)
+                {
+                    interface.unsettled.push(v6.ip);
+                }
+            }
         }
     }
     Ok(interfaces)
+}
+
+/// The IPv6 addresses that are not to be announced while there are others, with the names of
+/// their interfaces: temporary ones (the privacy extensions replace them every day), and
+/// deprecated ones (the router withdrew their prefix, but the system keeps them for up to two
+/// hours for the connections that use them), tentative ones and those another host has.
+///
+/// The portable listing does not tell them apart. Linux does in a file; elsewhere the list
+/// is empty and every address counts.
+fn unsettled_addresses() -> Vec<(String, Ipv6Addr)> {
+    // Below the process's own directory, where a service with a restricted view of /proc has
+    // it too. Without IPv6 there is no such file.
+    #[cfg(target_os = "linux")]
+    let listing = std::fs::read_to_string("/proc/self/net/if_inet6").unwrap_or_default();
+    #[cfg(not(target_os = "linux"))]
+    let listing = String::new();
+    parse_unsettled(&listing)
+}
+
+/// Reads the kernel's list of IPv6 addresses. One line per address: 32 hex digits, interface
+/// index, prefix length, scope, flags, interface name. A line that looks different is passed
+/// over.
+fn parse_unsettled(listing: &str) -> Vec<(String, Ipv6Addr)> {
+    // `IFA_F_*` of <linux/if_addr.h>.
+    const TEMPORARY: u32 = 0x01;
+    const DUPLICATE: u32 = 0x08;
+    const DEPRECATED: u32 = 0x20;
+    const TENTATIVE: u32 = 0x40;
+    listing
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let [address, _, _, _, flags, name] = fields[..] else {
+                return None;
+            };
+            let address = Ipv6Addr::from(u128::from_str_radix(address, 16).ok()?);
+            let flags = u32::from_str_radix(flags, 16).ok()?;
+            (flags & (TEMPORARY | DUPLICATE | DEPRECATED | TENTATIVE) != 0)
+                .then(|| (name.to_owned(), address))
+        })
+        .collect()
 }
 
 /// Picks the interface for `config` from `interfaces`: the named one, or the first
@@ -97,50 +166,56 @@ pub(crate) fn choose_interface(
                 })?
         }
     };
+    addresses_of(config, chosen, None).ok_or_else(|| Error::InvalidIdentity {
+        reason: format!(
+            "network interface {:?} has no address of an enabled IP family",
+            chosen.name
+        ),
+    })
+}
+
+/// The addresses of `interface` the node announces under `config`; `None` when it has none.
+///
+/// Of several IPv4 addresses `current`, the one announced so far, is kept while it is there.
+/// An IPv4 address from the link-local range is taken only when there is no other: a host
+/// gives itself one while it waits for DHCP.
+pub(crate) fn addresses_of(
+    config: &NetworkConfig,
+    interface: &SystemInterface,
+    current: Option<Ipv4Addr>,
+) -> Option<InterfaceAddresses> {
     let ipv4 = if config.ipv4 {
-        chosen.ipv4.first().copied()
+        let routable = || interface.ipv4.iter().filter(|ip| !ip.is_link_local());
+        routable()
+            .find(|ip| Some(**ip) == current)
+            .or_else(|| routable().next())
+            .or_else(|| interface.ipv4.first())
+            .copied()
     } else {
         None
     };
     let mut ipv6: Vec<Ipv6Addr> = Vec::new();
     if config.ipv6 {
-        ipv6.extend(
-            chosen
-                .ipv6
-                .iter()
-                .copied()
-                .filter(|ip| !ip.is_loopback() && is_unicast_link_local(*ip)),
-        );
-        ipv6.extend(
-            chosen
-                .ipv6
-                .iter()
-                .copied()
-                .filter(|ip| !ip.is_loopback() && !is_unicast_link_local(*ip)),
-        );
+        for link_local in [true, false] {
+            let all = || {
+                let addresses = interface.ipv6.iter().copied();
+                addresses.filter(|ip| !ip.is_loopback() && is_unicast_link_local(*ip) == link_local)
+            };
+            let settled = || all().filter(|ip| !interface.unsettled.contains(ip));
+            // An address that will not last is better than none of its kind.
+            if settled().next().is_some() {
+                ipv6.extend(settled());
+            } else {
+                ipv6.extend(all());
+            }
+        }
     }
-    if ipv4.is_none() && ipv6.is_empty() {
-        return Err(Error::InvalidIdentity {
-            reason: format!(
-                "network interface {:?} has no address of an enabled IP family",
-                chosen.name
-            ),
-        });
-    }
-    Ok(InterfaceAddresses {
-        name: chosen.name.clone(),
-        index: chosen.index,
+    (ipv4.is_some() || !ipv6.is_empty()).then(|| InterfaceAddresses {
+        name: interface.name.clone(),
+        index: interface.index,
         ipv4,
         ipv6,
     })
-}
-
-/// Picks the interface for `config` among the interfaces of this host.
-pub(crate) fn select_interface(config: &NetworkConfig) -> Result<InterfaceAddresses, Error> {
-    let interfaces = system_interfaces().map_err(|error| Error::InvalidIdentity {
-        reason: format!("the network interfaces cannot be listed: {error}"),
-    })?;
-    choose_interface(config, &interfaces)
 }
 
 fn is_unicast_link_local(ip: Ipv6Addr) -> bool {
@@ -272,7 +347,10 @@ mod tests {
 
     use matter_rs_engine::{Error, NetworkConfig};
 
-    use super::{SystemInterface, bind_matter_socket, choose_interface, hostname, register};
+    use super::{
+        SystemInterface, addresses_of, bind_matter_socket, choose_interface, hostname,
+        parse_unsettled, register,
+    };
 
     fn lan() -> SystemInterface {
         SystemInterface {
@@ -284,6 +362,7 @@ mod tests {
                 Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
                 Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
             ],
+            unsettled: vec![],
         }
     }
 
@@ -294,6 +373,7 @@ mod tests {
             loopback: false,
             ipv4: vec![Ipv4Addr::new(10, 0, 0, 2)],
             ipv6: vec![],
+            unsettled: vec![],
         }
     }
 
@@ -304,6 +384,7 @@ mod tests {
             loopback: true,
             ipv4: vec![Ipv4Addr::LOCALHOST],
             ipv6: vec![Ipv6Addr::LOCALHOST],
+            unsettled: vec![],
         }
     }
 
@@ -370,6 +451,64 @@ mod tests {
             choose_interface(&config, &[v4_only()]),
             Err(Error::InvalidIdentity { .. })
         ));
+    }
+
+    #[test]
+    fn addresses_that_do_not_last_are_left_out_while_there_are_others() {
+        let stable = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+        let temporary = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0xabcd);
+        let link_local = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+        let mut interface = lan();
+        interface.ipv6 = vec![temporary, stable, link_local];
+        interface.unsettled = vec![temporary];
+        let config = NetworkConfig::default();
+        let ipv6 =
+            |interface: &SystemInterface| addresses_of(&config, interface, None).unwrap().ipv6;
+        assert_eq!(ipv6(&interface), vec![link_local, stable]);
+        // The link-local address is no replacement for the only one that is routable.
+        interface.ipv6 = vec![temporary, link_local];
+        assert_eq!(ipv6(&interface), vec![link_local, temporary]);
+    }
+
+    #[test]
+    fn a_self_assigned_ipv4_address_is_the_last_choice() {
+        let own = Ipv4Addr::new(169, 254, 1, 1);
+        let leased = Ipv4Addr::new(192, 0, 2, 1);
+        let mut interface = v4_only();
+        interface.ipv4 = vec![own];
+        let config = NetworkConfig::default();
+        let ipv4 = |interface: &SystemInterface, current| {
+            addresses_of(&config, interface, current).unwrap().ipv4
+        };
+        assert_eq!(ipv4(&interface, None), Some(own));
+        interface.ipv4 = vec![own, leased];
+        assert_eq!(ipv4(&interface, Some(own)), Some(leased));
+    }
+
+    #[test]
+    fn the_kernel_tells_which_addresses_do_not_last() {
+        let listing = "\
+20010db8000000000000000000000001 02 40 00 00     eth0
+20010db8000000000000000000000002 02 40 00 01     eth0
+20010db8000000000000000000000003 02 40 00 20     eth0
+20010db8000000000000000000000004 02 40 00 80     eth0
+fe800000000000000000000000000001 03 40 20 c0    wlan0
+not a line of the kernel
+zz 02 40 00 01 eth0
+";
+        let address = |last| Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, last);
+        assert_eq!(
+            parse_unsettled(listing),
+            vec![
+                (String::from("eth0"), address(2)),
+                (String::from("eth0"), address(3)),
+                (
+                    String::from("wlan0"),
+                    Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)
+                ),
+            ]
+        );
+        assert!(parse_unsettled("").is_empty());
     }
 
     #[test]

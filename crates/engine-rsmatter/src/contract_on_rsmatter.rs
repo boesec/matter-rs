@@ -31,9 +31,9 @@ use rs_matter::onboard::cac::RcacGenerator;
 use rs_matter::onboard::noc::NocGenerator;
 use rs_matter::transport::network::mdns::{MDNS_IPV4_BROADCAST_ADDR, MDNS_PORT};
 
+use crate::addresses::Interfaces;
 use crate::engine::RsMatterEngine;
 use crate::matter::new_matter;
-use crate::network;
 use crate::store::{FacadeKvStore, KeyIndex};
 
 const AGGREGATOR: EndpointId = EndpointId::new(1);
@@ -54,7 +54,7 @@ const MANUAL_CODE: &str = "34970112332";
 /// How long a test waits for an event before it fails.
 const EVENT_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn identity() -> NodeIdentity {
+pub(crate) fn identity() -> NodeIdentity {
     NodeIdentity {
         vendor_id: VendorId::new(0xFFF1),
         product_id: ProductId::new(0x8001),
@@ -71,7 +71,7 @@ fn identity() -> NodeIdentity {
 }
 
 /// An ephemeral Matter port on the interface the environment names, or the engine's choice.
-fn network() -> NetworkConfig {
+pub(crate) fn network() -> NetworkConfig {
     NetworkConfig {
         interface: std::env::var("MATTER_RS_TEST_INTERFACE")
             .ok()
@@ -81,7 +81,7 @@ fn network() -> NetworkConfig {
     }
 }
 
-fn engine() -> RsMatterEngine {
+pub(crate) fn engine() -> RsMatterEngine {
     RsMatterEngine::new().with_response_timeout(Duration::from_millis(200))
 }
 
@@ -227,7 +227,7 @@ mod with_controller {
     matter_rs_engine::contract_tests!(UnderTest::default());
 }
 
-fn start_with(
+pub(crate) fn start_with(
     engine: &RsMatterEngine,
     identity: NodeIdentity,
     storage: Arc<dyn Storage>,
@@ -297,7 +297,7 @@ fn next_event(node: &dyn Running) -> Event {
     block_on_within(node.next_event(), EVENT_TIMEOUT).expect("an event")
 }
 
-fn stop(node: &dyn Running) {
+pub(crate) fn stop(node: &dyn Running) {
     block_on_within(node.stop(), EVENT_TIMEOUT).expect("the node stops");
 }
 
@@ -631,10 +631,15 @@ fn unanswered_command_times_out() {
 
 /// A DNS query for the commissionable service type.
 fn mdns_query() -> Vec<u8> {
+    mdns_query_for(["_matterc", "_udp"])
+}
+
+/// A DNS query for a service type.
+pub(crate) fn mdns_query_for(service: [&str; 2]) -> Vec<u8> {
     let mut packet = vec![
         0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     ];
-    for label in ["_matterc", "_udp", "local"] {
+    for label in [service[0], service[1], "local"] {
         packet.push(u8::try_from(label.len()).unwrap());
         packet.extend_from_slice(label.as_bytes());
     }
@@ -642,24 +647,16 @@ fn mdns_query() -> Vec<u8> {
     packet
 }
 
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+pub(crate) fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
         .any(|window| window == needle)
 }
 
-/// Starts a node with `discriminator` and returns its answer to a query for the
-/// commissionable service type, as received over multicast or by a legacy unicast querier.
-fn commissionable_answer(discriminator: u16, unique_id: &str) -> Option<Vec<u8>> {
-    let config = network();
-    let interface = network::select_interface(&config).expect("an interface");
-    let Some(ipv4) = interface.ipv4 else {
-        panic!("the test needs an interface with an IPv4 address");
-    };
-
-    // A listener on the mDNS port, joined to the group on the node's interface, sees the
-    // node's announcements and its multicast answers. Its multicast interface is set
-    // explicitly, as the engine does, so that a multi-homed host loops the packets back.
+/// A listener on the mDNS port, joined to the group on the node's interface, sees the
+/// node's announcements and its multicast answers. Its multicast interface is set
+/// explicitly, as the engine does, so that a multi-homed host loops the packets back.
+pub(crate) fn mdns_listener(ipv4: Ipv4Addr) -> UdpSocket {
     let listener = socket2::Socket::new(
         socket2::Domain::IPV4,
         socket2::Type::DGRAM,
@@ -681,6 +678,19 @@ fn commissionable_answer(discriminator: u16, unique_id: &str) -> Option<Vec<u8>>
     listener
         .set_read_timeout(Some(Duration::from_millis(300)))
         .unwrap();
+    listener
+}
+
+/// Starts a node with `discriminator` and returns its answer to a query for the
+/// commissionable service type, as received over multicast or by a legacy unicast querier.
+fn commissionable_answer(discriminator: u16, unique_id: &str) -> Option<Vec<u8>> {
+    let config = network();
+    let interface = Interfaces::default().select(&config).expect("an interface");
+    let Some(ipv4) = interface.ipv4 else {
+        panic!("the test needs an interface with an IPv4 address");
+    };
+
+    let listener = mdns_listener(ipv4);
     // A legacy (unicast) querier on an ephemeral port gets a unicast answer.
     let querier = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
     querier
@@ -751,7 +761,9 @@ fn commissionable_record_is_complete() {
     assert!(txt("DT=14"), "device type: aggregator");
     assert!(contains(&answer, b"\x04_T14"), "device type subtype");
 
-    let interface = network::select_interface(&network()).expect("an interface");
+    let interface = Interfaces::default()
+        .select(&network())
+        .expect("an interface");
     for address in &interface.ipv6 {
         assert!(
             contains(&answer, &address.octets()),

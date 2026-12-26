@@ -209,6 +209,11 @@ impl Controller {
         }
     }
 
+    /// Notes that the node's mDNS responder listens on another interface now.
+    pub(crate) fn listens_on(&self, ipv6_scope: Option<u32>) {
+        self.discovery.listens_on(ipv6_scope);
+    }
+
     /// The fabric of the node's table that is the controller's and not part of the node's
     /// own commissioning.
     pub(crate) fn hidden_fabric(&self) -> Option<NonZeroU8> {
