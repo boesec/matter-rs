@@ -262,12 +262,15 @@ class HarnessConfig:
             product_id=self.product_id,
         )
 
-    def controlled_matterjs(self) -> ControlledDevice:
-        """A second matter.js light, for the controller under test alone."""
+    def controlled_matterjs(self, port: int = CONTROLLED_MATTERJS_PORT) -> ControlledDevice:
+        """A second matter.js light, for the controller under test alone.
+
+        Its default port is the one chip-tool binds as a commissioner: a scenario that runs
+        both at once gives the light another one."""
         spec = self._matterjs_device(
             "controlled-matterjs",
             "controlled-matterjs-light",
-            port=CONTROLLED_MATTERJS_PORT,
+            port=port,
             discriminator=CONTROLLED_MATTERJS_DISCRIMINATOR,
             product_id=CONTROLLED_MATTERJS_PRODUCT_ID,
         )

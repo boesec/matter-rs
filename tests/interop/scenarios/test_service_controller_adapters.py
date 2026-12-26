@@ -75,6 +75,8 @@ ADAPTERS_CONTROLLER_PORT = 5574
 ADAPTERS_CONTROLLER_DISCRIMINATOR = 3874
 ADAPTERS_CONTROLLER_API_PORT = 5575
 ADAPTERS_MQTT_PORT = 1886
+# The light, away from the port chip-tool binds as a commissioner (5550).
+ADAPTERS_LIGHT_PORT = 5576
 PAA_DIR = INTEROP_ROOT / "paa"
 MAX_INTERVAL = 5
 SUBSCRIBED_TIMEOUT = 180.0
@@ -171,7 +173,7 @@ def shared(config: HarnessConfig, redactor: Redactor, harness_logger: logging.Lo
     for image in (config.matterjs_image, config.chip_image):
         if not image_present(image):
             unavailable(config, f"image not present locally, pull or build it first (see README): {image}")
-    device = config.controlled_matterjs()
+    device = config.controlled_matterjs(ADAPTERS_LIGHT_PORT)
     for volume in device.spec.volumes:
         remove_volume(volume)
     broker = MosquittoBroker(

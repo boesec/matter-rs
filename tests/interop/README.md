@@ -407,7 +407,7 @@ and the service's log at `info` must not hold a value it published. With
 `scenarios/test_service_controller_adapters.py` shows a device of the controller to the outside:
 a service of its own in controller mode (ports 5574 and 5575, two nodes at most) with the MQTT
 adapter and the configured devices of the MQTT scenarios on a Mosquitto of its own (port 1886),
-a factory-new matter.js light (port 5550), and a chip-tool with a fabric of its own that
+a factory-new matter.js light (port 5576, because chip-tool binds 5550 itself), and a chip-tool with a fabric of its own that
 commissions the node of the service. The scenarios run in file order and hand the node on to
 each other.
 
