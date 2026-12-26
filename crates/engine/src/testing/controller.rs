@@ -9,6 +9,10 @@
 //! through it: change a value, emit an event, take the device off the network, restart it, drop
 //! its sessions, make a commissioning step fail or take time, give it attestation findings,
 //! let it report on a schedule, add and remove endpoints, let it refuse to be decommissioned.
+//! A device that describes the Operational Credentials cluster on its root endpoint with the
+//! attributes `Fabrics` and `CurrentFabricIndex` keeps them as the controller reads them: its
+//! own entry only.
+//!
 //! It also plays other administrators: it puts the device on a further fabric
 //! ([`FakeDevice::add_fabric`]), opens an enhanced commissioning window as such an
 //! administrator would ([`FakeDevice::open_enhanced_window`]) and lets the device refuse a
@@ -54,8 +58,9 @@ use crate::controller::{
     CommissionedNode, CommissioningStep, ConcreteAttributePath, ConcreteEventPath,
     ControllerCapabilities, ControllerEngine, ControllerEvent, ControllerFabricInfo,
     ControllerIdentity, ControllerRunning, EventOutcome, EventPath, EventPriority, EventRecord,
-    EventReport, EventTimestamp, InvokeResult, MAX_WINDOW_TIMEOUT, MIN_WINDOW_TIMEOUT, NodeFabric,
-    OpenedWindow, PairingTarget, PeerStatus, SubscribeRequest, SubscriptionLossCause, WriteResult,
+    EventReport, EventTimestamp, InvokeResult, MAX_FABRIC_LABEL_LEN, MAX_WINDOW_TIMEOUT,
+    MIN_WINDOW_TIMEOUT, NodeFabric, OpenedWindow, PairingTarget, PeerStatus, SubscribeRequest,
+    SubscriptionLossCause, WriteResult,
 };
 use crate::engine::{BoxFuture, StopReason, Window};
 use crate::error::Error;
@@ -476,6 +481,8 @@ struct Device {
     next_event_number: u64,
     event_log: Vec<(ConcreteEventPath, EventRecord)>,
     invocations: Vec<FakeInvocation>,
+    /// The fabric labels the controller asked the device to set, in order.
+    label_updates: Vec<String>,
     /// When the device started, on the fake's clock; the base of its event timestamps.
     started: Duration,
     /// Whether the device primes a subscription with its whole event log, whatever event
@@ -680,6 +687,7 @@ impl FakeControllerEngine {
                 next_event_number: 1,
                 event_log: Vec::new(),
                 invocations: Vec::new(),
+                label_updates: Vec::new(),
                 started: state.now,
                 repeats_events: false,
                 decommission_refusal: None,
@@ -998,6 +1006,26 @@ impl FakeDevice {
             device.enhanced = None;
             device.join(root_key, node, vendor_id, fabric_id, label)
         })
+    }
+
+    /// Sets the label of the fabric with `index`, as the administrator of that fabric would.
+    /// `false` when the device has no such fabric.
+    pub fn rename_fabric(&self, index: FabricIndex, label: &str) -> bool {
+        self.shared.change(|state| {
+            state.devices[self.index]
+                .fabrics
+                .iter_mut()
+                .find(|fabric| fabric.index == index)
+                .map(|fabric| fabric.label = String::from(label))
+                .is_some()
+        })
+    }
+
+    /// The fabric labels the controller asked the device to set, in order, refused ones
+    /// included.
+    #[must_use]
+    pub fn label_updates(&self) -> Vec<String> {
+        self.shared.lock().devices[self.index].label_updates.clone()
     }
 
     /// The indices of the fabrics the device is on, in the order it joined them.
@@ -1421,7 +1449,11 @@ impl State {
                         ),
                     });
                 }
-                stored
+                // The label is a name only: the one of this start counts.
+                ControllerFabricInfo {
+                    label: identity.fabric_label.clone(),
+                    ..stored
+                }
             }
             None => {
                 let root_public_key = fresh_root_key();
@@ -1697,13 +1729,16 @@ impl State {
             return Err(Error::NotRunning);
         };
         let root_key = fabric.root_public_key.clone();
-        let (vendor_id, fabric_id, label) =
-            (fabric.vendor_id, fabric.fabric_id, fabric.label.clone());
-        let device = &mut self.devices[device];
+        let (vendor_id, fabric_id) = (fabric.vendor_id, fabric.fabric_id);
+        let index = device;
+        let device = &mut self.devices[index];
         device.fabrics.retain(|fabric| fabric.root_key != root_key);
-        device.join(root_key, node, vendor_id, fabric_id, &label);
+        // The new fabric has no label until the controller sets one.
+        device.join(root_key, node, vendor_id, fabric_id, "");
         device.window = None;
         device.enhanced = None;
+        self.sync_credentials(index);
+        let device = &self.devices[index];
         Ok(CommissionedNode {
             node,
             vendor_id: Some(device.vendor_id),
@@ -2079,6 +2114,62 @@ impl State {
         opened
     }
 
+    /// Sets the label `device` keeps for the controller's fabric, unless another of its
+    /// fabrics has it.
+    fn update_fabric_label(&mut self, device: usize, label: String) -> Result<(), Error> {
+        let Some(root_key) = self.fabric.as_ref().map(|own| own.root_public_key.clone()) else {
+            return Err(Error::NotRunning);
+        };
+        let node = self.node_of(device).ok_or(Error::NotRunning)?;
+        let content = &mut self.devices[device];
+        content.label_updates.push(label.clone());
+        if !label.is_empty()
+            && content
+                .fabrics
+                .iter()
+                .any(|fabric| fabric.root_key != root_key && fabric.label == label)
+        {
+            return Err(Error::FabricLabelConflict(node));
+        }
+        for fabric in &mut content.fabrics {
+            if fabric.root_key == root_key {
+                fabric.label.clone_from(&label);
+            }
+        }
+        self.sync_credentials(device);
+        Ok(())
+    }
+
+    /// Keeps the Operational Credentials attributes of a device that describes the cluster in
+    /// step with its fabrics, as a read of the controller sees them: filtered to the
+    /// controller's own entry.
+    fn sync_credentials(&mut self, device: usize) {
+        let Some(root_key) = self.fabric.as_ref().map(|own| own.root_public_key.clone()) else {
+            return;
+        };
+        let own = self.devices[device]
+            .fabrics
+            .iter()
+            .find(|fabric| fabric.root_key == root_key);
+        let entries = own.map_or_else(Vec::new, |fabric| {
+            vec![Value::Struct(vec![
+                (5, Value::Utf8(fabric.label.clone())),
+                (0xFE, Value::U8(fabric.index.raw())),
+            ])]
+        });
+        let index = own.map_or(0, |fabric| fabric.index.raw());
+        let path = |attribute| {
+            ConcreteAttributePath::new(
+                EndpointId::new(0),
+                ClusterId::new(0x003E),
+                AttributeId::new(attribute),
+            )
+        };
+        // A device that does not describe the cluster has no such attributes to change.
+        let _ = self.set_attribute(device, path(1), Value::List(entries));
+        let _ = self.set_attribute(device, path(5), Value::U8(index));
+    }
+
     /// The fabrics of `device` as the controller sees them.
     fn fabrics_of(&self, device: usize) -> Vec<NodeFabric> {
         let own = self.fabric.as_ref().map(|fabric| &fabric.root_public_key);
@@ -2332,6 +2423,22 @@ impl ControllerRunning for FakeControllerRunning {
                 device.enhanced = None;
                 Ok(())
             },
+        )
+    }
+
+    fn update_fabric_label(&self, node: NodeId, label: String) -> BoxFuture<'_, Result<(), Error>> {
+        let checked = label.len();
+        self.request(
+            node,
+            move |_| {
+                if checked > MAX_FABRIC_LABEL_LEN {
+                    return Err(Error::InvalidRequest {
+                        reason: format!("a fabric label has at most {MAX_FABRIC_LABEL_LEN} bytes"),
+                    });
+                }
+                Ok(())
+            },
+            move |state, device| state.update_fabric_label(device, label),
         )
     }
 

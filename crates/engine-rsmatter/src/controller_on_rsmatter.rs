@@ -551,6 +551,15 @@ impl OtherAdmin for SecondAdmin {
         PairingTarget::Code(window.qr_text)
     }
 
+    fn set_fabric_label(&self, label: &str) -> bool {
+        block_on_within(
+            self.controller
+                .update_fabric_label(Self::NODE, String::from(label)),
+            Self::TIMEOUT,
+        )
+        .is_ok()
+    }
+
     fn set_on_off(&self, endpoint: EndpointId, on: bool) -> bool {
         let command = if on { ON } else { OFF };
         block_on_within(

@@ -349,6 +349,11 @@ pub(crate) enum Command {
         fabric: FabricIndex,
         reply: Reply<Result<(), Error>>,
     },
+    UpdateFabricLabel {
+        node: NodeId,
+        label: String,
+        reply: Reply<Result<(), Error>>,
+    },
     Read {
         node: NodeId,
         attributes: Vec<AttributePath>,
@@ -388,6 +393,7 @@ impl Command {
             | Self::Forget(_, reply)
             | Self::CloseWindow(_, reply)
             | Self::RemoveFabric { reply, .. }
+            | Self::UpdateFabricLabel { reply, .. }
             | Self::Unsubscribe(_, reply)
             | Self::Stop(reply) => reply.complete(Err(error)),
             Self::Fabric(reply) => reply.complete(Err(error)),
@@ -516,6 +522,10 @@ impl ControllerRunning for ControllerHandle {
             fabric,
             reply,
         })
+    }
+
+    fn update_fabric_label(&self, node: NodeId, label: String) -> BoxFuture<'_, Result<(), Error>> {
+        self.command(|reply| Command::UpdateFabricLabel { node, label, reply })
     }
 
     fn read(

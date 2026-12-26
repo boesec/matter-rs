@@ -313,7 +313,7 @@ impl Authority {
         storage: &dyn Storage,
         identity: &ControllerIdentity,
     ) -> Result<Self, Error> {
-        if let Some(authority) = Self::load(storage)? {
+        if let Some(mut authority) = Self::load(storage)? {
             let record = &authority.record;
             if record.fabric_id != identity.fabric_id || record.node_id != identity.node_id.raw() {
                 return Err(Error::InvalidIdentity {
@@ -324,6 +324,9 @@ impl Authority {
                     ),
                 });
             }
+            // The label is a name only, not part of what makes the fabric: the one of this
+            // start counts.
+            authority.record.label.clone_from(&identity.fabric_label);
             return Ok(authority);
         }
         let (authority, root_key) = Self::create(crypto, identity)?;

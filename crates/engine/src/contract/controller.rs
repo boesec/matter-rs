@@ -76,8 +76,8 @@ pub use super::controller_cases::{
     controller_start_stop_restart_keeps_the_fabric, controller_stop_ends_event_stream,
     decommission_removes_the_controller_from_the_device,
     device_of_another_administrator_is_joined_through_its_window,
-    discovery_finds_commissionable_devices, forget_drops_subscriptions_silently,
-    invalid_pairing_code_is_refused_without_leaking_it,
+    discovery_finds_commissionable_devices, fabric_label_is_set_and_a_conflict_is_refused,
+    forget_drops_subscriptions_silently, invalid_pairing_code_is_refused_without_leaking_it,
     invoke_changes_the_device_and_reports_statuses, malformed_requests_are_refused,
     read_reports_values_and_statuses_per_path, restarted_device_is_announced,
     second_controller_start_is_already_running, subscription_primes_then_follows_changes,
@@ -264,6 +264,10 @@ pub trait OtherAdmin {
     /// controller finds and authenticates the device through it.
     fn open_window(&self) -> PairingTarget;
 
+    /// Names its own fabric on the device it joined `label`. `false` when the device did not
+    /// take the label.
+    fn set_fabric_label(&self, label: &str) -> bool;
+
     /// Switches the light on `endpoint` of the device it joined on or off over its own
     /// fabric. `false` when the device does not serve it, for example because its fabric was
     /// taken off the device.
@@ -393,6 +397,10 @@ pub const CONTROLLER_CASES: &[(&str, ControllerCase)] = &[
         "device_of_another_administrator_is_joined_through_its_window",
         device_of_another_administrator_is_joined_through_its_window,
     ),
+    (
+        "fabric_label_is_set_and_a_conflict_is_refused",
+        fabric_label_is_set_and_a_conflict_is_refused,
+    ),
 ];
 
 /// Expands to one `#[test]` function per case of the controller contract suite.
@@ -438,6 +446,7 @@ macro_rules! controller_contract_tests {
             window_opens_with_fresh_codes_and_closes,
             another_administrator_joins_through_the_window_and_is_removed,
             device_of_another_administrator_is_joined_through_its_window,
+            fabric_label_is_set_and_a_conflict_is_refused,
         }
     };
     (@cases $eut:expr; $($case:ident),* $(,)?) => {
@@ -630,7 +639,7 @@ mod tests {
             CONTROLLER_CASES.len(),
             "every case is listed once"
         );
-        assert_eq!(CONTROLLER_CASES.len(), 30);
+        assert_eq!(CONTROLLER_CASES.len(), 31);
     }
 
     #[test]

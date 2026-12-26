@@ -225,6 +225,14 @@ impl OtherAdmin for FakeOtherAdmin {
         PairingTarget::Code(device.open_enhanced_window(MIN_WINDOW_TIMEOUT).manual_code)
     }
 
+    fn set_fabric_label(&self, label: &str) -> bool {
+        let joined = self.joined.borrow();
+        let Some((device, index)) = joined.as_ref() else {
+            return false;
+        };
+        device.rename_fabric(*index, label)
+    }
+
     fn set_on_off(&self, endpoint: EndpointId, on: bool) -> bool {
         let joined = self.joined.borrow();
         let Some((device, index)) = joined.as_ref() else {
@@ -538,6 +546,10 @@ impl ControllerRunning for FaultyRunning {
 
     fn remove_fabric(&self, node: NodeId, fabric: FabricIndex) -> BoxFuture<'_, Result<(), Error>> {
         self.inner.remove_fabric(node, fabric)
+    }
+
+    fn update_fabric_label(&self, node: NodeId, label: String) -> BoxFuture<'_, Result<(), Error>> {
+        self.inner.update_fabric_label(node, label)
     }
 
     fn read(
