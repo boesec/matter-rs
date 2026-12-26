@@ -1129,6 +1129,8 @@ fn run(options: Options) -> Result<(), String> {
             .map_err(|e| format!("add endpoint: {e}"))?;
         product.model().devices.insert(LIGHT, device);
     }
+    // What is added on request later is an addition to the node, not a part of its start.
+    block_on(product.node.endpoints_ready()).map_err(|e| format!("endpoints ready: {e}"))?;
     let state = block_on(product.node.commissioning_state()).map_err(|e| format!("state: {e}"))?;
     println!(
         "onoff_node: ready on={on} label={label:?} commissioned={} window={:?} discriminator={}",

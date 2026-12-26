@@ -210,6 +210,8 @@
 //!                     .add(spec, InitialValues::new().value(Attribute::OnOff, false))
 //!                     .await?;
 //!             }
+//!             // A commissioned node answers its controllers from here on.
+//!             ctx.devices().all_added();
 //!             ctx.set_health(Health::Healthy);
 //!             let mut node = ctx.node().state();
 //!             let mut shutdown = ctx.shutdown();
@@ -337,7 +339,8 @@ pub use matter_rs_engine::BoxFuture;
 pub use node::{NodeIdentity, NodeInfo, NodeState, NodeStateWatch};
 #[cfg(all(feature = "std", feature = "role-bridge"))]
 pub use supervisor::{
-    DeviceUpdate, EventStream, Factory, Supervisor, SupervisorOptions, TokioTimer,
+    DEFAULT_DEVICES_TIMEOUT, DeviceUpdate, EventStream, Factory, Supervisor, SupervisorOptions,
+    TokioTimer,
 };
 
 /// The public adapter author guide, compiled as doc tests so that its examples stay current.

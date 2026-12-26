@@ -57,7 +57,7 @@ impl Adapter for Nothing {
 | Method | Purpose |
 |---|---|
 | `instance()` | The `AdapterId` of this instance, for log lines |
-| `devices()` | The `DeviceRegistrar`: `add`, `remove`, `forget`, `get`, `keys`, and `definitions()`, the devices the configuration defines for this instance (section 4) |
+| `devices()` | The `DeviceRegistrar`: `add`, `remove`, `forget`, `get`, `keys`, `definitions()`, the devices the configuration defines for this instance, and `all_added()`, which says that you are through with them (section 4) |
 | `node()` | The node: `identity()` (vendor and product id, when the host gives them) and `state()`, a `NodeStateWatch` on its commissioning state (section 4) |
 | `commissioning()` | The `CommissioningControl`: `open(duration)` and `close()` pass a request for the node's commissioning window on to the host (section 4) |
 | `controlled()` | With the feature `role-controller`: the devices a controller in the same service commissioned, `None` in a bridge (section 8) |
@@ -307,6 +307,15 @@ the value while it runs, and a host that keeps the value itself builds the setti
 Definitions are only a description: the adapter still adds each device itself, so that it can
 report its initial values.
 
+**Say when you are through.** Call `ctx.devices().all_added()` as soon as every definition is
+added or refused, before you wait for a connection or anything else. A node that starts
+commissioned answers no controller until then: controllers know its devices from before the
+restart, and one that is shown only some of them may take the others for removed, with their
+rooms and names. So add your devices first, unreachable if you know nothing of them yet, and
+connect afterwards. An adapter that has definitions and never makes the call delays every start
+of the node by the time limit (section 5). The call is about the start only; devices come and go
+at any time after it.
+
 **Devices that change while the adapter runs.** The service can reload its configuration
 (`SIGHUP`, or the management API). When the devices of an instance differ afterwards and its own
 section does not, the supervisor has two ways to bring the new list to the adapter:
@@ -337,6 +346,7 @@ async fn serve(ctx: AdapterContext) -> Result<(), Error> {
         // Add the device and whatever you need to follow it.
         let _ = definition;
     }
+    ctx.devices().all_added();
     let mut shutdown = ctx.shutdown();
     loop {
         tokio::select! {
@@ -384,6 +394,7 @@ impl Adapter for Bus {
                 // Read the real value from the device here; this sketch assumes a light that is off.
                 ctx.devices().add(spec, InitialValues::new().value(Attribute::OnOff, false)).await?;
             }
+            ctx.devices().all_added();
             ctx.set_health(Health::Healthy);
 
             if let Some(identity) = ctx.node().identity() {
@@ -529,6 +540,12 @@ What the supervisor guarantees:
   starts and after every commissioning or fabric event (`ctx.node()`, `supervisor.node()`).
 - **Device definitions** added with `add_with_devices(id, definitions, factory)` reach every
   run of that instance unchanged (`ctx.devices().definitions()`), until the host changes them.
+- **Devices before answers**: a node that starts commissioned answers its controllers, and
+  reports to its subscribers, once every adapter with device definitions has called
+  `all_added()` or was given up (`Failed`, or returned on its own). An adapter that failed and
+  waits for its restart is waited for. After `SupervisorOptions::devices_timeout`, 30 s by
+  default, the node answers all the same, and the log names the adapters and the devices that
+  are missing. A node that is not commissioned yet waits for nothing.
 - **Changes while it runs**, for a host that reloads its configuration. `start_adapter(id,
   definitions, factory)` adds an instance and starts it; `stop_adapter(id)` stops one (stop
   timeout, then abort) and forgets its devices; `restart_adapter(id, definitions, removed,
@@ -541,8 +558,8 @@ What the supervisor guarantees:
 - **Orderly shutdown**: `shutdown()` signals every adapter, waits up to the stop timeout, aborts
   what is left, then stops the bridge; `run()` returns afterwards.
 
-`SupervisorOptions` holds the backoff bounds, the reset period, the stop timeout and the queue
-capacities, all with the defaults named above.
+`SupervisorOptions` holds the backoff bounds, the reset period, the stop timeout, the time limit
+for the devices and the queue capacities, all with the defaults named above.
 
 ## 6. Testing
 

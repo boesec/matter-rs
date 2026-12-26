@@ -31,7 +31,7 @@ use crate::sync::Lock;
 #[cfg(feature = "role-bridge")]
 pub use self::bridge::{CommandStream, DeviceChanges, DeviceRegistrar};
 #[cfg(all(feature = "std", feature = "role-bridge"))]
-pub(crate) use self::bridge::{Devices, Ownership, Placement, Push};
+pub(crate) use self::bridge::{Devices, FirstPass, Ownership, Placement, Push};
 
 /// The context of one run of an adapter.
 ///
@@ -217,7 +217,7 @@ impl fmt::Debug for RunState {
 mod bridge {
     //! The bridge-role half of the context: devices and commands.
 
-    use alloc::collections::{BTreeMap, VecDeque};
+    use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
     use alloc::sync::Arc;
     use alloc::vec::Vec;
     use core::fmt;
@@ -242,6 +242,7 @@ mod bridge {
         pub(crate) ownership: Arc<Ownership>,
         pub(crate) slot: usize,
         pub(crate) definitions: Arc<[DeviceDefinition]>,
+        pub(crate) first_pass: Arc<FirstPass>,
     }
 
     /// Where a context of the bridge role is placed: the node, the host's commissioning
@@ -492,6 +493,20 @@ mod bridge {
             )
         }
 
+        /// Says that the adapter is through with the devices of its
+        /// [`definitions`](Self::definitions): each one is added, or cannot be. The adapter
+        /// calls it once per run, as soon as that is so, and before it waits for anything
+        /// else, such as a connection.
+        ///
+        /// A node that starts commissioned answers no controller until every adapter with
+        /// configured devices has said this, so that none is shown a node that has lost
+        /// devices. An adapter that does not say it holds the node back until the host's
+        /// time limit has passed. It is about the start only: devices are added and removed
+        /// at any time afterwards.
+        pub fn all_added(&self) {
+            self.devices.first_pass.end(self.devices.slot);
+        }
+
         /// Claims `key` for this adapter; `Ok(true)` when it was unowned before.
         fn claim(&self, key: &DeviceKey) -> Result<bool, Error> {
             let owner = Owner {
@@ -706,6 +721,62 @@ mod bridge {
         }
     }
 
+    /// Which adapters are through with adding their configured devices for the first time,
+    /// shared by every context of a host.
+    pub(crate) struct FirstPass {
+        state: Lock<Passes>,
+    }
+
+    struct Passes {
+        /// The slots of the adapters whose first pass has ended.
+        ended: BTreeSet<usize>,
+        /// The host's task that waits for them.
+        waiter: Option<Waker>,
+    }
+
+    impl FirstPass {
+        pub(crate) fn new() -> Arc<Self> {
+            Arc::new(Self {
+                state: Lock::new(Passes {
+                    ended: BTreeSet::new(),
+                    waiter: None,
+                }),
+            })
+        }
+
+        /// Notes that the adapter in `slot` adds no more of its configured devices: it added
+        /// them, or it ended for good.
+        pub(crate) fn end(&self, slot: usize) {
+            let waiter = self.state.with(|state| {
+                state.ended.insert(slot);
+                state.waiter.take()
+            });
+            if let Some(waiter) = waiter {
+                waiter.wake();
+            }
+        }
+
+        pub(crate) fn has_ended(&self, slot: usize) -> bool {
+            self.state.with(|state| state.ended.contains(&slot))
+        }
+
+        /// Resolves once no adapter is `adding` any more, which is asked anew whenever one is
+        /// through. There is one waiter.
+        pub(crate) async fn ended(&self, adding: impl Fn() -> bool) {
+            core::future::poll_fn(|cx| {
+                // Registered before the look, so that an end in between is not missed.
+                self.state
+                    .with(|state| state.waiter = Some(cx.waker().clone()));
+                if adding() {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(())
+                }
+            })
+            .await;
+        }
+    }
+
     /// Which adapter instance owns which device key, shared by every context of a host.
     pub(crate) struct Ownership {
         map: Lock<BTreeMap<DeviceKey, Owner>>,
@@ -837,6 +908,7 @@ mod tests {
                     devices: super::bridge::Devices {
                         bridge: Arc::new(bridge),
                         ownership: super::bridge::Ownership::new(),
+                        first_pass: super::bridge::FirstPass::new(),
                         slot: 0,
                         definitions: Arc::from(alloc::vec::Vec::new()),
                     },
@@ -1078,6 +1150,7 @@ mod tests {
                     devices: super::super::bridge::Devices {
                         bridge: Arc::clone(&ctx.inner.devices.bridge),
                         ownership: Arc::clone(&ctx.inner.devices.ownership),
+                        first_pass: Arc::clone(&ctx.inner.devices.first_pass),
                         slot: 1,
                         definitions: Arc::from(alloc::vec::Vec::new()),
                     },

@@ -698,6 +698,7 @@ impl Runner {
             // serve) is reported and left out; the others are still bridged.
             runner.add_device(resolved).await;
         }
+        runner.ctx.devices().all_added();
         if configured > 0 && runner.devices.is_empty() {
             // Nothing to bridge: a running adapter that serves no device would only look
             // healthy. The error is not retried, because the same devices fail again.

@@ -88,6 +88,9 @@ impl Running for Forward {
     fn remove_endpoint(&self, endpoint: EndpointId) -> BoxFuture<'_, Result<(), Error>> {
         self.0.remove_endpoint(endpoint)
     }
+    fn endpoints_ready(&self) -> BoxFuture<'_, Result<(), Error>> {
+        self.0.endpoints_ready()
+    }
     fn set_attribute(
         &self,
         endpoint: EndpointId,
