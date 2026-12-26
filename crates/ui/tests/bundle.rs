@@ -237,6 +237,90 @@ fn the_pairing_code_of_a_device_is_masked_and_kept_nowhere() {
     }
 }
 
+#[test]
+fn the_code_of_a_window_is_drawn_and_goes_nowhere_else() {
+    let sources = application_sources();
+    let files_with = |needle: &str| -> Vec<String> {
+        sources
+            .iter()
+            .filter(|(_, text)| text.contains(needle))
+            .map(|(path, _)| {
+                let parent = path.parent().and_then(Path::file_name).unwrap_or_default();
+                let name = path.file_name().unwrap_or_default();
+                format!("{}/{}", parent.to_string_lossy(), name.to_string_lossy())
+            })
+            .collect()
+    };
+    // One place asks for a window, and what it gets lives in one signal of that component,
+    // which is dropped with it.
+    assert_eq!(files_with("open_window("), ["pages/sharing.rs"]);
+    assert_eq!(files_with("Window::default()"), ["pages/sharing.rs"]);
+    let page = &sources
+        .iter()
+        .find(|(path, _)| path.ends_with("pages/sharing.rs"))
+        .expect("the page")
+        .1;
+    assert_eq!(
+        page.matches("let window = RwSignal::new(Window::default());")
+            .count(),
+        1
+    );
+    for elsewhere in ["provide_context", "ArcRwSignal", "thread_local", "static "] {
+        assert!(!page.contains(elsewhere), "{elsewhere}");
+    }
+    // The digits and the payload of a code are read where they are drawn, and nowhere else.
+    for part in [".manual_code", ".qr_payload"] {
+        assert_eq!(files_with(part), ["pages/mod.rs"], "{part}");
+    }
+    let drawing = &sources
+        .iter()
+        .find(|(path, _)| path.ends_with("pages/mod.rs"))
+        .expect("the shared parts of the pages")
+        .1;
+    let start = drawing.find("fn code_view(").expect("the drawing");
+    for part in [".manual_code", ".qr_payload"] {
+        assert_eq!(
+            drawing.find(part),
+            drawing[start..].find(part).map(|at| at + start)
+        );
+    }
+    // No way out of the page: storage, address, title, clipboard, console.
+    for (path, text) in &sources {
+        for forbidden in [
+            "local_storage",
+            "indexed_db",
+            "cookie",
+            "set_hash",
+            "set_href",
+            "set_search",
+            "push_state",
+            "replace_state",
+            "history(",
+            "set_title",
+            "set_name",
+            "clipboard",
+            "console",
+            "leptos::logging",
+            "log!",
+            "dbg!",
+        ] {
+            assert!(!text.contains(forbidden), "{}: {forbidden}", path.display());
+        }
+        if !path.ends_with("session.rs") {
+            assert!(!text.contains("storage"), "{}", path.display());
+        }
+    }
+}
+
+#[test]
+fn text_is_never_drawn_as_markup() {
+    for (path, text) in &application_sources() {
+        for forbidden in ["inner_html", "set_inner", "outer_html", "insert_adjacent"] {
+            assert!(!text.contains(forbidden), "{}: {forbidden}", path.display());
+        }
+    }
+}
+
 /// The code of every Rust source file of the browser application, without its comments.
 fn application_sources() -> Vec<(PathBuf, String)> {
     fn walk(directory: &Path, found: &mut Vec<(PathBuf, String)>) {

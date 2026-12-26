@@ -1,5 +1,5 @@
 //! The controller page: the state of the controller, its nodes, and what can be done with
-//! them: finding, commissioning, labelling and removing devices.
+//! them: finding, commissioning, labelling, sharing and removing devices.
 //!
 //! What is shown and in which words is decided in `matter-rs-ui-core`; so is how a
 //! commissioning is followed ([`Board`]). The pairing code of a device is read from its field
@@ -17,8 +17,9 @@ use matter_rs_ui_core::controller::{
     Attribute, Board, Commissioning, Controller, Discovery, Endpoint, NodeDetail, NodeSummary,
     Nodes, Presence, Removal, words,
 };
-use matter_rs_ui_core::text::{Tone, utc};
+use matter_rs_ui_core::text::{Tone, utc, visible};
 
+use super::sharing::{AdminsView, WindowView};
 use super::{Badge, Loaded, REFRESH, keep_current};
 use crate::session::Session;
 
@@ -48,11 +49,11 @@ pub(crate) fn ControllerPage() -> impl IntoView {
 }
 
 /// Why the service refused something, with what to do about it.
-fn refusal(failure: &Failure) -> (String, Tone) {
+pub(super) fn refusal(failure: &Failure) -> (String, Tone) {
     (words::failure(failure), Tone::Bad)
 }
 
-fn note((text, tone): (String, Tone)) -> impl IntoView {
+pub(super) fn note((text, tone): (String, Tone)) -> impl IntoView {
     view! { <p class=format!("notice {}", tone.class())>{text}</p> }
 }
 
@@ -168,7 +169,7 @@ fn state_view(controller: &Controller) -> impl IntoView + use<> {
     let reason = controller.reason.clone().map(|reason| {
         view! {
             <dt>"Reason"</dt>
-            <dd>{reason}</dd>
+            <dd>{visible(&reason)}</dd>
         }
     });
     let bridge = (controller.state.as_deref() == Some("failed"))
@@ -301,7 +302,7 @@ fn node_row(
 
 fn label_view(label: Option<String>) -> AnyView {
     match label {
-        Some(label) => label.into_any(),
+        Some(label) => visible(&label).into_any(),
         None => view! { <span class="muted">"none"</span> }.into_any(),
     }
 }
@@ -335,6 +336,8 @@ fn NodeView(
     let busy = RwSignal::new(false);
     let asking = RwSignal::new(false);
     let outcome: Outcome = RwSignal::new(None);
+    // Counts what may have changed the administrators of the device.
+    let shared = RwSignal::new(0_u32);
     let idle = move || !busy.get() && has_token.get();
     let set_label = move |text: String| {
         busy.set(true);
@@ -445,6 +448,9 @@ fn NodeView(
                     </div>
                 </div>
             </Show>
+            <WindowView node has_token changed=shared />
+            <AdminsView node has_token changed=shared />
+            <h4>"What the device reported"</h4>
             {move || match shown.get() {
                 None => view! { <p class="muted">"Asking the service…"</p> }.into_any(),
                 // While the node is being removed the service may not know it any more.
@@ -717,7 +723,7 @@ fn progress_view(commissioning: &Commissioning) -> impl IntoView + use<> {
         .iter()
         .enumerate()
         .map(|(index, step)| {
-            view! { <li class:current=running && index == last>{words::step(step).to_owned()}</li> }
+            view! { <li class:current=running && index == last>{visible(words::step(step))}</li> }
         })
         .collect_view();
     let findings = (!commissioning.findings.is_empty()).then(|| {
@@ -832,7 +838,7 @@ fn discovery_view(found: Discovery) -> AnyView {
             let addresses = if device.addresses.is_empty() {
                 String::from(words::UNKNOWN)
             } else {
-                device.addresses.join(", ")
+                visible(&device.addresses.join(", "))
             };
             view! {
                 <tr>

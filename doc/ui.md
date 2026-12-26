@@ -74,7 +74,7 @@ The UI follows the rules of the management API (see
 | Where the service may listen | loopback addresses only | any address |
 | Loading the page | browsers on the same machine, addressed as `localhost` or by a loopback address | anyone who reaches the address; the page holds no secret |
 | Status, devices, pairing data, the state of the controller and the list of its nodes, reading and validating the configuration and the devices file, the forms | open in that browser | after entering the token |
-| Pairing QR code and manual code, saving the configuration or the devices file, reloading the service; on the controller page looking at a node, finding, commissioning, labelling and removing devices | closed (`403 token_required`); the UI says so | after entering the token |
+| Pairing QR code and manual code, saving the configuration or the devices file, reloading the service; on the controller page looking at a node, finding, commissioning, labelling, sharing and removing devices | closed (`403 token_required`); the UI says so | after entering the token |
 
 - While the token is missing or wrong, every page says so where its content would be, and
   what to do about it; the page then stops asking until a token is entered.
@@ -170,9 +170,10 @@ Validate, Save, Reload and "Load the current version" with the same rules.
 ### The controller page
 
 A service in [controller mode](controller.md) has one page more, "Controller". It does what
-`matter-rs nodes` does, through the same operations. The page is in the navigation only when
-the service says that it runs in controller mode; its address (`#/controller`) opened on a
-service that is a bridge says so. A page that is open while the service restarts shows what the
+`matter-rs nodes` does, through the same operations. The page is in the navigation unless
+the service says that it is a bridge: a service that wants its token first does not say what it
+is, and the page then asks for the token. Its address (`#/controller`) opened on a service that
+is a bridge says so. A page that is open while the service restarts shows what the
 service said last until it answers again. The UI asks for the mode when it is loaded, when a token is
 entered and whenever a page is opened.
 
@@ -190,6 +191,24 @@ entered and whenever a page is opened.
   dropped, or possibly still there because the device could not be told, in which case it has
   to be reset to factory settings. "Removed nodes" lists the removals since the start of the
   service.
+- **Share with another ecosystem:** "Open a window" opens a commissioning window on the device
+  for 15 minutes, or for 3 to 15 as chosen, and shows its code as digits and as a QR code with
+  the time left. The code is made for this window and the service gives it out once, so the
+  page has it once: it is gone when the window is closed, when its time is up, when the page is
+  left or loaded again and when the token is forgotten, and nothing brings it back. It is in the
+  memory of the page only. Leaving the page does not close the window; "Close the window"
+  does. When a window is open already, whoever opened it, the page says so and offers to close
+  it; it has no code to show for it. If the service did not answer in time, the window may be
+  open without its code being known, and closing is offered as well.
+- **Administrators of the device:** every controller the device belongs to, with its vendor id,
+  fabric id and label; this controller is marked. The list is read from the device when the node
+  is opened, after a window was closed or an administrator removed, and with "Read the list
+  again". "Remove" takes another administrator off the device after a question that names its
+  vendor id, fabric id and label. The request carries the ids of the entry that was shown, and
+  the service removes nothing when the device's list has changed meanwhile; the page then says
+  so and reads the list again. This controller itself has no such button, and neither has an
+  entry whose ids the device does not say. See
+  [the controller guide](controller.md#sharing-a-device-with-another-ecosystem).
 - **Commission a device:** the pairing code goes into a masked field that is emptied when the
   code is sent; the page keeps no copy. While the commissioning runs the page asks for its
   progress every second and shows the steps, what the attestation check found and, at the end,
@@ -200,8 +219,13 @@ entered and whenever a page is opened.
   with the discriminator, vendor and product they announce.
 
 What a later service adds (a state, a step, a finding, an error code) is shown by its name, and
-what a service does not say is shown as unknown. Offering nodes to other ecosystems is not on the
-page.
+what a service does not say is shown as unknown.
+
+Names and labels on this page can come from a device or from another administrator, who may
+choose any text. They are shown as text only, and a character that does not show as itself (a
+control character, one that changes the direction of the text, one without a width) is written
+as a visible escape such as `\u{202e}`, as the command line does. A label can therefore not hide
+or rearrange what stands beside it.
 
 ## What the browser is allowed to do
 
