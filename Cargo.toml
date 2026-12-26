@@ -78,7 +78,9 @@ critical-section = { version = "1.2", default-features = false }
 # from the same revision so that the two never drift apart; the micro crates follow the
 # `rs-matter` entry of the lockfile. The upgrade procedure is in the rustdoc of the
 # `matter-rs-engine-rsmatter` crate. Only that crate may depend on rs-matter and its crates.
-rs-matter = { git = "https://github.com/boesec/rs-matter", rev = "f5ab82fcc1e8e581602aee5fe693034b7e876b7e", default-features = false, features = ["os", "rustcrypto", "log"] }
+# `persistent-subscriptions` makes the node keep the subscriptions it accepted and come back to
+# its subscribers by itself after a restart, so that their first commands find a session.
+rs-matter = { git = "https://github.com/boesec/rs-matter", rev = "f5ab82fcc1e8e581602aee5fe693034b7e876b7e", default-features = false, features = ["os", "rustcrypto", "log", "persistent-subscriptions"] }
 rs-matter-macros = { git = "https://github.com/boesec/rs-matter", rev = "f5ab82fcc1e8e581602aee5fe693034b7e876b7e" }
 # What the rs-matter engine implementation needs around rs-matter: the embassy time driver and
 # timer queue that rs-matter's timers run on under std, the async-io reactor for its UDP

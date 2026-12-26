@@ -133,6 +133,11 @@ struct LightState {
     storage: Arc<dyn Storage>,
     on: AtomicBool,
     node: Mutex<Option<Arc<dyn Running>>>,
+    /// The Matter port the light starts on: 0 for one the system picks.
+    port: AtomicU16,
+    /// Whether the light comes back on the port of its first start, as a service with a
+    /// configured port does. Without it every start has a port of its own.
+    keeps_port: bool,
 }
 
 impl LightState {
@@ -204,13 +209,24 @@ impl Light {
     }
 
     fn with(identity: NodeIdentity) -> Self {
+        Self::built(identity, Arc::new(MemoryStorage::new()), false)
+    }
+
+    /// A light on `storage` that keeps its Matter port over its restarts.
+    pub(crate) fn on_one_port(storage: Arc<dyn Storage>) -> Self {
+        Self::built(identity("light"), storage, true)
+    }
+
+    fn built(identity: NodeIdentity, storage: Arc<dyn Storage>, keeps_port: bool) -> Self {
         let light = Self {
             state: Arc::new(LightState {
                 engine: RsMatterEngine::new(),
                 identity,
-                storage: Arc::new(MemoryStorage::new()),
+                storage,
                 on: AtomicBool::new(false),
                 node: Mutex::new(None),
+                port: AtomicU16::new(0),
+                keeps_port,
             }),
             product: Mutex::new(None),
         };
@@ -218,12 +234,29 @@ impl Light {
         light
     }
 
+    /// Starts the light, which was stopped.
+    pub(crate) fn start_again(&self) {
+        self.start();
+    }
+
+    /// Starts the light and gives the error of a start that fails.
+    pub(crate) fn try_start_again(&self) -> Result<(), Error> {
+        self.try_start()
+    }
+
     fn start(&self) {
+        self.try_start().expect("the light starts");
+    }
+
+    fn try_start(&self) -> Result<(), Error> {
         let state = &self.state;
         let node = block_on_within(
             state.engine.start(
                 state.identity.clone(),
-                network(),
+                NetworkConfig {
+                    port: state.port.load(Ordering::SeqCst),
+                    ..network()
+                },
                 Attestation::Test,
                 NodeRole::Bridge {
                     aggregator: AGGREGATOR,
@@ -231,8 +264,14 @@ impl Light {
                 Arc::clone(&state.storage),
             ),
             NODE_TIMEOUT,
-        )
-        .expect("the light starts");
+        )?;
+        if state.keeps_port {
+            let port = state
+                .engine
+                .local_port()
+                .expect("a running light has a port");
+            state.port.store(port, Ordering::SeqCst);
+        }
         let node: Arc<dyn Running> = Arc::from(node);
         block_on(node.add_endpoint(light_endpoint(state.on.load(Ordering::SeqCst))))
             .expect("the light endpoint is added");
@@ -243,6 +282,26 @@ impl Light {
             .spawn(move || state.serve(&*node))
             .expect("the light's product thread starts");
         *lock(&self.product) = Some(product);
+        Ok(())
+    }
+
+    /// Stops the light as a service stops on `SIGTERM`.
+    pub(crate) fn stop_cleanly(&self) {
+        self.stop();
+    }
+
+    /// Ends the light as a killed process ends: it tells nobody.
+    pub(crate) fn kill(&self) {
+        self.state.engine.halt();
+        lock(&self.state.node).take();
+        if let Some(product) = lock(&self.product).take() {
+            let _ = product.join();
+        }
+    }
+
+    /// The running node of the light.
+    pub(crate) fn node(&self) -> Arc<dyn Running> {
+        lock(&self.state.node).clone().expect("the light runs")
     }
 
     fn stop(&self) {
@@ -759,7 +818,7 @@ fn the_controller_does_not_discover_its_own_node() {
     stop(&*node);
 }
 
-fn accepting() -> AttestationPolicy {
+pub(crate) fn accepting() -> AttestationPolicy {
     AttestationPolicy::accepting([AttestationFindingKind::UnknownRoot])
 }
 
