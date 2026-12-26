@@ -79,6 +79,8 @@ jobs:
         run: rustup toolchain install
       - name: cargo check (no_std crates on thumbv7em-none-eabihf)
         run: cargo check -p matter-rs-engine -p matter-rs-adapter-api -p matter-rs-bridge -p matter-rs-controller --no-default-features --target thumbv7em-none-eabihf
+      - name: cargo check (adapter contract with controlled devices, no_std)
+        run: cargo check -p matter-rs-adapter-api --no-default-features --features role-controller --target thumbv7em-none-eabihf
 
   features:
     name: binary feature sets
