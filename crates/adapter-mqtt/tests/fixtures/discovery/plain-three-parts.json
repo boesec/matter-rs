@@ -1,7 +1,7 @@
 {
   "device": {
     "identifiers": [
-      "matter_node_7"
+      "matter-rs_matter_node_7"
     ],
     "name": "Hall"
   },
@@ -38,7 +38,7 @@
       "color_temp_state_topic": "matter/status/nodes/hall/1/color_temperature",
       "color_temp_value_template": "{% set v = value_json %}{{ (v) if v is number else None }}",
       "color_temp_command_topic": "matter/set/nodes/hall/1/color_temperature",
-      "unique_id": "matter_node_7_e1_light"
+      "unique_id": "matter-rs_matter_node_7_e1_light"
     },
     "e2_climate": {
       "platform": "climate",
@@ -66,7 +66,7 @@
       "temperature_high_command_template": "{{ (value * 100) | round(0) | int }}",
       "action_topic": "matter/status/nodes/hall/2/running_state",
       "action_template": "{{ value if value != 'null' else None }}",
-      "unique_id": "matter_node_7_e2_climate"
+      "unique_id": "matter-rs_matter_node_7_e2_climate"
     },
     "e3_short_press": {
       "platform": "device_automation",

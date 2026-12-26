@@ -1,7 +1,7 @@
 {
   "device": {
     "identifiers": [
-      "matter_node_7"
+      "matter-rs_matter_node_7"
     ],
     "name": "Hall"
   },
@@ -30,7 +30,7 @@
       "command_topic": "matter/set/nodes/hall/1/on_off",
       "payload_on": "true",
       "payload_off": "false",
-      "unique_id": "matter_node_7_e1_light"
+      "unique_id": "matter-rs_matter_node_7_e1_light"
     }
   }
 }

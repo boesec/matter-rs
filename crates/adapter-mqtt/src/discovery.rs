@@ -46,7 +46,8 @@ pub struct Instance<'a> {
 }
 
 /// The id of a node's device in Home Assistant: stable for as long as the node exists,
-/// whatever its topic name and label become.
+/// whatever its topic name and label become. It has the form
+/// `<adapter>_<name>_<device>` of mqtt-smarthome, with `matter-rs` as the adapter.
 #[must_use]
 pub fn device_id(instance: &str, node: NodeId) -> String {
     let instance: String = instance
@@ -59,7 +60,7 @@ pub fn device_id(instance: &str, node: NodeId) -> String {
             }
         })
         .collect();
-    format!("{instance}_node_{}", node.raw())
+    format!("matter-rs_{instance}_node_{}", node.raw())
 }
 
 /// What the ids of this instance's devices begin with.

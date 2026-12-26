@@ -1,7 +1,7 @@
 {
   "device": {
     "identifiers": [
-      "matter_node_7"
+      "matter-rs_matter_node_7"
     ],
     "name": "Hall"
   },
@@ -30,7 +30,7 @@
       "unit_of_measurement": "hPa",
       "state_topic": "matter/status/nodes/hall/1/pressure",
       "value_template": "{% set v = value_json.val %}{{ (v) if v is number else None }}",
-      "unique_id": "matter_node_7_e1_pressure"
+      "unique_id": "matter-rs_matter_node_7_e1_pressure"
     }
   }
 }

@@ -1,7 +1,7 @@
 {
   "device": {
     "identifiers": [
-      "matter_node_7"
+      "matter-rs_matter_node_7"
     ],
     "name": "Hall"
   },
@@ -28,7 +28,7 @@
       "device_class": "opening",
       "state_topic": "matter/status/nodes/hall/1/state",
       "value_template": "{% set v = value_json.val %}{{ ('OFF' if v else 'ON') if v is boolean else None }}",
-      "unique_id": "matter_node_7_e1_state"
+      "unique_id": "matter-rs_matter_node_7_e1_state"
     }
   }
 }

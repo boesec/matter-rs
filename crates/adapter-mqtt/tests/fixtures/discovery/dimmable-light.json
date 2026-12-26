@@ -1,7 +1,7 @@
 {
   "device": {
     "identifiers": [
-      "matter_node_7"
+      "matter-rs_matter_node_7"
     ],
     "name": "Hall"
   },
@@ -35,7 +35,7 @@
       "brightness_command_topic": "matter/set/nodes/hall/1/level",
       "brightness_scale": 254,
       "on_command_type": "first",
-      "unique_id": "matter_node_7_e1_light"
+      "unique_id": "matter-rs_matter_node_7_e1_light"
     }
   }
 }

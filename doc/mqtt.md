@@ -1252,9 +1252,9 @@ nodes are loaded. With `mirror_nodes = false` no node is shown and what is there
 With `ha_discovery = true` in the adapter table the instance announces every mirrored node to
 Home Assistant: one retained [device discovery
 message](https://www.home-assistant.io/integrations/mqtt/#device-discovery-payload) per node on
-`<ha_prefix>/device/<name>_node_<node id>/config` (`ha_prefix` is `homeassistant` by default;
-characters of `<name>` other than letters, digits, `-` and `_` become `_`). The id follows the
-node, not its topic name: renaming a node updates the message in place.
+`<ha_prefix>/device/matter-rs_<name>_node_<node id>/config` (`ha_prefix` is `homeassistant` by
+default; characters of `<name>` other than letters, digits, `-` and `_` become `_`). The id
+follows the node, not its topic name: renaming a node updates the message in place.
 
 | Kind of the part | Component | What it carries |
 |---|---|---|
@@ -1277,8 +1277,9 @@ switched off is announced like any other; its commands are then refused as descr
 
 The message of a node is deleted when the node is removed or no longer mirrored. With
 `ha_discovery = false` the instance deletes its own messages below `ha_prefix` at the next
-connect (the ids that begin with `<name>_node_`); messages below a prefix that was configured
-earlier stay.
+connect (the ids that are `matter-rs_<name>_node_` followed by a number, so those of an instance
+whose name only begins with `<name>` stay); messages below a prefix that was configured earlier
+stay.
 
 ## Deviations from the specification
 
@@ -1302,3 +1303,5 @@ earlier stay.
 | Section 4, a status item is retained | `<name>/status/nodes/<node>/<endpoint>/action` is not retained | A press is something that happened, not a state (as for the buttons read from the broker). |
 | Section 8, the interface description (Home Assistant MQTT discovery) | published for the nodes of the controller only, and only with `ha_discovery = true`; off by default | A device that is paired with Home Assistant over Matter as well would show there twice. Whoever has Home Assistant on MQTT only switches it on. |
 | Section 8, units in the interface description | the items keep the units of the Matter clusters (hundredths of a degree, levels 1 to 254); the discovery messages convert them in templates | The same item reads the same whether a device is controlled here or mapped from another source. |
+| Section 3.3, a rejected or failed `set` is logged at `warn` with its topic and payload | for a `set` of a node (`<name>/set/nodes/...`) the warning names the topic and the reason, not the payload | The values of devices do not belong in the log an operator keeps. The raw message is in the `debug` log (see [section 4](#4-logging)). |
+| Section 8, each device of a bridging adapter is linked to the bridge's device with `via_device` | the devices of the nodes have no `via_device` | The instance announces no device of its own that they could point to. |

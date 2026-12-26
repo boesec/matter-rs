@@ -526,14 +526,16 @@ async fn what_an_earlier_run_left_is_deleted_once_the_nodes_are_loaded() {
         "matter/status/nodes/gone/reachable",
         "matter/status/nodes/gone/1/on_off",
         "matter/status/nodes/hall/3/temperature",
-        "homeassistant/device/matter_node_99/config",
+        "homeassistant/device/matter-rs_matter_node_99/config",
     ];
     let foreign = [
         "matter/status/devices/lamp/reachable",
         "matter/status/nodesx/a/reachable",
         "other/status/nodes/gone/reachable",
-        "homeassistant/device/zigbee_node_99/config",
-        "homeassistant/light/matter_node_99/config",
+        "homeassistant/device/matter-rs_zigbee_node_99/config",
+        "homeassistant/device/matter-rs_matter_node_node_99/config",
+        "homeassistant/device/matter_node_99/config",
+        "homeassistant/light/matter-rs_matter_node_99/config",
     ];
     for topic in leftovers.iter().chain(&foreign) {
         earlier.publish(topic, "{\"val\": true}", true).await;
@@ -569,8 +571,10 @@ async fn what_an_earlier_run_left_is_deleted_once_the_nodes_are_loaded() {
         port,
         "homeassistant/#",
         &[
-            "homeassistant/device/zigbee_node_99/config",
-            "homeassistant/light/matter_node_99/config",
+            "homeassistant/device/matter-rs_zigbee_node_99/config",
+            "homeassistant/device/matter-rs_matter_node_node_99/config",
+            "homeassistant/device/matter_node_99/config",
+            "homeassistant/light/matter-rs_matter_node_99/config",
         ],
     )
     .await;
@@ -641,7 +645,7 @@ async fn discovery_is_off_by_default_and_deleted_when_it_is_switched_off() {
         json_payloads: true,
         version: env!("CARGO_PKG_VERSION"),
     };
-    let topic = "homeassistant/device/matter_node_7/config";
+    let topic = "homeassistant/device/matter-rs_matter_node_7/config";
 
     // Off: nothing is announced.
     let (hub, _host) = hub_with_hall();
@@ -696,7 +700,7 @@ async fn discovery_is_off_by_default_and_deleted_when_it_is_switched_off() {
     wait_retained(
         port,
         "homeassistant/#",
-        &[topic, "homeassistant/device/matter_node_8/config"],
+        &[topic, "homeassistant/device/matter-rs_matter_node_8/config"],
     )
     .await;
     hub.remove(NodeId::new(8));

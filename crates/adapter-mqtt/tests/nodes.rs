@@ -263,7 +263,7 @@ fn every_kind_is_announced_as_its_golden_file_says() {
             } else {
                 assert_eq!(
                     component["unique_id"],
-                    format!("matter_node_7_{key}"),
+                    format!("matter-rs_matter_node_7_{key}"),
                     "{kind:?}: {key}"
                 );
             }
@@ -304,31 +304,55 @@ fn plain_payloads_and_several_parts_are_announced_too() {
 #[test]
 fn the_discovery_topic_follows_the_node_not_its_name() {
     let node = NodeId::new(7);
-    assert_eq!(discovery::device_id("matter", node), "matter_node_7");
+    assert_eq!(
+        discovery::device_id("matter", node),
+        "matter-rs_matter_node_7"
+    );
     assert_eq!(
         discovery::config_topic("homeassistant", "matter", node),
-        "homeassistant/device/matter_node_7/config"
+        "homeassistant/device/matter-rs_matter_node_7/config"
     );
     // A name with characters an id cannot have.
     assert_eq!(
         discovery::device_id("my bridge.1", node),
-        "my_bridge_1_node_7"
+        "matter-rs_my_bridge_1_node_7"
     );
 
     let own = |topic| discovery::own_device("homeassistant", "matter", topic);
     assert_eq!(
-        own("homeassistant/device/matter_node_7/config"),
-        Some("matter_node_7")
+        own("homeassistant/device/matter-rs_matter_node_7/config"),
+        Some("matter-rs_matter_node_7")
     );
     for foreign in [
-        "homeassistant/device/matter_node_/config",
-        "homeassistant/device/matter_node_7x/config",
-        "homeassistant/device/other_node_7/config",
-        "homeassistant/device/matter_node_7/state",
-        "homeassistant/light/matter_node_7/config",
-        "other/device/matter_node_7/config",
-        "homeassistantx/device/matter_node_7/config",
+        "homeassistant/device/matter-rs_matter_node_/config",
+        "homeassistant/device/matter-rs_matter_node_7x/config",
+        "homeassistant/device/matter-rs_other_node_7/config",
+        "homeassistant/device/matter-rs_matter_node_7/state",
+        "homeassistant/light/matter-rs_matter_node_7/config",
+        "other/device/matter-rs_matter_node_7/config",
+        "homeassistantx/device/matter-rs_matter_node_7/config",
+        // Without the adapter's name in front it is somebody else's.
+        "homeassistant/device/matter_node_7/config",
     ] {
         assert_eq!(own(foreign), None, "{foreign}");
+    }
+}
+
+#[test]
+fn an_instance_and_one_whose_name_continues_it_keep_to_their_own_messages() {
+    let node = NodeId::new(7);
+    // The ids of `a_node` begin with everything the ids of `a` begin with.
+    for (instance, other) in [("a", "a_node"), ("a_node", "a")] {
+        let own = discovery::config_topic("homeassistant", instance, node);
+        assert_eq!(
+            discovery::own_device("homeassistant", instance, &own),
+            Some(discovery::device_id(instance, node).as_str())
+        );
+        let foreign = discovery::config_topic("homeassistant", other, node);
+        assert_eq!(
+            discovery::own_device("homeassistant", instance, &foreign),
+            None,
+            "{instance} takes {foreign} for its own"
+        );
     }
 }
