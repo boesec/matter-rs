@@ -70,7 +70,7 @@
 //! # The rs-matter pin and how to upgrade it
 //!
 //! The workspace manifest pins `rs-matter` and `rs-matter-macros` to one git revision of the
-//! fork <https://github.com/boesec/rs-matter>: `aed1792f4e0123121c50f6d29964b4ca04fa69be`, the
+//! fork <https://github.com/boesec/rs-matter>: `f59ccdd24a60413a5d3a6d641e24404d2080468a`, the
 //! head of its branch `matter-rs`. That is `a6785099f09055d57bb6185b69c4f67f34b3daf3` of
 //! 2026-12-22 of <https://github.com/project-chip/rs-matter>, 0.5.1 plus the unreleased changes
 //! up to that commit, with the fork's own changes merged on top. "Why a fork" below lists
@@ -122,6 +122,7 @@
 //! | `fix/resolve-answer-sender` | A node that does not answer at any address it announces is also tried at the link-local address its DNS-SD answer came from |
 //! | `fix/persist-fabric-label` | The label that `UpdateFabricLabel` sets is stored; a label that is too long no longer empties the one before it |
 //! | `fix/persist-during-report` | The stored record of a subscription stays when another subscription comes or goes while a report to its subscriber is under way |
+//! | `feat/case-fallback-address` | An address of a peer that stays silent holds up the next one for about a second, not for all retransmissions: those go to the next address as well |
 //!
 //! The pin goes back to upstream with the first upgrade to a revision that has all of them.
 //!
@@ -381,7 +382,8 @@
 //! rs-matter tried the announced address, had no other, and failed with `TxTimeout`. It now
 //! tries the address the answer came from after all announced ones. What to know about it:
 //!
-//! - **A silent announced address holds up the next one for 9 to 12 seconds**: the first
+//! - **A silent announced address holds up the next one for 9 to 12 seconds** (until
+//!   `f59ccdd`, see below): the first
 //!   message is sent six times at the default intervals of a peer that advertises none
 //!   (9.2 to 11.6 seconds, with the random share), and only then the next address is tried.
 //!   That holds for every address of the list, as before. A peer that answers nowhere now
@@ -414,6 +416,34 @@
 //! instead of moving up, so there may be free keys between them, and a start looks at all of
 //! them. An older pin stops at the first free key, so after a downgrade the subscribers behind
 //! it are not resumed. No API this crate uses changed, and no log line was added.
+//!
+//! **The fork's `aed1792` to its `f59ccdd` (2026-12-26).** No upstream change; one more change
+//! of the fork, for a peer with several addresses. They were tried one after the other, each
+//! with all six transmissions of the first message, so an address that stayed silent held up
+//! the next one for 9 to 12 seconds (see `e421c4d` above). Now the first message is sent to
+//! the next address as well, from the first retransmission that is due a second or more after
+//! it was first sent: with the default intervals the second one, after 1.1 to 1.4 seconds.
+//! What to know about it:
+//!
+//! - **It is not a second handshake.** Both addresses get the same message of the same
+//!   unsecured session, which a peer finds by the node id in the message and not by the
+//!   address. A peer that receives it at both takes the second for a retransmission. So there
+//!   is no further session, exchange or buffer on either side, and nothing to end when one
+//!   address has answered. The session goes on at the address the answer came from; rs-matter
+//!   logs `CASE to … was answered from …` at `info` then.
+//! - The first address keeps all its transmissions, and if both stay silent, the next one
+//!   still gets an attempt of its own. A peer that answers nowhere is given up as late as
+//!   before.
+//! - A single lost packet does not bring in the next address: the first retransmission comes
+//!   earlier than a second.
+//! - If packets to the first address arrive only after the handshake at the second one is
+//!   over, the peer takes them for a new handshake, which nobody answers. It gives that up
+//!   after its own retransmissions; the session stays. A device that handles one handshake at
+//!   a time answers other controllers with "busy" for those seconds.
+//! - Only for CASE over UDP, and for two addresses at a time: the one whose turn it is and
+//!   the next. The address an answer came from (see `e421c4d`) is the last of them.
+//! - `Matter` is larger by 80 bytes, and every open exchange by 32. No API this crate uses
+//!   changed. Two log lines were added, both with addresses only.
 //!
 //! # Node bring-up
 //!
@@ -891,7 +921,7 @@
 //! # Secrets
 //!
 //! No log line of this crate contains the passcode, the pairing code or key material. rs-matter's
-//! log statements are audited at every pinned revision (last at `aed1792`): the only ones that
+//! log statements are audited at every pinned revision (last at `f59ccdd`): the only ones that
 //! print the pairing code or the QR text are `Matter::print_standard_qr_text`,
 //! `print_standard_qr_code` and `print_standard_nfc_ndef`, which this crate never calls; the
 //! commissioning data's `Debug` output is rs-matter's redacting `CryptoSensitive` wrapper.
