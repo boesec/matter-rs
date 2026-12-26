@@ -25,6 +25,15 @@ controller = [
     "rs-matter/max-mdns-resolves-16",
     "embassy-time-queue-utils/generic-queue-128",
 ]
+# Bluetooth LE as a second transport of the node, for commissioning devices that are not on
+# the network yet: rs-matter's BTP beside UDP, the commissioning flow that hands a device its
+# network, and the radio seam (`ble::Radio`) the product plugs a radio into. It brings no
+# radio and no new dependency, so a radio that lives elsewhere (a proxy on another machine)
+# needs only this. Off by default: a build without it contains nothing of Bluetooth.
+ble-transport = ["controller"]
+# The radio of this machine behind the seam: BlueZ over D-Bus, with rs-matter's `zbus`
+# proxies. Linux only. Off by default, so that a build without it links no D-Bus code.
+ble = ["ble-transport", "rs-matter/zbus", "dep:futures-lite"]
 
 [dependencies]
 matter-rs-engine = { workspace = true, features = ["std"] }
@@ -45,6 +54,9 @@ domain = { version = "0.12", default-features = false, features = ["heapless"], 
 # session table it is too large for a thread's stack. The same crate and version rs-matter's own
 # initializers come from; named here only for its feature `std`, which adds `Box`.
 pinned-init = { version = "0.0.10", default-features = false, features = ["std"], optional = true }
+# Reads the stream of indications BlueZ delivers as D-Bus property changes. The same crate and
+# version zbus and rs-matter are built on, so nothing new is linked.
+futures-lite = { version = "2", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]
 # The facade's `block_on` and fake engine for the tests and the example.

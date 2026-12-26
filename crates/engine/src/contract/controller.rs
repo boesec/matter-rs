@@ -39,6 +39,16 @@
 //! - The device has no cluster `0xFFF1_FC00` (a manufacturer-specific id of the test vendor), no
 //!   endpoint `0xFFF0`, and no attribute or command `0x3FFF` in On/Off.
 //!
+//! # Bluetooth
+//!
+//! The rule "Bluetooth is a second way to a device, and optional" needs a radio and devices
+//! that are not on the network. A fixture whose engine has Bluetooth hands out both
+//! ([`ControllerFixture::bluetooth`]): a [`BluetoothUnderTest`] puts lights in radio range
+//! ([`BluetoothLight`], the same small light), knows the networks of its world and can take
+//! the radio away. The radio is never a real one: nothing of the suite reaches the Bluetooth
+//! of the machine it runs on. For an engine without Bluetooth the cases check what the rule
+//! says about such an engine, and nothing else.
+//!
 //! # Time
 //!
 //! Some rules are about time passing: the liveness of a subscription, a commissioning that can
@@ -69,6 +79,10 @@ use super::block_on_within;
 pub use super::controller_cases::{
     accepted_findings_are_reported, another_administrator_joins_through_the_window_and_is_removed,
     attestation_findings_are_rejected_by_default_and_named,
+    bluetooth_cancel_in_every_step_leaves_nothing_behind,
+    bluetooth_commissioning_gives_the_device_its_network,
+    bluetooth_device_that_is_not_there_is_not_found,
+    bluetooth_that_is_not_available_is_named_and_the_network_goes_on,
     cancelled_commissioning_leaves_the_device_commissionable,
     commissioning_failure_names_the_step_and_hides_the_code, commissioning_reports_steps_in_order,
     contradicting_identity_is_refused, controller_capacity_matches_capabilities,
@@ -79,16 +93,18 @@ pub use super::controller_cases::{
     discovery_finds_commissionable_devices, fabric_label_is_set_and_a_conflict_is_refused,
     forget_drops_subscriptions_silently, invalid_pairing_code_is_refused_without_leaking_it,
     invoke_changes_the_device_and_reports_statuses, malformed_requests_are_refused,
-    read_reports_values_and_statuses_per_path, restarted_device_is_announced,
-    second_controller_start_is_already_running, subscription_primes_then_follows_changes,
-    timed_invoke_is_honoured, unreachable_node_does_not_block_others,
-    unsubscribe_ends_reports_without_a_loss, vanished_device_loses_the_subscription_once,
-    wildcard_read_reports_only_what_exists, window_opens_with_fresh_codes_and_closes,
-    write_reports_a_status_per_path,
+    missing_network_credentials_are_refused_before_the_fabric,
+    read_reports_values_and_statuses_per_path, refused_network_is_named_and_rolled_back,
+    restarted_device_is_announced, second_controller_start_is_already_running,
+    subscription_primes_then_follows_changes, timed_invoke_is_honoured,
+    unreachable_node_does_not_block_others, unsubscribe_ends_reports_without_a_loss,
+    vanished_device_loses_the_subscription_once, wildcard_read_reports_only_what_exists,
+    window_opens_with_fresh_codes_and_closes, write_reports_a_status_per_path,
 };
 use crate::controller::{
     AttestationFindingKind, AttestationPolicy, AttestationTrust, CommissionedNode,
-    ControllerEngine, ControllerEvent, ControllerIdentity, ControllerRunning, PairingTarget,
+    ControllerEngine, ControllerEvent, ControllerIdentity, ControllerRunning, NetworkCredentials,
+    NetworkKind, PairingTarget,
 };
 use crate::engine::StopReason;
 use crate::error::Error;
@@ -176,6 +192,83 @@ pub trait ControllerFixture {
     fn pass_time(&self, duration: Duration) {
         thread::sleep(duration);
     }
+
+    /// The Bluetooth of this world, for an engine that has it: a radio that is no real one,
+    /// and the lights in its range. `None`, the default, for an engine without Bluetooth.
+    fn bluetooth(&self) -> Option<Box<dyn BluetoothUnderTest + '_>> {
+        None
+    }
+}
+
+/// What a light that is commissioned over Bluetooth is on the network with afterwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LightNetwork {
+    /// It joins a Wi-Fi network with credentials.
+    Wifi,
+    /// It joins a Thread network with credentials.
+    Thread,
+    /// It has a cable and needs no credentials.
+    Cable,
+}
+
+impl LightNetwork {
+    /// The kind of network the light needs credentials for, if any.
+    #[must_use]
+    pub const fn kind(self) -> Option<NetworkKind> {
+        match self {
+            Self::Wifi => Some(NetworkKind::Wifi),
+            Self::Thread => Some(NetworkKind::Thread),
+            Self::Cable => None,
+        }
+    }
+}
+
+/// The Bluetooth of a fixture: the radio of the engine under test and what is in its range.
+pub trait BluetoothUnderTest {
+    /// Puts a new light (see the module documentation) in radio range: commissionable, on
+    /// no fabric and, unless it has a cable, on no network.
+    fn light(&self, network: LightNetwork) -> Box<dyn BluetoothLight>;
+
+    /// A light whose commissioning takes long enough to be cancelled in each of its steps.
+    /// The default is [`light`](BluetoothUnderTest::light), which suits real devices; a fake
+    /// that commissions at once returns a slowed one, whose commissioning goes on as
+    /// [`pass_time`](ControllerFixture::pass_time) is called.
+    fn slow_light(&self, network: LightNetwork) -> Box<dyn BluetoothLight> {
+        self.light(network)
+    }
+
+    /// The credentials of this world's network of `kind`: a light that is given them joins
+    /// the network the engine is on.
+    fn network(&self, kind: NetworkKind) -> NetworkCredentials;
+
+    /// Credentials of a network of `kind` that a light of this world cannot join: it takes
+    /// them and fails to connect.
+    fn refused_network(&self, kind: NetworkKind) -> NetworkCredentials;
+
+    /// Takes the radio's adapter away, as pulling a USB adapter does.
+    fn unplug(&self);
+
+    /// Gives the adapter back.
+    fn plug(&self);
+
+    /// Whether the radio is idle: it does not scan and is connected to nothing.
+    fn is_idle(&self) -> bool;
+}
+
+/// A light in radio range: the suite's hand on the device itself.
+pub trait BluetoothLight {
+    /// How a controller finds and authenticates the device.
+    fn pairing_target(&self) -> PairingTarget;
+
+    /// As [`DeviceUnderControl::attestation_findings`].
+    fn attestation_findings(&self) -> Vec<AttestationFindingKind>;
+
+    /// The endpoint that carries the On/Off cluster.
+    fn endpoint(&self) -> EndpointId;
+
+    /// Whether the device holds anything of a fabric: a root certificate or an operational
+    /// certificate, whether its commissioning was completed or not.
+    fn holds_fabric_material(&self) -> bool;
 }
 
 /// The node a controller lives on, as the suite sees it: something to stop.
@@ -401,6 +494,30 @@ pub const CONTROLLER_CASES: &[(&str, ControllerCase)] = &[
         "fabric_label_is_set_and_a_conflict_is_refused",
         fabric_label_is_set_and_a_conflict_is_refused,
     ),
+    (
+        "bluetooth_commissioning_gives_the_device_its_network",
+        bluetooth_commissioning_gives_the_device_its_network,
+    ),
+    (
+        "bluetooth_that_is_not_available_is_named_and_the_network_goes_on",
+        bluetooth_that_is_not_available_is_named_and_the_network_goes_on,
+    ),
+    (
+        "bluetooth_device_that_is_not_there_is_not_found",
+        bluetooth_device_that_is_not_there_is_not_found,
+    ),
+    (
+        "missing_network_credentials_are_refused_before_the_fabric",
+        missing_network_credentials_are_refused_before_the_fabric,
+    ),
+    (
+        "refused_network_is_named_and_rolled_back",
+        refused_network_is_named_and_rolled_back,
+    ),
+    (
+        "bluetooth_cancel_in_every_step_leaves_nothing_behind",
+        bluetooth_cancel_in_every_step_leaves_nothing_behind,
+    ),
 ];
 
 /// Expands to one `#[test]` function per case of the controller contract suite.
@@ -447,6 +564,12 @@ macro_rules! controller_contract_tests {
             another_administrator_joins_through_the_window_and_is_removed,
             device_of_another_administrator_is_joined_through_its_window,
             fabric_label_is_set_and_a_conflict_is_refused,
+            bluetooth_commissioning_gives_the_device_its_network,
+            bluetooth_that_is_not_available_is_named_and_the_network_goes_on,
+            bluetooth_device_that_is_not_there_is_not_found,
+            missing_network_credentials_are_refused_before_the_fabric,
+            refused_network_is_named_and_rolled_back,
+            bluetooth_cancel_in_every_step_leaves_nothing_behind,
         }
     };
     (@cases $eut:expr; $($case:ident),* $(,)?) => {
@@ -639,7 +762,7 @@ mod tests {
             CONTROLLER_CASES.len(),
             "every case is listed once"
         );
-        assert_eq!(CONTROLLER_CASES.len(), 31);
+        assert_eq!(CONTROLLER_CASES.len(), 37);
     }
 
     #[test]

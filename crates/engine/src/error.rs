@@ -6,7 +6,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 #[cfg(feature = "controller")]
-use crate::controller::{AttestationFindingKind, CommissioningStep, FindingKinds, PeerStatus};
+use crate::controller::{
+    AttestationFindingKind, BluetoothFault, CommissioningStep, FindingKinds, NetworkKind,
+    PeerStatus,
+};
 use crate::engine::Correlation;
 use crate::id::{AttributeId, ClusterId, EndpointId, EventId, FabricIndex};
 #[cfg(feature = "controller")]
@@ -177,6 +180,37 @@ pub enum Error {
         /// The `NodeOperationalCertStatusEnum` value it answered with.
         status: u8,
     },
+    /// The controller cannot use Bluetooth: it has none, or its radio is gone.
+    #[cfg(feature = "controller")]
+    #[error("Bluetooth is not available: {0}")]
+    BluetoothUnavailable(BluetoothFault),
+    /// Bluetooth was looked at, and no device with the discriminator of the pairing code was
+    /// seen there or on the network.
+    #[cfg(feature = "controller")]
+    #[error("no commissionable device for node {0} was found")]
+    DeviceNotFound(NodeId),
+    /// The device joins a network of this kind and was offered none. Nothing of the fabric
+    /// was installed on it; it is commissionable as before.
+    #[cfg(feature = "controller")]
+    #[error("the device for node {node} needs the credentials of a {kind} network")]
+    NetworkCredentialsMissing {
+        /// The node id the device was to get.
+        node: NodeId,
+        /// The kind of network the device joins.
+        kind: NetworkKind,
+    },
+    /// The device did not take the network it was given, or did not join it. It is
+    /// commissionable as before.
+    #[cfg(feature = "controller")]
+    #[error("the device for node {node} did not join the {kind} network: {reason}")]
+    NetworkRefused {
+        /// The node id the device was to get.
+        node: NodeId,
+        /// The kind of network.
+        kind: NetworkKind,
+        /// What the device answered, without the name of the network or its credentials.
+        reason: String,
+    },
     /// No live subscription has this id.
     #[cfg(feature = "controller")]
     #[error("unknown subscription {0}")]
@@ -256,6 +290,40 @@ mod tests {
         assert_eq!(
             Error::Engine(String::from("socket closed")).to_string(),
             "engine failure: socket closed"
+        );
+    }
+
+    #[cfg(feature = "controller")]
+    #[test]
+    fn bluetooth_messages_name_the_fault_the_node_and_the_kind_of_network() {
+        use crate::controller::{BluetoothFault, NetworkKind};
+
+        let node = NodeId::new(0x11);
+        assert_eq!(
+            Error::BluetoothUnavailable(BluetoothFault::NoAdapter).to_string(),
+            "Bluetooth is not available: no Bluetooth adapter was found"
+        );
+        assert_eq!(
+            Error::DeviceNotFound(node).to_string(),
+            "no commissionable device for node 0x0000000000000011 was found"
+        );
+        assert_eq!(
+            Error::NetworkCredentialsMissing {
+                node,
+                kind: NetworkKind::Thread,
+            }
+            .to_string(),
+            "the device for node 0x0000000000000011 needs the credentials of a thread network"
+        );
+        assert_eq!(
+            Error::NetworkRefused {
+                node,
+                kind: NetworkKind::Wifi,
+                reason: String::from("the device answered auth-failure"),
+            }
+            .to_string(),
+            "the device for node 0x0000000000000011 did not join the wifi network: the device \
+             answered auth-failure"
         );
     }
 

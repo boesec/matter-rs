@@ -44,6 +44,8 @@ use std::task::{Poll, Waker};
 use std::time::Duration;
 
 use embassy_time::{Instant, Timer};
+#[cfg(not(feature = "ble-transport"))]
+use matter_rs_engine::{BluetoothFault, BluetoothState};
 use matter_rs_engine::{
     AttestationTrust, ControllerEvent, ControllerFabricInfo, ControllerIdentity, Error, NodeId,
     StopReason, Storage, SubscriptionId, SubscriptionLossCause,
@@ -1066,22 +1068,45 @@ where
         Command::Discover {
             filter,
             window,
+            search,
             reply,
         } => ctx.tasks.spawn(0, async move {
-            let discovery = async { Ok(link.discover(filter, window).await) };
+            let discovery = link.discover_over(filter, window, search);
             controller
                 .set_up(reply, std::future::pending(), discovery)
                 .await;
         }),
+        #[cfg(feature = "ble-transport")]
+        Command::Bluetooth(reply) => ctx.tasks.spawn(0, async move {
+            // Asking the radio is no work for a slot: nothing is sent to any device.
+            let state = select(link.bluetooth.state(), reply.abandoned()).await;
+            if let Either::First(state) = state {
+                reply.complete(Ok(state));
+            }
+        }),
+        #[cfg(not(feature = "ble-transport"))]
+        Command::Bluetooth(reply) => reply.complete(Ok(BluetoothState::Unavailable(
+            BluetoothFault::NotSupported,
+        ))),
         Command::Commission {
             target,
             node,
             policy,
+            options,
             reply,
         } => {
             let prepared = if is_operational_node_id(node) {
-                Pairing::parse(&target)
-                    .and_then(|pairing| Ok((pairing, controller.begin_commissioning(node)?)))
+                options
+                    .check()
+                    .and_then(|()| Pairing::parse(&target))
+                    .and_then(|pairing| {
+                        if pairing.is_address() && !options.search.network() {
+                            return Err(invalid(
+                                "a device at an address is not looked for over Bluetooth",
+                            ));
+                        }
+                        Ok((pairing, controller.begin_commissioning(node)?))
+                    })
             } else {
                 Err(invalid("the node id is no operational node id"))
             };
@@ -1094,7 +1119,8 @@ where
                         cancel.wait().await;
                         Error::CommissioningCancelled(node)
                     };
-                    let work = commission::commission(link, pairing, node, &policy, &cancel);
+                    let work =
+                        commission::commission(link, pairing, node, &policy, &options, &cancel);
                     controller.set_up(reply, cancelled, work).await;
                 }),
             }

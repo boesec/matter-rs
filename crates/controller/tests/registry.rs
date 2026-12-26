@@ -17,12 +17,12 @@ use matter_rs_controller::{
 };
 use matter_rs_engine::testing::{FakeControllerEngine, FakeDevice, LIVENESS_ALLOWANCE, block_on};
 use matter_rs_engine::{
-    AttestationPolicy, AttributePath, AttributeReport, AttributeWrite, BoxFuture, CommandPath,
-    Commissionable, CommissionableFilter, CommissionedNode, ConcreteAttributePath,
-    ConcreteEventPath, ControllerCapabilities, ControllerEvent, ControllerFabricInfo,
-    ControllerRunning, EndpointId, EventOutcome, EventPriority, FabricIndex, InvokeResult,
-    NodeFabric, NodeId, OpenedWindow, PairingTarget, Status, StopReason, Storage, SubscribeRequest,
-    SubscriptionId, Value, WriteResult,
+    AttestationPolicy, AttributePath, AttributeReport, AttributeWrite, BluetoothState, BoxFuture,
+    CommandPath, Commissionable, CommissionableFilter, CommissionedNode, CommissioningOptions,
+    ConcreteAttributePath, ConcreteEventPath, ControllerCapabilities, ControllerEvent,
+    ControllerFabricInfo, ControllerRunning, EndpointId, EventOutcome, EventPriority, FabricIndex,
+    InvokeResult, NodeFabric, NodeId, OpenedWindow, PairingTarget, SearchOver, Status, StopReason,
+    Storage, SubscribeRequest, SubscriptionId, Value, WriteResult,
 };
 
 type EngineError = matter_rs_engine::Error;
@@ -753,21 +753,27 @@ impl ControllerRunning for NeverForgets<'_> {
         self.0.fabric()
     }
 
-    fn discover(
+    fn discover_over(
         &self,
         filter: CommissionableFilter,
         window: Duration,
+        search: SearchOver,
     ) -> BoxFuture<'_, Result<Vec<Commissionable>, EngineError>> {
-        self.0.discover(filter, window)
+        self.0.discover_over(filter, window, search)
     }
 
-    fn commission(
+    fn bluetooth(&self) -> BoxFuture<'_, Result<BluetoothState, EngineError>> {
+        self.0.bluetooth()
+    }
+
+    fn commission_with(
         &self,
         target: PairingTarget,
         node: NodeId,
         policy: AttestationPolicy,
+        options: CommissioningOptions,
     ) -> BoxFuture<'_, Result<CommissionedNode, EngineError>> {
-        self.0.commission(target, node, policy)
+        self.0.commission_with(target, node, policy, options)
     }
 
     fn cancel_commissioning(&self, node: NodeId) -> BoxFuture<'_, Result<(), EngineError>> {

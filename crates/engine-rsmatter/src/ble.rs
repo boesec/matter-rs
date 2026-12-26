@@ -1,0 +1,247 @@
+//! The Bluetooth radio of the controller, behind a seam.
+//!
+//! A device that is not on the network yet is commissioned over Bluetooth LE: it advertises
+//! the Matter service, the commissioner connects to it and the two exchange Matter messages
+//! over two GATT characteristics of that service (Matter Core Specification, "Bluetooth
+//! Transport Protocol"):
+//!
+//! - **C1**, which the commissioner writes,
+//! - **C2**, on which the device indicates.
+//!
+//! The protocol on top of the two (handshake, segments, acknowledgements) is the engine's
+//! and the same for every radio. What differs is how the bytes get to the device: through
+//! the Bluetooth service of this machine ([`BluezRadio`], feature `ble`), through a proxy
+//! elsewhere on the network, or through a fake in tests. [`Radio`] is what the engine needs
+//! of any of them, and nothing more: looking for devices, connecting to one, writing C1,
+//! hearing C2 and disconnecting. An engine is given its radio with
+//! [`RsMatterEngine::with_radio`](crate::RsMatterEngine::with_radio); without one it has no
+//! Bluetooth.
+//!
+//! # Rules for a radio
+//!
+//! - **Nothing stays behind.** A scan that is dropped stops, a link that is dropped
+//!   disconnects, and so does a `connect` whose future is dropped before it resolved. The
+//!   engine stops and disconnects in an orderly way wherever it can ([`RadioScan::stop`],
+//!   [`RadioLink::disconnect`]); dropping is what happens when a commissioning is cancelled in
+//!   the middle of a step or the engine ends.
+//! - **Waiting can be given up.** The futures of [`RadioScan::next`] and
+//!   [`RadioLink::indication`] may be dropped at any time without losing a sighting or an
+//!   indication: the next call gets it.
+//! - **One at a time.** The engine never scans while it is connected and never holds two
+//!   links, so a radio need not support either.
+//! - **No secrets.** The bytes written and indicated are Matter messages, encrypted but for
+//!   the handshake of the passcode session. A radio logs none of them.
+
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+
+use matter_rs_engine::BluetoothFault;
+
+#[cfg(feature = "ble")]
+mod bluez;
+
+#[cfg(feature = "ble")]
+pub use bluez::BluezRadio;
+
+/// The 16-bit UUID of the Matter service a commissionable device advertises and serves.
+pub const MATTER_SERVICE_UUID16: u16 = 0xFFF6;
+
+/// The UUID of the Matter service in its full form.
+pub const MATTER_SERVICE_UUID: &str = "0000fff6-0000-1000-8000-00805f9b34fb";
+
+/// The UUID of the characteristic C1, which the commissioner writes.
+pub const C1_UUID: &str = "18ee2ef5-263d-4559-959f-4f9c429f9d11";
+
+/// The UUID of the characteristic C2, on which the device indicates.
+pub const C2_UUID: &str = "18ee2ef5-263d-4559-959f-4f9c429f9d12";
+
+/// What a radio answers.
+pub type RadioFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, RadioError>> + Send + 'a>>;
+
+/// Why a radio could not do what it was asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RadioError {
+    /// The radio cannot be used at all.
+    Unavailable(BluetoothFault),
+    /// The device is not known to the radio, or did not let itself be connected to.
+    NotConnected(String),
+    /// The device does not serve the Matter service with its two characteristics.
+    NoMatterService,
+    /// The link to the device is gone.
+    Disconnected,
+    /// Anything else, in words that carry no secret.
+    Failed(String),
+}
+
+impl fmt::Display for RadioError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unavailable(fault) => write!(f, "Bluetooth is not available: {fault}"),
+            Self::NotConnected(reason) => {
+                write!(f, "the device could not be connected to: {reason}")
+            }
+            Self::NoMatterService => f.write_str("the device does not serve the Matter service"),
+            Self::Disconnected => f.write_str("the Bluetooth connection to the device was lost"),
+            Self::Failed(reason) => write!(f, "the Bluetooth radio failed: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for RadioError {}
+
+/// A Bluetooth LE radio in the central role.
+pub trait Radio: Send + Sync {
+    /// Whether the radio can be used right now.
+    ///
+    /// # Errors
+    ///
+    /// [`RadioError::Unavailable`] saying why not.
+    fn probe(&self) -> RadioFuture<'_, ()>;
+
+    /// Starts looking for devices that advertise the Matter service.
+    fn scan(&self) -> RadioFuture<'_, Box<dyn RadioScan>>;
+
+    /// Connects to the device a scan of this radio saw as `peripheral` and finds the two
+    /// characteristics of its Matter service.
+    fn connect(&self, peripheral: &str) -> RadioFuture<'_, Box<dyn RadioLink>>;
+}
+
+/// A device a scan saw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sighting {
+    /// The radio's name for the device, to connect to it. It means something to the radio
+    /// that gave it out only.
+    pub peripheral: String,
+    /// The service data the device advertises for the Matter service, without the UUID.
+    pub service_data: Vec<u8>,
+}
+
+/// A scan in progress. Dropping it stops it.
+pub trait RadioScan: Send {
+    /// The next device that advertises the Matter service. A device may be reported more
+    /// than once. The future may be dropped and the call repeated.
+    fn next(&mut self) -> RadioFuture<'_, Sighting>;
+
+    /// Stops the scan and waits until it is stopped.
+    fn stop(self: Box<Self>) -> RadioFuture<'static, ()>;
+}
+
+/// A connection to a device. Dropping it disconnects.
+pub trait RadioLink: Send + Sync {
+    /// The size of an attribute protocol packet on this link (the ATT MTU), where the radio
+    /// knows it.
+    fn mtu(&self) -> Option<u16>;
+
+    /// Writes `data` to C1 and waits for the device to confirm it (a write request).
+    fn write(&self, data: Vec<u8>) -> RadioFuture<'_, ()>;
+
+    /// Subscribes to the indications of C2. Called once, after the first write: a device
+    /// answers the handshake when it is subscribed to.
+    fn subscribe(&self) -> RadioFuture<'_, ()>;
+
+    /// The next indication of C2. The future may be dropped and the call repeated.
+    ///
+    /// # Errors
+    ///
+    /// [`RadioError::Disconnected`] once the link is gone.
+    fn indication(&self) -> RadioFuture<'_, Vec<u8>>;
+
+    /// Disconnects and waits until the link is gone.
+    fn disconnect(self: Box<Self>) -> RadioFuture<'static, ()>;
+}
+
+/// What a commissionable device says in the service data of its advertisement (Matter Core
+/// Specification, "Matter BLE Service Data payload format").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Advertisement {
+    /// The discriminator, 12 bits.
+    pub discriminator: u16,
+    /// The vendor id, 0 when the device does not say.
+    pub vendor_id: u16,
+    /// The product id, 0 when the device does not say.
+    pub product_id: u16,
+}
+
+impl Advertisement {
+    /// The operation code of a commissionable device's advertisement.
+    const COMMISSIONABLE: u8 = 0x00;
+
+    /// Reads the service data of the Matter service. `None` for anything that is not the
+    /// advertisement of a commissionable device.
+    #[must_use]
+    pub fn parse(service_data: &[u8]) -> Option<Self> {
+        // Operation code, version and discriminator, vendor id, product id; a byte of flags
+        // follows that this controller has no use for, and that old devices leave out.
+        let [opcode, low, high, vendor_low, vendor_high, product_low, product_high, ..] =
+            *service_data
+        else {
+            return None;
+        };
+        if opcode != Self::COMMISSIONABLE {
+            return None;
+        }
+        // The upper four bits are the version of the advertisement, the lower twelve the
+        // discriminator.
+        Some(Self {
+            discriminator: u16::from_le_bytes([low, high]) & 0x0FFF,
+            vendor_id: u16::from_le_bytes([vendor_low, vendor_high]),
+            product_id: u16::from_le_bytes([product_low, product_high]),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use matter_rs_engine::BluetoothFault;
+
+    use super::{Advertisement, RadioError};
+
+    #[test]
+    fn service_data_gives_discriminator_vendor_and_product() {
+        // Discriminator 3840 (0xF00) with advertisement version 0, vendor 0xFFF1, product
+        // 0x8001, no additional data.
+        let data = [0x00, 0x00, 0x0F, 0xF1, 0xFF, 0x01, 0x80, 0x00];
+        assert_eq!(
+            Advertisement::parse(&data),
+            Some(Advertisement {
+                discriminator: 3840,
+                vendor_id: 0xFFF1,
+                product_id: 0x8001,
+            })
+        );
+        // The version of the advertisement is no part of the discriminator, and the flags
+        // may be missing.
+        let versioned = [0x00, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00];
+        assert_eq!(
+            Advertisement::parse(&versioned).map(|seen| seen.discriminator),
+            Some(0x234)
+        );
+    }
+
+    #[test]
+    fn anything_else_is_no_commissionable_device() {
+        for data in [
+            &[][..],
+            &[0x00],
+            &[0x00, 0x00, 0x0F, 0xF1, 0xFF, 0x01],
+            // Another operation code.
+            &[0x01, 0x00, 0x0F, 0xF1, 0xFF, 0x01, 0x80, 0x00],
+        ] {
+            assert_eq!(Advertisement::parse(data), None, "{data:?}");
+        }
+    }
+
+    #[test]
+    fn radio_errors_say_what_happened() {
+        assert_eq!(
+            RadioError::Unavailable(BluetoothFault::NoAdapter).to_string(),
+            "Bluetooth is not available: no Bluetooth adapter was found"
+        );
+        assert_eq!(
+            RadioError::Disconnected.to_string(),
+            "the Bluetooth connection to the device was lost"
+        );
+    }
+}

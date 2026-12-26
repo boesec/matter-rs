@@ -18,6 +18,14 @@
 //! administrator would ([`FakeDevice::open_enhanced_window`]) and lets the device refuse a
 //! window ([`FakeDevice::refuse_window`]).
 //!
+//! # Bluetooth
+//!
+//! A device is on the network, or in radio range only ([`FakeReach`]): then it is found over
+//! Bluetooth, and one that joins a network with credentials is on the network once it was
+//! given a network the world has ([`FakeControllerEngine::accept_network`]). The fake has a
+//! radio unless the test takes it away ([`FakeControllerEngine::set_bluetooth`]), and
+//! [`FakeControllerEngine::bluetooth_is_idle`] says whether a commissioning uses it.
+//!
 //! # The node
 //!
 //! A controller lives on the node its engine runs. The fake runs no node, so
@@ -54,12 +62,13 @@ use std::time::Duration;
 
 use crate::controller::{
     AttestationFinding, AttestationPolicy, AttestationTrust, AttributeOutcome, AttributePath,
-    AttributeReport, AttributeWrite, CommandPath, Commissionable, CommissionableFilter,
-    CommissionedNode, CommissioningStep, ConcreteAttributePath, ConcreteEventPath,
-    ControllerCapabilities, ControllerEngine, ControllerEvent, ControllerFabricInfo,
-    ControllerIdentity, ControllerRunning, EventOutcome, EventPath, EventPriority, EventRecord,
-    EventReport, EventTimestamp, InvokeResult, MAX_FABRIC_LABEL_LEN, MAX_WINDOW_TIMEOUT,
-    MIN_WINDOW_TIMEOUT, NodeFabric, OpenedWindow, PairingTarget, PeerStatus, SubscribeRequest,
+    AttributeReport, AttributeWrite, BluetoothState, CommandPath, Commissionable,
+    CommissionableFilter, CommissionedNode, CommissioningOptions, CommissioningStep,
+    ConcreteAttributePath, ConcreteEventPath, ControllerCapabilities, ControllerEngine,
+    ControllerEvent, ControllerFabricInfo, ControllerIdentity, ControllerRunning, EventOutcome,
+    EventPath, EventPriority, EventRecord, EventReport, EventTimestamp, InvokeResult,
+    MAX_FABRIC_LABEL_LEN, MAX_WINDOW_TIMEOUT, MIN_WINDOW_TIMEOUT, Medium, NetworkCredentials,
+    NetworkKind, NodeFabric, OpenedWindow, PairingTarget, PeerStatus, SearchOver, SubscribeRequest,
     SubscriptionLossCause, WriteResult,
 };
 use crate::engine::{BoxFuture, StopReason, Window};
@@ -138,6 +147,23 @@ pub struct FakeDeviceConfig {
     pub findings: Vec<AttestationFinding>,
     /// The endpoints of the device.
     pub endpoints: Vec<FakeEndpoint>,
+    /// How the device is reached before it is commissioned.
+    pub reach: FakeReach,
+}
+
+/// How a simulated device is reached before it is commissioned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FakeReach {
+    /// It is on the IP network and announces itself there.
+    #[default]
+    Network,
+    /// It is in radio range and advertises over Bluetooth while its commissioning window is
+    /// open. With a `network` it is on no network until it is given one of that kind; without
+    /// one it has a cable, and is on the IP network as well.
+    Bluetooth {
+        /// The kind of network the device joins with credentials.
+        network: Option<NetworkKind>,
+    },
 }
 
 impl FakeDeviceConfig {
@@ -153,7 +179,15 @@ impl FakeDeviceConfig {
             device_name: None,
             findings: Vec::new(),
             endpoints: Vec::new(),
+            reach: FakeReach::Network,
         }
+    }
+
+    /// The same device, reached as `reach` says.
+    #[must_use]
+    pub fn reached(mut self, reach: FakeReach) -> Self {
+        self.reach = reach;
+        self
     }
 
     /// An on/off light, with the ids of [`light`]: the root endpoint with Basic Information
@@ -429,6 +463,10 @@ struct State {
     schedules: Vec<Schedule>,
     /// Counts the enhanced windows opened in this world, so that each has codes of its own.
     windows_opened: u64,
+    /// Whether the controller has a radio.
+    bluetooth: BluetoothState,
+    /// The networks of this world: what a device can join.
+    networks: Vec<NetworkCredentials>,
 }
 
 /// A fabric a device is on.
@@ -474,6 +512,9 @@ struct Device {
     /// The status the device refuses to open a window with, when it refuses.
     window_refusal: Option<PeerStatus>,
     online: bool,
+    reach: FakeReach,
+    /// Whether a device that joins a network with credentials has joined one.
+    joined: bool,
     step_delay: Duration,
     response_delay: Duration,
     failure: Option<(CommissioningStep, String)>,
@@ -525,6 +566,11 @@ impl Cluster {
 struct Job {
     target: PairingTarget,
     policy: AttestationPolicy,
+    options: CommissioningOptions,
+    /// How the device was found, once it was.
+    medium: Option<Medium>,
+    /// The network the device is given, when it needs one.
+    network: Option<NetworkCredentials>,
     device: Option<usize>,
     /// Index into [`CommissioningStep::ALL`] of the step that is next or in progress.
     step: usize,
@@ -595,6 +641,8 @@ impl FakeControllerEngine {
                     next_subscription: 1,
                     schedules: Vec::new(),
                     windows_opened: 0,
+                    bluetooth: BluetoothState::Ready,
+                    networks: Vec::new(),
                 }),
             }),
         }
@@ -641,6 +689,32 @@ impl FakeControllerEngine {
         self.shared.lock().node.is_some()
     }
 
+    /// Gives the controller a radio or takes it away; it has one at first.
+    pub fn set_bluetooth(&self, bluetooth: BluetoothState) {
+        self.shared.change(|state| state.bluetooth = bluetooth);
+    }
+
+    /// Adds a network to the world: a device that is given exactly these credentials joins
+    /// it. A Wi-Fi network that is given with another password refuses the device, and a
+    /// network the world does not have is not found.
+    pub fn accept_network(&self, network: NetworkCredentials) {
+        self.shared.change(|state| state.networks.push(network));
+    }
+
+    /// Whether no commissioning uses the radio: none that looks for its device over
+    /// Bluetooth or has found it there is in progress.
+    #[must_use]
+    pub fn bluetooth_is_idle(&self) -> bool {
+        let state = self.shared.lock();
+        !state.jobs.values().any(|job| {
+            job.outcome.is_none()
+                && match job.medium {
+                    Some(medium) => medium == Medium::Bluetooth,
+                    None => job.options.search.bluetooth(),
+                }
+        })
+    }
+
     /// Adds a device to the network: on the network, with its commissioning window open and
     /// on no fabric. It gets an address and pairing codes of its own.
     ///
@@ -680,6 +754,8 @@ impl FakeControllerEngine {
                 next_fabric_index: 1,
                 window_refusal: None,
                 online: true,
+                reach: config.reach,
+                joined: false,
                 step_delay: Duration::ZERO,
                 response_delay: Duration::ZERO,
                 failure: None,
@@ -897,6 +973,13 @@ impl FakeDevice {
     #[must_use]
     pub fn is_online(&self) -> bool {
         self.shared.lock().devices[self.index].online
+    }
+
+    /// Whether the device can be reached over the IP network: it is switched on, and it was
+    /// on the network from the start or has joined one.
+    #[must_use]
+    pub fn is_on_network(&self) -> bool {
+        self.shared.lock().devices[self.index].on_network()
     }
 
     /// Restarts the device: it forgets its subscriptions and its event log, keeps its
@@ -1263,6 +1346,28 @@ impl Device {
         index
     }
 
+    /// Whether the device can be reached over the IP network.
+    fn on_network(&self) -> bool {
+        self.online
+            && match self.reach {
+                FakeReach::Network | FakeReach::Bluetooth { network: None } => true,
+                FakeReach::Bluetooth { network: Some(_) } => self.joined,
+            }
+    }
+
+    /// Whether the device advertises over Bluetooth.
+    fn advertises(&self) -> bool {
+        self.online && self.window.is_some() && matches!(self.reach, FakeReach::Bluetooth { .. })
+    }
+
+    /// Whether the device is seen over `medium`.
+    fn seen_over(&self, medium: Medium) -> bool {
+        match medium {
+            Medium::Network => self.on_network(),
+            Medium::Bluetooth => self.advertises(),
+        }
+    }
+
     /// Whether the window that is open lets `target` in.
     fn answers_to(&self, target: &PairingTarget) -> bool {
         if !self.online {
@@ -1406,12 +1511,12 @@ impl State {
     /// The device `node` names, when it is on the network.
     fn reachable(&self, node: NodeId) -> Result<usize, Error> {
         self.device_of(node)
-            .filter(|device| self.devices[*device].online)
+            .filter(|device| self.devices[*device].on_network())
             .ok_or(Error::NodeUnreachable(node))
     }
 
     fn announce(&mut self, device: usize) {
-        if self.devices[device].online
+        if self.devices[device].on_network()
             && let Some(node) = self.node_of(device)
         {
             self.push(ControllerEvent::NodeAnnounced { node });
@@ -1606,6 +1711,17 @@ impl State {
                 return;
             }
             let step = CommissioningStep::ALL[job.step];
+            // The steps of Bluetooth are taken for a device found there, and those that give
+            // a device its network for one that needs a network.
+            let over_bluetooth = job.medium == Some(Medium::Bluetooth);
+            if (step.is_bluetooth_only() && !over_bluetooth)
+                || (step.is_network_setup() && job.network.is_none())
+            {
+                if let Some(job) = self.jobs.get_mut(&node) {
+                    job.step += 1;
+                }
+                continue;
+            }
             if !job.begun {
                 let delay = job
                     .device
@@ -1633,12 +1749,29 @@ impl State {
                 return;
             };
             match outcome {
-                Some(outcome) => job.outcome = Some(outcome),
+                Some(outcome) => {
+                    let failed = outcome.is_err();
+                    job.outcome = Some(outcome);
+                    if failed {
+                        self.roll_back(node);
+                    }
+                }
                 None => {
                     job.step += 1;
                     job.begun = false;
                 }
             }
+        }
+    }
+
+    /// Undoes what a commissioning that did not succeed left on its device: a device that
+    /// joined a network for it leaves that network again, as its fail-safe makes it.
+    fn roll_back(&mut self, node: NodeId) {
+        let Some(job) = self.jobs.get(&node) else {
+            return;
+        };
+        if let (Some(device), Some(_)) = (job.device, &job.network) {
+            self.devices[device].joined = false;
         }
     }
 
@@ -1649,31 +1782,97 @@ impl State {
             step,
             reason: String::from(reason),
         };
-        let Some((target, known, policy)) = self
-            .jobs
-            .get(&node)
-            .map(|job| (job.target.clone(), job.device, job.policy.clone()))
-        else {
+        let Some((target, known, policy, options, medium)) = self.jobs.get(&node).map(|job| {
+            (
+                job.target.clone(),
+                job.device,
+                job.policy.clone(),
+                job.options.clone(),
+                job.medium,
+            )
+        }) else {
             return Err(Error::NoCommissioning(node));
         };
-        let device = match (&target, known) {
-            (_, Some(device)) => device,
+        let (device, medium) = match (&target, known) {
+            (_, Some(device)) => (device, medium.unwrap_or(Medium::Network)),
             (PairingTarget::Code(code), None) => {
-                let found = self
-                    .devices
-                    .iter()
-                    .position(|device| device.answers_to(&PairingTarget::Code(code.clone())));
-                found
-                    .ok_or_else(|| failed("no commissionable device answers to the pairing code"))?
+                // The network first: a device that is there already needs no radio.
+                let media = [
+                    options.search.network().then_some(Medium::Network),
+                    options.search.bluetooth().then_some(Medium::Bluetooth),
+                ];
+                let found = media.into_iter().flatten().find_map(|medium| {
+                    self.devices
+                        .iter()
+                        .position(|device| {
+                            device.seen_over(medium)
+                                && device.answers_to(&PairingTarget::Code(code.clone()))
+                        })
+                        .map(|device| (device, medium))
+                });
+                match found {
+                    Some(found) => found,
+                    None if options.search.bluetooth() => return Err(Error::DeviceNotFound(node)),
+                    None => {
+                        return Err(failed(
+                            "no commissionable device answers to the pairing code",
+                        ));
+                    }
+                }
             }
-            (PairingTarget::Address { address, .. }, None) => self
-                .devices
-                .iter()
-                .position(|device| device.online && device.address == *address)
-                .ok_or_else(|| failed("no device answers at the address"))?,
+            (PairingTarget::Address { address, .. }, None) => (
+                self.devices
+                    .iter()
+                    .position(|device| device.on_network() && device.address == *address)
+                    .ok_or_else(|| failed("no device answers at the address"))?,
+                Medium::Network,
+            ),
         };
         if !self.devices[device].online {
             return Err(failed("the device stopped answering"));
+        }
+        if let Some(job) = self.jobs.get_mut(&node) {
+            job.device = Some(device);
+            job.medium = Some(medium);
+        }
+        if step == CommissioningStep::ReadingDeviceInfo
+            && medium == Medium::Bluetooth
+            && let FakeReach::Bluetooth {
+                network: Some(kind),
+            } = self.devices[device].reach
+        {
+            // Before the fail-safe is armed: the device gets nothing of the fabric.
+            let offered = options
+                .network(kind)
+                .cloned()
+                .ok_or(Error::NetworkCredentialsMissing { node, kind })?;
+            if let Some(job) = self.jobs.get_mut(&node) {
+                job.network = Some(offered);
+            }
+        }
+        if step == CommissioningStep::JoiningNetwork
+            && let Some(network) = self.jobs.get(&node).and_then(|job| job.network.clone())
+        {
+            if !self.networks.contains(&network) {
+                let known_name = match &network {
+                    NetworkCredentials::Wifi { ssid, .. } => {
+                        self.networks.iter().any(|known| {
+                            matches!(known, NetworkCredentials::Wifi { ssid: other, .. } if other == ssid)
+                        })
+                    }
+                    NetworkCredentials::Thread { .. } => false,
+                };
+                return Err(Error::NetworkRefused {
+                    node,
+                    kind: network.kind(),
+                    reason: String::from(if known_name {
+                        "the network did not accept the credentials"
+                    } else {
+                        "the device did not find the network"
+                    }),
+                });
+            }
+            self.devices[device].joined = true;
         }
         if step == CommissioningStep::EstablishingPase {
             if self.devices[device].window.is_none() {
@@ -1752,10 +1951,19 @@ impl State {
         target: PairingTarget,
         node: NodeId,
         policy: AttestationPolicy,
+        mut options: CommissioningOptions,
     ) -> Result<(), Error> {
         if !node.is_operational() {
             return Err(Error::InvalidRequest {
                 reason: format!("{node} is no operational node id"),
+            });
+        }
+        options.check()?;
+        if options.search == SearchOver::Bluetooth
+            && matches!(target, PairingTarget::Address { .. })
+        {
+            return Err(Error::InvalidRequest {
+                reason: String::from("a device at an address is not looked for over Bluetooth"),
             });
         }
         if let PairingTarget::Code(code) = &target
@@ -1781,16 +1989,27 @@ impl State {
                 return Err(Error::CapacityExceeded { what: "nodes" });
             }
         }
+        if let BluetoothState::Unavailable(fault) = self.bluetooth {
+            match options.search {
+                SearchOver::Bluetooth => return Err(Error::BluetoothUnavailable(fault)),
+                // Without a radio the device is looked for on the network alone.
+                SearchOver::Both => options.search = SearchOver::Network,
+                SearchOver::Network => {}
+            }
+        }
         // A device at a known address is not looked for.
         let step = match target {
             PairingTarget::Code(_) => 0,
-            PairingTarget::Address { .. } => 1,
+            PairingTarget::Address { .. } => 2,
         };
         self.jobs.insert(
             node,
             Job {
                 target,
                 policy,
+                options,
+                medium: None,
+                network: None,
                 device: None,
                 step,
                 begun: false,
@@ -2271,54 +2490,90 @@ impl ControllerRunning for FakeControllerRunning {
         })
     }
 
-    fn discover(
+    fn discover_over(
         &self,
         filter: CommissionableFilter,
         _window: Duration,
+        search: SearchOver,
     ) -> BoxFuture<'_, Result<Vec<Commissionable>, Error>> {
         Box::pin(async move {
             let state = self.shared.lock();
             state.require(self.generation)?;
-            Ok(state
-                .devices
-                .iter()
-                .enumerate()
-                .filter_map(|(index, device)| {
-                    let window = device.window.filter(|_| device.online)?;
-                    Some(Commissionable {
-                        instance_name: format!("{:016X}", mix(index as u64)),
-                        addresses: vec![device.address],
-                        // An enhanced window is announced with its own discriminator.
-                        discriminator: device
-                            .enhanced
-                            .as_ref()
-                            .map_or(device.discriminator, |window| window.discriminator),
-                        vendor_id: Some(device.vendor_id),
-                        product_id: Some(device.product_id),
-                        device_type: None,
-                        device_name: device.device_name.clone(),
-                        window,
-                    })
+            let radio = match (state.bluetooth, search) {
+                (BluetoothState::Unavailable(fault), SearchOver::Bluetooth) => {
+                    return Err(Error::BluetoothUnavailable(fault));
+                }
+                (bluetooth, search) => search.bluetooth() && bluetooth == BluetoothState::Ready,
+            };
+            let media = [
+                search.network().then_some(Medium::Network),
+                radio.then_some(Medium::Bluetooth),
+            ];
+            Ok(media
+                .into_iter()
+                .flatten()
+                .flat_map(|medium| {
+                    state
+                        .devices
+                        .iter()
+                        .enumerate()
+                        .filter_map(move |(index, device)| {
+                            let window = device.window.filter(|_| device.seen_over(medium))?;
+                            let (instance_name, addresses, window) = match medium {
+                                Medium::Bluetooth => {
+                                    (format!("FAKE-BLE-{index}"), Vec::new(), Window::Basic)
+                                }
+                                _ => (
+                                    format!("{:016X}", mix(index as u64)),
+                                    vec![device.address],
+                                    window,
+                                ),
+                            };
+                            Some(Commissionable {
+                                instance_name,
+                                addresses,
+                                // An enhanced window is announced with its own discriminator.
+                                discriminator: device
+                                    .enhanced
+                                    .as_ref()
+                                    .map_or(device.discriminator, |window| window.discriminator),
+                                vendor_id: Some(device.vendor_id),
+                                product_id: Some(device.product_id),
+                                device_type: None,
+                                device_name: device.device_name.clone(),
+                                window,
+                                medium,
+                            })
+                        })
                 })
                 .filter(|device| filter.fits(device))
                 .collect())
         })
     }
 
-    fn commission(
+    fn bluetooth(&self) -> BoxFuture<'_, Result<BluetoothState, Error>> {
+        Box::pin(async move {
+            let state = self.shared.lock();
+            state.require(self.generation)?;
+            Ok(state.bluetooth)
+        })
+    }
+
+    fn commission_with(
         &self,
         target: PairingTarget,
         node: NodeId,
         policy: AttestationPolicy,
+        options: CommissioningOptions,
     ) -> BoxFuture<'_, Result<CommissionedNode, Error>> {
-        let mut begin = Some((target, policy));
+        let mut begin = Some((target, policy, options));
         Box::pin(core::future::poll_fn(move |cx| {
             // The first poll begins the commissioning; its first step is an event at once, so
             // the world changes even though this future stays pending.
-            if let Some((target, policy)) = begin.take() {
+            if let Some((target, policy, options)) = begin.take() {
                 let begun = self.shared.change(|state| {
                     state.require(self.generation)?;
-                    state.begin_commissioning(target, node, policy)
+                    state.begin_commissioning(target, node, policy, options)
                 });
                 if let Err(error) = begun {
                     return Poll::Ready(Err(error));
@@ -2347,6 +2602,7 @@ impl ControllerRunning for FakeControllerRunning {
                 match state.jobs.get_mut(&node) {
                     Some(job) if job.outcome.is_none() => {
                         job.outcome = Some(Err(Error::CommissioningCancelled(node)));
+                        state.roll_back(node);
                         Ok(())
                     }
                     _ => Err(Error::NoCommissioning(node)),

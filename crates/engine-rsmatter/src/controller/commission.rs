@@ -50,10 +50,12 @@ use embassy_time::{Duration, Timer};
 
 use matter_rs_engine::{
     AttestationFinding, AttestationFindingKind, AttestationPolicy, AttributeId, AttributePath,
-    ClusterId, CommandId, CommandPath, CommissionedNode, CommissioningStep, ConcreteAttributePath,
-    ControllerEvent, Discriminator, EndpointId, Error, InvokeResult, NodeId, PairingTarget,
-    ProductId, Secret, Value, VendorId,
+    ClusterId, CommandId, CommandPath, CommissionedNode, CommissioningOptions, CommissioningStep,
+    ConcreteAttributePath, ControllerEvent, Discriminator, EndpointId, Error, InvokeResult, NodeId,
+    PairingTarget, ProductId, SearchOver, Secret, Value, VendorId,
 };
+#[cfg(feature = "ble-transport")]
+use rs_matter::Matter;
 use rs_matter::cert::r#gen::VALID_FOREVER;
 use rs_matter::crypto::Crypto;
 use rs_matter::error::{Error as RsError, ErrorCode};
@@ -66,7 +68,12 @@ use rs_matter::transport::network::Address;
 use rs_matter::utils::futures::{Either, select};
 
 use super::attestation::{self, DeviceIds, TrustRoots};
+#[cfg(feature = "ble-transport")]
+use super::bluetooth::Hunt;
+use super::discovery::Search;
 use super::interact::Link;
+#[cfg(feature = "ble-transport")]
+use super::network_setup::{self, DeviceNetworks, FailSafePlan, Handover, Joined};
 use super::signal::Signal;
 use super::state::Controller;
 
@@ -105,6 +112,11 @@ enum Place {
 }
 
 impl Pairing {
+    /// Whether the device is named by its address: such a device is on the network.
+    pub(crate) fn is_address(&self) -> bool {
+        matches!(self.place, Place::At(_))
+    }
+
     /// Reads a pairing target: the text of a QR code, a manual pairing code, or an address
     /// with a passcode.
     pub(crate) fn parse(target: &PairingTarget) -> Result<Self, Error> {
@@ -179,6 +191,15 @@ impl Progress<'_> {
             node: self.node,
             step: self.step(),
             reason: reason.into(),
+        }
+    }
+
+    /// The facade's error for a radio that failed this commissioning.
+    #[cfg(feature = "ble-transport")]
+    fn radio_failed(&self, error: &crate::ble::RadioError) -> Error {
+        match error {
+            crate::ble::RadioError::Unavailable(fault) => Error::BluetoothUnavailable(*fault),
+            other => self.failed(other.to_string()),
         }
     }
 
@@ -286,10 +307,11 @@ async fn attest<C: Crypto>(
     link: Link<'_, C>,
     session: u32,
     device: DeviceIds,
+    fail_safe_secs: u16,
     progress: &Progress<'_>,
 ) -> Result<(), RsError> {
     progress.reach(CommissioningStep::ArmingFailSafe);
-    attestation::arm_fail_safe(link.matter, link.crypto, session, FAIL_SAFE_SECS).await?;
+    attestation::arm_fail_safe(link.matter, link.crypto, session, fail_safe_secs).await?;
 
     progress.reach(CommissioningStep::RequestingAttestation);
     let evidence = attestation::request(link.matter, link.crypto, session).await?;
@@ -330,16 +352,198 @@ async fn attest<C: Crypto>(
     Ok(())
 }
 
-/// Commissions the device `pairing` names as `node`.
+/// What the rest of a commissioning knows about the Bluetooth link it runs over.
+#[cfg(feature = "ble-transport")]
+struct OverRadio<'a> {
+    /// Raised when the link is gone.
+    lost: &'a Signal,
+    /// Whether the commissioning cannot go on without the link. It can from the moment the
+    /// device is told to join its network: a device with one radio drops the link then.
+    needed: &'a Cell<bool>,
+    /// The networks on offer.
+    options: &'a CommissioningOptions,
+}
+
+/// The Bluetooth link of a commissioning, if it runs over one.
+#[cfg(feature = "ble-transport")]
+type Radioed<'a> = Option<&'a OverRadio<'a>>;
+#[cfg(not(feature = "ble-transport"))]
+type Radioed<'a> = std::marker::PhantomData<&'a ()>;
+
+/// For a device that is set up over the network.
+fn on_network<'a>() -> Radioed<'a> {
+    Radioed::default()
+}
+
+/// A device to try.
+enum Candidate {
+    /// On the network, at these addresses.
+    Network(Vec<SocketAddr>),
+    /// Over Bluetooth, under this name of the radio.
+    #[cfg(feature = "ble-transport")]
+    Bluetooth(String),
+    /// The time to look is over.
+    Nothing,
+}
+
+/// Where a commissioning looks for its device: on the network, over Bluetooth, or both at
+/// the same time.
+struct Sources<'a, C> {
+    search: Option<Search<'a, C>>,
+    #[cfg(feature = "ble-transport")]
+    hunt: Option<Hunt<'a>>,
+    /// Whether Bluetooth is the only place to look.
+    #[cfg(feature = "ble-transport")]
+    bluetooth_only: bool,
+    /// Whether Bluetooth was looked at.
+    over_bluetooth: bool,
+}
+
+impl<'a, C: Crypto> Sources<'a, C> {
+    /// Begins to look where `over` says. A radio that cannot be used ends a commissioning
+    /// that looks over Bluetooth only; one that looks on the network too goes on there.
+    async fn open(
+        link: Link<'a, C>,
+        pairing: &Pairing,
+        over: SearchOver,
+        progress: &Progress<'_>,
+    ) -> Result<Self, Error> {
+        let Place::Announced(discriminator) = pairing.place else {
+            return Ok(Self {
+                search: None,
+                #[cfg(feature = "ble-transport")]
+                hunt: None,
+                #[cfg(feature = "ble-transport")]
+                bluetooth_only: false,
+                over_bluetooth: false,
+            });
+        };
+        progress.reach(CommissioningStep::Discovering);
+        #[cfg(feature = "ble-transport")]
+        let hunt = if over.bluetooth() {
+            match progress.unless_cancelled(link.bluetooth.ready()).await? {
+                Ok(radio) => {
+                    // The radio serves one commissioning at a time: this one waits its turn.
+                    let permit = progress.unless_cancelled(link.bluetooth.acquire()).await?;
+                    Some(Hunt::new(link.bluetooth, radio, permit, discriminator))
+                }
+                Err(fault) if !over.network() => return Err(Error::BluetoothUnavailable(fault)),
+                Err(fault) => {
+                    log::info!(
+                        "node {}: looked for on the network only, Bluetooth is not available: {fault}",
+                        progress.node
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(not(feature = "ble-transport"))]
+        if !over.network() {
+            return Err(Error::BluetoothUnavailable(
+                matter_rs_engine::BluetoothFault::NotSupported,
+            ));
+        }
+        Ok(Self {
+            search: over.network().then(|| link.search(discriminator)),
+            #[cfg(feature = "ble-transport")]
+            over_bluetooth: hunt.is_some(),
+            #[cfg(not(feature = "ble-transport"))]
+            over_bluetooth: false,
+            #[cfg(feature = "ble-transport")]
+            hunt,
+            #[cfg(feature = "ble-transport")]
+            bluetooth_only: !over.network(),
+        })
+    }
+
+    /// The next device to try, from wherever it shows up first. The future may be dropped
+    /// and the call repeated.
+    #[cfg(feature = "ble-transport")]
+    async fn next(&mut self, progress: &Progress<'_>) -> Result<Candidate, Error> {
+        loop {
+            let found = match (self.search.as_mut(), self.hunt.as_mut()) {
+                (None, None) => return Ok(Candidate::Nothing),
+                (Some(search), None) => Either::First(search.next().await),
+                (None, Some(hunt)) => Either::Second(hunt.next().await),
+                (Some(search), Some(hunt)) => select(search.next(), hunt.next()).await,
+            };
+            match found {
+                Either::First(addresses) if addresses.is_empty() => self.search = None,
+                Either::First(addresses) => return Ok(Candidate::Network(addresses)),
+                Either::Second(Ok(Some(peripheral))) => {
+                    return Ok(Candidate::Bluetooth(peripheral));
+                }
+                Either::Second(Ok(None)) => self.hunt = None,
+                Either::Second(Err(error)) => {
+                    self.close_radio().await;
+                    if self.bluetooth_only {
+                        return Err(progress.radio_failed(&error));
+                    }
+                    log::warn!(
+                        "node {}: looked for on the network only from here on: {error}",
+                        progress.node
+                    );
+                }
+            }
+        }
+    }
+
+    /// The next device to try. The future may be dropped and the call repeated.
+    #[cfg(not(feature = "ble-transport"))]
+    async fn next(&mut self, _progress: &Progress<'_>) -> Result<Candidate, Error> {
+        let found = match self.search.as_mut() {
+            Some(search) => search.next().await,
+            None => Vec::new(),
+        };
+        if found.is_empty() {
+            self.search = None;
+            Ok(Candidate::Nothing)
+        } else {
+            Ok(Candidate::Network(found))
+        }
+    }
+
+    /// Stops the scan and gives the radio back.
+    #[cfg(feature = "ble-transport")]
+    async fn close_radio(&mut self) {
+        if let Some(mut hunt) = self.hunt.take() {
+            hunt.stop().await;
+        }
+    }
+
+    /// Ends looking everywhere.
+    async fn close(&mut self) {
+        self.search = None;
+        #[cfg(feature = "ble-transport")]
+        self.close_radio().await;
+    }
+
+    /// The error of a device that was found nowhere.
+    fn not_found(&self, progress: &Progress<'_>) -> Error {
+        if self.over_bluetooth {
+            Error::DeviceNotFound(progress.node)
+        } else {
+            progress.failed(
+                "no commissionable device with the discriminator of the pairing code was found",
+            )
+        }
+    }
+}
+
+/// Commissions the device `pairing` names as `node`, looked for and given a network as
+/// `options` say.
 pub(crate) async fn commission<C: Crypto>(
     link: Link<'_, C>,
     pairing: Pairing,
     node: NodeId,
     policy: &AttestationPolicy,
+    options: &CommissioningOptions,
     cancel: &Signal,
 ) -> Result<CommissionedNode, Error> {
     let controller = link.controller;
-    let index = controller.fabric_index()?;
+    controller.fabric_index()?;
     let progress = Progress {
         controller,
         node,
@@ -351,26 +555,36 @@ pub(crate) async fn commission<C: Crypto>(
         findings: RefCell::new(Vec::new()),
     };
 
-    let mut search = None;
+    let mut sources = Sources::open(link, &pairing, options.search, &progress).await?;
+    let result = find_and_set_up(link, &pairing, options, &mut sources, &progress).await;
+    // However the commissioning ended, no scan is left behind.
+    sources.close().await;
+    result
+}
+
+/// Tries the devices `sources` come up with until one of them takes the passcode, and sets
+/// that one up.
+async fn find_and_set_up<C: Crypto>(
+    link: Link<'_, C>,
+    pairing: &Pairing,
+    options: &CommissioningOptions,
+    sources: &mut Sources<'_, C>,
+    progress: &Progress<'_>,
+) -> Result<CommissionedNode, Error> {
+    #[cfg(not(feature = "ble-transport"))]
+    let _ = options;
     let mut addresses = match pairing.place {
         Place::At(address) => vec![address],
-        Place::Announced(discriminator) => {
-            progress.reach(CommissioningStep::Discovering);
-            let search = search.insert(link.search(discriminator));
-            let found = progress.unless_cancelled(search.next()).await?;
-            if found.is_empty() {
-                return Err(progress.failed(
-                    "no commissionable device with the discriminator of the pairing code was found",
-                ));
-            }
-            found
-        }
+        Place::Announced(_) => Vec::new(),
     };
-
-    progress.reach(CommissioningStep::EstablishingPase);
-    let mut session = Err(progress.failed("the device has no address"));
-    'devices: while !addresses.is_empty() {
-        for address in addresses {
+    let given = !addresses.is_empty();
+    // Why the last device that was tried is not the one.
+    let mut failure = None;
+    loop {
+        if !addresses.is_empty() {
+            progress.reach(CommissioningStep::EstablishingPase);
+        }
+        for address in std::mem::take(&mut addresses) {
             let established = progress
                 .unless_cancelled(Exchange::establish_pase(
                     link.matter,
@@ -380,28 +594,169 @@ pub(crate) async fn commission<C: Crypto>(
                 ))
                 .await?;
             match established {
-                Ok(id) => {
-                    session = Ok(id);
-                    break 'devices;
+                Ok(session) => {
+                    // It is on the network: the radio is free for the next one.
+                    sources.close().await;
+                    return set_up(link, session, progress, on_network()).await;
                 }
                 Err(error) => {
                     log::debug!(
                         "no passcode session with the device at {address}: {:?}",
                         error.code()
                     );
-                    session = Err(progress.failed(reason(&error)));
+                    failure = Some(progress.failed(reason(&error)));
                 }
             }
         }
+        if given {
+            break;
+        }
         // None of them is the device of the pairing code: another one may have the same
         // discriminator, and is looked for in what is left of the time.
-        addresses = match &mut search {
-            Some(search) => progress.unless_cancelled(search.next()).await?,
-            None => Vec::new(),
-        };
+        match progress.unless_cancelled(sources.next(progress)).await?? {
+            Candidate::Network(found) => addresses = found,
+            #[cfg(feature = "ble-transport")]
+            Candidate::Bluetooth(peripheral) => {
+                match over_bluetooth(link, pairing, options, sources, &peripheral, progress).await {
+                    Attempt::Done(result) => return result,
+                    Attempt::NotThisDevice(error) => failure = Some(error),
+                }
+            }
+            Candidate::Nothing => break,
+        }
     }
-    drop(search);
-    let session = session?;
+    Err(failure.unwrap_or_else(|| sources.not_found(progress)))
+}
+
+/// How the attempt to commission a device over Bluetooth ended.
+#[cfg(feature = "ble-transport")]
+enum Attempt {
+    /// It was the device of the pairing code, and this is the result of the commissioning.
+    Done(Result<CommissionedNode, Error>),
+    /// It could not be connected to or did not take the passcode: another one may be the
+    /// device.
+    NotThisDevice(Error),
+}
+
+/// Ends every session with the peer at `address`: the link they ran over is gone.
+#[cfg(feature = "ble-transport")]
+fn expire_sessions(matter: &Matter<'_>, address: Address) {
+    matter.with_state(|state| {
+        state
+            .sessions
+            .expire_where(|session| session.get_peer_addr() == address && !session.is_expired());
+    });
+}
+
+/// Connects to the device the radio knows as `peripheral` and commissions it over that link.
+/// The link is gone when this returns, however it ends.
+#[cfg(feature = "ble-transport")]
+async fn over_bluetooth<C: Crypto>(
+    link: Link<'_, C>,
+    pairing: &Pairing,
+    options: &CommissioningOptions,
+    sources: &mut Sources<'_, C>,
+    peripheral: &str,
+    progress: &Progress<'_>,
+) -> Attempt {
+    let node = progress.node;
+    let bluetooth = link.bluetooth;
+    let Some(hunt) = sources.hunt.as_mut() else {
+        return Attempt::NotThisDevice(progress.failed("the radio was given back"));
+    };
+    // A radio does not connect while it scans.
+    hunt.stop().await;
+    let radio = hunt.radio();
+    let address = hunt.link_address();
+
+    progress.reach(CommissioningStep::ConnectingBluetooth);
+    // A connect that is cancelled is dropped, and the radio lets go of the device.
+    let radio_link = match progress.unless_cancelled(radio.connect(peripheral)).await {
+        Ok(Ok(radio_link)) => radio_link,
+        Ok(Err(error)) => {
+            log::debug!("node {node}: no Bluetooth link to a device: {error}");
+            return Attempt::NotThisDevice(progress.radio_failed(&error));
+        }
+        Err(cancelled) => return Attempt::Done(Err(cancelled)),
+    };
+
+    let lost = Signal::new();
+    let established = Signal::new();
+    let needed = Cell::new(true);
+    let pump = async {
+        let why = bluetooth.pump(&*radio_link, address, &established).await;
+        log::debug!("node {node}: {why}");
+        // Nothing reaches the device any more: what is asked of it from here on fails at
+        // once instead of waiting for an answer that cannot come.
+        bluetooth.close(address);
+        expire_sessions(link.matter, Address::Btp(address));
+        lost.raise();
+        if !needed.get() {
+            std::future::pending::<()>().await;
+        }
+        why
+    };
+    let work = async {
+        // The handshake of the transport is part of connecting.
+        if let Err(cancelled) = progress.unless_cancelled(established.wait()).await {
+            return Attempt::Done(Err(cancelled));
+        }
+        progress.reach(CommissioningStep::EstablishingPase);
+        let session = progress
+            .unless_cancelled(Exchange::establish_pase(
+                link.matter,
+                link.crypto,
+                Address::Btp(address),
+                *pairing.passcode.expose(),
+            ))
+            .await;
+        let session = match session {
+            Ok(Ok(session)) => session,
+            Ok(Err(error)) => {
+                log::debug!(
+                    "node {node}: no passcode session with a device on Bluetooth: {:?}",
+                    error.code()
+                );
+                return Attempt::NotThisDevice(progress.failed(reason(&error)));
+            }
+            Err(cancelled) => return Attempt::Done(Err(cancelled)),
+        };
+        let over = OverRadio {
+            lost: &lost,
+            needed: &needed,
+            options,
+        };
+        Attempt::Done(set_up(link, session, progress, Some(&over)).await)
+    };
+    let attempt = match select(pump, work).await {
+        Either::First(why) => Attempt::Done(Err(progress.failed(why))),
+        Either::Second(attempt) => attempt,
+    };
+
+    bluetooth.close(address);
+    expire_sessions(link.matter, Address::Btp(address));
+    if let Err(error) = radio_link.disconnect().await {
+        log::debug!("node {node}: the Bluetooth link was not closed cleanly: {error}");
+    }
+    attempt
+}
+
+/// Sets up the device at the other end of the passcode session `session`: reads what it
+/// is, attests it, installs the fabric's credentials, gives it its network when it was
+/// found over Bluetooth and needs one, and completes the commissioning on the network.
+#[allow(clippy::too_many_lines)]
+async fn set_up<C: Crypto>(
+    link: Link<'_, C>,
+    session: u32,
+    progress: &Progress<'_>,
+    radio: Radioed<'_>,
+) -> Result<CommissionedNode, Error> {
+    #[cfg(not(feature = "ble-transport"))]
+    let _ = radio;
+    let controller = link.controller;
+    let node = progress.node;
+    let cancel = progress.cancel;
+    let index = controller.fabric_index()?;
 
     // The certificates of one device are signed with a copy of the signing key that lives as
     // long as this commissioning.
@@ -411,6 +766,7 @@ pub(crate) async fn commission<C: Crypto>(
     let mut generator =
         NocGenerator::create(signing_key.reference(), &rcac, &icac, &mut noc_buffer)
             .map_err(|error| progress.failed(reason(&error)))?;
+    #[cfg_attr(not(feature = "ble-transport"), allow(unused_mut))]
     let mut commissioner = Commissioner::new(
         link.matter,
         link.crypto,
@@ -449,6 +805,74 @@ pub(crate) async fn commission<C: Crypto>(
         }
     };
 
+    // A device found over Bluetooth says which network it joins, and is given the one on
+    // offer for it. One that needs a network nobody offered is refused here, before its
+    // fail-safe is armed and anything of the fabric is installed on it.
+    #[cfg(feature = "ble-transport")]
+    let handover = match radio {
+        None => None,
+        Some(over) => {
+            let read = progress
+                .unless_abandoned(link.read_paths_on_session(session, &network_setup::paths()))
+                .await;
+            let reports = match read {
+                Ok(Ok(reports)) => reports,
+                Ok(Err(error)) => {
+                    commissioner.end_pase(session);
+                    return Err(progress.failed(reason(&error)));
+                }
+                Err(cancelled) => {
+                    commissioner.end_pase(session);
+                    return Err(cancelled);
+                }
+            };
+            let device = DeviceNetworks::from_reports(&reports);
+            let chosen = match network_setup::choose_network(&device.interfaces, over.options) {
+                Ok(chosen) => Ok(chosen),
+                Err(kind) => {
+                    log::warn!(
+                        "node {node} is not commissioned: the device joins a {kind} network and \
+                         was offered none"
+                    );
+                    Err(Error::NetworkCredentialsMissing { node, kind })
+                }
+            };
+            // What the device is given must be something it can be given.
+            let chosen = chosen.and_then(|chosen| match chosen {
+                Some(chosen) => network_setup::add_network(chosen.credentials).map(|_| Some(chosen)),
+                None => Ok(None),
+            });
+            match chosen {
+                Ok(chosen) => chosen.map(|chosen| Handover {
+                    node,
+                    session,
+                    chosen,
+                    plan: FailSafePlan::new(&device, &chosen.interface),
+                    lost: over.lost,
+                }),
+                Err(error) => {
+                    // The device may have armed a fail-safe of its own for the passcode
+                    // session: disarming gives it back at once.
+                    let _ = commissioner.disarm_fail_safe(session).await;
+                    commissioner.end_pase(session);
+                    return Err(error);
+                }
+            }
+        }
+    };
+    // A device that is given a network keeps what is installed on it for as long as the
+    // joining may take on top, and is looked for on the network for as long.
+    #[cfg(feature = "ble-transport")]
+    let fail_safe_secs = match &handover {
+        Some(handover) => {
+            commissioner = commissioner.with_case_attempts(handover.plan.lookups);
+            handover.plan.secs
+        }
+        None => FAIL_SAFE_SECS,
+    };
+    #[cfg(not(feature = "ble-transport"))]
+    let fail_safe_secs = FAIL_SAFE_SECS;
+
     if cancel.is_raised() {
         // Cancelled while the device was read: the device has armed a fail-safe of its own
         // for the passcode session, or none; disarming gives it back in both cases.
@@ -463,7 +887,7 @@ pub(crate) async fn commission<C: Crypto>(
         product: product_id,
     };
     let attested = progress
-        .unless_abandoned(attest(link, session, device, &progress))
+        .unless_abandoned(attest(link, session, device, fail_safe_secs, progress))
         .await;
     let rejected = match attested {
         Ok(Ok(())) => progress.rejected(),
@@ -497,14 +921,14 @@ pub(crate) async fn commission<C: Crypto>(
     }
 
     let options = CommissionOptions {
-        fail_safe_secs: FAIL_SAFE_SECS,
+        fail_safe_secs,
         // rs-matter verifies nothing itself: it goes on for every device or for none. The
         // attestation of this device was checked and accepted above.
         allow_test_attestation: true,
     };
     progress.over_pase.set(true);
     let phase1 = commissioner
-        .commission_over_pase(session, &options, node.raw(), VALID_FOREVER, &progress)
+        .commission_over_pase(session, &options, node.raw(), VALID_FOREVER, progress)
         .await
         .map_err(|error| progress.error(&error))?;
     progress.over_pase.set(false);
@@ -516,12 +940,76 @@ pub(crate) async fn commission<C: Crypto>(
         return Err(Error::CommissioningCancelled(node));
     }
 
+    // The network, for a device that was found over Bluetooth and joins one.
+    #[cfg(feature = "ble-transport")]
+    let mut unconfirmed = None;
+    #[cfg(feature = "ble-transport")]
+    if let Some(handover) = &handover {
+        progress.over_pase.set(true);
+        let joined = progress
+            .unless_abandoned(async {
+                progress.reach(CommissioningStep::ConfiguringNetwork);
+                let id = handover
+                    .configure(link, |error| progress.failed(reason(error)))
+                    .await?;
+                progress.reach(CommissioningStep::JoiningNetwork);
+                // A device with one radio for Bluetooth and its network drops the link now.
+                if let Some(over) = radio {
+                    over.needed.set(false);
+                }
+                handover.join(link, id).await
+            })
+            .await;
+        progress.over_pase.set(false);
+        match joined {
+            Ok(Ok(Joined::Confirmed)) => {}
+            Ok(Ok(Joined::Unconfirmed)) => unconfirmed = Some(handover.chosen.credentials.kind()),
+            Ok(Err(error)) => {
+                log::warn!("node {node} is not commissioned: {error}");
+                let _ = commissioner.disarm_fail_safe(session).await;
+                commissioner.end_pase(session);
+                return Err(error);
+            }
+            Err(cancelled) => {
+                commissioner.end_pase(session);
+                return Err(cancelled);
+            }
+        }
+        if cancel.is_raised() {
+            let _ = commissioner.disarm_fail_safe(session).await;
+            commissioner.end_pase(session);
+            return Err(Error::CommissioningCancelled(node));
+        }
+    }
+    // The rest happens on the network. The link is of use for one thing more, telling the
+    // device to roll back, and its loss ends nothing.
+    #[cfg(feature = "ble-transport")]
+    if let Some(over) = radio {
+        over.needed.set(false);
+    }
+
     // What the device answers while it is looked for is no announcement of its own.
     let _looking = controller.looking_for(node);
-    commissioner
-        .complete_via_case(&phase1, &progress)
-        .await
-        .map_err(|error| progress.error(&error))?;
+    let completed = commissioner.complete_via_case(&phase1, progress).await;
+    #[cfg(feature = "ble-transport")]
+    if let (Err(error), Some(kind)) = (&completed, unconfirmed)
+        && error.code() != ErrorCode::Cancelled
+        && !cancel.is_raised()
+        && progress.step() == CommissioningStep::FindingOperational
+    {
+        // It never said that it joined, and it is not there.
+        log::warn!(
+            "node {node} is not commissioned: the device was not found on the {kind} network it \
+             was told to join ({:?})",
+            error.code()
+        );
+        return Err(Error::NetworkRefused {
+            node,
+            kind,
+            reason: String::from("the device was not found on the network it was told to join"),
+        });
+    }
+    completed.map_err(|error| progress.error(&error))?;
 
     log::info!("node {node} commissioned");
     Ok(CommissionedNode {

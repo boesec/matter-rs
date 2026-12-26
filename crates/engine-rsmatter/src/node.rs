@@ -48,6 +48,8 @@ use rs_matter::sc::pase::{
 use rs_matter::transport::MatterBuffers;
 use rs_matter::transport::exchange::Exchange;
 use rs_matter::transport::network::MatterLocalService;
+#[cfg(feature = "ble-transport")]
+use rs_matter::transport::network::{Address, ChainedNetwork};
 use rs_matter::transport::network::mdns::builtin::{BuiltinMdns, Host};
 use rs_matter::transport::proto::sc::{SCStatusCodes, sc_write};
 use rs_matter::transport::session::{Session, SessionMode, SessionState};
@@ -62,6 +64,8 @@ use crate::channel::{Reply, Request, Shared};
 use crate::controller::discovery::Tee;
 #[cfg(feature = "controller")]
 use crate::controller::interact::Link;
+#[cfg(feature = "ble-transport")]
+use crate::controller::bluetooth::Bluetooth;
 #[cfg(feature = "controller")]
 use crate::controller::state::{
     Context as ControllerContext, Controller, handle_command, run as run_controller,
@@ -133,6 +137,12 @@ pub(crate) struct NodeConfig {
     pub(crate) interfaces: Interfaces,
     #[cfg(test)]
     pub(crate) floods: Option<crate::flood::Floods>,
+    /// The Bluetooth radio of the controller, when the product gave it one.
+    #[cfg(feature = "ble-transport")]
+    pub(crate) radio: Option<Arc<dyn crate::ble::Radio>>,
+    /// How long a commissioning looks over Bluetooth, when it is not the default.
+    #[cfg(feature = "ble-transport")]
+    pub(crate) bluetooth_scan_time: Option<Duration>,
 }
 
 /// The body of the engine thread.
@@ -210,6 +220,10 @@ fn run_node(
         interfaces,
         #[cfg(test)]
         floods,
+        #[cfg(feature = "ble-transport")]
+        radio,
+        #[cfg(feature = "ble-transport")]
+        bluetooth_scan_time,
     } = config;
     let NodeRole::Bridge { aggregator } = role else {
         return Err(Error::Unsupported {
@@ -305,6 +319,8 @@ fn run_node(
         .map_err(|e| io_error("registering the Matter socket", &e))?;
     let mdns_socket: Async<UdpSocket> =
         network::register(mdns_socket).map_err(|e| io_error("registering the mDNS socket", &e))?;
+    #[cfg(feature = "ble-transport")]
+    let bluetooth = Bluetooth::new(radio, bluetooth_scan_time);
     #[cfg(feature = "controller")]
     let tasks = LocalTasks::new();
     #[cfg(feature = "controller")]
@@ -313,6 +329,8 @@ fn run_node(
             matter,
             crypto: &crypto,
             controller: &controller,
+            #[cfg(feature = "ble-transport")]
+            bluetooth: &bluetooth,
         },
         tasks: &tasks,
         node: shared,
@@ -344,7 +362,16 @@ fn run_node(
     let matter_receive = SocketReceive::new(&matter_socket);
     #[cfg(test)]
     let matter_receive = matter_receive.flooded(floods.as_ref().map(|floods| &floods.matter));
-    let mut transport = pin!(matter.run(&crypto, &matter_socket, matter_receive, &matter_socket,));
+    // With Bluetooth the node has two ways out: what is addressed to a Bluetooth peer goes to
+    // the transport protocol the radio carries, everything else to the socket as before.
+    #[cfg(feature = "ble-transport")]
+    let (matter_send, matter_receive) = (
+        ChainedNetwork::new(Address::is_udp, &matter_socket, &bluetooth),
+        ChainedNetwork::new(Address::is_udp, matter_receive, bluetooth.btp()),
+    );
+    #[cfg(not(feature = "ble-transport"))]
+    let matter_send = &matter_socket;
+    let mut transport = pin!(matter.run(&crypto, matter_send, matter_receive, &matter_socket));
     let mdns_job = async {
         let mut watch = AddressWatch::new(network.clone(), interfaces, interface);
         let (mut socket, mut ipv6_joined) = (mdns_socket, ipv6_joined);

@@ -10,16 +10,17 @@ use std::time::Duration;
 
 use matter_rs_engine::testing::{
     FakeAttribute, FakeCluster, FakeCommand, FakeControllerEngine, FakeDevice, FakeDeviceConfig,
-    FakeEndpoint, FakeEngine, FakeInvocation, LIVENESS_ALLOWANCE, block_on, light,
+    FakeEndpoint, FakeEngine, FakeInvocation, FakeReach, LIVENESS_ALLOWANCE, block_on, light,
 };
 use matter_rs_engine::{
     AttestationFinding, AttestationFindingKind, AttestationPolicy, AttestationTrust, AttributeId,
-    AttributeOutcome, AttributePath, AttributeWrite, ClusterId, CommandId, CommandPath,
-    CommissionableFilter, CommissioningStep, ConcreteAttributePath, ConcreteEventPath,
-    ControllerCapabilities, ControllerEngine, ControllerEvent, ControllerIdentity,
-    ControllerRunning, EndpointId, Engine, Error, EventId, EventOutcome, EventPath, EventPriority,
-    EventTimestamp, FabricIndex, InvokeResult, MAX_WINDOW_TIMEOUT, MIN_WINDOW_TIMEOUT,
-    MemoryStorage, NodeId, PairingTarget, PeerStatus, Secret, Status, Storage, SubscribeRequest,
+    AttributeOutcome, AttributePath, AttributeWrite, BluetoothFault, BluetoothState, ClusterId,
+    CommandId, CommandPath, CommissionableFilter, CommissioningOptions, CommissioningStep,
+    ConcreteAttributePath, ConcreteEventPath, ControllerCapabilities, ControllerEngine,
+    ControllerEvent, ControllerIdentity, ControllerRunning, EndpointId, Engine, Error, EventId,
+    EventOutcome, EventPath, EventPriority, EventTimestamp, FabricIndex, InvokeResult,
+    MAX_WINDOW_TIMEOUT, MIN_WINDOW_TIMEOUT, Medium, MemoryStorage, NetworkCredentials, NetworkKind,
+    NodeId, PairingTarget, PeerStatus, SearchOver, Secret, Status, Storage, SubscribeRequest,
     SubscriptionId, SubscriptionLossCause, Value, VendorId, Window,
 };
 
@@ -59,6 +60,14 @@ fn start_on(fake: &FakeControllerEngine, storage: Arc<dyn Storage>) -> Box<dyn C
 
 fn start(fake: &FakeControllerEngine) -> Box<dyn ControllerRunning> {
     start_on(fake, Arc::new(MemoryStorage::new()))
+}
+
+/// The steps of a device that is on the network already: none of Bluetooth.
+fn network_steps() -> Vec<CommissioningStep> {
+    CommissioningStep::ALL
+        .into_iter()
+        .filter(|step| !step.is_bluetooth_only())
+        .collect()
 }
 
 /// A light with a switch cluster on its endpoint.
@@ -233,7 +242,7 @@ fn commissioning_without_delay_completes_in_the_call() {
     assert_eq!(commissioned.node, NODE);
     assert_eq!(commissioned.vendor_id, Some(VendorId::new(0xFFF1)));
     assert!(commissioned.findings.is_empty());
-    assert_eq!(steps(&drain(&*controller)), CommissioningStep::ALL);
+    assert_eq!(steps(&drain(&*controller)), network_steps());
     assert!(!device.is_commissionable(), "the window closed");
     assert_eq!(device.node_ids(), vec![NODE]);
     assert_eq!(fake.now(), Duration::ZERO);
@@ -277,7 +286,7 @@ fn commissioning_by_address_skips_discovery_and_checks_the_passcode() {
     .expect("the right passcode commissions");
     assert_eq!(
         steps(&drain(&*controller)),
-        CommissioningStep::ALL[1..],
+        network_steps()[1..],
         "a device at a known address is not looked for"
     );
 }
@@ -327,7 +336,7 @@ fn step_delay_spreads_commissioning_over_the_clock() {
         .expect("the light is commissioned");
     assert_eq!(
         steps(&drain(&*controller)),
-        CommissioningStep::ALL[3..],
+        network_steps()[3..],
         "every later step was reported once"
     );
     assert_eq!(fake.now(), Duration::from_secs(20));
@@ -1273,4 +1282,236 @@ fn debug_output_of_the_fake_shows_no_window_code() {
             "Debug output shows a code of the window"
         );
     }
+}
+
+fn wifi() -> NetworkCredentials {
+    NetworkCredentials::wifi("attic", "correct horse battery")
+}
+
+/// A light in radio range that joins a network of `network`, or has a cable.
+fn bluetooth_light(fake: &FakeControllerEngine, network: Option<NetworkKind>) -> FakeDevice {
+    fake.add_device(FakeDeviceConfig::light(3840).reached(FakeReach::Bluetooth { network }))
+}
+
+#[test]
+fn a_device_in_radio_range_joins_the_network_it_is_given() {
+    let fake = FakeControllerEngine::new();
+    fake.accept_network(wifi());
+    let controller = start(&fake);
+    let device = bluetooth_light(&fake, Some(NetworkKind::Wifi));
+    assert!(!device.is_on_network(), "it has no network yet");
+    assert!(fake.bluetooth_is_idle());
+
+    // On the network it is not seen, and not found.
+    let seen = |search| {
+        block_on(controller.discover_over(
+            CommissionableFilter::default(),
+            Duration::from_secs(1),
+            search,
+        ))
+        .expect("the discovery succeeds")
+    };
+    assert!(seen(SearchOver::Network).is_empty());
+    let over_bluetooth = seen(SearchOver::Bluetooth);
+    assert_eq!(over_bluetooth.len(), 1);
+    assert_eq!(over_bluetooth[0].medium, Medium::Bluetooth);
+    assert!(over_bluetooth[0].addresses.is_empty());
+    assert_eq!(seen(SearchOver::Both), over_bluetooth);
+    let on_network = block_on(controller.commission(
+        PairingTarget::Code(device.manual_code()),
+        NODE,
+        AttestationPolicy::strict(),
+    ));
+    assert!(
+        matches!(
+            on_network,
+            Err(Error::CommissioningFailed {
+                step: CommissioningStep::Discovering,
+                ..
+            })
+        ),
+        "{on_network:?}"
+    );
+    drain(&*controller);
+
+    block_on(
+        controller.commission_with(
+            PairingTarget::Code(device.manual_code()),
+            NODE,
+            AttestationPolicy::strict(),
+            CommissioningOptions::new()
+                .over(SearchOver::Both)
+                .with_network(wifi()),
+        ),
+    )
+    .expect("the light is commissioned over Bluetooth");
+    assert_eq!(steps(&drain(&*controller)), CommissioningStep::ALL);
+    assert!(device.is_on_network());
+    assert!(fake.bluetooth_is_idle());
+    assert!(
+        seen(SearchOver::Both).is_empty(),
+        "a commissioned device advertises no more"
+    );
+}
+
+#[test]
+fn a_device_with_a_cable_takes_no_network_over_bluetooth() {
+    let fake = FakeControllerEngine::new();
+    let controller = start(&fake);
+    let device = bluetooth_light(&fake, None);
+    assert!(device.is_on_network(), "the cable is in");
+
+    block_on(
+        controller.commission_with(
+            PairingTarget::Code(device.manual_code()),
+            NODE,
+            AttestationPolicy::strict(),
+            CommissioningOptions::new()
+                .over(SearchOver::Bluetooth)
+                .with_network(wifi()),
+        ),
+    )
+    .expect("the light is commissioned over Bluetooth");
+    let expected: Vec<_> = CommissioningStep::ALL
+        .into_iter()
+        .filter(|step| !step.is_network_setup())
+        .collect();
+    assert_eq!(steps(&drain(&*controller)), expected);
+}
+
+#[test]
+fn the_radio_is_busy_while_a_commissioning_uses_it_and_a_cancel_leaves_the_network() {
+    let fake = FakeControllerEngine::new();
+    fake.accept_network(wifi());
+    let controller = start(&fake);
+    let device = bluetooth_light(&fake, Some(NetworkKind::Wifi));
+    device.set_step_delay(Duration::from_secs(1));
+    let options = CommissioningOptions::new()
+        .over(SearchOver::Bluetooth)
+        .with_network(wifi());
+
+    let mut commissioning = pin!(controller.commission_with(
+        PairingTarget::Code(device.manual_code()),
+        NODE,
+        AttestationPolicy::strict(),
+        options,
+    ));
+    assert!(poll_once(&mut commissioning).is_none());
+    assert!(!fake.bluetooth_is_idle());
+    // Up to the search for the device under its new identity: it has joined the network.
+    while !steps(&drain(&*controller)).contains(&CommissioningStep::FindingOperational) {
+        fake.advance(Duration::from_secs(1));
+        assert!(poll_once(&mut commissioning).is_none());
+    }
+    assert!(device.is_on_network());
+
+    block_on(controller.cancel_commissioning(NODE)).expect("it is cancelled");
+    assert_eq!(
+        poll_once(&mut commissioning),
+        Some(Err(Error::CommissioningCancelled(NODE)))
+    );
+    assert!(!device.is_on_network(), "the device rolled back");
+    assert!(device.is_commissionable());
+    assert!(fake.bluetooth_is_idle());
+}
+
+#[test]
+fn the_fake_without_a_radio_says_so() {
+    let fake = FakeControllerEngine::new();
+    let controller = start(&fake);
+    assert_eq!(block_on(controller.bluetooth()), Ok(BluetoothState::Ready));
+    let unavailable = BluetoothState::Unavailable(BluetoothFault::AccessDenied);
+    fake.set_bluetooth(unavailable);
+    assert_eq!(block_on(controller.bluetooth()), Ok(unavailable));
+    let device = bluetooth_light(&fake, None);
+    assert_eq!(
+        block_on(controller.commission_with(
+            PairingTarget::Code(device.manual_code()),
+            NODE,
+            AttestationPolicy::strict(),
+            CommissioningOptions::new().over(SearchOver::Bluetooth),
+        )),
+        Err(Error::BluetoothUnavailable(BluetoothFault::AccessDenied))
+    );
+    assert!(drain(&*controller).is_empty(), "no step was reported");
+}
+
+#[test]
+fn requests_that_no_device_could_take_are_refused() {
+    let fake = FakeControllerEngine::new();
+    let controller = start(&fake);
+    let device = bluetooth_light(&fake, Some(NetworkKind::Wifi));
+    let commission = |target, options| {
+        block_on(controller.commission_with(target, NODE, AttestationPolicy::strict(), options))
+    };
+    let code = || PairingTarget::Code(device.manual_code());
+    let bluetooth = || CommissioningOptions::new().over(SearchOver::Bluetooth);
+
+    for network in [
+        NetworkCredentials::wifi("", "password"),
+        NetworkCredentials::wifi("s".repeat(33), "password"),
+        NetworkCredentials::wifi("attic", "p".repeat(65)),
+        NetworkCredentials::thread(Vec::new()),
+        NetworkCredentials::thread(vec![0; 255]),
+    ] {
+        let refused = commission(code(), bluetooth().with_network(network));
+        assert!(
+            matches!(refused, Err(Error::InvalidRequest { .. })),
+            "{refused:?}"
+        );
+    }
+    let at_address = commission(
+        PairingTarget::Address {
+            address: device.address(),
+            passcode: device.passcode(),
+        },
+        bluetooth(),
+    );
+    assert!(
+        matches!(at_address, Err(Error::InvalidRequest { .. })),
+        "{at_address:?}"
+    );
+    assert!(drain(&*controller).is_empty(), "no step was reported");
+}
+
+#[test]
+fn debug_output_of_the_fake_shows_no_network_secret() {
+    let fake = FakeControllerEngine::new();
+    let dataset = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x42, 0x17];
+    fake.accept_network(wifi());
+    fake.accept_network(NetworkCredentials::thread(dataset.clone()));
+    let controller = start(&fake);
+    let device = bluetooth_light(&fake, Some(NetworkKind::Wifi));
+    device.set_step_delay(Duration::from_secs(1));
+    // A commissioning in progress keeps the networks it was offered in the fake's state.
+    let options = CommissioningOptions::new()
+        .over(SearchOver::Bluetooth)
+        .with_network(wifi())
+        .with_network(NetworkCredentials::thread(dataset.clone()));
+    let mut commissioning = pin!(controller.commission_with(
+        PairingTarget::Code(device.manual_code()),
+        NODE,
+        AttestationPolicy::strict(),
+        options.clone(),
+    ));
+    assert!(poll_once(&mut commissioning).is_none());
+
+    let output = format!(
+        "{fake:?} {device:?} {options:?} {options:#?} {:?}",
+        drain(&*controller)
+    );
+    for secret in [
+        String::from("attic"),
+        String::from("correct horse battery"),
+        format!("{dataset:?}"),
+        String::from("222, 173"),
+        String::from("deadbeef"),
+        String::from("DEADBEEF"),
+    ] {
+        assert!(
+            !output.contains(&secret),
+            "Debug output shows the network secret {secret}"
+        );
+    }
+    assert!(output.contains("[REDACTED]"));
 }

@@ -34,8 +34,8 @@ use std::time::Duration;
 use domain::base::Message;
 use embassy_time::{Instant, Timer};
 use matter_rs_engine::{
-    Commissionable, CommissionableFilter, DeviceTypeId, Discriminator, NodeId, ProductId, VendorId,
-    Window,
+    Commissionable, CommissionableFilter, DeviceTypeId, Discriminator, Error, Medium, NodeId,
+    ProductId, SearchOver, VendorId, Window,
 };
 use rs_matter::Matter;
 use rs_matter::crypto::Crypto;
@@ -43,6 +43,8 @@ use rs_matter::error::Error as RsError;
 use rs_matter::transport::network::mdns::builtin::parse_into_answer;
 use rs_matter::transport::network::mdns::{CommissionableFilter as BrowseFilter, MdnsBrowseQuery};
 use rs_matter::transport::network::{Address, NetworkReceive};
+#[cfg(feature = "ble-transport")]
+use rs_matter::utils::futures::join;
 use rs_matter::utils::futures::{Either, select};
 
 use super::interact::Link;
@@ -390,6 +392,7 @@ impl Discovery {
             device_type,
             device_name,
             window: open,
+            medium: Medium::Network,
         };
         for collector in collectors.iter() {
             collector.add(&device);
@@ -475,6 +478,52 @@ impl<'a, C: Crypto> Link<'a, C> {
         let end = Instant::now() + timer_duration(window);
         self.ask(&browse_query(&filter), end, 2).await;
         collecting.collector.devices()
+    }
+
+    /// The commissionable devices seen where `search` says within `window`. Without a radio
+    /// that can be used, a discovery over Bluetooth only fails, and one over both lists what
+    /// is on the network.
+    pub(crate) async fn discover_over(
+        self,
+        filter: CommissionableFilter,
+        window: Duration,
+        search: SearchOver,
+    ) -> Result<Vec<Commissionable>, Error> {
+        #[cfg(feature = "ble-transport")]
+        {
+            let network = async {
+                if search.network() {
+                    self.discover(filter, window).await
+                } else {
+                    Vec::new()
+                }
+            };
+            let bluetooth = async {
+                if search.bluetooth() {
+                    self.bluetooth.discover(filter, window).await
+                } else {
+                    Ok(Vec::new())
+                }
+            };
+            let (mut found, over_bluetooth) = join(network, bluetooth).await;
+            match over_bluetooth {
+                Ok(seen) => found.extend(seen),
+                Err(error) if search.network() => {
+                    log::debug!("discovery on the network only: {error}");
+                }
+                Err(error) => return Err(error),
+            }
+            Ok(found)
+        }
+        #[cfg(not(feature = "ble-transport"))]
+        {
+            if !search.network() {
+                return Err(Error::BluetoothUnavailable(
+                    matter_rs_engine::BluetoothFault::NotSupported,
+                ));
+            }
+            Ok(self.discover(filter, window).await)
+        }
     }
 
     /// Begins a search for the devices with `discriminator`. Nothing is asked before the

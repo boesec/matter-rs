@@ -10,17 +10,20 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use matter_rs_engine::contract::controller::{
-    CONTROLLER_CASES, ControllerFixture, ControllerUnderTest, DeviceUnderControl,
-    NodeUnderController, OtherAdmin,
+    BluetoothLight, BluetoothUnderTest, CONTROLLER_CASES, ControllerFixture, ControllerUnderTest,
+    DeviceUnderControl, LightNetwork, NodeUnderController, OtherAdmin,
 };
-use matter_rs_engine::testing::{FakeControllerEngine, FakeDevice, FakeDeviceConfig, light};
+use matter_rs_engine::testing::{
+    FakeControllerEngine, FakeDevice, FakeDeviceConfig, FakeReach, light,
+};
 use matter_rs_engine::{
     AttestationFinding, AttestationFindingKind, AttestationPolicy, AttestationTrust,
-    AttributeOutcome, AttributePath, AttributeReport, AttributeWrite, BoxFuture, CommandPath,
-    Commissionable, CommissionableFilter, CommissionedNode, ConcreteAttributePath,
-    ControllerCapabilities, ControllerEngine, ControllerEvent, ControllerFabricInfo,
-    ControllerIdentity, ControllerRunning, EndpointId, Error, FabricIndex, InvokeResult,
-    MIN_WINDOW_TIMEOUT, NodeFabric, NodeId, OpenedWindow, PairingTarget, Storage, SubscribeRequest,
+    AttributeOutcome, AttributePath, AttributeReport, AttributeWrite, BluetoothFault,
+    BluetoothState, BoxFuture, CommandPath, Commissionable, CommissionableFilter, CommissionedNode,
+    CommissioningOptions, ConcreteAttributePath, ControllerCapabilities, ControllerEngine,
+    ControllerEvent, ControllerFabricInfo, ControllerIdentity, ControllerRunning, EndpointId,
+    Error, FabricIndex, InvokeResult, MIN_WINDOW_TIMEOUT, NetworkCredentials, NetworkKind,
+    NodeFabric, NodeId, OpenedWindow, PairingTarget, SearchOver, Storage, SubscribeRequest,
     SubscriptionId, Value, VendorId, WriteResult,
 };
 
@@ -59,6 +62,14 @@ enum Fault {
     HidesOtherFabrics,
     /// Hands out the codes of its first window for every later one.
     ReusesTheWindowCodes,
+    /// Gives a device that needs a network one nobody offered.
+    InventsTheNetwork,
+    /// Reports a missing radio as a commissioning that failed.
+    HidesTheMissingRadio,
+    /// Puts the credentials into the error for a network the device could not join.
+    LeaksTheNetwork,
+    /// Says that a device it did not find over Bluetooth failed to answer.
+    BlursTheSearch,
 }
 
 /// The fake controller engine as the suite sees it. The limits are small so that the capacity
@@ -128,9 +139,13 @@ struct FakeFixture {
 
 impl FakeFixture {
     fn add_light(&self) -> FakeLight {
+        self.add_light_reached(FakeReach::Network)
+    }
+
+    fn add_light_reached(&self, reach: FakeReach) -> FakeLight {
         let discriminator = self.next_discriminator.get();
         self.next_discriminator.set(discriminator + 1);
-        let mut config = FakeDeviceConfig::light(discriminator);
+        let mut config = FakeDeviceConfig::light(discriminator).reached(reach);
         config.findings = self
             .findings
             .iter()
@@ -180,6 +195,84 @@ impl ControllerFixture for FakeFixture {
 
     fn pass_time(&self, duration: Duration) {
         self.fake.advance(duration);
+    }
+
+    fn bluetooth(&self) -> Option<Box<dyn BluetoothUnderTest + '_>> {
+        for kind in [NetworkKind::Wifi, NetworkKind::Thread] {
+            self.fake.accept_network(world_network(kind));
+        }
+        Some(Box::new(FakeBluetooth(self)))
+    }
+}
+
+/// The networks of the fake's world.
+fn world_network(kind: NetworkKind) -> NetworkCredentials {
+    match kind {
+        NetworkKind::Thread => NetworkCredentials::thread(vec![0x0E, 0x08, 0x54, 0x68, 0x72]),
+        _ => NetworkCredentials::wifi("contract-net", "contract-password"),
+    }
+}
+
+struct FakeBluetooth<'a>(&'a FakeFixture);
+
+impl BluetoothUnderTest for FakeBluetooth<'_> {
+    fn light(&self, network: LightNetwork) -> Box<dyn BluetoothLight> {
+        Box::new(self.0.add_light_reached(FakeReach::Bluetooth {
+            network: network.kind(),
+        }))
+    }
+
+    fn slow_light(&self, network: LightNetwork) -> Box<dyn BluetoothLight> {
+        let light = self.0.add_light_reached(FakeReach::Bluetooth {
+            network: network.kind(),
+        });
+        light.device.set_step_delay(Duration::from_secs(1));
+        Box::new(light)
+    }
+
+    fn network(&self, kind: NetworkKind) -> NetworkCredentials {
+        world_network(kind)
+    }
+
+    fn refused_network(&self, kind: NetworkKind) -> NetworkCredentials {
+        match kind {
+            NetworkKind::Thread => NetworkCredentials::thread(vec![0x0E, 0x08, 0x4F, 0x74, 0x68]),
+            // The network of the world with another password.
+            _ => NetworkCredentials::wifi("contract-net", "another-password"),
+        }
+    }
+
+    fn unplug(&self) {
+        self.0
+            .fake
+            .set_bluetooth(BluetoothState::Unavailable(BluetoothFault::NoAdapter));
+    }
+
+    fn plug(&self) {
+        self.0.fake.set_bluetooth(BluetoothState::Ready);
+    }
+
+    fn is_idle(&self) -> bool {
+        self.0.fake.bluetooth_is_idle()
+    }
+}
+
+impl BluetoothLight for FakeLight {
+    fn pairing_target(&self) -> PairingTarget {
+        // A device in radio range has no address to be found at.
+        PairingTarget::Code(self.device.manual_code())
+    }
+
+    fn attestation_findings(&self) -> Vec<AttestationFindingKind> {
+        self.findings.to_vec()
+    }
+
+    fn endpoint(&self) -> EndpointId {
+        light::ENDPOINT
+    }
+
+    fn holds_fabric_material(&self) -> bool {
+        !self.device.fabric_indices().is_empty()
     }
 }
 
@@ -354,7 +447,30 @@ fn controller_contract_uses_only_the_facade() {
 /// rule, and the cases about other rules still pass.
 #[test]
 fn broken_engines_fail_the_suite() {
-    let expectations: [(Fault, &[&str], &[&str]); 6] = [
+    let expectations: [(Fault, &[&str], &[&str]); 10] = [
+        (
+            Fault::InventsTheNetwork,
+            &["missing_network_credentials_are_refused_before_the_fabric"],
+            &[
+                "bluetooth_commissioning_gives_the_device_its_network",
+                "refused_network_is_named_and_rolled_back",
+            ],
+        ),
+        (
+            Fault::HidesTheMissingRadio,
+            &["bluetooth_that_is_not_available_is_named_and_the_network_goes_on"],
+            &["bluetooth_device_that_is_not_there_is_not_found"],
+        ),
+        (
+            Fault::LeaksTheNetwork,
+            &["refused_network_is_named_and_rolled_back"],
+            &["missing_network_credentials_are_refused_before_the_fabric"],
+        ),
+        (
+            Fault::BlursTheSearch,
+            &["bluetooth_device_that_is_not_there_is_not_found"],
+            &["bluetooth_that_is_not_available_is_named_and_the_network_goes_on"],
+        ),
         (
             Fault::HidesOtherFabrics,
             &[
@@ -461,20 +577,34 @@ impl ControllerRunning for FaultyRunning {
         self.inner.fabric()
     }
 
-    fn discover(
+    fn discover_over(
         &self,
         filter: CommissionableFilter,
         window: Duration,
+        search: SearchOver,
     ) -> BoxFuture<'_, Result<Vec<Commissionable>, Error>> {
-        self.inner.discover(filter, window)
+        self.inner.discover_over(filter, window, search)
     }
 
-    fn commission(
+    fn bluetooth(&self) -> BoxFuture<'_, Result<BluetoothState, Error>> {
+        self.inner.bluetooth()
+    }
+
+    fn commission_with(
         &self,
         target: PairingTarget,
         node: NodeId,
         policy: AttestationPolicy,
+        mut options: CommissioningOptions,
     ) -> BoxFuture<'_, Result<CommissionedNode, Error>> {
+        if self.fault == Fault::InventsTheNetwork {
+            for kind in [NetworkKind::Wifi, NetworkKind::Thread] {
+                if options.network(kind).is_none() {
+                    options = options.with_network(world_network(kind));
+                }
+            }
+        }
+        let offered = options.networks.clone();
         let policy = if self.fault == Fault::IgnoresThePolicy {
             AttestationPolicy::accepting(AttestationFindingKind::ALL)
         } else {
@@ -485,12 +615,47 @@ impl ControllerRunning for FaultyRunning {
             _ => None,
         };
         Box::pin(async move {
-            match self.inner.commission(target, node, policy).await {
-                Err(Error::InvalidPairingCode) if leaked.is_some() => Err(Error::Engine(format!(
-                    "{} is no pairing code",
-                    leaked.unwrap_or_default()
-                ))),
-                other => other,
+            let outcome = self
+                .inner
+                .commission_with(target, node, policy, options)
+                .await;
+            match (outcome, self.fault) {
+                (Err(Error::InvalidPairingCode), _) if leaked.is_some() => Err(Error::Engine(
+                    format!("{} is no pairing code", leaked.unwrap_or_default()),
+                )),
+                (Err(Error::BluetoothUnavailable(fault)), Fault::HidesTheMissingRadio) => {
+                    Err(Error::CommissioningFailed {
+                        node,
+                        step: matter_rs_engine::CommissioningStep::Discovering,
+                        reason: fault.to_string(),
+                    })
+                }
+                (Err(Error::DeviceNotFound(node)), Fault::BlursTheSearch) => {
+                    Err(Error::CommissioningFailed {
+                        node,
+                        step: matter_rs_engine::CommissioningStep::Discovering,
+                        reason: String::from("the device did not answer"),
+                    })
+                }
+                (Err(Error::NetworkRefused { node, kind, .. }), Fault::LeaksTheNetwork) => {
+                    let shown = offered
+                        .iter()
+                        .filter(|network| network.kind() == kind)
+                        .map(|network| match network {
+                            NetworkCredentials::Wifi { password, .. } => password.expose().clone(),
+                            NetworkCredentials::Thread { dataset } => {
+                                format!("{:?}", dataset.expose())
+                            }
+                            _ => String::new(),
+                        })
+                        .collect::<String>();
+                    Err(Error::NetworkRefused {
+                        node,
+                        kind,
+                        reason: format!("{shown} was not accepted"),
+                    })
+                }
+                (other, _) => other,
             }
         })
     }

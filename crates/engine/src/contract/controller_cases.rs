@@ -16,16 +16,17 @@ use std::thread;
 
 use super::RecordingStorage;
 use super::controller::{
-    ControllerFixture, ControllerUnderTest, DeviceUnderControl, StartedController,
-    accepting_policy, commission, drain_stopped, run, run_passing_time, start_controller,
-    stop_and_drain, wait_for_event,
+    BluetoothLight, BluetoothUnderTest, ControllerFixture, ControllerUnderTest, DeviceUnderControl,
+    LightNetwork, StartedController, accepting_policy, commission, drain_stopped, run,
+    run_passing_time, start_controller, stop_and_drain, wait_for_event,
 };
 use crate::controller::{
     AttestationPolicy, AttributeOutcome, AttributePath, AttributeReport, AttributeWrite,
-    CommandPath, CommissionableFilter, CommissioningStep, ConcreteAttributePath, ControllerEvent,
-    ControllerIdentity, ControllerRunning, Discriminator, InvokeResult, MAX_FABRIC_LABEL_LEN,
-    MAX_WINDOW_TIMEOUT, MIN_WINDOW_TIMEOUT, NodeFabric, OpenedWindow, PairingTarget,
-    SubscribeRequest,
+    BluetoothFault, BluetoothState, CommandPath, CommissionableFilter, CommissioningOptions,
+    CommissioningStep, ConcreteAttributePath, ControllerEvent, ControllerIdentity,
+    ControllerRunning, Discriminator, InvokeResult, MAX_FABRIC_LABEL_LEN, MAX_WINDOW_TIMEOUT,
+    MIN_WINDOW_TIMEOUT, Medium, NetworkCredentials, NetworkKind, NodeFabric, OpenedWindow,
+    PairingTarget, SearchOver, SubscribeRequest,
 };
 use crate::engine::Window;
 use crate::error::Error;
@@ -1828,4 +1829,559 @@ pub fn device_of_another_administrator_is_joined_through_its_window(eut: &dyn Co
     );
     assert!(light.on_off());
     stop_and_drain(eut, &controller);
+}
+
+/// The policy that accepts exactly what an attestation check finds on `light`.
+fn accepting_bluetooth_policy(light: &dyn BluetoothLight) -> AttestationPolicy {
+    AttestationPolicy::accepting(light.attestation_findings())
+}
+
+/// Looks over Bluetooth only and offers both networks of the world, so that the engine has
+/// to pick the one the device joins.
+fn bluetooth_options(bluetooth: &dyn BluetoothUnderTest) -> CommissioningOptions {
+    CommissioningOptions::new()
+        .over(SearchOver::Bluetooth)
+        .with_network(bluetooth.network(NetworkKind::Thread))
+        .with_network(bluetooth.network(NetworkKind::Wifi))
+}
+
+/// The `OnOff` value the controller reads from a light that was commissioned over Bluetooth.
+fn read_bluetooth_light(
+    eut: &dyn ControllerUnderTest,
+    fixture: &dyn ControllerFixture,
+    controller: &dyn ControllerRunning,
+    node: NodeId,
+    light: &dyn BluetoothLight,
+) -> Value {
+    let path = ConcreteAttributePath::new(light.endpoint(), ON_OFF, ON_OFF_ATTRIBUTE);
+    let reports = run_passing_time(eut, fixture, controller.read(node, vec![path.into()]))
+        .expect("the read succeeds");
+    match &report_for(&reports, path).outcome {
+        AttributeOutcome::Value { value, .. } => value.clone(),
+        AttributeOutcome::Status(status) => panic!("OnOff was answered with status {status}"),
+    }
+}
+
+/// The steps reported for `node` among `events`, in the order they came.
+fn steps_of(events: &[ControllerEvent], node: NodeId) -> Vec<CommissioningStep> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            ControllerEvent::CommissioningStep { node: of, step } if *of == node => Some(*step),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Pulls the events up to the step that completes the commissioning of `node` and returns
+/// every step reported for `node`, that one included.
+fn steps_until_complete(
+    eut: &dyn ControllerUnderTest,
+    fixture: &dyn ControllerFixture,
+    controller: &dyn ControllerRunning,
+    node: NodeId,
+) -> Vec<CommissioningStep> {
+    let (mut events, last) = wait_for_event(eut, fixture, controller, |event| {
+        matches!(event, ControllerEvent::CommissioningStep { node: of, step }
+            if *of == node && *step == CommissioningStep::Completing)
+    });
+    events.push(last);
+    steps_of(&events, node)
+}
+
+/// Rule "Bluetooth is a second way to a device, and optional", the way itself: a light that
+/// joins Wi-Fi, one that joins Thread and one with a cable are each commissioned over
+/// Bluetooth; the engine picks the network of the device's kind among those on offer, the
+/// steps are reported in order with those of Bluetooth and of the network where they belong,
+/// the device answers on the network as the node it was made, and the radio is idle again.
+pub fn bluetooth_commissioning_gives_the_device_its_network(eut: &dyn ControllerUnderTest) {
+    let fixture = eut.fixture();
+    let started = start_controller(eut, &*fixture, fixture.storage());
+    let controller = &*started;
+    let Some(bluetooth) = fixture.bluetooth() else {
+        // An engine without Bluetooth has no such way; what it says instead is pinned by
+        // `bluetooth_that_is_not_available_is_named_and_the_network_goes_on`.
+        stop_and_drain(eut, &started);
+        return;
+    };
+    assert_eq!(
+        run(eut, controller.bluetooth()),
+        Ok(BluetoothState::Ready),
+        "the radio of the fixture is there"
+    );
+
+    let networks = [
+        LightNetwork::Wifi,
+        LightNetwork::Thread,
+        LightNetwork::Cable,
+    ];
+    for (node, network) in (0x21_u64..).map(NodeId::new).zip(networks) {
+        let light = bluetooth.light(network);
+        let commissioned = run_passing_time(
+            eut,
+            &*fixture,
+            controller.commission_with(
+                light.pairing_target(),
+                node,
+                accepting_bluetooth_policy(&*light),
+                bluetooth_options(&*bluetooth),
+            ),
+        )
+        .unwrap_or_else(|error| panic!("the {network:?} light is commissioned: {error:?}"));
+        assert_eq!(commissioned.node, node);
+
+        let steps = steps_until_complete(eut, &*fixture, controller, node);
+        assert!(
+            steps.windows(2).all(|pair| pair[0] < pair[1]),
+            "the steps of the {network:?} light ascend, each once: {steps:?}"
+        );
+        assert_eq!(
+            steps.get(..2),
+            Some(
+                &[
+                    CommissioningStep::Discovering,
+                    CommissioningStep::ConnectingBluetooth
+                ][..]
+            ),
+            "the {network:?} light is looked for and connected to over Bluetooth: {steps:?}"
+        );
+        let network_steps = [
+            CommissioningStep::ConfiguringNetwork,
+            CommissioningStep::JoiningNetwork,
+        ];
+        for step in network_steps {
+            assert_eq!(
+                steps.contains(&step),
+                network.kind().is_some(),
+                "{step} is a step of a device that joins a network with credentials, and of \
+                 no other; the {network:?} light: {steps:?}"
+            );
+        }
+
+        assert_eq!(
+            read_bluetooth_light(eut, &*fixture, controller, node, &*light),
+            Value::Bool(false),
+            "the {network:?} light answers on the network"
+        );
+        assert!(
+            bluetooth.is_idle(),
+            "the commissioning of the {network:?} light left a scan or a connection behind"
+        );
+    }
+    stop_and_drain(eut, &started);
+}
+
+/// Rule "Bluetooth is a second way to a device, and optional", without a radio: an engine
+/// that has no Bluetooth, or whose adapter is gone, says which it is; looking and
+/// commissioning over Bluetooth alone fail with that reason, and over both they go on over
+/// the network. An adapter that comes back is used.
+pub fn bluetooth_that_is_not_available_is_named_and_the_network_goes_on(
+    eut: &dyn ControllerUnderTest,
+) {
+    let fixture = eut.fixture();
+    let started = start_controller(eut, &*fixture, fixture.storage());
+    let controller = &*started;
+    let light = fixture.light();
+    let policy = accepting_policy(&*light);
+    let bluetooth = fixture.bluetooth();
+    let fault = match &bluetooth {
+        None => BluetoothFault::NotSupported,
+        Some(bluetooth) => {
+            bluetooth.unplug();
+            BluetoothFault::NoAdapter
+        }
+    };
+
+    assert_eq!(
+        run(eut, controller.bluetooth()),
+        Ok(BluetoothState::Unavailable(fault)),
+        "the engine says why it has no Bluetooth"
+    );
+    let window = Duration::from_secs(2);
+    assert_refused(
+        &run_passing_time(
+            eut,
+            &*fixture,
+            controller.discover_over(
+                CommissionableFilter::default(),
+                window,
+                SearchOver::Bluetooth,
+            ),
+        ),
+        "looking over Bluetooth without a radio",
+        |error| *error == Error::BluetoothUnavailable(fault),
+    );
+    let target = light.pairing_target();
+    let by_address = matches!(target, PairingTarget::Address { .. });
+    assert_refused(
+        &run_passing_time(
+            eut,
+            &*fixture,
+            controller.commission_with(
+                target,
+                NODE,
+                policy.clone(),
+                CommissioningOptions::new().over(SearchOver::Bluetooth),
+            ),
+        ),
+        "commissioning over Bluetooth without a radio",
+        |error| {
+            if by_address {
+                // An address is never looked for over Bluetooth, radio or not.
+                matches!(error, Error::InvalidRequest { .. })
+            } else {
+                *error == Error::BluetoothUnavailable(fault)
+            }
+        },
+    );
+
+    let found = run_passing_time(
+        eut,
+        &*fixture,
+        controller.discover_over(CommissionableFilter::default(), window, SearchOver::Both),
+    )
+    .expect("looking over both goes on over the network");
+    assert!(
+        found.iter().all(|device| device.medium == Medium::Network),
+        "without a radio nothing is seen over Bluetooth: {found:?}"
+    );
+    assert!(!found.is_empty(), "the light on the network is seen");
+    run_passing_time(
+        eut,
+        &*fixture,
+        controller.commission_with(
+            light.pairing_target(),
+            NODE,
+            policy,
+            CommissioningOptions::new().over(SearchOver::Both),
+        ),
+    )
+    .expect("commissioning over both goes on over the network");
+    let steps = steps_until_complete(eut, &*fixture, controller, NODE);
+    assert!(
+        !steps.iter().any(|step| step.is_bluetooth_only()),
+        "the refused attempt reported no step, and the other took none of Bluetooth: {steps:?}"
+    );
+    let (value, _) = read_on_off(eut, controller, NODE, &*light);
+    assert_eq!(value, Value::Bool(false));
+
+    if let Some(bluetooth) = &bluetooth {
+        bluetooth.plug();
+        assert_eq!(
+            run(eut, controller.bluetooth()),
+            Ok(BluetoothState::Ready),
+            "an adapter that comes back is seen"
+        );
+    }
+    stop_and_drain(eut, &started);
+}
+
+/// Rule "Bluetooth is a second way to a device, and optional", a device that is not there: a
+/// light that is on the network only is not found where only Bluetooth is looked at, the
+/// error says so, the radio is idle afterwards, and over both the same light is found.
+pub fn bluetooth_device_that_is_not_there_is_not_found(eut: &dyn ControllerUnderTest) {
+    let fixture = eut.fixture();
+    let started = start_controller(eut, &*fixture, fixture.storage());
+    let controller = &*started;
+    let light = fixture.light();
+    let (Some(bluetooth), PairingTarget::Code(_)) = (fixture.bluetooth(), light.pairing_target())
+    else {
+        // Without a radio nothing is looked for there, and an address is not looked for.
+        stop_and_drain(eut, &started);
+        return;
+    };
+    let policy = accepting_policy(&*light);
+
+    assert_refused(
+        &run_passing_time(
+            eut,
+            &*fixture,
+            controller.commission_with(
+                light.pairing_target(),
+                NODE,
+                policy.clone(),
+                CommissioningOptions::new().over(SearchOver::Bluetooth),
+            ),
+        ),
+        "commissioning a device that is not in radio range over Bluetooth",
+        |error| *error == Error::DeviceNotFound(NODE),
+    );
+    assert!(bluetooth.is_idle(), "the search left a scan behind");
+
+    run_passing_time(
+        eut,
+        &*fixture,
+        controller.commission_with(
+            light.pairing_target(),
+            NODE,
+            policy,
+            CommissioningOptions::new().over(SearchOver::Both),
+        ),
+    )
+    .expect("over both the light is found on the network");
+    assert!(bluetooth.is_idle(), "the search left a scan behind");
+    let (value, _) = read_on_off(eut, controller, NODE, &*light);
+    assert_eq!(value, Value::Bool(false));
+    stop_and_drain(eut, &started);
+}
+
+/// Rule "Bluetooth is a second way to a device, and optional", a device nobody has a network
+/// for: it is refused with the kind of network it needs before anything of the fabric is
+/// installed on it, no step past the look at the device is reported, and it is commissioned
+/// at once when the network is offered.
+pub fn missing_network_credentials_are_refused_before_the_fabric(eut: &dyn ControllerUnderTest) {
+    let fixture = eut.fixture();
+    let started = start_controller(eut, &*fixture, fixture.storage());
+    let controller = &*started;
+    let Some(bluetooth) = fixture.bluetooth() else {
+        stop_and_drain(eut, &started);
+        return;
+    };
+
+    let cases = [
+        (LightNetwork::Wifi, NetworkKind::Wifi, NetworkKind::Thread),
+        (LightNetwork::Thread, NetworkKind::Thread, NetworkKind::Wifi),
+    ];
+    for (node, (network, kind, other)) in (0x31_u64..).map(NodeId::new).zip(cases) {
+        let light = bluetooth.light(network);
+        let policy = accepting_bluetooth_policy(&*light);
+        // The network of the other kind is on offer: it is of no use to this device.
+        let without = CommissioningOptions::new()
+            .over(SearchOver::Bluetooth)
+            .with_network(bluetooth.network(other));
+        assert_refused(
+            &run_passing_time(
+                eut,
+                &*fixture,
+                controller.commission_with(light.pairing_target(), node, policy.clone(), without),
+            ),
+            "commissioning a device that needs a network nobody offered",
+            |error| *error == Error::NetworkCredentialsMissing { node, kind },
+        );
+        assert!(
+            !light.holds_fabric_material(),
+            "the refused {network:?} light got something of the fabric"
+        );
+        assert!(bluetooth.is_idle(), "the refusal left a connection behind");
+
+        run_passing_time(
+            eut,
+            &*fixture,
+            controller.commission_with(
+                light.pairing_target(),
+                node,
+                policy,
+                bluetooth_options(&*bluetooth),
+            ),
+        )
+        .expect("the refused device is commissionable at once");
+        let steps = steps_until_complete(eut, &*fixture, controller, node);
+        let second = steps
+            .iter()
+            .rposition(|step| *step == CommissioningStep::Discovering)
+            .expect("the second attempt looked for the device");
+        let refused = &steps[..second];
+        assert!(
+            refused
+                .iter()
+                .all(|step| *step <= CommissioningStep::ReadingDeviceInfo),
+            "the refused attempt went past the look at the device: {refused:?}"
+        );
+        assert_eq!(
+            read_bluetooth_light(eut, &*fixture, controller, node, &*light),
+            Value::Bool(false)
+        );
+    }
+    stop_and_drain(eut, &started);
+}
+
+/// The texts of `network` that must appear nowhere.
+fn secrets_of(network: &NetworkCredentials) -> Vec<String> {
+    match network {
+        NetworkCredentials::Wifi { ssid, password } => {
+            vec![ssid.expose().clone(), password.expose().clone()]
+        }
+        NetworkCredentials::Thread { dataset } => {
+            let hex = |upper: bool| {
+                dataset
+                    .expose()
+                    .iter()
+                    .map(|byte| {
+                        if upper {
+                            format!("{byte:02X}")
+                        } else {
+                            format!("{byte:02x}")
+                        }
+                    })
+                    .collect::<String>()
+            };
+            vec![hex(false), hex(true), format!("{:?}", dataset.expose())]
+        }
+    }
+}
+
+/// Rule "Bluetooth is a second way to a device, and optional", a network the device cannot
+/// join: the error names the kind of network and shows nothing of the credentials, the radio
+/// is idle afterwards, and the device is commissioned at once with the right network.
+pub fn refused_network_is_named_and_rolled_back(eut: &dyn ControllerUnderTest) {
+    let fixture = eut.fixture();
+    let started = start_controller(eut, &*fixture, fixture.storage());
+    let controller = &*started;
+    let Some(bluetooth) = fixture.bluetooth() else {
+        stop_and_drain(eut, &started);
+        return;
+    };
+
+    let cases = [
+        (LightNetwork::Wifi, NetworkKind::Wifi),
+        (LightNetwork::Thread, NetworkKind::Thread),
+    ];
+    for (node, (network, kind)) in (0x41_u64..).map(NodeId::new).zip(cases) {
+        let light = bluetooth.light(network);
+        let policy = accepting_bluetooth_policy(&*light);
+        let wrong = bluetooth.refused_network(kind);
+        let secrets: Vec<String> = secrets_of(&wrong)
+            .into_iter()
+            .filter(|secret| !secret.is_empty())
+            .collect();
+        let refused = run_passing_time(
+            eut,
+            &*fixture,
+            controller.commission_with(
+                light.pairing_target(),
+                node,
+                policy.clone(),
+                CommissioningOptions::new()
+                    .over(SearchOver::Bluetooth)
+                    .with_network(wrong),
+            ),
+        );
+        assert_refused(
+            &refused,
+            "commissioning with a network the device cannot join",
+            |error| {
+                matches!(error, Error::NetworkRefused { node: of, kind: refused, .. }
+                    if *of == node && *refused == kind)
+            },
+        );
+        let shown = refused.map_or_else(|error| format!("{error} {error:?}"), |_| String::new());
+        for secret in &secrets {
+            assert!(
+                !shown.contains(secret.as_str()),
+                "the error shows the network it was about"
+            );
+        }
+        assert!(bluetooth.is_idle(), "the failure left a connection behind");
+
+        run_passing_time(
+            eut,
+            &*fixture,
+            controller.commission_with(
+                light.pairing_target(),
+                node,
+                policy,
+                bluetooth_options(&*bluetooth),
+            ),
+        )
+        .expect("the device is commissionable at once with the right network");
+        assert_eq!(
+            read_bluetooth_light(eut, &*fixture, controller, node, &*light),
+            Value::Bool(false)
+        );
+    }
+    stop_and_drain(eut, &started);
+}
+
+/// Rule "Bluetooth is a second way to a device, and optional", its end: a commissioning over
+/// Bluetooth that is cancelled in any of its steps resolves as cancelled, leaves no scan and
+/// no connection behind and leaves the device commissionable, which the next attempt shows.
+/// A cancel that comes when the device is being told that it is complete may be too late;
+/// then the device is commissioned.
+pub fn bluetooth_cancel_in_every_step_leaves_nothing_behind(eut: &dyn ControllerUnderTest) {
+    let fixture = eut.fixture();
+    let started = start_controller(eut, &*fixture, fixture.storage());
+    let controller = &*started;
+    let Some(bluetooth) = fixture.bluetooth() else {
+        stop_and_drain(eut, &started);
+        return;
+    };
+    let options = bluetooth_options(&*bluetooth);
+
+    let mut light = bluetooth.slow_light(LightNetwork::Wifi);
+    for at in CommissioningStep::ALL {
+        let policy = accepting_bluetooth_policy(&*light);
+        let (outcome, cancelled_in) = thread::scope(|scope| {
+            let target = light.pairing_target();
+            let options = options.clone();
+            let commissioning = scope.spawn(move || {
+                run(
+                    eut,
+                    controller.commission_with(target, NODE, policy, options),
+                )
+            });
+            // This attempt begins with its search; what an earlier attempt still reported
+            // after its cancel comes before that.
+            let mut step = CommissioningStep::Discovering;
+            wait_for_event(eut, &*fixture, controller, |event| {
+                matches!(event, ControllerEvent::CommissioningStep { node, step: begun }
+                    if *node == NODE && *begun == step)
+            });
+            // The first step that is `at` or comes after it: an engine may leave a step out.
+            if at > step {
+                let (_, event) = wait_for_event(eut, &*fixture, controller, |event| {
+                    matches!(event, ControllerEvent::CommissioningStep { node, step }
+                        if *node == NODE && *step >= at)
+                });
+                let ControllerEvent::CommissioningStep { step: reached, .. } = event else {
+                    unreachable!("the wait returned another event");
+                };
+                step = reached;
+            }
+            // Whether the cancel still found the commissioning shows in how it ended.
+            let _ = run(eut, controller.cancel_commissioning(NODE));
+            (
+                commissioning
+                    .join()
+                    .expect("the commissioning thread ended"),
+                step,
+            )
+        });
+        match outcome {
+            Err(Error::CommissioningCancelled(node)) => assert_eq!(node, NODE),
+            Ok(_) => {
+                assert!(
+                    cancelled_in >= CommissioningStep::FindingOperational,
+                    "a cancel while {cancelled_in} was ignored"
+                );
+                // Too late: the device is commissioned. It is given back, and the steps
+                // that are left are cancelled on a new one.
+                run_passing_time(eut, &*fixture, controller.decommission(NODE))
+                    .expect("the device that was commissioned after all is given back");
+                light = bluetooth.slow_light(LightNetwork::Wifi);
+            }
+            Err(other) => panic!("a cancel while {cancelled_in} ended with {other:?}"),
+        }
+        assert!(
+            bluetooth.is_idle(),
+            "a cancel while {cancelled_in} left a scan or a connection behind"
+        );
+    }
+
+    run_passing_time(
+        eut,
+        &*fixture,
+        controller.commission_with(
+            light.pairing_target(),
+            NODE,
+            accepting_bluetooth_policy(&*light),
+            options,
+        ),
+    )
+    .expect("the device is commissionable after every cancel");
+    assert_eq!(
+        read_bluetooth_light(eut, &*fixture, controller, NODE, &*light),
+        Value::Bool(false)
+    );
+    assert!(bluetooth.is_idle());
+    stop_and_drain(eut, &started);
 }

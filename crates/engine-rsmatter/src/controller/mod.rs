@@ -29,22 +29,27 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use matter_rs_engine::{
-    AttestationPolicy, AttestationTrust, AttributePath, AttributeReport, AttributeWrite, BoxFuture,
-    CommandPath, Commissionable, CommissionableFilter, CommissionedNode, ControllerCapabilities,
-    ControllerEvent, ControllerFabricInfo, ControllerIdentity, ControllerRunning, Error,
-    FabricIndex, InvokeResult, NodeFabric, NodeId, OpenedWindow, PairingTarget, StopReason,
-    SubscribeRequest, SubscriptionId, Value, WriteResult,
+    AttestationPolicy, AttestationTrust, AttributePath, AttributeReport, AttributeWrite,
+    BluetoothState, BoxFuture, CommandPath, Commissionable, CommissionableFilter, CommissionedNode,
+    CommissioningOptions, ControllerCapabilities, ControllerEvent, ControllerFabricInfo,
+    ControllerIdentity, ControllerRunning, Error, FabricIndex, InvokeResult, NodeFabric, NodeId,
+    OpenedWindow, PairingTarget, SearchOver, StopReason, SubscribeRequest, SubscriptionId, Value,
+    WriteResult,
 };
 
 use crate::channel::{Reply, Request, Shared};
 
 pub(crate) mod admin;
 pub(crate) mod attestation;
+#[cfg(feature = "ble-transport")]
+pub(crate) mod bluetooth;
 pub(crate) mod commission;
 pub(crate) mod discovery;
 pub(crate) mod fabric;
 pub(crate) mod gate;
 pub(crate) mod interact;
+#[cfg(feature = "ble-transport")]
+pub(crate) mod network_setup;
 pub(crate) mod signal;
 pub(crate) mod state;
 
@@ -352,12 +357,16 @@ pub(crate) enum Command {
     Discover {
         filter: CommissionableFilter,
         window: Duration,
+        search: SearchOver,
         reply: Reply<Result<Vec<Commissionable>, Error>>,
     },
+    /// Whether the controller can use Bluetooth right now.
+    Bluetooth(Reply<Result<BluetoothState, Error>>),
     Commission {
         target: PairingTarget,
         node: NodeId,
         policy: AttestationPolicy,
+        options: CommissioningOptions,
         reply: Reply<Result<CommissionedNode, Error>>,
     },
     CancelCommissioning(NodeId, Reply<Result<(), Error>>),
@@ -426,6 +435,7 @@ impl Command {
             Self::OpenWindow { reply, .. } => reply.complete(Err(error)),
             Self::Fabrics(_, reply) => reply.complete(Err(error)),
             Self::Discover { reply, .. } => reply.complete(Err(error)),
+            Self::Bluetooth(reply) => reply.complete(Err(error)),
             Self::Commission { reply, .. } => reply.complete(Err(error)),
             Self::Read { reply, .. } => reply.complete(Err(error)),
             Self::Write { reply, .. } => reply.complete(Err(error)),
@@ -484,28 +494,36 @@ impl ControllerRunning for ControllerHandle {
         self.command(Command::Fabric)
     }
 
-    fn discover(
+    fn discover_over(
         &self,
         filter: CommissionableFilter,
         window: Duration,
+        search: SearchOver,
     ) -> BoxFuture<'_, Result<Vec<Commissionable>, Error>> {
-        self.command(|reply| Command::Discover {
+        self.command(move |reply| Command::Discover {
             filter,
             window,
+            search,
             reply,
         })
     }
 
-    fn commission(
+    fn bluetooth(&self) -> BoxFuture<'_, Result<BluetoothState, Error>> {
+        self.command(Command::Bluetooth)
+    }
+
+    fn commission_with(
         &self,
         target: PairingTarget,
         node: NodeId,
         policy: AttestationPolicy,
+        options: CommissioningOptions,
     ) -> BoxFuture<'_, Result<CommissionedNode, Error>> {
-        self.command(|reply| Command::Commission {
+        self.command(move |reply| Command::Commission {
             target,
             node,
             policy,
+            options,
             reply,
         })
     }

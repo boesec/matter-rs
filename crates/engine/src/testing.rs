@@ -53,7 +53,7 @@ use crate::value::Value;
 
 pub use controller::{
     FakeAttribute, FakeCluster, FakeCommand, FakeControllerEngine, FakeDevice, FakeDeviceConfig,
-    FakeEffect, FakeEndpoint, FakeInvocation, LIVENESS_ALLOWANCE, light,
+    FakeEffect, FakeEndpoint, FakeInvocation, FakeReach, LIVENESS_ALLOWANCE, light,
 };
 
 /// The global `FeatureMap` attribute, which the fake reports for the Descriptor cluster.
