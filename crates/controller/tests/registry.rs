@@ -798,6 +798,14 @@ impl ControllerRunning for NeverForgets<'_> {
         self.0.fabrics(node)
     }
 
+    fn update_fabric_label(
+        &self,
+        node: NodeId,
+        label: String,
+    ) -> BoxFuture<'_, Result<(), EngineError>> {
+        self.0.update_fabric_label(node, label)
+    }
+
     fn remove_fabric(
         &self,
         node: NodeId,

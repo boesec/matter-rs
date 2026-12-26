@@ -72,6 +72,19 @@
 //! answers. Only the list of nodes is shared; when it cannot be read, [`Registry::load`]
 //! fails with [`Error::CorruptRecord`](crate::Error::CorruptRecord) and leaves it untouched.
 //!
+//! # The controller's name on a node
+//!
+//! With a fabric label set ([`Registry::set_fabric_label`]) the registry names the
+//! controller's fabric on its nodes, so that their other administrators show it with a name.
+//! Whenever the subscription of a node stands and the node reports another label for the
+//! controller's fabric, the registry asks the engine to set it
+//! ([`ControllerRunning::update_fabric_label`](matter_rs_engine::ControllerRunning::update_fabric_label)):
+//! after a commissioning, for a node commissioned earlier and after the label changed. A node
+//! that reports the label is sent nothing, nothing is stored for it, and one subscription
+//! asks once at most. A node that refuses (another of its fabrics has the label, for example)
+//! stays as it is, is logged once and is not asked again by this registry; a node that is not
+//! reached gets the label with its next subscription.
+//!
 //! # Events of the devices
 //!
 //! Events are handed to the consumer ([`RegistryEvent::Events`]) and not kept. The highest
@@ -120,6 +133,7 @@ use matter_rs_engine::{
 
 mod driver;
 pub mod exposure;
+mod fabric_label;
 mod model;
 pub mod record;
 pub mod structure;

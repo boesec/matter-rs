@@ -1,7 +1,7 @@
 //! The registry for an async product: the model driven by the subscription manager, the
 //! engine and the injected timer.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
@@ -33,6 +33,23 @@ struct PendingRead<'a> {
     node: NodeId,
     epoch: u64,
     call: BoxFuture<'a, Result<Vec<AttributeReport>, EngineError>>,
+}
+
+/// A change of a node's fabric label in flight.
+struct PendingLabel<'a> {
+    node: NodeId,
+    call: BoxFuture<'a, Result<(), EngineError>>,
+}
+
+/// Whether the node itself refused the label. Anything else, a node that is not reached
+/// above all, says nothing about the next attempt.
+const fn refused(error: &EngineError) -> bool {
+    matches!(
+        error,
+        EngineError::FabricLabelConflict(_)
+            | EngineError::FabricLabelRefused { .. }
+            | EngineError::InteractionRefused { .. }
+    )
 }
 
 /// A removal in flight: the device is asked to drop the fabric, then the engine forgets the
@@ -189,6 +206,12 @@ pub struct Registry<'a, R> {
     removals: Vec<Removal<'a>>,
     /// Reads of endpoints that appeared without their content.
     reads: Vec<PendingRead<'a>>,
+    /// Changes of fabric labels in flight.
+    labels: Vec<PendingLabel<'a>>,
+    /// The nodes that refused the label: they are not asked again.
+    label_refused: BTreeSet<NodeId>,
+    /// The nodes a failed change of the label was logged for.
+    label_warned: BTreeSet<NodeId>,
     sleep: Option<(Duration, BoxFuture<'a, ()>)>,
     problems: Vec<RecordProblem>,
     /// The error once the engine's event stream has ended.
@@ -246,12 +269,23 @@ impl<'a, R: RandomSource> Registry<'a, R> {
             subscribed: BTreeMap::new(),
             removals: Vec::new(),
             reads: Vec::new(),
+            labels: Vec::new(),
+            label_refused: BTreeSet::new(),
+            label_warned: BTreeSet::new(),
             sleep: None,
             problems,
             ended: None,
         };
         registry.fill_slots();
         Ok(registry)
+    }
+
+    /// Sets the label the controller's fabric is to have on the nodes
+    /// ([the rule](super#the-controllers-name-on-a-node)); an empty one leaves their labels
+    /// alone. Call it before the first [`next`](Self::next): a node whose subscription stands
+    /// already is looked at with its next one.
+    pub fn set_fabric_label(&mut self, label: String) {
+        self.model.set_fabric_label(label);
     }
 
     /// The records that could not be read when the registry was loaded. Each cost its node
@@ -370,6 +404,7 @@ impl<'a, R: RandomSource> Registry<'a, R> {
             let _ = self.manager.unsubscribe(handle);
         }
         self.reads.retain(|read| read.node != node);
+        self.labels.retain(|label| label.node != node);
         self.removals.push(Removal {
             node,
             told: None,
@@ -459,6 +494,8 @@ impl<'a, R: RandomSource> Registry<'a, R> {
             let mut progressed = self.poll_removals(cx);
             progressed |= self.start_reads();
             progressed |= self.poll_reads(cx);
+            progressed |= self.start_labels();
+            progressed |= self.poll_labels(cx);
             progressed |= self.poll_manager(cx);
             progressed |= self.poll_save(cx);
             if !progressed {
@@ -613,6 +650,69 @@ impl<'a, R: RandomSource> Registry<'a, R> {
         ended
     }
 
+    /// Starts the label changes the model asked for. `true` when one was started.
+    fn start_labels(&mut self) -> bool {
+        let wanted = self.model.take_labels();
+        let engine = self.engine;
+        let mut started = false;
+        for node in wanted {
+            if self.label_refused.contains(&node)
+                || self.labels.iter().any(|label| label.node == node)
+            {
+                continue;
+            }
+            let Some(label) = self.model.fabric_label() else {
+                continue;
+            };
+            self.labels.push(PendingLabel {
+                node,
+                call: engine.update_fabric_label(node, String::from(label)),
+            });
+            started = true;
+        }
+        started
+    }
+
+    /// Takes in the label changes that ended. `true` when one did.
+    fn poll_labels(&mut self, cx: &mut Context<'_>) -> bool {
+        let mut ended = false;
+        let refused_by = &mut self.label_refused;
+        let warned = &mut self.label_warned;
+        self.labels.retain_mut(|pending| {
+            let Poll::Ready(result) = pending.call.as_mut().poll(cx) else {
+                return true;
+            };
+            ended = true;
+            let node = pending.node;
+            match result {
+                Ok(()) => {
+                    warned.remove(&node);
+                }
+                Err(error) if refused(&error) => {
+                    refused_by.insert(node);
+                    log::warn!(
+                        "node {node}: the device refused the controller's fabric label, it is \
+                         not asked again: {error}"
+                    );
+                }
+                // The controller stopped: nothing to tell.
+                Err(EngineError::NotRunning) => {}
+                Err(error) => {
+                    if warned.insert(node) {
+                        log::warn!(
+                            "node {node}: the controller's fabric label was not set, it is tried \
+                             again with the next subscription: {error}"
+                        );
+                    } else {
+                        log::debug!("node {node}: the fabric label was not set: {error}");
+                    }
+                }
+            }
+            false
+        });
+        ended
+    }
+
     /// Takes in one event of the subscription manager. `true` when there was one, or its
     /// stream ended.
     fn poll_manager(&mut self, cx: &mut Context<'_>) -> bool {
@@ -645,6 +745,7 @@ impl<'a, R: RandomSource> Registry<'a, R> {
         self.subscribed.clear();
         self.end_removals(cx);
         self.reads.clear();
+        self.labels.clear();
         self.sleep = None;
         self.model.engine_stopped(now);
         if let Err(error) = self.model.flush() {
