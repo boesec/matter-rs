@@ -12,7 +12,9 @@ publish = false
 # The controller side of the engine: one more fabric on the node, which the product
 # commissions devices into and reaches them on. Off by default, so that a bridge-only build
 # links nothing of it; the controller role of the service binary turns it on. It also raises the
-# node's session table from 16 to 256: a controller keeps sessions with every device. And it
+# node's session table from 16 to 256: a controller keeps sessions with every device. It lets
+# the node look for 16 devices over DNS-SD at the same time instead of one, so that a device
+# that is gone does not hold up the lookup of the others. And it
 # doubles embassy's timer queue to 128 entries: the engine needs 21 of them at most, whatever
 # the number of devices, and the queue is shared by everything in the process.
 controller = [
@@ -20,6 +22,7 @@ controller = [
     "dep:domain",
     "dep:pinned-init",
     "rs-matter/max-sessions-256",
+    "rs-matter/max-mdns-resolves-16",
     "embassy-time-queue-utils/generic-queue-128",
 ]
 
