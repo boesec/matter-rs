@@ -9,6 +9,8 @@
 //!
 //! - [`Board`] keeps the state of the controller and follows a commissioning.
 //! - [`Presence`] says whether the service has a controller, and so whether the page exists.
+//! - [`Window`] holds the code of a commissioning window while it may be shown, and
+//!   [`Administrators`] the administrators of a device.
 //! - [`words`] puts states, steps, findings, values and failures into words.
 
 use std::collections::BTreeMap;
@@ -18,9 +20,13 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 mod board;
+mod sharing;
 pub mod words;
 
 pub use board::{Board, Presence};
+pub use sharing::{
+    Admin, Administrators, Admins, DEFAULT_WINDOW_MINUTES, OpenedWindow, WINDOW_MINUTES, Window,
+};
 
 /// A part of an answer, read from its JSON as far as it is what is expected.
 ///
@@ -100,7 +106,9 @@ answers!(
     NodeDetail,
     Discovery,
     Commissioning,
-    Removal
+    Removal,
+    OpenedWindow,
+    Admins
 );
 
 /// `GET /controller`: the controller's state and capacity.

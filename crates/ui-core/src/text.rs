@@ -245,11 +245,48 @@ fn civil_from_days(days: u64) -> (u64, u64, u64) {
     (year, month, day)
 }
 
+/// Whether a character does not show as itself: it moves or reorders what is around it, or
+/// is not seen at all.
+fn is_unseen(character: char) -> bool {
+    character.is_control()
+        || matches!(
+            character,
+            '\u{ad}'
+                | '\u{61c}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e007f}'
+        )
+}
+
+/// Text that a device or somebody else chose, as it can be shown next to ours.
+///
+/// A right-to-left override in a name could reorder the words of a question, and a character
+/// without a width could make two names look the same. Every character that does not show as
+/// itself is written as a visible escape such as `\u{202e}`; the command line writes the same
+/// characters the same way.
+#[must_use]
+pub fn visible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars() {
+        if is_unseen(character) {
+            out.push_str(&format!("\\u{{{:x}}}", u32::from(character)));
+        } else {
+            out.push(character);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         Tone, health, kinds, node_state, reachability, reload_summary, reload_tone, split_parts,
-        utc, utf16_offset, yes_no,
+        utc, utf16_offset, visible, yes_no,
     };
     use crate::api::{
         AdapterChanges, DeviceChanges, Devices, Health, Node, ReloadFailure, ReloadReport,
@@ -435,5 +472,52 @@ mod tests {
             ..ReloadReport::default()
         };
         assert_eq!(reload_tone(&invalid), Tone::Bad);
+    }
+
+    #[test]
+    fn what_does_not_show_as_itself_is_made_visible() {
+        for plain in ["", "Hall", "Küche 灯 💡", "a\\b “c”", "מטבח"] {
+            assert_eq!(visible(plain), plain);
+        }
+        assert_eq!(
+            visible("a\u{1b}[2K\rb\nc\u{7f}\u{9b}d\u{202e}e\u{200b}f"),
+            "a\\u{1b}[2K\\u{d}b\\u{a}c\\u{7f}\\u{9b}d\\u{202e}e\\u{200b}f"
+        );
+        // The first and the last of every range, and what stands alone.
+        for character in [
+            '\0',
+            '\u{1f}',
+            '\u{7f}',
+            '\u{9f}',
+            '\u{ad}',
+            '\u{61c}',
+            '\u{180e}',
+            '\u{200b}',
+            '\u{200f}',
+            '\u{2028}',
+            '\u{202e}',
+            '\u{2060}',
+            '\u{206f}',
+            '\u{feff}',
+            '\u{fff9}',
+            '\u{fffb}',
+            '\u{e0000}',
+            '\u{e007f}',
+        ] {
+            assert_eq!(
+                visible(&character.to_string()),
+                format!("\\u{{{:x}}}", u32::from(character))
+            );
+        }
+        for character in [
+            ' ',
+            '\u{a0}',
+            '\u{2010}',
+            '\u{202f}',
+            '\u{fffc}',
+            '\u{e0080}',
+        ] {
+            assert_eq!(visible(&character.to_string()), character.to_string());
+        }
     }
 }
