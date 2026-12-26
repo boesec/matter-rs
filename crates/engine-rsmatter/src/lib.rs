@@ -60,7 +60,7 @@
 //!   dropping its future, and is then never carried out. A device that does not answer
 //!   holds its slot until its own timeout and no longer. The turns of a node and the queue
 //!   of the absent nodes ("Many devices" below) are waits of that kind and add no entry: the
-//!   one second after which a lookup is given up is counted in the slot it is given up in.
+//!   1.5 seconds after which a lookup is given up are counted in the slot it is given up in.
 //!
 //! So 200 subscriptions, or 200 requests at the same moment after a power cut, need the same
 //! 21 entries as one. That is a sixth of the queue of a controller build, and a bridge build
@@ -766,15 +766,15 @@
 //!   controller build has 16 (see "Why a fork"), as many as it has interactions in progress.
 //! - **Absent devices.** With 16 lookups the slots are the limit: subscriptions take twelve,
 //!   and a dozen absent devices hold them all for five seconds. A subscription whose device
-//!   is not found within one second therefore gives its slot up, and is established from a
+//!   is not found within 1.5 seconds, in which its question is repeated once, therefore gives its slot up, and is established from a
 //!   queue of the absent devices instead, of which four are in progress at a time and in
 //!   which the lookup has its whole five seconds and asks up to three times. The product
 //!   sees nothing of it but the
 //!   answer, which for an absent device comes later than before. A device counts as absent
 //!   until a subscription on it is established or it announces itself over DNS-SD, as a
 //!   device does that is switched on; the announcement also takes its waiting subscription
-//!   out of the queue. So devices that are absent hold up those that are there for one
-//!   second for every eight of them when nothing is known yet, and not at all once they are
+//!   out of the queue. So devices that are absent hold up those that are there for 1.5
+//!   seconds for every eight of them when nothing is known yet, and not at all once they are
 //!   known as absent. The constants, the reasons and what the rule does not cover are at
 //!   `ABSENT_SLOTS` in the module `controller`.
 //! - **One device.** A session carries five exchanges, both directions together. More than
@@ -806,7 +806,7 @@
 //!
 //! | | One lookup at a time | 16 lookups | 16 lookups and the queue of the absent |
 //! |---|---|---|---|
-//! | 3 lights behind 40 absent devices, until the lights are subscribed | 200.4 s | 15.3 s | 3.3 s |
+//! | 3 lights behind 40 absent devices, until the lights are subscribed | 200.4 s | 15.3 s | 4.8 s |
 //!
 //! and 24 commands to one light at the same moment: five carried out, 19 failed and the
 //! subscription lost before; all carried out in 0.2 s and the subscription kept with the

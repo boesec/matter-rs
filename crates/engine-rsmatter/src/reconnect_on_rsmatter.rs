@@ -23,6 +23,7 @@ use matter_rs_engine::{
 use crate::contract_on_rsmatter::capture;
 use crate::controller::held_up_by;
 use crate::controller_on_rsmatter::{Fixture, LIGHT, Light, ON_OFF, ON_OFF_ATTRIBUTE, accepting};
+use crate::flood::Floods;
 
 const TOGGLE: CommandId = CommandId::new(0x02);
 
@@ -38,16 +39,16 @@ const PRESENT: u64 = 3;
 const ABSENT: u32 = 40;
 
 /// How long the lights may wait for their subscriptions behind the devices that are gone:
-/// what the controller promises for this number of absent devices, 5 seconds, and as much
+/// what the controller promises for this number of absent devices, 7.5 seconds, and as much
 /// again for the handshakes and the subscriptions of the lights themselves, which take well
 /// under a second together, on a slow machine.
 ///
-/// Measured on a desktop: 3.3 seconds. With one lookup for every twelve absent devices, the
+/// Measured on a desktop: 4.8 seconds. With one lookup for every twelve absent devices, the
 /// subscriptions the controller establishes at once, it was 15 seconds, and 200 seconds
 /// while rs-matter looked for one node at a time.
-const BOUND: Duration = Duration::from_secs(10);
+const BOUND: Duration = Duration::from_secs(15);
 
-const _: () = assert!(held_up_by(ABSENT).as_secs() * 2 == BOUND.as_secs());
+const _: () = assert!(held_up_by(ABSENT).as_millis() * 2 == BOUND.as_millis());
 
 fn present(number: u64) -> NodeId {
     NodeId::new(0x7000 + number)
@@ -422,4 +423,79 @@ fn reports_of_an_earlier_run_do_not_hold_up_the_subscriptions_after_a_start() {
     drop(controller);
     let _ = block_on_within(node.stop(), STEP_TIMEOUT);
     drop(lights);
+}
+
+/// How many devices are gone while the lost question is asked: enough that a light that is
+/// counted as absent waits for several rounds of whole lookups.
+const ABSENT_AROUND_A_LOSS: u64 = 16;
+
+/// How long the light may wait for its subscription then: one round of the first lookups of
+/// the absent devices and its own, which covers the repeat of its question. Measured on a
+/// desktop: 2.7 to 3.0 seconds. A light that is counted as absent waits behind the whole lookups of
+/// all of them, four at a time: 20 seconds.
+const LOSS_BOUND: Duration = Duration::from_secs(8);
+
+/// The first question of the controller for a light is lost on the way. The first lookup
+/// still finds the light, with the question that rs-matter repeats a second later, so the
+/// light does not have to wait among the devices that are gone.
+#[test]
+fn a_lost_first_question_is_made_good_by_the_first_lookup() {
+    capture();
+    let fixture = Fixture::holding(usize::try_from(ABSENT_AROUND_A_LOSS + 1).unwrap());
+    let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+    let start = || -> (Box<dyn Running>, Box<dyn ControllerRunning>) {
+        let node = fixture.start(Arc::clone(&storage));
+        let controller = block_on_within(
+            ControllerFixture::engine(&fixture)
+                .start_controller(fixture.identity(), fixture.trust()),
+            STEP_TIMEOUT,
+        )
+        .expect("the controller starts");
+        (node, controller)
+    };
+
+    let (node, controller) = start();
+    let floods = Floods::default();
+    let light = Light::flooded(floods.clone());
+    block_on_within(
+        controller.commission(light.pairing_target(), present(0), accepting()),
+        STEP_TIMEOUT,
+    )
+    .expect("the light is commissioned");
+    drop(controller);
+    block_on_within(node.stop(), STEP_TIMEOUT).expect("the controller's node stops");
+    let (node, controller) = start();
+
+    // The light misses the next question for its operational instance name, which ends in
+    // the node id.
+    floods
+        .mdns
+        .lose_first_question_for(&format!("-{:016X}", present(0).raw()));
+    let started = Instant::now();
+    let mut calls: Vec<Call<'_>> = (0..ABSENT_AROUND_A_LOSS)
+        .map(absent)
+        .chain([present(0)])
+        .map(|node| Call {
+            node,
+            future: Some(controller.subscribe(node, request())),
+            answer: None,
+        })
+        .collect();
+    drive(&mut calls, started, STEP_TIMEOUT, |calls| {
+        calls.last().is_some_and(|call| call.answer.is_some())
+    });
+    let (answer, after) = calls
+        .last()
+        .and_then(|call| call.answer.clone())
+        .expect("the light is answered");
+    println!("a light whose first question was lost: subscribed after {after:?}");
+    assert!(answer.is_ok(), "{answer:?}");
+    assert!(floods.mdns.lost() >= 1, "no question was lost");
+    assert!(after >= Duration::from_secs(1), "found after {after:?}");
+    assert!(after <= LOSS_BOUND, "the light waited {after:?}");
+
+    drop(calls);
+    drop(controller);
+    let _ = block_on_within(node.stop(), STEP_TIMEOUT);
+    drop(light);
 }
