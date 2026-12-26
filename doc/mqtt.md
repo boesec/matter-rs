@@ -1258,6 +1258,13 @@ message](https://www.home-assistant.io/integrations/mqtt/#device-discovery-paylo
 default; characters of `<name>` other than letters, digits, `-` and `_` become `_`). The id
 follows the node, not its topic name: renaming a node updates the message in place.
 
+Because of that replacement two instance names such as `a.b` and `a_b` give the same ids, and
+on one broker with one `ha_prefix` the two instances would overwrite and delete each other's
+messages. A configuration with two `mqtt` adapters that have `ha_discovery = true`, the same
+broker (host and port of `url`), the same `ha_prefix` and names that give the same id is
+refused. The broker is compared as it is written: two different host names or addresses of one
+broker are not recognised.
+
 | Kind of the part | Component | What it carries |
 |---|---|---|
 | the four lights | `light` | on/off; brightness (1 to 254) and colour temperature (mireds) where the part has them |

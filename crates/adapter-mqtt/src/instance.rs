@@ -12,6 +12,24 @@ pub const SPEC_VERSION: &str = "2.0";
 /// The adapter name in `info`.
 pub const ADAPTER_NAME: &str = "matter-rs";
 
+/// The id of a node's device in Home Assistant, from the instance name and the node's number.
+/// It has the form `<adapter>_<name>_<device>` of mqtt-smarthome, with `matter-rs` as the
+/// adapter. Here and not in `discovery`, which only a build with the controller has: the
+/// configuration checks need it in every build.
+pub(crate) fn discovery_id(instance: &str, node: u64) -> String {
+    let instance: String = instance
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("matter-rs_{instance}_node_{node}")
+}
+
 /// Builds the retained `<name>/info` document (specification section 6); the node's Matter
 /// identity, when the host gives it, goes under `matter`.
 #[cfg(feature = "role-bridge")]

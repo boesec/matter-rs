@@ -395,7 +395,7 @@
             },
             "ha_discovery": {
               "type": "boolean",
-              "description": "Announce the nodes that are shown on the broker to Home Assistant: one retained\ndiscovery message per node on `<ha_prefix>/device/<id>/config`. Off by default; with\n`false` the messages of an earlier run are deleted.",
+              "description": "Announce the nodes that are shown on the broker to Home Assistant: one retained\ndiscovery message per node on `<ha_prefix>/device/<id>/config`. Off by default; with\n`false` the messages of an earlier run are deleted. The ids carry `name` with every\ncharacter other than letters, digits, `-` and `_` turned into `_`: two adapters with\nthis on, on one broker with one `ha_prefix`, whose names give the same id are refused.",
               "default": false
             },
             "ha_prefix": {

@@ -410,6 +410,50 @@ source = \"hue/thermometer\"
 items.temperature.factor = 100
 ";
 
+    /// Two adapters that announce to Home Assistant, with the given instance names.
+    fn announcing(first: &str, second: &str, second_rest: &str) -> String {
+        format!(
+            "{MINIMAL}[bridge]
+[adapters.one]
+kind = \"mqtt\"
+url = \"mqtt://user:hunter2@broker.local\"
+name = \"{first}\"
+ha_discovery = true
+[adapters.two]
+kind = \"mqtt\"
+url = \"mqtt://broker.local:1883\"
+password = \"swordfish\"
+username = \"other\"
+name = \"{second}\"
+{second_rest}"
+        )
+    }
+
+    #[test]
+    fn instance_names_that_give_one_discovery_id_are_refused() {
+        let error = single_error(&announcing("a.b", "a_b", "ha_discovery = true\n"));
+        assert_eq!(error.location, at(15, 8));
+        let message = error.to_string();
+        for part in ["`adapters.two.name`", "`adapters.one.name`", "`ha_prefix`"] {
+            assert!(message.contains(part), "{message}");
+        }
+        for secret in ["hunter2", "swordfish", "broker.local", "a.b"] {
+            assert!(!message.contains(secret), "{message}");
+        }
+    }
+
+    #[test]
+    fn instance_names_that_cannot_collide_are_accepted() {
+        // Different ids, discovery off on one side, and a prefix of its own.
+        loaded(&announcing("a.b", "a-b", "ha_discovery = true\n"));
+        loaded(&announcing("a.b", "a_b", ""));
+        loaded(&announcing(
+            "a.b",
+            "a_b",
+            "ha_discovery = true\nha_prefix = \"other\"\n",
+        ));
+    }
+
     #[test]
     fn mqtt_device_config_validates() {
         let loaded = loaded(&format!("{MINIMAL}{TWO_DEVICES}"));

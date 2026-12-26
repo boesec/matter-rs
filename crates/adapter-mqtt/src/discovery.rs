@@ -32,6 +32,7 @@ use matter_rs_bridge::{DeviceKind, PartFeature};
 use matter_rs_engine::NodeId;
 use serde_json::{Map, Value as Json, json};
 
+use crate::instance::discovery_id;
 use crate::nodes::{self, ACTION, REACHABLE};
 
 /// What the messages are made for: the instance and its settings.
@@ -46,21 +47,10 @@ pub struct Instance<'a> {
 }
 
 /// The id of a node's device in Home Assistant: stable for as long as the node exists,
-/// whatever its topic name and label become. It has the form
-/// `<adapter>_<name>_<device>` of mqtt-smarthome, with `matter-rs` as the adapter.
+/// whatever its topic name and label become.
 #[must_use]
 pub fn device_id(instance: &str, node: NodeId) -> String {
-    let instance: String = instance
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    format!("matter-rs_{instance}_node_{}", node.raw())
+    discovery_id(instance, node.raw())
 }
 
 /// What the ids of this instance's devices begin with.

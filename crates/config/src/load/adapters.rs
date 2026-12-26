@@ -52,8 +52,49 @@ pub(super) fn resolve_adapters(
                 None => complete = false,
             }
         }
+        complete &= check_discovery_ids(&file.adapters, document, out);
         complete.then_some(adapters)
     }
+}
+
+/// Refuses two MQTT adapters whose Home Assistant discovery messages would take each other's
+/// place. The message names the two tables and repeats nothing from them: a broker URL may
+/// carry a password.
+#[cfg(feature = "adapter-mqtt")]
+fn check_discovery_ids(
+    adapters: &BTreeMap<String, AdapterConfig>,
+    document: &Spanned<DeTable<'_>>,
+    out: &mut Collector<'_>,
+) -> bool {
+    let mqtt: Vec<_> = adapters
+        .iter()
+        .filter_map(|(id, adapter)| match adapter {
+            AdapterConfig::Mqtt(config) => Some((id, config)),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        })
+        .collect();
+    let mut ok = true;
+    for (index, (id, config)) in mqtt.iter().enumerate() {
+        if let Some((first, _)) = mqtt[..index]
+            .iter()
+            .find(|(_, earlier)| earlier.discovery_collides(config))
+        {
+            out.error(
+                &span_at(document, &["adapters", id, "name"]),
+                format!(
+                    "`adapters.{id}.name` gives the same Home Assistant discovery ids as \
+                     `adapters.{first}.name`: both have `ha_discovery` on, on one broker with \
+                     one `ha_prefix`, and their instance names differ at most in characters \
+                     other than letters, digits, `-` and `_`, so their messages would \
+                     overwrite and delete each other; change the `name` or the `ha_prefix` of \
+                     one of them"
+                ),
+            );
+            ok = false;
+        }
+    }
+    ok
 }
 
 /// The MQTT adapter's own checks, each at its key, and the password resolved into its plain
