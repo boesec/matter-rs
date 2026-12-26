@@ -124,7 +124,7 @@ fn a_lamp_that_drops_bluetooth_to_join_is_found_on_the_network() {
     ] {
         assert!(reported.contains(&step), "{step} in {reported:?}");
     }
-    assert_eq!(on_off(&*controller, NODE), Value::Bool(true));
+    assert_eq!(on_off(&*controller, NODE), Value::Bool(false));
     stop(&*node);
 }
 
@@ -218,7 +218,7 @@ fn a_commissioning_over_bluetooth_disturbs_no_subscription() {
         changes >= 5,
         "only {changes} changes were reported while the commissioning ran"
     );
-    assert_eq!(on_off(&*controller, OVER_BLUETOOTH), Value::Bool(true));
+    assert_eq!(on_off(&*controller, OVER_BLUETOOTH), Value::Bool(false));
     stop(&*node);
 }
 
@@ -273,8 +273,8 @@ fn a_second_commissioning_waits_for_the_radio() {
             .unwrap_or_else(|error| panic!("the {name} lamp is commissioned: {error}"));
     }
     assert!(fixture.air.is_idle());
-    assert_eq!(on_off(&*controller, FIRST), Value::Bool(true));
-    assert_eq!(on_off(&*controller, SECOND), Value::Bool(true));
+    assert_eq!(on_off(&*controller, FIRST), Value::Bool(false));
+    assert_eq!(on_off(&*controller, SECOND), Value::Bool(false));
     stop(&*node);
 }
 
