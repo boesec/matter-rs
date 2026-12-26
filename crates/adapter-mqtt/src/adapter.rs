@@ -991,9 +991,9 @@ impl Runner {
     /// that what they free is there for the others. A changed device of which only the name
     /// differs is [renamed](Self::rename_device) where it is. Any other changed device is
     /// replaced: what the adapter keeps for it is dropped and the device is added again with
-    /// its new definition (the bridge gives it its endpoint numbers back). A device that cannot be added is
-    /// reported like one the engine refused at the start, and does not stop the others.
-    /// Devices the change does not name are not touched.
+    /// its new definition (the bridge gives it its endpoint numbers back). A device that cannot
+    /// be added is reported like one the engine refused at the start, and does not stop the
+    /// others. Devices the change does not name are not touched.
     async fn on_change(&mut self, change: DeviceChange) {
         let DeviceChange {
             added,

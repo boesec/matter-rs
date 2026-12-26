@@ -461,8 +461,8 @@ applies the change itself, between two messages:
   label. A name a controller gave the device stays. Where the device cannot be renamed in place,
   that is logged at `warn` and it is replaced as below.
 - **A device that was changed** otherwise (its parts, their labels or names, its layout or its
-  mapping, with or without the label) is replaced: it is removed
-  and added again with its new definition, and keeps its endpoint numbers. It starts over like
+  mapping, with or without the label) is replaced: it is removed and added again with its new
+  definition, and keeps its endpoint numbers. It starts over like
   a device at a start: with the [remembered values](#values-that-are-not-known-yet) when its
   parts are the same as before, without any when they changed, and unreachable until nothing
   it needs is missing. The topics only this device reads are unsubscribed and subscribed anew,
