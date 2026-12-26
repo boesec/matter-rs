@@ -374,6 +374,19 @@ async fn a_name_a_controller_wrote_stays_over_a_new_configured_name() {
         .await
         .expect("the node runs");
     assert_eq!(answer.status, matter_rs_engine::Status::Success);
+    // A write is answered before the bridge is done with it. It handles one request after the
+    // other, so the answer to a second one says that the first is through.
+    let next = harness
+        .fake
+        .write(
+            EndpointId::new(THERMOMETER),
+            BRIDGED_DEVICE,
+            NODE_LABEL,
+            Value::from("Window"),
+        )
+        .await
+        .expect("the node runs");
+    assert_eq!(next.status, matter_rs_engine::Status::Success);
     let changes = harness.fake.attribute_log().len();
 
     let mut devices = two_devices();
