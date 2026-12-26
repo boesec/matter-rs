@@ -113,7 +113,8 @@ pub struct Request {
     pub method: Method,
     /// The path on the server, with the API prefix.
     pub path: String,
-    /// The entity tag for the `If-Match` header, for a request that replaces a file.
+    /// The entity tag for the `If-Match` header, for a request that replaces a file or changes
+    /// the settings of a node.
     pub if_match: Option<String>,
     /// The body: the TOML text of a file, or the JSON of a request to the controller. `None`
     /// for a request without one.
@@ -267,12 +268,20 @@ impl Request {
         Self::new(Method::Get, &format!("/controller/nodes/{node}/exposure"))
     }
 
-    /// `PATCH /controller/nodes/{node}/exposure`: changes the settings `change` names;
+    /// `PATCH /controller/nodes/{node}/exposure`: changes the settings `change` names, if
+    /// they still are the version `etag` names;
     /// [`Outside::read_before_saving`] makes it.
     ///
     /// [`Outside::read_before_saving`]: crate::controller::Outside::read_before_saving
-    pub(crate) fn change_exposure(node: u64, change: &serde_json::Value) -> Self {
-        Self::new(Method::Patch, &format!("/controller/nodes/{node}/exposure")).with_json(change)
+    pub(crate) fn change_exposure(
+        node: u64,
+        change: &serde_json::Value,
+        etag: Option<&str>,
+    ) -> Self {
+        let mut request = Self::new(Method::Patch, &format!("/controller/nodes/{node}/exposure"))
+            .with_json(change);
+        request.if_match = etag.map(str::to_owned);
+        request
     }
 
     /// `DELETE /controller/nodes/{node}`: removes the node and waits for the device for as
