@@ -551,8 +551,10 @@ impl RecordingCommissioning {
     }
 
     fn record(&self, request: CommissioningRequest) -> Result<(), Error> {
+        // Decided before the request shows: a test that waits for it may change `refuse`.
+        let refuse = self.refuse.load(Ordering::SeqCst);
         self.requests.send_modify(|requests| requests.push(request));
-        if self.refuse.load(Ordering::SeqCst) {
+        if refuse {
             return Err(Error::Internal(String::from("the test host refuses")));
         }
         Ok(())

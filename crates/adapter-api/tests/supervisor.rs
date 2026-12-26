@@ -3,14 +3,17 @@
 //! Every test runs on a paused tokio clock: backoff delays and stop timeouts take no real time,
 //! and a condition that never comes true fails at its timeout instead of hanging the suite.
 
-use std::sync::{Mutex, Once, PoisonError};
+use std::future::Future;
+use std::pin::pin;
+use std::sync::{Arc, Mutex, Once, PoisonError};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use matter_rs_adapter_api::testing::{CommissioningRequest, MockControl, RecordingCommissioning};
 use matter_rs_adapter_api::{
-    Adapter, AdapterContext, AdapterFactory, AdapterId, BoxFuture, DeviceChange, DeviceDefinition,
-    DeviceSettings, DeviceUpdate, Error, Health, NodeIdentity as MatterIdentity, NodeState,
-    PartDefinition, Supervisor, SupervisorOptions, TokioTimer, WindowDuration,
+    Adapter, AdapterContext, AdapterFactory, AdapterId, BoxFuture, CommissioningHost, DeviceChange,
+    DeviceDefinition, DeviceSettings, DeviceUpdate, Error, Health, NodeIdentity as MatterIdentity,
+    NodeState, PartDefinition, Supervisor, SupervisorOptions, TokioTimer, WindowDuration,
 };
 use matter_rs_bridge::{
     Attribute, Bridge, BridgeEvent, DEFAULT_RESPONSE_TIMEOUT, DeviceCommand, DeviceHandle,
@@ -1818,4 +1821,52 @@ async fn confirm_mode_waits_for_the_adapter_and_fails_at_once_when_nobody_can_co
     );
 
     harness.shutdown().await.expect("orderly shutdown");
+}
+
+/// Runs a closure on the thread that wakes, at the moment it wakes. A test double that wakes a
+/// waiting test before it has finished its own work is caught with this in every run, without
+/// depending on how two threads happen to be scheduled.
+struct OnWake(Box<dyn Fn() + Send + Sync>);
+
+impl Wake for OnWake {
+    fn wake(self: Arc<Self>) {
+        (self.0)();
+    }
+}
+
+fn on_wake(action: impl Fn() + Send + Sync + 'static) -> Waker {
+    Waker::from(Arc::new(OnWake(Box::new(action))))
+}
+
+/// A test that waits for a request may change `refuse` as soon as the request shows: the
+/// outcome of that request is decided by then.
+#[tokio::test]
+async fn a_recorded_request_is_decided_before_it_shows() {
+    let requester = id("lights");
+    for open in [true, false] {
+        let host = RecordingCommissioning::new();
+        host.refuse(true);
+        let waker = on_wake({
+            let host = host.clone();
+            move || host.refuse(false)
+        });
+        let mut waiting = pin!(host.wait_for(1));
+        let mut cx = Context::from_waker(&waker);
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+
+        let result = if open {
+            host.open(&requester, WindowDuration::DEFAULT).await
+        } else {
+            host.close(&requester).await
+        };
+
+        assert_eq!(
+            result,
+            Err(Error::Internal("the test host refuses".into())),
+            "open: {open}"
+        );
+        assert_eq!(waiting.await.len(), 1);
+        // The waker did run, so the next request succeeds.
+        assert_eq!(host.close(&requester).await, Ok(()));
+    }
 }
