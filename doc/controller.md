@@ -394,12 +394,19 @@ also opens a session of its own while the controller subscribes again; the node 
 sessions, so beyond about 120 devices such a recovery can take longer.
 
 Measured with simulated on/off devices on one x86_64 Linux machine (release build, log level
-`info`); a device with more endpoints and attributes takes more:
+`info`), every device shown on a Mosquitto broker; a device with more endpoints and attributes
+takes more:
 
-| Devices | Memory of the service per device | State on disk per device | All subscribed again after a restart of the service |
-|---|---|---|---|
-| 50 | about 71 KB | 4.2 KB | within 5 s |
-| 128 | about 54 KB | 4.2 KB | within 11 s |
+| Devices | Memory of the service per device | State on disk per device | Service running after its start | All subscribed again after a restart of the service |
+|---|---|---|---|---|
+| 50 | about 75 KB | 4.3 KB | under 0.1 s | within 28 s |
+| 128 | about 57 KB | 4.3 KB | under 0.1 s | within 48 to 66 s |
+
+With 128 devices the service takes about 22 MB. Showing the devices on a broker costs about
+2 KB per device of that, and bridging every one of them on about 4 KB more. The service answers
+with what it last knew of every device as soon as it runs; the time until all are subscribed
+again is spent on finding the devices and opening their sessions, not on the broker: it is the
+same without one.
 
 The interop suite repeats the measurement with 50 devices on every push
 (`tests/interop/scenarios/test_service_controller_scale.py`).
