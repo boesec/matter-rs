@@ -451,10 +451,10 @@ also opens a session of its own while the controller subscribes again; the node 
 sessions, so beyond about 120 devices such a recovery can take longer.
 
 Devices that are switched off or gone do not keep the others waiting. After a start the
-controller looks for up to 16 devices at the same time. One that does not answer within a
-second is put aside and tried again behind those that are there, four such devices at a time,
+controller looks for up to 16 devices at the same time. One that does not answer within 1.5
+seconds, in which it is asked twice, is put aside and tried again behind those that are there, four such devices at a time,
 each for the five seconds a lookup lasts. So the devices that are there are held up by about
-one second for every eight absent ones, once, however many are absent; a device that was found
+1.5 seconds for every eight absent ones, once, however many are absent; a device that was found
 absent holds nobody up afterwards. An absent device is reported as unreachable later than a
 single one would be (128 absent devices take about three minutes for one round), and it is
 subscribed as soon as it announces itself on the network again, as a device does when it is

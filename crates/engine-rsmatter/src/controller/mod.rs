@@ -120,7 +120,7 @@ pub(crate) const NODE_SLOTS: usize = 3;
 /// **The bound.** [`held_up_by`]: the other slots change hands after [`LOOKUP_PATIENCE`] at
 /// the latest while absent nodes hold them, so `n` nodes that turn out to be absent hold up
 /// a node that is there for one such time for every `SUBSCRIBE_SLOTS - ABSENT_SLOTS` of them
-/// (5 s for 40), once: a node known as absent holds up nobody. What the nodes that are there
+/// (7.5 s for 40), once: a node known as absent holds up nobody. What the nodes that are there
 /// need themselves, a handshake and the primed reports each, comes on top with and without
 /// absent nodes.
 ///
@@ -129,10 +129,10 @@ pub(crate) const NODE_SLOTS: usize = 3;
 /// order in which nodes are asked cannot help at a start, when nothing is known about
 /// any of them; remembering the absent nodes over a restart would describe the time before
 /// a power cut, not after it. So the first lookup is short and the patient one comes last.
-/// A short lookup costs a node that is there nothing but a second question: it is asked
-/// again from the queue of the absent, which for a question or an answer that was lost on
-/// the way is earlier than the end of the first lookup would have been. The first lookup
-/// ends just before rs-matter would repeat its question, so it sends one; the patient one
+/// A short lookup costs a node that is there nothing but a further question: it is asked
+/// again from the queue of the absent. It must not be so short that a node whose question
+/// or answer was lost on the way ends up there, behind all the nodes that are gone, so
+/// [`LOOKUP_PATIENCE`] covers rs-matter's first repeat of the question; the patient lookup
 /// sends up to three.
 ///
 /// **Why 4.** The queue of the absent is worked off at four nodes in five seconds, and a
@@ -151,10 +151,34 @@ pub(crate) const NODE_SLOTS: usize = 3;
 pub(crate) const ABSENT_SLOTS: usize = 4;
 
 /// How long the DNS-SD lookup of a node may take a subscription that is not in the queue of
-/// the absent (see [`ABSENT_SLOTS`]). A device on the local network answers a question in
-/// well under half a second, the random delays of both sides (up to 120 ms each) and a wait
-/// for the next beacon of its access point included.
-pub(crate) const LOOKUP_PATIENCE: Duration = Duration::from_secs(1);
+/// the absent (see [`ABSENT_SLOTS`]).
+///
+/// **Why 1.5 s.** rs-matter sends its question up to 120 ms after the lookup began and repeats
+/// it a second later, so the repeat goes out after about 1.1 s and this leaves some 400 ms
+/// for its answer. With one second the lookup was abandoned just before the repeat, and a
+/// single lost packet made a node that is there wait in the queue of the absent.
+///
+/// **Measured** with the controller of the service and 128 simulated devices: the time after
+/// a restart until all devices that are there are subscribed, median of three runs, with a
+/// share of all DNS-SD packets dropped on arrival.
+///
+/// | Devices gone | Packets lost | 1 s | 1.5 s | 2 s |
+/// |---|---|---|---|---|
+/// | none | 0 % | 7.7 s | 6.0 s | 6.2 s |
+/// | none | 10 % | 6.4 s | 6.3 s | 6.3 s |
+/// | none | 30 % | 14.6 s | 7.8 s | 19.1 s |
+/// | 13 | 0 % | 7.7 s | 6.5 s | 7.0 s |
+/// | 13 | 10 % | 20.8 s | 8.7 s | 7.2 s |
+/// | 13 | 30 % | 20.5 s | 22.6 s | 22.4 s |
+/// | 64 | 0 % | 7.7 s | 10.2 s | 13.1 s |
+/// | 64 | 10 % | 87 s | 10.6 s | 13.6 s |
+/// | 64 | 30 % | 88 s | 90 s | 94 s |
+///
+/// The price is the longer wait behind absent devices when nothing is lost ([`held_up_by`]):
+/// 2.5 s more with half of the devices gone. 2 s costs twice that for little more: the next
+/// repeat is only after about 3 s. Where a question and its repeat are both lost, the node
+/// still waits among the absent ones.
+pub(crate) const LOOKUP_PATIENCE: Duration = Duration::from_millis(1500);
 
 /// How many nodes are remembered as absent at most. A product subscribes to the nodes it
 /// has commissioned; the bound is for one that asks for node ids without end. A node beyond
@@ -209,7 +233,7 @@ const _: () = assert!(SUBSCRIBE_SLOTS < EXCHANGE_SLOTS && MAX_TIMERS * 4 <= TIME
 
 // With every device of a controller of the default size absent but one, that one waits a
 // quarter of a minute, where it waited more than ten for one lookup after the other.
-const _: () = assert!(held_up_by(127).as_secs() == 16);
+const _: () = assert!(held_up_by(127).as_secs() == 24);
 
 // Most slots of the subscriptions are for the nodes that may be there, and every interaction
 // in progress can have its lookup: rs-matter makes a further one wait without a limit of

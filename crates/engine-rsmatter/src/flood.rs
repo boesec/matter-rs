@@ -1,15 +1,19 @@
-//! Sockets that never run empty, for in-process tests.
+//! Sockets that never run empty, and sockets that miss a question, for in-process tests.
 //!
 //! Whether packets arrive faster than a node handles them depends on the machine. A
 //! [`Flood`] does not: as long as it lasts, whoever asks the socket for a datagram gets one,
 //! the next real one or, when there is none, one of the flood.
+//!
+//! The same wrapper around a socket can lose a DNS-SD question on its way in
+//! ([`Flood::lose_first_question_for`]), as a network does with a packet.
 
 use std::future::poll_fn;
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Poll, ready};
+use std::time::{Duration, Instant};
 
 use async_io::Async;
 
@@ -19,6 +23,34 @@ const OTHER_SERVICE: &[u8] = b"\0\0\0\0\0\x01\0\0\0\0\0\0\x05_none\x04_tcp\x05lo
 /// A Matter message in a session nobody has: it is dropped without an answer.
 const OTHER_SESSION: &[u8] = &[0, 0x77, 0x77, 0, 1, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
 
+/// How long after the first copy of a lost question further copies are lost with it: a
+/// question goes out over IPv4 and IPv6 at the same moment, and its repeat a second later.
+const SAME_QUESTION: Duration = Duration::from_millis(500);
+
+/// The question a socket is to miss.
+struct Lost {
+    name: Vec<u8>,
+    first: Option<Instant>,
+    copies: u64,
+}
+
+impl Lost {
+    /// Whether `datagram` is a copy of the question to lose.
+    fn takes(&mut self, datagram: &[u8]) -> bool {
+        let is_query = datagram.get(2).is_some_and(|flags| flags & 0x80 == 0);
+        if !is_query
+            || !datagram
+                .windows(self.name.len())
+                .any(|part| part.eq_ignore_ascii_case(&self.name))
+            || self.first.get_or_insert_with(Instant::now).elapsed() >= SAME_QUESTION
+        {
+            return false;
+        }
+        self.copies += 1;
+        true
+    }
+}
+
 /// The datagrams that keep one socket from running empty. Its clones are the same flood.
 #[derive(Clone)]
 pub(crate) struct Flood {
@@ -27,6 +59,7 @@ pub(crate) struct Flood {
     /// How many datagrams are still to come.
     left: Arc<AtomicU64>,
     taken: Arc<AtomicU64>,
+    lost: Arc<Mutex<Option<Lost>>>,
 }
 
 impl Flood {
@@ -37,7 +70,28 @@ impl Flood {
             sender,
             left: Arc::default(),
             taken: Arc::default(),
+            lost: Arc::default(),
         }
+    }
+
+    /// Makes the socket miss the first DNS query from now on that contains `name`.
+    pub(crate) fn lose_first_question_for(&self, name: &str) {
+        *self.lost.lock().unwrap_or_else(PoisonError::into_inner) = Some(Lost {
+            name: name.as_bytes().to_vec(),
+            first: None,
+            copies: 0,
+        });
+    }
+
+    /// How many datagrams of that question were lost.
+    pub(crate) fn lost(&self) -> u64 {
+        let lost = self.lost.lock().unwrap_or_else(PoisonError::into_inner);
+        lost.as_ref().map_or(0, |lost| lost.copies)
+    }
+
+    fn loses(&self, datagram: &[u8]) -> bool {
+        let mut lost = self.lost.lock().unwrap_or_else(PoisonError::into_inner);
+        lost.as_mut().is_some_and(|lost| lost.takes(datagram))
     }
 
     /// Starts the flood; it ends after `datagrams`.
@@ -63,6 +117,7 @@ impl Flood {
             loop {
                 match socket.get_ref().recv_from(buffer) {
                     Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                    Ok((length, _)) if self.loses(&buffer[..length]) => continue,
                     received => return Poll::Ready(received),
                 }
                 if self.take() {
