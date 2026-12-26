@@ -17,9 +17,14 @@
 //! A slot keeps one waker for its whole life, so a gate with `n` slots puts at most `n`
 //! entries into the timer queue, however many requests pass through it and whatever they
 //! leave behind there. A wake-up of the slot is passed on to the task that holds it.
+//!
+//! **Turns of a node.** A [`NodeGate`] bounds something else: how much of that work goes to
+//! one and the same node at the same time. It has no slots and no wakers of its own, only a
+//! count and a queue for every node that is busy; the work that holds a turn of its node
+//! still needs a slot of a [`Gate`] to run.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -249,6 +254,200 @@ impl Drop for Permit<'_> {
     }
 }
 
+/// One request that waits for a turn of its node.
+struct WaitingTurn {
+    ticket: u64,
+    waker: Waker,
+    /// Whether it was given the turn and has not picked it up yet.
+    granted: bool,
+}
+
+/// A node that work is in progress with.
+#[derive(Default)]
+struct BusyNode {
+    /// The turns in use or on their way to someone who waited.
+    in_use: usize,
+    /// Who waits, in the order of arrival.
+    queue: VecDeque<WaitingTurn>,
+}
+
+struct NodeGateState {
+    /// The nodes with a turn in use or someone waiting, and no others: a node costs nothing
+    /// while nothing is asked of it.
+    nodes: BTreeMap<u64, BusyNode>,
+    next_ticket: u64,
+}
+
+/// A fixed number of turns for every node, given out in the order they are asked for. The
+/// turns of one node have nothing to do with those of another.
+pub(crate) struct NodeGate {
+    turns: usize,
+    state: RefCell<NodeGateState>,
+}
+
+impl NodeGate {
+    /// A gate with `turns` turns for every node.
+    pub(crate) fn new(turns: usize) -> Self {
+        Self {
+            turns,
+            state: RefCell::new(NodeGateState {
+                nodes: BTreeMap::new(),
+                next_ticket: 0,
+            }),
+        }
+    }
+
+    /// Waits for a turn of `node`: at once when one is free and nobody waits for that node,
+    /// otherwise behind those who asked before. Dropping the future gives the place in the
+    /// queue up.
+    pub(crate) fn acquire(&self, node: u64) -> AcquireTurn<'_> {
+        AcquireTurn {
+            gate: self,
+            node,
+            ticket: None,
+        }
+    }
+
+    /// Passes a turn of `node` to the one who has waited longest for that node, or frees it.
+    fn release(&self, node: u64) {
+        let mut state = self.state.borrow_mut();
+        let Some(busy) = state.nodes.get_mut(&node) else {
+            return;
+        };
+        if let Some(next) = busy.queue.iter_mut().find(|waiting| !waiting.granted) {
+            next.granted = true;
+            next.waker.wake_by_ref();
+            return;
+        }
+        busy.in_use = busy.in_use.saturating_sub(1);
+        if busy.in_use == 0 && busy.queue.is_empty() {
+            state.nodes.remove(&node);
+        }
+    }
+
+    /// How many turns of `node` are in use or on their way to someone who waited.
+    #[cfg(test)]
+    pub(crate) fn in_use(&self, node: u64) -> usize {
+        self.state
+            .borrow()
+            .nodes
+            .get(&node)
+            .map_or(0, |busy| busy.in_use)
+    }
+
+    /// How many wait for a turn of `node`.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self, node: u64) -> usize {
+        self.state
+            .borrow()
+            .nodes
+            .get(&node)
+            .map_or(0, |busy| busy.queue.len())
+    }
+
+    /// How many nodes the gate keeps anything for.
+    #[cfg(test)]
+    pub(crate) fn busy_nodes(&self) -> usize {
+        self.state.borrow().nodes.len()
+    }
+}
+
+/// The wait for a turn of a node at a [`NodeGate`].
+pub(crate) struct AcquireTurn<'a> {
+    gate: &'a NodeGate,
+    node: u64,
+    /// The place in the queue, once the wait had to queue.
+    ticket: Option<u64>,
+}
+
+impl<'a> Future for AcquireTurn<'a> {
+    type Output = Turn<'a>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let gate = self.gate;
+        let node = self.node;
+        let mut state = gate.state.borrow_mut();
+        let Some(ticket) = self.ticket else {
+            let ticket = state.next_ticket;
+            let busy = state.nodes.entry(node).or_default();
+            // Whoever still waits without a turn goes first.
+            let ahead = busy.queue.iter().any(|waiting| !waiting.granted);
+            if !ahead && busy.in_use < gate.turns {
+                busy.in_use += 1;
+                return Poll::Ready(Turn { gate, node });
+            }
+            busy.queue.push_back(WaitingTurn {
+                ticket,
+                waker: cx.waker().clone(),
+                granted: false,
+            });
+            state.next_ticket += 1;
+            self.ticket = Some(ticket);
+            return Poll::Pending;
+        };
+        let place = state.nodes.get_mut(&node).and_then(|busy| {
+            let place = busy
+                .queue
+                .iter()
+                .position(|waiting| waiting.ticket == ticket)?;
+            Some((busy, place))
+        });
+        let Some((busy, place)) = place else {
+            // Not reached: the place is only given up by this future.
+            return Poll::Pending;
+        };
+        if busy.queue[place].granted {
+            busy.queue.remove(place);
+            self.ticket = None;
+            return Poll::Ready(Turn { gate, node });
+        }
+        if !busy.queue[place].waker.will_wake(cx.waker()) {
+            busy.queue[place].waker = cx.waker().clone();
+        }
+        Poll::Pending
+    }
+}
+
+impl Drop for AcquireTurn<'_> {
+    fn drop(&mut self) {
+        let Some(ticket) = self.ticket else {
+            return;
+        };
+        let granted = {
+            let mut state = self.gate.state.borrow_mut();
+            let Some(busy) = state.nodes.get_mut(&self.node) else {
+                return;
+            };
+            let waiting = busy
+                .queue
+                .iter()
+                .position(|waiting| waiting.ticket == ticket)
+                .and_then(|place| busy.queue.remove(place));
+            let granted = waiting.is_some_and(|waiting| waiting.granted);
+            if !granted && busy.in_use == 0 && busy.queue.is_empty() {
+                state.nodes.remove(&self.node);
+            }
+            granted
+        };
+        // Given a turn and gone before picking it up: the next one gets it.
+        if granted {
+            self.gate.release(self.node);
+        }
+    }
+}
+
+/// A turn of a node at a [`NodeGate`], held until it is dropped.
+pub(crate) struct Turn<'a> {
+    gate: &'a NodeGate,
+    node: u64,
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.gate.release(self.node);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -258,7 +457,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Poll, Wake, Waker};
 
-    use super::Gate;
+    use super::{Gate, NodeGate};
 
     struct CountingWaker(AtomicUsize);
 
@@ -437,5 +636,79 @@ mod tests {
         drop(permit);
         slot_waker.wake_by_ref();
         assert_eq!(task.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_turns_of_a_node_are_given_out_in_order_and_those_of_another_node_are_its_own() {
+        let gate = NodeGate::new(2);
+        let Poll::Ready(first) = poll(pin!(gate.acquire(7))) else {
+            panic!("a free turn is given out at once");
+        };
+        let Poll::Ready(_second) = poll(pin!(gate.acquire(7))) else {
+            panic!("a free turn is given out at once");
+        };
+        let mut third = pin!(gate.acquire(7));
+        let mut fourth = pin!(gate.acquire(7));
+        assert!(poll(fourth.as_mut()).is_pending());
+        assert!(poll(third.as_mut()).is_pending());
+        assert_eq!((gate.in_use(7), gate.waiting(7)), (2, 2));
+        // Another node has its turns to itself.
+        let Poll::Ready(other) = poll(pin!(gate.acquire(8))) else {
+            panic!("a busy node holds up no other");
+        };
+        assert_eq!(gate.busy_nodes(), 2);
+
+        drop(first);
+        assert!(poll(third.as_mut()).is_pending(), "the fourth asked first");
+        let Poll::Ready(held) = poll(fourth.as_mut()) else {
+            panic!("the freed turn goes to the one who has waited longest");
+        };
+        assert_eq!((gate.in_use(7), gate.waiting(7)), (2, 1));
+        drop(held);
+        assert!(poll(third.as_mut()).is_ready());
+        drop(other);
+        assert_eq!(gate.busy_nodes(), 1);
+    }
+
+    #[test]
+    fn a_node_gate_wakes_the_next_one_and_keeps_nothing_of_an_idle_node() {
+        let gate = NodeGate::new(1);
+        let Poll::Ready(held) = poll(pin!(gate.acquire(7))) else {
+            panic!("a free turn is given out at once");
+        };
+        let woken = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&woken));
+        let mut given_up = Box::pin(gate.acquire(7));
+        let mut waiting = pin!(gate.acquire(7));
+        assert!(poll(given_up.as_mut()).is_pending());
+        assert!(
+            waiting
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+
+        // A turn that was passed on and never picked up goes to the next one.
+        drop(held);
+        assert_eq!(woken.0.load(Ordering::SeqCst), 0);
+        drop(given_up);
+        assert_eq!(woken.0.load(Ordering::SeqCst), 1);
+        let Poll::Ready(turn) = poll(waiting.as_mut()) else {
+            panic!("the turn was passed on");
+        };
+        assert_eq!((gate.in_use(7), gate.waiting(7)), (1, 0));
+        drop(turn);
+        assert_eq!(gate.busy_nodes(), 0);
+
+        // Someone who waits and gives up before a turn is free leaves nothing either.
+        let Poll::Ready(held) = poll(pin!(gate.acquire(9))) else {
+            panic!("a free turn is given out at once");
+        };
+        let mut gone = Box::pin(gate.acquire(9));
+        assert!(poll(gone.as_mut()).is_pending());
+        drop(gone);
+        assert_eq!((gate.in_use(9), gate.waiting(9)), (1, 0));
+        drop(held);
+        assert_eq!(gate.busy_nodes(), 0);
     }
 }

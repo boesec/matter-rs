@@ -19,6 +19,7 @@
 use std::num::NonZeroU8;
 use std::time::Duration;
 
+use embassy_time::Instant;
 use matter_rs_engine::{AttributeId, ClusterId, EndpointId, EventId};
 use matter_rs_engine::{
     AttributeOutcome, AttributePath, AttributeReport, AttributeWrite, CommandId, CommandPath,
@@ -36,6 +37,7 @@ use rs_matter::im::{
 use rs_matter::sc::ExchangeInitiator;
 use rs_matter::tlv::{TLVTag, TLVWrite, TlvError};
 use rs_matter::transport::exchange::Exchange;
+use rs_matter::transport::network::MatterRemoteService;
 
 use super::state::Controller;
 use crate::tlv::{value_from_tlv, write_value};
@@ -361,6 +363,20 @@ impl<'t, C: Crypto> Link<'t, C> {
         }
     }
 
+    /// Since when `node` is being looked for over DNS-SD without an answer, while it is: the
+    /// lookup that precedes the handshake of a new session. `None` before and after it.
+    pub(crate) fn lookup_since(self, node: NodeId) -> Option<Instant> {
+        let since = self.controller.discovery.looking_since(node)?;
+        let service = MatterRemoteService::Operational {
+            compressed_fabric_id: self.controller.compressed_fabric_id()?,
+            node_id: node.raw(),
+        };
+        self.matter
+            .transport()
+            .mdns_resolve_in_flight_for(&service)
+            .then_some(since)
+    }
+
     /// Drops the session `session` with `node` and the subscriptions that report over it.
     /// Other sessions with the node stay, and so do the subscriptions on them: a device that
     /// restarted may have resumed its subscriptions over a session of its own while a request
@@ -479,11 +495,14 @@ impl<'t, C: Crypto> Link<'t, C> {
     }
 
     /// Makes the one attempt to establish a subscription on `node`: the subscribe request
-    /// and its priming reports.
+    /// and its priming reports. `priming` is told the id the device gave the subscription as
+    /// soon as its first priming report names it, which is before the device confirms the
+    /// subscription and so before any report it sends on its own.
     pub(crate) async fn subscribe_attempt(
         self,
         node: NodeId,
         request: &SubscribeRequest,
+        priming: &dyn Fn(u32),
     ) -> Result<Primed, Error> {
         let attributes: Vec<AttrPath> = request.attributes.iter().map(attr_path).collect();
         let events: Vec<rs_matter::im::EventPath> = request.events.iter().map(event_path).collect();
@@ -498,7 +517,7 @@ impl<'t, C: Crypto> Link<'t, C> {
             .collect();
         let ((gathered, peer_id, max_interval), session) = self
             .with_node_on_session(node, async |exchange| {
-                subscribe_on(exchange, request, &attributes, &events, &filters).await
+                subscribe_on(exchange, request, &attributes, &events, &filters, priming).await
             })
             .await?;
         Ok(Primed {
@@ -673,6 +692,7 @@ async fn subscribe_on(
     attributes: &[AttrPath],
     events: &[rs_matter::im::EventPath],
     filters: &[EventFilter],
+    priming: &dyn Fn(u32),
 ) -> Result<(Gathered, u32, Duration), RsError> {
     let mut chunk = exchange
         .subscribe_with(|builder| {
@@ -713,7 +733,13 @@ async fn subscribe_on(
         .await?;
     let mut gathered = Gathered::default();
     loop {
-        gathered.add(&chunk.response()?)?;
+        {
+            let report = chunk.response()?;
+            if let Some(peer_id) = report.subscription_id {
+                priming(peer_id);
+            }
+            gathered.add(&report)?;
+        }
         match chunk.complete().await? {
             SubscribeOutcome::NextChunk(next) => chunk = next,
             SubscribeOutcome::Established(established) => {

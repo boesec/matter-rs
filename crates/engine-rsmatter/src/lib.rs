@@ -58,7 +58,9 @@
 //!   only) and 4 for commissionings and discoveries. A request beyond that waits for its
 //!   turn in the order of arrival, without a timer; it can be given up while it waits, by
 //!   dropping its future, and is then never carried out. A device that does not answer
-//!   holds its slot until its own timeout and no longer.
+//!   holds its slot until its own timeout and no longer. The turns of a node and the queue
+//!   of the absent nodes ("Many devices" below) are waits of that kind and add no entry: the
+//!   one second after which a lookup is given up is counted in the slot it is given up in.
 //!
 //! So 200 subscriptions, or 200 requests at the same moment after a power cut, need the same
 //! 21 entries as one. That is a sixth of the queue of a controller build, and a bridge build
@@ -82,8 +84,8 @@
 //! progress, and not `groups`, `case-resumption` or a `large-buffers-*` feature. The workspace
 //! adds `persistent-subscriptions`; "Restarts" below says what it does and why the other one
 //! stays off.
-//! The feature `controller` of this crate adds `max-sessions-256`. `cargo deny` allows the
-//! fork as the only git source.
+//! The feature `controller` of this crate adds `max-sessions-256` and
+//! `max-mdns-resolves-16`. `cargo deny` allows the fork as the only git source.
 //!
 //! **Why a fork.** rs-matter keeps all sessions of a node in one table: 16 by default and 64
 //! with its largest feature. A controller needs a session with every device for its
@@ -94,7 +96,10 @@
 //! `feat/max-sessions-256` adds the
 //! Cargo features `max-sessions-128` and `max-sessions-256` and changes nothing for a build
 //! that does not select them. A build with `controller` has 256 sessions, one without keeps 16;
-//! the module `matter` asserts both at compile time.
+//! the module `matter` asserts both at compile time. The branch `feat/parallel-mdns-resolve`
+//! does the same for the DNS-SD lookups of operational nodes, of which upstream has one in
+//! progress at a time: a build with `controller` has 16, one without keeps one, asserted at
+//! the same place. "Many devices" below says what that is for.
 //!
 //! The fork carries fixes besides. Every change is one branch from the upstream revision,
 //! ready to be offered upstream on its own, and `matter-rs` merges them all:
@@ -291,8 +296,10 @@
 //! - A node of this crate that is told `CloseSession` by a peer that stops now drops the
 //!   session at once. Before, the message was dropped as one without an exchange, and the
 //!   controller found out with its next request (see "Restarts").
-//! - No `max-mdns-resolves-*` feature is selected, so one DNS-SD lookup runs at a time as
-//!   before. `Matter` is 24 bytes larger in every build.
+//! - No `max-mdns-resolves-*` feature was selected with the upgrade, so one DNS-SD lookup
+//!   ran at a time as before; `Matter` is 24 bytes larger in every build. The feature
+//!   `controller` selects `max-mdns-resolves-16` since, which adds 2 280 bytes to the
+//!   `Matter` of a controller build (152 for each further lookup) and nothing to a bridge.
 //!
 //! # Node bring-up
 //!
@@ -593,6 +600,8 @@
 //! - **Tasks.** Every operation of the controller is a task on the engine's thread, next to
 //!   rs-matter's own jobs, so a commissioning, a subscription and a read run at the same time
 //!   and each can be cancelled alone.
+//! - **Many devices.** What keeps one device from holding up the others when the controller
+//!   has a hundred of them is described below.
 //! - **Factory reset** removes the controller's fabric and its certificate authority with
 //!   everything else and ends the controller; the devices it commissioned keep a fabric
 //!   nobody can use any more and must be reset themselves.
@@ -612,6 +621,76 @@
 //! scatter between runs; heap peak, with the whole table counted, 106 125, 129 165 and 221 325
 //! bytes. A full table of 256 adds at most 111 KiB to the resident set over a full one of 16.
 //!
+//! ## Many devices
+//!
+//! After a start the controller has no session, and the product asks for the subscriptions
+//! of all devices at once. After a power cut the devices do the same from their side. Four
+//! things were looked at for that moment, each with a measurement.
+//!
+//! - **Lookups.** A session begins with the DNS-SD lookup of the device, and the lookup of
+//!   a device that is gone lasts five seconds. Upstream has one lookup in progress at a
+//!   time, so every absent device held up the first contact with all devices behind it. A
+//!   controller build has 16 (see "Why a fork"), as many as it has interactions in progress.
+//! - **Absent devices.** With 16 lookups the slots are the limit: subscriptions take twelve,
+//!   and a dozen absent devices hold them all for five seconds. A subscription whose device
+//!   is not found within one second therefore gives its slot up, and is established from a
+//!   queue of the absent devices instead, of which four are in progress at a time and in
+//!   which the lookup has its whole five seconds. The product sees nothing of it but the
+//!   answer, which for an absent device comes later than before. A device counts as absent
+//!   until a subscription on it is established or it announces itself over DNS-SD, as a
+//!   device does that is switched on; the announcement also takes its waiting subscription
+//!   out of the queue. So devices that are absent hold up those that are there for one
+//!   second for every eight of them when nothing is known yet, and not at all once they are
+//!   known as absent. The constants, the reasons and what the rule does not cover are at
+//!   `ABSENT_SLOTS` in the module `controller`.
+//! - **One device.** A session carries five exchanges, both directions together. More than
+//!   that at the same moment fail, and a report of the device that finds no room closes the
+//!   session, which loses the subscriptions on it. The controller has three interactions in
+//!   progress with one device at most; further ones wait for their device in the order they
+//!   were asked for (`NODE_SLOTS`). rs-matter's number of exchanges for a session is left
+//!   at its default: what a device carries is the device's limit, whatever the controller
+//!   could.
+//! - **Sessions.** The table of 256 is full when 128 devices have restarted while the
+//!   controller went on: the session from before, which is dead, and the one the device
+//!   opened, for each. A further session then takes the place of the one that was used
+//!   longest ago, which is a dead one, because rs-matter gives up the sessions of a fabric
+//!   that holds more than its share first and of those the least recently used. After a
+//!   start of the controller there is one session for a device, and up to 16 handshakes
+//!   besides. Nothing was changed.
+//! - **Reports of an earlier run.** A controller that stops tells its devices, which close
+//!   the session and keep the subscription. A device with something to report sends it over
+//!   the next session it has with the controller, and that is the one the controller opens
+//!   for its new subscription. The report handler used to wait up to two seconds for any
+//!   report that came while a subscription was being established on its node, in case it
+//!   belonged to that one; and a report that is waited for lies in the one buffer through
+//!   which the node receives everything, so for those two seconds no device was heard. The
+//!   handler now waits only for a report with the id the device named in the priming of
+//!   the subscription that is being established, and refuses any other at once.
+//!
+//! Measured in process with nodes of this engine (unoptimized build, desktop processor),
+//! the subscriptions asked for at once and those of the absent devices first:
+//!
+//! | | One lookup at a time | 16 lookups | 16 lookups and the queue of the absent |
+//! |---|---|---|---|
+//! | 3 lights behind 40 absent devices, until the lights are subscribed | 200.4 s | 15.3 s | 3.3 s |
+//!
+//! and 24 commands to one light at the same moment: five carried out, 19 failed and the
+//! subscription lost before; all carried out in 0.2 s and the subscription kept with the
+//! turns of a node. The tests are `reconnect_on_rsmatter` (real nodes) and the load tests
+//! of the controller's state (128 simulated devices, 60 of them absent).
+//!
+//! The service with 50 simulated devices, each a process of its own (optimized build, the
+//! same desktop), all of them there: subscribed to all again 22 seconds after its restart
+//! while reports of the earlier run were waited for, three devices having failed their
+//! first attempt behind them, and 3 seconds after it since. With 20 of the 50 stopped, the
+//! other 30 are subscribed again after 3 seconds as well.
+//!
+//! The node keeps its four responders for the exchanges devices open. Nothing measured here
+//! asks for more: what held the devices up after a restart was the wait above and not the
+//! number of handlers, and the report upstream that led to the larger session table has 50
+//! devices back in under six seconds with four responders and in under eight with 64
+//! (<https://github.com/project-chip/rs-matter/issues/721>).
+//!
 //! # Limits of this implementation
 //!
 //! - An enhanced commissioning window cannot be opened locally; rs-matter offers no API for a
@@ -625,7 +704,8 @@
 //! - Writes of single list elements (chunked list writes) are refused with `InvalidAction`;
 //!   whole-list writes reach the product.
 //! - 5 fabrics and 15 subscriptions are compile-time limits of rs-matter's defaults, and so are
-//!   16 sessions, or 256 with the feature `controller`. The
+//!   16 sessions and one DNS-SD lookup of an operational node at a time, or 256 and 16 with
+//!   the feature `controller`. The
 //!   endpoint capacity is a run-time number ([`RsMatterEngine::with_endpoint_capacity`],
 //!   [`DEFAULT_ENDPOINT_CAPACITY`] when it is not set): it bounds what the product may add and
 //!   reserves no memory, an endpoint costs memory only once it exists. An add beyond it fails
@@ -750,6 +830,8 @@ mod network;
 mod node;
 mod pairing;
 mod receive;
+#[cfg(all(test, feature = "controller"))]
+mod reconnect_on_rsmatter;
 #[cfg(all(test, feature = "controller"))]
 mod restart_on_rsmatter;
 mod sorted;

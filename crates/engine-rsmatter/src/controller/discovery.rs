@@ -214,8 +214,9 @@ pub(crate) struct Discovery {
     /// The interface the responder listens on, as the scope of link-local addresses.
     ipv6_scope: Option<u32>,
     collectors: RefCell<Vec<Rc<Collector>>>,
-    /// The nodes the controller is looking for right now, with how many are looking.
-    looking: RefCell<BTreeMap<u64, usize>>,
+    /// The nodes the controller is looking for right now, with how many are looking and
+    /// since when.
+    looking: RefCell<BTreeMap<u64, (usize, Instant)>>,
     /// When each node was last reported as announced.
     announced: RefCell<BTreeMap<u64, Instant>>,
 }
@@ -231,12 +232,24 @@ impl Discovery {
     }
 
     pub(crate) fn start_looking_for(&self, node: NodeId) {
-        *self.looking.borrow_mut().entry(node.raw()).or_insert(0) += 1;
+        self.looking
+            .borrow_mut()
+            .entry(node.raw())
+            .or_insert_with(|| (0, Instant::now()))
+            .0 += 1;
+    }
+
+    /// Since when `node` is being looked for, when it is.
+    pub(crate) fn looking_since(&self, node: NodeId) -> Option<Instant> {
+        self.looking
+            .borrow()
+            .get(&node.raw())
+            .map(|(_, since)| *since)
     }
 
     pub(crate) fn stop_looking_for(&self, node: NodeId) {
         let mut looking = self.looking.borrow_mut();
-        if let Some(count) = looking.get_mut(&node.raw()) {
+        if let Some((count, _)) = looking.get_mut(&node.raw()) {
             *count -= 1;
             if *count == 0 {
                 looking.remove(&node.raw());

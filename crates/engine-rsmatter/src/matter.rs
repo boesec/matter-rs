@@ -4,11 +4,19 @@
 //! object. A bridge has rs-matter's default of 16. A controller holds a session with every
 //! device it subscribes to, and for a moment two when both sides open one, so the feature
 //! `controller` selects the largest table the pinned rs-matter has, 256.
+//!
+//! The same object holds the DNS-SD lookups of operational nodes that are in progress: one in
+//! a bridge, which looks only for the subscribers it comes back to after a restart, and 16
+//! with the feature `controller`, as many as the controller's interactions with devices that
+//! can be in progress at the same time (`EXCHANGE_SLOTS` of the module `controller`). A
+//! lookup of a device that is gone lasts five seconds; with one at a time every such device
+//! held up the lookups of all the others for that long.
 
 use rs_matter::Matter;
 use rs_matter::dm::clusters::basic_info::BasicInfoConfig;
 use rs_matter::dm::clusters::dev_att::DeviceAttestation;
 use rs_matter::pairing::DevCommData;
+use rs_matter::transport::network::mdns::MAX_MDNS_RESOLVES;
 use rs_matter::transport::session::MAX_SESSIONS;
 
 /// How many sessions a node of this build holds at once.
@@ -24,6 +32,15 @@ const SESSION_CAPACITY: usize = if cfg!(feature = "controller") {
 const _: () = assert!(
     MAX_SESSIONS == SESSION_CAPACITY,
     "rs-matter's session table has not the size this build needs"
+);
+
+/// How many DNS-SD lookups of operational nodes a node of this build has in progress at once.
+pub(crate) const LOOKUP_CAPACITY: usize = if cfg!(feature = "controller") { 16 } else { 1 };
+
+// As above: the number comes from a Cargo feature of rs-matter.
+const _: () = assert!(
+    MAX_MDNS_RESOLVES == LOOKUP_CAPACITY,
+    "rs-matter has not the number of DNS-SD lookups at the same time this build needs"
 );
 
 /// The node's `Matter` object as its owner holds it: on the heap, because the controller's
