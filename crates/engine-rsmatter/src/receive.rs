@@ -14,6 +14,12 @@
 //! [`SocketReceive`] therefore receives in the first step, into a buffer of its own, and
 //! ignores the reset there: rs-matter is told that a datagram is available only once there
 //! is one, and the second step hands it over without waiting.
+//!
+//! All work of the node shares one thread, and a future gives the thread back only when it has
+//! to wait. rs-matter's loops ask for the next datagram as soon as one is handled, so while
+//! packets arrive faster than the node handles them neither they nor the socket ever wait, and
+//! the node would answer nobody until the flood ends. [`SocketReceive`] therefore waits once
+//! after every few datagrams although there are more.
 
 use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
@@ -22,6 +28,16 @@ use async_io::Async;
 use rs_matter::error::Error;
 use rs_matter::transport::MAX_RX_BUF_SIZE;
 use rs_matter::transport::network::{Address, NetworkReceive};
+use rs_matter::utils::futures::yield_now;
+
+/// How many datagrams are taken from a socket before the other work of the thread has its turn.
+///
+/// A turn polls every job of the node once. That costs less than one DNS-SD question does
+/// (measured on a desktop: 2 of 13 microseconds, in a debug build 50 of 100), and a request
+/// needs several turns until it is answered. Eight datagrams keep both small: a flooded node
+/// still handles nine tenths of what it could, and answers within milliseconds. With one
+/// datagram it handled two thirds in a debug build, with 32 an answer took three times as long.
+const BURST: u32 = 8;
 
 /// Receives the datagrams of one of the node's sockets.
 pub(crate) struct SocketReceive<'a> {
@@ -30,8 +46,12 @@ pub(crate) struct SocketReceive<'a> {
     buffer: Vec<u8>,
     /// The length and the sender of the datagram in `buffer` that rs-matter has not taken.
     pending: Option<(usize, SocketAddr)>,
+    /// How many datagrams were taken since the other work of the thread last had its turn.
+    taken: u32,
     /// The interface whose datagrams are taken; `None` takes them all.
     interface: Option<u32>,
+    #[cfg(test)]
+    flood: Option<crate::flood::Flood>,
 }
 
 /// Whether a datagram from `sender` arrived on `interface`, as far as the sender tells: an
@@ -50,8 +70,27 @@ impl<'a> SocketReceive<'a> {
             socket,
             buffer: vec![0; MAX_RX_BUF_SIZE],
             pending: None,
+            taken: 0,
             interface: None,
+            #[cfg(test)]
+            flood: None,
         }
+    }
+
+    /// Never lets the socket run empty while `flood` lasts.
+    #[cfg(test)]
+    pub(crate) fn flooded(mut self, flood: Option<&crate::flood::Flood>) -> Self {
+        self.flood = flood.cloned();
+        self
+    }
+
+    /// Takes the next datagram from the socket.
+    async fn receive(&mut self) -> std::io::Result<(usize, SocketAddr)> {
+        #[cfg(test)]
+        if let Some(flood) = &self.flood {
+            return flood.receive(self.socket, &mut self.buffer).await;
+        }
+        self.socket.recv_from(&mut self.buffer).await
     }
 
     /// Takes only the datagrams that arrived on `interface`, if one is given.
@@ -62,12 +101,24 @@ impl<'a> SocketReceive<'a> {
 
     /// Waits until a datagram is in the buffer. Dropping the future loses nothing: a
     /// datagram is noted in the same poll that takes it from the socket.
+    ///
+    /// Gives way to the other work of the thread after every [`BURST`] datagrams, those that
+    /// are passed over included. It does so here, while rs-matter waits, because it holds no
+    /// buffer then that the other work may need.
     async fn fill(&mut self) -> Result<(usize, SocketAddr), Error> {
         loop {
             if let Some(pending) = self.pending {
                 return Ok(pending);
             }
-            match self.socket.recv_from(&mut self.buffer).await {
+            if self.taken >= BURST {
+                self.taken = 0;
+                // Wakes the thread and is pending once: the thread polls all jobs of the node
+                // again, and all of them have been polled before this one goes on.
+                yield_now().await;
+            }
+            let received = self.receive().await;
+            self.taken += 1;
+            match received {
                 Ok((_, sender))
                     if self
                         .interface
@@ -100,17 +151,21 @@ impl NetworkReceive for SocketReceive<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::future::Future;
     use std::net::{Ipv4Addr, UdpSocket};
     use std::pin::pin;
-    use std::task::{Context, Poll, Waker};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll, Wake, Waker};
     use std::time::{Duration, Instant};
 
     use async_io::Async;
     use matter_rs_engine::testing::block_on;
     use rs_matter::transport::network::{Address, NetworkReceive};
 
-    use super::{SocketReceive, arrived_on};
+    use super::{BURST, SocketReceive, arrived_on};
+    use crate::flood::Flood;
 
     #[test]
     fn a_scoped_sender_tells_the_interface_it_arrived_on() {
@@ -229,5 +284,118 @@ mod tests {
             .expect("the datagram arrives")
             .unwrap();
         assert_eq!(&buffer[..len], b"real");
+    }
+
+    /// What a receiver takes in one poll from a socket that never runs empty is bounded: the
+    /// other work of the thread gets its turn, and the receiver goes on in the next one.
+    /// Nothing it took is lost by that.
+    #[test]
+    fn a_socket_that_never_runs_empty_lets_the_other_work_run() {
+        const DATAGRAMS: u64 = 1000;
+        let socket = socket();
+        let flood = Flood::new(b"flood", "192.0.2.9:9".parse().unwrap());
+        flood.start_with(DATAGRAMS);
+        let mut receive = SocketReceive::new(&socket).flooded(Some(&flood));
+        let handed_over = Cell::new(0);
+        // The loop of the transport and of the DNS-SD responder.
+        let mut taking = pin!(async {
+            let mut buffer = [0_u8; 32];
+            loop {
+                receive.wait_available().await.unwrap();
+                let (len, _) = receive.recv_from(&mut buffer).await.unwrap();
+                assert_eq!(&buffer[..len], b"flood");
+                handed_over.set(handed_over.get() + 1);
+            }
+        });
+        let woken = Arc::new(Woken::default());
+        let waker = Waker::from(Arc::clone(&woken));
+        let mut context = Context::from_waker(&waker);
+        while flood.taken() < DATAGRAMS {
+            let before = flood.taken();
+            assert!(taking.as_mut().poll(&mut context).is_pending());
+            assert!(
+                flood.taken() - before <= u64::from(BURST),
+                "{} datagrams in one poll",
+                flood.taken() - before
+            );
+            assert!(woken.take(), "nobody would ask the receiver again");
+        }
+        assert!(taking.as_mut().poll(&mut context).is_pending());
+        assert_eq!(
+            handed_over.get(),
+            DATAGRAMS,
+            "every datagram is handed over"
+        );
+    }
+
+    /// Datagrams of another interface are passed over without rs-matter hearing of them, so
+    /// they have to be counted here as well.
+    #[test]
+    fn a_flood_on_another_interface_lets_the_other_work_run() {
+        const DATAGRAMS: u64 = 1000;
+        let socket = socket();
+        let flood = Flood::new(b"flood", "[fe80::1%4]:5353".parse().unwrap());
+        flood.start_with(DATAGRAMS);
+        let mut receive = SocketReceive::new(&socket)
+            .on_interface(Some(2))
+            .flooded(Some(&flood));
+        let mut waiting = pin!(receive.wait_available());
+        let woken = Arc::new(Woken::default());
+        let waker = Waker::from(Arc::clone(&woken));
+        let mut context = Context::from_waker(&waker);
+        assert!(waiting.as_mut().poll(&mut context).is_pending());
+        assert!(
+            flood.taken() <= u64::from(BURST),
+            "{} datagrams in one poll",
+            flood.taken()
+        );
+        assert!(woken.take(), "nobody would ask the receiver again");
+    }
+
+    /// A wait that is dropped whenever it is not ready, which is also where it gives way to the
+    /// other work: every datagram arrives, in order.
+    #[test]
+    fn a_wait_that_is_dropped_while_it_gives_way_loses_no_datagram() {
+        let receiver = socket();
+        let sender = socket();
+        let to = receiver.get_ref().local_addr().unwrap();
+        let mut receive = SocketReceive::new(&receiver);
+        let numbers = 0..u8::try_from(3 * BURST).unwrap();
+        for number in numbers.clone() {
+            sender.get_ref().send_to(&[number], to).unwrap();
+        }
+        let mut context = Context::from_waker(Waker::noop());
+        let mut dropped = 0;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for number in numbers {
+            while pin!(receive.wait_available())
+                .poll(&mut context)
+                .is_pending()
+            {
+                dropped += 1;
+                assert!(Instant::now() < deadline, "datagram {number} is lost");
+            }
+            let mut buffer = [0_u8; 32];
+            let taken = pin!(receive.recv_from(&mut buffer)).poll(&mut context);
+            assert!(matches!(taken, Poll::Ready(Ok((1, _)))));
+            assert_eq!(buffer[0], number);
+        }
+        assert!(dropped > 0, "the receiver never gave way");
+    }
+
+    /// A waker that notes that it was used.
+    #[derive(Default)]
+    struct Woken(AtomicBool);
+
+    impl Woken {
+        fn take(&self) -> bool {
+            self.0.swap(false, Ordering::SeqCst)
+        }
+    }
+
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
     }
 }

@@ -131,6 +131,8 @@ pub(crate) struct NodeConfig {
     pub(crate) response_timeout: Duration,
     pub(crate) endpoint_capacity: usize,
     pub(crate) interfaces: Interfaces,
+    #[cfg(test)]
+    pub(crate) floods: Option<crate::flood::Floods>,
 }
 
 /// The body of the engine thread.
@@ -206,6 +208,8 @@ fn run_node(
         response_timeout,
         endpoint_capacity,
         interfaces,
+        #[cfg(test)]
+        floods,
     } = config;
     let NodeRole::Bridge { aggregator } = role else {
         return Err(Error::Unsupported {
@@ -337,12 +341,10 @@ fn run_node(
         started.complete(Ok(port));
     }
 
-    let mut transport = pin!(matter.run(
-        &crypto,
-        &matter_socket,
-        SocketReceive::new(&matter_socket),
-        &matter_socket,
-    ));
+    let matter_receive = SocketReceive::new(&matter_socket);
+    #[cfg(test)]
+    let matter_receive = matter_receive.flooded(floods.as_ref().map(|floods| &floods.matter));
+    let mut transport = pin!(matter.run(&crypto, &matter_socket, matter_receive, &matter_socket,));
     let mdns_job = async {
         let mut watch = AddressWatch::new(network.clone(), interfaces, interface);
         let (mut socket, mut ipv6_joined) = (mdns_socket, ipv6_joined);
@@ -359,6 +361,8 @@ fn run_node(
                 ipv6: &served.ipv6,
             };
             let mdns_receive = SocketReceive::new(&socket).on_interface(scope);
+            #[cfg(test)]
+            let mdns_receive = mdns_receive.flooded(floods.as_ref().map(|floods| &floods.mdns));
             // The controller looks at what the responder receives: that is where it sees the
             // commissionable devices and the nodes of its fabric.
             #[cfg(feature = "controller")]
