@@ -114,6 +114,21 @@ fn controller_app(name: &str, with_token: bool) -> (Router, Asked) {
             "cancel" if arguments["id"] == 7 => Ok(json!({"id": 7, "state": "running"})),
             "cancel" => Ok(json!({"id": arguments["id"], "state": "cancelled"})),
             "label" => Ok(json!({"node": arguments["node"], "label": arguments["label"]})),
+            "exposure" | "expose" if arguments["node"] == 99 => Err(failure("unknown_node")),
+            "expose" if arguments.get("topic") == Some(&json!("taken")) => {
+                Err(failure("topic_taken"))
+            }
+            "exposure" | "expose" => Ok(json!({
+                "node": arguments["node"],
+                "topic": arguments.get("topic").cloned().unwrap_or(json!("hall")),
+                "mirrored": true,
+                "set": true,
+                "bridged": arguments.get("bridged").cloned().unwrap_or(json!("none")),
+                "parts": [{"endpoint": 1, "kind": "on-off-light", "features": [],
+                           "label": null, "bridged": false}],
+                "not_exposed": [{"endpoint": 0, "device_types": [22],
+                                 "reason": "structure of the node"}],
+            })),
             "remove" if arguments["node"] == 2 => {
                 Ok(json!({"node": 2, "removed": true, "fabric": "removed"}))
             }
@@ -204,6 +219,8 @@ async fn everything_else_needs_the_token() {
         (Method::GET, "/api/v1/controller/nodes/2"),
         (Method::DELETE, "/api/v1/controller/nodes/2"),
         (Method::PUT, "/api/v1/controller/nodes/2/label"),
+        (Method::GET, "/api/v1/controller/nodes/2/exposure"),
+        (Method::PATCH, "/api/v1/controller/nodes/2/exposure"),
         (Method::POST, "/api/v1/controller/nodes/2/window"),
         (Method::DELETE, "/api/v1/controller/nodes/2/window"),
         (Method::GET, "/api/v1/controller/nodes/2/admins"),
@@ -668,4 +685,81 @@ async fn a_service_in_bridge_mode_answers_by_name() {
     let status = get("/api/v1/status").authorized().send(&app).await.json();
     assert_eq!(status["mode"], "bridge");
     assert_eq!(status["controller"], Value::Null);
+}
+
+#[tokio::test]
+async fn the_exposure_of_a_node_is_shown_and_changed() {
+    let (app, asked) = controller_app("controller-exposure", true);
+    let answer = call(Method::GET, "/api/v1/controller/nodes/2/exposure")
+        .authorized()
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    assert_eq!(answer.json()["topic"], "hall");
+    assert_eq!(answer.json()["parts"][0]["kind"], "on-off-light");
+    assert_eq!(answer.json()["not_exposed"][0]["endpoint"], 0);
+    assert_eq!(last(&asked), (String::from("exposure"), json!({"node": 2})));
+
+    // Only what the body names is changed.
+    let answer = call(Method::PATCH, "/api/v1/controller/nodes/2/exposure")
+        .authorized()
+        .body(r#"{"topic": "desk", "bridged": [1]}"#)
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    assert_eq!(answer.json()["topic"], "desk");
+    assert_eq!(answer.json()["bridged"], json!([1]));
+    assert_eq!(
+        last(&asked),
+        (
+            String::from("expose"),
+            json!({"node": 2, "topic": "desk", "bridged": [1]})
+        )
+    );
+
+    // A body that is no object never reaches the controller.
+    for body in ["[]", "\"desk\"", "{\"topic\":"] {
+        let before = count(&asked);
+        let answer = call(Method::PATCH, "/api/v1/controller/nodes/2/exposure")
+            .authorized()
+            .body(body)
+            .send(&app)
+            .await;
+        assert_eq!(
+            answer.status,
+            StatusCode::BAD_REQUEST,
+            "{body}: {}",
+            answer.text
+        );
+        assert_eq!(answer.json()["error"], "invalid_request");
+        assert_eq!(count(&asked), before, "{body}");
+    }
+
+    let answer = call(Method::PATCH, "/api/v1/controller/nodes/2/exposure")
+        .authorized()
+        .body(r#"{"topic": "taken"}"#)
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.text);
+    assert_eq!(answer.json()["error"], "topic_taken");
+    for method in [Method::GET, Method::PATCH] {
+        let answer = call(method, "/api/v1/controller/nodes/99/exposure")
+            .authorized()
+            .body(r#"{"mirrored": false}"#)
+            .send(&app)
+            .await;
+        assert_eq!(answer.status, StatusCode::NOT_FOUND, "{}", answer.text);
+    }
+
+    // A commissioning takes the same object.
+    let answer = call(Method::POST, "/api/v1/controller/commissioning")
+        .authorized()
+        .body(r#"{"code": "34970112332", "exposure": {"topic": "desk", "bridged": "all"}}"#)
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::ACCEPTED, "{}", answer.text);
+    assert_eq!(
+        last(&asked).1["exposure"],
+        json!({"topic": "desk", "bridged": "all"})
+    );
 }

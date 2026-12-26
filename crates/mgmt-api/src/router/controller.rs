@@ -51,7 +51,8 @@ pub fn status_of(code: &str) -> StatusCode {
         | "window_already_open"
         | "no_window_open"
         | "own_fabric"
-        | "admin_changed" => StatusCode::CONFLICT,
+        | "admin_changed"
+        | "topic_taken" => StatusCode::CONFLICT,
         "invalid_pairing_code" => StatusCode::UNPROCESSABLE_ENTITY,
         // A device of the controller answered and refused.
         "device_refused" => StatusCode::BAD_GATEWAY,
@@ -227,6 +228,33 @@ pub(super) async fn label(
         }
         arguments.insert(String::from("node"), id(&node, "the node id")?);
         call(&state, "label", arguments).await
+    };
+    answer(result.await)
+}
+
+/// How a node is shown to the outside: its settings, its parts and the endpoints that are
+/// no part.
+pub(super) async fn exposure(State(state): State<AppState>, Path(node): Path<String>) -> Response {
+    let result = async {
+        let mut arguments = Map::new();
+        arguments.insert(String::from("node"), id(&node, "the node id")?);
+        call(&state, "exposure", arguments).await
+    };
+    answer(result.await)
+}
+
+/// Changes how a node is shown to the outside: the members of the body are what changes,
+/// the others stay; a body without any of them changes nothing. The answer is the state
+/// afterwards.
+pub(super) async fn expose(
+    State(state): State<AppState>,
+    Path(node): Path<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let result = async {
+        let mut arguments = arguments(body)?;
+        arguments.insert(String::from("node"), id(&node, "the node id")?);
+        call(&state, "expose", arguments).await
     };
     answer(result.await)
 }

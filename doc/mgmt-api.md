@@ -119,7 +119,7 @@ Every error has the same shape; `error` is a stable code, `message` is for peopl
 | `401` | `unauthorized` |
 | `403` | `token_required`, `not_local`, `host_not_allowed` |
 | `404`, `405` | `not_found`, `no_devices_file` (the configuration names none), `method_not_allowed`, `unknown_node`, `unknown_commissioning`, `unknown_admin` |
-| `409` | `reload_refused` (the reloaded file needs more endpoints than the node runs with), `not_controller_mode`, `commissioning_in_progress`, `too_many_nodes`, `window_already_open`, `no_window_open`, `own_fabric`, `admin_changed` |
+| `409` | `reload_refused` (the reloaded file needs more endpoints than the node runs with), `not_controller_mode`, `commissioning_in_progress`, `too_many_nodes`, `window_already_open`, `no_window_open`, `own_fabric`, `admin_changed`, `topic_taken` (another node has the topic name) |
 | `412` | `config_changed`, `devices_file_changed` (the answer carries the current `ETag`) |
 | `413` | `body_too_large` |
 | `422` | `invalid_config`, `invalid_devices_file` (with `diagnostics`), `invalid_pairing_code` |
@@ -344,15 +344,17 @@ build without the feature has no such routes (`404`).
 |---|---|
 | `GET /controller` | The controller's `state` (`running`, `failed` with a `reason`, `stopping`, `stopped`), its `fabric`, `max_nodes`, the `nodes` by state, the `commissioning` that runs or ended last, the `attestation` policy and trust roots, what went wrong with its `storage`, and the `removals` that ended |
 | `GET /controller/nodes` | The nodes: `node` (the id), `label`, `state`, `freshness` (`current` or `last-known`), and how many `endpoints` and `attributes` the controller knows. Nothing a device reported |
-| `GET /controller/nodes/{node}` | One node with its endpoints, device types, clusters and the last value of every attribute. Always needs the token |
+| `GET /controller/nodes/{node}` | One node with its endpoints, device types, clusters and the last value of every attribute, and its `exposure` (as the route below answers it). Always needs the token |
 | `PUT /controller/nodes/{node}/label` | Body: `{"label": <text or null>}`. Sets or clears the controller's own name for the node. Always needs the token |
+| `GET /controller/nodes/{node}/exposure` | How the node is shown to the outside: `topic` (its name in MQTT topics), `mirrored`, `set`, `bridged` (`"all"`, `"none"` or endpoint numbers), its `parts` (`endpoint`, `kind`, `features`, `label`, `bridged`) and the endpoints that are `not_exposed` with their `device_types` and the `reason`. Always needs the token |
+| `PATCH /controller/nodes/{node}/exposure` | Body: any of `{"topic": <name>, "mirrored": <bool>, "set": <bool>, "bridged": "all" \| "none" \| [<endpoints>]}`; what is absent stays. Answers the exposure after the change. See [Controlled devices on MQTT and on the bridge](controller.md#showing-nodes-to-the-outside). Always needs the token |
 | `DELETE /controller/nodes/{node}` | Removes the node; the query `wait_s` (default 30, 0 to 300) says how many seconds the answer may wait; `0` only starts the removal. `200` when it is gone, `202` while the device is still being told. Always needs the token |
 | `POST /controller/nodes/{node}/window` | Body (optional): `{"minutes": 15}` (3 to 15). Opens a commissioning window on the device and answers its pairing codes, `manual_code` and `qr_text`, this once. Always needs the token |
 | `DELETE /controller/nodes/{node}/window` | Closes the window that is open on the device. Always needs the token |
 | `GET /controller/nodes/{node}/admins` | The administrators the device has now: `fabric_index`, `vendor_id`, `fabric_id`, `node_id`, `label`, `root_public_key`, and `ours` for the controller's own entry. Always needs the token |
 | `DELETE /controller/nodes/{node}/admins/{fabric_index}?vendor_id=..&fabric_id=..` | Removes another administrator from the device; the query repeats the entry's vendor id and fabric id as the confirmation. Always needs the token |
 | `POST /controller/discover` | Body (optional): `{"window_s": 5, "discriminator": ..., "vendor_id": ..., "product_id": ...}`. The commissionable devices that announced themselves within the window. A window under 1.5 s asks the network only once and can miss a device that is there (see [Searching](controller.md#searching)). Always needs the token |
-| `POST /controller/commissioning` | Body: `{"code": <pairing code>, "label": <text, optional>}`. Starts a commissioning: `202` with the commissioning and a `Location` header. Always needs the token |
+| `POST /controller/commissioning` | Body: `{"code": <pairing code>, "label": <text, optional>, "exposure": <the body of the `PATCH` above, optional>}`. Starts a commissioning: `202` with the commissioning and a `Location` header. Always needs the token |
 | `GET /controller/commissioning/{id}` | The commissioning: `state` (`running`, `succeeded`, `failed`, `cancelled`), the `steps` so far, the attestation `findings`, and at the end the `error` or the device's ids. Always needs the token |
 | `DELETE /controller/commissioning/{id}` | Cancels it: `202` while it runs, `200` with its end when it had ended. Always needs the token |
 
