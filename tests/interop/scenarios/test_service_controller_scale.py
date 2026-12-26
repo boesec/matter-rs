@@ -7,6 +7,9 @@ controller mode through its management API. The scenario shows that
 - every one of them is subscribed to at the same time, and a change on a device arrives;
 - after a restart of the service all of them are served from disk at once and all of them are
   subscribed to again without a step from outside;
+- after a restart of the service with two fifths of the devices gone, those that are there are
+  subscribed to again within a bound that is far from one DNS-SD lookup for every absent
+  device, and those that are gone are shown as not subscribed;
 - what a node costs: the resident memory of the service with all devices subscribed, less its
   memory before the first one, per device, and the bytes of its records on disk.
 
@@ -71,9 +74,18 @@ ON_OFF_ATTRIBUTE = 0x0000
 # One device: found, commissioned and subscribed to.
 PER_DEVICE_TIMEOUT = 120.0
 REPORT_TIMEOUT = 60.0
-# All devices at once after a restart of the service: the engine finds nodes one at a time.
+# All devices at once after a restart of the service. Far more than it takes: the limit is for
+# a run that does not recover at all.
 RECOVERY_PER_DEVICE = 20.0
 RECOVERY_MARGIN = 300.0
+# The part of the devices that is gone at the last start of the service, in fifths.
+ABSENT_FIFTHS = 2
+# How long the devices that are there may take to be subscribed to again while the others are
+# gone. A lookup of a device that is gone lasts 5 s; one lookup after the other would take the
+# controller 100 s for 20 absent devices, the ones it asks first. With all devices there the
+# recovery takes a few seconds; it took 25 s while the controller waited for the reports its
+# devices still sent for the subscriptions of the run before.
+PRESENT_RECOVERY_BOUND = 40.0
 
 
 def nodes_wanted(env: dict[str, str] | None = None) -> int:
@@ -123,6 +135,11 @@ def loud_values(log: Path) -> list[str]:
     """The lines of a service log above ``debug`` that carry MQTT traffic or a status value."""
     lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
     return [line for line in lines if "DEBUG" not in line and ("mqtt >" in line or '"val"' in line)]
+
+
+def absent_wanted(nodes: int) -> int:
+    """How many of ``nodes`` devices are gone at the last start of the service."""
+    return nodes * ABSENT_FIFTHS // 5
 
 
 def counts(api: ApiOperator) -> tuple[int, int]:
@@ -300,13 +317,41 @@ def test_many_devices_are_subscribed_at_once_and_recover_after_a_restart(
         if exposure is not None:
             mirrored += ", every part bridged on"
 
+        # The service starts once more, and this time some devices are gone: the ones with the
+        # lowest node ids, which the controller asks first.
+        code_, seconds, lines = service.terminate()
+        assert code_ == 0, f"the service exited with {code_}:\n" + "\n".join(lines[-40:])
+        gone = sorted(by_node)[: absent_wanted(wanted)]
+        for node in gone:
+            by_node[node].stop()
+        there = wanted - len(gone)
+        restarted = time.monotonic()
+        service.start()
+        try:
+            wait_for(
+                f"the {there} nodes whose devices are there are subscribed again",
+                lambda: counts(api) == (wanted, there),
+                PRESENT_RECOVERY_BOUND,
+                poll=0.5,
+            )
+        except HarnessError:
+            states = api.state()["nodes"]
+            pytest.fail(
+                f"with {len(gone)} devices gone only {states['subscribed']} of {there} nodes recovered "
+                f"within {PRESENT_RECOVERY_BOUND:.0f} s: {states}"
+            )
+        with_absent = time.monotonic() - restarted
+        subscribed_nodes = {node["node"] for node in api.nodes() if node["state"] == SUBSCRIBED}
+        assert subscribed_nodes == set(by_node) - set(gone), "a device that is gone is shown as subscribed"
+
         report = (
             f"controller scale: {wanted} simulated devices commissioned in {commissioned:.0f} s, all subscribed "
             f"after {subscribed:.0f} s; RSS idle {idle} bytes, with all subscribed {loaded} bytes: "
             f"{per_node:.0f} bytes per node; records on disk {on_disk} bytes: {on_disk / wanted:.0f} bytes per "
             f"node; after a restart the service was ready in {ready:.1f} s and all {wanted} subscribed again "
             f"within {recovered:.0f} s ({len(first)} served as last known at once), RSS then {after} bytes; "
-            f"the nodes were {mirrored}"
+            f"after a restart with {len(gone)} devices gone the other {there} subscribed again within "
+            f"{with_absent:.1f} s; the nodes were {mirrored}"
         )
         harness_logger.info(report)
         print(report)
@@ -332,3 +377,4 @@ def test_device_specs_do_not_collide() -> None:
     assert nodes_wanted({"INTEROP_CONTROLLER_NODES": "7"}) == 7
     assert not bridge_all({}) and not bridge_all({"INTEROP_CONTROLLER_BRIDGE_ALL": "0"})
     assert bridge_all({"INTEROP_CONTROLLER_BRIDGE_ALL": "1"})
+    assert [absent_wanted(nodes) for nodes in (50, 7, 2, 1)] == [20, 2, 0, 0]

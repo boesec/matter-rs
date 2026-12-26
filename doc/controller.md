@@ -402,20 +402,36 @@ Every device takes a session and a subscription of the node. After a power cut e
 also opens a session of its own while the controller subscribes again; the node has 256
 sessions, so beyond about 120 devices such a recovery can take longer.
 
+Devices that are switched off or gone do not keep the others waiting. After a start the
+controller looks for up to 16 devices at the same time. One that does not answer within a
+second is put aside and tried again behind those that are there, four such devices at a time,
+each for the five seconds a lookup lasts. So the devices that are there are held up by about
+one second for every eight absent ones, once, however many are absent; a device that was found
+absent holds nobody up afterwards. An absent device is reported as unreachable later than a
+single one would be (128 absent devices take about three minutes for one round), and it is
+subscribed as soon as it announces itself on the network again, as a device does when it is
+switched on.
+
+Commands, reads and writes for one device are carried out three at a time and the rest wait
+for that device in the order they were asked for; other devices are not held up by them. A
+burst for one device (a scene, a script) is therefore carried out completely, where a device
+would otherwise refuse what goes beyond the five exchanges a session carries.
+
 Measured with simulated on/off devices on one x86_64 Linux machine (release build, log level
 `info`), every device shown on a Mosquitto broker; a device with more endpoints and attributes
 takes more:
 
-| Devices | Memory of the service per device | State on disk per device | Service running after its start | All subscribed again after a restart of the service |
-|---|---|---|---|---|
-| 50 | about 75 KB | 4.3 KB | under 0.1 s | within 28 s |
-| 128 | about 57 KB | 4.3 KB | under 0.1 s | within 48 to 66 s |
+| Devices | Memory of the service per device | State on disk per device | Service running after its start | All subscribed again after a restart of the service | The same with two fifths of the devices switched off: the others subscribed again |
+|---|---|---|---|---|---|
+| 50 | about 75 KB | 4.3 KB | under 0.1 s | within 3 s | within 3 s |
+| 128 | about 57 KB | 4.3 KB | under 0.1 s | within 6 s | within 7 s |
 
 With 128 devices the service takes about 22 MB. Showing the devices on a broker costs about
 2 KB per device of that, and bridging every one of them on about 4 KB more. The service answers
 with what it last knew of every device as soon as it runs; the time until all are subscribed
-again is spent on finding the devices and opening their sessions, not on the broker: it is the
-same without one.
+again is spent on finding the devices and opening their sessions, not on the broker.
 
 The interop suite repeats the measurement with 50 devices on every push
-(`tests/interop/scenarios/test_service_controller_scale.py`).
+(`tests/interop/scenarios/test_service_controller_scale.py`), and restarts the service once
+more with 20 of the 50 devices stopped: the other 30 have to be subscribed again within the
+same order of time.

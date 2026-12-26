@@ -393,7 +393,11 @@ chip-tool.
 simulated devices, each the engine example as a process of its own on ports from 5600 and
 discriminators from 2048, to one service through its API. All of them are subscribed to at the
 same time; a change on the first and on the last device arrives; after a restart of the service
-every node is served from disk at once and all of them are subscribed to again. It records what
+every node is served from disk at once and all of them are subscribed to again. The service is
+then restarted once more with two fifths of the devices stopped, the ones with the lowest node
+ids: the nodes whose devices are there are subscribed to again within 40 s, where one DNS-SD
+lookup of 5 s after the other for the 20 absent ones would take 100 s, and the others are not
+shown as subscribed. It records what
 a node costs: the resident memory of the service with all devices subscribed, less its memory
 before the first one, per device, and the bytes of the records on disk. The numbers are printed,
 logged, written to `logs/controller-scale/measurements.txt` and shown in the step summary of
