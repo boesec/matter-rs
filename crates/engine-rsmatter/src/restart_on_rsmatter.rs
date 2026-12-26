@@ -16,9 +16,9 @@ use std::time::{Duration, Instant};
 use matter_rs_engine::contract::block_on_within;
 use matter_rs_engine::contract::controller::{ControllerFixture, DeviceUnderControl};
 use matter_rs_engine::{
-    CommandId, CommandPath, ConcreteAttributePath, ControllerEvent, ControllerRunning,
-    DirectoryStorage, Error, EventPath, InvokeResult, MemoryStorage, NodeId, Running, Storage,
-    SubscribeRequest, SubscriptionId, Value,
+    CommandId, CommandPath, ConcreteAttributePath, ControllerEvent, ControllerRunning, Error,
+    EventPath, InvokeResult, MemoryStorage, NodeId, Running, Storage, SubscribeRequest,
+    SubscriptionId, Value,
 };
 
 use crate::contract_on_rsmatter::capture;
@@ -339,6 +339,8 @@ fn a_removed_fabric_leaves_no_stored_subscription() {
 #[test]
 fn stored_subscriptions_are_the_owners_and_no_session_is_stored() {
     use std::os::unix::fs::PermissionsExt;
+
+    use matter_rs_engine::DirectoryStorage;
 
     let directory = std::env::temp_dir().join(format!(
         "matter-rs-restart-state-{}-{}",
