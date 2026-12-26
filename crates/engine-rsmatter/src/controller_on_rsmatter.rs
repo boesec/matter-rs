@@ -1025,11 +1025,12 @@ fn controller_logs_contain_no_secret() {
 }
 
 /// No log line carries what a commissioning window is opened with, at any level: neither of
-/// its pairing codes, nor its passcode. The verifier of the passcode is in no line of this
-/// crate. rs-matter prints the command that carries it when it logs at `debug` or `trace`,
-/// the levels at which it prints every message: here that is the light, a node of the same
-/// engine, which prints the command it receives (the service keeps rs-matter above these
-/// levels unless `log.engine_level` says otherwise). The window is opened,
+/// its pairing codes, nor its passcode, nor the verifier of the passcode. That holds for the
+/// lines of rs-matter as well, on both sides: the controller, which sends the command that
+/// carries the verifier, and the light, a node of the same engine, which receives it. The
+/// pinned rs-matter hides what commands and messages carry at every level; upstream prints
+/// it at `debug` and `trace`, which is why the service keeps rs-matter above these levels
+/// unless `log.engine_level` says otherwise. The window is opened,
 /// refused a second time, closed, opened again and used by another administrator, whose
 /// fabric is then listed and removed.
 #[test]
@@ -1168,15 +1169,6 @@ fn window_logs_contain_no_secret() {
         for code in &codes {
             assert!(!line.contains(code.as_str()), "pairing code in log: {line}");
         }
-        let message_dump = (line.starts_with("TRACE") || line.starts_with("DEBUG"))
-            && [
-                "OpenCommissioningWindow",
-                "Invoke request",
-                "packet",
-                "payload",
-            ]
-            .iter()
-            .any(|marker| line.contains(marker));
         for (passcode, verifier) in &drawn {
             // A passcode of few digits is in any text by chance.
             if *passcode >= 1_000_000 {
@@ -1185,10 +1177,8 @@ fn window_logs_contain_no_secret() {
                     "passcode in log: {line}"
                 );
             }
-            if !message_dump {
-                for rendering in renderings(verifier) {
-                    assert!(!line.contains(&rendering), "verifier in log: {line}");
-                }
+            for rendering in renderings(verifier) {
+                assert!(!line.contains(&rendering), "verifier in log: {line}");
             }
         }
     }
