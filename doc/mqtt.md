@@ -1260,9 +1260,11 @@ follows the node, not its topic name: renaming a node updates the message in pla
 
 Because of that replacement two instance names such as `a.b` and `a_b` give the same ids, and
 on one broker with one `ha_prefix` the two instances would overwrite and delete each other's
-messages. A configuration with two `mqtt` adapters that have `ha_discovery = true`, the same
-broker (host and port of `url`), the same `ha_prefix` and names that give the same id is
-refused. The broker is compared as it is written: two different host names or addresses of one
+messages. A configuration with two `mqtt` adapters on the same broker (host and port of
+`url`) with the same `ha_prefix` and names that give the same id is refused when at least one
+of them has `ha_discovery = true`. One side is enough, because an instance with
+`ha_discovery = false` still deletes the retained messages below `ha_prefix` that carry its
+own ids (see below), and so the other's. The broker is compared as it is written: two different host names or addresses of one
 broker are not recognised.
 
 | Kind of the part | Component | What it carries |

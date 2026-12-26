@@ -945,3 +945,22 @@ async fn a_topic_name_that_moved_while_the_mirror_lagged_belongs_to_its_new_node
     assert_eq!(host.asked()[0].0, NodeId::new(12));
     harness.shutdown().await;
 }
+
+/// The clean-up of the discovery messages does not depend on `ha_discovery`: an instance
+/// deletes what carries its own ids, whoever published it. The configuration therefore
+/// refuses two instances with one id when only one of them announces.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_instance_that_does_not_announce_deletes_the_messages_of_its_ids() {
+    let port = start_broker();
+    let other = TestClient::connect(port, "other").await;
+    // What an instance `a.b` publishes, and what one of an unrelated name publishes.
+    let shared = discovery::config_topic("homeassistant", "a.b", HALL);
+    let unrelated = discovery::config_topic("homeassistant", "c", HALL);
+    other.publish(&shared, "{}", true).await;
+    other.publish(&unrelated, "{}", true).await;
+    let (hub, _host) = hub_with_hall();
+    let harness =
+        Harness::start_controlling(config(port, "name = \"a_b\"\n"), Vec::new(), hub.clone()).await;
+    harness.wait_health(&Health::Healthy).await;
+    wait_retained(port, "homeassistant/#", &[&unrelated]).await;
+}

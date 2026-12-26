@@ -108,8 +108,9 @@ pub struct Config {
     /// Announce the nodes that are shown on the broker to Home Assistant: one retained
     /// discovery message per node on `<ha_prefix>/device/<id>/config`. Off by default; with
     /// `false` the messages of an earlier run are deleted. The ids carry `name` with every
-    /// character other than letters, digits, `-` and `_` turned into `_`: two adapters with
-    /// this on, on one broker with one `ha_prefix`, whose names give the same id are refused.
+    /// character other than letters, digits, `-` and `_` turned into `_`: two adapters on one
+    /// broker with one `ha_prefix` whose names give the same id are refused when at least one
+    /// of them has this on.
     #[serde(default)]
     pub ha_discovery: bool,
     /// The discovery prefix of Home Assistant. Must not be empty, begin or end with `/`, or
@@ -390,10 +391,12 @@ impl Config {
         }
     }
 
-    /// Whether this instance and `other`, both announcing to Home Assistant, would use the
-    /// same discovery ids on the same broker and prefix, and so overwrite and delete each
-    /// other's messages. The broker is the URL's host and port as written: two names for one
-    /// host are not seen. Never `true` for an unusable URL.
+    /// Whether this instance and `other` would use the same Home Assistant discovery ids on
+    /// the same broker and prefix while at least one of them announces: two that announce
+    /// overwrite each other's messages, and one that does not still deletes the retained
+    /// messages that carry its ids, so it removes the other's. The broker is the URL's host
+    /// and port as written: two names for one host are not seen. Never `true` for an unusable
+    /// URL.
     #[must_use]
     pub fn discovery_collides(&self, other: &Self) -> bool {
         let broker = |config: &Self| {
@@ -407,8 +410,7 @@ impl Config {
         };
         // The id of any node stands for all of them: only the instance name varies.
         let id = |config: &Self| discovery_id(&config.name, 0);
-        self.ha_discovery
-            && other.ha_discovery
+        (self.ha_discovery || other.ha_discovery)
             && self.ha_prefix == other.ha_prefix
             && id(self) == id(other)
             && broker(self).is_some_and(|own| broker(other) == Some(own))
@@ -664,11 +666,16 @@ mod tests {
             announcing("mqtt://broker.local:1884", "a_b", ""),
             announcing("mqtt://broker.local", "a_b", "ha_prefix = \"ha\"\n"),
             announcing("http://broker.local", "a_b", ""),
-            config("url = \"mqtt://broker.local\"\nname = \"a_b\"\n"),
         ] {
             assert!(!first.discovery_collides(&other), "{other:?}");
             assert!(!other.discovery_collides(&first), "{other:?}");
         }
+        // One side that announces is enough; two that do not have nothing to lose.
+        let silent = config("url = \"mqtt://broker.local\"\nname = \"a_b\"\n");
+        assert!(first.discovery_collides(&silent));
+        assert!(silent.discovery_collides(&first));
+        let also_silent = config("url = \"mqtt://broker.local\"\nname = \"a.b\"\n");
+        assert!(!silent.discovery_collides(&also_silent));
         let written = announcing("mqtt://[::1]", "a_b", "");
         assert!(written.discovery_collides(&announcing("mqtt://[0:0:0:0:0:0:0:1]", "a_b", "")));
     }

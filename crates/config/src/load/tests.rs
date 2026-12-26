@@ -410,16 +410,16 @@ source = \"hue/thermometer\"
 items.temperature.factor = 100
 ";
 
-    /// Two adapters that announce to Home Assistant, with the given instance names.
-    fn announcing(first: &str, second: &str, second_rest: &str) -> String {
+    /// Two adapters on one broker with the given instance names; `first_rest` and
+    /// `second_rest` say what else their tables hold.
+    fn two_instances(first: &str, first_rest: &str, second: &str, second_rest: &str) -> String {
         format!(
             "{MINIMAL}[bridge]
 [adapters.one]
 kind = \"mqtt\"
 url = \"mqtt://user:hunter2@broker.local\"
 name = \"{first}\"
-ha_discovery = true
-[adapters.two]
+{first_rest}[adapters.two]
 kind = \"mqtt\"
 url = \"mqtt://broker.local:1883\"
 password = \"swordfish\"
@@ -429,29 +429,30 @@ name = \"{second}\"
         )
     }
 
+    const ON: &str = "ha_discovery = true\n";
+
     #[test]
     fn instance_names_that_give_one_discovery_id_are_refused() {
-        let error = single_error(&announcing("a.b", "a_b", "ha_discovery = true\n"));
-        assert_eq!(error.location, at(15, 8));
-        let message = error.to_string();
-        for part in ["`adapters.two.name`", "`adapters.one.name`", "`ha_prefix`"] {
-            assert!(message.contains(part), "{message}");
-        }
-        for secret in ["hunter2", "swordfish", "broker.local", "a.b"] {
-            assert!(!message.contains(secret), "{message}");
+        // Both announce, or only one of the two: the silent one deletes the other's.
+        for (first, second) in [(ON, ON), (ON, ""), ("", ON)] {
+            let error = single_error(&two_instances("a.b", first, "a_b", second));
+            assert_eq!(error.location, at(14 + first.lines().count(), 8));
+            let message = error.to_string();
+            for part in ["`adapters.two.name`", "`adapters.one.name`", "`ha_prefix`"] {
+                assert!(message.contains(part), "{message}");
+            }
+            for secret in ["hunter2", "swordfish", "broker.local", "a.b"] {
+                assert!(!message.contains(secret), "{message}");
+            }
         }
     }
 
     #[test]
     fn instance_names_that_cannot_collide_are_accepted() {
-        // Different ids, discovery off on one side, and a prefix of its own.
-        loaded(&announcing("a.b", "a-b", "ha_discovery = true\n"));
-        loaded(&announcing("a.b", "a_b", ""));
-        loaded(&announcing(
-            "a.b",
-            "a_b",
-            "ha_discovery = true\nha_prefix = \"other\"\n",
-        ));
+        // Different ids, discovery off on both sides, and a prefix of its own.
+        loaded(&two_instances("a.b", ON, "a-b", ON));
+        loaded(&two_instances("a.b", "", "a_b", ""));
+        loaded(&two_instances("a.b", ON, "a_b", "ha_prefix = \"other\"\n"));
     }
 
     #[test]

@@ -84,11 +84,11 @@ fn check_discovery_ids(
                 &span_at(document, &["adapters", id, "name"]),
                 format!(
                     "`adapters.{id}.name` gives the same Home Assistant discovery ids as \
-                     `adapters.{first}.name`: both have `ha_discovery` on, on one broker with \
-                     one `ha_prefix`, and their instance names differ at most in characters \
-                     other than letters, digits, `-` and `_`, so their messages would \
-                     overwrite and delete each other; change the `name` or the `ha_prefix` of \
-                     one of them"
+                     `adapters.{first}.name`: they are on one broker with one `ha_prefix`, \
+                     their instance names differ at most in characters other than letters, \
+                     digits, `-` and `_`, and at least one of them has `ha_discovery` on, \
+                     whose messages the other would overwrite or delete; change the `name` or \
+                     the `ha_prefix` of one of them"
                 ),
             );
             ok = false;
