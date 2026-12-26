@@ -38,8 +38,8 @@ uploads `logs/` as an artefact.
 | Path | Purpose |
 |---|---|
 | `conftest.py` | Fixtures: configuration, redactor, harness log, both DUTs, their chip-tools, the commissioned DUTs |
-| `harness/` | The harness: process control with log collection (`process.py`), redaction (`redact.py`), chip-tool with its interactive session (`chiptool.py`), the lookup of bridged devices by id (`devices.py`), the engine DUT driver (`enginedut.py`), the controller probe driver (`controllerprobe.py`), the registry probe driver (`registryprobe.py`), the plan and the DUT of the scale scenario (`scale.py`), the service DUT (`servicedut.py`), the service in controller mode with its command line and its management API (`controllerservice.py`), the Mosquitto broker (plain, or with TLS and a password on a CA generated at test time) and the service with an MQTT adapter (`mqtt.py`), the shell (`shell.py`), the Python framework runner (`pythontc.py`), pins and configuration (`config.py`), manual pairing code and QR text (`pairing.py`) |
-| `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_engine_restart.py` those of a node that restarts, `test_scale.py` the scenarios with several hundred bridged devices, `test_controller.py`, `test_controller_attestation.py` and `test_controller_subscriptions.py` the scenarios of the engine's controller, `test_controller_registry.py` those of the controller's node registry, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios, `test_service_controller.py`, `test_service_controller_admins.py`, `test_service_controller_adapters.py` and `test_service_controller_scale.py` those of the service in controller mode |
+| `harness/` | The harness: process control with log collection (`process.py`), redaction (`redact.py`), chip-tool with its interactive session (`chiptool.py`), the lookup of bridged devices by id (`devices.py`), the engine DUT driver (`enginedut.py`), the controller probe driver (`controllerprobe.py`), the registry probe driver (`registryprobe.py`), the plan and the DUT of the scale scenario (`scale.py`), the service DUT (`servicedut.py`), the service in controller mode with its command line and its management API (`controllerservice.py`), the Mosquitto broker (plain, or with TLS and a password on a CA generated at test time) and the service with an MQTT adapter (`mqtt.py`), the shell (`shell.py`), the Python framework runner (`pythontc.py`), pins and configuration (`config.py`), manual pairing code and QR text (`pairing.py`), the Bluetooth mock on a bus of its own (`bluetooth.py`) |
+| `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_engine_restart.py` those of a node that restarts, `test_scale.py` the scenarios with several hundred bridged devices, `test_controller.py`, `test_controller_attestation.py` and `test_controller_subscriptions.py` the scenarios of the engine's controller, `test_controller_registry.py` those of the controller's node registry, `test_controller_bluetooth.py` the commissioning over Bluetooth, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios, `test_service_controller.py`, `test_service_controller_admins.py`, `test_service_controller_adapters.py` and `test_service_controller_scale.py` those of the service in controller mode |
 | `selftest/test_*.py` | Tests of the harness itself; run without Docker |
 | `containers/images.toml` | Every image with tag and digest; the harness pulls by digest |
 | `containers/matterjs/` | `Dockerfile`, `package.json`, `package-lock.json` and `device.mjs` of the matter.js image |
@@ -56,7 +56,7 @@ uploads `logs/` as an artefact.
 | connectedhomeip commit | `e91ea83caae4adb1871aa4bbe93c4be2dd9e1abf` ("Update DM at 1.6.1"), the SDK tag of the official Matter 1.6.1 Test Harness |
 | matter.js | `@matter/main` and `@matter/nodejs-shell` **0.18.0** (`containers/matterjs/package-lock.json`) |
 | Node base image | `node:22-bookworm-slim`, digest `sha256:4b150b48b4116e2a22f2c39cc27025fbf4f153e2078fd3b14d159fdb5c7279da` |
-| Python tools | `requirements.txt`: pytest 9.2.0, pytest-timeout 2.4.0, PyYAML 6.0.3, ruff 0.17.3 |
+| Python tools | `requirements.txt`: pytest 9.2.0, pytest-timeout 2.4.0, PyYAML 6.0.3, ruff 0.17.3, bluezoo 1.0.2 (the BlueZ mock of the Bluetooth scenario) |
 
 Why this connectedhomeip commit and not the tip of `v1.6-branch` that rs-matter pins for its own
 integration tests (`f3af82eb6fd1aed968e04642cb8d2ac305f5a371`): the certification image is only
@@ -281,6 +281,33 @@ factory-new and commissioned by the probe, one after the other:
 | `test_subscription_keeps_its_handle_over_a_device_restart` | the device's container is restarted on its state: without a step of the harness the node is subscribed, a change made after the restart arrives and is current, and the node's subscription has the handle it had before |
 | `test_subscription_keeps_its_handle_over_a_silence_beyond_the_liveness_window` | the device is frozen until the registry reports the node as no longer subscribed: everything is still served, as last known, under the same handle; after `SIGCONT` the node is subscribed again by the manager's own retry, current, under the same handle, and a toggle arrives |
 | `test_removing_a_silent_device_forgets_it_and_says_the_fabric_may_remain` | the frozen device is removed: the answer is `fabric=may-remain` with the engine's reason, the registry has no node and no record of it, also after a restart |
+
+### The controller commissions over Bluetooth
+
+`scenarios/test_controller_bluetooth.py` runs the engine's Bluetooth radio against the D-Bus
+interface of BlueZ, the Bluetooth service of Linux, without Bluetooth hardware. The harness
+(`harness/bluetooth.py`) starts a private `dbus-daemon` on a socket in a temporary directory
+and on it [`bluezoo`](https://github.com/Samsung/BlueZoo), the BlueZ mock connectedhomeip's own
+tests use, with two virtual adapters that see each other. The system bus is never named, so the
+Bluetooth of the machine is not touched; no privileges and no kernel Bluetooth are needed.
+
+The two ends of the link are in one test of the engine crate, which a normal test run ignores
+and which takes its bus from the variable `MATTER_RS_TEST_BLUEZ_BUS` (it fails without one and
+never falls back to the system bus); the scenario provides the bus and runs that test with
+`cargo test --release`:
+
+- the device is an on/off light that is on no network yet, built from rs-matter's device stack
+  with rs-matter's BTP and its GATT peripheral for BlueZ on the adapter `hci0`, the parts
+  rs-matter's own Bluetooth test device consists of;
+- the controller is the engine with its BlueZ radio on the adapter `hci1`.
+
+| Test | What it proves |
+|---|---|
+| `test_controller_commissions_a_light_over_bluetooth` | the engine finds the light by the discriminator of its pairing code in what it advertises over the mock's adapters, connects, discovers the Matter service and its two characteristics, establishes the passcode session over Bluetooth with segmented messages in both directions, hands the light its Wi-Fi network, finds it on the network, completes the commissioning there and reads its `OnOff` over the network; exactly that one test ran and passed |
+
+Without `dbus-daemon` or `bluezoo` the scenario skips, and fails with `INTEROP_REQUIRE_DOCKER=1`.
+`bluezoo` comes with `requirements.txt`. Its log and the bus's are `logs/bluezoo.log` and
+`logs/bluetooth-bus.log`, the test's output is `logs/bluetooth-commissioning.log`.
 
 ### A node with several hundred bridged devices
 
@@ -661,6 +688,7 @@ All settings are environment variables with defaults (`harness/config.py`):
 | `INTEROP_ENGINE_DISCRIMINATOR` | `3841` | Long discriminator of the engine example |
 | `INTEROP_ENGINE_CONTROLLER` | unset | `1`: the engine example is started with `--controller` (needs a build with the feature `controller`) |
 | `INTEROP_CONTROLLER_PROBE` | unset | Path of the built `controller_probe` example; without it the controller scenarios skip (fail with `INTEROP_REQUIRE_DOCKER=1`) |
+| `INTEROP_BLUETOOTH_CARGO` | `cargo test --release` | The cargo command the Bluetooth scenario runs the engine's test with, for example `cargo test` to use the development profile |
 | `INTEROP_CONTROLLER_PORT`, `INTEROP_CONTROLLER_DISCRIMINATOR` | `5560`, `3860` | UDP port and long discriminator of the probe's own node |
 | `INTEROP_REGISTRY_PROBE` | unset | Path of the built `registry_probe` example; without it the registry scenarios skip (fail with `INTEROP_REQUIRE_DOCKER=1`) |
 | `INTEROP_SERVICE_DUT` | unset | Path of the built `matter-rs` binary; without it the service scenarios build it with `cargo build --release -p matter-rs`. The scenarios of the controller need a build with the features `role-controller` and `mgmt-api` and build one when the variable is unset |

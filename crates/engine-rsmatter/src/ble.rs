@@ -20,7 +20,8 @@
 //! # Rules for a radio
 //!
 //! - **Nothing stays behind.** A scan that is dropped stops, a link that is dropped
-//!   disconnects, and so does a `connect` whose future is dropped before it resolved. The
+//!   disconnects, and the same holds for a [`Radio::scan`] or [`Radio::connect`] whose
+//!   future is dropped before it resolved: no scan and no connection is left. The
 //!   engine stops and disconnects in an orderly way wherever it can ([`RadioScan::stop`],
 //!   [`RadioLink::disconnect`]); dropping is what happens when a commissioning is cancelled in
 //!   the middle of a step or the engine ends.

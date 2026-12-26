@@ -234,16 +234,21 @@ impl Radio for BluezRadio {
                 .set_discovery_filter(filter)
                 .await
                 .map_err(|error| bus_error(&error))?;
-            adapter
-                .start_discovery()
-                .await
-                .map_err(|error| bus_error(&error))?;
-            let scan: Box<dyn RadioScan> = Box::new(BluezScan {
+            // The scan exists before the discovery is asked for: dropped at any point from
+            // here on, it stops the discovery, also one that was asked for and not yet answered.
+            let scan = BluezScan {
                 connection,
                 adapter: Some(adapter),
                 prefix: format!("{}/", path.as_str()),
                 reported: HashSet::new(),
-            });
+            };
+            if let Some(adapter) = &scan.adapter {
+                adapter
+                    .start_discovery()
+                    .await
+                    .map_err(|error| bus_error(&error))?;
+            }
+            let scan: Box<dyn RadioScan> = Box::new(scan);
             Ok(scan)
         })
     }
