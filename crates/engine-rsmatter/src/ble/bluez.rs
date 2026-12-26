@@ -1,27 +1,27 @@
-//! The Bluetooth radio of this machine: BlueZ, the Bluetooth service of Linux, over D-Bus.
+//! The Bluetooth radio of this machine: `BlueZ`, the Bluetooth service of Linux, over D-Bus.
 //!
-//! BlueZ does the radio work. This module asks it for four things, each through the D-Bus
-//! interface BlueZ documents for it
+//! `BlueZ` does the radio work. This module asks it for four things, each through the D-Bus
+//! interface `BlueZ` documents for it
 //! (<https://git.kernel.org/pub/scm/bluetooth/bluez.git/tree/doc>):
 //!
 //! - **the adapter** (`org.bluez.Adapter1`): the first one, or the one named, is told to
 //!   look for Bluetooth LE devices and to stop again;
-//! - **the devices it sees** (`org.bluez.Device1`): BlueZ keeps an object for every device
+//! - **the devices it sees** (`org.bluez.Device1`): `BlueZ` keeps an object for every device
 //!   and puts the service data of its advertisement into the property `ServiceData`. The
-//!   objects are read anew once a second while a scan runs; a device BlueZ knows already
+//!   objects are read anew once a second while a scan runs; a device `BlueZ` knows already
 //!   gets no new object when it advertises again, only a changed property, so reading them
 //!   all is the one way that finds both;
-//! - **the connection** (`Device1.Connect`), after which BlueZ discovers the services of the
+//! - **the connection** (`Device1.Connect`), after which `BlueZ` discovers the services of the
 //!   device and publishes an object for each characteristic;
 //! - **the two characteristics** (`org.bluez.GattCharacteristic1`): `WriteValue` with the
-//!   type `request` is a write the device confirms, `StartNotify` subscribes, and BlueZ
+//!   type `request` is a write the device confirms, `StartNotify` subscribes, and `BlueZ`
 //!   reports every indication as a change of the property `Value`.
 //!
-//! What was learned from rs-matter's own BlueZ central
+//! What was learned from rs-matter's own `BlueZ` central
 //! (<https://github.com/project-chip/rs-matter/blob/main/rs-matter-transport/src/network/btp/gatt/bluez.rs>):
-//! a discovery filter with the UUID of the Matter service keeps BlueZ from scanning at all,
+//! a discovery filter with the UUID of the Matter service keeps `BlueZ` from scanning at all,
 //! so the filter names the transport only and the service is looked for in what is seen;
-//! BlueZ fails a connect that races the end of a discovery (`le-connection-abort-by-local`),
+//! `BlueZ` fails a connect that races the end of a discovery (`le-connection-abort-by-local`),
 //! so a connect is tried a few times.
 //!
 //! The process needs the right to talk to `org.bluez` on the system bus, which the D-Bus
@@ -53,14 +53,14 @@ const ADAPTER: &str = "org.bluez.Adapter1";
 const DEVICE: &str = "org.bluez.Device1";
 const CHARACTERISTIC: &str = "org.bluez.GattCharacteristic1";
 
-/// How often the devices BlueZ knows are read while a scan runs.
+/// How often the devices `BlueZ` knows are read while a scan runs.
 const SCAN_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How many times a connect is tried, and how long is waited between two.
 const CONNECT_ATTEMPTS: usize = 4;
 const CONNECT_PAUSE: Duration = Duration::from_millis(500);
 
-/// How long BlueZ gets to discover the services of a device it connected to.
+/// How long `BlueZ` gets to discover the services of a device it connected to.
 const SERVICES_TIMEOUT: Duration = Duration::from_secs(20);
 const SERVICES_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -87,11 +87,11 @@ fn fdo_error(error: &zbus::fdo::Error) -> RadioError {
     bus_error(&zbus::Error::from(error.clone()))
 }
 
-/// The Bluetooth radio of this machine, through BlueZ.
+/// The Bluetooth radio of this machine, through `BlueZ`.
 pub struct BluezRadio {
     /// The name of the adapter, such as `hci0`; the first one when none is named.
     adapter: Option<String>,
-    /// The address of the bus BlueZ is on; the system bus when none is given.
+    /// The address of the bus `BlueZ` is on; the system bus when none is given.
     bus: Option<String>,
     connection: Mutex<Option<Connection>>,
 }
@@ -103,7 +103,7 @@ impl Default for BluezRadio {
 }
 
 impl BluezRadio {
-    /// The first Bluetooth adapter BlueZ has, on the system bus.
+    /// The first Bluetooth adapter `BlueZ` has, on the system bus.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -120,7 +120,7 @@ impl BluezRadio {
         self
     }
 
-    /// Talks to the BlueZ on the bus at `address` instead of the system bus: a bus of its
+    /// Talks to the `BlueZ` on the bus at `address` instead of the system bus: a bus of its
     /// own with virtual adapters, for tests without a radio.
     #[must_use]
     pub fn on_bus(mut self, address: impl Into<String>) -> Self {
@@ -184,7 +184,7 @@ impl BluezRadio {
     }
 }
 
-/// Every object BlueZ has, with its interfaces and their properties.
+/// Every object `BlueZ` has, with its interfaces and their properties.
 async fn managed_objects(connection: &Connection) -> Result<ManagedObjects, RadioError> {
     let manager = ObjectManagerProxy::new(connection, BLUEZ, "/")
         .await

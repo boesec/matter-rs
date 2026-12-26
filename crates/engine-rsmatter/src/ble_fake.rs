@@ -679,7 +679,7 @@ impl NetCtl for LampNetwork<'_> {
 
 impl NetChangeNotif for LampNetwork<'_> {
     async fn wait_changed(&self) {
-        std::future::pending().await
+        std::future::pending::<()>().await;
     }
 }
 
