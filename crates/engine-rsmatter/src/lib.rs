@@ -735,6 +735,8 @@ mod node;
 mod pairing;
 mod receive;
 #[cfg(all(test, feature = "controller"))]
+mod reconnect_on_rsmatter;
+#[cfg(all(test, feature = "controller"))]
 mod restart_on_rsmatter;
 mod sorted;
 mod store;

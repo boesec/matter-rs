@@ -6,7 +6,8 @@
 //! whether the other tests of this binary, which run real nodes at the same time, leave the
 //! queue alone.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::{Pin, pin};
 use std::rc::Rc;
@@ -21,7 +22,7 @@ use rs_matter::utils::futures::select;
 
 use super::super::interact::{Gathered, Primed};
 use super::super::signal::Signal;
-use super::super::{EXCHANGE_SLOTS, SETUP_SLOTS, SUBSCRIBE_SLOTS};
+use super::super::{ABSENT_SLOTS, EXCHANGE_SLOTS, NODE_SLOTS, SETUP_SLOTS, SUBSCRIBE_SLOTS};
 use super::Controller;
 use super::tests::Bench;
 use crate::channel::{Reply, ReplyFuture};
@@ -173,8 +174,16 @@ fn subscribe<'a>(
 ) -> Pending<Result<SubscriptionId, Error>> {
     let (id, end) = controller.reserve_subscription(node).unwrap();
     let (reply, future) = Reply::new();
+    // A device that is asked once: nothing looks for it, so its turn is never given up.
+    let attempt = RefCell::new(Some(attempt));
     tasks.spawn(0, async move {
-        controller.subscribe(node, id, &end, reply, attempt).await;
+        let once = || {
+            let attempt = attempt.borrow_mut().take();
+            async move { attempt.expect("the device is asked once").await }
+        };
+        controller
+            .subscribe(node, id, &end, reply, once, || None)
+            .await;
     });
     Pending::new(future)
 }
@@ -458,7 +467,8 @@ fn a_request_given_up_while_it_waits_is_never_carried_out() {
     let mut in_progress = busy.fill(controller, &tasks);
     // The other slots are held by commands that wait for the same devices.
     let mut commands: Vec<_> = (SUBSCRIBE_SLOTS..EXCHANGE_SLOTS)
-        .map(|_| {
+        .map(|slot| {
+            let slot = u64::try_from(slot).unwrap();
             let (reply, future) = Reply::new();
             let answer = Rc::clone(&busy.answer);
             tasks.spawn(0, async move {
@@ -466,7 +476,7 @@ fn a_request_given_up_while_it_waits_is_never_carried_out() {
                     answer.wait().await;
                     Ok(1_u8)
                 };
-                controller.interact(reply, work).await;
+                controller.interact(node(200 + slot), reply, work).await;
             });
             Pending::new(future)
         })
@@ -482,7 +492,7 @@ fn a_request_given_up_while_it_waits_is_never_carried_out() {
             flag.set(true);
             Ok(2_u8)
         };
-        controller.interact(reply, work).await;
+        controller.interact(node(300), reply, work).await;
     });
     let mut command = Pending::new(future);
     let mut jobs = pin!(select(tasks.run(), controller.watch()));
@@ -654,7 +664,9 @@ fn commands_and_commissionings_do_not_wait_behind_subscriptions() {
 
     let (reply, future) = Reply::new();
     tasks.spawn(0, async move {
-        controller.interact(reply, async { Ok(1_u8) }).await;
+        controller
+            .interact(node(300), reply, async { Ok(1_u8) })
+            .await;
     });
     let mut command = Pending::new(future);
     let (reply, future) = Reply::new();
@@ -744,4 +756,465 @@ fn a_commissioning_that_waits_can_be_cancelled_or_given_up() {
     assert!(finished);
     assert_eq!(begun.get(), 0, "neither of the two began");
     assert_eq!(controller.setup.in_use(), 0);
+}
+
+/// How long the lookup of a node on the [`Site`] may take a subscription outside the queue
+/// of the absent: the controller's patience, shortened for the tests.
+const SHORT_PATIENCE: Duration = Duration::from_millis(100);
+
+/// How a device of the [`Site`] takes a subscribe request.
+#[derive(Clone, Copy)]
+enum Device {
+    /// Found at once; answers the request.
+    There,
+    /// Not on the network: the lookup for it ends without an answer.
+    Gone,
+    /// Found only when it is looked for the second time.
+    Late,
+}
+
+/// A network of devices that are looked for before they are asked, as real ones are. A
+/// lookup lasts `lookup` when nothing answers; a device that is there is found after 20 ms
+/// and answers the request after 10 more.
+struct Site {
+    lookup: Duration,
+    /// The lookups in progress, with their beginning.
+    looking: RefCell<BTreeMap<u64, embassy_time::Instant>>,
+    /// How often each device was asked: lookups begun.
+    asked: RefCell<BTreeMap<u64, usize>>,
+    /// The requests in progress, the most there were at once, and the same for the devices
+    /// that are gone.
+    in_progress: Cell<usize>,
+    peak: Cell<usize>,
+    gone_in_progress: Cell<usize>,
+    gone_peak: Cell<usize>,
+}
+
+/// One request to a device of the [`Site`] in progress; counted off when it ends or is
+/// dropped.
+struct Asking<'a> {
+    site: &'a Site,
+    node: NodeId,
+    gone: bool,
+}
+
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        let site = self.site;
+        site.looking.borrow_mut().remove(&self.node.raw());
+        site.in_progress.set(site.in_progress.get() - 1);
+        if self.gone {
+            site.gone_in_progress.set(site.gone_in_progress.get() - 1);
+        }
+    }
+}
+
+impl Site {
+    fn new(lookup: Duration) -> Self {
+        Self {
+            lookup,
+            looking: RefCell::new(BTreeMap::new()),
+            asked: RefCell::new(BTreeMap::new()),
+            in_progress: Cell::new(0),
+            peak: Cell::new(0),
+            gone_in_progress: Cell::new(0),
+            gone_peak: Cell::new(0),
+        }
+    }
+
+    fn asked(&self, node: NodeId) -> usize {
+        self.asked.borrow().get(&node.raw()).copied().unwrap_or(0)
+    }
+
+    /// One subscribe request to `node`: the lookup and, for a device that is found, the
+    /// exchange.
+    async fn attempt(&self, node: NodeId, device: Device) -> Result<Primed, Error> {
+        let sleep = |time: Duration| {
+            Timer::after(embassy_time::Duration::from_micros(
+                u64::try_from(time.as_micros()).unwrap(),
+            ))
+        };
+        let asked = {
+            let mut asked = self.asked.borrow_mut();
+            let asked = asked.entry(node.raw()).or_insert(0);
+            *asked += 1;
+            *asked
+        };
+        let gone = matches!(device, Device::Gone);
+        self.in_progress.set(self.in_progress.get() + 1);
+        self.peak.set(self.peak.get().max(self.in_progress.get()));
+        if gone {
+            self.gone_in_progress.set(self.gone_in_progress.get() + 1);
+            self.gone_peak
+                .set(self.gone_peak.get().max(self.gone_in_progress.get()));
+        }
+        let asking = Asking {
+            site: self,
+            node,
+            gone,
+        };
+        self.looking
+            .borrow_mut()
+            .insert(node.raw(), embassy_time::Instant::now());
+        let found = match device {
+            Device::There => true,
+            Device::Gone => false,
+            Device::Late => asked > 1,
+        };
+        if !found {
+            sleep(self.lookup).await;
+            return Err(Error::NodeUnreachable(node));
+        }
+        sleep(Duration::from_millis(20)).await;
+        self.looking.borrow_mut().remove(&node.raw());
+        sleep(Duration::from_millis(10)).await;
+        drop(asking);
+        Ok(primed(u32::try_from(node.raw() & 0xFFFF).unwrap(), LONG))
+    }
+
+    /// Starts a subscription on `node` the way the command of the product does.
+    fn subscribe<'a>(
+        &'a self,
+        controller: &'a Controller,
+        tasks: &LocalTasks<'a>,
+        node: NodeId,
+        device: Device,
+    ) -> Pending<Result<SubscriptionId, Error>> {
+        let (id, end) = controller.reserve_subscription(node).unwrap();
+        let (reply, future) = Reply::new();
+        tasks.spawn(0, async move {
+            let attempt = || self.attempt(node, device);
+            let lookup = || self.looking.borrow().get(&node.raw()).copied();
+            controller
+                .subscribe(node, id, &end, reply, attempt, lookup)
+                .await;
+        });
+        Pending::new(future)
+    }
+}
+
+fn impatient(subscriptions: usize) -> Bench {
+    let mut bench = Bench::holding(subscriptions, None);
+    bench.controller.patience = SHORT_PATIENCE;
+    bench
+}
+
+/// The start of a controller with 128 devices of which 60 are gone, the worst way round: the
+/// subscriptions of those that are gone are asked for first. The devices that are there are
+/// subscribed after the short lookups of the absent ones, not after their whole ones, and
+/// none of them is asked twice. The absent ones wait for their patient lookup meanwhile, a
+/// few at a time.
+#[test]
+fn absent_devices_ahead_cost_the_others_a_short_lookup_each_round() {
+    const GONE: u64 = 60;
+    const THERE: u64 = 68;
+    // Twelve times the patience. Without the rule the devices that are there would wait
+    // for five rounds of whole lookups, six seconds.
+    let site = Site::new(SHORT_PATIENCE * 12);
+    let bench = impatient(256);
+    let controller = &bench.controller;
+    let tasks = LocalTasks::new();
+    let started = Instant::now();
+    let mut gone: Vec<_> = (0..GONE)
+        .map(|number| site.subscribe(controller, &tasks, node(number), Device::Gone))
+        .collect();
+    let mut there: Vec<_> = (GONE..GONE + THERE)
+        .map(|number| site.subscribe(controller, &tasks, node(number), Device::There))
+        .collect();
+    let mut jobs = pin!(select(tasks.run(), controller.watch()));
+    let mut driver = Driver::new();
+
+    let subscribed = driver.run(jobs.as_mut(), PATIENCE, || {
+        there.iter_mut().all(|request| request.arrived())
+    });
+    let took = started.elapsed();
+    assert!(subscribed, "every device that is there is subscribed");
+    println!(
+        "{THERE} devices behind {GONE} absent ones, lookups of {:?} cut after \
+         {SHORT_PATIENCE:?}: all subscribed after {took:?}",
+        site.lookup
+    );
+    for request in &mut there {
+        assert!(matches!(request.answer.take().flatten(), Some(Ok(_))));
+    }
+    for number in GONE..GONE + THERE {
+        assert_eq!(site.asked(node(number)), 1, "node {number} is asked once");
+    }
+    // One short lookup for every round of absent devices, and what the devices that are
+    // there need themselves: under a second here. The bound leaves three seconds for a
+    // machine that is busy and still tells the rule from its absence.
+    let rounds =
+        u32::try_from(GONE.div_ceil(u64::try_from(SUBSCRIBE_SLOTS - ABSENT_SLOTS).unwrap()))
+            .unwrap();
+    let bound = SHORT_PATIENCE * rounds + Duration::from_secs(3);
+    assert!(bound < site.lookup * 5);
+    assert!(took <= bound, "{took:?} behind {GONE} absent devices");
+
+    // The absent ones are not answered yet: they have their patient lookups before them,
+    // as many at a time as there are slots for them.
+    assert!(gone.iter_mut().all(|request| !request.arrived()));
+    assert_eq!(site.peak.get(), SUBSCRIBE_SLOTS);
+    assert_eq!(controller.absent.in_use(), ABSENT_SLOTS);
+    assert_eq!(
+        controller.absent.waiting(),
+        usize::try_from(GONE).unwrap() - ABSENT_SLOTS
+    );
+    assert_eq!(site.gone_in_progress.get(), ABSENT_SLOTS);
+}
+
+/// Devices that were not found last are asked from their own queue from the first moment:
+/// they never hold more slots than that queue has, so the devices that are there do not
+/// wait for them at all. Each of them is answered once, after a lookup that had its whole
+/// time, and stays absent.
+#[test]
+fn devices_known_as_absent_hold_nobody_up() {
+    const GONE: u64 = 12;
+    const THERE: u64 = 68;
+    // Without the rule the absent devices would hold every slot for this long.
+    let site = Site::new(Duration::from_secs(4));
+    let bench = impatient(256);
+    let controller = &bench.controller;
+    for number in 0..GONE {
+        controller.note_absent(node(number));
+    }
+    let tasks = LocalTasks::new();
+    let started = Instant::now();
+    let mut gone: Vec<_> = (0..GONE)
+        .map(|number| site.subscribe(controller, &tasks, node(number), Device::Gone))
+        .collect();
+    let mut there: Vec<_> = (GONE..GONE + THERE)
+        .map(|number| site.subscribe(controller, &tasks, node(number), Device::There))
+        .collect();
+    let mut jobs = pin!(select(tasks.run(), controller.watch()));
+    let mut driver = Driver::new();
+
+    let subscribed = driver.run(jobs.as_mut(), PATIENCE, || {
+        there.iter_mut().all(|request| request.arrived())
+    });
+    let took = started.elapsed();
+    assert!(subscribed, "every device that is there is subscribed");
+    println!(
+        "{THERE} devices behind {GONE} devices known as absent: all subscribed after {took:?}"
+    );
+    // A quarter of a second of their own work; never a whole lookup.
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    assert_eq!(site.gone_peak.get(), ABSENT_SLOTS);
+
+    let answered = driver.run(jobs.as_mut(), PATIENCE, || {
+        gone.iter_mut().all(|request| request.arrived())
+    });
+    assert!(answered, "every absent device is answered");
+    for (number, request) in (0..GONE).zip(&mut gone) {
+        assert_eq!(
+            request.answer.take().flatten(),
+            Some(Err(Error::NodeUnreachable(node(number))))
+        );
+        assert_eq!(site.asked(node(number)), 1, "node {number} is asked once");
+        assert!(controller.absence_of(node(number)).is_some());
+    }
+    assert_eq!(site.gone_peak.get(), ABSENT_SLOTS);
+    assert_eq!(
+        held_subscriptions(controller),
+        usize::try_from(THERE).unwrap()
+    );
+    assert_eq!(
+        (controller.absent.in_use(), controller.absent.waiting()),
+        (0, 0)
+    );
+    assert_eq!(
+        (
+            controller.subscribing.in_use(),
+            controller.subscribing.waiting()
+        ),
+        (0, 0)
+    );
+}
+
+/// What the product sees of a turn that is given up: nothing. A device that is gone is
+/// answered once, as not reached, after the short lookup and the patient one; a device whose
+/// first answer was lost is established by the second question, without an error on the way,
+/// and does not count as absent afterwards.
+#[test]
+fn a_turn_given_up_is_no_answer_to_the_product() {
+    let site = Site::new(SHORT_PATIENCE * 5);
+    let bench = impatient(8);
+    let controller = &bench.controller;
+    let tasks = LocalTasks::new();
+    let started = Instant::now();
+    let mut gone = site.subscribe(controller, &tasks, node(1), Device::Gone);
+    let mut late = site.subscribe(controller, &tasks, node(2), Device::Late);
+    let mut jobs = pin!(select(tasks.run(), controller.watch()));
+    let mut driver = Driver::new();
+
+    assert!(driver.run(jobs.as_mut(), PATIENCE, || late.arrived()));
+    assert!(matches!(late.answer.take().flatten(), Some(Ok(_))));
+    assert!(started.elapsed() >= SHORT_PATIENCE);
+    assert_eq!(site.asked(node(2)), 2);
+    assert!(controller.absence_of(node(2)).is_none());
+
+    assert!(driver.run(jobs.as_mut(), PATIENCE, || gone.arrived()));
+    assert_eq!(
+        gone.answer.take().flatten(),
+        Some(Err(Error::NodeUnreachable(node(1))))
+    );
+    assert!(started.elapsed() >= SHORT_PATIENCE + site.lookup);
+    assert_eq!(site.asked(node(1)), 2);
+    assert!(controller.absence_of(node(1)).is_some());
+
+    // One event for the device that is there, none for the other.
+    let events = bench.events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(matches!(
+        events[0],
+        ControllerEvent::SubscriptionEstablished { node: established, .. } if established == node(2)
+    ));
+    assert_eq!(held_subscriptions(controller), 1);
+}
+
+/// A device that counts as absent and shows up while its subscription waits among those of
+/// the absent ones does not wait there any longer: it is established among the others, while
+/// the queue of the absent is still full. Forgetting a node also ends what was known of it.
+#[test]
+fn a_device_that_shows_up_leaves_the_queue_of_the_absent() {
+    let site = Site::new(Duration::from_secs(30));
+    let bench = impatient(16);
+    let controller = &bench.controller;
+    for number in 0..=u64::try_from(ABSENT_SLOTS).unwrap() + 1 {
+        controller.note_absent(node(number));
+    }
+    let tasks = LocalTasks::new();
+    // The queue of the absent is full of devices that are gone; two more wait behind them.
+    let _gone: Vec<_> = (0..u64::try_from(ABSENT_SLOTS).unwrap())
+        .map(|number| site.subscribe(controller, &tasks, node(number), Device::Gone))
+        .collect();
+    let back = node(u64::try_from(ABSENT_SLOTS).unwrap());
+    let forgotten = node(u64::try_from(ABSENT_SLOTS).unwrap() + 1);
+    let mut returned = site.subscribe(controller, &tasks, back, Device::There);
+    let mut other = site.subscribe(controller, &tasks, forgotten, Device::There);
+    let mut jobs = pin!(select(tasks.run(), controller.watch()));
+    let mut driver = Driver::new();
+
+    assert!(!driver.run(jobs.as_mut(), SHORT_PATIENCE * 3, || {
+        returned.arrived() || other.arrived()
+    }));
+    assert_eq!(controller.absent.waiting(), 2);
+    assert_eq!((site.asked(back), site.asked(forgotten)), (0, 0));
+
+    // It announces itself, as a device does that is switched on.
+    controller.note_present(back);
+    assert!(driver.run(jobs.as_mut(), PATIENCE, || returned.arrived()));
+    assert!(matches!(returned.answer.take().flatten(), Some(Ok(_))));
+    assert_eq!(controller.absent.in_use(), ABSENT_SLOTS);
+    assert_eq!(controller.absent.waiting(), 1);
+    assert!(controller.absence_of(back).is_none());
+
+    // Forgetting a node ends its subscriptions, and nothing is remembered of it.
+    controller.forget(&bench.matter, forgotten);
+    assert!(driver.run(jobs.as_mut(), PATIENCE, || other.arrived()));
+    assert_eq!(
+        other.answer.take().flatten(),
+        Some(Err(Error::NodeUnreachable(forgotten)))
+    );
+    assert!(controller.absence_of(forgotten).is_none());
+    assert_eq!(controller.absent.waiting(), 0);
+    assert_eq!(site.asked(forgotten), 0);
+}
+
+/// Many commands to one node at once take turns, [`NODE_SLOTS`] at a time, in the order
+/// they were asked for; those that wait hold no slot, so a command to another node is
+/// carried out at once, and one that is given up while it waits leaves nothing behind.
+#[test]
+fn commands_to_one_node_take_turns_and_hold_up_no_other_node() {
+    const COMMANDS: usize = 40;
+    let busy_node = node(1);
+    let bench = Bench::holding(4, None);
+    let controller = &bench.controller;
+    let tasks = LocalTasks::new();
+    let answer = Rc::new(Signal::new());
+    let in_progress = Rc::new(Cell::new(0_usize));
+    let peak = Rc::new(Cell::new(0_usize));
+    let begun = Rc::new(RefCell::new(Vec::new()));
+    let mut commands: Vec<_> = (0..COMMANDS)
+        .map(|number| {
+            let (reply, future) = Reply::new();
+            let answer = Rc::clone(&answer);
+            let (in_progress, peak) = (Rc::clone(&in_progress), Rc::clone(&peak));
+            let begun = Rc::clone(&begun);
+            tasks.spawn(0, async move {
+                let work = async {
+                    begun.borrow_mut().push(number);
+                    in_progress.set(in_progress.get() + 1);
+                    peak.set(peak.get().max(in_progress.get()));
+                    answer.wait().await;
+                    // An exchange with the node, as long as a real one.
+                    Timer::after(embassy_time::Duration::from_millis(2)).await;
+                    in_progress.set(in_progress.get() - 1);
+                    Ok(number)
+                };
+                controller.interact(busy_node, reply, work).await;
+            });
+            Pending::new(future)
+        })
+        .collect();
+    let mut jobs = pin!(select(tasks.run(), controller.watch()));
+    let mut driver = Driver::new();
+    driver.run(jobs.as_mut(), Duration::ZERO, || false);
+    assert_eq!(*begun.borrow(), [0, 1, 2]);
+    assert_eq!(controller.per_node.in_use(busy_node.raw()), NODE_SLOTS);
+    assert_eq!(
+        controller.per_node.waiting(busy_node.raw()),
+        COMMANDS - NODE_SLOTS
+    );
+    // Those that wait for the node hold no slot.
+    assert_eq!(
+        (
+            controller.exchanges.in_use(),
+            controller.exchanges.waiting()
+        ),
+        (NODE_SLOTS, 0)
+    );
+
+    // Another node is not held up, and neither is a subscription on it.
+    let (reply, future) = Reply::new();
+    tasks.spawn(0, async move {
+        controller
+            .interact(node(2), reply, async { Ok(1_u8) })
+            .await;
+    });
+    let mut elsewhere = Pending::new(future);
+    let mut subscription = subscribe(controller, &tasks, node(2), answering(Duration::ZERO, 2));
+    assert!(driver.run(jobs.as_mut(), PATIENCE, || {
+        elsewhere.arrived() && subscription.arrived()
+    }));
+    assert_eq!(elsewhere.answer.take().flatten(), Some(Ok(1)));
+    assert!(matches!(subscription.answer.take().flatten(), Some(Ok(_))));
+
+    // The last one is given up while it waits: it is never carried out.
+    commands[COMMANDS - 1].give_up();
+    driver.run(jobs.as_mut(), Duration::ZERO, || false);
+    assert_eq!(
+        controller.per_node.waiting(busy_node.raw()),
+        COMMANDS - NODE_SLOTS - 1
+    );
+
+    answer.raise();
+    let answered = driver.run(jobs.as_mut(), PATIENCE, || {
+        commands[..COMMANDS - 1]
+            .iter_mut()
+            .all(|command| command.arrived())
+    });
+    assert!(answered, "every command is carried out");
+    for (number, command) in commands[..COMMANDS - 1].iter_mut().enumerate() {
+        assert_eq!(command.answer.take().flatten(), Some(Ok(number)));
+    }
+    assert_eq!(peak.get(), NODE_SLOTS);
+    assert_eq!(*begun.borrow(), (0..COMMANDS - 1).collect::<Vec<_>>());
+    assert_eq!(controller.per_node.busy_nodes(), 0);
+    assert_eq!(
+        (
+            controller.exchanges.in_use(),
+            controller.exchanges.waiting()
+        ),
+        (0, 0)
+    );
 }

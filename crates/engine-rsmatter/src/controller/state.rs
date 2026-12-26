@@ -19,6 +19,17 @@
 //! and its place is free again at once. A node that does not answer holds its slot for no
 //! longer than its own timeout.
 //!
+//! **Absent nodes.** A node that is not found on the network keeps its slot for the five
+//! seconds of its lookup. So that the subscriptions of the nodes that are there do not wait
+//! behind those of the nodes that are gone, a subscription gives its slot up when its node
+//! is not found within [`LOOKUP_PATIENCE`] and is established from a queue of its own
+//! instead, of which at most [`ABSENT_SLOTS`] are in progress ([`Controller::subscribe`]).
+//! [`ABSENT_SLOTS`] has the reasons and the bound that follows.
+//!
+//! **One node.** Of all that, at most [`NODE_SLOTS`] interactions are in progress with one
+//! and the same node, because a session carries only so many exchanges. Further ones wait
+//! for their node first and take a slot afterwards.
+//!
 //! **Liveness.** One job, [`Controller::watch`], sleeps until the earliest deadline of all
 //! subscriptions and reports those whose reports stayed away. A subscription that is
 //! established has no task and no timer of its own.
@@ -49,12 +60,12 @@ use super::attestation::TrustRoots;
 use super::commission::{self, Pairing};
 use super::discovery::Discovery;
 use super::fabric::{self, Authority, is_operational_node_id};
-use super::gate::Gate;
+use super::gate::{Gate, NodeGate};
 use super::interact::{Gathered, LIVENESS_ALLOWANCE, Link, Primed, report_event};
 use super::signal::{Notice, Signal};
 use super::{
-    Command, ControllerOptions, ControllerShared, EXCHANGE_SLOTS, MAX_PATHS_PER_REQUEST,
-    SETUP_SLOTS, SUBSCRIBE_SLOTS,
+    ABSENT_SLOTS, Command, ControllerOptions, ControllerShared, EXCHANGE_SLOTS, LOOKUP_PATIENCE,
+    MAX_ABSENT_NODES, MAX_PATHS_PER_REQUEST, NODE_SLOTS, SETUP_SLOTS, SUBSCRIBE_SLOTS,
 };
 use crate::channel::{Reply, Shared};
 use crate::tasks::LocalTasks;
@@ -107,6 +118,9 @@ struct Active {
     commissionings: BTreeMap<u64, Rc<Signal>>,
     subscriptions: BTreeMap<u64, Subscription>,
     next_subscription: u64,
+    /// The nodes that were not found when the controller last looked for them, each with
+    /// the signal that is raised when it is absent no longer.
+    absent: BTreeMap<u64, Rc<Signal>>,
 }
 
 /// The controller of a node, on the engine thread.
@@ -125,12 +139,19 @@ pub(crate) struct Controller {
     exchanges: Gate,
     /// How many of those slots subscriptions being established may hold together.
     subscribing: Gate,
+    /// How many of those the subscriptions of absent nodes may hold together.
+    absent: Gate,
+    /// How many interactions are in progress with one node.
+    per_node: NodeGate,
     /// The slots of commissionings and discoveries.
     setup: Gate,
     /// Given when a subscription got a deadline the watch may not know yet.
     deadlines: Notice,
     /// How long after its maximum interval a subscription's report may still arrive.
     allowance: Duration,
+    /// How long the lookup of a node may take a subscription outside the queue of the
+    /// absent.
+    patience: Duration,
 }
 
 /// A commissioning in progress, waiting for its turn included: taken off the controller's
@@ -175,9 +196,12 @@ impl Controller {
             discovery: Discovery::new(ipv6_scope),
             exchanges: Gate::new(EXCHANGE_SLOTS),
             subscribing: Gate::new(SUBSCRIBE_SLOTS),
+            absent: Gate::new(ABSENT_SLOTS),
+            per_node: NodeGate::new(NODE_SLOTS),
             setup: Gate::new(SETUP_SLOTS),
             deadlines: Notice::new(),
             allowance: LIVENESS_ALLOWANCE,
+            patience: LOOKUP_PATIENCE,
         }
     }
 
@@ -232,6 +256,42 @@ impl Controller {
             .map(|active| (active.info.compressed_fabric_id, active.info.node_id.raw()))
     }
 
+    /// The compressed fabric id of the controller's fabric, while the controller is started.
+    pub(crate) fn compressed_fabric_id(&self) -> Option<u64> {
+        self.operational_identity().map(|(fabric, _)| fabric)
+    }
+
+    /// The signal that is raised when `node` is absent no longer, while it counts as absent.
+    fn absence_of(&self, node: NodeId) -> Option<Rc<Signal>> {
+        self.active
+            .borrow()
+            .as_ref()
+            .and_then(|active| active.absent.get(&node.raw()).cloned())
+    }
+
+    /// Notes that `node` was not found on the network.
+    fn note_absent(&self, node: NodeId) {
+        if let Some(active) = self.active.borrow_mut().as_mut()
+            && (active.absent.len() < MAX_ABSENT_NODES || active.absent.contains_key(&node.raw()))
+        {
+            active.absent.entry(node.raw()).or_default();
+        }
+    }
+
+    /// Notes that `node` is there, or that nothing is known about it any more: it answered,
+    /// announced itself or was forgotten. A subscription that waits among those of the
+    /// absent nodes goes on among the others.
+    fn note_present(&self, node: NodeId) {
+        let absence = self
+            .active
+            .borrow_mut()
+            .as_mut()
+            .and_then(|active| active.absent.remove(&node.raw()));
+        if let Some(absence) = absence {
+            absence.raise();
+        }
+    }
+
     /// What signing an operational certificate needs: the signing key, the root and the
     /// intermediate certificate. The key is a copy for one commissioning.
     pub(crate) fn signing_material(&self) -> Result<(CanonPkcSecretKey, Vec<u8>, Vec<u8>), Error> {
@@ -271,6 +331,7 @@ impl Controller {
             .observe(packet, self.operational_identity(), own);
         if let Some(node) = announced {
             log::debug!("node {node} announced itself");
+            self.note_present(node);
             self.emit(ControllerEvent::NodeAnnounced { node });
         }
     }
@@ -316,6 +377,7 @@ impl Controller {
             commissionings: BTreeMap::new(),
             subscriptions: BTreeMap::new(),
             next_subscription: 1,
+            absent: BTreeMap::new(),
         });
         Ok(())
     }
@@ -434,13 +496,13 @@ impl Controller {
         Ok((SubscriptionId::new(id), end))
     }
 
-    /// Notes that the device is being asked for the subscription `id`: from now on a report
-    /// of the device may belong to it.
-    fn ask_for_subscription(&self, id: SubscriptionId) {
+    /// Notes whether the device is being asked for the subscription `id`: while it is, a
+    /// report of the device may belong to it.
+    fn ask_for_subscription(&self, id: SubscriptionId, asked: bool) {
         if let Some(active) = self.active.borrow_mut().as_mut()
             && let Some(subscription) = active.subscriptions.get_mut(&id.raw())
         {
-            subscription.asked = true;
+            subscription.asked = asked;
         }
     }
 
@@ -570,21 +632,31 @@ impl Controller {
         }
     }
 
-    /// Runs one interaction with a device when its turn comes and completes `reply` with
-    /// what it gave. Nothing is done for a reply nobody waits for any more by then.
+    /// Runs one interaction with `node` when its turn comes and completes `reply` with what
+    /// it gave: when fewer than [`NODE_SLOTS`] interactions are in progress with that node,
+    /// and a slot is free. Nothing is done for a reply nobody waits for any more by then.
     pub(crate) async fn interact<T>(
         &self,
+        node: NodeId,
         reply: Reply<Result<T, Error>>,
         work: impl Future<Output = Result<T, Error>>,
     ) {
+        let turn = async {
+            // The turn of the node first: an interaction that waits for its node holds no
+            // slot another node could use.
+            let of_node = self.per_node.acquire(node.raw()).await;
+            let slot = self.exchanges.acquire().await;
+            (of_node, slot)
+        };
         // Whether the request was given up is looked at first: a request that is given up
         // in the moment its turn comes does not begin.
-        let turn = select(reply.abandoned(), self.exchanges.acquire()).await;
-        let Either::Second(slot) = turn else {
+        let turn = select(reply.abandoned(), turn).await;
+        let Either::Second((of_node, slot)) = turn else {
             return;
         };
         let result = slot.run(work).await;
         drop(slot);
+        drop(of_node);
         reply.complete(result);
     }
 
@@ -612,20 +684,52 @@ impl Controller {
         reply.complete(result);
     }
 
-    /// Establishes the subscription `id` on `node` when its turn comes: `attempt` is the one
-    /// attempt on the wire, and `reply` gets its result.
+    /// Resolves when the lookup of a node has lasted longer than the controller's patience.
+    /// `lookup` says since when the node is being looked for without an answer, while it
+    /// is. Sleeps on a timer: to be run in a slot.
+    async fn out_of_patience(&self, lookup: impl Fn() -> Option<Instant>) {
+        let patience = embassy_time::Duration::from_millis(
+            u64::try_from(self.patience.as_millis()).unwrap_or(u64::MAX),
+        );
+        loop {
+            let now = Instant::now();
+            let since = lookup();
+            // Without a lookup there is nothing to lose patience with; one that begins
+            // later is seen at the next look and still gets its whole time.
+            let due = since
+                .unwrap_or(now)
+                .checked_add(patience)
+                .unwrap_or(Instant::MAX);
+            if since.is_some() && due <= now {
+                return;
+            }
+            Timer::at(due).await;
+        }
+    }
+
+    /// Establishes the subscription `id` on `node` when its turn comes: `attempt` makes the
+    /// one attempt on the wire, and `reply` gets its result. `lookup` says since when the
+    /// node is being looked for on the network without an answer, while it is.
+    ///
+    /// A node that is not found within the controller's patience gives its turn up: the
+    /// attempt is dropped, the node counts as absent and the subscription takes a turn among
+    /// those of the absent nodes, where `attempt` is called once more and has all the time
+    /// it needs. The product sees one request and one answer. See [`ABSENT_SLOTS`].
     ///
     /// The subscription can end before it is established: its node is forgotten, which
     /// answers the request as for a node that is not reached, or the request is given up
     /// while it waits for its turn. Its place among the subscriptions is free again then.
-    pub(crate) async fn subscribe(
+    pub(crate) async fn subscribe<A>(
         &self,
         node: NodeId,
         id: SubscriptionId,
         end: &Signal,
         reply: Reply<Result<SubscriptionId, Error>>,
-        attempt: impl Future<Output = Result<Primed, Error>>,
-    ) {
+        attempt: impl Fn() -> A,
+        lookup: impl Fn() -> Option<Instant>,
+    ) where
+        A: Future<Output = Result<Primed, Error>>,
+    {
         // Ended before it was established. Whoever ended it has taken the subscription out
         // already; a controller that ended altogether answers its requests itself.
         let ended = |reply: Reply<Result<SubscriptionId, Error>>| {
@@ -633,36 +737,72 @@ impl Controller {
                 reply.complete(Err(Error::NodeUnreachable(node)));
             }
         };
-        let turn = async {
-            let place = self.subscribing.acquire().await;
-            let slot = self.exchanges.acquire().await;
-            (place, slot)
-        };
-        let given_up = select(end.wait(), reply.abandoned());
-        // Looked at before the turn: a subscription that ended in the moment its turn
-        // comes does not ask its device.
-        let waited = select(given_up, turn).await;
-        let (place, slot) = match waited {
-            Either::Second(turn) => turn,
-            Either::First(Either::First(())) => return ended(reply),
-            Either::First(Either::Second(())) => {
-                self.release_subscription(id);
-                return;
+        let result = loop {
+            let turn = async {
+                // A node that was not found last waits among its like, unless it shows up
+                // while it waits.
+                let lane = match self.absence_of(node) {
+                    None => None,
+                    Some(absence) => match select(absence.wait(), self.absent.acquire()).await {
+                        Either::First(()) => None,
+                        Either::Second(lane) => Some(lane),
+                    },
+                };
+                let place = self.subscribing.acquire().await;
+                let of_node = self.per_node.acquire(node.raw()).await;
+                let slot = self.exchanges.acquire().await;
+                (lane, place, of_node, slot)
+            };
+            let given_up = select(end.wait(), reply.abandoned());
+            // Looked at before the turn: a subscription that ended in the moment its turn
+            // comes does not ask its device.
+            let waited = select(given_up, turn).await;
+            let (lane, place, of_node, slot) = match waited {
+                Either::Second(turn) => turn,
+                Either::First(Either::First(())) => return ended(reply),
+                Either::First(Either::Second(())) => {
+                    self.release_subscription(id);
+                    return;
+                }
+            };
+            self.ask_for_subscription(id, true);
+            let work = async {
+                if lane.is_some() {
+                    return Some(attempt().await);
+                }
+                match select(self.out_of_patience(&lookup), attempt()).await {
+                    Either::First(()) => None,
+                    Either::Second(result) => Some(result),
+                }
+            };
+            let attempted = select(end.wait(), slot.run(work)).await;
+            drop(slot);
+            drop(of_node);
+            drop(place);
+            drop(lane);
+            match attempted {
+                Either::Second(Some(result)) => break result,
+                Either::Second(None) => {
+                    // Nothing was sent to the node: it was not found yet.
+                    log::debug!("node {node} not found yet; its subscription waits");
+                    self.ask_for_subscription(id, false);
+                    self.note_absent(node);
+                }
+                Either::First(()) => return ended(reply),
             }
         };
-        self.ask_for_subscription(id);
-        let attempted = select(end.wait(), slot.run(attempt)).await;
-        drop(slot);
-        drop(place);
-        let primed = match attempted {
-            Either::Second(Ok(primed)) => primed,
-            Either::Second(Err(error)) => {
+        let primed = match result {
+            Ok(primed) => primed,
+            Err(error) => {
+                if matches!(error, Error::NodeUnreachable(_)) {
+                    self.note_absent(node);
+                }
                 self.release_subscription(id);
                 reply.complete(Err(error));
                 return;
             }
-            Either::First(()) => return ended(reply),
         };
+        self.note_present(node);
         if self.establish_subscription(id, primed) {
             reply.complete(Ok(id));
         } else {
@@ -711,6 +851,7 @@ impl Controller {
         for id in self.subscriptions_of(node) {
             self.end_subscription(id, None);
         }
+        self.note_present(node);
         if let Some(index) = self.fabric.get() {
             matter.with_state(|state| {
                 state.sessions.remove_case_for_peer(index, node.raw());
@@ -950,7 +1091,7 @@ where
                 }
                 result
             };
-            controller.interact(reply, work).await;
+            controller.interact(node, reply, work).await;
         }),
         Command::Forget(node, reply) => {
             controller.forget(link.matter, node);
@@ -965,13 +1106,13 @@ where
             Err(error) => reply.complete(Err(error)),
             Ok(timeout) => ctx.tasks.spawn(0, async move {
                 controller
-                    .interact(reply, admin::open_window(link, node, timeout))
+                    .interact(node, reply, admin::open_window(link, node, timeout))
                     .await;
             }),
         },
         Command::CloseWindow(node, reply) => ctx.tasks.spawn(0, async move {
             controller
-                .interact(reply, admin::close_window(link, node))
+                .interact(node, reply, admin::close_window(link, node))
                 .await;
         }),
         Command::Fabrics(node, reply) => {
@@ -984,7 +1125,7 @@ where
                 None => reply.complete(Err(Error::NotRunning)),
                 Some(own) => ctx.tasks.spawn(0, async move {
                     controller
-                        .interact(reply, admin::fabrics(link, node, &own))
+                        .interact(node, reply, admin::fabrics(link, node, &own))
                         .await;
                 }),
             }
@@ -995,7 +1136,7 @@ where
             reply,
         } => ctx.tasks.spawn(0, async move {
             controller
-                .interact(reply, admin::remove_fabric(link, node, fabric))
+                .interact(node, reply, admin::remove_fabric(link, node, fabric))
                 .await;
         }),
         Command::Read {
@@ -1006,7 +1147,7 @@ where
             Err(error) => reply.complete(Err(error)),
             Ok(()) => ctx.tasks.spawn(0, async move {
                 controller
-                    .interact(reply, link.read(node, &attributes))
+                    .interact(node, reply, link.read(node, &attributes))
                     .await;
             }),
         },
@@ -1019,7 +1160,7 @@ where
             Err(error) => reply.complete(Err(error)),
             Ok(()) => ctx.tasks.spawn(0, async move {
                 controller
-                    .interact(reply, link.write(node, &writes, timed))
+                    .interact(node, reply, link.write(node, &writes, timed))
                     .await;
             }),
         },
@@ -1031,7 +1172,7 @@ where
             reply,
         } => ctx.tasks.spawn(0, async move {
             controller
-                .interact(reply, link.invoke(node, command, &fields, timed))
+                .interact(node, reply, link.invoke(node, command, &fields, timed))
                 .await;
         }),
         Command::Subscribe {
@@ -1050,8 +1191,11 @@ where
             match reserved {
                 Err(error) => reply.complete(Err(error)),
                 Ok((id, end)) => ctx.tasks.spawn(0, async move {
-                    let attempt = link.subscribe_attempt(node, &request);
-                    controller.subscribe(node, id, &end, reply, attempt).await;
+                    let attempt = || link.subscribe_attempt(node, &request);
+                    let lookup = || link.lookup_since(node);
+                    controller
+                        .subscribe(node, id, &end, reply, attempt, lookup)
+                        .await;
                 }),
             }
         }
@@ -1121,7 +1265,7 @@ mod tests {
     use rs_matter::dm::devices::test::{TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
     use rs_matter::im::ReportDataResp;
     use rs_matter::transport::network::Address;
-    use rs_matter::transport::session::{ReservedSession, SessionMode};
+    use rs_matter::transport::session::{MAX_SESSIONS, ReservedSession, SessionMode};
 
     use super::super::interact::{Gathered, Link, Primed};
     use super::super::{ControllerOptions, ControllerShared};
@@ -1428,6 +1572,51 @@ mod tests {
         assert_eq!(bench.losses(), vec![]);
         assert_eq!(bench.sessions(), vec![other]);
         assert!(bench.controller.subscription_deadline(theirs).is_some());
+    }
+
+    /// The session table at its fullest: every device restarted while the controller went
+    /// on, so the controller holds two sessions with each of 128 devices, the one from
+    /// before, which is dead, and the one the device opened to resume its subscription. The
+    /// table of 256 is full. The next session to come, a handshake with one more device,
+    /// takes the place of the session that was used longest ago, a dead one: no session a
+    /// subscription reports over is lost.
+    #[test]
+    fn a_full_session_table_gives_up_a_dead_session_for_a_new_one() {
+        const DEVICES: u64 = 128;
+        let bench = Bench::new();
+        let device = |number: u64| NodeId::new(0x5000 + number);
+        let dead: Vec<u32> = (0..DEVICES)
+            .map(|number| bench.open_session(device(number)))
+            .collect();
+        // The sessions the devices opened are used later than the ones from before.
+        std::thread::sleep(Duration::from_millis(5));
+        let live: Vec<u32> = (0..DEVICES)
+            .map(|number| bench.open_session(device(number)))
+            .collect();
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(bench.sessions().len(), MAX_SESSIONS);
+
+        let crypto = test_only_crypto();
+        let reserved = matter_rs_engine::testing::block_on(ReservedSession::reserve(
+            bench.matter.transport(),
+            &crypto,
+        ))
+        .expect("the table makes room");
+
+        let left = bench.sessions();
+        assert_eq!(left.len(), MAX_SESSIONS);
+        assert!(left.contains(&reserved.id()));
+        let gone: Vec<u32> = dead
+            .iter()
+            .chain(&live)
+            .copied()
+            .filter(|session| !left.contains(session))
+            .collect();
+        assert_eq!(
+            gone,
+            [dead[0]],
+            "the dead session used longest ago is given up"
+        );
     }
 
     #[test]

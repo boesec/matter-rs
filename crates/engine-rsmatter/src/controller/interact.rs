@@ -19,6 +19,7 @@
 use std::num::NonZeroU8;
 use std::time::Duration;
 
+use embassy_time::Instant;
 use matter_rs_engine::{AttributeId, ClusterId, EndpointId, EventId};
 use matter_rs_engine::{
     AttributeOutcome, AttributePath, AttributeReport, AttributeWrite, CommandId, CommandPath,
@@ -36,6 +37,7 @@ use rs_matter::im::{
 use rs_matter::sc::ExchangeInitiator;
 use rs_matter::tlv::{TLVTag, TLVWrite, TlvError};
 use rs_matter::transport::exchange::Exchange;
+use rs_matter::transport::network::MatterRemoteService;
 
 use super::state::Controller;
 use crate::tlv::{value_from_tlv, write_value};
@@ -359,6 +361,20 @@ impl<'t, C: Crypto> Link<'t, C> {
             }
             Err(error) => Err(Error::Engine(format!("rs-matter: {:?}", error.code()))),
         }
+    }
+
+    /// Since when `node` is being looked for over DNS-SD without an answer, while it is: the
+    /// lookup that precedes the handshake of a new session. `None` before and after it.
+    pub(crate) fn lookup_since(self, node: NodeId) -> Option<Instant> {
+        let since = self.controller.discovery.looking_since(node)?;
+        let service = MatterRemoteService::Operational {
+            compressed_fabric_id: self.controller.compressed_fabric_id()?,
+            node_id: node.raw(),
+        };
+        self.matter
+            .transport()
+            .mdns_resolve_in_flight_for(&service)
+            .then_some(since)
     }
 
     /// Drops the session `session` with `node` and the subscriptions that report over it.

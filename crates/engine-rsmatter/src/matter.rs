@@ -35,11 +35,7 @@ const _: () = assert!(
 );
 
 /// How many DNS-SD lookups of operational nodes a node of this build has in progress at once.
-pub(crate) const LOOKUP_CAPACITY: usize = if cfg!(feature = "controller") {
-    16
-} else {
-    1
-};
+pub(crate) const LOOKUP_CAPACITY: usize = if cfg!(feature = "controller") { 16 } else { 1 };
 
 // As above: the number comes from a Cargo feature of rs-matter.
 const _: () = assert!(

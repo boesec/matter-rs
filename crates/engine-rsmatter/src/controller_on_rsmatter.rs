@@ -403,6 +403,14 @@ impl Fixture {
         }
     }
 
+    /// A fixture whose controller holds up to `subscriptions` subscriptions.
+    pub(crate) fn holding(subscriptions: usize) -> Self {
+        Self {
+            engine: RsMatterEngine::new().with_controller_subscriptions(subscriptions),
+            identity: identity("controller"),
+        }
+    }
+
     /// Starts the engine's node as a bridge without endpoints.
     pub(crate) fn start(&self, storage: Arc<dyn Storage>) -> Box<dyn Running> {
         block_on_within(
