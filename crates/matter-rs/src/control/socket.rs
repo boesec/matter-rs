@@ -416,6 +416,7 @@ mod tests {
                 Settings {
                     max_nodes: 8,
                     report_interval: Duration::from_secs(60),
+                    fabric_label: String::from("matter-rs"),
                     policy: AttestationPolicy::strict(),
                 },
                 None,

@@ -203,8 +203,8 @@ pub use controller::{
     ConcreteEventPath, ControllerCapabilities, ControllerEngine, ControllerEvent,
     ControllerFabricInfo, ControllerIdentity, ControllerRunning, Discriminator, EventOutcome,
     EventPath, EventPriority, EventRecord, EventReport, EventTimestamp, InvokeResult,
-    MAX_WINDOW_TIMEOUT, MIN_WINDOW_TIMEOUT, NodeFabric, OpenedWindow, PairingTarget, PeerStatus,
-    SubscribeRequest, SubscriptionLossCause, WriteResult,
+    MAX_FABRIC_LABEL_LEN, MAX_WINDOW_TIMEOUT, MIN_WINDOW_TIMEOUT, NodeFabric, OpenedWindow,
+    PairingTarget, PeerStatus, SubscribeRequest, SubscriptionLossCause, WriteResult,
 };
 pub use description::{ClusterDescription, DeviceType, EndpointDescription, SemanticTag};
 pub use engine::{

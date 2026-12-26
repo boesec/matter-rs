@@ -1153,6 +1153,15 @@ where
                 .interact(node, reply, admin::remove_fabric(link, node, fabric))
                 .await;
         }),
+        Command::UpdateFabricLabel { node, label, reply } => match admin::check_label(&label) {
+            // Refused before anything is sent.
+            Err(error) => reply.complete(Err(error)),
+            Ok(()) => ctx.tasks.spawn(0, async move {
+                controller
+                    .interact(node, reply, admin::update_label(link, node, label))
+                    .await;
+            }),
+        },
         Command::Read {
             node,
             attributes,

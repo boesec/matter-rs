@@ -23,8 +23,9 @@ use super::controller::{
 use crate::controller::{
     AttestationPolicy, AttributeOutcome, AttributePath, AttributeReport, AttributeWrite,
     CommandPath, CommissionableFilter, CommissioningStep, ConcreteAttributePath, ControllerEvent,
-    ControllerIdentity, ControllerRunning, Discriminator, InvokeResult, MAX_WINDOW_TIMEOUT,
-    MIN_WINDOW_TIMEOUT, NodeFabric, OpenedWindow, PairingTarget, SubscribeRequest,
+    ControllerIdentity, ControllerRunning, Discriminator, InvokeResult, MAX_FABRIC_LABEL_LEN,
+    MAX_WINDOW_TIMEOUT, MIN_WINDOW_TIMEOUT, NodeFabric, OpenedWindow, PairingTarget,
+    SubscribeRequest,
 };
 use crate::engine::Window;
 use crate::error::Error;
@@ -1704,6 +1705,60 @@ pub fn another_administrator_joins_through_the_window_and_is_removed(
     assert!(!world.light.on_off());
     let (value, _) = read_on_off(eut, &*world.controller, NODE, &*world.light);
     assert_eq!(value, Value::Bool(false), "the controller still has it");
+    stop_and_drain(eut, &world.controller);
+}
+
+/// Rule "the controller names only its own fabric": the label the controller sets is what the
+/// device reports for the controller's fabric; a label that is too long is refused before
+/// anything is sent, a label another fabric of the device has is refused by the device, and
+/// a device that is off the network is not reached. A refused label leaves the one before it.
+pub fn fabric_label_is_set_and_a_conflict_is_refused(eut: &dyn ControllerUnderTest) {
+    let world = world(eut);
+    let label_of_ours = |world: &World| own_fabric(&fabrics_of(eut, world)).label.clone();
+    let set = |label: &str| {
+        run_passing_time(
+            eut,
+            &*world.fixture,
+            world
+                .controller
+                .update_fabric_label(NODE, String::from(label)),
+        )
+    };
+
+    set("contract-home").expect("the device takes the label");
+    assert_eq!(label_of_ours(&world).as_deref(), Some("contract-home"));
+    set("contract-home").expect("the same label again is no conflict with itself");
+
+    assert_refused(
+        &set(&"x".repeat(MAX_FABRIC_LABEL_LEN + 1)),
+        "a label of more than 32 bytes",
+        |error| matches!(error, Error::InvalidRequest { .. }),
+    );
+
+    let other = world.fixture.other_admin();
+    let window = open_window(eut, &world, MIN_WINDOW_TIMEOUT);
+    other
+        .join(PairingTarget::Code(window.qr_text.clone()))
+        .expect("the other administrator joins through the window");
+    assert!(
+        other.set_fabric_label("contract-taken"),
+        "the other administrator names its fabric"
+    );
+    assert_refused(
+        &set("contract-taken"),
+        "a label another fabric has",
+        |error| matches!(error, Error::FabricLabelConflict(node) if *node == NODE),
+    );
+    assert_eq!(label_of_ours(&world).as_deref(), Some("contract-home"));
+
+    world.light.disconnect();
+    assert_refused(
+        &set("contract-away"),
+        "a label for a device that is off the network",
+        |error| matches!(error, Error::NodeUnreachable(node) if *node == NODE),
+    );
+    // What the label is after the device was away is the device's own matter and not asked.
+    world.light.reconnect();
     stop_and_drain(eut, &world.controller);
 }
 

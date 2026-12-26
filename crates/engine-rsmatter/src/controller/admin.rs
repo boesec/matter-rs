@@ -19,8 +19,8 @@ use std::time::Duration;
 use matter_rs_engine::{
     AttributeId, AttributeOutcome, AttributePath, ClusterId, CommandId, CommandPath,
     ConcreteAttributePath, ControllerFabricInfo, EndpointId, Error, FabricIndex, InvokeResult,
-    MAX_WINDOW_TIMEOUT, MIN_WINDOW_TIMEOUT, NodeFabric, NodeId, OpenedWindow, PeerStatus, Secret,
-    Value, VendorId, is_valid_passcode,
+    MAX_FABRIC_LABEL_LEN, MAX_WINDOW_TIMEOUT, MIN_WINDOW_TIMEOUT, NodeFabric, NodeId, OpenedWindow,
+    PeerStatus, Secret, Value, VendorId, is_valid_passcode,
 };
 use rand::Rng as _;
 use rs_matter::BasicCommData;
@@ -46,9 +46,12 @@ const STATUS_WINDOW_NOT_OPEN: u8 = 0x04;
 const OPERATIONAL_CREDENTIALS: ClusterId = ClusterId::new(0x003E);
 const FABRICS: AttributeId = AttributeId::new(0x0001);
 const CURRENT_FABRIC_INDEX: AttributeId = AttributeId::new(0x0005);
+const UPDATE_FABRIC_LABEL: CommandId = CommandId::new(0x09);
 const REMOVE_FABRIC: CommandId = CommandId::new(0x0A);
 /// `NodeOperationalCertStatusEnum`: the command was carried out.
 const NOC_OK: u64 = 0;
+/// `NodeOperationalCertStatusEnum`: another fabric of the device has the label.
+const NOC_LABEL_CONFLICT: u64 = 10;
 /// `NodeOperationalCertStatusEnum`: the device has no fabric with the index.
 const NOC_INVALID_FABRIC_INDEX: u64 = 11;
 
@@ -62,9 +65,6 @@ const FIELD_FABRIC_INDEX: u64 = 0xFE;
 
 /// The largest fabric index a device hands out.
 const MAX_FABRIC_INDEX: u64 = 254;
-
-/// The longest fabric label a device may report, in bytes; a longer one is not taken.
-const MAX_LABEL_LEN: usize = 32;
 
 /// How long the device may take between the timed request and the command. Both commands of
 /// Administrator Commissioning must be timed.
@@ -349,7 +349,7 @@ pub(crate) fn fabrics_from(
             fabric_id,
             node_id: field(FIELD_NODE_ID).and_then(unsigned).map(NodeId::new),
             label: field(FIELD_LABEL).and_then(|value| match value {
-                Value::Utf8(label) if label.len() <= MAX_LABEL_LEN => Some(label.clone()),
+                Value::Utf8(label) if label.len() <= MAX_FABRIC_LABEL_LEN => Some(label.clone()),
                 _ => None,
             }),
             root_public_key,
@@ -452,31 +452,84 @@ pub(crate) async fn remove_fabric<C: Crypto>(
         )
         .await?;
     match answer {
-        // NOCResponse: field 0 is the status.
-        InvokeResult::Response { fields, .. } => {
-            let status = match &fields {
-                Value::Struct(fields) => fields
-                    .iter()
-                    .find(|(tag, _)| *tag == 0)
-                    .and_then(|(_, value)| unsigned(value)),
-                _ => None,
-            };
-            match status {
-                Some(NOC_OK) => {
-                    log::info!("fabric {fabric} removed from node {node}");
-                    Ok(())
-                }
-                Some(NOC_INVALID_FABRIC_INDEX) => Err(Error::UnknownFabric(fabric)),
-                Some(other) => Err(Error::Engine(format!(
-                    "node {node} did not remove the fabric: status {other}"
-                ))),
-                None => Err(Error::Engine(format!(
-                    "node {node} answered the removal without a status"
-                ))),
+        InvokeResult::Response { fields, .. } => match noc_status(&fields) {
+            Some(NOC_OK) => {
+                log::info!("fabric {fabric} removed from node {node}");
+                Ok(())
             }
-        }
+            Some(NOC_INVALID_FABRIC_INDEX) => Err(Error::UnknownFabric(fabric)),
+            Some(other) => Err(Error::Engine(format!(
+                "node {node} did not remove the fabric: status {other}"
+            ))),
+            None => Err(Error::Engine(format!(
+                "node {node} answered the removal without a status"
+            ))),
+        },
         InvokeResult::Status(status) => Err(Error::InteractionRefused { node, status }),
     }
+}
+
+/// The status of a `NOCResponse`, its field 0.
+fn noc_status(fields: &Value) -> Option<u64> {
+    match fields {
+        Value::Struct(fields) => fields
+            .iter()
+            .find(|(tag, _)| *tag == 0)
+            .and_then(|(_, value)| unsigned(value)),
+        _ => None,
+    }
+}
+
+/// Checks a fabric label before anything is sent.
+pub(crate) fn check_label(label: &str) -> Result<(), Error> {
+    if label.len() > MAX_FABRIC_LABEL_LEN {
+        return Err(Error::InvalidRequest {
+            reason: format!("a fabric label has at most {MAX_FABRIC_LABEL_LEN} bytes"),
+        });
+    }
+    Ok(())
+}
+
+/// What the answer to `UpdateFabricLabel` means.
+fn label_answer(node: NodeId, answer: &InvokeResult) -> Result<(), Error> {
+    match answer {
+        InvokeResult::Response { fields, .. } => match noc_status(fields) {
+            Some(NOC_OK) => Ok(()),
+            Some(NOC_LABEL_CONFLICT) => Err(Error::FabricLabelConflict(node)),
+            Some(other) => Err(Error::FabricLabelRefused {
+                node,
+                status: u8::try_from(other).unwrap_or(u8::MAX),
+            }),
+            None => Err(Error::Engine(format!(
+                "node {node} answered the fabric label without a status"
+            ))),
+        },
+        InvokeResult::Status(status) => Err(Error::InteractionRefused {
+            node,
+            status: *status,
+        }),
+    }
+}
+
+/// Sets the label `node` keeps for the controller's fabric, which the caller has checked with
+/// [`check_label`]. The device takes the fabric from the session, so only the controller's own
+/// entry can be named.
+pub(crate) async fn update_label<C: Crypto>(
+    link: Link<'_, C>,
+    node: NodeId,
+    label: String,
+) -> Result<(), Error> {
+    let answer = link
+        .invoke(
+            node,
+            CommandPath::new(ROOT_ENDPOINT, OPERATIONAL_CREDENTIALS, UPDATE_FABRIC_LABEL),
+            &Value::Struct(vec![(0, Value::Utf8(label))]),
+            None,
+        )
+        .await?;
+    label_answer(node, &answer)?;
+    log::info!("fabric label set on node {node}");
+    Ok(())
 }
 
 /// Feeds arbitrary bytes to the reader of a device's list of fabrics, as the TLV of the

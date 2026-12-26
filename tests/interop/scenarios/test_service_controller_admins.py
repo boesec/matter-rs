@@ -59,6 +59,7 @@ from harness.controllerservice import (
     build_controller_binary,
     wait_current,
     wait_for,
+    wait_named,
 )
 from harness.docker import docker_available, image_present, remove_volume
 from harness.process import HarnessError, ManagedProcess
@@ -251,6 +252,8 @@ def test_controller_joins_a_device_of_chip_tool(service: ControllerService, shar
     assert end["state"] == SUCCEEDED, f"the commissioning ended as {end}"
     node = int(end["node"])
     wait_current(cli, node, SUBSCRIBED_TIMEOUT)
+    # Set before the lists are compared, so that it does not change between two reads.
+    wait_named(cli, node, REPORT_TIMEOUT)
     shared.node = node
 
     # The device is on both fabrics, and says so to both.

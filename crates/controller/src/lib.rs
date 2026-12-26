@@ -32,7 +32,8 @@
 //!   device has answered, says of every value whether it is current or last known, follows
 //!   changes of structure, and removes a node also when its device is gone. It also keeps
 //!   the settings the operator makes per node: how the node is shown to the outside
-//!   ([`registry::exposure`]).
+//!   ([`registry::exposure`]). On request it names the controller's fabric on every node
+//!   ([`Registry::set_fabric_label`]).
 //! - **Other administrators** ([`admin`]): what removing another administrator from a device
 //!   needs before the device is told: a confirmation that names the entry by more than its
 //!   index, a list read just now, and that the entry is not the controller's own.

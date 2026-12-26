@@ -13,6 +13,7 @@ use matter_rs_engine::{
 };
 
 use super::exposure::{self, Exposure, ExposureChange};
+use super::fabric_label;
 use super::record::{
     self, ClusterKey, INDEX_KEY, RecordError, RecordKind, StoredCluster, StoredValues,
 };
@@ -67,6 +68,9 @@ pub(crate) struct Entry {
     structure_unsaved: bool,
     /// When the first change since the values record was written happened.
     values_unsaved_since: Option<Duration>,
+    /// The establishment whose fabric label was asked to be changed, so that one
+    /// subscription asks once at most.
+    label_asked: Option<u64>,
     /// How the node is shown to the outside.
     exposure: Exposure,
     /// Whether the exposure differs from its record: a default that could not be written
@@ -83,6 +87,7 @@ impl Entry {
             state: NodeState::Subscribing,
             phase: Phase::Idle,
             epoch: 0,
+            label_asked: None,
             clusters: BTreeMap::new(),
             structure: NodeStructure::default(),
             watermark: None,
@@ -152,6 +157,16 @@ impl Entry {
             .values()
             .map(|cluster| cluster.attributes.len())
             .sum()
+    }
+
+    /// Whether the node reports another label than `wanted` for the controller's fabric.
+    fn label_differs(&self, wanted: &str) -> bool {
+        let of =
+            |path: ConcreteAttributePath| self.value(path.endpoint, path.cluster, path.attribute);
+        of(fabric_label::FABRICS)
+            .zip(of(fabric_label::CURRENT_FABRIC_INDEX))
+            .and_then(|(fabrics, current)| fabric_label::own_label(fabrics, current))
+            .is_some_and(|label| label != wanted)
     }
 
     fn value(
@@ -430,6 +445,10 @@ pub(crate) struct Model {
     nodes: BTreeMap<NodeId, Entry>,
     events: VecDeque<RegistryEvent>,
     reads: Vec<WantedRead>,
+    /// The label the controller's fabric is to have on the nodes; `None` leaves it alone.
+    fabric_label: Option<String>,
+    /// The nodes whose label is to be set.
+    labels: Vec<NodeId>,
 }
 
 impl core::fmt::Debug for Model {
@@ -590,6 +609,8 @@ impl Model {
             nodes,
             events: VecDeque::new(),
             reads: Vec::new(),
+            fabric_label: None,
+            labels: Vec::new(),
         };
         // Two stored nodes with one topic: the later one gets a derived name.
         let mut seen: Vec<&str> = Vec::new();
@@ -889,6 +910,7 @@ impl Model {
                 let live = entry.phase == Phase::Live;
                 let epoch = entry.epoch;
                 let changed = entry.apply(node, attributes, now);
+                let fabrics_changed = changed.contains(&fabric_label::FABRICS);
                 let before = entry.watermark;
                 for report in &events {
                     if let EventOutcome::Event(record) = &report.outcome {
@@ -913,6 +935,9 @@ impl Model {
                     }
                 }
                 self.report(node, changed, events);
+                if fabrics_changed {
+                    self.check_label(node);
+                }
             }
             SubscriptionEvent::Established { .. } => {
                 if entry.phase == Phase::Idle {
@@ -924,6 +949,7 @@ impl Model {
                 entry.epoch += 1;
                 self.reconcile(node, now);
                 self.set_state(node, NodeState::Subscribed);
+                self.check_label(node);
             }
             SubscriptionEvent::Lost { .. } => self.unsubscribed(node, now, NodeState::Subscribing),
             SubscriptionEvent::AttemptFailed { error, .. } => {
@@ -937,6 +963,40 @@ impl Model {
             }
             _ => {}
         }
+    }
+
+    /// Sets the label the controller's fabric is to have; an empty one leaves the nodes'
+    /// labels alone.
+    pub(crate) fn set_fabric_label(&mut self, label: String) {
+        self.fabric_label = Some(label).filter(|label| !label.is_empty());
+    }
+
+    /// The label the controller's fabric is to have.
+    pub(crate) fn fabric_label(&self) -> Option<&str> {
+        self.fabric_label.as_deref()
+    }
+
+    /// Notes that the label of `node` is to be set when its subscription stands and it
+    /// reports another one. Once per subscription.
+    fn check_label(&mut self, node: NodeId) {
+        let Some(wanted) = self.fabric_label.as_deref() else {
+            return;
+        };
+        let Some(entry) = self.nodes.get_mut(&node) else {
+            return;
+        };
+        if entry.phase != Phase::Live
+            || entry.label_asked == Some(entry.epoch)
+            || !entry.label_differs(wanted)
+        {
+            return;
+        }
+        entry.label_asked = Some(entry.epoch);
+        self.labels.push(node);
+    }
+
+    pub(crate) fn take_labels(&mut self) -> Vec<NodeId> {
+        core::mem::take(&mut self.labels)
     }
 
     /// The subscription of `node` is gone. A priming it interrupted keeps what it brought

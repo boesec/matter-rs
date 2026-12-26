@@ -163,6 +163,20 @@ pub enum Error {
     #[cfg(feature = "controller")]
     #[error("the fabric is the controller's own on node {0}")]
     OwnFabric(NodeId),
+    /// Another fabric of the node has the label the controller's fabric was to get.
+    #[cfg(feature = "controller")]
+    #[error("node {0} has another fabric with that label")]
+    FabricLabelConflict(NodeId),
+    /// The node answered the change of the fabric label with another error status of the
+    /// Operational Credentials cluster.
+    #[cfg(feature = "controller")]
+    #[error("node {node} did not take the fabric label: status {status}")]
+    FabricLabelRefused {
+        /// The node.
+        node: NodeId,
+        /// The `NodeOperationalCertStatusEnum` value it answered with.
+        status: u8,
+    },
     /// No live subscription has this id.
     #[cfg(feature = "controller")]
     #[error("unknown subscription {0}")]
@@ -298,6 +312,14 @@ mod tests {
         assert_eq!(
             Error::NoWindowOpen(node).to_string(),
             "node 0x0000000000000011 has no commissioning window open"
+        );
+        assert_eq!(
+            Error::FabricLabelConflict(node).to_string(),
+            "node 0x0000000000000011 has another fabric with that label"
+        );
+        assert_eq!(
+            Error::FabricLabelRefused { node, status: 9 }.to_string(),
+            "node 0x0000000000000011 did not take the fabric label: status 9"
         );
         assert_eq!(
             Error::OwnFabric(node).to_string(),

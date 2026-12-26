@@ -184,6 +184,10 @@ class SecretWatch:
         return self._digest(manual_code) in self._digests
 
 
+# `controller.fabric_label` of a configuration that does not set it.
+DEFAULT_FABRIC_LABEL = "matter-rs"
+
+
 @dataclass(frozen=True)
 class ControllerSettings:
     """What the configuration of one service in controller mode says."""
@@ -827,6 +831,18 @@ def wait_for(what: str, condition: Any, timeout: float, poll: float = POLL) -> A
         if time.monotonic() > deadline:
             raise HarnessError(f"not within {timeout:.0f} s: {what}")
         time.sleep(poll)
+
+
+def wait_named(operator: Operator, node: int, timeout: float) -> None:
+    """Wait until the device of ``node`` lists the controller's fabric with the service's label:
+    the controller sets it once the node's subscription stands."""
+    wait_for(
+        f"the device of node {node} names our fabric {DEFAULT_FABRIC_LABEL!r}",
+        lambda: any(
+            admin["ours"] is True and admin["label"] == DEFAULT_FABRIC_LABEL for admin in operator.admins(node)
+        ),
+        timeout,
+    )
 
 
 def wait_current(operator: Operator, node: int, timeout: float) -> dict[str, Any]:

@@ -42,7 +42,7 @@ them changed says that a restart is required and names it:
 `node.max_endpoints`, `network.interface`, `network.ipv4`, `network.ipv6`, `network.port`,
 `state.dir`, `log.engine_level`, `log.format`, `log.journald`, `bridge.enabled`,
 `management.enabled`, `management.listen`, `management.token`, `controller.max_nodes`,
-`controller.report_interval`, `controller.attestation`.
+`controller.report_interval`, `controller.fabric_label`, `controller.attestation`.
 
 ## Top-level keys
 
@@ -360,6 +360,7 @@ This section is optional.
 |---|---|---|---|
 | `max_nodes` | integer, 1 to 200 | `128` | The most devices the controller holds. A commissioning beyond it is refused before the device is touched. Every device takes a session and a subscription, and after a power cut every device also opens a session of its own while the controller subscribes again: the node has 256 sessions, so beyond about 120 devices such a recovery can need more sessions than there are and then takes longer. Changing it takes a restart. |
 | `report_interval` | integer, 5 to 300 | `300` | The longest time without a report the controller asks its devices for, in seconds. A device that falls silent is noticed after this time plus the engine's allowance, and its values then count as last known. A shorter time notices a dead device sooner and costs battery-powered devices more reports; a device may settle on a longer time. Changing it takes a restart. |
+| `fabric_label` | string, at most 32 characters | `"matter-rs"` | The name the controller gives its fabric on the devices it commissioned, which their other administrators (Home Assistant, Apple Home, Google Home) show. At most 32 bytes of UTF-8 without control characters; give each controller of a household a name of its own, because a device takes a label once. `""` leaves the devices' labels alone. A device gets the label with its next subscription. Changing it takes a restart. |
 | `attestation` | a table | – | Device attestation: which devices the controller commissions. |
 
 #### `controller.attestation`

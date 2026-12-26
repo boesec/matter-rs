@@ -1233,7 +1233,11 @@ fn fabrics_of_other_administrators_are_listed_and_removed_by_index() {
     assert_eq!(fabrics.len(), 2);
     assert!(fabrics[0].ours);
     assert_eq!(fabrics[0].node_id, Some(NODE));
-    assert_eq!(fabrics[0].label.as_deref(), Some("test"));
+    assert_eq!(
+        fabrics[0].label.as_deref(),
+        Some(""),
+        "a commissioning gives the fabric no label"
+    );
     assert!(!fabrics[1].ours);
     assert_eq!(fabrics[1].index, theirs);
     assert_eq!(fabrics[1].vendor_id, Some(VendorId::new(0x1349)));

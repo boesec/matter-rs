@@ -89,6 +89,10 @@
 //!   [`ControllerRunning::remove_fabric`] takes another administrator's fabric off the node;
 //!   the controller's own is refused with [`Error::OwnFabric`], because leaving a node is
 //!   [`ControllerRunning::decommission`].
+//! - **The controller names only its own fabric.**
+//!   [`ControllerRunning::update_fabric_label`] sets the label the node keeps for the
+//!   controller's fabric, which other administrators see; a node that refuses it keeps the
+//!   label it had.
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
@@ -268,6 +272,20 @@ pub trait ControllerRunning: Send + Sync {
     /// `stop`.
     fn remove_fabric(&self, node: NodeId, fabric: FabricIndex) -> BoxFuture<'_, Result<(), Error>>;
 
+    /// Names the controller's own fabric on `node` (`UpdateFabricLabel` of the Operational
+    /// Credentials cluster): the name other administrators of the device see for it. A node
+    /// that was just commissioned has no label for the controller's fabric until this is
+    /// called.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidRequest`] for a `label` of more than [`MAX_FABRIC_LABEL_LEN`] bytes
+    /// (nothing is sent then), [`Error::FabricLabelConflict`] when another fabric of the node
+    /// has the label, [`Error::FabricLabelRefused`] for any other status of the node's answer,
+    /// [`Error::NodeUnreachable`], [`Error::InteractionRefused`], [`Error::NotRunning`] after
+    /// `stop`. The node keeps the label it had on every error.
+    fn update_fabric_label(&self, node: NodeId, label: String) -> BoxFuture<'_, Result<(), Error>>;
+
     /// Reads attributes of `node`. Every concrete path yields one report, a value with its
     /// data version or a status; a wildcard path yields a report for every attribute that
     /// exists and nothing else. The order of the reports is the device's.
@@ -360,6 +378,9 @@ pub trait ControllerRunning: Send + Sync {
     fn stop(&self) -> BoxFuture<'_, Result<(), Error>>;
 }
 
+/// The longest label a fabric can have, in bytes of UTF-8.
+pub const MAX_FABRIC_LABEL_LEN: usize = 32;
+
 /// Who the controller is: the fabric it administers and its own node in it.
 ///
 /// Used when the fabric is created. On later starts the stored fabric counts, and an identity
@@ -372,7 +393,9 @@ pub struct ControllerIdentity {
     pub node_id: NodeId,
     /// The vendor id the controller names as administrator of the fabric.
     pub vendor_id: VendorId,
-    /// The label the controller gives the fabric on the devices it commissions.
+    /// The label the node keeps for the controller's fabric, at most
+    /// [`MAX_FABRIC_LABEL_LEN`] bytes. It is taken from the identity of every start. Devices
+    /// get a label through [`ControllerRunning::update_fabric_label`] only.
     pub fabric_label: String,
 }
 
