@@ -68,6 +68,7 @@ use crate::controller::state::{
 use crate::error::facade_error;
 use crate::events::EVENT_BUFFER_SIZE;
 use crate::handler::{DynamicHandler, TableMetadata};
+use crate::hold::Hold;
 use crate::matter::new_matter;
 use crate::network;
 use crate::pairing;
@@ -300,6 +301,9 @@ fn run_node(
             .map_err(|e| facade_error(&e))?;
     }
     check_advertised_port(matter, port)?;
+    // Somebody knows the endpoints of a commissioned node, and the product has yet to add
+    // them. Nobody knows those of any other node.
+    let hold = Hold::new(own_fabrics(matter, side.hidden_fabric()) > 0);
     log::info!(
         "node started on interface {} (IPv4 {}, IPv6 {}), port {}, {} fabric(s)",
         interface.name,
@@ -354,11 +358,22 @@ fn run_node(
         snapshot(matter, hidden)
     });
     let mut service = pin!(service_loop(
-        shared, &im, matter, &crypto, &kv, &table, &index, &identity, &changes, &side, stop_reply
+        shared, &im, matter, &crypto, &kv, &table, &index, &identity, &hold, &changes, &side,
+        stop_reply
     ));
     let mut side_jobs = pin!(side.run());
-    let jobs = select4(&mut transport, &mut mdns_job, &mut respond, &mut im_job).coalesce();
-    let jobs = select(jobs, &mut side_jobs).coalesce();
+    // While the node is held back none of rs-matter's jobs runs: it announces nothing, resumes
+    // no subscription and takes no datagram. What a controller sends meanwhile waits in the
+    // socket and is answered as soon as the node is released. The requests of the product are
+    // handled all the same, and so are the controller's, which reach no device until then.
+    let network_jobs = async {
+        hold.released().await;
+        select4(&mut transport, &mut mdns_job, &mut respond, &mut im_job)
+            .coalesce()
+            .await
+    };
+    let mut network_jobs = pin!(network_jobs);
+    let jobs = select(&mut network_jobs, &mut side_jobs).coalesce();
     // Whatever a job or a request changes is reported by the poll that changed it.
     let result = block_on(changes.after_every_poll(select(jobs, &mut service)));
 
@@ -596,6 +611,7 @@ async fn service_loop<C, G, B, T, K, R, O, S, const NS: usize, const NE: usize>(
     table: &Rc<RefCell<Table>>,
     index: &KeyIndex,
     identity: &NodeIdentity,
+    hold: &Hold,
     changes: &ChangeWatch<'_, O>,
     side: &S,
     stop_reply: &mut Option<Reply<Result<(), Error>>>,
@@ -621,6 +637,10 @@ where
                 close_sessions(matter, crypto).await;
                 *stop_reply = Some(reply);
                 return Ok(());
+            }
+            Request::EndpointsReady(reply) => {
+                hold.release(table.borrow().endpoints().len());
+                reply.complete(Ok(()));
             }
             #[cfg(all(test, feature = "controller"))]
             Request::Halt(reply) => {
@@ -835,8 +855,8 @@ async fn handle_request<C, B, T, K, R, S, const NS: usize, const NE: usize>(
                 .and(side.factory_reset());
             reply.complete(result);
         }
-        Request::Stop(reply) => {
-            // Handled by the service loop; a stop that lands here would be a logic error.
+        Request::Stop(reply) | Request::EndpointsReady(reply) => {
+            // Handled by the service loop; one that lands here would be a logic error.
             reply.complete(Err(Error::NotRunning));
         }
         #[cfg(all(test, feature = "controller"))]

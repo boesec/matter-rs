@@ -116,6 +116,8 @@
 //!     tags: vec![],
 //! }))
 //! .expect("the endpoint is added");
+//! // That was the last one: a node that is already commissioned answers controllers from here.
+//! block_on(node.endpoints_ready()).expect("the node answers");
 //! assert_eq!(fake.read(LIGHT, ON_OFF, ON_OFF_ATTRIBUTE), Some(Value::Bool(false)));
 //!
 //! // 3. Set a value: the engine reports it to subscribers and answers reads from it.

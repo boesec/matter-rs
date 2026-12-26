@@ -506,6 +506,8 @@ fn run(options: &Options) -> Result<(), String> {
         storage,
     ))
     .map_err(|e| format!("start: {e}"))?;
+    // The probe bridges nothing.
+    block_on(node.endpoints_ready()).map_err(|e| format!("endpoints ready: {e}"))?;
     let controller = engine.controller().ok_or("the engine has no controller")?;
     let controller = block_on(controller.start_controller(
         ControllerIdentity {

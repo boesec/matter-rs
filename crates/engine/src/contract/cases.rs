@@ -349,6 +349,22 @@ pub fn endpoint_can_be_re_added(eut: &dyn EngineUnderTest) {
     stop(eut, &*node);
 }
 
+/// Rule: [`Running::endpoints_ready`](crate::Running::endpoints_ready) succeeds on a fresh
+/// node, which is not held back, and when it is said again; endpoints are added and removed
+/// after it as before it. After the stop it is [`Error::NotRunning`].
+///
+/// That a node with fabrics stays silent until then shows only to a client, and is not here.
+pub fn endpoints_ready_at_any_time(eut: &dyn EngineUnderTest) {
+    let engine = eut.engine();
+    let node = start_on(eut, &*engine, eut.storage());
+    run(eut, node.endpoints_ready()).expect("a node without endpoints is ready");
+    run(eut, node.add_endpoint(light(LIGHT))).expect("an endpoint is added afterwards");
+    run(eut, node.endpoints_ready()).expect("said again, it changes nothing");
+    run(eut, node.remove_endpoint(LIGHT)).expect("an endpoint is removed afterwards");
+    stop(eut, &*node);
+    assert_eq!(run(eut, node.endpoints_ready()), Err(Error::NotRunning));
+}
+
 /// Rule: removing an endpoint removes every endpoint whose `parent` chain leads to it, and
 /// nothing else.
 pub fn remove_cascades_to_composed_parts(eut: &dyn EngineUnderTest) {

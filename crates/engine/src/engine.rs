@@ -38,6 +38,13 @@
 //! - **Endpoints are not persisted.** After every [`Engine::start`] the node has only the
 //!   endpoints the engine creates itself; the product adds its endpoints again. Fabrics and the
 //!   rest of the engine's state are persisted through the [`Storage`] the node was started with.
+//! - **A commissioned node is silent until its endpoints are there.** The controllers of a node
+//!   that starts with fabrics know its endpoints, and one that is shown a shorter list may take
+//!   the missing devices for removed. Such a node therefore reports nothing and answers no
+//!   client, except with [`Status::Busy`], until the product has said with
+//!   [`Running::endpoints_ready`] that it has added its endpoints. The engine has no time limit
+//!   of its own for that: how long a node may stay silent, and what is missing then, only the
+//!   product knows. A node that starts without a fabric is not held back.
 //! - **Removing an endpoint removes its parts.** [`Running::remove_endpoint`] removes the
 //!   endpoint and every endpoint whose `parent` chain leads to it.
 //! - **No cluster semantics.** The engine implements no cluster logic of its own on the
@@ -93,8 +100,10 @@ pub trait Engine: Send + Sync {
     /// Starts a node with the given identity, network settings, attestation credentials and
     /// role, persisting the engine's state in `storage`.
     ///
-    /// On success the node is reachable on the network, has its root endpoint (and, for a
-    /// bridge, its aggregator endpoint), and the product may add endpoints. Whether a
+    /// On success the node runs, has its root endpoint (and, for a bridge, its aggregator
+    /// endpoint), and the product may add endpoints. A node without fabrics is reachable on the
+    /// network at once; a node with fabrics is once the product has added its endpoints and
+    /// said so with [`Running::endpoints_ready`], which every product calls. Whether a
     /// commissioning window is open depends on the persisted state: a node without fabrics
     /// opens a basic window, a node with fabrics does not. The product reads
     /// [`Running::commissioning_state`] instead of assuming either.
@@ -160,6 +169,20 @@ pub trait Running: Send + Sync {
     /// [`Error::UnknownEndpoint`] when the endpoint was not added by the product,
     /// [`Error::NotRunning`] after `stop`.
     fn remove_endpoint(&self, endpoint: EndpointId) -> BoxFuture<'_, Result<(), Error>>;
+
+    /// Says that the endpoints the node had before it was restarted are added again, as far as
+    /// they will be: from now on the node reports to its subscribers and answers clients.
+    ///
+    /// A node that started with fabrics is silent until this call (see the rules in the
+    /// [module documentation](crate::engine)). The product makes it once after every start,
+    /// also when some of its endpoints could not be added. On a node that is not held back,
+    /// and when it is made again, it changes nothing. Endpoints are added and removed after it
+    /// as before it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotRunning`] after `stop`.
+    fn endpoints_ready(&self) -> BoxFuture<'_, Result<(), Error>>;
 
     /// Sets the value of one attribute; subscribers are told.
     ///

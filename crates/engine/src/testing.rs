@@ -20,7 +20,10 @@
 //! simplifications: it has no timeout for responses (an unanswered request waits until the
 //! product answers or the node stops), commissioning window timeouts are ignored, the pairing
 //! information is a placeholder that encodes the discriminator and the passcode but is not a
-//! valid Matter payload, and fabrics live in memory of the fake instead of in the storage.
+//! valid Matter payload, and fabrics live in memory of the fake instead of in the storage: a
+//! fake that is started again still has them. Until the product has called
+//! [`Running::endpoints_ready`] on such a node, the fake answers clients [`Status::Busy`]; a test
+//! sees with [`FakeEngine::is_held_back`] whether that is so.
 
 mod controller;
 
@@ -108,6 +111,8 @@ struct Shared {
 struct State {
     capabilities: Capabilities,
     running: bool,
+    /// Started with fabrics, and the product has not said yet that its endpoints are there.
+    held_back: bool,
     identity: Option<NodeIdentity>,
     role: Option<NodeRole>,
     endpoints: BTreeMap<EndpointId, Endpoint>,
@@ -167,6 +172,7 @@ impl FakeEngine {
                 state: Mutex::new(State {
                     capabilities,
                     running: false,
+                    held_back: false,
                     identity: None,
                     role: None,
                     endpoints: BTreeMap::new(),
@@ -188,6 +194,14 @@ impl FakeEngine {
     #[must_use]
     pub fn is_running(&self) -> bool {
         self.shared.lock().running
+    }
+
+    /// Whether the node runs and waits for [`Running::endpoints_ready`] before it answers
+    /// clients.
+    #[must_use]
+    pub fn is_held_back(&self) -> bool {
+        let state = self.shared.lock();
+        state.running && state.held_back
     }
 
     /// Injects a command as a Matter client would and waits for the product's response.
@@ -470,6 +484,9 @@ impl State {
         cluster: ClusterId,
         command: CommandId,
     ) -> Option<Status> {
+        if self.held_back {
+            return Some(Status::Busy);
+        }
         let Some(endpoint) = self.endpoints.get(&endpoint) else {
             return Some(Status::UnsupportedEndpoint);
         };
@@ -490,6 +507,9 @@ impl State {
         cluster: ClusterId,
         attribute: AttributeId,
     ) -> Option<Status> {
+        if self.held_back {
+            return Some(Status::Busy);
+        }
         let Some(endpoint) = self.endpoints.get(&endpoint) else {
             return Some(Status::UnsupportedEndpoint);
         };
@@ -896,6 +916,7 @@ impl State {
         self.event_waker = None;
         self.pending.clear();
         self.commissioned = !self.fabrics.is_empty();
+        self.held_back = self.commissioned;
         self.window = if self.commissioned {
             None
         } else {
@@ -941,6 +962,15 @@ impl Running for FakeRunning {
 
     fn remove_endpoint(&self, endpoint: EndpointId) -> BoxFuture<'_, Result<(), Error>> {
         Box::pin(async move { self.shared.lock().remove_endpoint(endpoint) })
+    }
+
+    fn endpoints_ready(&self) -> BoxFuture<'_, Result<(), Error>> {
+        Box::pin(async move {
+            let mut state = self.shared.lock();
+            state.require_running()?;
+            state.held_back = false;
+            Ok(())
+        })
     }
 
     fn set_attribute(

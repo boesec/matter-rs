@@ -523,6 +523,10 @@ async fn run(options: &Options) -> Result<bool, String> {
         )
         .await
         .map_err(|e| format!("start: {e}"))?;
+    // The probe bridges nothing.
+    node.endpoints_ready()
+        .await
+        .map_err(|e| format!("endpoints ready: {e}"))?;
     let own = NodeId::new(options.node_id);
     let controller = engine
         .controller()

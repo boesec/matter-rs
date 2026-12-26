@@ -34,6 +34,16 @@
 //! ([`Bridge::reserve_numbers`]) before the adapter sees them, so that the numbering is written
 //! once per batch instead of once per added device.
 //!
+//! A commissioned node that starts is silent until the bridge is told that its devices are
+//! there ([`Bridge::devices_ready`]): a controller that is shown only some of them may take the
+//! others for removed. The supervisor tells it as soon as every adapter with device definitions
+//! has either said that it is through with them
+//! ([`DeviceRegistrar::all_added`](crate::DeviceRegistrar::all_added)) or ended for good (an
+//! unusable configuration, or a run that returned). An adapter that failed and is started again
+//! is still waited for, because its devices are still missing. None of this holds the node back
+//! for longer than [`SupervisorOptions::devices_timeout`]: then the log says what is missing,
+//! and the node answers with the devices there are.
+//!
 //! This is the one library crate on the product side that spawns tasks; the contract itself
 //! stays runtime-neutral.
 
@@ -56,12 +66,23 @@ use tokio::time::{Instant, sleep, timeout};
 
 use crate::adapter::Adapter;
 use crate::commissioning::{CommissioningHost, HostCell};
-use crate::context::{AdapterContext, Devices, Ownership, Placement, Push, RunState};
+use crate::context::{AdapterContext, Devices, FirstPass, Ownership, Placement, Push, RunState};
 use crate::definition::{DeviceChange, DeviceDefinition};
 use crate::error::Error;
 use crate::health::Health;
 use crate::id::AdapterId;
 use crate::node::{NodeCell, NodeIdentity, NodeInfo, NodeState};
+
+/// How long a commissioned node that starts may stay silent, by default, because its configured
+/// devices are not all added yet.
+///
+/// Adding takes milliseconds per device, so this is reached only when an adapter hangs or keeps
+/// failing before it has added its devices. It is long enough for a slow board with hundreds of
+/// devices and for four restarts of a failing adapter.
+pub const DEFAULT_DEVICES_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How many missing devices the log names per adapter when the node starts without them.
+const NAMED_MISSING: usize = 10;
 
 /// How the supervisor restarts, stops and buffers. Start from [`Default`] and override what
 /// differs.
@@ -80,6 +101,10 @@ pub struct SupervisorOptions {
     /// How many node events may wait on [`Supervisor::events`]; further events are dropped with
     /// a log line.
     pub event_capacity: usize,
+    /// How long after the start of [`Supervisor::run`] a commissioned node may stay silent
+    /// because adapters have not added their configured devices yet
+    /// ([`DEFAULT_DEVICES_TIMEOUT`]).
+    pub devices_timeout: Duration,
 }
 
 impl Default for SupervisorOptions {
@@ -91,6 +116,7 @@ impl Default for SupervisorOptions {
             stop_timeout: Duration::from_secs(10),
             command_capacity: 256,
             event_capacity: 64,
+            devices_timeout: DEFAULT_DEVICES_TIMEOUT,
         }
     }
 }
@@ -127,6 +153,8 @@ struct Inner {
     bridge: Arc<Bridge>,
     options: SupervisorOptions,
     ownership: Arc<Ownership>,
+    /// Which adapters are through with adding their configured devices.
+    first_pass: Arc<FirstPass>,
     /// The adapter instances, in the order they were added.
     slots: Mutex<Vec<Arc<Slot>>>,
     /// The number of the next slot. Numbers are never reused: the ownership table names an
@@ -232,6 +260,7 @@ impl Supervisor {
                 bridge: Arc::new(bridge),
                 options,
                 ownership: Ownership::new(),
+                first_pass: FirstPass::new(),
                 slots: Mutex::new(Vec::new()),
                 next_slot: AtomicUsize::new(0),
                 changing: tokio::sync::Mutex::new(()),
@@ -510,6 +539,7 @@ impl Supervisor {
             // Refused only when shutdown was requested before the run began.
             let _ = inner.launch(slot);
         }
+        let _release = AbortOnDrop(tokio::spawn(release_node(Arc::clone(inner))));
         let mut pump = AbortOnDrop(tokio::spawn(pump(Arc::clone(inner))));
         let mut shutdown = inner.shutdown.subscribe();
         let bridge_stopped = tokio::select! {
@@ -596,6 +626,38 @@ impl Inner {
     /// Takes a slot out of the list of adapters.
     fn drop_slot(&self, slot: &Arc<Slot>) {
         lock(&self.slots).retain(|other| !Arc::ptr_eq(other, slot));
+        self.first_pass.end(slot.index);
+    }
+
+    /// The adapters that have configured devices to add, and are not through with them.
+    fn adding(&self) -> Vec<Arc<Slot>> {
+        lock(&self.slots)
+            .iter()
+            .filter(|slot| {
+                !self.first_pass.has_ended(slot.index) && !slot.setup().definitions.is_empty()
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// What of the devices of `slot` is not on the bridge, for the log.
+    fn missing_devices(&self, slot: &Slot) -> String {
+        let definitions = slot.setup().definitions;
+        let missing: Vec<&str> = definitions
+            .iter()
+            .filter(|definition| self.bridge.device(&definition.key).is_none())
+            .map(|definition| definition.key.as_str())
+            .collect();
+        let named = missing[..missing.len().min(NAMED_MISSING)].join(", ");
+        let more = match missing.len().saturating_sub(NAMED_MISSING) {
+            0 => String::new(),
+            more => std::format!(" and {more} more"),
+        };
+        std::format!(
+            "{} of {} missing: {named}{more}",
+            missing.len(),
+            definitions.len()
+        )
     }
 
     /// Starts the supervising task of a slot that has none.
@@ -846,6 +908,27 @@ async fn feed_node_state(inner: Arc<Inner>) {
     }
 }
 
+/// Tells the bridge that its devices are there, once every adapter is through with adding its
+/// configured ones or the time limit has passed.
+async fn release_node(inner: Arc<Inner>) {
+    let limit = inner.options.devices_timeout;
+    let all_added = inner.first_pass.ended(|| !inner.adding().is_empty());
+    if timeout(limit, all_added).await.is_err() {
+        for slot in inner.adding() {
+            log::warn!(
+                "adapter {} ({}) is not through with adding its devices after {limit:?}, {}; \
+                 the node no longer waits for them",
+                slot.id,
+                slot.health(),
+                inner.missing_devices(&slot)
+            );
+        }
+    }
+    if let Err(error) = inner.bridge.devices_ready().await {
+        log::warn!("the node cannot be told that its devices are there: {error}");
+    }
+}
+
 /// Pumps the bridge's events until the bridge stops.
 async fn pump(inner: Arc<Inner>) {
     loop {
@@ -916,6 +999,7 @@ async fn supervise(inner: Arc<Inner>, slot: Arc<Slot>) {
             Err(Error::Config(reason)) => {
                 log::error!("adapter {} cannot be built: {reason}", slot.id);
                 slot.set_state(SlotState::Failed(reason));
+                inner.first_pass.end(slot.index);
                 return;
             }
             Err(error) => {
@@ -944,6 +1028,7 @@ async fn supervise(inner: Arc<Inner>, slot: Arc<Slot>) {
                     ownership: Arc::clone(&inner.ownership),
                     slot: slot.index,
                     definitions: setup.definitions,
+                    first_pass: Arc::clone(&inner.first_pass),
                 },
             },
         );
@@ -986,6 +1071,7 @@ async fn supervise(inner: Arc<Inner>, slot: Arc<Slot>) {
                 log::info!("adapter {} stopped on its own", slot.id);
                 inner.set_unreachable(slot.index).await;
                 slot.set_state(SlotState::Stopped);
+                inner.first_pass.end(slot.index);
                 return;
             }
             Outcome::Finished(Err(Error::Config(reason))) => {
@@ -995,6 +1081,7 @@ async fn supervise(inner: Arc<Inner>, slot: Arc<Slot>) {
                 );
                 inner.set_unreachable(slot.index).await;
                 slot.set_state(SlotState::Failed(reason));
+                inner.first_pass.end(slot.index);
                 return;
             }
             Outcome::Finished(Err(error)) => error.to_string(),
@@ -1105,6 +1192,7 @@ mod tests {
         assert_eq!(options.stop_timeout, Duration::from_secs(10));
         assert_eq!(options.command_capacity, 256);
         assert_eq!(options.event_capacity, 64);
+        assert_eq!(options.devices_timeout, Duration::from_secs(30));
     }
 
     #[test]
