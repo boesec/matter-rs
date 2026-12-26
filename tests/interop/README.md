@@ -238,7 +238,7 @@ is computed from the interval the device agreed to plus the engine's allowance o
 |---|---|
 | `test_restarted_device_reports_again` | the device's container is stopped and started on the same state volume (`Device.restart`). The harness reads until the device answers again, then toggles the light twice. The subscription must go on without any loss: matter.js and the all-clusters app resume their subscriptions themselves over a new session, and a request that times out on the session from before the restart drops that session only |
 | `test_frozen_device_is_lost_once_unreachable_and_subscribed_again` | the device's process is stopped with `SIGSTOP` (`harness.docker.signal_container`) for longer than the liveness window: the subscription is reported lost once, by `LivenessTimeout`; a `subscribe` while the device is frozen ends as `unreachable`; after `SIGCONT` the harness reads until the device answers (the first attempt may still end as `unreachable`), then a new `subscribe` primes, is established and reports a toggle, and the first subscription was lost exactly once |
-| `test_restarted_device_is_announced` | a restarted device is announced (`NodeAnnounced`). The engine takes announcements of one node less than three seconds apart for one, so the restart comes after a scenario that ends without one |
+| `test_restarted_device_is_announced` | a restarted device is announced (`NodeAnnounced`). The engine takes announcements of one node less than three seconds apart for one, so the restart waits until the device has been quiet for longer than that |
 
 ### The controller's node registry under test
 
