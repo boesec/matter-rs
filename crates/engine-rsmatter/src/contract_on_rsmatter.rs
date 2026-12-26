@@ -246,7 +246,7 @@ pub(crate) fn start_with(
     Arc::from(node)
 }
 
-fn start(engine: &RsMatterEngine, storage: Arc<dyn Storage>) -> Arc<dyn Running> {
+pub(crate) fn start(engine: &RsMatterEngine, storage: Arc<dyn Storage>) -> Arc<dyn Running> {
     start_with(engine, identity(), storage)
 }
 

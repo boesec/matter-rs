@@ -53,6 +53,8 @@ pub struct RsMatterEngine {
     response_timeout: Duration,
     endpoint_capacity: usize,
     interfaces: Interfaces,
+    #[cfg(test)]
+    floods: Option<crate::flood::Floods>,
     #[cfg(feature = "controller")]
     controller_subscriptions: usize,
     inner: Mutex<Inner>,
@@ -79,6 +81,8 @@ impl RsMatterEngine {
             response_timeout: DEFAULT_RESPONSE_TIMEOUT,
             endpoint_capacity: DEFAULT_ENDPOINT_CAPACITY,
             interfaces: Interfaces::default(),
+            #[cfg(test)]
+            floods: None,
             #[cfg(feature = "controller")]
             controller_subscriptions: crate::controller::DEFAULT_CONTROLLER_SUBSCRIPTIONS,
             inner: Mutex::new(Inner {
@@ -117,6 +121,13 @@ impl RsMatterEngine {
     #[cfg(test)]
     pub(crate) fn with_interfaces(mut self, interfaces: Interfaces) -> Self {
         self.interfaces = interfaces;
+        self
+    }
+
+    /// Lets the test keep the node's sockets from running empty.
+    #[cfg(test)]
+    pub(crate) fn with_floods(mut self, floods: crate::flood::Floods) -> Self {
+        self.floods = Some(floods);
         self
     }
 
@@ -238,6 +249,8 @@ impl Engine for RsMatterEngine {
                     response_timeout: self.response_timeout,
                     endpoint_capacity: self.endpoint_capacity,
                     interfaces: self.interfaces.clone(),
+                    #[cfg(test)]
+                    floods: self.floods.clone(),
                 };
                 let thread_shared = Arc::clone(&shared);
                 let thread = thread::Builder::new()

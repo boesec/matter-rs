@@ -268,6 +268,16 @@ impl Light {
         )
     }
 
+    /// A light whose sockets never run empty while `floods` last.
+    pub(crate) fn flooded(floods: crate::flood::Floods) -> Self {
+        Self::built_on(
+            RsMatterEngine::new().with_floods(floods),
+            identity("light"),
+            Arc::new(MemoryStorage::new()),
+            false,
+        )
+    }
+
     fn built(identity: NodeIdentity, storage: Arc<dyn Storage>, keeps_port: bool) -> Self {
         Self::built_on(RsMatterEngine::new(), identity, storage, keeps_port)
     }
