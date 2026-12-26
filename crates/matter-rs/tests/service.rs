@@ -845,26 +845,49 @@ fn sighup_reloads_the_configuration() {
     assert!(!output.contains(&PASSCODE.to_string()), "{output}");
 }
 
-/// Plays a source on the broker at `port`: says on `source/state` (retained) that it runs and
-/// hands back the client its device's state messages are published with.
+/// Plays a source on the broker at `port`: says on `source/state` (retained, and again after a
+/// lost connection) that it runs, and is the client its device's state messages are published
+/// with.
 #[cfg(all(unix, feature = "adapter-mqtt"))]
-fn source_client(port: u16) -> rumqttc::Client {
-    use rumqttc::{Client, MqttOptions, QoS};
+fn source_client(port: u16) -> common::client::TestClient {
+    use common::client::{Session, TestClient};
 
-    let mut options = MqttOptions::new("source", "127.0.0.1", port);
-    options.set_keep_alive(Duration::from_secs(5));
-    let (client, mut connection) = Client::new(options, 64);
-    thread::spawn(move || {
-        for event in connection.iter() {
-            if event.is_err() {
-                return;
-            }
+    let session = Session::default().retain("source/state", rumqttc::QoS::AtLeastOnce, "online");
+    TestClient::connect("source", port, session, START_TIMEOUT)
+        .unwrap_or_else(|failure| panic!("{failure}"))
+}
+
+/// Publishes `report` on `source/plug` until the service logs `needle`: the report is not
+/// retained, so one sent while nobody hears it, or while the connection is lost, is gone.
+#[cfg(all(unix, feature = "adapter-mqtt"))]
+fn report_until_logged(
+    source: &common::client::TestClient,
+    service: &Service,
+    report: &str,
+    needle: &str,
+) {
+    let deadline = Instant::now() + START_TIMEOUT;
+    let mut refused = None;
+    while !service
+        .output
+        .snapshot()
+        .iter()
+        .any(|line| line.contains(needle))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "{}; output:\n{}",
+            source.failure(&format!(
+                "{needle:?} was not logged (last refused report: {refused:?})"
+            )),
+            service.describe()
+        );
+        // A queue that is full while the connection is lost refuses; the next round asks again.
+        if let Err(failure) = source.publish("source/plug", false, report) {
+            refused = Some(failure);
         }
-    });
-    client
-        .publish("source/state", QoS::AtLeastOnce, true, "online")
-        .expect("queue the source's state");
-    client
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// A plug that said it is on is reachable at once after a restart, with that state: the
@@ -874,7 +897,6 @@ fn source_client(port: u16) -> rumqttc::Client {
 #[test]
 fn a_restart_keeps_the_last_reported_state_and_the_device_reachable() {
     use matter_rs_engine::Storage as _;
-    use rumqttc::QoS;
 
     const REACHABLE: &str = "device plug is reachable";
 
@@ -911,23 +933,7 @@ fn a_restart_keeps_the_last_reported_state_and_the_device_reachable() {
     // plug reports until it is heard.
     let service = Service::start(&config);
     service.wait_for("device plug (1 part(s)) added", START_TIMEOUT);
-    let deadline = Instant::now() + START_TIMEOUT;
-    while !service
-        .output
-        .snapshot()
-        .iter()
-        .any(|line| line.contains(REACHABLE))
-    {
-        assert!(
-            Instant::now() < deadline,
-            "the plug did not become reachable; output:\n{}",
-            service.describe()
-        );
-        source
-            .publish("source/plug", QoS::AtMostOnce, false, r#"{"state":"ON"}"#)
-            .expect("queue the plug's state");
-        thread::sleep(Duration::from_millis(50));
-    }
+    report_until_logged(&source, &service, r#"{"state":"ON"}"#, REACHABLE);
     assert_eq!(remembered(), None, "a report does not write");
     stop(service);
     // Written at the clean stop: the record of the one plug ends with its `OnOff`, a boolean
@@ -941,12 +947,14 @@ fn a_restart_keeps_the_last_reported_state_and_the_device_reachable() {
     service.wait_for(REACHABLE, START_TIMEOUT);
     // A report replaces what was remembered. The adapter has subscribed by now: it has heard
     // the source.
-    source
-        .publish("source/plug", QoS::AtMostOnce, false, r#"{"state":"OFF"}"#)
-        .expect("queue the plug's state");
     // The adapter logs the value it read before it hands it to the bridge, and takes the
     // stop signal only after it is done with the message.
-    service.wait_for("on-off = Bool(false) from source/plug", START_TIMEOUT);
+    report_until_logged(
+        &source,
+        &service,
+        r#"{"state":"OFF"}"#,
+        "on-off = Bool(false) from source/plug",
+    );
     stop(service);
     let record = remembered().expect("the remembered values are still there");
     assert!(record.ends_with(&[0x01, 0x00]), "{record:?}");
@@ -1278,9 +1286,9 @@ mod commissioning {
     #[cfg(feature = "adapter-mqtt")]
     #[test]
     fn window_opens_and_closes_from_the_broker() {
-        use std::sync::mpsc;
+        use rumqttc::QoS;
 
-        use rumqttc::{Client, Event, Incoming, MqttOptions, QoS};
+        use crate::common::client::{Session, TestClient};
 
         const WINDOW: &str = "matter/status/commissioning/window_open";
         const SET: &str = "matter/set/commissioning/window_open";
@@ -1301,42 +1309,26 @@ mod commissioning {
         let (manual_code, qr_text) = pairing_codes(&config);
 
         // The test's client plays the source of the lamp and watches the bridge's instance.
-        let mut options = MqttOptions::new("commissioning-test", "127.0.0.1", port);
-        options.set_keep_alive(Duration::from_secs(5));
-        let (client, mut connection) = Client::new(options, 64);
-        let (messages_tx, messages) = mpsc::channel::<(String, String)>();
-        thread::spawn(move || {
-            for event in connection.iter() {
-                match event {
-                    Ok(Event::Incoming(Incoming::Publish(publish))) => {
-                        let payload = String::from_utf8_lossy(&publish.payload).into_owned();
-                        if messages_tx.send((publish.topic, payload)).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(_) => return,
-                }
-            }
-        });
-        let publish = |topic: &str, payload: &str, retain: bool| {
+        // The retained messages and the subscription are renewed after a lost connection; the
+        // commands below are sent once, because the log counts what they did.
+        let session = Session::default()
+            .retain("lights/connected", QoS::AtMostOnce, "2")
+            .retain("lights/status/lamp/on_off", QoS::AtMostOnce, "true")
+            .subscribe("matter/#");
+        let client = TestClient::connect("commissioning-test", port, session, WAIT)
+            .unwrap_or_else(|failure| panic!("{failure}"));
+        let publish = |topic: &str, payload: &str| {
             client
-                .publish(topic, QoS::AtMostOnce, retain, payload)
-                .expect("queue a message");
+                .publish(topic, false, payload)
+                .unwrap_or_else(|failure| panic!("{failure}"));
         };
-        publish("lights/connected", "2", true);
-        publish("lights/status/lamp/on_off", "true", true);
-        client
-            .subscribe("matter/#", QoS::AtMostOnce)
-            .expect("subscribe to the instance");
         let mut seen: Vec<(String, String)> = Vec::new();
         // Waits for a message on `topic` whose `val` is `value`.
         let mut expect = |topic: &str, value: bool| {
             let deadline = Instant::now() + WAIT;
             loop {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                let (got, payload) = messages.recv_timeout(remaining).unwrap_or_else(|_| {
-                    panic!("no `{value}` on {topic}; seen: {seen:#?}");
+                let (got, payload) = client.receive(deadline).unwrap_or_else(|failure| {
+                    panic!("no `{value}` on {topic}: {failure}; seen: {seen:#?}");
                 });
                 seen.push((got.clone(), payload.clone()));
                 let val = serde_json::from_str::<serde_json::Value>(&payload)
@@ -1356,13 +1348,13 @@ mod commissioning {
         expect(WINDOW, true);
         expect("matter/status/devices/lamp/reachable", true);
 
-        publish(SET, "false", false);
+        publish(SET, "false");
         expect(WINDOW, false);
         let line = service.wait_for_lines(&["commissioning window closed"], 1, START_TIMEOUT);
         assert!(line.contains("route=\"mqtt\""), "{line}");
         assert!(line.contains("adapter=\"home\""), "{line}");
 
-        publish(SET, "300", false);
+        publish(SET, "300");
         expect(WINDOW, true);
         let line = service.wait_for_lines(&["commissioning window opened"], 1, START_TIMEOUT);
         assert!(line.contains("route=\"mqtt\""), "{line}");
@@ -1371,14 +1363,14 @@ mod commissioning {
 
         // A duration out of range is refused with topic and payload, and changes nothing;
         // the request after it is the next one the node sees.
-        publish(SET, "60", false);
-        publish(SET, r#"{"val": false}"#, false);
+        publish(SET, "60");
+        publish(SET, r#"{"val": false}"#);
         expect(WINDOW, false);
         let line = service.wait_for("refused (payload 60)", START_TIMEOUT);
         assert!(line.contains(SET), "{line}");
         assert!(line.contains("60 is not a duration"), "{line}");
 
-        publish(SET, "true", false);
+        publish(SET, "true");
         expect(WINDOW, true);
         let line = service.wait_for_lines(&["commissioning window opened"], 2, START_TIMEOUT);
         assert!(line.contains("duration_s=900"), "{line}");
@@ -1406,6 +1398,99 @@ mod commissioning {
             &manual_code,
             &qr_text,
         );
+    }
+}
+
+/// The client of these tests on a lost connection.
+#[cfg(feature = "adapter-mqtt")]
+mod test_client {
+    use std::io::Read as _;
+    use std::net::Shutdown;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use rumqttc::QoS;
+
+    use crate::common::broker::start_broker;
+    use crate::common::client::{Session, TestClient, answer_connect, forward, front};
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn it_publishes_and_subscribes_again_after_the_first_connection_is_lost() {
+        let broker = start_broker();
+        let (lost_tx, lost) = mpsc::channel();
+        let port = front(move |number, mut stream| {
+            if number > 0 {
+                forward(stream, broker);
+                return;
+            }
+            // The first connection is accepted and dropped once the session is on its way.
+            answer_connect(&mut stream, 0).expect("accept the first client");
+            stream.read_exact(&mut [0_u8]).expect("the publish starts");
+            lost_tx.send(()).expect("report the lost connection");
+        });
+        let session = Session::default()
+            .retain("first/state", QoS::AtLeastOnce, "online")
+            .subscribe("first/#");
+        let client = TestClient::connect("first", port, session, WAIT).expect("connect");
+        lost.try_recv().expect("the first connection was lost");
+
+        let message = client.receive(Instant::now() + WAIT).expect("the state");
+        assert_eq!(message, ("first/state".to_owned(), "online".to_owned()));
+    }
+
+    #[test]
+    fn it_subscribes_again_after_a_connection_lost_later() {
+        let broker = start_broker();
+        let (stream_tx, streams) = mpsc::channel();
+        let port = front(move |_, stream| {
+            stream_tx
+                .send(stream.try_clone().expect("clone the stream"))
+                .expect("hand out the connection");
+            forward(stream, broker);
+        });
+        let session = Session::default().subscribe("later/#");
+        let client = TestClient::connect("later", port, session, WAIT).expect("connect");
+        let first = streams.recv_timeout(WAIT).expect("the first connection");
+        first.shutdown(Shutdown::Both).expect("lose the connection");
+        streams.recv_timeout(WAIT).expect("it connects again");
+
+        // Retained: it arrives whether it is published before or after the new subscription.
+        let session = Session::default().retain("later/item", QoS::AtLeastOnce, "kept");
+        TestClient::connect("publisher", broker, session, WAIT).expect("publish");
+        let message = client.receive(Instant::now() + WAIT).expect("the item");
+        assert_eq!(message, ("later/item".to_owned(), "kept".to_owned()));
+    }
+
+    #[test]
+    fn a_wait_that_fails_names_the_last_connection_error() {
+        let broker = start_broker();
+        let (stream_tx, streams) = mpsc::channel();
+        let port = front(move |number, mut stream| {
+            stream_tx
+                .send(stream.try_clone().expect("clone the stream"))
+                .expect("hand out the connection");
+            if number == 0 {
+                forward(stream, broker);
+            } else {
+                // 5: not authorized, which reads the same on every platform.
+                let _ = answer_connect(&mut stream, 5);
+            }
+        });
+        let session = Session::default().subscribe("refused/#");
+        let client = TestClient::connect("refused", port, session, WAIT).expect("connect");
+        let first = streams.recv_timeout(WAIT).expect("the first connection");
+        first.shutdown(Shutdown::Both).expect("lose the connection");
+        // With the second refused attempt the client has recorded the first one.
+        for _ in 0..2 {
+            streams.recv_timeout(WAIT).expect("it keeps connecting");
+        }
+
+        let failure = client
+            .receive(Instant::now())
+            .expect_err("nothing was published");
+        assert!(failure.contains("NotAuthorized"), "{failure}");
     }
 }
 
@@ -3081,9 +3166,8 @@ mod controller {
     #[test]
     fn the_mode_changes_on_one_state_directory() {
         use std::net::{SocketAddr, TcpStream};
-        use std::sync::mpsc;
 
-        use rumqttc::{Client, Event, Incoming, MqttOptions, QoS};
+        use crate::common::client::{Session, TestClient};
 
         const WAIT: Duration = Duration::from_secs(60);
 
@@ -3116,35 +3200,16 @@ mod controller {
         /// nothing else: the values at the moment the window is reported open. A value that
         /// says the node is part of a fabric fails the test whenever it is seen.
         fn published(port: u16) {
-            let mut options = MqttOptions::new("mode-test", "127.0.0.1", port);
-            options.set_keep_alive(Duration::from_secs(5));
-            let (client, mut connection) = Client::new(options, 64);
-            let (messages_tx, messages) = mpsc::channel::<(String, String)>();
-            std::thread::spawn(move || {
-                for event in connection.iter() {
-                    match event {
-                        Ok(Event::Incoming(Incoming::Publish(publish))) => {
-                            let payload = String::from_utf8_lossy(&publish.payload).into_owned();
-                            if messages_tx.send((publish.topic, payload)).is_err() {
-                                return;
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(_) => return,
-                    }
-                }
-            });
-            client
-                .subscribe("matter/status/commissioning/#", QoS::AtMostOnce)
-                .expect("subscribe to the instance");
+            let session = Session::default().subscribe("matter/status/commissioning/#");
+            let client = TestClient::connect("mode-test", port, session, WAIT)
+                .unwrap_or_else(|failure| panic!("{failure}"));
             let deadline = Instant::now() + WAIT;
             let (mut commissioned, mut fabrics, mut window) = (None, None, None);
             while (commissioned, fabrics, window) != (Some(false), Some(0), Some(true)) {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                let (topic, payload) = messages.recv_timeout(remaining).unwrap_or_else(|_| {
+                let (topic, payload) = client.receive(deadline).unwrap_or_else(|failure| {
                     panic!(
                         "the broker has commissioned {commissioned:?}, fabric_count {fabrics:?}, \
-                         window_open {window:?}"
+                         window_open {window:?}: {failure}"
                     )
                 });
                 let value = serde_json::from_str::<serde_json::Value>(&payload)
@@ -3164,7 +3229,6 @@ mod controller {
                     _ => {}
                 }
             }
-            let _ = client.disconnect();
         }
 
         /// Starts the service in `mode` on a broker of its own and checks what the bridge
