@@ -10,11 +10,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use matter_rs_controller::registry::record::INDEX_KEY;
-use matter_rs_engine::testing::{FakeControllerEngine, FakeDevice, FakeDeviceConfig, light};
+use matter_rs_engine::testing::{
+    FakeAttribute, FakeCluster, FakeControllerEngine, FakeDevice, FakeDeviceConfig, light,
+};
 use matter_rs_engine::{
-    AttestationFinding, AttestationFindingKind, AttestationPolicy, AttestationTrust,
-    ControllerEngine as _, ControllerIdentity, ControllerRunning, MemoryStorage, Secret, Storage,
-    StorageError, VendorId,
+    AttestationFinding, AttestationFindingKind, AttestationPolicy, AttestationTrust, AttributeId,
+    ClusterId, ControllerEngine as _, ControllerIdentity, ControllerRunning, MemoryStorage, Secret,
+    Storage, StorageError, VendorId,
 };
 use serde_json::{Value, json};
 
@@ -65,6 +67,7 @@ fn settings(max_nodes: usize, policy: AttestationPolicy) -> Settings {
     Settings {
         max_nodes,
         report_interval: Duration::from_secs(60),
+        fabric_label: String::from("cellar"),
         policy,
     }
 }
@@ -987,6 +990,46 @@ async fn a_window_is_opened_with_codes_of_its_own_and_closed_early() {
     // It ends by itself.
     world.fake.advance(Duration::from_secs(3 * 60));
     assert_eq!(device.window(), None);
+    host.stop().await;
+}
+
+/// A light that describes its Operational Credentials cluster, so that its subscription says
+/// what the controller's fabric is called on it.
+fn light_with_credentials(world: &World) -> FakeDevice {
+    let mut config = FakeDeviceConfig::light(1);
+    let root = config
+        .endpoints
+        .iter_mut()
+        .find(|endpoint| endpoint.id.raw() == 0)
+        .expect("a root endpoint");
+    root.clusters.push(FakeCluster {
+        id: ClusterId::new(0x003E),
+        attributes: vec![
+            FakeAttribute::read_only(AttributeId::new(1), matter_rs_engine::Value::List(vec![])),
+            FakeAttribute::read_only(AttributeId::new(5), matter_rs_engine::Value::U8(0)),
+        ],
+        commands: Vec::new(),
+        events: Vec::new(),
+    });
+    world.fake.add_device(config)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_commissioned_device_is_given_the_configured_fabric_label() {
+    let world = World::new();
+    let host = world.start().await;
+    let service = host.service();
+    let device = light_with_credentials(&world);
+    let node = node_of(&service, &device).await;
+
+    let listed = until(
+        &service,
+        || Request::Admins(node),
+        |listed| listed["admins"][0]["label"] == "cellar",
+    )
+    .await;
+    assert_eq!(listed["admins"][0]["ours"], true);
+    assert_eq!(device.label_updates(), ["cellar"]);
     host.stop().await;
 }
 

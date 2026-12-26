@@ -116,6 +116,8 @@ pub(crate) struct Settings {
     pub(crate) max_nodes: usize,
     /// The longest time without a report the registry asks its devices for.
     pub(crate) report_interval: Duration,
+    /// The label of the controller's fabric on its devices; empty leaves their labels alone.
+    pub(crate) fabric_label: String,
     /// Which attestation findings a commissioning accepts.
     pub(crate) policy: AttestationPolicy,
 }
@@ -932,9 +934,6 @@ impl Host {
 /// The storage key of the fabric id of the controller's fabric.
 pub(crate) const FABRIC_ID_KEY: &str = "service/controller-fabric-id";
 
-/// The longest label of a fabric, in bytes.
-const FABRIC_LABEL_LEN: usize = 32;
-
 /// The fabric id of the controller's fabric: drawn at random at the first start in
 /// controller mode and kept in the state directory, so that two installations do not share
 /// one. A service that goes back to bridge mode keeps it, unused.
@@ -970,20 +969,6 @@ fn fabric_id(storage: &dyn Storage) -> Result<u64, String> {
         .store(FABRIC_ID_KEY, format!("{id:016X}").as_bytes())
         .map_err(|error| format!("the fabric id cannot be stored: {error}"))?;
     Ok(id)
-}
-
-/// The label the controller gives its fabric on the devices it commissions: the node's own
-/// label, as far as a fabric label takes it.
-fn fabric_label(node_label: &str) -> String {
-    let mut end = node_label.len().min(FABRIC_LABEL_LEN);
-    while !node_label.is_char_boundary(end) {
-        end -= 1;
-    }
-    if end == 0 {
-        String::from("matter-rs")
-    } else {
-        String::from(&node_label[..end])
-    }
 }
 
 /// The controller of a running service with what keeps its trust roots current.
@@ -1027,6 +1012,7 @@ pub(crate) async fn start(
     let settings = Settings {
         max_nodes: section.max_nodes,
         report_interval: section.report_interval,
+        fabric_label: section.fabric_label.clone(),
         policy: section.attestation.policy.clone(),
     };
     let trust = trust::Trust::new(
@@ -1061,7 +1047,7 @@ pub(crate) async fn start(
         fabric_id,
         node_id: OWN_NODE,
         vendor_id: VendorId::new(config.node.vendor_id),
-        fabric_label: fabric_label(&config.node.node_label),
+        fabric_label: section.fabric_label,
     };
     let controller = match controller_engine.start_controller(identity, roots).await {
         Ok(controller) => controller,

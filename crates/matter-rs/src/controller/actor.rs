@@ -893,6 +893,7 @@ pub(super) async fn run(parts: Parts) {
             return;
         }
     };
+    registry.set_fabric_label(shared.settings.fabric_label.clone());
     {
         let problems: Vec<Value> = registry
             .load_problems()
