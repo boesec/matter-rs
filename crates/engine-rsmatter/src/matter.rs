@@ -53,7 +53,7 @@ const _: () = assert!(
 );
 
 /// The node's `Matter` object as its owner holds it: on the heap, because the controller's
-/// session table makes it about five times as large as a bridge's.
+/// session table makes it about twice as large as a bridge's.
 #[cfg(feature = "controller")]
 pub(crate) type OwnedMatter<'a> = Box<Matter<'a>>;
 /// The node's `Matter` object as its owner holds it.
