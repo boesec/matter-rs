@@ -62,10 +62,16 @@ fn start(fake: &FakeControllerEngine) -> Box<dyn ControllerRunning> {
     start_on(fake, Arc::new(MemoryStorage::new()))
 }
 
-/// The steps of a device that is on the network already: none of Bluetooth.
-fn network_steps() -> Vec<CommissioningStep> {
+/// The steps of a device that is not busy with another controller.
+fn all_steps() -> impl Iterator<Item = CommissioningStep> {
     CommissioningStep::ALL
         .into_iter()
+        .filter(|step| *step != CommissioningStep::WaitingForDevice)
+}
+
+/// The steps of a device that is on the network already: none of Bluetooth.
+fn network_steps() -> Vec<CommissioningStep> {
+    all_steps()
         .filter(|step| !step.is_bluetooth_only())
         .collect()
 }
@@ -1465,7 +1471,7 @@ fn a_device_in_radio_range_joins_the_network_it_is_given() {
         ),
     )
     .expect("the light is commissioned over Bluetooth");
-    assert_eq!(steps(&drain(&*controller)), CommissioningStep::ALL);
+    assert_eq!(steps(&drain(&*controller)), all_steps().collect::<Vec<_>>());
     assert!(device.is_on_network());
     assert!(fake.bluetooth_is_idle());
     assert!(
@@ -1492,8 +1498,7 @@ fn a_device_with_a_cable_takes_no_network_over_bluetooth() {
         ),
     )
     .expect("the light is commissioned over Bluetooth");
-    let expected: Vec<_> = CommissioningStep::ALL
-        .into_iter()
+    let expected: Vec<_> = all_steps()
         .filter(|step| !step.is_network_setup())
         .collect();
     assert_eq!(steps(&drain(&*controller)), expected);
