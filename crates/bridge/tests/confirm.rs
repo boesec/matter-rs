@@ -713,3 +713,56 @@ fn confirmable_names_the_commands_that_ask_the_device_to_act() {
         .confirmable()
     );
 }
+
+/// A member of a group whose device confirms late, or never, holds up no other member: the
+/// command for the group reaches every member at once, each device confirms for itself, and
+/// what is not confirmed changes nothing.
+#[test]
+fn a_group_member_that_confirms_late_holds_up_no_other() {
+    const GROUP: u16 = 0x0101;
+    let harness = Harness::start();
+    let (spec, initial) = dimmable_light();
+    harness.add_confirming(spec, initial);
+    harness.add(
+        DeviceSpec::single(key("quick"), "Quick", DeviceKind::OnOffLight),
+        InitialValues::new().value(Attribute::OnOff, false),
+    );
+    let (spec, initial) = dimmable_light();
+    let spec = DeviceSpec {
+        key: key("never"),
+        ..spec
+    };
+    harness.add_confirming(spec, initial);
+    for member in [2, 3, 4] {
+        harness.fake.join_group(GROUP, ep(member)).unwrap();
+    }
+
+    let reached = harness
+        .fake
+        .invoke_group(GROUP, on_off::CLUSTER, on_off::ON, &Value::Null)
+        .unwrap();
+    assert_eq!(reached, [ep(2), ep(3), ep(4)]);
+    // All three commands are at the adapter before any device confirmed.
+    let (command, late) = harness.next_confirmable();
+    assert_eq!(command, DeviceCommand::SetOnOff { on: true });
+    let quick = harness.next_command();
+    assert_eq!(quick.key, key("quick"));
+    assert!(quick.confirmation.is_none());
+    let (_, never) = harness.next_confirmable();
+    assert!(!late.is_answered());
+
+    // The light that does not confirm is on already; the two others are not yet.
+    assert_eq!(harness.read(3, Attribute::OnOff), Some(Value::Bool(true)));
+    assert_eq!(harness.read(2, Attribute::OnOff), Some(Value::Bool(false)));
+    assert_eq!(harness.read(4, Attribute::OnOff), Some(Value::Bool(false)));
+
+    // The late device confirms: its light follows. Nobody waits for the answer.
+    block_on(late.confirm()).unwrap();
+    assert_eq!(harness.read(2, Attribute::OnOff), Some(Value::Bool(true)));
+    // The third never does: at the timeout its command is given up and nothing changed.
+    harness.timer.fire();
+    while !never.is_answered() {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(harness.read(4, Attribute::OnOff), Some(Value::Bool(false)));
+}

@@ -60,6 +60,9 @@ pub struct EndpointPlan {
 pub(crate) struct SharedSpecs {
     kinds: BTreeMap<(DeviceKind, Features), Arc<[ClusterSpec]>>,
     bridged_device: Arc<[ClusterSpec]>,
+    /// Whether the engine serves the Groups cluster: the endpoints of the kinds that owe it
+    /// ask for it then.
+    groups: bool,
 }
 
 impl SharedSpecs {
@@ -67,7 +70,14 @@ impl SharedSpecs {
         Self {
             kinds: BTreeMap::new(),
             bridged_device: Arc::from(alloc::vec![bdbi_cluster()]),
+            groups: false,
         }
+    }
+
+    /// The specifications for a node whose engine serves the Groups cluster, or does not.
+    pub(crate) fn with_groups(mut self, groups: bool) -> Self {
+        self.groups = groups;
+        self
     }
 
     /// The clusters of a part: those of its kind with its features, the Identify cluster
@@ -291,6 +301,7 @@ pub(crate) fn plan_device_with(
             clusters,
             Features::NONE,
             values,
+            false,
         ));
     }
     for (index, (part, clusters)) in spec.parts.iter().zip(parts.drain(..)).enumerate() {
@@ -326,6 +337,7 @@ pub(crate) fn plan_device_with(
             clusters,
             Features::of(&part.features),
             values,
+            specs.groups && part.kind.serves_groups(),
         ));
     }
     Ok(plan)
@@ -727,6 +739,7 @@ fn assemble(
     clusters: Clusters,
     features: Features,
     values: Values,
+    groups: bool,
 ) -> (PlannedEndpoint, EndpointDescription) {
     let mut described = Vec::with_capacity(clusters.len());
     described.extend(clusters.iter().map(|cluster| {
@@ -760,6 +773,7 @@ fn assemble(
             .map(|((cluster, attribute), value)| (*cluster, *attribute, value.clone()))
             .collect(),
         tags: tags.iter().map(engine_tag).collect(),
+        groups,
     };
     let planned = PlannedEndpoint {
         plan: EndpointPlan {

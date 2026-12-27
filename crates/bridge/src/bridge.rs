@@ -380,6 +380,8 @@ impl Bridge {
                 Arc::clone(&storage),
             )
             .await?;
+        // The lights and plugs serve the Groups cluster where the engine has groups.
+        let groups = node.capabilities().groups.is_some();
         Ok(Self {
             inner: Arc::new(Inner {
                 node: Arc::from(node),
@@ -398,7 +400,7 @@ impl Bridge {
                     remember_deadline: None,
                     remember_due: false,
                 }),
-                specs: Lock::new(SharedSpecs::new()),
+                specs: Lock::new(SharedSpecs::new().with_groups(groups)),
                 response_timeout: options.response_timeout,
                 timer: options.timer,
             }),

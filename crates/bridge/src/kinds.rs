@@ -4,9 +4,11 @@
 //! library makes mandatory, read from the `data_model/1.6` directory of
 //! <https://github.com/project-chip/connectedhomeip> (`device_types/*.xml` for the device type
 //! ids, revisions and cluster requirements; `clusters/*.xml` for the attributes, their defaults,
-//! commands and events). Two mandatory clusters are left out on purpose: Groups and Scenes
-//! Management need group addressing and scene tables inside the engine, which the engine facade
-//! does not offer, and no ecosystem requires them of bridged devices.
+//! commands and events). The Groups cluster, mandatory for the lights and the plug-in unit, is
+//! the engine's: the bridge asks for it on those endpoints when the engine serves groups (see
+//! [`DeviceKind::serves_groups`]) and keeps no group table itself. One mandatory cluster is left
+//! out on purpose: Scenes Management needs a scene table inside the engine, which the engine
+//! facade does not offer, and no ecosystem requires it of bridged devices.
 //!
 //! Every attribute a kind lists has either a default the cluster specification names or is
 //! required from the adapter when the device is added; the bridge invents no value. The tables
@@ -141,6 +143,23 @@ impl DeviceKind {
         Self::WindowCovering,
         Self::Thermostat,
     ];
+
+    /// Whether an endpoint of the kind serves the Groups cluster where the engine has groups.
+    ///
+    /// The device library makes the cluster mandatory for the lights and the plug-in unit. For
+    /// the window covering and the thermostat it is owed only by a device that is active in
+    /// groups, which a bridged one is not asked to be; sensors and switches have none.
+    #[must_use]
+    pub const fn serves_groups(self) -> bool {
+        matches!(
+            self,
+            Self::OnOffLight
+                | Self::DimmableLight
+                | Self::ColorTemperatureLight
+                | Self::ExtendedColorLight
+                | Self::OnOffPlugInUnit
+        )
+    }
 
     /// The device type and revision of the kind.
     #[must_use]
