@@ -81,10 +81,11 @@
 //!     product_name: "Bridge".into(),
 //!     node_label: "Bridge".into(),
 //!     serial_number: None,
+//!     product: Default::default(),
 //!     software_version: 1,
 //!     software_version_string: "0.1.0".into(),
 //!     unique_id: "bridge-1".into(),
-//!     passcode: Secret::new(20_202_021),
+//!     setup: Secret::new(20_202_021).into(),
 //!     discriminator: 3840,
 //! };
 //! let node = block_on(engine.start(
@@ -223,8 +224,10 @@ pub use id::{
 #[cfg(feature = "controller")]
 pub use id::{NodeId, SubscriptionId};
 pub use identity::{
-    Attestation, INVALID_PASSCODES, MATTER_PORT, MAX_DISCRIMINATOR, MAX_PASSCODE, NetworkConfig,
-    NodeIdentity, NodeRole, is_valid_passcode,
+    Attestation, INVALID_PASSCODES, MATTER_PORT, MAX_DISCRIMINATOR, MAX_PASSCODE,
+    MAX_VERIFIER_ITERATIONS, MAX_VERIFIER_SALT_LEN, MIN_VERIFIER_ITERATIONS, MIN_VERIFIER_SALT_LEN,
+    NetworkConfig, NodeIdentity, NodeRole, PASSCODE_VERIFIER_LEN, PasscodeVerifier, ProductDetails,
+    SetupCredentials, is_valid_passcode,
 };
 pub use secret::{REDACTED, Secret};
 pub use status::Status;

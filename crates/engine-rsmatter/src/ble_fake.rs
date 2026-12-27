@@ -57,7 +57,6 @@ use rs_matter::dm::networks::{NetChangeNotif, SysNetifs};
 use rs_matter::dm::{Async as AsyncHandler, DataModel, Dataver, Endpoint, Node};
 use rs_matter::error::{Error as RsError, ErrorCode};
 use rs_matter::im::{InteractionModel, InteractionModelState};
-use rs_matter::pairing::DevCommData;
 use rs_matter::persist::KvBlobStoreAccess;
 use rs_matter::respond::DefaultResponder;
 use rs_matter::sc::pase::MAX_COMM_WINDOW_TIMEOUT_SECS;
@@ -839,7 +838,7 @@ fn serve(identity: &NodeIdentity, shared: &LampShared) -> Result<(), String> {
     let port = socket.local_addr().map_err(|e| e.to_string())?.port();
     let matter = new_matter(
         &basic_info,
-        DevCommData::Passcode(pairing::commissioning_data(identity)),
+        pairing::commissioning_data(identity).map_err(|e| e.to_string())?,
         attestation.as_dyn(),
         port,
     );

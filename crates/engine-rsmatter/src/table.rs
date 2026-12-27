@@ -25,6 +25,7 @@
 //! and the node's configuration version is bumped, so subscribers re-read it.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::{Mutex, PoisonError};
 
 use matter_rs_engine::{
     AttributeId, AttributeValue, ClusterDescription, ClusterId, EndpointDescription, EndpointId,
@@ -91,6 +92,48 @@ pub(crate) struct Changed {
 
 /// The root endpoint with rs-matter's system clusters for an Ethernet (IP only) node.
 const ROOT: Endpoint<'static> = rs_matter::root_endpoint!(eth);
+
+/// The clusters of the root endpoint without `attributes` of Basic Information. rs-matter wants
+/// them for ever, so they are built once for each set of attributes and kept: a process that
+/// starts nodes again and again leaks no more than there are sets.
+fn root_clusters_without(attributes: &[AttributeId]) -> &'static [Cluster<'static>] {
+    static BUILT: Mutex<BTreeMap<Vec<AttributeId>, &'static [Cluster<'static>]>> =
+        Mutex::new(BTreeMap::new());
+
+    let mut left_out = attributes.to_vec();
+    left_out.sort_unstable();
+    left_out.dedup();
+    if left_out.is_empty() {
+        return ROOT.clusters;
+    }
+    let mut built = BUILT.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(clusters) = built.get(&left_out) {
+        return clusters;
+    }
+    let clusters: Vec<Cluster<'static>> = ROOT
+        .clusters
+        .iter()
+        .cloned()
+        .map(|cluster| {
+            if cluster.id != decl::basic_information::FULL_CLUSTER.id {
+                return cluster;
+            }
+            let kept: Vec<Attribute> = cluster
+                .attributes
+                .iter()
+                .filter(|attribute| !left_out.contains(&AttributeId::new(attribute.id)))
+                .cloned()
+                .collect();
+            Cluster {
+                attributes: kept.leak(),
+                ..cluster
+            }
+        })
+        .collect();
+    let clusters: &'static [Cluster<'static>] = clusters.leak();
+    built.insert(left_out, clusters);
+    clusters
+}
 
 /// The device types of the aggregator endpoint.
 const AGGREGATOR_DEVICE_TYPES: &[DeviceType] = &[DEV_TYPE_AGGREGATOR];
@@ -373,6 +416,19 @@ impl Table {
             aggregator_dataver: new_dataver(),
             shapes: ShapeCache::default(),
         }
+    }
+
+    /// The table with these attributes of Basic Information left out of the root endpoint's
+    /// metadata: a client finds them neither in `AttributeList` nor by reading them.
+    pub(crate) fn leaving_out(mut self, attributes: &[AttributeId]) -> Self {
+        if let Some(root) = self
+            .endpoints
+            .iter_mut()
+            .find(|endpoint| endpoint.id == ROOT.id)
+        {
+            root.clusters = root_clusters_without(attributes);
+        }
+        self
     }
 
     /// The node's endpoints, for the metadata view.
@@ -1033,6 +1089,38 @@ mod tests {
         assert_eq!(table.read(1, DESCRIPTOR.raw(), 3), Ok(Value::List(vec![])));
         assert_eq!(table.read(1, ON_OFF.raw(), 0), Err(PathError::Cluster));
         assert_eq!(table.read(5, ON_OFF.raw(), 0), Err(PathError::Endpoint));
+    }
+
+    #[test]
+    fn attributes_left_out_are_not_in_the_metadata() {
+        const BASIC_INFORMATION: u32 = 0x0028;
+        let attributes = |table: &Table| -> Vec<u32> {
+            table.endpoints()[0]
+                .clusters
+                .iter()
+                .find(|cluster| cluster.id == BASIC_INFORMATION)
+                .expect("the root endpoint has Basic Information")
+                .attributes()
+                .map(|attribute| attribute.id)
+                .collect()
+        };
+        let all = attributes(&Table::new(AGGREGATOR, 4));
+        assert!(all.contains(&0x0B) && all.contains(&0x0F), "{all:?}");
+        let left_out = [AttributeId::new(0x0F), AttributeId::new(0x0B)];
+        let table = Table::new(AGGREGATOR, 4).leaving_out(&left_out);
+        let expected: Vec<u32> = all
+            .iter()
+            .copied()
+            .filter(|id| !matches!(id, 0x0B | 0x0F))
+            .collect();
+        assert_eq!(attributes(&table), expected);
+        // The other clusters are those of the root endpoint, and the metadata is built once.
+        assert_eq!(table.endpoints()[0].clusters.len(), ROOT.clusters.len());
+        let again = Table::new(AGGREGATOR, 4).leaving_out(&left_out);
+        assert!(std::ptr::eq(
+            table.endpoints()[0].clusters,
+            again.endpoints()[0].clusters
+        ));
     }
 
     #[test]

@@ -100,6 +100,7 @@ fn every_case_is_in_the_table() {
         "commissioning_state_readable",
         "basic_window_open_close_are_events",
         "pairing_info_redacted_and_stable",
+        "a_verifier_in_place_of_the_passcode",
         "factory_reset_reopens_window_and_clears_engine_keys",
         "engine_keys_are_namespaced",
         "stop_ends_event_stream",

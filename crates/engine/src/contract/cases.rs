@@ -16,7 +16,10 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::time::Duration;
 
-use super::{EngineUnderTest, RecordingStorage, assert_error, next_event, run, start_on, stop};
+use super::{
+    DEFAULT_PASSCODE, EngineUnderTest, RecordingStorage, assert_error, default_passcode_verifier,
+    next_event, run, start_on, stop,
+};
 use crate::description::{ClusterDescription, DeviceType, EndpointDescription, SemanticTag};
 use crate::engine::{
     AttributeValue, CommissioningState, Correlation, Event, Response, Window, bridged_device,
@@ -26,7 +29,7 @@ use crate::error::Error;
 use crate::id::{
     AttributeId, ClusterId, CommandId, DeviceTypeId, EndpointId, EventId, ROOT_ENDPOINT, VendorId,
 };
-use crate::identity::{NetworkConfig, NodeRole};
+use crate::identity::{NetworkConfig, NodeRole, SetupCredentials};
 use crate::secret::{REDACTED, Secret};
 use crate::storage::Storage;
 use crate::value::Value;
@@ -673,9 +676,52 @@ pub fn pairing_info_redacted_and_stable(eut: &dyn EngineUnderTest) {
     assert!(output.contains(REDACTED), "{output}");
     assert!(!output.contains(info.manual_code.expose()), "{output}");
     assert!(!output.contains(info.qr_text.expose()), "{output}");
-    let passcode = eut.identity().passcode.expose().to_string();
+    let passcode = DEFAULT_PASSCODE.to_string();
     assert!(!output.contains(&passcode), "{output}");
     assert_eq!(run(eut, node.pairing_info()).unwrap(), info);
+    stop(eut, &*node);
+}
+
+/// Rule: a node that has the verifier of its passcode and not the passcode starts and opens its
+/// window like any other, and says of its pairing codes that it does not know them
+/// ([`Error::PairingCodeUnknown`]). A verifier that has not the form of one is refused with
+/// [`Error::InvalidIdentity`].
+pub fn a_verifier_in_place_of_the_passcode(eut: &dyn EngineUnderTest) {
+    let engine = eut.engine();
+    let start = |setup: SetupCredentials| {
+        run(
+            eut,
+            engine.start(
+                crate::NodeIdentity {
+                    setup,
+                    ..eut.identity()
+                },
+                eut.network(),
+                eut.attestation(),
+                NodeRole::Bridge {
+                    aggregator: eut.aggregator(),
+                },
+                eut.storage(),
+            ),
+        )
+    };
+    let mut short = default_passcode_verifier();
+    short.salt.truncate(15);
+    match start(short.into()).map(|_| ()).unwrap_err() {
+        Error::InvalidIdentity { reason } => assert!(reason.contains("salt"), "{reason}"),
+        other => panic!("unexpected error {other:?}"),
+    }
+
+    let node = start(default_passcode_verifier().into()).unwrap();
+    assert_eq!(
+        run(eut, node.pairing_info()),
+        Err(Error::PairingCodeUnknown)
+    );
+    // It is commissionable as every node is that starts without a fabric.
+    assert_eq!(
+        run(eut, node.commissioning_state()).unwrap().window,
+        Some(Window::Basic)
+    );
     stop(eut, &*node);
 }
 
@@ -946,7 +992,7 @@ pub fn errors_never_contain_the_passcode(eut: &dyn EngineUnderTest) {
 
     let forbidden = 12_345_678_u32;
     let mut forbidden_passcode = eut.identity();
-    forbidden_passcode.passcode = Secret::new(forbidden);
+    forbidden_passcode.setup = Secret::new(forbidden).into();
     let error = start_with(forbidden_passcode, eut.network()).unwrap_err();
     match &error {
         Error::InvalidIdentity { reason } => {

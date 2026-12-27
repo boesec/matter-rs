@@ -25,6 +25,7 @@ use rs_matter::fabric::MAX_FABRICS;
 use rs_matter::im::subscriptions::DEFAULT_MAX_SUBSCRIPTIONS;
 
 use crate::addresses::Interfaces;
+use crate::attestation::check_attestation;
 use crate::channel::{Reply, Request, Shared};
 #[cfg(feature = "controller")]
 use crate::controller::{Command, ControllerHandle, ControllerOptions, ControllerShared};
@@ -261,6 +262,7 @@ impl Engine for RsMatterEngine {
     ) -> BoxFuture<'_, Result<Box<dyn Running>, Error>> {
         Box::pin(async move {
             pairing::validate_identity(&identity)?;
+            check_attestation(identity.vendor_id, identity.product_id, &attestation)?;
             if !network.ipv4 && !network.ipv6 {
                 return Err(Error::InvalidIdentity {
                     reason: String::from("neither IPv4 nor IPv6 is enabled"),
@@ -598,10 +600,11 @@ mod tests {
             product_name: "Port test".into(),
             node_label: "Port test".into(),
             serial_number: None,
+            product: Default::default(),
             software_version: 1,
             software_version_string: "0.0.0".into(),
             unique_id: "port-zero-test".into(),
-            passcode: Secret::new(20_202_021),
+            setup: Secret::new(20_202_021).into(),
             discriminator: 3841,
         };
         let node = block_on(Engine::start(

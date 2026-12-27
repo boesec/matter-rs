@@ -37,10 +37,11 @@ fn identity() -> NodeIdentity {
         product_name: "Bridge".into(),
         node_label: "Bridge".into(),
         serial_number: None,
+        product: Default::default(),
         software_version: 1,
         software_version_string: "0.1.0".into(),
         unique_id: "bridge-1".into(),
-        passcode: Secret::new(20_202_021),
+        setup: Secret::new(20_202_021).into(),
         discriminator: 3840,
     }
 }

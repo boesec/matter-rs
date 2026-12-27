@@ -175,10 +175,11 @@ fn the_first_report_after_a_restart_lists_every_configured_device() {
                 product_name: "Subscriber".into(),
                 node_label: "Subscriber".into(),
                 serial_number: None,
+                product: Default::default(),
                 software_version: 1,
                 software_version_string: "0.0.0".into(),
                 unique_id: format!("subscriber-{}", std::process::id()),
-                passcode: Secret::new(73_914_827),
+                setup: Secret::new(73_914_827).into(),
                 discriminator: 0x0D00,
             },
             NetworkConfig {

@@ -165,10 +165,11 @@ impl Ecosystem {
                     product_name: "Ecosystem".into(),
                     node_label: "Ecosystem".into(),
                     serial_number: None,
+                    product: Default::default(),
                     software_version: 1,
                     software_version_string: "0.0.0".into(),
                     unique_id: format!("ecosystem-{}", std::process::id()),
-                    passcode: Secret::new(73_914_827),
+                    setup: Secret::new(73_914_827).into(),
                     discriminator: 0x0D01,
                 },
                 NetworkConfig {

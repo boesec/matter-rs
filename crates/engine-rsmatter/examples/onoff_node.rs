@@ -1081,10 +1081,11 @@ fn run(options: Options) -> Result<(), String> {
         product_name: "On/Off node".into(),
         node_label: "On/Off node".into(),
         serial_number: None,
+        product: Default::default(),
         software_version: 1,
         software_version_string: env!("CARGO_PKG_VERSION").into(),
         unique_id: "onoff-node".into(),
-        passcode: Secret::new(options.passcode),
+        setup: Secret::new(options.passcode).into(),
         discriminator: options.discriminator,
     };
     let network = NetworkConfig {

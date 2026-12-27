@@ -202,10 +202,9 @@
 //! - `QrPayload::new_from_basic_info` is gone (#634); `QrPayload::new` takes the vendor and
 //!   product ids and the serial number directly, which is what the pairing code computation
 //!   does now.
-//! - `Matter::new` takes a `DevCommData` (#659): the passcode is wrapped as
-//!   `DevCommData::Passcode` at the one place the commissioning data is built. The verifier
-//!   variant, for devices whose passcode stays at the factory, is not used; the facade has no
-//!   way to express it.
+//! - `Matter::new` takes a `DevCommData` (#659): the setup credentials of the identity become
+//!   `DevCommData::Passcode` or, for a node that has only the verifier of its passcode,
+//!   `DevCommData::Verifier` at the one place the commissioning data is built.
 //! - The Interaction Model takes a `ByteBuffers` pool instead of `Buffers<IMBuffer>` (#678);
 //!   `MatterBuffers` implements it, with 9 UDP-sized buffers by default and no large ones
 //!   because no `large-buffers-*` feature is enabled.
@@ -512,14 +511,21 @@
 //! software version, serial number, unique id; the product name is also the mDNS device name)
 //! and its commissioning data. The commissionable DNS-SD record also carries the device type
 //! of the bridge (`DT=14`, Aggregator) and the pairing hint `PH=33` (power cycle, device
-//! manual): rs-matter always writes the `PH` key, and a zero value is invalid. The passcode is exposed at exactly one place, when the
-//! commissioning data is built, and appears in no log line. The configured node label is put
+//! manual): rs-matter always writes the `PH` key, and a zero value is invalid. The passcode or
+//! its verifier is exposed only where the commissioning data is built and checked, and appears
+//! in no log line. A node with a verifier has no pairing code to give. The configured node label is put
 //! into Basic Information at start unless an administrator wrote one that rs-matter persisted.
+//! rs-matter declares every optional attribute of Basic Information and answers an empty text
+//! for what is not set; this crate takes the manufacturing date, the part number, the product
+//! URL and label and the serial number off the cluster when the identity does not have them.
+//! Hardware version and text are mandatory in Matter: without a value they are 0 and empty.
 //!
 //! [`Attestation::Test`] uses rs-matter's test credentials (vendor id `0xFFF1`, the test PAA,
 //! which ecosystems report as untrusted but accept for development). [`Attestation::Files`]
 //! takes the certification declaration, the PAI and the DAC as DER and the DAC's P-256 private
 //! key as its raw 32 bytes or as a DER `ECPrivateKey` (also inside PKCS#8).
+//! [`check_attestation`] tells before a start whether they belong together and to the vendor and
+//! product of the node; the start makes the same check.
 //!
 //! [`NetworkConfig`] decides the sockets: an IPv6 socket with `IPV6_V6ONLY` off when both
 //! families are enabled (Windows defaults it to on, which would drop every IPv4 datagram), an
@@ -1215,12 +1221,15 @@ mod addresses_on_rsmatter;
 mod attestation;
 #[cfg(all(test, feature = "controller"))]
 mod attestation_on_rsmatter;
+#[cfg(test)]
+mod attestation_vectors;
 #[cfg(feature = "ble-transport")]
 pub mod ble;
 #[cfg(all(test, feature = "ble-transport"))]
 mod ble_fake;
 #[cfg(all(test, feature = "ble-transport"))]
 mod ble_on_rsmatter;
+mod certificate;
 mod changes;
 mod channel;
 #[cfg(test)]
@@ -1269,6 +1278,7 @@ mod table;
 mod tasks;
 mod tlv;
 
+pub use attestation::check_attestation;
 #[cfg(feature = "controller")]
 pub use controller::DEFAULT_CONTROLLER_SUBSCRIPTIONS;
 #[cfg(feature = "controller")]
@@ -1281,6 +1291,6 @@ pub use engine::{DEFAULT_ENDPOINT_CAPACITY, DEFAULT_RESPONSE_TIMEOUT, RsMatterEn
 pub use error::{Error, RsMatterError};
 #[doc(hidden)]
 pub use node::fuzz_stored_subscriptions;
-pub use pairing::pairing_info_for;
+pub use pairing::{check_setup_credentials, pairing_info_for};
 #[doc(hidden)]
 pub use respond::fuzz_session_start;

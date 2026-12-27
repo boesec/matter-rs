@@ -73,23 +73,23 @@ use std::thread::{self, Thread};
 use std::time::Instant;
 
 pub use cases::{
-    basic_window_open_close_are_events, capacity_matches_capabilities,
-    commissioning_state_readable, duplicate_endpoint_rejected, endpoint_can_be_re_added,
-    endpoints_ready_at_any_time, engine_keys_are_namespaced, errors_never_contain_the_passcode,
-    factory_reset_reopens_window_and_clears_engine_keys, global_attribute_in_list_rejected,
-    groups_are_served_where_asked_or_refused, groups_cluster_in_list_rejected,
-    manage_write_of_unlisted_attribute_rejected, missing_initial_value_rejected,
-    pairing_info_redacted_and_stable, remove_cascades_to_composed_parts,
-    respond_unknown_correlation_rejected, second_start_is_already_running,
-    set_attribute_on_unknown_path_rejected, set_attributes_is_atomic,
-    set_reachable_on_bridged_endpoint, start_stop_restart, stop_ends_event_stream,
-    tags_are_served_on_the_descriptor, unknown_parent_rejected,
+    a_verifier_in_place_of_the_passcode, basic_window_open_close_are_events,
+    capacity_matches_capabilities, commissioning_state_readable, duplicate_endpoint_rejected,
+    endpoint_can_be_re_added, endpoints_ready_at_any_time, engine_keys_are_namespaced,
+    errors_never_contain_the_passcode, factory_reset_reopens_window_and_clears_engine_keys,
+    global_attribute_in_list_rejected, groups_are_served_where_asked_or_refused,
+    groups_cluster_in_list_rejected, manage_write_of_unlisted_attribute_rejected,
+    missing_initial_value_rejected, pairing_info_redacted_and_stable,
+    remove_cascades_to_composed_parts, respond_unknown_correlation_rejected,
+    second_start_is_already_running, set_attribute_on_unknown_path_rejected,
+    set_attributes_is_atomic, set_reachable_on_bridged_endpoint, start_stop_restart,
+    stop_ends_event_stream, tags_are_served_on_the_descriptor, unknown_parent_rejected,
 };
 
 use crate::engine::{Engine, Event, Running};
 use crate::error::Error;
 use crate::id::{AttributeId, ClusterId, EndpointId, ProductId, VendorId};
-use crate::identity::{Attestation, NetworkConfig, NodeIdentity, NodeRole};
+use crate::identity::{Attestation, NetworkConfig, NodeIdentity, NodeRole, PasscodeVerifier};
 use crate::secret::Secret;
 use crate::storage::{MemoryStorage, Storage, StorageError};
 use crate::value::Value;
@@ -98,6 +98,25 @@ use core::fmt;
 /// The passcode of the suite's default identity: the development passcode every Matter SDK
 /// uses in its examples.
 pub const DEFAULT_PASSCODE: u32 = 20_202_021;
+
+/// The verifier of [`DEFAULT_PASSCODE`] for the salt `SPAKE2P Key Salt` and 1000 iterations: the
+/// published test verifier of the Matter SDK (`CHIP_DEVICE_CONFIG_USE_TEST_SPAKE2P_VERIFIER`).
+#[must_use]
+pub fn default_passcode_verifier() -> PasscodeVerifier {
+    PasscodeVerifier {
+        verifier: Secret::new(alloc::vec![
+            0xb9, 0x61, 0x70, 0xaa, 0xe8, 0x03, 0x34, 0x68, 0x84, 0x72, 0x4f, 0xe9, 0xa3, 0xb2,
+            0x87, 0xc3, 0x03, 0x30, 0xc2, 0xa6, 0x60, 0x37, 0x5d, 0x17, 0xbb, 0x20, 0x5a, 0x8c,
+            0xf1, 0xae, 0xcb, 0x35, 0x04, 0x57, 0xf8, 0xab, 0x79, 0xee, 0x25, 0x3a, 0xb6, 0xa8,
+            0xe4, 0x6b, 0xb0, 0x9e, 0x54, 0x3a, 0xe4, 0x22, 0x73, 0x6d, 0xe5, 0x01, 0xe3, 0xdb,
+            0x37, 0xd4, 0x41, 0xfe, 0x34, 0x49, 0x20, 0xd0, 0x95, 0x48, 0xe4, 0xc1, 0x82, 0x40,
+            0x63, 0x0c, 0x4f, 0xf4, 0x91, 0x3c, 0x53, 0x51, 0x38, 0x39, 0xb7, 0xc0, 0x7f, 0xcc,
+            0x06, 0x27, 0xa1, 0xb8, 0x57, 0x3a, 0x14, 0x9f, 0xcd, 0x1f, 0xa4, 0x66, 0xcf,
+        ]),
+        salt: b"SPAKE2P Key Salt".to_vec(),
+        iterations: 1000,
+    }
+}
 
 /// The discriminator of the suite's default identity.
 pub const DEFAULT_DISCRIMINATOR: u16 = 3840;
@@ -122,10 +141,11 @@ pub trait EngineUnderTest: Sync {
             product_name: String::from("Contract test node"),
             node_label: String::from("Contract test node"),
             serial_number: None,
+            product: Default::default(),
             software_version: 1,
             software_version_string: String::from("0.0.0"),
             unique_id: String::from("contract-test"),
-            passcode: Secret::new(DEFAULT_PASSCODE),
+            setup: Secret::new(DEFAULT_PASSCODE).into(),
             discriminator: DEFAULT_DISCRIMINATOR,
         }
     }
@@ -234,6 +254,10 @@ pub const CASES: &[(&str, Case)] = &[
         pairing_info_redacted_and_stable,
     ),
     (
+        "a_verifier_in_place_of_the_passcode",
+        a_verifier_in_place_of_the_passcode,
+    ),
+    (
         "factory_reset_reopens_window_and_clears_engine_keys",
         factory_reset_reopens_window_and_clears_engine_keys,
     ),
@@ -295,6 +319,7 @@ macro_rules! contract_tests {
             commissioning_state_readable,
             basic_window_open_close_are_events,
             pairing_info_redacted_and_stable,
+            a_verifier_in_place_of_the_passcode,
             factory_reset_reopens_window_and_clears_engine_keys,
             engine_keys_are_namespaced,
             stop_ends_event_stream,
@@ -626,6 +651,7 @@ mod tests {
         CASES, EngineUnderTest, RecordingStorage, block_on_within, clean_up_within, drop_within,
         run_case_within,
     };
+    use crate::secret::Secret;
     use crate::storage::{MemoryStorage, Storage};
     use alloc::string::String;
     use alloc::sync::Arc;
@@ -638,7 +664,7 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), CASES.len(), "every case is listed once");
-        assert_eq!(CASES.len(), 25);
+        assert_eq!(CASES.len(), 26);
     }
 
     #[test]
@@ -781,7 +807,7 @@ mod tests {
             }
         }
         let identity = Nothing.identity();
-        assert_eq!(*identity.passcode.expose(), 20_202_021);
+        assert_eq!(identity.setup, Secret::new(20_202_021).into());
         assert_eq!(identity.discriminator, 3840);
         assert_eq!(Nothing.network().port, 0);
         assert_eq!(Nothing.aggregator(), crate::EndpointId::new(1));

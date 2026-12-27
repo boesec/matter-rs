@@ -190,10 +190,11 @@ pub(crate) fn identity(config: &Config, unique_id: String) -> NodeIdentity {
         serial_number: node.serial_number.clone(),
         // The numeric software version is not derived from the crate version yet; the text
         // carries it.
+        product: Default::default(),
         software_version: 0,
         software_version_string: String::from(env!("CARGO_PKG_VERSION")),
         unique_id,
-        passcode: node.passcode.clone(),
+        setup: node.passcode.clone().into(),
         discriminator: node.discriminator,
     }
 }

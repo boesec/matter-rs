@@ -1021,10 +1021,11 @@ fn pairing_info(given: Option<PathBuf>) -> ExitCode {
         product_name: node.product_name.clone(),
         node_label: node.node_label.clone(),
         serial_number: node.serial_number.clone(),
+        product: Default::default(),
         software_version: 0,
         software_version_string: String::from(env!("CARGO_PKG_VERSION")),
         unique_id: String::new(),
-        passcode: node.passcode.clone(),
+        setup: node.passcode.clone().into(),
         discriminator: node.discriminator,
     };
     match pairing_info_for(&identity) {
