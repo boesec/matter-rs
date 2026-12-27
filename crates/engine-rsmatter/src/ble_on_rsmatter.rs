@@ -23,10 +23,10 @@ use matter_rs_engine::{
 };
 
 use crate::ble_fake::{BluetoothLamp, LAMP_ENDPOINT, LampKind};
-use crate::contract_on_rsmatter::capture;
+use crate::contract_on_rsmatter::{capture, line_with_a_secret};
 use crate::controller_on_rsmatter::{
     COMMISSION_TIMEOUT, Fixture, LIGHT, Light, ON_OFF, ON_OFF_ATTRIBUTE, PASSCODE, accepting,
-    renderings, started, stop,
+    alone, renderings, started, stop,
 };
 
 fn lamp(fixture: &Fixture, network: LightNetwork) -> BluetoothLamp {
@@ -379,6 +379,13 @@ fn both_ways_are_looked_at_and_told_apart() {
 /// that is offered no network.
 #[test]
 fn bluetooth_logs_contain_no_secret() {
+    alone(
+        "ble_on_rsmatter::bluetooth_logs_contain_no_secret",
+        bluetooth_logs_case,
+    );
+}
+
+fn bluetooth_logs_case() {
     let capture = capture();
     let _recording = capture.record();
     let fixture = Fixture::new();
@@ -463,14 +470,11 @@ fn bluetooth_logs_contain_no_secret() {
             .any(|line| line.contains("did not join the wifi network")),
         "the refused network is not in the log"
     );
-    for line in &lines {
-        for secret in &secrets {
-            assert!(
-                !line.contains(secret.as_str()),
-                "a secret in the log line: {line}"
-            );
-        }
-    }
+    assert_eq!(
+        line_with_a_secret(&lines, &secrets),
+        None,
+        "a secret in a log line"
+    );
 }
 
 /// The variable that names the bus of the test below.

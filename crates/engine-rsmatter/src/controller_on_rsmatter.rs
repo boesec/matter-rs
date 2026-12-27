@@ -7,6 +7,7 @@
 //! they find each other over DNS-SD on the shared mDNS port and talk over their own ephemeral
 //! Matter ports. Nothing is simulated.
 
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::task::{Context, Poll, Waker};
@@ -31,7 +32,7 @@ use matter_rs_engine::{
 #[cfg(feature = "ble-transport")]
 use matter_rs_engine::{NetworkCredentials, NetworkKind};
 
-use crate::contract_on_rsmatter::{capture, install_fabric};
+use crate::contract_on_rsmatter::{capture, install_fabric, line_with_a_secret};
 
 use crate::addresses::Interfaces;
 use crate::engine::RsMatterEngine;
@@ -1233,6 +1234,34 @@ fn pending_event(controller: &dyn ControllerRunning) -> Option<ControllerEvent> 
     }
 }
 
+/// Set in the process that runs one test of the log.
+const ALONE: &str = "MATTER_RS_LOG_CASE";
+
+/// Runs `case`, the test called `name` (with its module), in a process of its own.
+///
+/// The logger is one per process: beside other tests the capture would hold their lines too,
+/// and `drawn` their windows, so that what a test searches would depend on which tests run.
+pub(crate) fn alone(name: &str, case: fn()) {
+    if std::env::var_os(ALONE).is_some() {
+        case();
+        return;
+    }
+    // More than any of these cases has nodes.
+    let discriminators: Vec<String> = (0..8).map(|_| unique_discriminator().to_string()).collect();
+    let output = Command::new(std::env::current_exe().expect("the test binary"))
+        .args(["--exact", name, "--nocapture"])
+        .env(ALONE, "1")
+        .env(HANDED_DISCRIMINATORS, discriminators.join(","))
+        .output()
+        .expect("the test binary runs");
+    let out = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && out.contains("1 passed"),
+        "{out}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// Every rendering of `bytes` a log line could carry them in.
 pub(crate) fn renderings(bytes: &[u8]) -> Vec<String> {
     let hex = |separator: &str, prefix: &str, upper: bool| {
@@ -1266,6 +1295,53 @@ pub(crate) fn renderings(bytes: &[u8]) -> Vec<String> {
     ]
 }
 
+/// The search of the tests below finds a secret in every rendering, logged at every level.
+#[test]
+fn a_planted_secret_is_found_in_every_rendering_at_every_level() {
+    alone(
+        "controller_on_rsmatter::a_planted_secret_is_found_in_every_rendering_at_every_level",
+        planted_secrets_are_found,
+    );
+}
+
+fn planted_secrets_are_found() {
+    const BYTES: [u8; 4] = [0x0A, 0xB1, 0x2C, 0xD3];
+    let capture = capture();
+    let _recording = capture.record();
+    let renderings = renderings(&BYTES);
+    assert_eq!(
+        renderings,
+        [
+            "0ab12cd3",
+            "0AB12CD3",
+            "0a b1 2c d3",
+            "0A B1 2C D3",
+            "0a:b1:2c:d3",
+            "0a, b1, 2c, d3",
+            "0x0a, 0xb1, 0x2c, 0xd3",
+            "0x0A, 0xB1, 0x2C, 0xD3",
+            "10, 177, 44, 211",
+        ]
+    );
+    for level in log::Level::iter() {
+        for (number, rendering) in renderings.iter().enumerate() {
+            let before = capture.lines().len();
+            log::log!(level, "planted {number}: <{rendering}>");
+            let lines = capture.lines();
+            let planted = format!("{level} planted {number}: <{rendering}>");
+            // Alone in the list of secrets, and as one of all of them.
+            for secrets in [std::slice::from_ref(rendering), &renderings[..]] {
+                assert_eq!(
+                    line_with_a_secret(&lines[before..], secrets),
+                    Some(planted.as_str())
+                );
+            }
+        }
+    }
+    let absent = [String::from("not in any line")];
+    assert_eq!(line_with_a_secret(&capture.lines(), &absent), None);
+}
+
 /// No log line of the controller's paths carries a pairing code, a passcode or a private
 /// key: a commissioning by QR text, one that fails on a wrong passcode, a pairing code that is
 /// none, a commissioning by manual code, reads, a command and a restart, with every log level
@@ -1276,6 +1352,13 @@ pub(crate) fn renderings(bytes: &[u8]) -> Vec<String> {
 /// messages at `debug` and `trace` too.
 #[test]
 fn controller_logs_contain_no_secret() {
+    alone(
+        "controller_on_rsmatter::controller_logs_contain_no_secret",
+        controller_logs_case,
+    );
+}
+
+fn controller_logs_case() {
     const NODE: NodeId = NodeId::new(0x23);
     const OTHER: NodeId = NodeId::new(0x24);
     let capture = capture();
@@ -1395,25 +1478,25 @@ fn controller_logs_contain_no_secret() {
             .any(|line| line.starts_with("DEBUG") && line.contains("AddNOC")),
         "the command with the identity protection key is not in the log"
     );
-    for line in &lines {
-        for code in &codes {
-            assert!(
-                !line.contains(code.as_str()),
-                "pairing secret in log: {line}"
-            );
-        }
-        for private_key in &private_keys {
-            for rendering in renderings(private_key) {
-                assert!(!line.contains(&rendering), "private key in log: {line}");
-            }
-        }
-        for rendering in renderings(&ipk) {
-            assert!(
-                !line.contains(&rendering),
-                "identity protection key in log: {line}"
-            );
-        }
-    }
+    assert_eq!(
+        line_with_a_secret(&lines, &codes),
+        None,
+        "pairing secret in log"
+    );
+    let keys: Vec<String> = private_keys
+        .iter()
+        .flat_map(|key| renderings(key))
+        .collect();
+    assert_eq!(
+        line_with_a_secret(&lines, &keys),
+        None,
+        "private key in log"
+    );
+    assert_eq!(
+        line_with_a_secret(&lines, &renderings(&ipk)),
+        None,
+        "identity protection key in log"
+    );
 }
 
 /// No log line carries what a commissioning window is opened with, at any level: neither of
@@ -1427,6 +1510,13 @@ fn controller_logs_contain_no_secret() {
 /// fabric is then listed and removed.
 #[test]
 fn window_logs_contain_no_secret() {
+    alone(
+        "controller_on_rsmatter::window_logs_contain_no_secret",
+        window_logs_case,
+    );
+}
+
+fn window_logs_case() {
     const NODE: NodeId = NodeId::new(0x25);
     let capture = capture();
     let _recording = capture.record();
@@ -1501,7 +1591,8 @@ fn window_logs_contain_no_secret() {
     }
 
     let drawn = crate::controller::admin::drawn::all();
-    assert!(drawn.len() >= 2, "the windows of this test were drawn");
+    // Those of this test and no others: the opened, the refused and the opened again.
+    assert_eq!(drawn.len(), 3, "the windows of this test were drawn");
 
     // Nothing of a window is in the engine's state: the engine keeps none of it.
     let mut files = Vec::new();
@@ -1557,21 +1648,29 @@ fn window_logs_contain_no_secret() {
             .any(|line| line.starts_with("DEBUG") || line.starts_with("TRACE")),
         "nothing was logged at debug"
     );
-    for line in &lines {
-        for code in &codes {
-            assert!(!line.contains(code.as_str()), "pairing code in log: {line}");
-        }
-        for (passcode, verifier) in &drawn {
-            // A passcode of few digits is in any text by chance.
-            if *passcode >= 1_000_000 {
-                assert!(
-                    !line.contains(&passcode.to_string()),
-                    "passcode in log: {line}"
-                );
-            }
-            for rendering in renderings(verifier) {
-                assert!(!line.contains(&rendering), "verifier in log: {line}");
-            }
-        }
-    }
+    assert_eq!(
+        line_with_a_secret(&lines, &codes),
+        None,
+        "pairing code in log"
+    );
+    let passcodes: Vec<String> = drawn
+        .iter()
+        // A passcode of few digits is in any text by chance.
+        .filter(|(passcode, _)| *passcode >= 1_000_000)
+        .map(|(passcode, _)| passcode.to_string())
+        .collect();
+    assert_eq!(
+        line_with_a_secret(&lines, &passcodes),
+        None,
+        "passcode in log"
+    );
+    let verifiers: Vec<String> = drawn
+        .iter()
+        .flat_map(|(_, verifier)| renderings(verifier))
+        .collect();
+    assert_eq!(
+        line_with_a_secret(&lines, &verifiers),
+        None,
+        "verifier in log"
+    );
 }
