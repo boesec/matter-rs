@@ -63,10 +63,9 @@ const CONTROLLER_ID: u64 = 0x0000_0000_0000_0C01;
 /// The fabric both sides share.
 const FABRIC: NonZeroU8 = NonZeroU8::MIN;
 /// The peer address of the in-memory network; there is only one peer on each side.
-const PEER: Address = Address::Udp(std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
-    std::net::Ipv4Addr::LOCALHOST,
-    5540,
-)));
+pub(crate) const PEER: Address = Address::Udp(std::net::SocketAddr::V4(
+    std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 5540),
+));
 /// How long the product side waits before it gives up on a write that should reach it.
 const PRODUCT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -116,16 +115,16 @@ fn thermostat() -> EndpointDescription {
 /// One direction of the in-memory network: the packets in flight and a wake-up for the
 /// receiver.
 #[derive(Default)]
-struct Wire {
+pub(crate) struct Wire {
     packets: RefCell<VecDeque<Vec<u8>>>,
     arrived: Notification,
 }
 
 /// The sending end of a [`Wire`].
-struct Tx(Rc<Wire>);
+pub(crate) struct Tx(pub(crate) Rc<Wire>);
 
 /// The receiving end of a [`Wire`].
-struct Rx(Rc<Wire>);
+pub(crate) struct Rx(pub(crate) Rc<Wire>);
 
 impl NetworkSend for Tx {
     async fn send_to(&mut self, data: &[u8], _addr: Address) -> Result<(), Error> {

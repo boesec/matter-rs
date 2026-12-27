@@ -1003,6 +1003,8 @@ mod engine;
 mod error;
 mod events;
 #[cfg(test)]
+mod fabrics_on_rsmatter;
+#[cfg(test)]
 mod flood;
 #[cfg(test)]
 mod flood_on_rsmatter;
