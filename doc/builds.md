@@ -16,11 +16,12 @@ themselves are described in [ARCHITECTURE.md](../ARCHITECTURE.md#9-cargo-feature
 | Minimal controller | `--no-default-features --features role-controller` | The bridge and the controller: no MQTT, no adapter, no journal or JSON logging, no schema export | A controller for devices on the IP network that needs no broker |
 
 The management API (`mgmt-api`), the web UI (`ui`), Bluetooth (`ble`), a lent Bluetooth radio
-(`ble-proxy`), Thread networks (`thread`) and the process adapter (`adapter-process`)
+(`ble-proxy`), Thread networks (`thread`), a Thread radio of the machine (`thread-radio`) and
+the process adapter (`adapter-process`)
 are part of no other build; add them to the feature list of any build that needs them.
 Bluetooth goes with either controller build (`--features role-controller,ble`): the controller
 then also finds new Wi-Fi devices over the Bluetooth service of Linux and gives them their
-network, see [Bluetooth](controller.md#bluetooth). It is the only part that brings D-Bus code,
+network, see [Bluetooth](controller.md#bluetooth). It and the Thread radio are the only parts that bring D-Bus code,
 1.0 to 1.3 MB of binary depending on the target; the [release packages](#release-packages) have
 it, and a lent radio too. A controller that runs where there is no Bluetooth, in a container for example, borrows the
 radio of a machine next to the new device instead (`--features role-controller,ble-proxy`,
@@ -31,6 +32,13 @@ Thread networks go with a controller build that has Bluetooth
 networks and gives them to devices that join one, see
 [Thread networks](controller.md#thread-networks). The feature brings no radio, no Thread stack
 and no dependency the controller does not have already; the release packages do not have it.
+A Thread radio of the machine itself goes on top of that
+(`--features role-controller,ble,thread-radio`, which brings `thread`): with a radio stick and
+the border router agent of the package [`matter-rs-otbr`](otbr-package.md) beside the
+service, the controller forms a Thread network of its own or joins one, see
+[A Thread radio of this machine](controller.md#a-thread-radio-of-this-machine). It brings the
+D-Bus client that `ble` brings and no further dependency; the release packages do not have
+it.
 The process adapter is left out on purpose: with it, the configuration can name a program for the
 service to start. The sizes of the builds are kept within the budgets
 of [`footprint.toml`](../footprint.toml).

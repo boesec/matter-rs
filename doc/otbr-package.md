@@ -5,11 +5,15 @@
 without it, Thread devices are reached through any border router that is already in the home.
 
 Installing the package changes nothing on its own. The unit is neither enabled nor started, and the
-agent never forms or joins a Thread network unless it is told to over D-Bus. matter-rs does not
-configure the agent yet.
+agent never forms or joins a Thread network unless it is told to over D-Bus. matter-rs configures
+and drives the agent in a build with the Cargo feature `thread-radio`: the radio is named in the
+`[thread.radio]` table of matter-rs' configuration file and nowhere else, and
+`matter-rs thread form`, `join` and `leave` tell the agent what to do. The
+[controller guide](controller.md#a-thread-radio-of-this-machine) describes that side.
 
 - [What is in it](#what-is-in-it)
 - [Installing and removing](#installing-and-removing)
+- [Starting the agent without matter-rs](#starting-the-agent-without-matter-rs)
 - [Building and testing](#building-and-testing)
 - [Licences](#licences)
 - [Taking over a new OpenThread state](#taking-over-a-new-openthread-state)
@@ -19,8 +23,8 @@ configure the agent yet.
 | File | |
 |---|---|
 | `/usr/sbin/matter-rs-otbr-agent` | The agent, one static binary (musl), without dependencies on the system's libraries |
-| `matter-rs-otbr.service` | Its systemd unit, disabled. Without `/etc/matter-rs-otbr/agent.env` a start is skipped |
-| `/usr/share/dbus-1/system.d/matter-rs-otbr.conf` | Only root may talk to the agent: its interface hands out the network key |
+| `matter-rs-otbr.service` | Its systemd unit, disabled. It starts the agent through `matter-rs thread agent`, which turns `[thread.radio]` into the agent's arguments. Without `/usr/bin/matter-rs` or `/etc/matter-rs/config.toml` a start is skipped |
+| `/usr/share/dbus-1/system.d/matter-rs-otbr.conf` | Who may talk to the agent, whose interface hands out the network key: root, and the service user `matter-rs` for five operations (below) |
 | `/usr/share/doc/matter-rs-otbr/` | `copyright` and `licenses/` with every licence text, `sources` with the exact sources of this package |
 
 The binary, the unit and the state directory `/var/lib/matter-rs-otbr` have names of their own, so
@@ -32,11 +36,72 @@ Not built in are the web interface, the REST interface (both are without authent
 and the in-process nftables firewall (both would bring in the GPL). `ot-ctl` is not part of the
 package.
 
-**What the package does not set up.** A border router also needs the kernel to forward IPv6, and
-OpenThread's filter for traffic into the Thread network: the agent fills the `ipset` sets
-`otbr-ingress-deny-src` and `otbr-ingress-allow-dst`, but the sets and the `ip6tables` rules that
-use them have to exist. Without them the agent works, logs `failed to update ipsets`, and that filter
-is missing.
+**The unit.** `ExecStart` is `matter-rs --config <the unit's credential> thread agent`: systemd
+hands the configuration file `/etc/matter-rs/config.toml` to the unit as a credential
+(`LoadCredential`), so the command can read it whoever owns it, and the agent needs no capability to
+read other users' files. The command reads only the `[thread]` section, checks that the serial
+device and the agent are there, switches IPv6 forwarding on (unless `forwarding = false`) and
+becomes the agent. Its exit status says why the agent did not start: 66 the radio is not there (the
+unit tries again every five seconds), 69 the agent is not installed, 78 no radio is configured and 2
+a `matter-rs` without the feature `thread-radio` (the unit does not try again after these two).
+matter-rs shows them as the state of the radio. A configuration file in another place is named in a
+drop-in:
+
+```ini
+# /etc/systemd/system/matter-rs-otbr.service.d/config.conf
+[Unit]
+ConditionPathExists=
+ConditionPathExists=/usr/bin/matter-rs
+ConditionPathExists=/srv/matter-rs/config.toml
+[Service]
+LoadCredential=
+LoadCredential=config:/srv/matter-rs/config.toml
+```
+
+The unit runs as root with `CAP_NET_ADMIN`, `CAP_NET_RAW` and `CAP_NET_BIND_SERVICE` only, which
+the agent needs for its network interface, its routes and its sockets. The service of matter-rs
+gains nothing: it stays its own user without capabilities.
+
+**Who may talk to the agent.** The system bus denies everyone by default. The package opens it for
+root, and for the user `matter-rs` with exactly this, for the agent whose Thread interface is
+`wpan0`: `Properties.Get`, `Properties.Set`, `Scan`, `Attach` and `LeaveNetwork`. The properties
+include the active dataset with the network key, and the bus cannot tell properties apart: the
+service user can read the key of the agent's network and replace that network. It cannot reset the
+radio to factory state or use any other method. Before the user `matter-rs` exists the bus leaves
+its rule out; the package `matter-rs` tells the bus to read the rules again once it has made the
+user. With another interface name, copy the file to `/etc/dbus-1/system.d/` and put the name in (a
+rule for every name with one prefix would cover it, but D-Bus before 1.14 refuses a file that has
+one).
+
+### What the package does not set up
+
+**The packet filter for traffic into the Thread network.** OpenThread's border router expects a
+filter in the kernel which it fills at run time: it puts the prefixes of the Thread network that
+must not be reached or be a source from outside into `ipset` sets, and `ip6tables` rules use the
+sets. The agent only fills the sets; the sets and the rules have to exist. They are
+([OpenThread's own script](https://github.com/openthread/ot-br-posix/blob/main/script/otbr-firewall)
+makes them when its package is installed):
+
+| What | |
+|---|---|
+| Four sets of type `hash:net`, family `inet6` | `otbr-ingress-deny-src`, `otbr-ingress-deny-src-swap`, `otbr-ingress-allow-dst`, `otbr-ingress-allow-dst-swap` |
+| A chain in the `filter` table | `OTBR_FORWARD_INGRESS`, entered from `FORWARD` for packets that leave through the Thread interface (`-o wpan0`) |
+| Its rules, in this order | drop unicast packets that also came in through the Thread interface; drop packets whose source is in `otbr-ingress-deny-src`; accept packets whose destination is in `otbr-ingress-allow-dst`; drop all other unicast packets; accept the rest (multicast) |
+
+Without them the agent works and devices are reached; it logs `failed to update ipsets`, and the
+filter is missing: what it would drop is forwarded, where the machine has a route for it. The
+package does not create them, for three reasons: they change the firewall of the
+machine, which may have rules of its own in another tool (`nftables`, `firewalld`, `ufw`); they
+need the programs `ipset` and `ip6tables` and the kernel's set module, which a container often does
+not have; and the agent's own filter that needs neither (nftables, in-process) is not built in
+because of its licence (below). Whoever wants the filter installs `ipset` and `iptables` (the
+package suggests both) and creates the sets and the chain before the agent starts, for example
+from a unit of their own ordered before `matter-rs-otbr.service`.
+
+**IPv6 forwarding** is switched on by the command that starts the agent, unless
+`[thread.radio] forwarding = false`; the
+[controller guide](controller.md#routing-between-the-thread-network-and-the-local-network) lists
+the three kernel settings and what they mean for the machine.
 
 ## Installing and removing
 
@@ -47,13 +112,34 @@ that of the OpenThread state, not of matter-rs.
 sudo apt install ./matter-rs-otbr_OTBR_VERSION_amd64.deb
 ```
 
-The agent's arguments go into `/etc/matter-rs-otbr/agent.env`; the header of the unit shows an
-example. Never write a network key there: arguments are visible to every user of the machine.
+The radio is configured in matter-rs: write the `[thread.radio]` table into
+`/etc/matter-rs/config.toml`, then `systemctl enable --now matter-rs-otbr`. The package only
+recommends matter-rs, so it installs without it; the unit then skips its start. Up to version
+`2026.12.0-1` the unit read the agent's arguments from `/etc/matter-rs-otbr/agent.env`; that file
+is not read any more and can be deleted.
 
 An upgrade restarts the agent if it is running. Removing the package stops it and leaves the unit
-enabled or disabled as it was; purging disables it. Both keep `/etc/matter-rs-otbr` and
-`/var/lib/matter-rs-otbr`. The latter holds the Thread network with its keys: without it, every
-device of that network has to be set up again. Delete it by hand when the network is given up.
+enabled or disabled as it was; purging disables it. Both keep `/var/lib/matter-rs-otbr`, which
+holds the Thread network with its keys: without it, every device of that network has to be set up
+again. Delete it by hand when the network is given up.
+
+## Starting the agent without matter-rs
+
+The agent can be run for something else than matter-rs, or with arguments the table does not
+offer. A drop-in replaces the command of the unit and the conditions that go with it:
+
+```ini
+# /etc/systemd/system/matter-rs-otbr.service.d/own.conf
+[Unit]
+ConditionPathExists=
+[Service]
+LoadCredential=
+ExecStart=
+ExecStart=/usr/sbin/matter-rs-otbr-agent -I wpan0 -B eth0 spinel+hdlc+uart:///dev/ttyACM0?uart-baudrate=460800
+```
+
+Never write a network key into the arguments: they are visible to every user of the machine. The
+agent takes a network over D-Bus only.
 
 ## Building and testing
 
@@ -65,6 +151,9 @@ packaging/otbr/build.sh amd64 dist          # or arm64, which is cross-compiled
 packaging/otbr/test-install.sh dist/matter-rs-otbr_*_amd64.deb dist/ot-rcp-amd64
 python3 packaging/otbr/test_licenses.py
 ```
+
+The build also writes `ot-rcp-<arch>`, OpenThread's simulated radio, and `ot-cli-ftd-<arch>`, a
+simulated Thread node, from the same sources. Neither is part of the package; the tests use them.
 
 [`pin.env`](../packaging/otbr/pin.env) pins every source by hash: one commit of
 [ot-br-posix](https://github.com/openthread/ot-br-posix), which fixes OpenThread and Mbed TLS through
@@ -79,7 +168,10 @@ around the compiler (CMake, Ninja, Meson) come from Debian at whatever version i
 readline are not in it, and the licence texts. `test-install.sh` runs it in a Debian container with
 systemd and D-Bus but without network, together with OpenThread's simulated radio (`ot-rcp`, built
 from the same sources, not packaged): install, start, a network formed on request that survives
-restart, upgrade and reinstall, no key in the log, remove and purge.
+restart, upgrade and reinstall, no key in the log, what the service user may and may not send to the
+agent, remove and purge. It starts the agent with a drop-in, because it tests the package alone.
+The unit as it is shipped, started by matter-rs from `[thread.radio]`, is tested together with the
+service in [`tests/interop/thread-radio/`](../tests/interop/thread-radio/README.md).
 
 A push to a branch that changes `packaging/otbr/` runs these jobs in the workflow *Release* without
 publishing anything.

@@ -1,7 +1,7 @@
 #!/bin/sh
 # A removal keeps the unit enabled or disabled as the administrator left it. Purge disables it, but
-# keeps /var/lib/matter-rs-otbr (the Thread network with its keys) and /etc/matter-rs-otbr: without
-# them every device of that network would have to be set up again.
+# keeps /var/lib/matter-rs-otbr (the Thread network with its keys): without it every device of that
+# network would have to be set up again.
 set -e
 
 case "$1" in

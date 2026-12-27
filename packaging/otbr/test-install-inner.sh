@@ -6,7 +6,10 @@ export DEBIAN_FRONTEND=noninteractive
 unit=matter-rs-otbr.service
 agent=/usr/sbin/matter-rs-otbr-agent
 state=/var/lib/matter-rs-otbr
-conf=/etc/matter-rs-otbr
+# The unit as shipped starts the agent through matter-rs, which this test of the package alone
+# does not have: it starts the agent with a drop-in instead. The unit as shipped, with matter-rs
+# and its configuration, is tested with the service (tests/interop).
+dropin=/etc/systemd/system/matter-rs-otbr.service.d
 bus=io.openthread.BorderRouter.wpan0
 object=/io/openthread/BorderRouter/wpan0
 # Of the network this test forms, in no use anywhere.
@@ -76,26 +79,41 @@ interfaces_before="$(ip -o link | cut -d : -f 2)"
 apt-get install -y -qq /pkg/matter-rs-otbr.deb
 "$agent" --version
 [ "$("$agent" --version)" = "$(dpkg-query -W -f='${Version}' matter-rs-otbr)" ] || fail "version"
+# The command of the unit has to exist for the check; it is not run.
+ln -s /bin/true /usr/bin/matter-rs
 systemd-analyze verify "/usr/lib/systemd/system/$unit" || fail "unit does not verify"
+rm /usr/bin/matter-rs
 if enabled; then fail "the install enabled the unit"; fi
 no_enablement_link || fail "enablement link after the install"
 if active || running; then fail "the install started the agent"; fi
 [ ! -e "$state" ] || fail "state after the install"
-[ ! -e "$conf" ] || fail "configuration after the install"
+[ ! -e /etc/matter-rs-otbr ] || fail "configuration after the install"
 [ "$(ip -o link | cut -d : -f 2)" = "$interfaces_before" ] || fail "the install made an interface"
 [ -s /usr/share/doc/matter-rs-otbr/copyright ] || fail "no licence texts installed"
 
-step "without a configuration the unit does not start the agent"
+step "without matter-rs and its configuration the unit does not start the agent"
 systemctl start "$unit"
 if active || running; then fail "the agent runs without a configuration"; fi
+mkdir -p /etc/matter-rs
+printf '[thread.radio]\ndevice = "/dev/null"\n' >/etc/matter-rs/config.toml
+systemctl start "$unit"
+if active || running; then fail "the agent runs without matter-rs"; fi
+rm -r /etc/matter-rs
 
 step "start with the simulated radio"
 # Stands for the LAN side.
 ip link add infra0 type dummy
 ip link set infra0 up
-mkdir "$conf"
-echo "OTBR_AGENT_OPTS=-I wpan0 -B infra0 spinel+hdlc+forkpty:///opt/ot-rcp?forkpty-arg=1" \
-    >"$conf/agent.env"
+mkdir "$dropin"
+{
+    echo "[Unit]"
+    echo "ConditionPathExists="
+    echo "[Service]"
+    echo "LoadCredential="
+    echo "ExecStart="
+    echo "ExecStart=$agent -I wpan0 -B infra0 spinel+hdlc+forkpty:///opt/ot-rcp?forkpty-arg=1"
+} >"$dropin/test.conf"
+systemctl daemon-reload
 systemctl start "$unit"
 wait_for "the agent on D-Bus" property DeviceRole
 active || fail "the unit is not active"
@@ -114,11 +132,34 @@ ss -Hlunp | grep -qF '"matter-rs-otbr-"' || fail "the agent's sockets are not fo
 listening="$(ss -Hltnp | grep -F '"matter-rs-otbr-"' || true)"
 [ -z "$listening" ] || fail "listens on TCP: $listening"
 
-step "only root may talk to the agent"
+step "an ordinary user may not talk to the agent"
 if runuser -u nobody -- busctl get-property "$bus" "$object" io.openthread.BorderRouter \
     DeviceRole 2>/dev/null; then
     fail "an ordinary user can read from the agent"
 fi
+
+step "the service user of matter-rs may drive the radio, and nothing more"
+# Before the user exists the bus leaves its rule out; the package matter-rs makes the user and
+# tells the bus to read its rules again.
+useradd --system --no-create-home --shell /usr/sbin/nologin matter-rs
+busctl call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig
+as_service() { runuser -u matter-rs -- busctl --timeout=60 "$@"; }
+denied() {
+    local said
+    if said="$(as_service "$@" 2>&1)"; then fail "the service user is allowed: $*"; fi
+    grep -qi "access denied\|AccessDenied" <<<"$said" || fail "not refused by the bus: $said"
+}
+seen="$(as_service get-property "$bus" "$object" io.openthread.BorderRouter DeviceRole)" \
+    || fail "the service user cannot read the role"
+[ "$seen" = 's "disabled"' ] || fail "the service user reads the role as $seen"
+as_service call "$bus" "$object" io.openthread.BorderRouter Scan >/dev/null \
+    || fail "the service user cannot scan"
+denied call "$bus" "$object" io.openthread.BorderRouter JoinerStop
+denied call "$bus" "$object" io.openthread.BorderRouter FactoryReset
+denied call "$bus" "$object" io.openthread.BorderRouter Reset
+denied call "$bus" "$object" org.freedesktop.DBus.Properties GetAll s io.openthread.BorderRouter
+denied introspect "$bus" "$object"
+role_is disabled || fail "role is $(role) after the refused calls"
 
 step "a network formed on request"
 # shellcheck disable=SC2046  # the bytes are separate arguments
@@ -163,7 +204,7 @@ for secret in "$key" "$pskc"; do
     if grep -qF "$(bytes "$secret" | cut -d ' ' -f 2-)" /tmp/log; then fail "a key is in the log"; fi
 done
 
-step "remove stops the agent and keeps state and configuration"
+step "remove stops the agent and keeps its state"
 systemctl enable "$unit" 2>/dev/null
 apt-get remove -y -qq matter-rs-otbr >/dev/null
 if running; then fail "the agent still runs after the removal"; fi
@@ -171,7 +212,6 @@ if running; then fail "the agent still runs after the removal"; fi
 [ ! -e /usr/share/dbus-1/system.d/matter-rs-otbr.conf ] || fail "D-Bus policy still there"
 if ip link show wpan0 >/dev/null 2>&1; then fail "the Thread interface is still there"; fi
 [ -n "$(ls -A "$state")" ] || fail "state gone after the removal"
-[ -f "$conf/agent.env" ] || fail "configuration gone after the removal"
 
 step "a reinstall finds the unit as it was and does not start it"
 apt-get install -y -qq /pkg/matter-rs-otbr.deb
@@ -183,12 +223,11 @@ systemctl start "$unit"
 wait_for "the role leader" role_is leader
 [ "$(dataset)" = "$network" ] || fail "another network after the reinstall"
 
-step "purge disables the unit and keeps the network and the configuration"
+step "purge disables the unit and keeps the network"
 apt-get purge -y -qq matter-rs-otbr >/dev/null
 if running; then fail "the agent still runs after the purge"; fi
 no_enablement_link || fail "enablement link after the purge"
 [ -n "$(ls -A "$state")" ] || fail "state gone after the purge"
-[ -f "$conf/agent.env" ] || fail "configuration gone after the purge"
 [ ! -e /usr/share/doc/matter-rs-otbr ] || fail "documentation still there"
 [ -z "$(dpkg-query -W -f='${Status}' matter-rs-otbr 2>/dev/null || true)" ] || fail "still known"
 
