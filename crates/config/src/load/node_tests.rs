@@ -12,11 +12,25 @@ use crate::redact::redact_secrets;
 
 const NODE: &str = "[node]\npasscode = 13572468\ndiscriminator = 3840\n";
 
-const ATTESTATION: &str = "[node.attestation]\n\
-    certification_declaration = \"/keys/cd.der\"\n\
-    pai = \"/keys/pai.der\"\n\
-    dac = \"/keys/dac.der\"\n\
-    dac_key = \"/keys/key.der\"\n";
+/// What makes a path absolute on this platform: Windows wants a drive.
+const ROOT: &str = if cfg!(windows) { "C:" } else { "" };
+
+/// The path of a credential file.
+fn key_path(name: &str) -> String {
+    format!("{ROOT}/keys/{name}.der")
+}
+
+/// A `[node.attestation]` section with all four files.
+fn attestation() -> String {
+    format!(
+        "[node.attestation]\ncertification_declaration = \"{}\"\npai = \"{}\"\n\
+         dac = \"{}\"\ndac_key = \"{}\"\n",
+        key_path("cd"),
+        key_path("pai"),
+        key_path("dac"),
+        key_path("key"),
+    )
+}
 
 /// The content of the key file: text that is found again wherever it leaks.
 const KEY: &[u8] = b"KEYKEYKEYKEYKEYKEYKEYKEYKEYKEYKE";
@@ -27,10 +41,10 @@ fn environment() -> FakeEnvironment {
 
 fn with_files(key_mode: u32) -> FakeEnvironment {
     environment()
-        .with_credential("/keys/cd.der", &[1, 0xFF], 0o100_644)
-        .with_credential("/keys/pai.der", &[2], 0o100_644)
-        .with_credential("/keys/dac.der", &[3], 0o100_644)
-        .with_credential("/keys/key.der", KEY, key_mode)
+        .with_credential(key_path("cd"), &[1, 0xFF], 0o100_644)
+        .with_credential(key_path("pai"), &[2], 0o100_644)
+        .with_credential(key_path("dac"), &[3], 0o100_644)
+        .with_credential(key_path("key"), KEY, key_mode)
 }
 
 fn load_mode(
@@ -248,7 +262,7 @@ fn an_unusable_verifier_is_refused_without_showing_it() {
 
 #[test]
 fn attestation_credentials_are_read_from_their_files() {
-    let loaded = loaded(&format!("{NODE}{ATTESTATION}"), &with_files(0o100_600));
+    let loaded = loaded(&format!("{NODE}{}", attestation()), &with_files(0o100_600));
     assert!(warnings(&loaded).is_empty(), "{:?}", warnings(&loaded));
     assert_eq!(
         loaded.config.node.attestation,
@@ -270,9 +284,9 @@ fn attestation_credentials_are_read_from_their_files() {
 fn a_missing_file_is_named() {
     for name in ["cd", "pai", "dac", "key"] {
         let mut environment = with_files(0o100_600);
-        let path = format!("/keys/{name}.der");
+        let path = key_path(name);
         environment.credentials.remove(std::path::Path::new(&path));
-        let errors = errors(&format!("{NODE}{ATTESTATION}"), &environment);
+        let errors = errors(&format!("{NODE}{}", attestation()), &environment);
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(
             errors[0].contains(&format!("`{path}` cannot be read")),
@@ -284,7 +298,7 @@ fn a_missing_file_is_named() {
 #[test]
 fn all_four_files_are_needed() {
     for key in ["certification_declaration", "pai", "dac", "dac_key"] {
-        let section: String = ATTESTATION
+        let section: String = attestation()
             .lines()
             .filter(|line| !line.starts_with(&format!("{key} =")))
             .map(|line| format!("{line}\n"))
@@ -302,7 +316,7 @@ fn all_four_files_are_needed() {
 
 #[test]
 fn relative_paths_are_refused() {
-    let section = ATTESTATION.replace("/keys/dac.der", "dac.der");
+    let section = attestation().replace(&key_path("dac"), "dac.der");
     let errors = errors(&format!("{NODE}{section}"), &with_files(0o100_600));
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(
@@ -317,7 +331,7 @@ fn credentials_the_engine_refuses_are_an_error() {
         refusal: Some("the private key does not belong to the certificate".into()),
         ..with_files(0o100_600)
     };
-    let errors = errors(&format!("{NODE}{ATTESTATION}"), &environment);
+    let errors = errors(&format!("{NODE}{}", attestation()), &environment);
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(
         errors[0].starts_with("config.toml:4:")
@@ -328,11 +342,11 @@ fn credentials_the_engine_refuses_are_an_error() {
 
 #[test]
 fn a_key_file_others_can_read_warns() {
-    let loaded = loaded(&format!("{NODE}{ATTESTATION}"), &with_files(0o100_644));
+    let loaded = loaded(&format!("{NODE}{}", attestation()), &with_files(0o100_644));
     let warnings = warnings(&loaded);
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(
-        warnings[0].contains("`/keys/key.der`") && warnings[0].contains("mode 644"),
+        warnings[0].contains(&format!("`{}`", key_path("key"))) && warnings[0].contains("mode 644"),
         "{warnings:?}"
     );
     assert!(!warnings[0].contains("KEYKEY"), "{warnings:?}");
@@ -351,7 +365,7 @@ fn test_credentials_of_another_vendor_warn() {
         "{found:?}"
     );
     // With credentials of its own, or with the test vendor, there is nothing to say.
-    let own = format!("{foreign}{ATTESTATION}");
+    let own = format!("{foreign}{}", attestation());
     assert!(warnings(&loaded(&own, &with_files(0o100_600))).is_empty());
     let test = format!("{NODE}vendor_id = 0xFFF1\n");
     assert!(warnings(&loaded(&test, &environment())).is_empty());

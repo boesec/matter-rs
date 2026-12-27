@@ -342,6 +342,13 @@ mod tests {
     use crate::error::Error;
     use crate::load::{Build, Config, ConfigSource, load_with_build};
 
+    /// A credential file, by a path that is absolute on this platform.
+    const CREDENTIAL: &str = if cfg!(windows) {
+        "C:/keys/credential"
+    } else {
+        "/keys/credential"
+    };
+
     const NODE: &str = "[node]\npasscode = 13572468\ndiscriminator = 3840\n";
 
     fn config(text: &str) -> Config {
@@ -363,7 +370,7 @@ mod tests {
         };
         let environment = FakeEnvironment::default()
             .with_var("HOME", "/home/someone")
-            .with_credential("/keys/credential", &[1], 0o600);
+            .with_credential(CREDENTIAL, &[1], 0o600);
         match load_with_build(&source, &environment, &build) {
             Ok(loaded) => loaded.config,
             Err(Error::Invalid(report)) => panic!("unexpected errors:\n{report}"),
@@ -573,9 +580,9 @@ mod tests {
                    [node.passcode_verifier]\nverifier = \"{verifier}\"\n\
                    salt = \"AAAAAAAAAAAAAAAAAAAAAA==\"\niterations = 1000\n\
                    [node.attestation]\n\
-                   certification_declaration = \"/keys/credential\"\n\
-                   pai = \"/keys/credential\"\ndac = \"/keys/credential\"\n\
-                   dac_key = \"/keys/credential\"\n\
+                   certification_declaration = \"{CREDENTIAL}\"\n\
+                   pai = \"{CREDENTIAL}\"\ndac = \"{CREDENTIAL}\"\n\
+                   dac_key = \"{CREDENTIAL}\"\n\
                    [network]\ninterface = \"eth0\"\nipv4 = false\nipv6 = true\nport = 5541\n\
                    [state]\ndir = \"/var/lib/elsewhere\"\n\
                    [log]\nlevel = \"debug\"\nengine_level = \"warn\"\nformat = \"json\"\n\
