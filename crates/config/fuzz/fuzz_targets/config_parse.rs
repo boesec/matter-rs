@@ -1,5 +1,7 @@
-//! Feeds arbitrary input to the configuration loader. Loading must return a configuration or a
-//! report for every input and never panic.
+//! Feeds arbitrary input to the configuration loader, and to the reader of the radio table
+//! that the unit of the border router agent uses. Loading must return a configuration or a
+//! report for every input and never panic; a radio that is read must be one the agent may be
+//! given.
 //!
 //! Run with `cargo fuzz run config_parse` from `crates/config` (nightly toolchain, Linux).
 //!
@@ -12,7 +14,7 @@ use std::io;
 use std::path::Path;
 
 use libfuzzer_sys::fuzz_target;
-use matter_rs_config::{ConfigSource, Environment, Platform, load_source};
+use matter_rs_config::{ConfigSource, Environment, Platform, load_source, thread_radio_from_text};
 
 /// An environment with only `HOME` set and no files, so that the input alone decides the outcome
 /// and the target never touches the real system.
@@ -62,4 +64,12 @@ fuzz_target!(|data: &[u8]| {
         mode: Some(0o644),
     };
     let _ = load_source(&source, &FuzzEnvironment);
+    if let Ok(Some(radio)) = thread_radio_from_text(text) {
+        let arguments = radio
+            .agent_arguments("eth0")
+            .expect("a radio that was read has its form");
+        // Nothing but the serial device of a radio is ever the radio the agent is given.
+        assert!(arguments[4].starts_with("spinel+hdlc+uart:///dev/"));
+        assert!(!arguments.iter().any(|argument| argument.contains(char::is_whitespace)));
+    }
 });

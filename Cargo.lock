@@ -2488,6 +2488,7 @@ dependencies = [
  "matter-rs-bridge",
  "matter-rs-controller",
  "matter-rs-engine",
+ "matter-rs-thread-radio",
  "schemars",
  "serde",
  "serde_json",

@@ -22,8 +22,8 @@ use crate::load::Config;
 /// `node.attestation` for every key of that table and the content of the files it names,
 /// `bridge.enabled` for the presence of the section, `controller.attestation` for every key of
 /// that table and its `dcl` table, `controller.wifi` for both keys of that table, and
-/// `bluetooth.enabled` for the presence of the section, and `thread.enabled` for the presence
-/// of that one.
+/// `bluetooth.enabled` for the presence of the section, `thread.enabled` for the presence
+/// of that one, and `thread.radio` for every key of that table.
 pub const RESTART_ONLY_KEYS: &[&str] = &[
     "mode",
     "node.vendor_id",
@@ -64,6 +64,7 @@ pub const RESTART_ONLY_KEYS: &[&str] = &[
     "bluetooth.adapter",
     "bluetooth.proxy",
     "thread.enabled",
+    "thread.radio",
 ];
 
 /// The ids of one kind of table (`[adapters.<id>]` or `[devices.<id>]`), sorted by what a
@@ -203,7 +204,12 @@ fn restart_required(running: &Config, new: &Config) -> Vec<&'static str> {
     // Without the feature the section is refused, so there is nothing to compare.
     #[cfg(not(feature = "thread"))]
     let thread_enabled = false;
-    let differs: [(&'static str, bool); 39] = [
+    #[cfg(feature = "thread-radio")]
+    let thread_radio = running.thread_radio != new.thread_radio;
+    // Without the feature the table is refused, so there is nothing to compare.
+    #[cfg(not(feature = "thread-radio"))]
+    let thread_radio = false;
+    let differs: [(&'static str, bool); 40] = [
         ("mode", running.mode != new.mode),
         ("node.vendor_id", a.vendor_id != b.vendor_id),
         ("node.product_id", a.product_id != b.product_id),
@@ -280,6 +286,7 @@ fn restart_required(running: &Config, new: &Config) -> Vec<&'static str> {
         ("bluetooth.adapter", bluetooth_adapter),
         ("bluetooth.proxy", bluetooth_proxy),
         ("thread.enabled", thread_enabled),
+        ("thread.radio", thread_radio),
     ];
     debug_assert!(
         differs
@@ -376,6 +383,7 @@ mod tests {
             ble: cfg!(feature = "bluetooth"),
             ble_proxy: cfg!(feature = "bluetooth"),
             thread: cfg!(feature = "thread"),
+            thread_radio: cfg!(feature = "thread-radio"),
         };
         let environment = FakeEnvironment::default()
             .with_var("HOME", "/home/someone")
@@ -623,7 +631,9 @@ mod tests {
             (running, new)
         };
         // Thread networks exist in a build with them only.
-        let new = if cfg!(feature = "thread") {
+        let new = if cfg!(feature = "thread-radio") {
+            format!("{new}[thread]\n[thread.radio]\ndevice = \"/dev/ttyACM0\"\n")
+        } else if cfg!(feature = "thread") {
             format!("{new}[thread]\n")
         } else {
             new
@@ -644,6 +654,7 @@ mod tests {
                         || !(*key == "controller.wifi" || key.starts_with("bluetooth.")))
             })
             .filter(|key| cfg!(feature = "thread") || *key != "thread.enabled")
+            .filter(|key| cfg!(feature = "thread-radio") || *key != "thread.radio")
             .collect();
         assert_eq!(diff.restart_required, expected);
         assert!(!RESTART_ONLY_KEYS.contains(&"log.level"));

@@ -65,6 +65,8 @@ pub use capacity::{
 pub use diagnostic::{Diagnostic, Location, Report, Severity};
 pub use environment::{Environment, Platform, SystemEnvironment};
 pub use error::Error;
+#[cfg(feature = "thread-radio")]
+pub use load::thread_radio_from_text;
 #[cfg(feature = "role-controller")]
 pub use load::{AttestationConfig, ControllerConfig, DclConfig, MAX_DCL_REFRESH, MIN_DCL_REFRESH};
 #[cfg(feature = "bluetooth")]
@@ -78,8 +80,8 @@ pub use load::{
 pub use load::{DeviceConfig, DeviceMapping, PartConfig};
 #[cfg(feature = "schema")]
 pub use markdown::reference_markdown;
-#[cfg(feature = "thread")]
-pub use model::ThreadSection;
+#[cfg(feature = "thread-radio")]
+pub use matter_rs_thread_radio::RadioSettings;
 #[cfg(feature = "role-controller")]
 pub use model::{
     AttestationSection, ControllerSection, DEFAULT_DCL_REFRESH, DEFAULT_FABRIC_LABEL,
@@ -92,6 +94,10 @@ pub use model::{
     DEFAULT_VENDOR_ID, DeviceLayout, DeviceSection, LogFormat, LogLevel, LogSection,
     ManagementSection, Mode, NetworkSection, NodeAttestationSection, NodeSection, PartSection,
     PasscodeVerifierSection, StateSection,
+};
+#[cfg(feature = "thread")]
+pub use model::{
+    DEFAULT_RADIO_BAUDRATE, DEFAULT_RADIO_INTERFACE, ThreadRadioSection, ThreadSection,
 };
 pub use passcode::{
     DISCRIMINATOR_MAX, PASSCODE_MAX, PasscodeError, TEST_PASSCODE, check_passcode,

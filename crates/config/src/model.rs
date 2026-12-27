@@ -110,10 +110,10 @@ pub struct ConfigFile {
     /// imports (`matter-rs thread import`) and hands the right one to a Thread device while
     /// it commissions it over Bluetooth. The section's presence switches that on. The
     /// datasets are not part of this file: they hold the network keys and are kept in the
-    /// state directory. The service has no Thread radio and forms no network; the devices
-    /// are reached through a border router of the network. It needs a build with the Cargo
-    /// feature `thread`. In bridge mode the section has no effect and the validation says
-    /// so. Changing it takes a restart.
+    /// state directory. Without a `[thread.radio]` table the service has no Thread radio and
+    /// forms no network; the devices are reached through a border router of the network. It
+    /// needs a build with the Cargo feature `thread`. In bridge mode the section has no
+    /// effect and the validation says so. Changing it takes a restart.
     #[cfg(feature = "thread")]
     #[serde(default)]
     pub thread: Option<ThreadSection>,
@@ -128,6 +128,59 @@ pub struct ThreadSection {
     /// and switches them off.
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// A Thread radio of this machine: a radio stick with a radio co-processor (RCP)
+    /// firmware, driven by the border router agent `otbr-agent`, which runs beside the service
+    /// as a service of its own (package `matter-rs-otbr`). The unit of the agent reads this
+    /// table and starts the agent with it; the service asks the agent for its state and
+    /// tells it to form, join or leave a network (`matter-rs thread radio`). Nothing is
+    /// formed or joined by itself. Needs a build with the Cargo feature `thread-radio`.
+    #[serde(default)]
+    pub radio: Option<ThreadRadioSection>,
+}
+
+/// The Thread radio of this machine.
+#[cfg(feature = "thread")]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadRadioSection {
+    /// Whether the radio is used. `false` keeps the table; the agent is then not started
+    /// and the service does not ask for it.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// The serial device of the radio stick: an absolute path below `/dev/`, such as
+    /// `"/dev/ttyACM0"`. A name below `/dev/serial/by-id/` stays the same when other
+    /// devices are plugged in. Nothing else is accepted: the agent runs as root and is
+    /// given this path.
+    #[schemars(length(min = 6, max = 255))]
+    pub device: String,
+    /// The speed of the serial line, which is the one the firmware of the stick is built
+    /// for. With the wrong one the radio does not answer.
+    #[serde(default = "default_radio_baudrate")]
+    pub baudrate: u32,
+    /// Whether the serial line uses hardware flow control (RTS/CTS). Some sticks need it at
+    /// their speed; the firmware's description says so.
+    #[serde(default)]
+    pub flow_control: bool,
+    /// The name of the Thread network interface the agent creates: a lower-case letter,
+    /// then lower-case letters, digits and `_`, at most 15 bytes. The agent's name on the
+    /// system bus ends in it, and the bus policy of the package allows `wpan0`: another
+    /// name needs a policy of your own (see the package's documentation).
+    #[serde(default = "default_radio_interface")]
+    #[schemars(length(min = 1, max = 15))]
+    pub interface: String,
+    /// The network interface of the local network the border router serves, such as
+    /// `"eth0"`. Without it the agent's unit takes the interface the default route of the
+    /// machine leaves through at the moment it starts.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 15))]
+    pub backbone: Option<String>,
+    /// Whether the start of the agent lets the kernel forward IPv6 between the interfaces
+    /// (`net.ipv6.conf.all.forwarding`) and keeps the machine accepting the router
+    /// advertisements of the local network on the backbone interface (`accept_ra = 2`,
+    /// route information up to /64). A border router needs both. `false` leaves the
+    /// kernel's settings alone, for a machine whose administrator sets them.
+    #[serde(default = "default_true")]
+    pub forwarding: bool,
 }
 
 /// Bluetooth LE.
@@ -720,6 +773,25 @@ impl Default for BridgeSection {
 
 const fn default_true() -> bool {
     true
+}
+
+/// The speed of the radio's serial line when the file names none: what the firmware of most
+/// radio sticks is built for.
+#[cfg(feature = "thread")]
+pub const DEFAULT_RADIO_BAUDRATE: u32 = 460_800;
+
+/// The name of the Thread interface when the file names none.
+#[cfg(feature = "thread")]
+pub const DEFAULT_RADIO_INTERFACE: &str = "wpan0";
+
+#[cfg(feature = "thread")]
+const fn default_radio_baudrate() -> u32 {
+    DEFAULT_RADIO_BAUDRATE
+}
+
+#[cfg(feature = "thread")]
+fn default_radio_interface() -> String {
+    String::from(DEFAULT_RADIO_INTERFACE)
 }
 
 /// The test vendor id of the Matter specification.
