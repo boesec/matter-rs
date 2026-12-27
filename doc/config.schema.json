@@ -67,6 +67,10 @@
     "bluetooth": {
       "description": "Bluetooth LE: the radio the controller finds and commissions devices with that are not\non a network yet. The section's presence switches Bluetooth on. The radio is the one of\nthe machine itself, one that another machine lends (`[bluetooth.proxy]`), or both. The\nmachine's own radio needs a build with the Cargo feature `ble` and, on Linux, the\nBluetooth service of the system (`bluetoothd`), which the service talks to over D-Bus;\na lent radio needs a build with the Cargo feature `ble-proxy`. The service starts and\nruns without a usable radio: `matter-rs nodes status` and the management API say why\nBluetooth is not available, and a radio that appears later is used without a restart.\nIn bridge mode the section has no effect and the validation says so. Changing it takes\na restart.",
       "$ref": "#/$defs/BluetoothSection"
+    },
+    "thread": {
+      "description": "Thread networks: the controller keeps the datasets of the Thread networks its operator\nimports (`matter-rs thread import`) and hands the right one to a Thread device while\nit commissions it over Bluetooth. The section's presence switches that on. The\ndatasets are not part of this file: they hold the network keys and are kept in the\nstate directory. The service has no Thread radio and forms no network; the devices\nare reached through a border router of the network. It needs a build with the Cargo\nfeature `thread`. In bridge mode the section has no effect and the validation says\nso. Changing it takes a restart.",
+      "$ref": "#/$defs/ThreadSection"
     }
   },
   "required": [
@@ -935,6 +939,18 @@
         }
       },
       "description": "A Bluetooth radio lent by another machine."
+    },
+    "ThreadSection": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Whether Thread networks are used. `false` keeps the section and the stored networks\nand switches them off.",
+          "default": true
+        }
+      },
+      "description": "Thread networks."
     }
   }
 }
