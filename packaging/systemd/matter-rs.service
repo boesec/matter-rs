@@ -9,6 +9,7 @@
 #   matter-rs init --output /etc/matter-rs/config.toml
 #   chgrp matter-rs /etc/matter-rs/config.toml && chmod 0640 /etc/matter-rs/config.toml
 #   install -m 0644 matter-rs.service /etc/systemd/system/
+#   install -m 0644 matter-rs-bluetooth.conf /usr/share/dbus-1/system.d/   (only for Bluetooth)
 #   systemctl daemon-reload && systemctl enable --now matter-rs
 #
 # The state (fabrics, keys, counters, endpoint numbers) lives in /var/lib/matter-rs, which
@@ -51,6 +52,13 @@ RestartSec=5
 # Hardening. Matter needs UDP on port 5540 and multicast DNS on port 5353, both unprivileged
 # ports, so no capability is required; netlink is needed to enumerate the network interfaces,
 # and a Unix socket to reach the journal.
+#
+# Bluetooth (a build with the feature `ble`) needs nothing more here: the service never opens
+# a Bluetooth socket or a device node itself. It asks the Bluetooth service of the system
+# (BlueZ) over the system bus, a Unix socket, and the data of a connection travels over that
+# bus too. What lets the user `matter-rs` talk to BlueZ is the D-Bus policy
+# matter-rs-bluetooth.conf: the package installs it in /usr/share/dbus-1/system.d/, the
+# tarball has it next to this unit.
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=

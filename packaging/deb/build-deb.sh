@@ -27,6 +27,9 @@ install -D -m 0644 "$root/packaging/systemd/matter-rs.service" \
 # The drop-in that allows saving the configuration is an example only, never installed below /etc.
 install -D -m 0644 "$root/packaging/systemd/config-write.conf.example" \
     "$stage/usr/share/doc/matter-rs/examples/config-write.conf.example"
+# The service user may talk to the Bluetooth service of the system, and to nothing else there.
+install -D -m 0644 "$root/packaging/dbus/matter-rs-bluetooth.conf" \
+    "$stage/usr/share/dbus-1/system.d/matter-rs-bluetooth.conf"
 install -D -m 0644 "$root/LICENSE" "$stage/usr/share/doc/matter-rs/copyright"
 install -D -m 0644 "$root/README.md" "$stage/usr/share/doc/matter-rs/README.md"
 

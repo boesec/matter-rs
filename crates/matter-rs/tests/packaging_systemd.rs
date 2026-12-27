@@ -130,3 +130,158 @@ fn the_unit_and_the_documentation_say_where_the_example_is() {
         );
     }
 }
+
+/// The elements of the D-Bus policy the packages ship, as `(name, attributes)`, without
+/// comments, the document type and closing tags.
+fn policy_elements() -> Vec<(String, Vec<(String, String)>)> {
+    let text = read(&workspace_root().join("packaging/dbus/matter-rs-bluetooth.conf"));
+    let mut rest = text.as_str();
+    let mut elements = Vec::new();
+    while let Some(start) = rest.find('<') {
+        rest = &rest[start..];
+        if let Some(comment) = rest.strip_prefix("<!--") {
+            let end = comment.find("-->").expect("the comment ends");
+            rest = &comment[end + 3..];
+            continue;
+        }
+        let end = rest.find('>').expect("the element ends");
+        let element = rest[1..end].trim_end_matches('/').trim();
+        rest = &rest[end + 1..];
+        if element.starts_with(['!', '/']) {
+            continue;
+        }
+        let (name, attributes) = element
+            .split_once(char::is_whitespace)
+            .unwrap_or((element, ""));
+        let mut pairs = Vec::new();
+        let mut attributes = attributes.trim();
+        while !attributes.is_empty() {
+            let (key, value) = attributes.split_once("=\"").expect("an attribute");
+            let (value, after) = value.split_once('"').expect("a quoted value");
+            pairs.push((key.trim().to_owned(), value.to_owned()));
+            attributes = after.trim();
+        }
+        elements.push((name.to_owned(), pairs));
+    }
+    elements
+}
+
+/// The value of a string constant in the source of the Bluetooth radio.
+fn radio_constant(name: &str) -> String {
+    let source = read(&workspace_root().join("crates/engine-rsmatter/src/ble/bluez.rs"));
+    let declaration = format!("const {name}: &str = \"");
+    let start = source
+        .find(&declaration)
+        .unwrap_or_else(|| panic!("the radio has no constant {name}"))
+        + declaration.len();
+    let end = source[start..].find('"').expect("the value ends");
+    source[start..start + end].to_owned()
+}
+
+/// The service user may send to the Bluetooth service what the radio calls, and nothing
+/// else: no name to own, no other destination, no other user or group, no default rule.
+#[test]
+fn the_bus_policy_gives_the_service_user_bluetooth_and_nothing_else() {
+    let elements = policy_elements();
+    let names: Vec<&str> = elements.iter().map(|(name, _)| name.as_str()).collect();
+    let rules = names.len() - 2;
+    assert_eq!(names[..2], ["busconfig", "policy"], "{names:?}");
+    assert!(
+        rules > 0 && names[2..].iter().all(|name| *name == "allow"),
+        "{names:?}"
+    );
+    assert_eq!(
+        elements[1].1,
+        [("user".to_owned(), "matter-rs".to_owned())],
+        "the policy is for the service user alone"
+    );
+
+    let bluez = radio_constant("BLUEZ");
+    let mut expected = vec![
+        String::from("org.freedesktop.DBus.ObjectManager"),
+        String::from("org.freedesktop.DBus.Properties"),
+        radio_constant("ADAPTER"),
+        radio_constant("DEVICE"),
+        radio_constant("CHARACTERISTIC"),
+    ];
+    let mut allowed = Vec::new();
+    for (_, attributes) in &elements[2..] {
+        let keys: Vec<&str> = attributes.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(
+            keys,
+            ["send_destination", "send_interface"],
+            "{attributes:?}"
+        );
+        assert_eq!(attributes[0].1, bluez, "{attributes:?}");
+        allowed.push(attributes[1].1.clone());
+    }
+    expected.sort();
+    allowed.sort();
+    assert_eq!(allowed, expected);
+}
+
+/// The unit needs nothing for Bluetooth beyond the Unix socket of the system bus: no
+/// Bluetooth socket of its own, no further group, and the bus is not hidden from it.
+#[test]
+fn the_unit_reaches_the_system_bus_and_no_bluetooth_socket() {
+    let unit = directives("matter-rs.service");
+    let value = |name: &str| {
+        unit.iter()
+            .filter(|(_, key, _)| key == name)
+            .map(|(_, _, value)| value.as_str())
+            .collect::<Vec<_>>()
+    };
+    let families = value("RestrictAddressFamilies").join(" ");
+    assert!(
+        families
+            .split_whitespace()
+            .any(|family| family == "AF_UNIX"),
+        "{families}"
+    );
+    assert!(!families.contains("AF_BLUETOOTH"), "{families}");
+    assert_eq!(value("User"), ["matter-rs"]);
+    assert!(value("SupplementaryGroups").is_empty());
+    // Any of these would put the bus socket out of reach or give the service another user.
+    for hidden in [
+        "PrivateUsers",
+        "DynamicUser",
+        "InaccessiblePaths",
+        "TemporaryFileSystem",
+    ] {
+        assert!(value(hidden).is_empty(), "{hidden} is set");
+    }
+    assert!(value("IPAddressDeny").is_empty());
+}
+
+#[test]
+fn both_packages_carry_the_bus_policy() {
+    let source = "packaging/dbus/matter-rs-bluetooth.conf";
+    for path in [
+        "packaging/deb/build-deb.sh",
+        ".github/workflows/release.yml",
+    ] {
+        let text = read(&workspace_root().join(path));
+        assert!(text.contains(source), "{path} does not pack {source}");
+    }
+    let installed = "usr/share/dbus-1/system.d/matter-rs-bluetooth.conf";
+    for path in [
+        "packaging/deb/build-deb.sh",
+        "packaging/deb/check-package.sh",
+        "packaging/deb/test-install.sh",
+        "packaging/systemd/matter-rs.service",
+        "packaging/dbus/matter-rs-bluetooth.conf",
+        "doc/controller.md",
+    ] {
+        let text = read(&workspace_root().join(path));
+        let named = text.contains(installed)
+            || text.contains("/usr/share/dbus-1/system.d/")
+                && text.contains("matter-rs-bluetooth.conf");
+        assert!(named, "{path} does not name {installed}");
+    }
+    // The bus leaves a rule for a user it does not know out, so it is told once the user
+    // exists.
+    let postinst = read(&workspace_root().join("packaging/deb/postinst"));
+    let created = postinst.find("useradd").expect("the user is created");
+    let reloaded = postinst.find("ReloadConfig").expect("the bus is told");
+    assert!(created < reloaded);
+}

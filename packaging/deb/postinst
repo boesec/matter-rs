@@ -17,6 +17,15 @@ case "$1" in
                 --shell /usr/sbin/nologin --comment "matter-rs service" matter-rs
         fi
 
+        # The bus read the policy of the package (the service user may talk to the Bluetooth
+        # service) when it was unpacked, possibly before the user existed, and then leaves a
+        # rule for an unknown user out. It reads it again now. Without a running bus there is
+        # nothing to tell.
+        if [ -S /run/dbus/system_bus_socket ] && command -v dbus-send >/dev/null 2>&1; then
+            dbus-send --system --type=method_call --dest=org.freedesktop.DBus \
+                / org.freedesktop.DBus.ReloadConfig >/dev/null 2>&1 || true
+        fi
+
         if [ ! -e /etc/matter-rs ] && [ ! -L /etc/matter-rs ]; then
             install -d -m 0750 -o root -g matter-rs /etc/matter-rs
         else
