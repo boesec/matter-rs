@@ -38,8 +38,8 @@ uploads `logs/` as an artefact.
 | Path | Purpose |
 |---|---|
 | `conftest.py` | Fixtures: configuration, redactor, harness log, both DUTs, their chip-tools, the commissioned DUTs |
-| `harness/` | The harness: process control with log collection (`process.py`), redaction (`redact.py`), chip-tool with its interactive session (`chiptool.py`), the lookup of bridged devices by id (`devices.py`), the engine DUT driver (`enginedut.py`), the controller probe driver (`controllerprobe.py`), the registry probe driver (`registryprobe.py`), the plan and the DUT of the scale scenario (`scale.py`), the service DUT (`servicedut.py`), the service in controller mode with its command line and its management API (`controllerservice.py`), the Mosquitto broker (plain, or with TLS and a password on a CA generated at test time) and the service with an MQTT adapter (`mqtt.py`), the shell (`shell.py`), the Python framework runner (`pythontc.py`), pins and configuration (`config.py`), manual pairing code and QR text (`pairing.py`), the Bluetooth mock on a bus of its own (`bluetooth.py`) |
-| `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_engine_restart.py` those of a node that restarts, `test_scale.py` the scenarios with several hundred bridged devices, `test_controller.py`, `test_controller_attestation.py` and `test_controller_subscriptions.py` the scenarios of the engine's controller, `test_controller_registry.py` those of the controller's node registry, `test_controller_bluetooth.py` the commissioning over Bluetooth, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios, `test_groups.py` the group scenarios of the bridge, `test_second_fabric.py` those of a second fabric over an existing session, `test_service_controller.py`, `test_service_controller_admins.py`, `test_service_controller_adapters.py` and `test_service_controller_scale.py` those of the service in controller mode |
+| `harness/` | The harness: process control with log collection (`process.py`), redaction (`redact.py`), chip-tool with its interactive session (`chiptool.py`), the lookup of bridged devices by id (`devices.py`), the engine DUT driver (`enginedut.py`), the controller probe driver (`controllerprobe.py`), the registry probe driver (`registryprobe.py`), the plan and the DUT of the scale scenario (`scale.py`), the service DUT (`servicedut.py`), the service in controller mode with its command line and its management API (`controllerservice.py`), the Mosquitto broker (plain, or with TLS and a password on a CA generated at test time) and the service with an MQTT adapter (`mqtt.py`), the shell (`shell.py`), the Python framework runner (`pythontc.py`), pins and configuration (`config.py`), manual pairing code and QR text (`pairing.py`), the Bluetooth mock on a bus of its own and the machine that lends its radio (`bluetooth.py`) |
+| `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_engine_restart.py` those of a node that restarts, `test_scale.py` the scenarios with several hundred bridged devices, `test_controller.py`, `test_controller_attestation.py` and `test_controller_subscriptions.py` the scenarios of the engine's controller, `test_controller_registry.py` those of the controller's node registry, `test_controller_bluetooth.py` the commissioning over Bluetooth, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios, `test_groups.py` the group scenarios of the bridge, `test_second_fabric.py` those of a second fabric over an existing session, `test_service_controller.py`, `test_service_controller_admins.py`, `test_service_controller_adapters.py`, `test_service_controller_scale.py`, `test_service_controller_bluetooth.py` and `test_service_controller_lent_radio.py` those of the service in controller mode |
 | `probes/` | Programs that run inside the certification image on connectedhomeip's Python controller (`second_fabric.py`) |
 | `selftest/test_*.py` | Tests of the harness itself; run without Docker |
 | `containers/images.toml` | Every image with tag and digest; the harness pulls by digest |
@@ -340,6 +340,40 @@ The binary is `INTEROP_SERVICE_DUT`, which must then have been built with
 them it skips, and fails with `INTEROP_REQUIRE_DOCKER=1`. Logs:
 `logs/controller-service-bluetooth/`.
 
+### The service commissions with a radio another machine lends it
+
+`scenarios/test_service_controller_lent_radio.py` runs the service binary, built with the
+feature `ble-proxy` and configured with `[bluetooth.proxy]`, without a radio of its own. The
+machine that lends one is the unchanged program `matter-ble-proxy` of matterjs-server as PyPI
+has it (pinned in `requirements.txt`; it needs Python 3.12): it connects to the service over
+a WebSocket and does on its adapter what the service asks for. Its Bluetooth is the same
+mock: the client takes the private bus for the system bus. The service is given a system bus
+that does not exist, so a binary that also has the feature `ble` touches no Bluetooth of the
+machine. The device is the engine's Bluetooth test lamp on the adapter `hci0`, as above.
+
+The client has no option for its adapter, and the mock shows an adapter no device of its
+own. Its Bluetooth library takes the first of a set of adapter paths, whose order follows the
+hash seed of the interpreter: the harness asks the client's interpreter for a seed with
+which `hci1` comes first and starts the client with `PYTHONHASHSEED` set to it
+(`harness.bluetooth.adapter_seed`). Nothing else of the client is touched.
+
+The address the client is given ends in the secret of the way in. It becomes a secret of
+the redactor the moment the harness reads it from the answer, before anything of the answer
+is stored; the client logs it on its side, and its log is stored redacted.
+
+| Test | What it proves |
+|---|---|
+| `test_the_service_commissions_a_lamp_over_a_lent_radio[cli]` | without a lending machine the state says Bluetooth is on and unavailable with the reason `no-remote-radio`; `nodes radio open` answers with the path and its secret; the unchanged client connects with it, without the token of the API, and the state shows one lent radio; `nodes discover --over bluetooth` finds the lamp through it; the lamp is commissioned with its Wi-Fi network over the lent radio, the steps `connecting-bluetooth`, `configuring-network` and `joining-network` are reported, and it is then subscribed over the network; the lamp confirms that it joined and holds a fabric; `nodes radio close` disconnects the client and the node stays; neither the secret of the address nor the pairing code or the network is in a line of the service's log or in a later answer |
+| `test_the_service_commissions_a_lamp_over_a_lent_radio[api]` | the same with `POST` and `DELETE /controller/bluetooth/proxy` and `POST /controller/discover` |
+| `test_nobody_connects_without_the_secret_after_its_time_or_after_a_restart` | the client is turned away, and ends by itself, before the way in is open, with a guess while it is open, at the path without a secret, with the right secret after the way in was closed (which also disconnected the client that was in), and with the secret of a way in that was open when the service restarted; the state shows no lent radio after any of them |
+| `test_a_lending_machine_that_vanishes_ends_its_commissioning_by_name` | the client is killed the moment the service tells it to connect to the lamp: the commissioning ends with `commissioning_failed`, its message says that the Bluetooth radio went away, its step is the one it was in; no node is left, the state shows no lent radio and no connection and the reason `no-remote-radio`; the service still searches the network and stops cleanly. (The commissioning after it is not shown here: `bluezoo` cannot connect a second time to a device it was connected to; the engine's own tests take the radio away in every step and commission afterwards) |
+
+The binary is `INTEROP_SERVICE_DUT`, which must then have been built with
+`--features role-controller,mgmt-api,ble-proxy` (CI builds one binary with `ble` and
+`ble-proxy`); without the variable the fixture builds it. Ports: 5568 (UDP) and 5569 (API).
+The scenario needs `dbus-daemon`, `dbus-send`, `bluezoo` and `matter-ble-proxy`; without them
+it skips, and fails with `INTEROP_REQUIRE_DOCKER=1`. Logs: `logs/controller-service-lent-radio/`.
+
 ### A node with several hundred bridged devices
 
 `scenarios/test_scale.py` starts the engine example a second time as its own device under test
@@ -441,8 +475,8 @@ may have, asks its devices for a maximum interval of 5 seconds and holds one nod
 (`max_nodes = 1`), which makes the limit observable with one further device. A second service
 on its own port trusts nothing, for the attestation scenario. The ledger is switched off in
 both: no scenario talks to the public ledger. The binary is `INTEROP_SERVICE_DUT`, which must
-have been built with `--features role-controller,mgmt-api` (CI adds `ble` for the Bluetooth
-scenario; without a `[bluetooth]` section that changes nothing); without the variable the fixture
+have been built with `--features role-controller,mgmt-api` (CI adds `ble` and `ble-proxy` for the
+Bluetooth scenarios; without a `[bluetooth]` section that changes nothing); without the variable the fixture
 builds it. Ports: 5562 (UDP) and 5563 (API on the loopback address) for the service, 5564 for
 the strict one.
 

@@ -281,6 +281,22 @@ def window_codes(answer: Any) -> list[str]:
     return [answer[key] for key in WINDOW_CODES if isinstance(answer.get(key), str)]
 
 
+# The path under which machines that lend their Bluetooth radio connect; its last segment,
+# in the answer to the opening of the way in, is the secret that lets them in.
+LENT_RADIO_PATH = "/api/v1/controller/bluetooth/proxy/"
+
+
+def lent_radio_secrets(answer: Any) -> list[str]:
+    """The secret an answer carries, if it is the answer to an opened way in for lent radios."""
+    if not isinstance(answer, dict):
+        return []
+    path = answer.get("path")
+    if not isinstance(path, str) or not path.startswith(LENT_RADIO_PATH):
+        return []
+    secret = path[len(LENT_RADIO_PATH) :]
+    return [secret] if secret else []
+
+
 @dataclass
 class CommandResult:
     """How a ``matter-rs nodes`` command ended; both outputs are redacted."""
@@ -394,7 +410,7 @@ class ControllerService:
             answer = json.loads(raw)
         except json.JSONDecodeError:
             return None
-        for code in window_codes(answer):
+        for code in (*window_codes(answer), *lent_radio_secrets(answer)):
             self._redactor.add_secret(code)
         return answer
 

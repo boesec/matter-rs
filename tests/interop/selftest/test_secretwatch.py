@@ -9,7 +9,13 @@ from pathlib import Path
 import pytest
 
 from harness.config import HarnessConfig
-from harness.controllerservice import ControllerService, ControllerSettings, SecretWatch, window_codes
+from harness.controllerservice import (
+    ControllerService,
+    ControllerSettings,
+    SecretWatch,
+    lent_radio_secrets,
+    window_codes,
+)
 from harness.redact import MASK, Redactor
 
 
@@ -64,3 +70,14 @@ def test_a_secret_among_the_arguments_of_a_command_is_not_logged(
     assert f"$ nodes commission --wifi-ssid {MASK}\n" in written
     assert "name-of-a-network" not in written + caplog.text
     assert caplog.text.count(MASK) == 2
+
+
+def test_the_secret_of_an_opened_way_in_for_lent_radios_is_found_in_its_answer() -> None:
+    answer = {"url": None, "path": "/api/v1/controller/bluetooth/proxy/the-secret-of-it", "minutes": 15}
+
+    assert lent_radio_secrets(answer) == ["the-secret-of-it"]
+    # The path alone is no secret, and neither is the path of anything else.
+    assert lent_radio_secrets({"path": "/api/v1/controller/bluetooth/proxy/"}) == []
+    assert lent_radio_secrets({"path": "/api/v1/controller/nodes/the-secret-of-it"}) == []
+    assert lent_radio_secrets({"path": 5}) == []
+    assert lent_radio_secrets(None) == []
