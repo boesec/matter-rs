@@ -142,6 +142,13 @@ MATTER_RS_TEST_MODE=controller run_tests minimal-controller-test test -p matter-
 # builds before this one are the ones without Bluetooth.
 run controller-bluetooth-clippy clippy -p matter-rs -p matter-rs-config --no-default-features \
     --features role-controller,ble --all-targets -- -D warnings
+# The controller that is lent a radio by another machine and has none of its own is a build
+# without the Bluetooth of the system: it is linted, and its tests run in it, because some of
+# them are about what that build lacks.
+run controller-lent-radio-clippy clippy -p matter-rs -p matter-rs-config --no-default-features \
+    --features role-controller,ble-proxy --all-targets -- -D warnings
+MATTER_RS_TEST_MODE=controller run_tests controller-lent-radio-test test -p matter-rs \
+    -p matter-rs-config --no-default-features --features role-controller,ble-proxy
 # Somebody who takes a single crate builds it without the features the binary turns on. The
 # configuration with the MQTT adapter and no role, the MQTT adapter with its configuration types
 # only and the adapter contract with its default features are linted, tests included. The

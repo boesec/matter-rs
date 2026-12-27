@@ -120,6 +120,14 @@ jobs:
       # feature above.
       - name: cargo clippy (controller with Bluetooth)
         run: cargo clippy -p matter-rs -p matter-rs-config --no-default-features --features role-controller,ble --all-targets -- -D warnings
+      # The controller that is lent a radio by another machine and has none of its own: a
+      # build without the Bluetooth of the system. Some of its tests are about what it lacks.
+      - name: cargo clippy (controller with a lent radio)
+        run: cargo clippy -p matter-rs -p matter-rs-config --no-default-features --features role-controller,ble-proxy --all-targets -- -D warnings
+      - name: cargo test (controller with a lent radio)
+        run: cargo test -p matter-rs -p matter-rs-config --no-default-features --features role-controller,ble-proxy
+        env:
+          MATTER_RS_TEST_MODE: controller
       # Single crates, as somebody builds them who takes one without the binary. One command per
       # crate, because in a shared one the features of one crate's dependencies would reach the
       # others. The test binaries of the adapter contract without std are linked, which needs

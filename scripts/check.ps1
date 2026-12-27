@@ -82,6 +82,11 @@ $steps = @(
     # The controller with Bluetooth and nothing else optional is a build of its own: it is
     # linted here, tests included. Its tests run with every feature in the workspace test run.
     @{ Name = 'controller-bluetooth-clippy'; Args = @('clippy', '-p', 'matter-rs', '-p', 'matter-rs-config', '--no-default-features', '--features', 'role-controller,ble', '--all-targets', '--', '-D', 'warnings') },
+    # The controller that is lent a radio by another machine and has none of its own is a
+    # build without the Bluetooth of the system: it is linted, and its tests run in it, because
+    # some of them are about what that build lacks.
+    @{ Name = 'controller-lent-radio-clippy'; Args = @('clippy', '-p', 'matter-rs', '-p', 'matter-rs-config', '--no-default-features', '--features', 'role-controller,ble-proxy', '--all-targets', '--', '-D', 'warnings') },
+    @{ Name = 'controller-lent-radio-test';   Args = @('test', '-p', 'matter-rs', '-p', 'matter-rs-config', '--no-default-features', '--features', 'role-controller,ble-proxy'); TestMode = 'controller' },
     # Somebody who takes a single crate builds it without the features the binary turns on. The
     # configuration with the MQTT adapter and no role, the MQTT adapter with its configuration
     # types only and the adapter contract with its default features are linted, tests included.
