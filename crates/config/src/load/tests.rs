@@ -2884,6 +2884,9 @@ mod process {
     use crate::adapters::AdapterConfig;
     use crate::load::ConfigSource;
 
+    /// What makes a path absolute on this platform: Windows wants a drive.
+    const ROOT: &str = if cfg!(windows) { "C:" } else { "" };
+
     fn process(loaded: &crate::load::Loaded, id: &str) -> matter_rs_adapter_process::Config {
         match &loaded.config.adapters[id] {
             AdapterConfig::Process(config) => config.clone(),
@@ -2894,17 +2897,27 @@ mod process {
     #[test]
     fn a_program_with_everything_loads() {
         let loaded = loaded(&format!(
-            "{MINIMAL}[adapters.garden]\nkind = \"process\"\ncommand = \"/usr/bin/python3\"\n\
-             args = [\"/opt/garden/adapter.py\", \"--port\", \"/dev/ttyUSB0\"]\n\
-             cwd = \"/opt/garden\"\nenv = {{ LANG = \"C.UTF-8\" }}\n"
+            "{MINIMAL}[adapters.garden]\nkind = \"process\"\ncommand = \"{ROOT}/usr/bin/python3\"\n\
+             args = [\"{ROOT}/opt/garden/adapter.py\", \"--port\", \"/dev/ttyUSB0\"]\n\
+             cwd = \"{ROOT}/opt/garden\"\nenv = {{ LANG = \"C.UTF-8\" }}\n"
         ));
         let config = process(&loaded, "garden");
-        assert_eq!(config.command, Path::new("/usr/bin/python3"));
+        assert_eq!(
+            config.command,
+            Path::new(&format!("{ROOT}/usr/bin/python3"))
+        );
         assert_eq!(
             config.args,
-            ["/opt/garden/adapter.py", "--port", "/dev/ttyUSB0"]
+            [
+                format!("{ROOT}/opt/garden/adapter.py").as_str(),
+                "--port",
+                "/dev/ttyUSB0"
+            ]
         );
-        assert_eq!(config.cwd.as_deref(), Some(Path::new("/opt/garden")));
+        assert_eq!(
+            config.cwd.as_deref(),
+            Some(Path::new(&format!("{ROOT}/opt/garden")))
+        );
         assert_eq!(
             config.env["LANG"],
             SecretValue::Plain(Secret::new("C.UTF-8".into()))
@@ -2916,7 +2929,7 @@ mod process {
     #[test]
     fn the_program_alone_is_enough() {
         let loaded = loaded(&format!(
-            "{MINIMAL}[adapters.lamp]\nkind = \"process\"\ncommand = \"/opt/lamp\"\n"
+            "{MINIMAL}[adapters.lamp]\nkind = \"process\"\ncommand = \"{ROOT}/opt/lamp\"\n"
         ));
         let config = process(&loaded, "lamp");
         assert!(config.args.is_empty() && config.env.is_empty() && config.cwd.is_none());
@@ -2945,7 +2958,7 @@ mod process {
     #[test]
     fn unknown_keys_and_a_missing_program_are_refused() {
         let unknown = errors(&format!(
-            "{MINIMAL}[adapters.lamp]\nkind = \"process\"\ncommand = \"/opt/lamp\"\nshell = true\n"
+            "{MINIMAL}[adapters.lamp]\nkind = \"process\"\ncommand = \"{ROOT}/opt/lamp\"\nshell = true\n"
         ));
         assert_eq!(unknown.len(), 1, "{unknown:#?}");
         assert!(unknown[0].message.contains("shell"), "{}", unknown[0]);
@@ -2957,7 +2970,7 @@ mod process {
     #[test]
     fn the_environment_is_resolved_and_never_echoed() {
         let text = format!(
-            "{MINIMAL}[adapters.lamp]\nkind = \"process\"\ncommand = \"/opt/lamp\"\n\n\
+            "{MINIMAL}[adapters.lamp]\nkind = \"process\"\ncommand = \"{ROOT}/opt/lamp\"\n\n\
              [adapters.lamp.env]\nPLAIN = \"written-here\"\nTOKEN = {{ env = \"LAMP_TOKEN\" }}\n\
              KEY = {{ file = \"key.txt\" }}\n"
         );
@@ -2996,7 +3009,7 @@ mod process {
     #[test]
     fn a_value_from_a_file_is_held_to_the_bounds_and_not_repeated() {
         let text = format!(
-            "{MINIMAL}[adapters.lamp]\nkind = \"process\"\ncommand = \"/opt/lamp\"\n\
+            "{MINIMAL}[adapters.lamp]\nkind = \"process\"\ncommand = \"{ROOT}/opt/lamp\"\n\
              env = {{ KEY = {{ file = \"/key\" }} }}\n"
         );
         let environment = environment().with_file("/key", "SECRET\0SECRET");
@@ -3013,7 +3026,7 @@ mod process {
     #[test]
     fn the_placeholder_is_no_value_of_the_environment() {
         let errors = errors(&format!(
-            "{MINIMAL}[adapters.lamp]\nkind = \"process\"\ncommand = \"/opt/lamp\"\n\
+            "{MINIMAL}[adapters.lamp]\nkind = \"process\"\ncommand = \"{ROOT}/opt/lamp\"\n\
              env = {{ TOKEN = \"<redacted>\" }}\n"
         ));
         assert_eq!(errors.len(), 1, "{errors:#?}");
@@ -3029,7 +3042,7 @@ mod process {
     #[test]
     fn a_device_of_the_configuration_cannot_name_a_program() {
         let errors = errors(&format!(
-            "{MINIMAL}[adapters.lamp]\nkind = \"process\"\ncommand = \"/opt/lamp\"\n\n\
+            "{MINIMAL}[adapters.lamp]\nkind = \"process\"\ncommand = \"{ROOT}/opt/lamp\"\n\n\
              [devices.light]\nadapter = \"lamp\"\nname = \"Light\"\nkind = \"on-off-light\"\n\
              mapping = {{ source = \"x\" }}\n"
         ));

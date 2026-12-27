@@ -11,7 +11,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-matter-rs-config = { path = "..", features = ["role-bridge", "role-controller", "adapter-mqtt"] }
+matter-rs-config = { path = "..", features = ["role-bridge", "role-controller", "adapter-mqtt", "adapter-process"] }
 
 # A workspace of its own: the fuzz crate needs a nightly toolchain and libFuzzer, so it stays
 # out of the main workspace (which also lists it under `exclude`).

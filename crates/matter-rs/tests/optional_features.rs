@@ -176,13 +176,11 @@ fn process_config(directory: &Path) -> PathBuf {
     let output = run(matter_rs().arg("init").arg("--output").arg(&path));
     assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
     let mut text = fs::read_to_string(&path).expect("read the starter configuration");
-    text.push_str(
-        "
-[adapters.lamp]
-kind = \"process\"
-command = \"/opt/lamp/adapter\"
-",
-    );
+    // An absolute path, which on Windows has a drive.
+    let root = if cfg!(windows) { "C:" } else { "" };
+    text.push_str(&format!(
+        "\n[adapters.lamp]\nkind = \"process\"\ncommand = \"{root}/opt/lamp/adapter\"\n"
+    ));
     fs::write(&path, text).expect("write the configuration");
     path
 }
