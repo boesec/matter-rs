@@ -1746,3 +1746,150 @@ async fn a_part_that_still_finds_no_room_is_logged_once_and_dropped_when_not_wan
     host.stop().await;
     bridge.stop().await;
 }
+
+/// Another administrator removes the controller's fabric from this node, and the fabric
+/// table has no room for it: until it is back, no node is subscribed or reachable anywhere,
+/// the state says why, and the log says each change once.
+#[tokio::test(start_paused = true)]
+async fn without_the_controllers_fabric_no_node_is_reachable_until_it_is_back() {
+    let lines = Lines::default();
+    let subscriber = {
+        let lines = lines.clone();
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || lines.clone())
+            .finish()
+    };
+    // As in the test above: with a second dispatcher every one is asked.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let said = |what: &str| {
+        let bytes = lines.0.lock().unwrap_or_else(PoisonError::into_inner);
+        String::from_utf8_lossy(&bytes).matches(what).count()
+    };
+
+    let mut world = World::new();
+    let host = world.start().await;
+    let service = host.service();
+    let bridge = BridgeSide::start(Arc::new(MemoryStorage::new()), &world.hub).await;
+    let devices = world.devices();
+    let device = world.fake.add_device(lamp(1, false));
+    let node = commission_with(
+        &service,
+        &device,
+        Some("Hall"),
+        ExposureArgs {
+            bridged: Some(BridgedArg::Endpoints(vec![1])),
+            ..ExposureArgs::default()
+        },
+    )
+    .await;
+    shown(&devices, node, |state| {
+        state.reachable && on(state).is_some()
+    })
+    .await;
+    let endpoint = bridge.bridged(node, 1).await;
+    bridge
+        .until("reachable", |bridge| {
+            bridge.reachable(endpoint) == Some(Value::Bool(true))
+        })
+        .await;
+    let state = service.state().await;
+    assert_eq!(state["reason"], json!(null), "{state}");
+    assert_eq!(state["nodes"]["subscribed"], 1, "{state}");
+
+    // The fabric is removed and cannot return: the table is full.
+    world.fake.set_fabric_table_full(true);
+    world.fake.remove_controller_fabric();
+
+    // The adapters (MQTT) and the fabrics the part is bridged on to.
+    let state = shown(&devices, node, |state| !state.reachable).await;
+    assert!(on(&state).is_some(), "the last values stay");
+    bridge
+        .until("unreachable", |bridge| {
+            bridge.reachable(endpoint) == Some(Value::Bool(false))
+        })
+        .await;
+    assert_eq!(
+        devices.set(NodeId::new(node), EP1, &set_on(true)).await,
+        Err(SetError::Unreachable)
+    );
+    // The operator's interface, which the command line and the management API share.
+    let detail = service.call(Request::Node(node)).await.expect("the node");
+    assert_eq!(detail["state"], "unreachable", "{detail}");
+    let mut state = service.state().await;
+    for _ in 0..100_000 {
+        if state["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("full"))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        state = service.state().await;
+    }
+    assert_eq!(state["state"], "running", "{state}");
+    let reason = state["reason"].as_str().expect("a reason");
+    assert!(
+        reason.contains("fabric table of the node is full"),
+        "{reason}"
+    );
+    assert_eq!(state["nodes"]["subscribed"], 0, "{state}");
+    assert_eq!(state["nodes"]["by_state"]["unreachable"], 1, "{state}");
+    let (summary, why) = service.summary();
+    assert_eq!(summary, "running");
+    assert_eq!(why.as_deref(), Some(reason));
+    // A commissioning is refused by name, and the device is not touched.
+    let other = world.fake.add_device(lamp(2, false));
+    let refused = service
+        .call(Request::Commission {
+            code: other.manual_code(),
+            label: None,
+            exposure: ExposureArgs::default(),
+            over: None,
+            wifi: None,
+        })
+        .await;
+    match refused {
+        Err(failure) => assert_eq!(failure.code, ErrorCode::ControllerUnavailable, "{failure}"),
+        Ok(started) => {
+            let end = ended(&service, started["id"].as_u64().expect("an id")).await;
+            assert_eq!(end["state"], "failed", "{end}");
+            assert_eq!(end["error"]["code"], "controller_unavailable", "{end}");
+        }
+    }
+    assert!(other.is_commissionable());
+
+    // It stays so, without a line more in the log, however long it takes.
+    for _ in 0..600 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        world.fake.advance(Duration::from_secs(1));
+    }
+    assert!(!shown(&devices, node, |_| true).await.reachable);
+    assert_eq!(said("removed the controller's fabric from this node"), 1);
+    assert_eq!(said("the fabric table of the node is full"), 1);
+    assert_eq!(said("installed again on this node"), 0);
+
+    // Room in the table: the fabric returns and the node with it, without a restart.
+    world.fake.set_fabric_table_full(false);
+    shown(&devices, node, |state| state.reachable).await;
+    bridge
+        .until("reachable again", |bridge| {
+            bridge.reachable(endpoint) == Some(Value::Bool(true))
+        })
+        .await;
+    let detail = service.call(Request::Node(node)).await.expect("the node");
+    assert_eq!(detail["state"], "subscribed", "{detail}");
+    let state = service.state().await;
+    assert_eq!(state["reason"], json!(null), "{state}");
+    assert_eq!(state["nodes"]["subscribed"], 1, "{state}");
+    assert_eq!(
+        devices.set(NodeId::new(node), EP1, &set_on(true)).await,
+        Ok(())
+    );
+    assert_eq!(said("installed again on this node"), 1);
+    assert_eq!(said("removed the controller's fabric from this node"), 1);
+    host.stop().await;
+    bridge.stop().await;
+}

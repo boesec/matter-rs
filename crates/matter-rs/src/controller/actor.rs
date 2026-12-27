@@ -107,6 +107,11 @@ pub(super) fn engine_failure(error: &EngineError) -> Failure {
             ErrorCode::ControllerUnavailable,
             "the controller is not running",
         ),
+        EngineError::FabricMissing => Failure::new(
+            ErrorCode::ControllerUnavailable,
+            "the controller's fabric was removed from this node by another administrator and is \
+             not installed again yet; the state of the controller says why",
+        ),
         EngineError::CapacityExceeded { .. } => Failure::new(ErrorCode::Busy, error.to_string()),
         EngineError::Storage(_) => Failure::new(ErrorCode::Storage, chain(error)),
         EngineError::NodeUnreachable(node) => Failure::new(
@@ -259,6 +264,26 @@ pub(super) fn unknown_node(node: u64) -> Failure {
     .with("node", json!(node))
 }
 
+/// What the state says from the removal of the controller's fabric until it is back.
+const FABRIC_REMOVED: &str = "the controller's fabric was removed from this node by another \
+                              administrator; it is being installed again";
+
+/// Why the controller's fabric could not be installed again, for the log and the state.
+fn fabric_problem(error: &EngineError) -> String {
+    match error {
+        EngineError::CapacityExceeded { .. } => String::from(
+            "the controller's fabric was removed from this node and cannot be installed again: \
+             the fabric table of the node is full; remove one of the paired ecosystems to make \
+             room",
+        ),
+        other => format!(
+            "the controller's fabric was removed from this node and could not be installed \
+             again: {}",
+            chain(other)
+        ),
+    }
+}
+
 /// The kind of an engine event, which is all the log says about one: a report carries
 /// attribute values.
 const fn event_kind(event: &ControllerEvent) -> &'static str {
@@ -269,6 +294,9 @@ const fn event_kind(event: &ControllerEvent) -> &'static str {
         ControllerEvent::SubscriptionEstablished { .. } => "subscription-established",
         ControllerEvent::SubscriptionLost { .. } => "subscription-lost",
         ControllerEvent::NodeAnnounced { .. } => "node-announced",
+        ControllerEvent::FabricLost => "fabric-lost",
+        ControllerEvent::FabricRestoreFailed { .. } => "fabric-restore-failed",
+        ControllerEvent::FabricRestored => "fabric-restored",
         ControllerEvent::Stopped(_) => "stopped",
         _ => "other",
     }
@@ -474,6 +502,29 @@ impl Actor {
                 {
                     self.update(|commissioning| commissioning.findings = findings);
                 }
+            }
+            RegistryEvent::Engine(ControllerEvent::FabricLost) => {
+                warn!(
+                    "another administrator removed the controller's fabric from this node: no \
+                     device is reachable until it is installed again, which the controller does \
+                     by itself; to give the controller up, set `mode = \"bridge\"`"
+                );
+                self.shared.health().fabric_problem = Some(String::from(FABRIC_REMOVED));
+            }
+            RegistryEvent::Engine(ControllerEvent::FabricRestoreFailed { error }) => {
+                let reason = fabric_problem(&error);
+                warn!(
+                    "{reason}; the controller tries again with a growing delay, and its devices \
+                     stay unreachable until then"
+                );
+                self.shared.health().fabric_problem = Some(reason);
+            }
+            RegistryEvent::Engine(ControllerEvent::FabricRestored) => {
+                info!(
+                    "the controller's fabric is installed again on this node; its devices are \
+                     subscribed again"
+                );
+                self.shared.health().fabric_problem = None;
             }
             // By its kind only: a report carries attribute values.
             RegistryEvent::Engine(event) => {

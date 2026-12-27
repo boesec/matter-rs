@@ -392,7 +392,8 @@ fn refused(status: PeerStatus) -> Result<(), SetError> {
 
 fn engine_error(error: &EngineError) -> SetError {
     match error {
-        EngineError::NodeUnreachable(_) => SetError::Unreachable,
+        // Without the controller's fabric no device is reachable.
+        EngineError::NodeUnreachable(_) | EngineError::FabricMissing => SetError::Unreachable,
         EngineError::InteractionRefused { status, .. } => SetError::Refused(status.code),
         EngineError::NotRunning => SetError::NotRunning,
         EngineError::CapacityExceeded { .. } => SetError::Busy,

@@ -1984,6 +1984,11 @@ components:
             the bridge runs.
         reason:
           type: [string, "null"]
+          description: |
+            Why the controller is `failed`. Also set while it is `running` without its fabric:
+            another administrator removed the controller's fabric from this node and it is not
+            installed again yet (for example because the fabric table is full). No node is
+            subscribed until it is null again.
         fabric:
           description: The controller's fabric; null when it could not be started.
           oneOf:

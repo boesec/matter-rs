@@ -514,6 +514,38 @@ the reason, and every other request is answered `controller_unavailable`. A stat
 that stops taking writes and a ledger that cannot be reached are shown in the same place while
 the controller goes on with what it has.
 
+### Do not remove the controller's fabric from this node
+
+The controller's own fabric is one of the fabrics of this node, beside those of the ecosystems
+the node is paired with. Each of those ecosystems is an administrator of the node, lists all
+its fabrics (as "connected services" or similar) and can remove any of them, the controller's
+included. It is listed there with the label `controller.fabric_label` gives it, `matter-rs` by
+default; with `fabric_label = ""` it has no label and is told by its vendor id only.
+
+**Do not remove it there.** The controller needs that fabric to reach every one of its
+devices, so it does not accept the removal:
+
+- It notices the removal at once, says so in the log, and installs the same fabric again from
+  its own record in the state directory, as a start of the service does. The devices are
+  subscribed again without a restart; nothing is commissioned again.
+- Until the fabric is back, no device of the controller is subscribed or reachable: the nodes
+  are `unreachable` in `matter-rs nodes` and the management API, their `reachable` item on the
+  broker is false, their parts on the bridge are not reachable, and requests are answered
+  `controller_unavailable`. The state of the controller stays `running`, and its `reason` says
+  that the fabric is missing and why.
+- When the fabric table of the node is full at that moment (the removing ecosystem, or another
+  one, took the place), the log and the `reason` say so, and the fabric returns once a place
+  is free: remove one of the paired ecosystems.
+- A fabric that cannot be installed, or that is removed again right away, is tried again with
+  a growing delay, from a second up to five minutes. The log has one line per change, not one
+  per attempt.
+- The other fabrics of the node, their sessions and their subscriptions are not touched by any
+  of this.
+
+To give the controller up, set `mode = "bridge"` (see
+[Changing the mode on a state directory](#changing-the-mode-on-a-state-directory)); removing
+its fabric in another ecosystem's app does not do that.
+
 ## What is logged
 
 The log names nodes, states, steps and counts. It never contains a pairing code, a passcode, a

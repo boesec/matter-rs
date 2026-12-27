@@ -440,6 +440,9 @@ struct Health {
     phase: Phase,
     /// The controller's fabric, once it started.
     fabric: Option<ControllerFabricInfo>,
+    /// Why the controller's fabric is missing on the node, while it is: another administrator
+    /// removed it and it is not installed again yet.
+    fabric_problem: Option<String>,
     /// The last failure to write the registry, with its time.
     storage_error: Option<(SystemTime, String)>,
     /// The records that could not be read when the registry was loaded.
@@ -973,7 +976,8 @@ impl ControllerService {
     }
 
     /// The controller's state and capacity. Always answers, also when the controller is not
-    /// running: then it says why.
+    /// running: then it says why. A controller that runs while its fabric is missing on the
+    /// node says that as the reason too.
     pub(crate) async fn state(&self) -> Value {
         // The counts come from the actor; without it there are none.
         let nodes = self.ask(Op::Counts).await.ok();
@@ -985,7 +989,7 @@ impl ControllerService {
             .map(|commissioning| commissioning.to_json());
         let health = self.shared.health();
         let (state, reason) = match &health.phase {
-            Phase::Running => ("running", None),
+            Phase::Running => ("running", health.fabric_problem.clone()),
             Phase::Failed(reason) => ("failed", Some(reason.clone())),
             Phase::Stopping => ("stopping", None),
             Phase::Stopped => ("stopped", None),
@@ -1052,11 +1056,12 @@ impl ControllerService {
     }
 
     /// The controller in one line for the service's status: its state and, when it is not
-    /// running, why.
+    /// running or runs without its fabric, why.
     #[cfg(any(feature = "mgmt-api", test))]
     pub(crate) fn summary(&self) -> (&'static str, Option<String>) {
-        match &self.shared.health().phase {
-            Phase::Running => ("running", None),
+        let health = self.shared.health();
+        match &health.phase {
+            Phase::Running => ("running", health.fabric_problem.clone()),
             Phase::Failed(reason) => ("failed", Some(reason.clone())),
             Phase::Stopping => ("stopping", None),
             Phase::Stopped => ("stopped", None),
@@ -1124,6 +1129,7 @@ impl Host {
             health: Mutex::new(Health {
                 phase: Phase::Running,
                 fabric,
+                fabric_problem: None,
                 storage_error: None,
                 unreadable_records: Vec::new(),
                 removals: VecDeque::new(),
@@ -1167,6 +1173,7 @@ impl Host {
                     health: Mutex::new(Health {
                         phase: Phase::Failed(reason),
                         fabric: None,
+                        fabric_problem: None,
                         storage_error: None,
                         unreadable_records: Vec::new(),
                         removals: VecDeque::new(),
