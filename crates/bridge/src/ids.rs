@@ -42,6 +42,10 @@ pub mod device_type {
     pub const WINDOW_COVERING: (DeviceTypeId, u16) = (DeviceTypeId::new(0x0202), 6);
     /// Thermostat.
     pub const THERMOSTAT: (DeviceTypeId, u16) = (DeviceTypeId::new(0x0301), 6);
+    /// Electrical Sensor, a utility device type: an endpoint carries it beside the device
+    /// type that says what it is. No kind of the bridge; a part names it as a further device
+    /// type ([`PartSpec::device_types`](crate::PartSpec)).
+    pub const ELECTRICAL_SENSOR: (DeviceTypeId, u16) = (DeviceTypeId::new(0x0510), 1);
 }
 
 /// Identify cluster (`clusters/Identify.xml`, revision 6).
@@ -565,6 +569,90 @@ pub mod thermostat {
     pub const RAISE_LOWER_COOL: u8 = 1;
     /// `SetpointRaiseLower` mode `Both`.
     pub const RAISE_LOWER_BOTH: u8 = 2;
+}
+
+/// Electrical Power Measurement cluster (`clusters/ElectricalPowerMeasurement.xml`,
+/// revision 3). No kind of the bridge serves it: these are the ids a part needs that passes
+/// the cluster of a device on as an extra cluster.
+pub mod electrical_power_measurement {
+    use super::{AttributeId, ClusterId, EventId};
+
+    /// The cluster id.
+    pub const CLUSTER: ClusterId = ClusterId::new(0x0090);
+    /// Feature `DirectCurrent` (bit 0).
+    pub const FEATURE_DIRECT_CURRENT: u32 = 1 << 0;
+    /// Feature `AlternatingCurrent` (bit 1). A cluster has it, `DirectCurrent` or both.
+    pub const FEATURE_ALTERNATING_CURRENT: u32 = 1 << 1;
+    /// Feature `Harmonics` (bit 3): `HarmonicCurrents` is mandatory.
+    pub const FEATURE_HARMONICS: u32 = 1 << 3;
+    /// Feature `PowerQuality` (bit 4): `HarmonicPhases` is mandatory.
+    pub const FEATURE_POWER_QUALITY: u32 = 1 << 4;
+    /// `PowerMode`, mandatory.
+    pub const POWER_MODE: AttributeId = AttributeId::new(0x0000);
+    /// `NumberOfMeasurementTypes`, mandatory.
+    pub const NUMBER_OF_MEASUREMENT_TYPES: AttributeId = AttributeId::new(0x0001);
+    /// `Accuracy`, mandatory: a list of `MeasurementAccuracyStruct`.
+    pub const ACCURACY: AttributeId = AttributeId::new(0x0002);
+    /// `Ranges`, optional; a cluster that has it emits `MeasurementPeriodRanges`.
+    pub const RANGES: AttributeId = AttributeId::new(0x0003);
+    /// `ActivePower`, mandatory, in milliwatts, nullable.
+    pub const ACTIVE_POWER: AttributeId = AttributeId::new(0x0008);
+    /// `HarmonicCurrents`, with the feature `Harmonics`.
+    pub const HARMONIC_CURRENTS: AttributeId = AttributeId::new(0x000F);
+    /// `HarmonicPhases`, with the feature `PowerQuality`.
+    pub const HARMONIC_PHASES: AttributeId = AttributeId::new(0x0010);
+    /// `MeasurementPeriodRanges` event, of a cluster with `Ranges`.
+    pub const MEASUREMENT_PERIOD_RANGES: EventId = EventId::new(0x00);
+}
+
+/// Electrical Energy Measurement cluster (`clusters/ElectricalEnergyMeasurement.xml`,
+/// revision 2). No kind of the bridge serves it; see [`electrical_power_measurement`].
+pub mod electrical_energy_measurement {
+    use super::{AttributeId, ClusterId, EventId};
+
+    /// The cluster id.
+    pub const CLUSTER: ClusterId = ClusterId::new(0x0091);
+    /// Feature `ImportedEnergy` (bit 0). A cluster has it, `ExportedEnergy` or both.
+    pub const FEATURE_IMPORTED: u32 = 1 << 0;
+    /// Feature `ExportedEnergy` (bit 1).
+    pub const FEATURE_EXPORTED: u32 = 1 << 1;
+    /// Feature `CumulativeEnergy` (bit 2). A cluster has it, `PeriodicEnergy` or both.
+    pub const FEATURE_CUMULATIVE: u32 = 1 << 2;
+    /// Feature `PeriodicEnergy` (bit 3).
+    pub const FEATURE_PERIODIC: u32 = 1 << 3;
+    /// `Accuracy`, mandatory: one `MeasurementAccuracyStruct`.
+    pub const ACCURACY: AttributeId = AttributeId::new(0x0000);
+    /// `CumulativeEnergyImported`, with `ImportedEnergy` and `CumulativeEnergy`.
+    pub const CUMULATIVE_ENERGY_IMPORTED: AttributeId = AttributeId::new(0x0001);
+    /// `CumulativeEnergyExported`, with `ExportedEnergy` and `CumulativeEnergy`.
+    pub const CUMULATIVE_ENERGY_EXPORTED: AttributeId = AttributeId::new(0x0002);
+    /// `PeriodicEnergyImported`, with `ImportedEnergy` and `PeriodicEnergy`.
+    pub const PERIODIC_ENERGY_IMPORTED: AttributeId = AttributeId::new(0x0003);
+    /// `PeriodicEnergyExported`, with `ExportedEnergy` and `PeriodicEnergy`.
+    pub const PERIODIC_ENERGY_EXPORTED: AttributeId = AttributeId::new(0x0004);
+    /// `CumulativeEnergyMeasured` event, mandatory with `CumulativeEnergy`.
+    pub const CUMULATIVE_ENERGY_MEASURED: EventId = EventId::new(0x00);
+    /// `PeriodicEnergyMeasured` event, mandatory with `PeriodicEnergy`.
+    pub const PERIODIC_ENERGY_MEASURED: EventId = EventId::new(0x01);
+}
+
+/// Power Topology cluster (`clusters/PowerTopology.xml`, revision 1): which endpoints the
+/// power an endpoint measures flows to or from. No kind of the bridge serves it; see
+/// [`electrical_power_measurement`].
+pub mod power_topology {
+    use super::ClusterId;
+
+    /// The cluster id.
+    pub const CLUSTER: ClusterId = ClusterId::new(0x009C);
+    /// Feature `NodeTopology` (bit 0): the whole node.
+    pub const FEATURE_NODE: u32 = 1 << 0;
+    /// Feature `TreeTopology` (bit 1): the endpoint itself and the endpoints below it. The
+    /// cluster has no attribute with it.
+    pub const FEATURE_TREE: u32 = 1 << 1;
+    /// Feature `SetTopology` (bit 2): the endpoints `AvailableEndpoints` lists.
+    pub const FEATURE_SET: u32 = 1 << 2;
+    /// Feature `DynamicPowerFlow` (bit 3): the endpoints `ActiveEndpoints` lists.
+    pub const FEATURE_DYNAMIC_POWER_FLOW: u32 = 1 << 3;
 }
 
 /// Bridged Device Basic Information cluster (`clusters/BridgedDeviceBasicInformationCluster.xml`,

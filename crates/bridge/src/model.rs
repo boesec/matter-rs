@@ -10,7 +10,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
-use matter_rs_engine::{AttributeId, ClusterDescription, ClusterId, EventId, Value, VendorId};
+use matter_rs_engine::{
+    AttributeId, ClusterDescription, ClusterId, DeviceType, EventId, Value, VendorId,
+};
 
 use crate::error::Error;
 use crate::ids::{
@@ -435,6 +437,15 @@ pub struct PartSpec {
     /// [`Attribute::Raw`]. Every listed attribute needs an initial value; the clusters of the kind,
     /// the Descriptor and the Bridged Device Basic Information clusters cannot be listed here.
     pub extra_clusters: Vec<ClusterDescription>,
+    /// Device types the endpoint of the part carries beside the one of its kind: utility
+    /// device types such as the Electrical Sensor
+    /// ([`ids::device_type::ELECTRICAL_SENSOR`](crate::ids::device_type::ELECTRICAL_SENSOR))
+    /// of a plug that measures, which add something to an endpoint without saying what it
+    /// is. The Descriptor lists them after the device type of the kind. The clusters such a
+    /// device type requires are [`extra_clusters`](Self::extra_clusters) of the part: the
+    /// bridge serves what the part lists and adds nothing of its own. Empty for most parts;
+    /// the device type of the kind and the Bridged Node cannot be listed here.
+    pub device_types: Vec<DeviceType>,
     /// How long a window covering whose movement the bridge derives may move without a position
     /// report before the bridge ends the movement; `None` is [`DEFAULT_TRAVEL_TIMEOUT`].
     /// Meaningless for other parts and for coverings with [`PartFeature::MovementReports`],
@@ -456,6 +467,7 @@ impl PartSpec {
             name: None,
             tags: Vec::new(),
             extra_clusters: Vec::new(),
+            device_types: Vec::new(),
             travel_timeout: None,
         }
     }
@@ -499,6 +511,13 @@ impl PartSpec {
     #[must_use]
     pub fn with_extra_cluster(mut self, cluster: ClusterDescription) -> Self {
         self.extra_clusters.push(cluster);
+        self
+    }
+
+    /// Adds a device type the endpoint carries beside the one of its kind.
+    #[must_use]
+    pub fn with_device_type(mut self, device_type: DeviceType) -> Self {
+        self.device_types.push(device_type);
         self
     }
 }

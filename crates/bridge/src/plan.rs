@@ -307,11 +307,14 @@ pub(crate) fn plan_device_with(
     for (index, (part, clusters)) in spec.parts.iter().zip(parts.drain(..)).enumerate() {
         // Parts are bounded by `MAX_PARTS`, so the index fits.
         let part_index = PartIndex::try_from(index).unwrap_or(PartIndex::MAX);
-        let device_types = if composed {
-            alloc::vec![part.kind.device_type()]
-        } else {
-            alloc::vec![part.kind.device_type(), bridged_node()]
-        };
+        // The kind, what the part carries beside it, and on a top endpoint the Bridged Node.
+        let mut device_types =
+            Vec::with_capacity(1 + part.device_types.len() + usize::from(!composed));
+        device_types.push(part.kind.device_type());
+        device_types.extend(part.device_types.iter().copied());
+        if !composed {
+            device_types.push(bridged_node());
+        }
         let values = resolve_values(
             spec,
             Some(part_index),
@@ -388,6 +391,26 @@ fn validate_spec(spec: &DeviceSpec, specs: &mut SharedSpecs) -> Result<(), Error
                 key: spec.key.clone(),
                 reason: alloc::format!("part {index} {reason}"),
             });
+        }
+        for (i, further) in part.device_types.iter().enumerate() {
+            let reserved = further.id == part.kind.device_type().id
+                || further.id == device_type::BRIDGED_NODE.0;
+            if reserved {
+                return Err(Error::InvalidSpec {
+                    key: spec.key.clone(),
+                    reason: alloc::format!(
+                        "part {index} lists device type {} as a further device type, but the \
+                         bridge gives it to the endpoint itself",
+                        further.id
+                    ),
+                });
+            }
+            if part.device_types[..i].iter().any(|d| d.id == further.id) {
+                return Err(Error::InvalidSpec {
+                    key: spec.key.clone(),
+                    reason: alloc::format!("part {index} lists device type {} twice", further.id),
+                });
+            }
         }
         let own = specs.part(part);
         for (i, extra) in part.extra_clusters.iter().enumerate() {
