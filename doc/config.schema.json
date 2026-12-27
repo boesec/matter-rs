@@ -416,6 +416,13 @@
               "description": "Seconds between keep-alive pings when nothing else is sent; `0` switches them off.",
               "default": 30
             },
+            "stats_interval": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0,
+              "description": "Seconds between two messages with the statistics of the service (memory, processor use,\nuptime, counts of fabrics, endpoints, nodes and adapters), one retained JSON object on\n`<name>/maintenance/stats`. `0` switches them off and deletes the message of an earlier\nrun. The fields are listed in `doc/mqtt.md`.",
+              "default": 60
+            },
             "reconnect": {
               "$ref": "#/$defs/Reconnect",
               "description": "How the adapter reconnects after the broker connection was lost."

@@ -1014,6 +1014,87 @@ fn a_restart_keeps_the_last_reported_state_and_the_device_reachable() {
     assert!(record.ends_with(&[0x01, 0x00]), "{record:?}");
 }
 
+/// The running service on a real engine publishes its statistics: the counts of this
+/// configuration and, on Linux, the memory and the processor use of the process. In
+/// controller mode the nodes are counted as well, and what the service runs for itself is no
+/// adapter. A reload that sets the interval to 0 deletes the message.
+#[cfg(all(unix, feature = "adapter-mqtt"))]
+#[test]
+fn the_service_publishes_its_statistics_until_they_are_switched_off() {
+    use common::client::{Session, TestClient};
+
+    const TOPIC: &str = "matter/maintenance/stats";
+
+    let port = common::broker::start_broker();
+    let directory = scratch("statistics");
+    let config = write_config(&directory, "text", "info");
+    let base = fs::read_to_string(&config).expect("read the configuration");
+    let write = |interval: u32| {
+        write_private(
+            &config,
+            &format!(
+                "{base}\n[adapters.home]\nkind = \"mqtt\"\nurl = \"mqtt://127.0.0.1:{port}\"\n\
+                 stats_interval = {interval}\n{}",
+                device("lamp")
+            ),
+        );
+    };
+    write(1);
+    let session = Session::default().subscribe(TOPIC);
+    let watcher = TestClient::connect("watcher", port, session, START_TIMEOUT)
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    let service = Service::start(&config);
+    let receive = |deadline: Instant| {
+        let (topic, payload) = watcher
+            .receive(deadline)
+            .unwrap_or_else(|failure| panic!("{failure}; {}", service.describe()));
+        assert_eq!(topic, TOPIC);
+        payload
+    };
+
+    // The controller loads its nodes beside the adapters, and the processor use needs a
+    // second message: wait for the first object that has everything.
+    let deadline = Instant::now() + START_TIMEOUT;
+    let object = loop {
+        let payload = receive(deadline);
+        let object: serde_json::Value = serde_json::from_str(&payload)
+            .unwrap_or_else(|error| panic!("no JSON ({error}): {payload}"));
+        let measured = !cfg!(target_os = "linux") || object.get("cpu").is_some();
+        if measured && object.get("nodes").is_some() == controller_mode() {
+            break object;
+        }
+    };
+    assert_eq!(object["adapters"], 1, "{object}");
+    assert_eq!(object["adapters_healthy"], 1, "{object}");
+    assert_eq!(object["fabrics"], 0, "{object}");
+    // One light; the derived limit leaves room for 16 more endpoints.
+    assert_eq!(object["endpoints"], 1, "{object}");
+    assert_eq!(object["endpoints_max"], 17, "{object}");
+    if controller_mode() {
+        assert_eq!(object["nodes"], 0, "{object}");
+        assert_eq!(object["nodes_reachable"], 0, "{object}");
+    }
+    if cfg!(target_os = "linux") {
+        // A service takes some megabytes, whatever the build.
+        let rss = object["rss"].as_u64().expect("the memory is known");
+        assert!((1 << 20..1 << 30).contains(&rss), "{object}");
+    }
+    let fields = object.as_object().expect("an object");
+    assert!(
+        fields.values().all(serde_json::Value::is_number),
+        "{object}"
+    );
+
+    write(0);
+    service.signal("HUP");
+    let deadline = Instant::now() + START_TIMEOUT;
+    while !receive(deadline).is_empty() {}
+
+    service.signal("TERM");
+    let (status, lines, _) = service.wait_exit(STOP_TIMEOUT);
+    assert_eq!(status.code(), Some(0), "{}", lines.join("\n"));
+}
+
 /// A reload applies a new `log.level` at once: no debug line before it, debug lines after it, no
 /// restart asked for, and the level goes down again the same way.
 #[cfg(unix)]

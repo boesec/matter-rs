@@ -21,6 +21,8 @@ pub const DEFAULT_KEEP_ALIVE: u16 = 30;
 pub const DEFAULT_RECONNECT_INITIAL: f64 = 1.0;
 /// The default longest reconnect delay in seconds.
 pub const DEFAULT_RECONNECT_MAX: f64 = 60.0;
+/// The default interval of the statistics in seconds.
+pub const DEFAULT_STATS_INTERVAL: u32 = 60;
 /// The port of `mqtt://` when the URL names none.
 pub const DEFAULT_PORT: u16 = 1883;
 /// The port of `mqtts://` when the URL names none.
@@ -121,6 +123,12 @@ pub struct Config {
     /// Seconds between keep-alive pings when nothing else is sent; `0` switches them off.
     #[serde(default = "default_keep_alive")]
     pub keep_alive: u16,
+    /// Seconds between two messages with the statistics of the service (memory, processor use,
+    /// uptime, counts of fabrics, endpoints, nodes and adapters), one retained JSON object on
+    /// `<name>/maintenance/stats`. `0` switches them off and deletes the message of an earlier
+    /// run. The fields are listed in `doc/mqtt.md`.
+    #[serde(default = "default_stats_interval")]
+    pub stats_interval: u32,
     /// How the adapter reconnects after the broker connection was lost.
     #[serde(default)]
     pub reconnect: Reconnect,
@@ -166,6 +174,10 @@ const fn default_true() -> bool {
 
 const fn default_keep_alive() -> u16 {
     DEFAULT_KEEP_ALIVE
+}
+
+const fn default_stats_interval() -> u32 {
+    DEFAULT_STATS_INTERVAL
 }
 
 const fn default_reconnect_initial() -> f64 {
@@ -636,6 +648,20 @@ mod tests {
         assert_eq!(config.reconnect.max, 60.0);
         assert_eq!(config.client_id("home"), "matter-rs-home");
         assert!(config.check().is_empty(), "{:?}", config.check());
+    }
+
+    #[test]
+    fn the_statistics_interval_is_a_minute_unless_set() {
+        assert_eq!(config("url = \"mqtt://b\"\n").stats_interval, 60);
+        for seconds in [0, 1, 3600] {
+            let set = config(&format!("url = \"mqtt://b\"\nstats_interval = {seconds}\n"));
+            assert_eq!(set.stats_interval, seconds);
+            assert!(set.check().is_empty(), "{:?}", set.check());
+        }
+        for bad in ["-1", "1.5", "\"60\"", "4294967296"] {
+            let text = format!("url = \"mqtt://b\"\nstats_interval = {bad}\n");
+            assert!(toml::from_str::<Config>(&text).is_err(), "{bad}");
+        }
     }
 
     #[test]

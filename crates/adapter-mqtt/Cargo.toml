@@ -57,7 +57,8 @@ matter-rs-adapter-api = { workspace = true, features = ["std", "role-bridge", "t
 matter-rs-controller = { workspace = true, features = ["std"] }
 # An in-process MQTT broker for the integration tests, from the same project as the client.
 rumqttd = { workspace = true }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "macros", "net", "io-util"] }
+# `test-util` pauses the clock in the unit tests of the statistics.
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "macros", "net", "io-util", "test-util"] }
 proptest = { workspace = true }
 toml = { workspace = true }
 
