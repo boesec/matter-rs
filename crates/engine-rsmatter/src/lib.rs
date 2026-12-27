@@ -608,7 +608,7 @@
 //! # Groups
 //!
 //! With the Cargo feature `groups` the node takes part in Matter's group communication; without
-//! it nothing of it is built, [`Capabilities::groups`] is `None` and an endpoint described with
+//! it nothing of it is built, [`Capabilities::groups`](matter_rs_engine::Capabilities::groups) is `None` and an endpoint described with
 //! `groups` is refused as unsupported.
 //!
 //! - **The cluster.** An endpoint whose description sets `groups` gets the Groups cluster
@@ -624,7 +624,7 @@
 //!   by a build without the feature loads with empty tables.
 //! - **Limits.** They are Cargo features of rs-matter, and this crate selects the largest
 //!   there are: 32 groups and 5 group key sets for a fabric, and **5 endpoints in one group**.
-//!   [`Capabilities::groups`] names the first and the last; an `AddGroup` beyond one of them
+//!   [`Capabilities::groups`](matter_rs_engine::Capabilities::groups) names the first and the last; an `AddGroup` beyond one of them
 //!   answers `ResourceExhausted`. A larger group needs a change in rs-matter.
 //! - **Multicast.** A group has an IPv6 multicast address made of the fabric id and the group
 //!   id. rs-matter tells the module `multicast` which addresses the node's groups have; it

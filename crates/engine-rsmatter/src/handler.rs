@@ -121,9 +121,20 @@ impl<'a> DynamicHandler<'a> {
         let identifying = Identifying(self.table.borrow().identifying(ctx.cmd().endpoint_id));
         // The cluster has no attribute that changes, and its reads are answered from the
         // table: the data version of this handler is never looked at.
+        let changes_the_table = matches!(ctx.cmd().cmd_id, 0x00 | 0x03 | 0x04 | 0x05);
         GroupsHandler::new_with_identify(Dataver::new(0), self.matter, &identifying)
             .adapt()
-            .invoke(ctx, reply)
+            .invoke(&ctx, reply)?;
+        if changes_the_table {
+            // AddGroup, RemoveGroup, RemoveAllGroups and AddGroupIfIdentifying change what
+            // the root endpoint shows as `GroupTable` of Group Key Management. rs-matter's
+            // handler does not say so, and a subscriber would keep the old table.
+            /// The Group Key Management cluster of the root endpoint and its `GroupTable`.
+            const GROUP_KEY_MANAGEMENT: u32 = 0x003F;
+            const GROUP_TABLE: u32 = 0x0001;
+            ctx.notify_attr_changed(0, GROUP_KEY_MANAGEMENT, GROUP_TABLE);
+        }
+        Ok(())
     }
 
     /// Waits for the product's response to `correlation`, at most for the timeout.

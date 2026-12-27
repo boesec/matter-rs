@@ -437,6 +437,25 @@ impl<C: Crypto> Controller<'_, C> {
             .await
     }
 
+    /// Sends `AddGroup` for `added` to the members of `group`: one group message, nothing
+    /// comes back.
+    async fn add_group_through_group(&self, group: u16, added: u16) -> Result<(), Error> {
+        let exchange = Exchange::initiate_group(self.matter, self.crypto, self.kv, FABRIC, group)?;
+        exchange
+            .group_invoke_with(|b| {
+                b.push()?
+                    .path_from(&CmdPath::new(None, Some(GROUPS), Some(0x00)))?
+                    .data(|w| {
+                        w.start_struct(&TLVTag::Context(CmdDataTag::Data as u8))?;
+                        w.u16(&TLVTag::Context(0), added)?;
+                        w.utf8(&TLVTag::Context(1), "")?;
+                        w.end_container()
+                    })?
+                    .end()
+            })
+            .await
+    }
+
     /// The clusters the node lists for `endpoint`: what its Descriptor answers as
     /// `ServerList`.
     fn server_list(&self, endpoint: EndpointId) -> Vec<u32> {
@@ -863,6 +882,50 @@ fn a_group_is_full_at_the_limit_the_engine_names() {
             let reached = controller.reached(usize::from(limit)).await;
             let expected: Vec<Reached> = (2..limit + 2).map(|n| command(n, ON)).collect();
             assert_eq!(reached, expected);
+            Ok(())
+        },
+    );
+}
+
+/// A command of the Groups cluster that arrives for a group is carried out on its members:
+/// a controller that may manage the group adds its members to a second group with one
+/// message. The product hears nothing of it.
+#[test]
+fn a_group_command_for_the_groups_cluster_reaches_the_members() {
+    const SECOND: u16 = 0x0201;
+    let state = State::new();
+    let lights = vec![light(id(2)), light(id(3)), light(id(4))];
+
+    life(
+        &test_only_crypto(),
+        &state,
+        lights,
+        Product::Answers,
+        async |controller| {
+            controller.provision(&[GROUP, SECOND]).await?;
+            let mut manage = AclEntry::new(None, Privilege::MANAGE, AuthMode::Group);
+            manage.add_subject(u64::from(GROUP)).unwrap();
+            controller.node.with_state(|state| {
+                let fabric = state.fabrics.fabric_mut(FABRIC).unwrap();
+                fabric.acl_add(manage).unwrap();
+            });
+            for endpoint in [2, 3] {
+                assert_eq!(
+                    controller.add_group(id(endpoint), GROUP, "").await?,
+                    SUCCESS
+                );
+            }
+            controller.add_group_through_group(GROUP, SECOND).await?;
+            controller.settle(id(4)).await?;
+            for endpoint in [2, 3] {
+                assert_eq!(
+                    controller.view_group(id(endpoint), SECOND).await?.0,
+                    SUCCESS,
+                    "endpoint {endpoint} is in the second group"
+                );
+            }
+            assert_eq!(controller.view_group(id(4), SECOND).await?.0, NOT_FOUND);
+            assert_eq!(controller.reached(1).await, [command(4, OFF)]);
             Ok(())
         },
     );
