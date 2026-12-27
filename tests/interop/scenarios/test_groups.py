@@ -30,7 +30,7 @@ import pytest
 from harness.chiptool import ChipTool
 from harness.config import INTEROP_ROOT, HarnessConfig
 from harness.devices import BridgedDevices
-from harness.docker import remove_volume
+from harness.docker import remove_volume, run_command
 from harness.mqtt import INSTANCE, SOURCE, MosquittoBroker, MqttServiceDut
 from harness.process import HarnessError, HarnessTimeout, ManagedProcess
 from harness.pythontc import PythonTestRunner
@@ -70,6 +70,20 @@ THERMOMETER = "thermometer"
 MEMBERS = (HALL, DESK, HEATER)
 OUTSIDER = PORCH
 LIGHTS_AND_PLUGS = (HALL, DESK, PORCH, HEATER)
+
+# The group the matter.js controller forms on its own fabric: other members, another key.
+MATTERJS_GROUP = 0x0102
+MATTERJS_GROUP_NAME = "Morning"
+MATTERJS_KEY_SET = 0x01A2
+MATTERJS_MEMBERS = (PORCH, HEATER)
+MATTERJS_OUTSIDERS = (HALL, DESK)
+# Why a group message of matter.js does not reach the members: matter.js sends every group
+# message privacy-enhanced (the P flag of the message header, with the message counter and the
+# node ids obfuscated), and the Matter engine neither sends nor reads such messages.
+NO_MESSAGE_PRIVACY = (
+    "rs-matter does not read privacy-enhanced messages, and matter.js sends every group message with the "
+    "privacy flag: the node drops the message before it knows the group"
+)
 
 PICS_FILE = INTEROP_ROOT / "pics" / "service-bridge-groups.pics"
 
@@ -125,6 +139,10 @@ class World:
         # with the redactor before any command line that carries it is logged.
         self.epoch_key = secrets.token_hex(16)
         redactor.add_secret(self.epoch_key)
+        self.matterjs_epoch_key = secrets.token_hex(16)
+        redactor.add_secret(self.matterjs_epoch_key)
+        self.matterjs_volume = config.volume_name("groups-matterjs")
+        self.matterjs_runs = 0
 
     def endpoint(self, device: str) -> int:
         return self.devices.endpoint(device)
@@ -138,6 +156,39 @@ class World:
 
     def on_off(self, device: str) -> bool:
         return self.tool.read_on_off(NODE_ID, self.endpoint(device))
+
+    def matterjs(self, step: str, *options: str, timeout: float = 300.0) -> ManagedProcess:
+        """One step of the matter.js group controller (``containers/matterjs/group-controller.mjs``)
+        on its own fabric, which lives in a volume for the steps of this module."""
+        self.matterjs_runs += 1
+        name = self.config.container_name(f"groups-matterjs-{self.matterjs_runs}")
+        command = run_command(
+            self.config.matterjs_image,
+            (
+                "node",
+                "group-controller.mjs",
+                f"--step={step}",
+                f"--group={MATTERJS_GROUP}",
+                f"--key-set={MATTERJS_KEY_SET}",
+                f"--epoch-key={self.matterjs_epoch_key}",
+                "--storage-path=/state",
+                *options,
+            ),
+            name=name,
+            mounts=((self.matterjs_volume, "/state", False),),
+            env={"MATTER_LOG_FORMAT": "plain"},
+        )
+        process = ManagedProcess(
+            f"matter.js group controller {step}",
+            command,
+            self.config.logs_dir / "groups-matterjs" / f"{self.matterjs_runs:02d}-{step}.log",
+            self.redactor,
+            self.logger,
+            container_name=name,
+        )
+        process.run(timeout)
+        process.expect_pattern(rf"^group-controller: {step} done$")
+        return process
 
 
 def publish_states(broker: MosquittoBroker) -> None:
@@ -208,6 +259,7 @@ def world(config: HarnessConfig, redactor: Redactor, harness_logger: logging.Log
         if dut is not None:
             dut.stop()
         remove_volume(tool.volume)
+        remove_volume(config.volume_name("groups-matterjs"))
         broker.remove()
         shutil.rmtree(work_dir, ignore_errors=True)
 
@@ -341,6 +393,57 @@ def test_groups_a_removed_member_is_left_alone(world: World) -> None:
             watcher.wait_for(rf"^{set_topic(HALL)} ", 3.0, since=since)
     finally:
         watcher.stop()
+
+
+def matterjs_switched(world: World, label: str, *options: str) -> None:
+    """The matter.js controller sends `on` to its group: its members get it, nobody else."""
+    for device in LIGHTS_AND_PLUGS:
+        world.broker.publish(f"{SOURCE}/status/{device}/on_off", "false", retain=True)
+    watcher = world.broker.subscribe(f"{SOURCE}/set/#", label)
+    try:
+        since = watcher.mark()
+        world.matterjs("send", "--command=on", *options)
+        for device in MATTERJS_MEMBERS:
+            watcher.wait_for(rf"^{set_topic(device)} true$", 15.0, since=since)
+        for device in MATTERJS_OUTSIDERS:
+            with pytest.raises(HarnessTimeout):
+                watcher.wait_for(rf"^{set_topic(device)} ", 2.0, since=since)
+    finally:
+        watcher.stop()
+
+
+def test_groups_matterjs_forms_a_group(world: World) -> None:
+    """A matter.js controller joins as a second fabric and forms a group of its own there: it
+    writes a key set and the key map, lets the group operate the node and adds a light and the
+    plug; the node keeps the membership and the name for that fabric."""
+    code = world.tool.open_commissioning_window(NODE_ID, (GROUPS_DISCRIMINATOR + 1) & 0xFFF)
+    members = ",".join(str(world.endpoint(device)) for device in MATTERJS_MEMBERS)
+    formed = world.matterjs(
+        "form", f"--pairing-code={code}", f"--label={MATTERJS_GROUP_NAME}", f"--members={members}", timeout=600.0
+    )
+    for device in MATTERJS_MEMBERS:
+        formed.expect_pattern(rf"^group-controller: add-group endpoint {world.endpoint(device)} status 0$")
+    viewed = world.matterjs("view", f"--members={members}")
+    for device in MATTERJS_MEMBERS:
+        viewed.expect_pattern(
+            rf'^group-controller: view-group endpoint {world.endpoint(device)} status 0 name "{MATTERJS_GROUP_NAME}"$'
+        )
+    # The groups of a fabric are its own: chip-tool's fabric still sees its group and no other.
+    table = world.chip("group-table", "groupkeymanagement", "read", "group-table", NODE_ID, 0)
+    assert group_table_endpoints(table.lines) == {world.endpoint(DESK), world.endpoint(HEATER)}, table.tail()
+
+
+@pytest.mark.xfail(strict=True, raises=HarnessTimeout, reason=NO_MESSAGE_PRIVACY)
+def test_groups_matterjs_switches_its_group(world: World) -> None:
+    """matter.js switches its group with one message, as it sends it."""
+    matterjs_switched(world, "matterjs-group-on")
+
+
+def test_groups_matterjs_switches_its_group_without_message_privacy(world: World) -> None:
+    """The same message without the privacy flag, which is how chip-tool sends it, switches
+    the members of the matter.js group and nobody else: everything but the privacy of the
+    message header works between matter.js and the node."""
+    matterjs_switched(world, "matterjs-group-on-plain", "--privacy=off")
 
 
 @pytest.mark.timeout(3000)
