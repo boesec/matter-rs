@@ -19,7 +19,7 @@ use matter_rs_adapter_api::controlled::{
 };
 use matter_rs_adapter_mqtt::discovery;
 use matter_rs_bridge::{Attribute, DeviceEvent, DeviceKind};
-use matter_rs_engine::{ClusterId, CommandId, EndpointId, NodeId, Value};
+use matter_rs_engine::{AttributeId, ClusterId, CommandId, EndpointId, NodeId, Value};
 use serde_json::{Value as Json, json};
 
 use support::controlled::{Host, device, measured, measuring_plug, values};
@@ -1085,6 +1085,24 @@ async fn the_readings_of_a_plug_are_published_when_they_change_and_only_then() {
         ],
     );
     hub.readings(PLUG, vec![reading(1, Reading::Power, Some(Some(0)))]);
+    // What the plug's clusters hold for the bridge (the accuracy of its measurements, the
+    // power as the cluster carries it) is no item of the broker: nothing is published.
+    let power_measurement = ClusterId::new(0x0090);
+    hub.values(
+        PLUG,
+        vec![
+            change(
+                EndpointId::new(1),
+                Attribute::Raw(power_measurement, AttributeId::new(0x0002)),
+                Some(Value::List(vec![Value::Struct(vec![(0, Value::U8(5))])])),
+            ),
+            change(
+                EndpointId::new(1),
+                Attribute::Raw(power_measurement, AttributeId::new(0x0008)),
+                Some(Value::I64(1_234)),
+            ),
+        ],
+    );
     hub.readings(
         PLUG,
         vec![reading(

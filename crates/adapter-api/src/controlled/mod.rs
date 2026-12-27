@@ -10,7 +10,8 @@
 //!   [parts](ControlledPart) in the terms of the bridge (device kind, features, typed
 //!   attributes), the endpoints that are no part, the operator's settings for it, whether
 //!   it is reachable, the last value of every attribute, and what the device measures
-//!   of the electricity that flows through it ([`readings`]);
+//!   of the electricity that flows through it ([`readings`]), for a part also as the
+//!   clusters the bridge passes on ([`electrical`]);
 //! - a **watch** on what changes ([`ControlledDevices::watch`]): a device came, changed
 //!   or left, values, readings, events, reachability ([`ControlledChange`]);
 //! - **set** ([`ControlledDevices::set`]) for a value that comes from the adapter's side,
@@ -57,11 +58,13 @@ use matter_rs_engine::{AttributeId, BoxFuture, ClusterId, CommandId, EndpointId,
 
 use crate::sync::Lock;
 
+pub mod electrical;
 pub mod readings;
 pub mod reverse;
 #[cfg(all(test, feature = "std"))]
 mod tests;
 
+pub use electrical::{Electrical, ElectricalSensor, SensorCluster};
 pub use readings::{Measured, Meter, Reading};
 pub use reverse::{
     ControlledPart, NotExposed, NotExposedReason, PartAttribute, Source, SwitchAction,
@@ -119,7 +122,10 @@ pub struct ControlledState {
     /// ones known.
     pub reachable: bool,
     /// The value of every attribute of every part that is known, by endpoint and
-    /// attribute. An attribute the device never reported is not in it.
+    /// attribute. An attribute the device never reported is not in it. The attributes of
+    /// the [Electrical Sensor](electrical) of a part are among them, as
+    /// [raw attributes](Attribute::Raw) with the values exactly as the device reported
+    /// them.
     pub values: BTreeMap<(EndpointId, Attribute), Value>,
     /// Every reading of every meter that is known, by endpoint and reading. A reading the
     /// device never reported, or reported as something that is no value of it, is not in
@@ -173,7 +179,8 @@ pub enum ControlledChange {
         /// The readings, each once.
         readings: Vec<ReadingChange>,
     },
-    /// A part reported an event: a press of a button.
+    /// A part reported an event: a press of a button, or an event of its
+    /// [Electrical Sensor](electrical) as a [raw event](DeviceEvent::Raw).
     Event {
         /// The device.
         node: NodeId,
@@ -467,6 +474,18 @@ impl ControlledHub {
             state.devices.insert(entry.device.node, entry);
             Some(change)
         });
+    }
+
+    /// What is fixed about a device, without its state: for a host that takes in a report
+    /// and needs to know what the reported attributes are. Nothing is copied.
+    #[must_use]
+    pub fn described(&self, node: NodeId) -> Option<Arc<ControlledDevice>> {
+        self.state.with(|state| {
+            state
+                .devices
+                .get(&node)
+                .map(|entry| Arc::clone(&entry.device))
+        })
     }
 
     /// Removes a device.

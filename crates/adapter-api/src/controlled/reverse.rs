@@ -33,6 +33,10 @@
 //! a device type the bridge has no kind for, or it is one the bridge cannot serve (a
 //! latching switch, a thermostat that neither heats nor cools).
 //!
+//! A part whose endpoint also lists the Electrical Sensor (a plug that measures) says so
+//! in [`ControlledPart::electrical`]; see [`electrical`](super::electrical). That is no
+//! feature of its kind and none of its typed attributes.
+//!
 //! # Values
 //!
 //! The values are the device's, in the units of its clusters, which are the units of the
@@ -65,6 +69,7 @@ use matter_rs_engine::{
     AttributeId, ClusterId, CommandId, DeviceType, DeviceTypeId, EndpointId, EventId, Value,
 };
 
+use super::electrical::Electrical;
 use super::{ControlRequest, ControlledSet, SetError};
 
 /// The Bridged Device Basic Information cluster, whose `NodeLabel` names a bridged device.
@@ -137,6 +142,9 @@ pub struct ControlledPart {
     pub attributes: Vec<PartAttribute>,
     /// Whether the part is bridged on to the fabrics the product's node is paired with.
     pub bridged: bool,
+    /// What the part has of the Electrical Sensor: the clusters of a plug that measures,
+    /// which a part that is bridged on passes on; see [`electrical`](super::electrical).
+    pub electrical: Electrical,
 }
 
 /// Why an endpoint of a controlled device is no part.
@@ -474,10 +482,17 @@ pub fn describe<'v>(
                     label: label_of(structure, *id, &value),
                     attributes,
                     bridged: false,
+                    electrical: Electrical::None,
                 });
             }
             Err(why) => refuse(NotExposedReason::Unsupported(why)),
         }
+    }
+    // What a part measures is said of its own endpoint here, so whether it is the only
+    // part decides what can be said.
+    let alone = parts.len() == 1;
+    for part in &mut parts {
+        part.electrical = Electrical::of(structure, part.endpoint, alone);
     }
     (parts, not_exposed)
 }

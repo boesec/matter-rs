@@ -150,6 +150,18 @@ impl Outward {
                     values.insert((part.endpoint, entry.attribute), value);
                 }
             }
+            // The clusters of its Electrical Sensor, exactly as the device reported them.
+            for attribute in part
+                .electrical
+                .sensor()
+                .into_iter()
+                .flat_map(|s| s.attributes())
+            {
+                let (cluster, id) = attribute.path();
+                if let Some(value) = lookup(view, part.endpoint, cluster, id) {
+                    values.insert((part.endpoint, attribute), value.clone());
+                }
+            }
         }
         // What the node measures of its electricity, on whichever endpoint it does.
         let meters = readings::meters(view.structure(), |endpoint, cluster, attribute| {
@@ -214,7 +226,8 @@ impl Outward {
             LABEL_SOURCES.contains(&(path.cluster.raw(), path.attribute.raw()))
                 || (path.endpoint == ROOT && path.cluster == BASIC_INFORMATION)
         });
-        let Some(known) = self.hub.devices().device(view.id()) else {
+        // What the node is, not what it reported: a report copies none of its values.
+        let Some(known) = self.hub.described(view.id()) else {
             return self.publish(view);
         };
         if renamed {
@@ -222,9 +235,19 @@ impl Outward {
         }
         let mut changes = Vec::new();
         for path in paths {
-            let Some(part) = known.device.part(path.endpoint) else {
+            let Some(part) = known.part(path.endpoint) else {
                 continue;
             };
+            let sensor = part.electrical.sensor();
+            if let Some(attribute) =
+                sensor.and_then(|sensor| sensor.attribute_from(path.cluster, path.attribute))
+            {
+                changes.push(ValueChange {
+                    endpoint: path.endpoint,
+                    attribute,
+                    value: lookup(view, path.endpoint, path.cluster, path.attribute).cloned(),
+                });
+            }
             for attribute in part.attributes_from(path.cluster, path.attribute) {
                 changes.push(ValueChange {
                     endpoint: path.endpoint,
@@ -241,7 +264,7 @@ impl Outward {
         let measured: Vec<ReadingChange> = paths
             .iter()
             .filter_map(|path| {
-                let meter = known.device.meter(path.endpoint)?;
+                let meter = known.meter(path.endpoint)?;
                 let reading = meter.reading_from(path.cluster, path.attribute)?;
                 Some(ReadingChange {
                     endpoint: path.endpoint,
@@ -257,17 +280,22 @@ impl Outward {
         }
     }
 
-    /// Passes the events of the node's switches on.
+    /// Passes the events of the node's switches on, and those of the Electrical Sensor of
+    /// a part.
     pub(super) fn events(&self, node: NodeId, events: &[EventReport]) {
-        let Some(known) = self.hub.devices().device(node) else {
+        let Some(known) = self.hub.described(node) else {
             return;
         };
         for report in events {
             let EventOutcome::Event(record) = &report.outcome else {
                 continue;
             };
-            let event = known.device.part(report.path.endpoint).and_then(|part| {
-                part.event(report.path.cluster, report.path.event, &record.payload)
+            let (cluster, id) = (report.path.cluster, report.path.event);
+            let event = known.part(report.path.endpoint).and_then(|part| {
+                part.event(cluster, id, &record.payload).or_else(|| {
+                    let sensor = part.electrical.sensor()?;
+                    sensor.event(cluster, id, &record.payload)
+                })
             });
             if let Some(event) = event {
                 self.hub.event(node, report.path.endpoint, event);

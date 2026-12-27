@@ -1534,3 +1534,318 @@ fn readings_are_kept_with_the_device_and_reported_only_when_they_differ() {
     assert!(state.readings.is_empty());
     assert_eq!(state.device.meters.len(), 2);
 }
+
+/// The Power Topology with `TreeTopology`, the complete power measurement of alternating
+/// current with `Voltage` and `ActiveCurrent`, and the cumulative imported energy.
+const TOPOLOGY_TREE: (u32, u32, &[u32]) = (0x009C, 0b010, &[]);
+const TOPOLOGY_NODE: (u32, u32, &[u32]) = (0x009C, 0b001, &[]);
+const FULL_POWER: (u32, u32, &[u32]) = (
+    0x0090,
+    0b10,
+    // With the global attributes a device lists too.
+    &[
+        0x0000, 0x0001, 0x0002, 0x0004, 0x0005, 0x0008, 0xFFFC, 0xFFFD,
+    ],
+);
+const FULL_ENERGY: (u32, u32, &[u32]) = (0x0091, 0b0101, &[0x0000, 0x0001, 0xFFFB]);
+const SENSOR_PLUG: [u32; 2] = [0x010A, 0x0510];
+
+fn electrical_of(endpoints: Vec<(u16, EndpointStructure)>, endpoint: u16) -> Electrical {
+    let (parts, _) = describe(&node(endpoints), no_values);
+    parts
+        .into_iter()
+        .find(|part| part.endpoint.raw() == endpoint)
+        .expect("the part")
+        .electrical
+}
+
+fn sensor_of(clusters: &[(u32, u32, &[u32])]) -> Electrical {
+    let mut all = vec![ON_OFF];
+    all.extend_from_slice(clusters);
+    electrical_of(vec![(1, endpoint(&SENSOR_PLUG, &all))], 1)
+}
+
+fn ids(ids: &[u32]) -> Vec<AttributeId> {
+    ids.iter().copied().map(AttributeId::new).collect()
+}
+
+#[test]
+fn the_electrical_sensor_of_a_part_is_the_devices_clusters() {
+    let Electrical::Sensor(sensor) = sensor_of(&[TOPOLOGY_TREE, FULL_POWER, FULL_ENERGY]) else {
+        panic!("the plug has a sensor");
+    };
+    assert_eq!(sensor.device_type.id, DeviceTypeId::new(0x0510));
+    assert_eq!(sensor.device_type.revision, 1);
+    let [topology, power, energy] = sensor.clusters.as_slice() else {
+        panic!("three clusters: {:?}", sensor.clusters);
+    };
+    // Revision, feature map and attributes are the device's; the global attributes are
+    // the engine's to serve and are not listed.
+    assert_eq!(topology.description.id, ClusterId::new(0x009C));
+    assert_eq!(topology.description.feature_map, 0b010);
+    assert!(topology.description.attributes.is_empty());
+    assert!(topology.required.is_empty());
+    assert_eq!(power.description.id, ClusterId::new(0x0090));
+    assert_eq!(power.description.revision, 1);
+    assert_eq!(power.description.feature_map, 0b10);
+    assert_eq!(
+        power.description.attributes,
+        ids(&[0x0000, 0x0001, 0x0002, 0x0004, 0x0005, 0x0008])
+    );
+    assert_eq!(power.required, ids(&[0x0000, 0x0001, 0x0002, 0x0008]));
+    assert!(power.description.events.is_empty());
+    assert_eq!(energy.description.id, ClusterId::new(0x0091));
+    assert_eq!(energy.description.feature_map, 0b0101);
+    assert_eq!(energy.description.attributes, ids(&[0x0000, 0x0001]));
+    assert_eq!(energy.required, ids(&[0x0000, 0x0001]));
+    // `CumulativeEnergyMeasured`, and no periodic event.
+    assert_eq!(energy.description.events, [EventId::new(0)]);
+    for cluster in &sensor.clusters {
+        assert!(cluster.description.accepted_commands.is_empty());
+        assert!(cluster.description.manage_writes.is_empty());
+    }
+
+    // The attributes are raw attributes of the part, and only they.
+    let power_cluster = ClusterId::new(0x0090);
+    assert_eq!(sensor.attributes().count(), 8);
+    assert_eq!(
+        sensor.attribute_from(power_cluster, AttributeId::new(0x0008)),
+        Some(Attribute::Raw(power_cluster, AttributeId::new(0x0008)))
+    );
+    assert_eq!(
+        sensor.attribute_from(power_cluster, AttributeId::new(0x000B)),
+        None
+    );
+    assert_eq!(
+        sensor.attribute_from(power_cluster, AttributeId::new(0xFFFC)),
+        None
+    );
+    assert_eq!(
+        sensor.attribute_from(ClusterId::new(0x0006), AttributeId::new(0x0000)),
+        None
+    );
+
+    // An event a cluster lists is passed on with its fields; any other is none.
+    let fields = Value::Struct(vec![(0, Value::Struct(vec![(0, Value::I64(5))]))]);
+    assert_eq!(
+        sensor.event(ClusterId::new(0x0091), EventId::new(0), &fields),
+        Some(DeviceEvent::Raw {
+            cluster: ClusterId::new(0x0091),
+            event: EventId::new(0),
+            payload: fields.clone(),
+        })
+    );
+    assert_eq!(
+        sensor.event(ClusterId::new(0x0091), EventId::new(1), &fields),
+        None
+    );
+    assert_eq!(sensor.event(power_cluster, EventId::new(0), &fields), None);
+}
+
+#[test]
+fn the_features_of_the_device_decide_what_is_mandatory_and_which_events_there_are() {
+    // Both energies, cumulative and periodic: four attributes and two events.
+    let energy: (u32, u32, &[u32]) = (0x0091, 0b1111, &[0, 1, 2, 3, 4, 5]);
+    // Harmonics and power quality, with `Ranges`.
+    let power: (u32, u32, &[u32]) = (0x0090, 0b11010, &[0, 1, 2, 3, 8, 0x0F, 0x10]);
+    let Electrical::Sensor(sensor) = sensor_of(&[TOPOLOGY_TREE, power, energy]) else {
+        panic!("the plug has a sensor");
+    };
+    assert_eq!(sensor.clusters[1].required, ids(&[0, 1, 2, 8, 0x0F, 0x10]));
+    assert_eq!(sensor.clusters[1].description.events, [EventId::new(0)]);
+    assert_eq!(sensor.clusters[2].required, ids(&[0, 1, 2, 3, 4]));
+    assert_eq!(
+        sensor.clusters[2].description.events,
+        [EventId::new(0), EventId::new(1)]
+    );
+    // The optional `CumulativeEnergyReset` is listed, and not required.
+    assert_eq!(
+        sensor.clusters[2].description.attributes,
+        ids(&[0, 1, 2, 3, 4, 5])
+    );
+}
+
+#[test]
+fn a_cluster_the_device_does_not_serve_completely_is_left_out() {
+    let clusters_of = |electrical: Electrical| -> Vec<u32> {
+        match electrical {
+            Electrical::Sensor(sensor) => sensor
+                .clusters
+                .iter()
+                .map(|cluster| cluster.description.id.raw())
+                .collect(),
+            other => panic!("a sensor was expected: {other:?}"),
+        }
+    };
+    // The power measurement without its mandatory `Accuracy`: the energy stays.
+    let no_accuracy: (u32, u32, &[u32]) = (0x0090, 0b10, &[0x0000, 0x0001, 0x0008]);
+    assert_eq!(
+        clusters_of(sensor_of(&[TOPOLOGY_TREE, no_accuracy, FULL_ENERGY])),
+        [0x009C, 0x0091]
+    );
+    // An energy measurement that says it counts and lists no count; one whose features
+    // are none the cluster allows (neither imported nor exported; neither kind of count).
+    for broken in [
+        (0x0091, 0b0101, &[0x0000][..]),
+        (0x0091, 0b0100, &[0x0000, 0x0001][..]),
+        (0x0091, 0b0001, &[0x0000, 0x0001][..]),
+    ] {
+        assert_eq!(
+            clusters_of(sensor_of(&[TOPOLOGY_TREE, FULL_POWER, broken])),
+            [0x009C, 0x0090]
+        );
+    }
+    // A power measurement of neither kind of current, and one with harmonics it does not
+    // list.
+    for broken in [
+        (0x0090, 0b00, &[0x0000, 0x0001, 0x0002, 0x0008][..]),
+        (0x0090, 0b1010, &[0x0000, 0x0001, 0x0002, 0x0008][..]),
+    ] {
+        assert_eq!(
+            clusters_of(sensor_of(&[TOPOLOGY_TREE, broken, FULL_ENERGY])),
+            [0x009C, 0x0091]
+        );
+    }
+    // The energy alone is a sensor, the power alone too.
+    assert_eq!(
+        clusters_of(sensor_of(&[TOPOLOGY_TREE, FULL_ENERGY])),
+        [0x009C, 0x0091]
+    );
+    assert_eq!(
+        clusters_of(sensor_of(&[TOPOLOGY_TREE, FULL_POWER])),
+        [0x009C, 0x0090]
+    );
+
+    // A cluster whose revision or feature map the device never reported is not served.
+    let mut unversioned = endpoint(
+        &SENSOR_PLUG,
+        &[ON_OFF, TOPOLOGY_TREE, FULL_POWER, FULL_ENERGY],
+    );
+    unversioned
+        .clusters
+        .get_mut(&ClusterId::new(0x0090))
+        .expect("the cluster")
+        .revision = None;
+    unversioned
+        .clusters
+        .get_mut(&ClusterId::new(0x0091))
+        .expect("the cluster")
+        .feature_map = None;
+    assert!(matches!(
+        electrical_of(vec![(1, unversioned)], 1),
+        Electrical::LeftOut(_)
+    ));
+}
+
+#[test]
+fn a_sensor_that_cannot_be_said_for_this_node_is_left_out_with_the_reason() {
+    let left_out = |electrical: Electrical| match electrical {
+        Electrical::LeftOut(why) => why,
+        other => panic!("expected to be left out: {other:?}"),
+    };
+    // Neither measurement cluster, or neither complete.
+    assert!(left_out(sensor_of(&[TOPOLOGY_TREE])).contains("neither the power nor the energy"));
+    // No Power Topology, which the device type makes mandatory.
+    assert!(left_out(sensor_of(&[FULL_POWER, FULL_ENERGY])).contains("without the Power Topology"));
+    // A set of endpoints of the device, a set that changes, and a mix that is none of them.
+    for features in [0b0100, 0b1100, 0b0011, 0b0000] {
+        let topology: (u32, u32, &[u32]) = (0x009C, features, &[0x0000]);
+        assert!(
+            left_out(sensor_of(&[topology, FULL_POWER, FULL_ENERGY]))
+                .contains("cannot be said of this node"),
+            "{features:#b}"
+        );
+    }
+
+    // The whole node is this part when it is the only part of the device.
+    assert!(matches!(
+        sensor_of(&[TOPOLOGY_NODE, FULL_POWER]),
+        Electrical::Sensor(sensor) if sensor.clusters[0].description.feature_map == 0b010
+    ));
+    let plug = || endpoint(&SENSOR_PLUG, &[ON_OFF, TOPOLOGY_NODE, FULL_POWER]);
+    // Root and an endpoint that is no part beside it change nothing of that.
+    let structural = vec![
+        (0, endpoint(&[0x0016], &[(0x0028, 0, &[0x0003])])),
+        (1, plug()),
+        (2, endpoint(&[0x0011], &[])),
+    ];
+    assert!(matches!(
+        electrical_of(structural, 1),
+        Electrical::Sensor(_)
+    ));
+    // A second part does: the power of the whole node is more than this endpoint's.
+    let two_parts = vec![(1, plug()), (2, endpoint(&[0x0100], &[ON_OFF]))];
+    assert!(left_out(electrical_of(two_parts.clone(), 1)).contains("cannot be said"));
+    assert_eq!(electrical_of(two_parts, 2), Electrical::None);
+
+    // The endpoint and those below it are this part when there are none below it.
+    let mut parent = endpoint(&SENSOR_PLUG, &[ON_OFF, TOPOLOGY_TREE, FULL_POWER]);
+    assert!(matches!(
+        electrical_of(vec![(1, parent.clone())], 1),
+        Electrical::Sensor(_)
+    ));
+    parent.parts = vec![EndpointId::new(2)];
+    let with_child = vec![(1, parent), (2, endpoint(&[0x0100], &[ON_OFF]))];
+    assert!(left_out(electrical_of(with_child, 1)).contains("cannot be said"));
+
+    // Without the device type the clusters are no sensor, whatever they hold.
+    assert_eq!(
+        electrical_of(
+            vec![(
+                1,
+                endpoint(&[0x010A], &[ON_OFF, TOPOLOGY_TREE, FULL_POWER, FULL_ENERGY])
+            )],
+            1
+        ),
+        Electrical::None
+    );
+}
+
+#[test]
+fn what_is_served_of_a_sensor_follows_the_values_that_are_known() {
+    let ranges: (u32, u32, &[u32]) = (0x0090, 0b10, &[0, 1, 2, 3, 4, 8]);
+    let Electrical::Sensor(sensor) = sensor_of(&[TOPOLOGY_TREE, ranges, FULL_ENERGY]) else {
+        panic!("the plug has a sensor");
+    };
+    let power = ClusterId::new(0x0090);
+    let energy = ClusterId::new(0x0091);
+    let raw = |cluster: ClusterId, id: u32| Attribute::Raw(cluster, AttributeId::new(id));
+    let served = |missing: &[Attribute]| {
+        sensor
+            .served(|attribute| !missing.contains(&attribute))
+            .map(|clusters| {
+                clusters
+                    .into_iter()
+                    .map(|cluster| (cluster.id.raw(), cluster.attributes, cluster.events))
+                    .collect::<Vec<_>>()
+            })
+    };
+    // Everything is known: the clusters as the device has them.
+    assert_eq!(
+        served(&[]),
+        Some(vec![
+            (0x009C, vec![], vec![]),
+            (0x0090, ids(&[0, 1, 2, 3, 4, 8]), vec![EventId::new(0)]),
+            (0x0091, ids(&[0, 1]), vec![EventId::new(0)]),
+        ])
+    );
+    // An optional value that is not known is not listed, and with `Ranges` its event.
+    assert_eq!(
+        served(&[raw(power, 3), raw(power, 4)]),
+        Some(vec![
+            (0x009C, vec![], vec![]),
+            (0x0090, ids(&[0, 1, 2, 8]), vec![]),
+            (0x0091, ids(&[0, 1]), vec![EventId::new(0)]),
+        ])
+    );
+    // A mandatory value that is not known takes its cluster with it.
+    assert_eq!(
+        served(&[raw(power, 8)]),
+        Some(vec![
+            (0x009C, vec![], vec![]),
+            (0x0091, ids(&[0, 1]), vec![EventId::new(0)]),
+        ])
+    );
+    // Without either measurement there is no sensor to serve.
+    assert_eq!(served(&[raw(power, 2), raw(energy, 1)]), None);
+}

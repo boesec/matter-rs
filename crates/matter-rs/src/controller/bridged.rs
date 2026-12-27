@@ -30,6 +30,14 @@
 //!   refused for another reason waits for its device to report. Nothing waits, no timer.
 //! - The values of a bridged part are the device's own reports; a command sets nothing here
 //!   beyond what the bridge does when a command is confirmed.
+//! - A part that measures (its endpoint lists the Electrical Sensor) is bridged on with that
+//!   device type and its clusters on the same endpoint, as the device serves them: every
+//!   value and every event is the device's, passed on unchanged, at the rate of the device's
+//!   own reports. What the device does not serve completely is left out, never filled in; a
+//!   part whose sensor is left out is bridged on as its kind alone, exactly as a part that
+//!   does not measure. When what can be served changes (a firmware update of the device, a
+//!   value it reports for the first time), the bridged device is replaced in place and keeps
+//!   its endpoint.
 //!
 //! One part that cannot be added (the endpoints are used up, a value the bridge does not
 //! take) is logged, for a lack of endpoints with the `node.max_endpoints` that would have
@@ -42,7 +50,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use matter_rs_adapter_api::controlled::{
-    ControlledChange, ControlledDevices, ControlledPart, ControlledState, SetError,
+    ControlledChange, ControlledDevices, ControlledPart, ControlledState, Electrical, SetError,
 };
 use matter_rs_adapter_api::{
     Adapter, AdapterContext, AdapterId, BoxFuture, DeviceRegistrar, Error, Health,
@@ -51,7 +59,7 @@ use matter_rs_bridge::{
     Attribute, CommandEvent, DeviceCommand, DeviceHandle, DeviceKey, DeviceKind, DeviceOptions,
     DeviceSpec, InitialValues, PartFeature, part_name,
 };
-use matter_rs_engine::{EndpointId, NodeId, Status, Value};
+use matter_rs_engine::{ClusterDescription, DeviceType, EndpointId, NodeId, Status, Value};
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
@@ -98,13 +106,39 @@ fn status_of(error: &SetError) -> Status {
     }
 }
 
+/// The Electrical Sensor a bridged device was added with: the device type and the clusters
+/// that can be served with the values the device has reported.
+#[derive(Debug, Clone, PartialEq)]
+struct Sensor {
+    device_type: DeviceType,
+    clusters: Vec<ClusterDescription>,
+}
+
 /// What a bridged device was added as. It takes another name while it is there; with another
-/// kind or other features it is a new device.
+/// kind or other features it is a new device, and with another sensor it is replaced on its
+/// endpoint.
 #[derive(Debug, Clone)]
 struct Shape {
     kind: DeviceKind,
     features: Vec<PartFeature>,
     name: String,
+    sensor: Option<Sensor>,
+}
+
+impl Shape {
+    /// Whether the bridged device serves the attribute: every typed one of its kind, and of
+    /// the raw ones those of its sensor.
+    fn serves(&self, attribute: Attribute) -> bool {
+        let Attribute::Raw(cluster, id) = attribute else {
+            return true;
+        };
+        self.sensor.as_ref().is_some_and(|sensor| {
+            sensor
+                .clusters
+                .iter()
+                .any(|served| served.id == cluster && served.has_attribute(id))
+        })
+    }
 }
 
 struct Added {
@@ -147,10 +181,20 @@ fn shape_of(state: &ControlledState, part: &ControlledPart) -> Shape {
         Some(label) => part_name(&state.device.name, label),
         None => state.device.name.chars().take(MAX_NAME).collect(),
     };
+    // What of the sensor can be served with the values that are there. Nothing waits for
+    // the rest: it comes with the report that brings it.
+    let sensor = part.electrical.sensor().and_then(|sensor| {
+        let known = |attribute| state.values.contains_key(&(part.endpoint, attribute));
+        Some(Sensor {
+            device_type: sensor.device_type,
+            clusters: sensor.served(known)?,
+        })
+    });
     Shape {
         kind: part.kind,
         features: part.features.clone(),
         name,
+        sensor,
     }
 }
 
@@ -220,13 +264,22 @@ impl Bridging {
         };
         let mut spec = DeviceSpec::single(key, shape.name.clone(), part.kind);
         spec.parts[0].features.clone_from(&part.features);
+        if let Some(sensor) = &shape.sensor {
+            spec.parts[0].device_types.push(sensor.device_type);
+            spec.parts[0].extra_clusters.clone_from(&sensor.clusters);
+        }
         let spec = Arc::new(spec);
+        // The values of the sensor are all required: its clusters list what has a value.
         let values = |only_required: bool| {
             state
                 .values
                 .iter()
                 .filter(|((of, attribute), _)| {
-                    *of == endpoint && (!only_required || required.contains(attribute))
+                    *of == endpoint
+                        && shape.serves(*attribute)
+                        && (!only_required
+                            || required.contains(attribute)
+                            || matches!(attribute, Attribute::Raw(..)))
                 })
                 .fold(InitialValues::new(), |initial, ((_, attribute), value)| {
                     initial.with(0, *attribute, value.clone())
@@ -252,8 +305,17 @@ impl Bridging {
                     node = node.raw(),
                     endpoint = endpoint.raw(),
                     kind = part.kind.name(),
+                    electrical_sensor = shape.sensor.is_some(),
                     "part bridged on"
                 );
+                if let Electrical::LeftOut(reason) = &part.electrical {
+                    info!(
+                        node = node.raw(),
+                        endpoint = endpoint.raw(),
+                        reason,
+                        "the part is bridged on without its electrical sensor"
+                    );
+                }
                 self.added.insert((node, endpoint), Added { shape, handle });
                 self.outcomes.set(node, endpoint, Outcome::Bridged);
             }
@@ -366,6 +428,22 @@ impl Bridging {
             let current = self.added.get(&(node, part.endpoint));
             match current {
                 Some(added)
+                    if added.shape.kind == shape.kind
+                        && added.shape.features == shape.features
+                        && added.shape.sensor != shape.sensor =>
+                {
+                    // The same device with another sensor: replaced under its key, so that
+                    // it keeps its endpoint. Should the bridge refuse it, it is not there.
+                    self.added.remove(&(node, part.endpoint));
+                    self.add(state, part, shape, devices).await;
+                    if !self.added.contains_key(&(node, part.endpoint))
+                        && let Some(key) = key_of(node, part.endpoint)
+                    {
+                        // Not replaced: what was served is no longer true.
+                        let _ = self.registrar.remove(&key).await;
+                    }
+                }
+                Some(added)
                     if added.shape.kind == shape.kind && added.shape.features == shape.features =>
                 {
                     if added.shape.name != shape.name {
@@ -390,7 +468,10 @@ impl Bridging {
             return;
         };
         for ((of, attribute), value) in &state.values {
-            if *of == endpoint && added.handle.value(0, *attribute).as_ref() != Some(value) {
+            if *of == endpoint
+                && added.shape.serves(*attribute)
+                && added.handle.value(0, *attribute).as_ref() != Some(value)
+            {
                 self.set(state.device.node, endpoint, *attribute, value.clone())
                     .await;
             }
@@ -479,22 +560,31 @@ impl Bridging {
             }
             ControlledChange::Values { node, values } => {
                 let mut waiting = false;
+                // A value of a sensor that the bridged device does not serve, or one it
+                // serves that is gone: what can be served of the sensor may differ now.
+                let mut reshaped = false;
                 for change in values {
-                    if self.added.contains_key(&(node, change.endpoint)) {
-                        if let Some(value) = change.value {
+                    let Some(added) = self.added.get(&(node, change.endpoint)) else {
+                        waiting = true;
+                        continue;
+                    };
+                    let raw = matches!(change.attribute, Attribute::Raw(..));
+                    match change.value {
+                        Some(value) if added.shape.serves(change.attribute) => {
                             self.set(node, change.endpoint, change.attribute, value)
                                 .await;
                         }
-                    } else {
-                        waiting = true;
+                        _ => reshaped |= raw,
                     }
                 }
                 // A part that waited for its values may have them now.
-                if waiting && let Some(state) = devices.device(node) {
+                if (waiting || reshaped)
+                    && let Some(state) = devices.device(node)
+                {
                     let pending = state.device.parts.iter().any(|part| {
                         part.bridged && !self.added.contains_key(&(node, part.endpoint))
                     });
-                    if pending {
+                    if pending || reshaped {
                         self.sync(&state, devices).await;
                     }
                 }
@@ -558,14 +648,23 @@ fn command(event: CommandEvent, devices: &ControlledDevices) {
     } = event;
     // The bridge serves these itself; they are nothing the device is told.
     if !command.confirmable() {
-        if !matches!(
-            command,
-            DeviceCommand::Rename(_) | DeviceCommand::Written { .. }
-        ) {
+        // The clusters a part passes on are read: they take no write and no command, and
+        // the controller is told at once instead of after the response timeout.
+        let refusal = match command {
+            DeviceCommand::Write { response, .. } => Some((response, Status::UnsupportedWrite)),
+            DeviceCommand::Raw { response, .. } => Some((response, Status::UnsupportedCommand)),
+            _ => None,
+        };
+        if let Some((response, status)) = refusal {
             debug!(
                 key = key.as_str(),
-                "a command the bridged part does not serve"
+                "a write or a command the bridged part does not serve"
             );
+            tokio::spawn(async move {
+                if let Err(error) = response.fail(status).await {
+                    debug!(%error, "a refusal was answered late");
+                }
+            });
         }
         return;
     }

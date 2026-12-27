@@ -22,6 +22,7 @@ use matter_rs_adapter_api::AdapterContext;
 use matter_rs_adapter_api::controlled::{
     ControlledChange, ControlledChanges, ControlledDevices, ControlledState,
 };
+use matter_rs_bridge::Attribute;
 use matter_rs_engine::NodeId;
 use rumqttc::{AsyncClient, QoS};
 use serde_json::Value as Json;
@@ -152,7 +153,15 @@ impl Mirror {
                 let Some(state) = self.nodes.get_mut(&node) else {
                     return;
                 };
+                // The clusters a part passes on to the bridge (its electrical sensor) are
+                // no item: what the broker shows of them are the readings. They are not
+                // kept, and a report that brings nothing else touches no topic.
+                let mut shown = false;
                 for change in values {
+                    if matches!(change.attribute, Attribute::Raw(..)) {
+                        continue;
+                    }
+                    shown = true;
                     let key = (change.endpoint, change.attribute);
                     match change.value {
                         Some(value) => {
@@ -163,7 +172,9 @@ impl Mirror {
                         }
                     }
                 }
-                self.refresh(node);
+                if shown {
+                    self.refresh(node);
+                }
             }
             ControlledChange::Readings { node, readings } => {
                 let Some(state) = self.nodes.get_mut(&node) else {
