@@ -18,8 +18,8 @@ use matter_rs_engine::BluetoothFault;
 use rs_matter::utils::zbus::message::{Message, PrimaryHeader, Type};
 use rs_matter::utils::zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
-use super::{ADAPTER, BluezRadio, CHARACTERISTIC, lock};
-use crate::ble::{C1_UUID, C2_UUID, Radio, RadioError};
+use super::{ADAPTER, BluezRadio, CHARACTERISTIC, DEVICE, lock};
+use crate::ble::{C1_UUID, C2_UUID, MATTER_SERVICE_UUID, Radio, RadioError, RadioScan, Sighting};
 use crate::node::block_on;
 
 const DEVICE_PATH: &str = "/org/bluez/hci0/dev_00_00_00_11_11_11";
@@ -302,4 +302,107 @@ fn a_link_ends_with_the_bus() {
 
     drop(bus);
     assert_eq!(block_on(link.indication()), Err(RadioError::Disconnected));
+}
+
+/// The service data of a commissionable Matter device with `discriminator`.
+fn service_data(discriminator: u8) -> Vec<u8> {
+    vec![0, discriminator, 0x0c, 0xf1, 0xff, 0x01, 0x80, 0x00]
+}
+
+fn advertising(uuid: &str, data: Vec<u8>) -> HashMap<String, OwnedVariant> {
+    let advertised = HashMap::from([(uuid.to_owned(), Variant::from(data))]);
+    properties([("ServiceData", Variant::from(advertised))])
+}
+
+/// `BlueZ` announces a device it did not know.
+fn device_added(path: &str, properties: HashMap<String, OwnedVariant>) -> Vec<u8> {
+    let path = OwnedObjectPath::try_from(path.to_owned()).expect("a path");
+    let interfaces = HashMap::from([(DEVICE.to_owned(), properties)]);
+    Message::signal("/", "org.freedesktop.DBus.ObjectManager", "InterfacesAdded")
+        .sender(":1.1")
+        .build(&(path, interfaces))
+        .expect("a signal")
+        .data()
+        .to_vec()
+}
+
+/// `BlueZ` announces that something about an object it has changed.
+fn changed(path: &str, interface: &str, properties: HashMap<String, OwnedVariant>) -> Vec<u8> {
+    Message::signal(path, "org.freedesktop.DBus.Properties", "PropertiesChanged")
+        .sender(":1.1")
+        .build(&(interface, properties, Vec::<String>::new()))
+        .expect("a signal")
+        .data()
+        .to_vec()
+}
+
+fn next_sighting(scan: &mut dyn RadioScan) -> Sighting {
+    block_on(futures_lite::future::or(
+        async { Some(scan.next().await.expect("the scan goes on")) },
+        async {
+            async_io::Timer::after(WAIT).await;
+            None
+        },
+    ))
+    .expect("the device was announced and not reported")
+}
+
+/// A device that is heard just before a search ends must not wait for the next time the
+/// devices are read, which comes too late. The bus never lists the device, so only a scan
+/// that takes the announcement itself finds it.
+#[test]
+fn a_device_is_reported_when_bluez_announces_it() {
+    let directory = Directory::new();
+    let bus = Bus::start(&directory.socket());
+    let radio = directory.radio();
+    let mut scan = block_on(radio.scan()).expect("a scan");
+
+    // Not a Matter device, and a device of another adapter.
+    let other = "0000180f-0000-1000-8000-00805f9b34fb";
+    bus.send(&device_added(
+        "/org/bluez/hci0/dev_00_00_00_22_22_22",
+        advertising(other, vec![0x64]),
+    ));
+    bus.send(&device_added(
+        "/org/bluez/hci1/dev_00_00_00_33_33_33",
+        advertising(MATTER_SERVICE_UUID, service_data(1)),
+    ));
+    // The Matter device, twice.
+    let added = device_added(
+        DEVICE_PATH,
+        advertising(MATTER_SERVICE_UUID, service_data(2)),
+    );
+    bus.send(&added);
+    bus.send(&added);
+    let sighting = next_sighting(scan.as_mut());
+    assert_eq!(sighting.peripheral, DEVICE_PATH);
+    assert_eq!(sighting.service_data, service_data(2));
+
+    // A device BlueZ knows already gets no new object, only a changed property.
+    bus.send(&changed(
+        DEVICE_PATH,
+        DEVICE,
+        properties([("RSSI", Variant::from(-60_i16))]),
+    ));
+    bus.send(&changed(
+        DEVICE_PATH,
+        DEVICE,
+        advertising(MATTER_SERVICE_UUID, service_data(3)),
+    ));
+    let sighting = next_sighting(scan.as_mut());
+    assert_eq!(sighting.peripheral, DEVICE_PATH);
+    assert_eq!(sighting.service_data, service_data(3));
+    assert_eq!(block_on(scan.stop()), Ok(()));
+}
+
+/// The announcements stop without a word when the bus goes; the scan has to say so.
+#[test]
+fn a_scan_ends_with_the_bus() {
+    let directory = Directory::new();
+    let bus = Bus::start(&directory.socket());
+    let radio = directory.radio();
+    let mut scan = block_on(radio.scan()).expect("a scan");
+
+    drop(bus);
+    assert!(block_on(scan.next()).is_err());
 }

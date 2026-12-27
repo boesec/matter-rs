@@ -8,9 +8,11 @@
 //!   look for Bluetooth LE devices and to stop again;
 //! - **the devices it sees** (`org.bluez.Device1`): `BlueZ` keeps an object for every device
 //!   and puts the service data of its advertisement into the property `ServiceData`. The
-//!   objects are read anew once a second while a scan runs; a device `BlueZ` knows already
-//!   gets no new object when it advertises again, only a changed property, so reading them
-//!   all is the one way that finds both;
+//!   objects it has are read when a scan begins, and from then on it says itself what is new:
+//!   `InterfacesAdded` for a device it did not know, `PropertiesChanged` for one it did. A
+//!   search ends at a given time, and a device may be heard just before that, so what `BlueZ`
+//!   heard is taken when it is heard. The objects are still read once a second as well: that
+//!   is how the end of `BlueZ` in the middle of a scan is noticed;
 //! - **the connection** (`Device1.Connect`), after which `BlueZ` discovers the services of the
 //!   device and publishes an object for each characteristic;
 //! - **the two characteristics** (`org.bluez.GattCharacteristic1`): `WriteValue` with the
@@ -32,14 +34,17 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::poll_fn;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Poll, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_lite::StreamExt as _;
 use matter_rs_engine::BluetoothFault;
 use rs_matter::utils::zbus::fdo::{
     ManagedObjects, ObjectManagerProxy, PropertiesChanged, PropertiesProxy,
 };
-use rs_matter::utils::zbus::{self, Connection, OwnedObjectPath, OwnedVariant, Variant};
+use rs_matter::utils::zbus::message::{Message, Type};
+use rs_matter::utils::zbus::{
+    self, Connection, MatchRule, MessageStream, OwnedObjectPath, OwnedVariant, Variant,
+};
 use rs_matter::utils::zbus_proxies::bluez::adapter::AdapterProxy;
 use rs_matter::utils::zbus_proxies::bluez::device::DeviceProxy;
 use rs_matter::utils::zbus_proxies::bluez::gatt_characteristic::GattCharacteristicProxy;
@@ -55,7 +60,7 @@ const ADAPTER: &str = "org.bluez.Adapter1";
 const DEVICE: &str = "org.bluez.Device1";
 const CHARACTERISTIC: &str = "org.bluez.GattCharacteristic1";
 
-/// How often the devices `BlueZ` knows are read while a scan runs.
+/// How often the devices `BlueZ` knows are read while a scan runs, besides what it announces.
 const SCAN_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How many times a connect is tried, and how long is waited between two.
@@ -241,6 +246,73 @@ fn matter_service_data(properties: &HashMap<String, OwnedVariant>) -> Option<Vec
     <Vec<u8>>::try_from(data.try_clone().ok()?).ok()
 }
 
+/// The path of a device and the service data it advertises for the Matter service.
+type Seen = (String, Vec<u8>);
+
+/// What `BlueZ` announces about one device while it scans: the device is new, or something
+/// about it changed. `None` when that is not the service data of a Matter device below
+/// `prefix`.
+fn announced(message: &Message, prefix: &str) -> Option<Seen> {
+    let header = message.header();
+    let (path, properties) = match header.member()?.as_str() {
+        "InterfacesAdded" => {
+            let (path, mut interfaces): (
+                OwnedObjectPath,
+                HashMap<String, HashMap<String, OwnedVariant>>,
+            ) = message.body().deserialize().ok()?;
+            (path.as_str().to_owned(), interfaces.remove(DEVICE)?)
+        }
+        "PropertiesChanged" => {
+            let (interface, changed, _): (String, HashMap<String, OwnedVariant>, Vec<String>) =
+                message.body().deserialize().ok()?;
+            if interface != DEVICE {
+                return None;
+            }
+            (header.path()?.as_str().to_owned(), changed)
+        }
+        _ => return None,
+    };
+    if !path.starts_with(prefix) {
+        return None;
+    }
+    matter_service_data(&properties).map(|data| (path, data))
+}
+
+/// Puts what `BlueZ` announces about the devices below `prefix` into `sightings` until the
+/// task is dropped or the bus is gone. A task of its own takes the signals from the
+/// connection: signals nobody takes would hold up the answers behind them.
+async fn listen(
+    connection: &Connection,
+    prefix: String,
+    sightings: Arc<Queue<Seen>>,
+) -> Result<Option<Task<(), Shared>>, zbus::Error> {
+    let added = MatchRule::builder()
+        .msg_type(Type::Signal)
+        .sender(BLUEZ)
+        .path("/")
+        .interface("org.freedesktop.DBus.ObjectManager")
+        .member("InterfacesAdded")
+        .build()?;
+    let changed = MatchRule::builder()
+        .msg_type(Type::Signal)
+        .sender(BLUEZ)
+        .path_namespace(prefix.trim_end_matches('/'))
+        .interface("org.freedesktop.DBus.Properties")
+        .member("PropertiesChanged")
+        .arg(0, DEVICE)
+        .build()?;
+    let added = MessageStream::for_match_rule(added, connection, None).await?;
+    let changed = MessageStream::for_match_rule(changed, connection, None).await?;
+    let mut signals = futures_lite::stream::race(added, changed);
+    Ok(spawn("Bluetooth sightings", async move {
+        while let Some(signal) = signals.next().await {
+            if let Some(seen) = signal.ok().and_then(|signal| announced(&signal, &prefix)) {
+                sightings.push(seen);
+            }
+        }
+    }))
+}
+
 impl Radio for BluezRadio {
     fn probe(&self) -> RadioFuture<'_, ()> {
         Box::pin(async {
@@ -265,13 +337,22 @@ impl Radio for BluezRadio {
                 .set_discovery_filter(filter)
                 .await
                 .map_err(|error| bus_error(&error))?;
+            // Heard from before the discovery begins, so that no device is missed.
+            let prefix = format!("{}/", path.as_str());
+            let sightings = Arc::new(Queue::default());
+            let listener = listen(&connection, prefix.clone(), Arc::clone(&sightings))
+                .await
+                .map_err(|error| bus_error(&error))?;
             // The scan exists before the discovery is asked for: dropped at any point from
             // here on, it stops the discovery, also one that was asked for and not yet answered.
             let scan = BluezScan {
                 connection,
                 adapter: Some(adapter),
-                prefix: format!("{}/", path.as_str()),
+                prefix,
                 reported: HashSet::new(),
+                sightings,
+                _listener: listener,
+                next_read: Instant::now(),
             };
             if let Some(adapter) = &scan.adapter {
                 adapter
@@ -303,7 +384,7 @@ impl Radio for BluezRadio {
                 c1: None,
                 c2: None,
                 mtu: None,
-                indications: Arc::new(Indications::default()),
+                indications: Arc::new(Queue::default()),
                 listener: None,
             };
             link.establish(&path).await?;
@@ -320,35 +401,56 @@ struct BluezScan {
     /// The beginning of the object path of every device of the adapter.
     prefix: String,
     /// What was reported: a device is reported again when it advertises something else.
-    reported: HashSet<(String, Vec<u8>)>,
+    reported: HashSet<Seen>,
+    /// What was seen and not looked at yet.
+    sightings: Arc<Queue<Seen>>,
+    /// The task that hears what `BlueZ` announces.
+    _listener: Option<Task<(), Shared>>,
+    /// When the devices `BlueZ` knows are read again.
+    next_read: Instant,
+}
+
+impl BluezScan {
+    /// Reads the Matter devices `BlueZ` knows.
+    async fn read(&self) -> Result<(), RadioError> {
+        for (path, interfaces) in &managed_objects(&self.connection).await? {
+            if !path.as_str().starts_with(&self.prefix) {
+                continue;
+            }
+            if let Some(service_data) = interfaces
+                .iter()
+                .find(|(name, _)| name.as_str() == DEVICE)
+                .and_then(|(_, properties)| matter_service_data(properties))
+            {
+                self.sightings
+                    .push((path.as_str().to_owned(), service_data));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl RadioScan for BluezScan {
     fn next(&mut self) -> RadioFuture<'_, Sighting> {
         Box::pin(async {
             loop {
-                let objects = managed_objects(&self.connection).await?;
-                for (path, interfaces) in &objects {
-                    if !path.as_str().starts_with(&self.prefix) {
-                        continue;
-                    }
-                    let Some(service_data) = interfaces
-                        .iter()
-                        .find(|(name, _)| name.as_str() == DEVICE)
-                        .and_then(|(_, properties)| matter_service_data(properties))
-                    else {
-                        continue;
-                    };
-                    let seen = (path.as_str().to_owned(), service_data);
-                    if !self.reported.contains(&seen) {
-                        self.reported.insert(seen.clone());
-                        return Ok(Sighting {
-                            peripheral: seen.0,
-                            service_data: seen.1,
-                        });
-                    }
+                if self.next_read <= Instant::now() {
+                    self.read().await?;
+                    self.next_read = Instant::now() + SCAN_INTERVAL;
                 }
-                async_io::Timer::after(SCAN_INTERVAL).await;
+                let seen = futures_lite::future::or(self.sightings.next(), async {
+                    async_io::Timer::at(self.next_read).await;
+                    None
+                })
+                .await;
+                if let Some(seen) = seen
+                    && self.reported.insert(seen.clone())
+                {
+                    return Ok(Sighting {
+                        peripheral: seen.0,
+                        service_data: seen.1,
+                    });
+                }
             }
         })
     }
@@ -378,21 +480,32 @@ impl Drop for BluezScan {
     }
 }
 
-/// The indications of a link, between the task that hears them and the engine.
-#[derive(Default)]
-struct Indications {
-    state: Mutex<IndicationState>,
+/// What a task hears from `BlueZ`, on its way to the engine: the indications of a link or the
+/// sightings of a scan.
+struct Queue<T> {
+    state: Mutex<QueueState<T>>,
 }
 
-#[derive(Default)]
-struct IndicationState {
-    queue: VecDeque<Vec<u8>>,
+struct QueueState<T> {
+    queue: VecDeque<T>,
     ended: bool,
     waiter: Option<Waker>,
 }
 
-impl Indications {
-    fn push(&self, data: Vec<u8>) {
+impl<T> Default for Queue<T> {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(QueueState {
+                queue: VecDeque::new(),
+                ended: false,
+                waiter: None,
+            }),
+        }
+    }
+}
+
+impl<T> Queue<T> {
+    fn push(&self, data: T) {
         let mut state = lock(&self.state);
         state.queue.push_back(data);
         let waiter = state.waiter.take();
@@ -412,9 +525,8 @@ impl Indications {
         }
     }
 
-    /// The next indication; `None` once the link is gone and everything it brought was
-    /// taken.
-    async fn next(&self) -> Option<Vec<u8>> {
+    /// The next one; `None` once the task ended the queue and everything it brought was taken.
+    async fn next(&self) -> Option<T> {
         poll_fn(|cx| {
             let mut state = lock(&self.state);
             if let Some(data) = state.queue.pop_front() {
@@ -451,7 +563,7 @@ struct BluezLink {
     c1: Option<GattCharacteristicProxy<'static>>,
     c2: Option<GattCharacteristicProxy<'static>>,
     mtu: Option<u16>,
-    indications: Arc<Indications>,
+    indications: Arc<Queue<Vec<u8>>>,
     /// The task that hears the indications and the end of the connection.
     listener: Option<Task<(), Shared>>,
 }
@@ -646,7 +758,7 @@ mod tests {
     use matter_rs_engine::BluetoothFault;
     use rs_matter::utils::zbus::{self, OwnedVariant, Variant};
 
-    use super::{BluezRadio, Indications, bus_error, matter_service_data};
+    use super::{BluezRadio, Queue, bus_error, matter_service_data};
     use crate::ble::{Radio, RadioError};
     use crate::node::block_on;
 
@@ -732,7 +844,7 @@ mod tests {
 
     #[test]
     fn indications_are_kept_in_order_until_the_link_ends() {
-        let indications = Indications::default();
+        let indications = Queue::default();
         indications.push(vec![1]);
         indications.push(vec![2]);
         indications.end();
