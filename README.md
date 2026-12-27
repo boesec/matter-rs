@@ -126,9 +126,11 @@ Every release tag `v*` publishes a GitHub Release with a `.deb` and a static tar
 architecture (`x86_64` and `aarch64`, musl, no dependencies on the system's libc) and a
 `SHA256SUMS` file. Replace `VERSION` by the release version.
 
-The packages contain the bridge with the MQTT adapter, the controller and Bluetooth
-([release packages](doc/builds.md#release-packages)), not the management API or the web UI. They
-run as a bridge until the configuration says `mode = "controller"`.
+The packages contain the bridge with the MQTT adapter, the controller, Bluetooth, lent Bluetooth
+radios and the management API they come in through
+([release packages](doc/builds.md#release-packages)), not the web UI. They run as a bridge until
+the configuration says `mode = "controller"`, and the management API is off until `[management]`
+is configured.
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
