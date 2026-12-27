@@ -1,13 +1,16 @@
 // A matter.js plug that measures: one endpoint that is an On/Off Plug-in Unit and an
 // Electrical Sensor at once, as plugs with a meter are built. It serves the power measurement
-// (alternating current: voltage, current, active power), the energy measurement (imported,
-// cumulative) and the power topology of a sensor that measures its whole node.
+// (alternating current: voltage, current, active power), the energy measurement (imported and
+// exported, cumulative and periodic) and the power topology of a sensor that measures a set of
+// endpoints, which holds its own endpoint and nothing else: the layout of plugs as they are
+// sold.
 //
 // The readings are chosen for what a bridge can get wrong on the way: the power and the energy
 // do not fit 32 bits, the current is null (not measured at the moment), and the accuracies are
 // structures with a list of structures in them. Every --interval seconds (2 by default) the
-// power grows by one milliwatt and the energy by one watt hour, with the event of the energy
-// measurement; the voltage never changes.
+// power grows by one milliwatt and the imported energy by one watt hour, with the event of the
+// energy measurement; the voltage never changes, nothing is exported, and the periodic
+// energies are null.
 //
 // Usage (inside the container built from the Dockerfile next to this file):
 //   node measuring-plug.mjs --passcode=20202021 --discriminator=1911 --port=5582 --storage-path=/state
@@ -38,6 +41,8 @@ const FIRST_POWER_MW = 4_300_000_123;
 const FIRST_ENERGY_MWH = 9_000_000_000_123;
 const VOLTAGE_MV = 230_100;
 const LARGEST = 2 ** 52;
+// The endpoint of the plug, which is also the one endpoint its power topology lists.
+const PLUG_ENDPOINT = 1;
 
 function accuracyOf(measurementType) {
     return {
@@ -70,13 +75,15 @@ const node = await ServerNode.create({
 });
 
 const MeasuringPlug = OnOffPlugInUnitDevice.with(
-    PowerTopologyServer.with("NodeTopology"),
+    PowerTopologyServer.with("SetTopology"),
     ElectricalPowerMeasurementServer.with("AlternatingCurrent"),
-    ElectricalEnergyMeasurementServer.with("ImportedEnergy", "CumulativeEnergy"),
+    ElectricalEnergyMeasurementServer.with("ImportedEnergy", "ExportedEnergy", "CumulativeEnergy", "PeriodicEnergy"),
 );
 
 const plug = new Endpoint(MeasuringPlug, {
     id: "plug",
+    number: PLUG_ENDPOINT,
+    powerTopology: { availableEndpoints: [PLUG_ENDPOINT] },
     electricalPowerMeasurement: {
         powerMode: 2,
         numberOfMeasurementTypes: 3,
@@ -88,6 +95,9 @@ const plug = new Endpoint(MeasuringPlug, {
     electricalEnergyMeasurement: {
         accuracy: accuracyOf(ELECTRICAL_ENERGY),
         cumulativeEnergyImported: { energy: FIRST_ENERGY_MWH },
+        cumulativeEnergyExported: { energy: 0 },
+        periodicEnergyImported: null,
+        periodicEnergyExported: null,
     },
 });
 await node.add(plug);

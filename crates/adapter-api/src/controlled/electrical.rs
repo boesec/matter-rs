@@ -29,7 +29,15 @@
 //! |---|---|---|
 //! | `TreeTopology`: the endpoint and those below it | the same | the endpoint has none below it |
 //! | `NodeTopology`: the whole node | `TreeTopology` | the part is the only part of the device: its endpoint is all there is of that node here |
-//! | `SetTopology`: the endpoints it lists | – | never: they are no endpoints of this node |
+//! | `SetTopology`: the endpoints `AvailableEndpoints` lists | `TreeTopology` | the list holds the endpoint itself and nothing else, and the endpoint has none below it: a set of one is that endpoint |
+//! | `SetTopology` with any other list | – | never: the other endpoints are none of this node |
+//! | `DynamicPowerFlow` | – | never: the endpoints that are active change, in the device's numbers |
+//!
+//! The list of a `SetTopology` is a value the device reports, not part of its structure:
+//! it may arrive after the part is known and may change. The sensor of such a device
+//! ([`ElectricalSensor::set_of`]) is therefore served only while the reported list is the
+//! one of the table ([`ElectricalSensor::served`]); the list itself is not served, a
+//! `TreeTopology` has no attribute.
 //!
 //! # What is left out
 //!
@@ -42,7 +50,9 @@
 //! - The sensor as a whole is left out ([`Electrical::LeftOut`]) when the Power Topology
 //!   cannot be said for the part, or when neither measurement cluster is left.
 //! - When it comes to the values ([`ElectricalSensor::served`]): a mandatory attribute the
-//!   device has not reported leaves its cluster out, any other one only itself.
+//!   device has not reported leaves its cluster out, any other one only itself. The sensor
+//!   of a `SetTopology` is left out as a whole while its list is not reported, is no list
+//!   of endpoints, is empty or names another endpoint.
 //!
 //! The part itself is not concerned: it is bridged on as its kind, as if it did not measure.
 //!
@@ -65,7 +75,7 @@ use matter_rs_engine::{
 };
 
 /// Whether `value` has the shape the specification gives the attribute `attribute` of a
-/// measuring cluster: a number where a number belongs, a structure or a list where one
+/// cluster of the sensor: a number where a number belongs, a structure or a list where one
 /// belongs, a null only where the attribute may be null. A value of another shape is no
 /// value of the attribute: it is not passed on, and the attribute counts as not reported.
 ///
@@ -91,8 +101,8 @@ pub fn fits(cluster: ClusterId, attribute: AttributeId, value: &Value) -> bool {
     match (cluster, attribute.raw()) {
         // PowerMode, NumberOfMeasurementTypes.
         (power::CLUSTER, 0x0000 | 0x0001) => integer,
-        // Accuracy, Ranges.
-        (power::CLUSTER, 0x0002 | 0x0003) => list,
+        // Accuracy, Ranges; AvailableEndpoints, ActiveEndpoints of the Power Topology.
+        (power::CLUSTER, 0x0002 | 0x0003) | (power_topology::CLUSTER, 0x0000 | 0x0001) => list,
         // Voltage to Frequency, PowerFactor, NeutralCurrent.
         (power::CLUSTER, 0x0004..=0x000E | 0x0011 | 0x0012) => integer || null,
         // HarmonicCurrents, HarmonicPhases.
@@ -149,6 +159,40 @@ pub struct ElectricalSensor {
     /// The clusters: the Power Topology first, then the measurement clusters in the order
     /// of their ids.
     pub clusters: Vec<SensorCluster>,
+    /// For a device whose Power Topology is a `SetTopology`: the endpoint its
+    /// `AvailableEndpoints` must hold, alone, for the sensor to be served. `None` for a
+    /// device whose topology needs no value.
+    pub set_of: Option<EndpointId>,
+}
+
+/// The attribute `AvailableEndpoints` of the Power Topology cluster: the endpoints of a
+/// `SetTopology`.
+pub const AVAILABLE_ENDPOINTS: Attribute =
+    Attribute::Raw(power_topology::CLUSTER, AttributeId::new(0x0000));
+
+/// Why the sensor of a `SetTopology` is not served with `reported` as its list; `None`
+/// when the list holds `endpoint` and nothing else.
+fn set_refusal(endpoint: EndpointId, reported: Option<&Value>) -> Option<&'static str> {
+    let Some(reported) = reported else {
+        return Some("the device has not reported the endpoints its Power Topology lists");
+    };
+    let Value::List(endpoints) = reported else {
+        return Some("what the device reported as the endpoints of its Power Topology is no list");
+    };
+    let own = |listed: &Value| match listed {
+        Value::U8(id) => u16::from(*id) == endpoint.raw(),
+        Value::U16(id) => *id == endpoint.raw(),
+        Value::U32(id) => *id == u32::from(endpoint.raw()),
+        Value::U64(id) => *id == u64::from(endpoint.raw()),
+        _ => false,
+    };
+    match endpoints.as_slice() {
+        [] => Some("the Power Topology of the device lists no endpoint"),
+        [only] if own(only) => None,
+        _ => Some(
+            "the Power Topology of the device lists other endpoints than the part's own, which are none of this node",
+        ),
+    }
 }
 
 /// The attributes of a cluster as the device lists them, without the global ones.
@@ -269,7 +313,11 @@ fn energy_rules(features: u32, _: &[AttributeId]) -> Option<(Vec<AttributeId>, V
 
 /// The Power Topology of the part; why it cannot be said otherwise. See the table of the
 /// [module](self).
-fn topology(endpoint: &EndpointStructure, alone: bool) -> Result<SensorCluster, &'static str> {
+fn topology(
+    id: EndpointId,
+    endpoint: &EndpointStructure,
+    alone: bool,
+) -> Result<(SensorCluster, Option<EndpointId>), &'static str> {
     let cluster = endpoint
         .clusters
         .get(&power_topology::CLUSTER)
@@ -279,17 +327,20 @@ fn topology(endpoint: &EndpointStructure, alone: bool) -> Result<SensorCluster, 
             "the device did not report the revision and the features of its Power Topology",
         );
     };
-    let tree = if features == power_topology::FEATURE_TREE {
-        endpoint.parts.is_empty()
-    } else {
-        features == power_topology::FEATURE_NODE && alone
+    // A tree and a set are the endpoint alone only with nothing below it.
+    let leaf = endpoint.parts.is_empty();
+    let set_of = match features {
+        power_topology::FEATURE_TREE if leaf => None,
+        power_topology::FEATURE_NODE if alone => None,
+        // Whether the set is the endpoint alone is said by a value, see `served`.
+        power_topology::FEATURE_SET if leaf => Some(id),
+        _ => {
+            return Err(
+                "what its Power Topology says of the device's endpoints cannot be said of this node's",
+            );
+        }
     };
-    if !tree {
-        return Err(
-            "what its Power Topology says of the device's endpoints cannot be said of this node's",
-        );
-    }
-    Ok(SensorCluster {
+    let cluster = SensorCluster {
         description: describe(
             power_topology::CLUSTER,
             revision,
@@ -298,7 +349,8 @@ fn topology(endpoint: &EndpointStructure, alone: bool) -> Result<SensorCluster, 
             Vec::new(),
         ),
         required: Vec::new(),
-    })
+    };
+    Ok((cluster, set_of))
 }
 
 impl Electrical {
@@ -306,6 +358,7 @@ impl Electrical {
     /// node. `alone` says that the part is the only part of the device.
     #[must_use]
     pub fn of(structure: &NodeStructure, endpoint: EndpointId, alone: bool) -> Self {
+        let id = endpoint;
         let Some(endpoint) = structure.endpoints.get(&endpoint) else {
             return Self::None;
         };
@@ -316,7 +369,7 @@ impl Electrical {
         else {
             return Self::None;
         };
-        let topology = match topology(endpoint, alone) {
+        let (topology, set_of) = match topology(id, endpoint, alone) {
             Ok(topology) => topology,
             Err(why) => return Self::LeftOut(why),
         };
@@ -331,27 +384,37 @@ impl Electrical {
         Self::Sensor(ElectricalSensor {
             device_type: *device_type,
             clusters,
+            set_of,
         })
     }
 }
 
 impl ElectricalSensor {
     /// The attributes of the sensor, as raw attributes of the part: every attribute of
-    /// every cluster.
+    /// every cluster, and the list of a `SetTopology`, which is not served but decides
+    /// whether the sensor is.
     pub fn attributes(&self) -> impl Iterator<Item = Attribute> + '_ {
-        self.clusters.iter().flat_map(|cluster| {
+        let listed = self.clusters.iter().flat_map(|cluster| {
             cluster
                 .description
                 .attributes
                 .iter()
                 .map(|attribute| Attribute::Raw(cluster.description.id, *attribute))
-        })
+        });
+        self.set_of
+            .map(|_| AVAILABLE_ENDPOINTS)
+            .into_iter()
+            .chain(listed)
     }
 
     /// The attribute of the sensor that is the device's attribute `attribute` of
     /// `cluster`: the one to look at again when the device reports it.
     #[must_use]
     pub fn attribute_from(&self, cluster: ClusterId, attribute: AttributeId) -> Option<Attribute> {
+        let raw = Attribute::Raw(cluster, attribute);
+        if self.set_of.is_some() && raw == AVAILABLE_ENDPOINTS {
+            return Some(raw);
+        }
         self.clusters
             .iter()
             .find(|listed| listed.description.id == cluster)
@@ -379,13 +442,26 @@ impl ElectricalSensor {
             })
     }
 
-    /// The clusters to serve with the values that are known: `known` says whether the
-    /// device has reported a value for a raw attribute of the sensor. A cluster with a
-    /// mandatory attribute that is not known is left out; another attribute that is not
-    /// known is left out of its cluster. `None` when neither measurement cluster is left:
-    /// then the part has no sensor.
-    #[must_use]
-    pub fn served(&self, known: impl Fn(Attribute) -> bool) -> Option<Vec<ClusterDescription>> {
+    /// The clusters to serve with the values that are known: `value` gives the value the
+    /// device has reported for a raw attribute of the sensor. A cluster with a mandatory
+    /// attribute that has no value is left out; another attribute without a value is left
+    /// out of its cluster.
+    ///
+    /// # Errors
+    ///
+    /// Why the part has no sensor at the moment, as a sentence fragment for the operator:
+    /// the list of a `SetTopology` is not the endpoint alone, or neither measurement
+    /// cluster is left.
+    pub fn served<'a>(
+        &self,
+        value: impl Fn(Attribute) -> Option<&'a Value>,
+    ) -> Result<Vec<ClusterDescription>, &'static str> {
+        if let Some(endpoint) = self.set_of
+            && let Some(why) = set_refusal(endpoint, value(AVAILABLE_ENDPOINTS))
+        {
+            return Err(why);
+        }
+        let known = |attribute| value(attribute).is_some();
         let served: Vec<ClusterDescription> = self
             .clusters
             .iter()
@@ -407,9 +483,13 @@ impl ElectricalSensor {
                 description
             })
             .collect();
-        served
+        if served
             .iter()
             .any(|cluster| cluster.id != power_topology::CLUSTER)
-            .then_some(served)
+        {
+            Ok(served)
+        } else {
+            Err("the device has not reported the values a power or energy measurement needs")
+        }
     }
 }

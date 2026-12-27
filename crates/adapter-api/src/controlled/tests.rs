@@ -1747,8 +1747,8 @@ fn a_sensor_that_cannot_be_said_for_this_node_is_left_out_with_the_reason() {
     assert!(left_out(sensor_of(&[TOPOLOGY_TREE])).contains("neither the power nor the energy"));
     // No Power Topology, which the device type makes mandatory.
     assert!(left_out(sensor_of(&[FULL_POWER, FULL_ENERGY])).contains("without the Power Topology"));
-    // A set of endpoints of the device, a set that changes, and a mix that is none of them.
-    for features in [0b0100, 0b1100, 0b0011, 0b0000] {
+    // A set that changes, and mixes that are none of the topologies.
+    for features in [0b1100, 0b0011, 0b0110, 0b0000] {
         let topology: (u32, u32, &[u32]) = (0x009C, features, &[0x0000]);
         assert!(
             left_out(sensor_of(&[topology, FULL_POWER, FULL_ENERGY]))
@@ -1810,9 +1810,10 @@ fn what_is_served_of_a_sensor_follows_the_values_that_are_known() {
     let power = ClusterId::new(0x0090);
     let energy = ClusterId::new(0x0091);
     let raw = |cluster: ClusterId, id: u32| Attribute::Raw(cluster, AttributeId::new(id));
+    let reported = Value::Null;
     let served = |missing: &[Attribute]| {
         sensor
-            .served(|attribute| !missing.contains(&attribute))
+            .served(|attribute| (!missing.contains(&attribute)).then_some(&reported))
             .map(|clusters| {
                 clusters
                     .into_iter()
@@ -1823,7 +1824,7 @@ fn what_is_served_of_a_sensor_follows_the_values_that_are_known() {
     // Everything is known: the clusters as the device has them.
     assert_eq!(
         served(&[]),
-        Some(vec![
+        Ok(vec![
             (0x009C, vec![], vec![]),
             (0x0090, ids(&[0, 1, 2, 3, 4, 8]), vec![EventId::new(0)]),
             (0x0091, ids(&[0, 1]), vec![EventId::new(0)]),
@@ -1832,7 +1833,7 @@ fn what_is_served_of_a_sensor_follows_the_values_that_are_known() {
     // An optional value that is not known is not listed, and with `Ranges` its event.
     assert_eq!(
         served(&[raw(power, 3), raw(power, 4)]),
-        Some(vec![
+        Ok(vec![
             (0x009C, vec![], vec![]),
             (0x0090, ids(&[0, 1, 2, 8]), vec![]),
             (0x0091, ids(&[0, 1]), vec![EventId::new(0)]),
@@ -1841,13 +1842,164 @@ fn what_is_served_of_a_sensor_follows_the_values_that_are_known() {
     // A mandatory value that is not known takes its cluster with it.
     assert_eq!(
         served(&[raw(power, 8)]),
-        Some(vec![
+        Ok(vec![
             (0x009C, vec![], vec![]),
             (0x0091, ids(&[0, 1]), vec![EventId::new(0)]),
         ])
     );
     // Without either measurement there is no sensor to serve.
-    assert_eq!(served(&[raw(power, 2), raw(energy, 1)]), None);
+    assert_eq!(
+        served(&[raw(power, 2), raw(energy, 1)]),
+        Err("the device has not reported the values a power or energy measurement needs")
+    );
+}
+
+/// The layout of a plug as one is sold: the sensor before the plug in the device types,
+/// clusters of revision 1, a `SetTopology` whose list is the plug's own endpoint, the power
+/// measurement with the RMS readings, the energy measurement with all four energies.
+const REAL_TOPOLOGY: (u32, u32, &[u32]) = (0x009C, 0b0100, &[0x0000, 0xFFFB, 0xFFFC, 0xFFFD]);
+const REAL_POWER: (u32, u32, &[u32]) = (0x0090, 0b10, &[0, 1, 2, 8, 11, 12, 0xFFFB]);
+const REAL_ENERGY: (u32, u32, &[u32]) = (0x0091, 0b1111, &[0, 1, 2, 3, 4, 0xFFFB]);
+
+fn real_plug() -> EndpointStructure {
+    endpoint(
+        &[0x0510, 0x010A],
+        &[ON_OFF, REAL_TOPOLOGY, REAL_POWER, REAL_ENERGY],
+    )
+}
+
+/// A set of endpoints that is the endpoint itself is that endpoint: the part says so as a
+/// tree with nothing below it, for as long as the device reports that list.
+#[test]
+fn a_set_of_the_endpoint_alone_is_served_as_the_endpoint() {
+    let Electrical::Sensor(sensor) = electrical_of(vec![(1, real_plug())], 1) else {
+        panic!("the plug has a sensor");
+    };
+    assert_eq!(sensor.set_of, Some(EndpointId::new(1)));
+    let topology = &sensor.clusters[0].description;
+    assert_eq!(
+        (topology.id.raw(), topology.revision, topology.feature_map),
+        (0x009C, 1, 0b010)
+    );
+    assert_eq!(topology.attributes, vec![], "a tree has no attribute");
+    // The clusters are the device's: revision 1, its features, its attributes, the events
+    // of cumulative and periodic energy.
+    let listed: Vec<_> = sensor.clusters[1..]
+        .iter()
+        .map(|cluster| {
+            let description = &cluster.description;
+            (
+                description.id.raw(),
+                description.revision,
+                description.feature_map,
+                description.attributes.clone(),
+                description.events.clone(),
+                cluster.required.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        vec![
+            (
+                0x0090,
+                1,
+                0b10,
+                ids(&[0, 1, 2, 8, 11, 12]),
+                vec![],
+                ids(&[0, 1, 2, 8])
+            ),
+            (
+                0x0091,
+                1,
+                0b1111,
+                ids(&[0, 1, 2, 3, 4]),
+                vec![EventId::new(0), EventId::new(1)],
+                ids(&[0, 1, 2, 3, 4])
+            ),
+        ]
+    );
+    // The list is watched, though it is not served.
+    let list = Attribute::Raw(ClusterId::new(0x009C), AttributeId::new(0));
+    assert_eq!(list, electrical::AVAILABLE_ENDPOINTS);
+    assert_eq!(sensor.attributes().next(), Some(list));
+    assert_eq!(
+        sensor.attribute_from(ClusterId::new(0x009C), AttributeId::new(0)),
+        Some(list)
+    );
+
+    // What is served follows the list the device reports.
+    let known = Value::Null;
+    let with = |reported: Option<Value>| {
+        sensor
+            .served(|attribute| {
+                if attribute == list {
+                    reported.as_ref()
+                } else {
+                    Some(&known)
+                }
+            })
+            .map(|clusters| {
+                clusters
+                    .iter()
+                    .map(|cluster| {
+                        (
+                            cluster.id.raw(),
+                            cluster.feature_map,
+                            cluster.attributes.len(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+    };
+    let served = Ok(vec![
+        (0x009C, 0b010, 0),
+        (0x0090, 0b10, 6),
+        (0x0091, 0b1111, 5),
+    ]);
+    for own in [Value::U8(1), Value::U16(1), Value::U32(1), Value::U64(1)] {
+        assert_eq!(with(Some(Value::List(vec![own]))), served);
+    }
+    let refused = |reported: Option<Value>| with(reported).expect_err("no sensor");
+    assert!(refused(None).contains("has not reported the endpoints"));
+    assert!(refused(Some(Value::List(vec![]))).contains("lists no endpoint"));
+    for others in [
+        vec![Value::U16(2)],
+        vec![Value::U16(1), Value::U16(2)],
+        vec![Value::U16(1), Value::U16(1)],
+        vec![Value::I16(1)],
+        vec![Value::Null],
+        vec![Value::Utf8("1".into())],
+    ] {
+        assert!(
+            refused(Some(Value::List(others.clone()))).contains("other endpoints"),
+            "{others:?}"
+        );
+    }
+    for no_list in [Value::Null, Value::U16(1), Value::Struct(vec![])] {
+        assert!(refused(Some(no_list)).contains("is no list"));
+    }
+
+    // A set is the endpoint alone only with nothing below it, as a tree is.
+    let mut parent = real_plug();
+    parent.parts = vec![EndpointId::new(2)];
+    let with_child = vec![(1, parent), (2, endpoint(&[0x0100], &[ON_OFF]))];
+    assert!(matches!(
+        electrical_of(with_child, 1),
+        Electrical::LeftOut(why) if why.contains("cannot be said")
+    ));
+    // Another part of the device does not concern it: the set says which endpoint.
+    let two_parts = vec![(1, real_plug()), (2, endpoint(&[0x0100], &[ON_OFF]))];
+    assert!(matches!(electrical_of(two_parts, 1), Electrical::Sensor(_)));
+    // The topologies that need no value have none to watch.
+    let Electrical::Sensor(tree) = sensor_of(&[TOPOLOGY_TREE, FULL_POWER]) else {
+        panic!("the plug has a sensor");
+    };
+    assert_eq!(tree.set_of, None);
+    assert_eq!(
+        tree.attribute_from(ClusterId::new(0x009C), AttributeId::new(0)),
+        None
+    );
 }
 
 /// The shape of a value of the measuring clusters: a number, a structure or a list where
@@ -1893,5 +2045,9 @@ fn a_value_fits_its_attribute_by_its_shape() {
     }
     // What is not known here is the device's to say.
     assert!(fits(power, at(0x40), &Value::Utf8("new".into())));
-    assert!(fits(ClusterId::new(0x009C), at(0), &Value::Bool(true)));
+    assert!(fits(ClusterId::new(0x009C), at(2), &Value::Bool(true)));
+    // The endpoints of a Power Topology: lists.
+    assert!(fits(ClusterId::new(0x009C), at(0), &list));
+    assert!(!fits(ClusterId::new(0x009C), at(0), &Value::Null));
+    assert!(!fits(ClusterId::new(0x009C), at(1), &Value::U16(1)));
 }
