@@ -39,11 +39,11 @@ use matter_rs_engine::BluetoothFault;
 use rs_matter::utils::zbus::fdo::{
     ManagedObjects, ObjectManagerProxy, PropertiesChanged, PropertiesProxy,
 };
-use rs_matter::utils::zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
-use rs_matter::utils::zbus::{self, Connection, Task};
+use rs_matter::utils::zbus::{self, Connection, OwnedObjectPath, OwnedVariant, Variant};
 use rs_matter::utils::zbus_proxies::bluez::adapter::AdapterProxy;
 use rs_matter::utils::zbus_proxies::bluez::device::DeviceProxy;
 use rs_matter::utils::zbus_proxies::bluez::gatt_characteristic::GattCharacteristicProxy;
+use zruntime::{Shared, SharedRuntime, Task};
 
 use super::{
     C1_UUID, C2_UUID, MATTER_SERVICE_UUID, Radio, RadioError, RadioFuture, RadioLink, RadioScan,
@@ -68,6 +68,30 @@ const SERVICES_INTERVAL: Duration = Duration::from_millis(100);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Runs `future` in the background, on the runtime the connections of zbus run on: outside
+/// zbus's own `block_on` that is one runtime for the whole process, driven by a thread of its own
+/// while it has work. Dropping the task cancels it. `None` when the system has no resources
+/// for that runtime, which cannot be while a connection keeps it.
+fn spawn(
+    name: &'static str,
+    future: impl Future<Output = ()> + Send + 'static,
+) -> Option<Task<(), Shared>> {
+    match SharedRuntime::current() {
+        Ok(runtime) => Some(runtime.spawn(name, future)),
+        Err(error) => {
+            log::warn!("cannot run a task of the Bluetooth radio ({name}): {error}");
+            None
+        }
+    }
+}
+
+/// Runs `future` in the background to its end.
+fn spawn_detached(name: &'static str, future: impl Future<Output = ()> + Send + 'static) {
+    if let Some(task) = spawn(name, future) {
+        task.detach();
+    }
 }
 
 /// What went wrong on the bus, as the seam names it.
@@ -136,9 +160,12 @@ impl BluezRadio {
         self
     }
 
-    /// The connection to the bus, made when it is first needed.
+    /// The connection to the bus, made when it is first needed and again when the bus closed
+    /// it: a bus that was restarted is used without a restart of the program.
     async fn connection(&self) -> Result<Connection, RadioError> {
-        if let Some(connection) = lock(&self.connection).clone() {
+        if let Some(connection) = lock(&self.connection).clone()
+            && !connection.is_closed()
+        {
             return Ok(connection);
         }
         let unreachable = |error: zbus::Error| {
@@ -148,7 +175,6 @@ impl BluezRadio {
         let connection = match &self.bus {
             None => Connection::system().await.map_err(unreachable)?,
             Some(address) => zbus::connection::Builder::address(address.as_str())
-                .map_err(unreachable)?
                 .build()
                 .await
                 .map_err(unreachable)?,
@@ -183,8 +209,7 @@ impl BluezRadio {
         let path = self.adapter_path(connection).await?;
         let adapter = AdapterProxy::builder(connection)
             .destination(BLUEZ)
-            .and_then(|builder| builder.path(path.clone()))
-            .map_err(|error| bus_error(&error))?
+            .path(path.clone())
             .build()
             .await
             .map_err(|error| bus_error(&error))?;
@@ -205,10 +230,10 @@ async fn managed_objects(connection: &Connection) -> Result<ManagedObjects, Radi
 
 /// The service data a device advertises for the Matter service, from the properties of its
 /// `Device1` interface.
-fn matter_service_data(properties: &HashMap<String, OwnedValue>) -> Option<Vec<u8>> {
+fn matter_service_data(properties: &HashMap<String, OwnedVariant>) -> Option<Vec<u8>> {
     let service_data = properties.get("ServiceData")?;
     let service_data =
-        <HashMap<String, OwnedValue>>::try_from(service_data.try_clone().ok()?).ok()?;
+        <HashMap<String, OwnedVariant>>::try_from(service_data.try_clone().ok()?).ok()?;
     let data = service_data
         .iter()
         .find(|(uuid, _)| uuid.eq_ignore_ascii_case(MATTER_SERVICE_UUID))
@@ -233,7 +258,7 @@ impl Radio for BluezRadio {
                 .await
                 .map_err(|error| bus_error(&error))?;
             // Bluetooth LE only, so that BlueZ reports the service data of advertisements.
-            let transport = Value::from("le");
+            let transport = Variant::from("le");
             let mut filter = HashMap::new();
             filter.insert("Transport", &transport);
             adapter
@@ -267,8 +292,7 @@ impl Radio for BluezRadio {
                 .map_err(|_| RadioError::NotConnected(String::from("no such device")))?;
             let device = DeviceProxy::builder(&connection)
                 .destination(BLUEZ)
-                .and_then(|builder| builder.path(path.clone()))
-                .map_err(|error| bus_error(&error))?
+                .path(path.clone())
                 .build()
                 .await
                 .map_err(|error| bus_error(&error))?;
@@ -347,15 +371,9 @@ impl Drop for BluezScan {
         // Dropped in the middle of a scan: BlueZ is told to stop all the same. A discovery
         // left running costs power, and fails the next connect.
         if let Some(adapter) = self.adapter.take() {
-            self.connection
-                .executor()
-                .spawn(
-                    async move {
-                        let _ = adapter.stop_discovery().await;
-                    },
-                    "stop Bluetooth discovery",
-                )
-                .detach();
+            spawn_detached("stop Bluetooth discovery", async move {
+                let _ = adapter.stop_discovery().await;
+            });
         }
     }
 }
@@ -435,7 +453,7 @@ struct BluezLink {
     mtu: Option<u16>,
     indications: Arc<Indications>,
     /// The task that hears the indications and the end of the connection.
-    listener: Option<Task<()>>,
+    listener: Option<Task<(), Shared>>,
 }
 
 impl BluezLink {
@@ -508,8 +526,7 @@ impl BluezLink {
         // heard twice and the other never.
         let properties = PropertiesProxy::builder(&self.connection)
             .destination(BLUEZ)
-            .and_then(|builder| builder.path(c2.inner().path().to_owned()))
-            .map_err(|error| bus_error(&error))?
+            .path(c2.inner().path().to_owned())
             .build()
             .await
             .map_err(|error| bus_error(&error))?;
@@ -519,28 +536,28 @@ impl BluezLink {
             .map_err(|error| bus_error(&error))?;
         let mut connected = device.receive_connected_changed().await;
         let indications = Arc::clone(&self.indications);
-        let listener = self.connection.executor().spawn(
-            async move {
-                let hear = async {
-                    while let Some(signal) = values.next().await {
-                        if let Some(value) = indicated_value(&signal) {
-                            indications.push(value);
-                        }
+        let listener = spawn("Bluetooth indications", async move {
+            let hear = async {
+                while let Some(signal) = values.next().await {
+                    if let Some(value) = indicated_value(&signal) {
+                        indications.push(value);
                     }
-                };
-                let gone = async {
-                    while let Some(change) = connected.next().await {
-                        if matches!(change.get().await, Ok(false)) {
-                            return;
-                        }
+                }
+            };
+            let gone = async {
+                while let Some(change) = connected.next().await {
+                    if matches!(change.get().await, Ok(false)) {
+                        return;
                     }
-                };
-                futures_lite::future::or(hear, gone).await;
-                indications.end();
-            },
-            "Bluetooth indications",
-        );
-        self.listener = Some(listener);
+                }
+            };
+            futures_lite::future::or(hear, gone).await;
+            indications.end();
+        });
+        // Without it the link would never hear the device.
+        self.listener = Some(listener.ok_or_else(|| {
+            RadioError::NotConnected(String::from("the indications cannot be listened to"))
+        })?);
         self.c1 = Some(c1);
         self.c2 = Some(c2);
         Ok(())
@@ -552,8 +569,7 @@ impl BluezLink {
     ) -> Result<GattCharacteristicProxy<'static>, RadioError> {
         GattCharacteristicProxy::builder(&self.connection)
             .destination(BLUEZ)
-            .and_then(|builder| builder.path(path))
-            .map_err(|error| bus_error(&error))?
+            .path(path)
             .build()
             .await
             .map_err(|error| bus_error(&error))
@@ -569,7 +585,7 @@ impl RadioLink for BluezLink {
         Box::pin(async move {
             let c1 = self.c1.as_ref().ok_or(RadioError::Disconnected)?;
             // A write the device confirms: that is what paces the segments.
-            let kind = Value::from("request");
+            let kind = Variant::from("request");
             let mut options = HashMap::new();
             options.insert("type", &kind);
             c1.write_value(&data, options)
@@ -613,33 +629,29 @@ impl Drop for BluezLink {
     fn drop(&mut self) {
         // Dropped while connected, or while connecting: BlueZ is told to let go.
         if let Some(device) = self.device.take() {
-            self.connection
-                .executor()
-                .spawn(
-                    async move {
-                        let _ = device.disconnect().await;
-                    },
-                    "disconnect a Bluetooth device",
-                )
-                .detach();
+            spawn_detached("disconnect a Bluetooth device", async move {
+                let _ = device.disconnect().await;
+            });
         }
     }
 }
+
+#[cfg(test)]
+mod bus_tests;
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
 
     use matter_rs_engine::BluetoothFault;
-    use rs_matter::utils::zbus;
-    use rs_matter::utils::zbus::zvariant::{OwnedValue, Value};
+    use rs_matter::utils::zbus::{self, OwnedVariant, Variant};
 
     use super::{BluezRadio, Indications, bus_error, matter_service_data};
     use crate::ble::{Radio, RadioError};
     use crate::node::block_on;
 
-    fn owned(value: Value<'_>) -> OwnedValue {
-        OwnedValue::try_from(value).expect("an owned value")
+    fn owned(value: Variant<'_>) -> OwnedVariant {
+        OwnedVariant::try_from(value).expect("an owned value")
     }
 
     #[test]
@@ -647,14 +659,17 @@ mod tests {
         let mut advertised = HashMap::new();
         advertised.insert(
             String::from("0000FFF6-0000-1000-8000-00805F9B34FB"),
-            Value::from(vec![0_u8, 0x00, 0x0f, 0xf1, 0xff, 0x01, 0x80, 0x00]),
+            Variant::from(vec![0_u8, 0x00, 0x0f, 0xf1, 0xff, 0x01, 0x80, 0x00]),
         );
         advertised.insert(
             String::from("0000180f-0000-1000-8000-00805f9b34fb"),
-            Value::from(vec![0x64_u8]),
+            Variant::from(vec![0x64_u8]),
         );
         let mut properties = HashMap::new();
-        properties.insert(String::from("ServiceData"), owned(Value::from(advertised)));
+        properties.insert(
+            String::from("ServiceData"),
+            owned(Variant::from(advertised)),
+        );
         assert_eq!(
             matter_service_data(&properties),
             Some(vec![0, 0x00, 0x0f, 0xf1, 0xff, 0x01, 0x80, 0x00])
@@ -664,14 +679,14 @@ mod tests {
         let mut other = HashMap::new();
         other.insert(
             String::from("0000180f-0000-1000-8000-00805f9b34fb"),
-            Value::from(vec![0x64_u8]),
+            Variant::from(vec![0x64_u8]),
         );
         let mut properties = HashMap::new();
-        properties.insert(String::from("ServiceData"), owned(Value::from(other)));
+        properties.insert(String::from("ServiceData"), owned(Variant::from(other)));
         assert_eq!(matter_service_data(&properties), None);
         assert_eq!(matter_service_data(&HashMap::new()), None);
         let mut properties = HashMap::new();
-        properties.insert(String::from("ServiceData"), owned(Value::from("text")));
+        properties.insert(String::from("ServiceData"), owned(Variant::from("text")));
         assert_eq!(matter_service_data(&properties), None);
     }
 

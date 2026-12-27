@@ -879,12 +879,10 @@ fn dbus_only_with_bluetooth() {
     let packages = resolved_packages(&arguments);
     assert!(packages.contains("matter-rs-controller"), "{packages:?}");
     if cfg!(target_os = "linux") {
-        for name in ["zbus", "zvariant", "zbus_names"] {
-            assert!(
-                packages.contains(name),
-                "`ble` resolves no {name}: {packages:?}"
-            );
-        }
+        assert!(
+            packages.contains("zbus"),
+            "`ble` resolves no zbus: {packages:?}"
+        );
     }
     let engine = features_of(ENGINE, &arguments);
     assert!(engine.contains("ble"), "{engine:?}");

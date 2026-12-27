@@ -357,6 +357,39 @@ def test_bluetooth_that_is_not_there_is_named_and_used_when_it_comes(
         mock.stop()
 
 
+def test_a_lamp_is_commissioned_after_bluetooth_and_the_bus_restarted(
+    stage: Stage, redactor: Redactor, harness_logger: logging.Logger
+) -> None:
+    with MockBluetooth(stage.logs_dir, redactor, harness_logger, name="restarted") as mock:
+        service = stage.service("restarted", mock, adapter=CONTROLLER_ADAPTER)
+        wait_reason(service, None)
+
+        # The Bluetooth service restarts; the connection of the service to the bus stays.
+        mock.stop_mock()
+        wait_reason(service, "service-unreachable")
+        mock.start_mock()
+        wait_reason(service, None)
+
+        # The bus restarts, which ends that connection.
+        mock.stop_bus()
+        wait_reason(service, "service-unreachable")
+        mock.restart_bus()
+        mock.start_mock()
+        wait_reason(service, None)
+
+        lamp = LampHost(mock, stage.logs_dir, redactor, harness_logger, name="lamp-restarted")
+        lamp.start(LAMP_START_TIMEOUT)
+        try:
+            end = commission(service, lamp, "cli-own-network", LAMP_WIFI_PASSWORD)
+            assert end["state"] == "succeeded", end
+            assert BLUETOOTH_STEPS[0] in end["steps"], end["steps"]
+            wait_current(CliOperator(service), end["node"], SUBSCRIBED_TIMEOUT)
+            lamp.finish()
+            assert service.secret_lines == [], f"secrets in the lines {service.secret_lines} of the log"
+        finally:
+            lamp.stop()
+
+
 def test_a_bus_that_refuses_the_service_is_named(
     stage: Stage, redactor: Redactor, harness_logger: logging.Logger
 ) -> None:
