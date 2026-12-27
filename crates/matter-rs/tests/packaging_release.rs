@@ -197,3 +197,22 @@ fn the_release_workflow_and_the_image_check_the_size() {
     let image = read(&workspace_root().join("packaging/container/Dockerfile"));
     assert!(image.contains("packaging/deb/check-size.sh target/release/matter-rs"));
 }
+
+/// The workflow and the Dockerfile start these by their path; a checkout has the mode that the
+/// repository records.
+#[test]
+fn the_scripts_that_are_started_by_their_path_are_executable() {
+    for name in [
+        "build-deb.sh",
+        "check-package.sh",
+        "check-size.sh",
+        "test-install.sh",
+    ] {
+        let path = workspace_root().join("packaging/deb").join(name);
+        let mode = fs::metadata(&path)
+            .expect("the script exists")
+            .permissions()
+            .mode();
+        assert_ne!(mode & 0o111, 0, "{name} is not executable");
+    }
+}
