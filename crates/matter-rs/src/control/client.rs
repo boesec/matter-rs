@@ -757,9 +757,13 @@ fn not_bridged(exposure: &Value) -> String {
     };
     let mut out = String::new();
     if let Some(endpoints) = endpoints("no-room") {
+        // A service that does not name the number gets no number made up.
+        let to = exposure["max_endpoints_needed"]
+            .as_u64()
+            .map_or_else(String::new, |needed| format!(" to at least {needed}"));
         out.push_str(&format!(
             "not bridged on, no room on this node: endpoint {endpoints}. Raise \
-             `node.max_endpoints` in the configuration and restart the service\n"
+             `node.max_endpoints`{to} in the configuration and restart the service\n"
         ));
     }
     if let Some(endpoints) = endpoints("refused") {
@@ -1475,6 +1479,16 @@ mod tests {
                  5         on-off-light  -         not known yet  -\n\
                  6         on-off-light  -         -              -\n{notes}"
             )
+        );
+        // With the number the service names.
+        let mut counted = answer.clone();
+        counted["max_endpoints_needed"] = json!(52);
+        let shown = render(&Request::Exposure(2), &counted);
+        assert!(
+            shown.contains(
+                "Raise `node.max_endpoints` to at least 52 in the configuration and restart"
+            ),
+            "{shown}"
         );
         // The node's own page says it as well.
         let node = json!({"node": 2, "state": "subscribed", "freshness": "current",

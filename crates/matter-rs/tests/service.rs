@@ -598,12 +598,16 @@ fn run_logs_the_endpoint_capacity() {
     let config = write_config(&directory, "text", "info");
     let service = Service::start(&config);
     let line = service.wait_for("endpoint capacity", START_TIMEOUT);
-    for expected in [
-        "needed=2",
-        "limit=18",
-        "headroom=16",
-        "derived from the configured devices",
-    ] {
+    // In controller mode there is room for 32 parts that are bridged on as well.
+    let sizes = if controller_mode() {
+        ["limit=50", "headroom=48"]
+    } else {
+        ["limit=18", "headroom=16"]
+    };
+    for expected in ["needed=2", "derived from the configured devices"]
+        .into_iter()
+        .chain(sizes)
+    {
         assert!(line.contains(expected), "{expected:?} missing in {line:?}");
     }
     service.wait_for(READY, START_TIMEOUT);
@@ -1067,9 +1071,11 @@ fn the_service_publishes_its_statistics_until_they_are_switched_off() {
     assert_eq!(object["adapters"], 1, "{object}");
     assert_eq!(object["adapters_healthy"], 1, "{object}");
     assert_eq!(object["fabrics"], 0, "{object}");
-    // One light; the derived limit leaves room for 16 more endpoints.
+    // One light; the derived limit leaves room for 16 more endpoints, and in controller mode
+    // for 32 parts that are bridged on.
+    let max = if controller_mode() { 17 + 32 } else { 17 };
     assert_eq!(object["endpoints"], 1, "{object}");
-    assert_eq!(object["endpoints_max"], 17, "{object}");
+    assert_eq!(object["endpoints_max"], max, "{object}");
     if controller_mode() {
         assert_eq!(object["nodes"], 0, "{object}");
         assert_eq!(object["nodes_reachable"], 0, "{object}");

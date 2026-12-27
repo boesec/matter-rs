@@ -32,7 +32,8 @@
 //!   beyond what the bridge does when a command is confirmed.
 //!
 //! One part that cannot be added (the endpoints are used up, a value the bridge does not
-//! take) is logged and left out; the others are not concerned. The log names nodes,
+//! take) is logged, for a lack of endpoints with the `node.max_endpoints` that would have
+//! room, and left out; the others are not concerned. The log names nodes,
 //! endpoints and reasons, never a value. What became of every part is written down in
 //! [`Outcomes`], where the answers to the operator read it.
 
@@ -199,7 +200,13 @@ impl Bridging {
     }
 
     /// Adds the part as a bridged device, if the device has reported what its kind requires.
-    async fn add(&mut self, state: &ControlledState, part: &ControlledPart, shape: Shape) {
+    async fn add(
+        &mut self,
+        state: &ControlledState,
+        part: &ControlledPart,
+        shape: Shape,
+        devices: &ControlledDevices,
+    ) {
         let node = state.device.node;
         let endpoint = part.endpoint;
         let known = |attribute: &Attribute| state.values.contains_key(&(endpoint, *attribute));
@@ -251,20 +258,52 @@ impl Bridging {
                 self.outcomes.set(node, endpoint, Outcome::Bridged);
             }
             Err(error) => {
-                self.outcomes
-                    .set(node, endpoint, Outcome::of_refusal(&error));
+                let outcome = Outcome::of_refusal(&error);
+                self.outcomes.set(node, endpoint, outcome);
                 let reason = chain(&error);
                 if self.refused.get(&(node, endpoint)) != Some(&reason) {
-                    warn!(
-                        node = node.raw(),
-                        endpoint = endpoint.raw(),
-                        reason = %reason,
-                        "a part cannot be bridged on; the others are not concerned"
-                    );
-                    self.refused.insert((node, endpoint), reason);
+                    self.refused.insert((node, endpoint), reason.clone());
+                    let needed = (outcome == Outcome::NoRoom)
+                        .then(|| self.outcomes.limit_for(self.waiting(devices)))
+                        .flatten();
+                    match needed {
+                        Some(needed) => warn!(
+                            node = node.raw(),
+                            endpoint = endpoint.raw(),
+                            reason = %reason,
+                            "a part cannot be bridged on; the others are not concerned. Set \
+                             `node.max_endpoints` to at least {needed} and restart the service"
+                        ),
+                        None => warn!(
+                            node = node.raw(),
+                            endpoint = endpoint.raw(),
+                            reason = %reason,
+                            "a part cannot be bridged on; the others are not concerned"
+                        ),
+                    }
                 }
             }
         }
+    }
+
+    /// How many parts wait for an endpoint: those that are switched on and not on the node,
+    /// without those refused for another reason.
+    fn waiting(&self, devices: &ControlledDevices) -> usize {
+        devices
+            .snapshot()
+            .iter()
+            .flat_map(|state| {
+                let node = state.device.node;
+                state
+                    .device
+                    .parts
+                    .iter()
+                    .filter(|part| part.bridged)
+                    .map(move |part| (node, part.endpoint))
+            })
+            .filter(|key| !self.added.contains_key(key))
+            .filter(|(node, endpoint)| self.outcomes.get(*node, *endpoint) != Outcome::Refused)
+            .count()
     }
 
     /// The parts that are not bridged on for lack of an endpoint, in the order node,
@@ -288,7 +327,8 @@ impl Bridging {
             let Some(part) = state.device.part(endpoint).filter(|part| part.bridged) else {
                 continue;
             };
-            self.add(&state, part, shape_of(&state, part)).await;
+            self.add(&state, part, shape_of(&state, part), devices)
+                .await;
         }
     }
 
@@ -336,9 +376,9 @@ impl Bridging {
                 Some(_) => {
                     // Another kind or other features: a new device.
                     self.forget(node, part.endpoint).await;
-                    self.add(state, part, shape).await;
+                    self.add(state, part, shape, devices).await;
                 }
-                None => self.add(state, part, shape).await,
+                None => self.add(state, part, shape, devices).await,
             }
         }
         self.reachable(node, state.reachable).await;

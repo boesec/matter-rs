@@ -324,10 +324,11 @@ controller. The bridged device keeps its endpoint number over restarts of the se
 gone when bridging is switched off for the part or the node is removed. A part appears once the
 device has reported the values its kind needs. Every part that is bridged on takes an endpoint
 of the node, as a configured device does. Without `node.max_endpoints` the node has room for a
-quarter more endpoints than the configured devices need, at least 16; set
-[`node.max_endpoints`](config.md#node) with room for the parts that are to be bridged on. A part
-that finds no room is not bridged on, which the log says at `warn`, once; the others are not
-concerned. It is tried again when room appears, whether or not its device reports anything: at
+quarter more endpoints than the configured devices need, at least 16, and in `controller` mode
+for 32 more on top, for the parts; to bridge on more, set
+[`node.max_endpoints`](config.md#node) (it counts everything, the 32 are not added to it). A part
+that finds no room is not bridged on, which the log says at `warn`, once, with the value
+`node.max_endpoints` needs at least; the others are not concerned. It is tried again when room appears, whether or not its device reports anything: at
 once when another part of a controlled device is taken off the node, and once a minute for
 endpoints that configured devices have given up. Parts that wait are tried in the order of their
 node id and endpoint, and come before a part that is switched on at that moment.
@@ -338,7 +339,7 @@ Whether a part that is switched on really is bridged on is said by `matter-rs no
 | `BRIDGED` | `outcome` | Meaning |
 |---|---|---|
 | `yes` | `bridged` | The part is a bridged device of the node |
-| `no room` | `no-room` | Not bridged on: the node has no endpoint left. Take off another device, or raise `node.max_endpoints` and restart the service |
+| `no room` | `no-room` | Not bridged on: the node has no endpoint left. Take off another device, or raise `node.max_endpoints` and restart the service; the answer names the value needed (`max_endpoints_needed`) |
 | `refused` | `refused` | Not bridged on for another reason, which the log names |
 | `not known yet` | `unknown` | The service does not know yet: the setting was changed a moment ago, or the device has not reported the values the kind needs |
 | `-` | `null` | The part is not switched on |

@@ -52,11 +52,40 @@ impl Outcome {
 
 /// The outcomes by part, shared by the adapter that bridges the parts on and the answers.
 #[derive(Debug, Default)]
-pub(crate) struct Outcomes(Mutex<BTreeMap<(NodeId, EndpointId), Outcome>>);
+pub(crate) struct Outcomes {
+    parts: Mutex<BTreeMap<(NodeId, EndpointId), Outcome>>,
+    /// The endpoint limit the node runs with, `node.max_endpoints` as it is counted; `None`
+    /// when nobody said, and then no number is named to an operator.
+    limit: Option<usize>,
+}
 
 impl Outcomes {
+    /// The outcomes on a node that runs with the endpoint limit `limit`.
+    pub(crate) fn with_limit(limit: usize) -> Self {
+        Self {
+            parts: Mutex::default(),
+            limit: Some(limit),
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, BTreeMap<(NodeId, EndpointId), Outcome>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.parts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The least `node.max_endpoints` that has room for `waiting` parts that found none: the
+    /// node is full then, so it is that many above the limit.
+    pub(super) fn limit_for(&self, waiting: usize) -> Option<usize> {
+        self.limit.map(|limit| limit.saturating_add(waiting))
+    }
+
+    /// [`limit_for`](Self::limit_for) the parts that are without room now.
+    pub(super) fn limit_needed(&self) -> Option<usize> {
+        let waiting = self
+            .lock()
+            .values()
+            .filter(|outcome| **outcome == Outcome::NoRoom)
+            .count();
+        self.limit_for(waiting)
     }
 
     /// What became of the part.
@@ -104,6 +133,23 @@ mod tests {
         ] {
             assert_eq!(Outcome::of_refusal(&error), Outcome::Refused);
         }
+    }
+
+    #[test]
+    fn the_limit_needed_counts_the_parts_without_room() {
+        let outcomes = Outcomes::with_limit(50);
+        assert_eq!(outcomes.limit_needed(), Some(50));
+        for (endpoint, outcome) in [
+            (1, Outcome::Bridged),
+            (2, Outcome::NoRoom),
+            (3, Outcome::NoRoom),
+            (4, Outcome::Refused),
+        ] {
+            outcomes.set(NodeId::new(2), EndpointId::new(endpoint), outcome);
+        }
+        assert_eq!(outcomes.limit_needed(), Some(52));
+        // A limit nobody said is not made up.
+        assert_eq!(Outcomes::default().limit_needed(), None);
     }
 
     #[test]

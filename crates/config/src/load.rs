@@ -785,7 +785,8 @@ fn device_endpoints(_device: &crate::model::DeviceSection) -> usize {
 
 /// The endpoint capacity of the configuration: what the devices of the file and of its devices
 /// file (`included_endpoints`, the endpoints of each of its devices) need against
-/// `node.max_endpoints`, or against the limit derived from the need. A configuration that needs
+/// `node.max_endpoints`, or against the limit derived from the need, which in controller mode
+/// has room for bridged-on parts. A configuration that needs
 /// more than the limit is an error that names both. One whose devices take more endpoints than
 /// Amazon Alexa was seen to commission gets a warning.
 fn check_endpoint_capacity(
@@ -812,7 +813,16 @@ fn check_endpoint_capacity(
             span_at(document, &["devices_file"])
         }
     };
-    match EndpointCapacity::new(needed, max_endpoints) {
+    // Without the controller role the mode is refused.
+    #[cfg(feature = "role-controller")]
+    let capacity = if file.mode == Mode::Controller {
+        EndpointCapacity::for_controller(needed, max_endpoints)
+    } else {
+        EndpointCapacity::new(needed, max_endpoints)
+    };
+    #[cfg(not(feature = "role-controller"))]
+    let capacity = EndpointCapacity::new(needed, max_endpoints);
+    match capacity {
         Ok(capacity) => {
             if let Some(warning) = alexa_size_warning(needed) {
                 out.warning(&devices_span(), warning);

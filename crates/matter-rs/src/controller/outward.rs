@@ -36,7 +36,7 @@ use matter_rs_engine::{
 use serde_json::{Value as Json, json};
 use tokio::sync::{mpsc, oneshot};
 
-use super::outcome::Outcomes;
+use super::outcome::{Outcome, Outcomes};
 
 /// How many requests may wait for one node.
 pub(crate) const QUEUE: usize = 16;
@@ -315,6 +315,14 @@ impl Outward {
                 "reason": entry.reason.text(),
             })).collect::<Vec<_>>(),
         });
+        // Said only when a part of this node found no room: what the limit of the whole node
+        // has to be at least.
+        let no_room = device.parts.iter().any(|part| {
+            part.bridged && self.outcomes.get(view.id(), part.endpoint) == Outcome::NoRoom
+        });
+        if let Some(needed) = self.outcomes.limit_needed().filter(|_| no_room) {
+            value["max_endpoints_needed"] = json!(needed);
+        }
         if self.is_own(view) {
             // Said only when it is so: this node itself is never bridged on again.
             value["own_node"] = json!(true);

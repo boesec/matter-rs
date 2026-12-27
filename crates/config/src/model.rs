@@ -442,7 +442,9 @@ pub struct NodeSection {
     /// single device takes one endpoint; a composed device takes one per part and one for
     /// itself, a split one (`layout = "split"`) one per part. When absent the limit follows
     /// the configured devices: what they need plus a quarter of that, at least 16, as room for
-    /// devices that are added while the node runs.
+    /// devices that are added while the node runs. In `controller` mode this limit has 32
+    /// endpoints more, for the parts of controlled devices that are bridged on; a value set
+    /// here counts as it is, parts included.
     /// A file whose devices need more endpoints than the limit is refused. A device added
     /// beyond the limit while the node runs is refused on its own; the others keep working.
     #[serde(default)]

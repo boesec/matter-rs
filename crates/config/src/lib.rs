@@ -16,7 +16,8 @@
 //!   device tables only (`devices_file`); it is read and checked as part of the configuration,
 //!   and its diagnostics carry its own name.
 //! - [`EndpointCapacity`] is how many endpoints the node is sized for: what the configured
-//!   devices need plus a headroom, or `[node] max_endpoints`; a file that needs more than the
+//!   devices need plus a headroom (in controller mode with room for bridged-on parts), or
+//!   `[node] max_endpoints`; a file that needs more than the
 //!   limit does not load.
 //! - [`ConfigDiff`] is what a reload of the file changes for a running service: the adapters
 //!   and devices that were added, removed or changed, and the keys that need a restart
@@ -57,9 +58,9 @@ use std::path::Path;
 
 pub use adapters::{AdapterConfig, AdapterKind, adapter_kinds};
 pub use capacity::{
-    ALEXA_DEVICE_ENDPOINTS, CapacityError, ENDPOINT_HEADROOM_PERCENT, EndpointCapacity,
-    FIXED_ENDPOINTS, MAX_ENDPOINTS, MIN_ENDPOINT_HEADROOM, alexa_size_warning, derived_limit,
-    endpoints_needed,
+    ALEXA_DEVICE_ENDPOINTS, CONTROLLER_ENDPOINT_SUPPLEMENT, CapacityError,
+    ENDPOINT_HEADROOM_PERCENT, EndpointCapacity, FIXED_ENDPOINTS, MAX_ENDPOINTS,
+    MIN_ENDPOINT_HEADROOM, alexa_size_warning, derived_limit, endpoints_needed,
 };
 pub use diagnostic::{Diagnostic, Location, Report, Severity};
 pub use environment::{Environment, Platform, SystemEnvironment};

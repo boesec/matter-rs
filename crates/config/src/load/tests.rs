@@ -101,6 +101,24 @@ fn max_endpoints_is_checked_against_its_range() {
     }
 }
 
+/// In controller mode the derived limit has room for the parts that are bridged on; a limit of
+/// the file stays as it is, and bridge mode gets none of it.
+#[cfg(feature = "role-controller")]
+#[test]
+fn controller_mode_derives_a_limit_with_room_for_bridged_on_parts() {
+    let limit = |mode: &str, more: &str| {
+        let text = format!("mode = \"{mode}\"\n{MINIMAL}{more}[bridge]\n");
+        loaded(&text).config.node.endpoints
+    };
+    assert_eq!(limit("bridge", "").limit, 18);
+    let controller = limit("controller", "");
+    assert_eq!((controller.limit, controller.configured), (50, false));
+    for mode in ["bridge", "controller"] {
+        let set = limit(mode, "max_endpoints = 20\n");
+        assert_eq!((set.limit, set.configured), (20, true), "{mode}");
+    }
+}
+
 #[test]
 fn max_endpoints_without_devices_is_the_limit() {
     let capacity = loaded(&format!("{MINIMAL}max_endpoints = 2\n"))

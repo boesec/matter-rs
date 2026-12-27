@@ -2,7 +2,8 @@
 //!
 //! The engine serves a bounded number of endpoints. The bound follows the configuration: the
 //! endpoints the configured devices need, plus a headroom for devices that join while the node
-//! runs, unless `[node] max_endpoints` sets it. A configuration whose devices need more than
+//! runs, unless `[node] max_endpoints` sets it. In controller mode the derived limit has room
+//! for the parts that are bridged on as well. A configuration whose devices need more than
 //! the bound is refused when it is loaded, so that the node never starts with devices it cannot
 //! serve.
 
@@ -24,6 +25,15 @@ pub const ENDPOINT_HEADROOM_PERCENT: usize = 25;
 /// for a handful of devices, composed ones included (a power strip with five sockets and its
 /// parent takes six).
 pub const MIN_ENDPOINT_HEADROOM: usize = 16;
+
+/// The endpoints a derived limit has on top of the headroom in controller mode: room for the
+/// parts of controlled devices that are bridged on, which the configuration does not list and
+/// which each take one endpoint.
+///
+/// A fixed number, not one derived from the number of devices the controller may hold: that
+/// would reserve far more than most installations need. Like the headroom it costs no memory
+/// until an endpoint exists.
+pub const CONTROLLER_ENDPOINT_SUPPLEMENT: usize = 32;
 
 /// The most endpoints a node can have: endpoint numbers are 16 bits wide and the highest one is
 /// reserved, which leaves `0` to `0xFFFE`.
@@ -83,9 +93,35 @@ impl EndpointCapacity {
     ///
     /// [`CapacityError`] when the configuration needs more endpoints than the limit.
     pub fn new(needed: usize, max_endpoints: Option<usize>) -> Result<Self, CapacityError> {
+        Self::within(needed, max_endpoints, derived_limit(needed))
+    }
+
+    /// [`new`](Self::new) for a node in controller mode: a derived limit has
+    /// [`CONTROLLER_ENDPOINT_SUPPLEMENT`] endpoints more, for the parts that are bridged on. A
+    /// `max_endpoints` that is set stays as it is.
+    ///
+    /// # Errors
+    ///
+    /// [`CapacityError`] when the configuration needs more endpoints than the limit.
+    pub fn for_controller(
+        needed: usize,
+        max_endpoints: Option<usize>,
+    ) -> Result<Self, CapacityError> {
+        let derived = derived_limit(needed)
+            .saturating_add(CONTROLLER_ENDPOINT_SUPPLEMENT)
+            .min(MAX_ENDPOINTS);
+        Self::within(needed, max_endpoints, derived)
+    }
+
+    /// The capacity with `max_endpoints` as the limit when it is set and `derived` otherwise.
+    fn within(
+        needed: usize,
+        max_endpoints: Option<usize>,
+        derived: usize,
+    ) -> Result<Self, CapacityError> {
         let (limit, configured) = match max_endpoints {
             Some(limit) => (limit, true),
-            None => (derived_limit(needed), false),
+            None => (derived, false),
         };
         if needed > limit {
             return Err(CapacityError {
@@ -248,6 +284,33 @@ mod tests {
              devices"
         );
         assert_eq!(endpoints_needed([usize::MAX, 5]), usize::MAX);
+    }
+
+    #[test]
+    fn a_controller_gets_room_for_parts_on_top_of_a_derived_limit() {
+        for needed in [2, 7, 252] {
+            let capacity = EndpointCapacity::for_controller(needed, None).unwrap();
+            assert_eq!(capacity.limit, derived_limit(needed) + 32, "{needed}");
+            assert!(!capacity.configured);
+        }
+        assert_eq!(EndpointCapacity::for_controller(2, None).unwrap().limit, 50);
+        // The endpoint numbers still bound it.
+        let capacity = EndpointCapacity::for_controller(60_000, None).unwrap();
+        assert_eq!(capacity.limit, MAX_ENDPOINTS);
+    }
+
+    #[test]
+    fn a_controller_keeps_a_limit_that_is_set() {
+        for limit in [7, 20, 400] {
+            assert_eq!(
+                EndpointCapacity::for_controller(7, Some(limit)),
+                EndpointCapacity::new(7, Some(limit))
+            );
+        }
+        assert_eq!(
+            EndpointCapacity::for_controller(7, Some(6)),
+            EndpointCapacity::new(7, Some(6))
+        );
     }
 
     #[test]

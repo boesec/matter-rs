@@ -97,6 +97,9 @@ fn lamp(discriminator: u16, refuses_off: bool) -> FakeDeviceConfig {
     config
 }
 
+/// The endpoint limit the node of these tests is said to run with.
+const LIMIT: usize = 50;
+
 struct World {
     fake: FakeControllerEngine,
     storage: Arc<MemoryStorage>,
@@ -110,7 +113,7 @@ impl World {
             fake: FakeControllerEngine::new(),
             storage: Arc::new(MemoryStorage::new()),
             hub: ControlledHub::new(),
-            outcomes: Arc::default(),
+            outcomes: Arc::new(Outcomes::with_limit(LIMIT)),
         }
     }
 
@@ -1425,15 +1428,18 @@ async fn a_part_without_room_on_the_node_is_said_to_be_left_out() {
     outcomes_are(&service, node, [json!("bridged"), json!("no-room")]).await;
     bridge.bridged(node, 1).await;
     assert_eq!(bridge.supervisor.bridge().devices().len(), 1);
-    // The setting is what it was.
+    // The setting is what it was. The answer names the limit that would have room.
     let exposure = service.call(Request::Exposure(node)).await.expect("shown");
+    assert_eq!(exposure["max_endpoints_needed"], LIMIT + 1);
     assert_eq!(exposure["bridged"], "all");
     assert_eq!(exposure["parts"][1]["bridged"], true);
 
-    // The other part gives its room up.
+    // The other part gives its room up: nothing waits, and no number is named.
     expose(node, BridgedArg::Endpoints(vec![2])).await;
     outcomes_are(&service, node, [json!(null), json!("bridged")]).await;
     bridge.bridged(node, 2).await;
+    let exposure = service.call(Request::Exposure(node)).await.expect("shown");
+    assert_eq!(exposure.get("max_endpoints_needed"), None, "{exposure}");
     expose(node, BridgedArg::Endpoints(Vec::new())).await;
     outcomes_are(&service, node, [json!(null), json!(null)]).await;
 
@@ -1714,6 +1720,11 @@ async fn a_part_that_still_finds_no_room_is_logged_once_and_dropped_when_not_wan
         assert_eq!(world.outcomes.get(NodeId::new(first), EP1), Outcome::NoRoom);
     }
     assert_eq!(said("a part cannot be bridged on"), 3);
+    // Each warning counts the parts that wait at that moment.
+    for needed in 1..=3 {
+        let named = format!("Set `node.max_endpoints` to at least {}", LIMIT + needed);
+        assert_eq!(said(&named), 1, "{named}");
+    }
 
     switch(&service, first, &[]).await;
     service

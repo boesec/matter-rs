@@ -617,7 +617,9 @@ async fn serve_bridge(
     // the operator switched on are bridged on by a built-in adapter, a consumer of the same
     // picture.
     #[cfg(feature = "role-controller")]
-    let outcomes = Arc::<crate::controller::outcome::Outcomes>::default();
+    let outcomes = Arc::new(crate::controller::outcome::Outcomes::with_limit(
+        config.node.endpoints.limit,
+    ));
     #[cfg(feature = "role-controller")]
     let controlled = controller_engine.as_ref().map(|_| {
         let hub = matter_rs_adapter_api::controlled::ControlledHub::new();
@@ -939,6 +941,14 @@ mod tests {
             "discriminator = 2049\nmax_endpoints = 300",
         );
         assert_eq!(engine_capacity(&limited), Some(298));
+    }
+
+    /// In controller mode the engine has room for the parts that are bridged on as well.
+    #[cfg(feature = "role-controller")]
+    #[test]
+    fn engine_capacity_in_controller_mode_has_room_for_bridged_on_parts() {
+        let controller = format!("mode = \"controller\"\n{NODE}[bridge]\n");
+        assert_eq!(engine_capacity(&controller), Some(16 + 32));
     }
 
     /// A single device and a composed one with two parts need four endpoints besides the two
