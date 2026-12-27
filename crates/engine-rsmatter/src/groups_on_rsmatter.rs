@@ -868,6 +868,55 @@ fn a_group_is_full_at_the_limit_the_engine_names() {
     );
 }
 
+/// A group as large as the engine allows, whose members' product answers nothing: the
+/// command reaches every member, and a client that asks one endpoint meanwhile has its
+/// answer long before the product's time is up. The test prints both times, which is the
+/// measurement of how the node holds up under a group of that size.
+#[test]
+fn a_full_group_is_switched_while_the_node_answers() {
+    let limit = u16::try_from(GROUP_ENDPOINTS_PER_FABRIC).unwrap();
+    let witness = limit + 2;
+    let state = State::new();
+    let lights: Vec<EndpointDescription> = (2..=witness).map(|n| light(id(n))).collect();
+
+    life(
+        &test_only_crypto(),
+        &state,
+        lights,
+        Product::AnswersOnly(id(witness)),
+        async |controller| {
+            controller.provision(&[GROUP]).await?;
+            for endpoint in 2..witness {
+                assert_eq!(
+                    controller.add_group(id(endpoint), GROUP, "").await?,
+                    SUCCESS
+                );
+            }
+            let sent = Instant::now();
+            controller.send_to_group(GROUP, ON).await?;
+            let reached = controller.reached(usize::from(limit)).await;
+            let all_reached = sent.elapsed();
+            let expected: Vec<Reached> = (2..witness).map(|n| command(n, ON)).collect();
+            assert_eq!(reached, expected);
+
+            let asked = Instant::now();
+            controller.exchange()?.on_off().toggle(witness).await?;
+            let answered = asked.elapsed();
+            println!(
+                "group of {limit}: every member reached after {all_reached:?}, \
+                 a client answered meanwhile after {answered:?}"
+            );
+            assert!(
+                sent.elapsed() < PRODUCT_TIMEOUT / 3,
+                "the node waited for the product: {:?}",
+                sent.elapsed()
+            );
+            assert_eq!(controller.unanswered.borrow().len(), usize::from(limit));
+            Ok(())
+        },
+    );
+}
+
 /// Removing the fabric removes its groups and its keys: nothing of the fabric stays in the
 /// storage, a node that starts on it has no fabric, and the multicast address is left.
 #[test]
