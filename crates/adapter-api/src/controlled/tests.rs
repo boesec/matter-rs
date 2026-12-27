@@ -1849,3 +1849,49 @@ fn what_is_served_of_a_sensor_follows_the_values_that_are_known() {
     // Without either measurement there is no sensor to serve.
     assert_eq!(served(&[raw(power, 2), raw(energy, 1)]), None);
 }
+
+/// The shape of a value of the measuring clusters: a number, a structure or a list where
+/// the attribute is one, a null only where it may be, anything for an attribute that is
+/// not known here.
+#[test]
+fn a_value_fits_its_attribute_by_its_shape() {
+    use super::electrical::fits;
+    let power = ClusterId::new(0x0090);
+    let energy = ClusterId::new(0x0091);
+    let at = AttributeId::new;
+    let structure = Value::Struct(vec![(0, Value::I64(1))]);
+    let list = Value::List(vec![]);
+
+    // PowerMode and NumberOfMeasurementTypes: numbers, never null.
+    assert!(fits(power, at(0), &Value::U8(2)));
+    assert!(!fits(power, at(0), &Value::Null));
+    assert!(!fits(power, at(1), &Value::Utf8("3".into())));
+    // Accuracy and Ranges: lists.
+    assert!(fits(power, at(2), &list));
+    assert!(!fits(power, at(2), &structure));
+    assert!(!fits(power, at(3), &Value::Null));
+    // The measurements: a number of any width, or null.
+    for attribute in (0x04..=0x0E).chain([0x11, 0x12]) {
+        assert!(fits(power, at(attribute), &Value::I64(i64::MIN)));
+        assert!(fits(power, at(attribute), &Value::U16(230)));
+        assert!(fits(power, at(attribute), &Value::Null));
+        assert!(!fits(power, at(attribute), &Value::Bool(true)));
+        assert!(!fits(power, at(attribute), &Value::F64(1.5)));
+        assert!(!fits(power, at(attribute), &structure));
+    }
+    // The harmonics: lists or null.
+    assert!(fits(power, at(0x0F), &list));
+    assert!(fits(power, at(0x10), &Value::Null));
+    assert!(!fits(power, at(0x0F), &Value::I64(1)));
+    // The energy measurement: its accuracy a structure, the energies structures or null.
+    assert!(fits(energy, at(0), &structure));
+    assert!(!fits(energy, at(0), &Value::Null));
+    for attribute in 1..=5 {
+        assert!(fits(energy, at(attribute), &structure));
+        assert!(fits(energy, at(attribute), &Value::Null));
+        assert!(!fits(energy, at(attribute), &Value::I64(18_250_000)));
+    }
+    // What is not known here is the device's to say.
+    assert!(fits(power, at(0x40), &Value::Utf8("new".into())));
+    assert!(fits(ClusterId::new(0x009C), at(0), &Value::Bool(true)));
+}

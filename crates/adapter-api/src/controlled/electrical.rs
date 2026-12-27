@@ -64,6 +64,47 @@ use matter_rs_engine::{
     AttributeId, ClusterDescription, ClusterId, DeviceType, EndpointId, EventId, Value,
 };
 
+/// Whether `value` has the shape the specification gives the attribute `attribute` of a
+/// measuring cluster: a number where a number belongs, a structure or a list where one
+/// belongs, a null only where the attribute may be null. A value of another shape is no
+/// value of the attribute: it is not passed on, and the attribute counts as not reported.
+///
+/// Only the shape of the value itself is looked at, not what is inside a structure or a
+/// list, and an attribute this crate does not know (of a later revision) fits whatever it
+/// holds.
+#[must_use]
+pub fn fits(cluster: ClusterId, attribute: AttributeId, value: &Value) -> bool {
+    let integer = matches!(
+        value,
+        Value::U8(_)
+            | Value::U16(_)
+            | Value::U32(_)
+            | Value::U64(_)
+            | Value::I8(_)
+            | Value::I16(_)
+            | Value::I32(_)
+            | Value::I64(_)
+    );
+    let null = matches!(value, Value::Null);
+    let list = matches!(value, Value::List(_));
+    let structure = matches!(value, Value::Struct(_));
+    match (cluster, attribute.raw()) {
+        // PowerMode, NumberOfMeasurementTypes.
+        (power::CLUSTER, 0x0000 | 0x0001) => integer,
+        // Accuracy, Ranges.
+        (power::CLUSTER, 0x0002 | 0x0003) => list,
+        // Voltage to Frequency, PowerFactor, NeutralCurrent.
+        (power::CLUSTER, 0x0004..=0x000E | 0x0011 | 0x0012) => integer || null,
+        // HarmonicCurrents, HarmonicPhases.
+        (power::CLUSTER, 0x000F | 0x0010) => list || null,
+        // Accuracy.
+        (energy::CLUSTER, 0x0000) => structure,
+        // The four energies, CumulativeEnergyReset.
+        (energy::CLUSTER, 0x0001..=0x0005) => structure || null,
+        _ => true,
+    }
+}
+
 /// What a part has of the Electrical Sensor.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Electrical {

@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use matter_rs_adapter_api::controlled::{
     ControlRequest, ControlledDevice, ControlledHost, ControlledHub, ControlledPart, Measured,
-    Reading, ReadingChange, SetError, ValueChange, readings, reverse,
+    Reading, ReadingChange, SetError, ValueChange, electrical, readings, reverse,
 };
 use matter_rs_bridge::Attribute;
 use matter_rs_controller::{NodeState, NodeView};
@@ -158,7 +158,9 @@ impl Outward {
                 .flat_map(|s| s.attributes())
             {
                 let (cluster, id) = attribute.path();
-                if let Some(value) = lookup(view, part.endpoint, cluster, id) {
+                if let Some(value) = lookup(view, part.endpoint, cluster, id)
+                    && electrical::fits(cluster, id, value)
+                {
                     values.insert((part.endpoint, attribute), value.clone());
                 }
             }
@@ -245,7 +247,10 @@ impl Outward {
                 changes.push(ValueChange {
                     endpoint: path.endpoint,
                     attribute,
-                    value: lookup(view, path.endpoint, path.cluster, path.attribute).cloned(),
+                    // A value of the wrong shape is no value of the attribute.
+                    value: lookup(view, path.endpoint, path.cluster, path.attribute)
+                        .filter(|value| electrical::fits(path.cluster, path.attribute, value))
+                        .cloned(),
                 });
             }
             for attribute in part.attributes_from(path.cluster, path.attribute) {

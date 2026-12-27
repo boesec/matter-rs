@@ -2294,6 +2294,93 @@ async fn a_plug_without_a_sensor_that_can_be_served_is_bridged_on_as_a_plug_alon
     bridge.stop().await;
 }
 
+/// A reading the device reports in a shape the attribute does not have is no reading: it is
+/// not passed on, and what needs it is left out until the device reports a value again.
+#[tokio::test(start_paused = true)]
+async fn a_reading_of_the_wrong_shape_is_not_passed_on() {
+    let mut world = World::new();
+    let host = world.start().await;
+    let service = host.service();
+    let bridge = BridgeSide::start(Arc::new(MemoryStorage::new()), &world.hub).await;
+    let device = world.fake.add_device(sensor_plug(1, TREE_TOPOLOGY));
+    let node = commission_with(&service, &device, Some("Plug"), all_bridged()).await;
+    let endpoint = bridge.bridged(node, 1).await;
+    let with_sensor = [(PLUG, 4), (ELECTRICAL_SENSOR, 1), (0x0013, 3)];
+    assert_eq!(bridge.device_types(endpoint), with_sensor);
+    let path = |cluster, attribute| ConcreteAttributePath::new(EP1, cluster, attribute);
+    let report = |cluster, attribute, value| {
+        device
+            .set_attribute(path(cluster, attribute), value)
+            .expect("the device has the attribute");
+    };
+    // Whether the bridged device lists the attribute; `None` without the cluster.
+    let lists = |bridge: &BridgeSide, cluster: ClusterId, attribute: AttributeId| {
+        bridge
+            .described(endpoint)
+            .clusters
+            .iter()
+            .find(|listed| listed.id == cluster)
+            .map(|listed| listed.has_attribute(attribute))
+    };
+
+    // An optional reading: it alone is left out, and it is back with a number.
+    report(POWER_MEASUREMENT, VOLTAGE, Value::Utf8("231.4 V".into()));
+    bridge
+        .until("the voltage is left out", |bridge| {
+            lists(bridge, POWER_MEASUREMENT, VOLTAGE) == Some(false)
+        })
+        .await;
+    assert_eq!(
+        lists(&bridge, POWER_MEASUREMENT, ACTIVE_POWER),
+        Some(true),
+        "the other readings stay"
+    );
+    assert_eq!(bridge.device_types(endpoint), with_sensor);
+    report(POWER_MEASUREMENT, VOLTAGE, Value::I64(229_900));
+    bridge
+        .until("the voltage is back", |bridge| {
+            bridge.fake.read(endpoint, POWER_MEASUREMENT, VOLTAGE) == Some(Value::I64(229_900))
+        })
+        .await;
+
+    // A reading its cluster must have: the cluster is left out, the other one stays.
+    report(POWER_MEASUREMENT, ACTIVE_POWER, Value::Bool(true));
+    bridge
+        .until("the power measurement is left out", |bridge| {
+            lists(bridge, POWER_MEASUREMENT, ACTIVE_POWER).is_none()
+        })
+        .await;
+    assert_eq!(
+        lists(&bridge, ENERGY_MEASUREMENT, ENERGY_IMPORTED),
+        Some(true)
+    );
+    assert_eq!(bridge.device_types(endpoint), with_sensor);
+
+    // Neither cluster left: a plug alone, on its endpoint.
+    report(ENERGY_MEASUREMENT, ENERGY_IMPORTED, Value::I64(18_250_000));
+    bridge
+        .until("the sensor is left out", |bridge| {
+            bridge.device_types(endpoint) == PLAIN_DEVICE_TYPES
+        })
+        .await;
+    assert_eq!(bridge.clusters(endpoint), PLAIN_CLUSTERS);
+
+    // The device reports as it should again: everything is back, with the new values.
+    report(POWER_MEASUREMENT, ACTIVE_POWER, Value::I64(1_200));
+    report(ENERGY_MEASUREMENT, ENERGY_IMPORTED, energy(18_260_000));
+    bridge
+        .until("the sensor is back", |bridge| {
+            let read = |cluster, attribute| bridge.fake.read(endpoint, cluster, attribute);
+            read(POWER_MEASUREMENT, ACTIVE_POWER) == Some(Value::I64(1_200))
+                && read(ENERGY_MEASUREMENT, ENERGY_IMPORTED) == Some(energy(18_260_000))
+        })
+        .await;
+    assert_eq!(bridge.device_types(endpoint), with_sensor);
+    assert_eq!(bridge.bridged(node, 1).await, endpoint);
+    host.stop().await;
+    bridge.stop().await;
+}
+
 /// A device that gains the sensor with a new firmware, and loses it again, keeps its
 /// bridged device on the same endpoint.
 #[tokio::test(start_paused = true)]
