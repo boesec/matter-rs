@@ -70,7 +70,7 @@
 //! # The rs-matter pin and how to upgrade it
 //!
 //! The workspace manifest pins `rs-matter` and `rs-matter-macros` to one git revision of the
-//! fork <https://github.com/boesec/rs-matter>: `32f59a714c3b45b435b10a2436e996174da9e28b`, the
+//! fork <https://github.com/boesec/rs-matter>: `0626b86f51906699897714d358710150d81f4fa4`, the
 //! head of its branch `matter-rs`. That is `a6785099f09055d57bb6185b69c4f67f34b3daf3` of
 //! 2026-12-22 of <https://github.com/project-chip/rs-matter>, 0.5.1 plus the unreleased changes
 //! up to that commit, with the fork's own changes merged on top. "Why a fork" below lists
@@ -130,7 +130,8 @@
 //! | `feat/group-table-100-endpoints` | A command or a write for a group reaches every member, however many there are; the Cargo features `max-group-endpoints-per-fabric-8` to `-128` |
 //! | `fix/fail-safe-of-another-fabric` | Only the fabric that armed the fail-safe ends it, the commands that need it answer `FAILSAFE_REQUIRED` to the others, and `CSRRequest` can be repeated until a certificate is added |
 //! | `fix/certificate-domain-component` | A certificate with a domain component in a name verifies |
-//! | `fix/root-certificate-validity` | A new root certificate is taken outside its validity period; `AddNOC`, `UpdateNOC` and CASE check the period |
+//! | `fix/root-certificate-validity` | A new root certificate is taken outside its validity period |
+//! | `fix/noc-chain-validity` (on the one before) | `AddNOC` and `UpdateNOC` take certificates outside their validity periods, which CASE goes on checking, and an intermediate certificate with the key of its root; the reason of a refused chain is logged at `info` |
 //! | `fix/acl-event-of-add-noc` | The access control event of `AddNOC` names the administrator that sent it over CASE |
 //! | `fix/fail-safe-expiry-breadcrumb` | The end of a fail-safe reports `Breadcrumb` and moves the data version |
 //! | `feat/log-refused-commissioning-commands` | A refused command of the commissioning clusters is logged at `info`, without its payload |

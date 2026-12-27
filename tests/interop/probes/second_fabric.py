@@ -63,6 +63,8 @@ LOG = logging.getLogger("probe")
 # What the first commissioner of an ecosystem was seen to do.
 FAIL_SAFE_SECONDS = 30
 PAUSE_SECONDS = 1.2
+# Enough for the four commands up to ``AddNOC`` when nobody waits in between.
+CHAIN_FAIL_SAFE_SECONDS = 5
 # Long enough for every answer of a small device over a quiet network, short enough that a
 # message that had to be sent again (300 ms and more later) shows.
 ANSWER_LIMIT_SECONDS = 2.0
@@ -72,6 +74,7 @@ ADMIN_ID = 0x2001
 OK = GenComm.Enums.CommissioningErrorEnum.kOk
 BUSY = GenComm.Enums.CommissioningErrorEnum.kBusyWithOtherAdmin
 NOC_OK = OpCreds.Enums.NodeOperationalCertStatusEnum.kOk
+NOC_INVALID = OpCreds.Enums.NodeOperationalCertStatusEnum.kInvalidNOC
 
 
 class NativeLog(logging.Handler):
@@ -202,6 +205,105 @@ def roots() -> list[Root]:
         # The clock of the one who made it is a minute ahead of the device's.
         Root("begins-in-a-minute", now + minute),
         Root("ended-yesterday", now - 30 * day, now - day),
+    ]
+
+
+MATTER_NAME = "1.3.6.1.4.1.37244.1"
+NODE_NAME, INTERMEDIATE_NAME, ROOT_NAME, FABRIC_NAME = 1, 3, 4, 5
+
+
+def matter_name(**numbers: int) -> x509.Name:
+    """A name of Matter's own attributes: ``node``, ``intermediate``, ``root`` and ``fabric``."""
+    kinds = {"node": NODE_NAME, "intermediate": INTERMEDIATE_NAME, "root": ROOT_NAME, "fabric": FABRIC_NAME}
+    return x509.Name(
+        [
+            x509.NameAttribute(x509.ObjectIdentifier(f"{MATTER_NAME}.{kinds[kind]}"), f"{number:016X}")
+            for kind, number in numbers.items()
+        ]
+    )
+
+
+@dataclass
+class Chain:
+    """The certificates for a node, made here, to see which ones the device takes in ``AddNOC``."""
+
+    name: str
+    not_before: datetime.datetime
+    not_after: datetime.datetime | None = None
+    # The authority has one key for its root and its intermediate certificate.
+    one_key: bool = False
+    # The intermediate certificate is of an authority the device was not told about.
+    foreign: bool = False
+    # Whether the reference device takes it.
+    accepted: bool = True
+
+    def certificates(self, node_key: ec.EllipticCurvePublicKey) -> tuple[bytes, bytes, bytes]:
+        """Root, intermediate and node certificate in Matter's TLV form."""
+        root_key = ec.generate_private_key(ec.SECP256R1())
+        key = root_key if self.one_key else ec.generate_private_key(ec.SECP256R1())
+        root = matter_name(root=0xCA, fabric=0xFAB)
+        intermediate = matter_name(intermediate=0x1CA, fabric=0xFAB)
+        node = matter_name(node=NODE_ID, fabric=0xFAB)
+        signer = ec.generate_private_key(ec.SECP256R1()) if self.foreign else root_key
+        return (
+            self.certificate(root, root, root_key.public_key(), root_key),
+            self.certificate(intermediate, root, key.public_key(), signer, path_length=0),
+            self.certificate(node, intermediate, node_key, key, authority=False),
+        )
+
+    def certificate(
+        self,
+        subject: x509.Name,
+        issuer: x509.Name,
+        public_key: ec.EllipticCurvePublicKey,
+        signer: ec.EllipticCurvePrivateKey,
+        *,
+        authority: bool = True,
+        path_length: int | None = None,
+    ) -> bytes:
+        usage = x509.KeyUsage(
+            digital_signature=not authority,
+            content_commitment=False,
+            key_encipherment=False,
+            data_encipherment=False,
+            key_agreement=False,
+            key_cert_sign=authority,
+            crl_sign=authority,
+            encipher_only=False,
+            decipher_only=False,
+        )
+        signer_id = x509.SubjectKeyIdentifier.from_public_key(signer.public_key()).digest
+        builder = (
+            x509.CertificateBuilder()
+            .subject_name(subject)
+            .issuer_name(issuer)
+            .public_key(public_key)
+            .serial_number(1)
+            .not_valid_before(self.not_before)
+            .not_valid_after(self.not_after or datetime.datetime(9999, 12, 31, 23, 59, 59))
+            .add_extension(x509.BasicConstraints(ca=authority, path_length=path_length), critical=True)
+            .add_extension(usage, critical=True)
+        )
+        if not authority:
+            purposes = [x509.OID_CLIENT_AUTH, x509.OID_SERVER_AUTH]
+            builder = builder.add_extension(x509.ExtendedKeyUsage(purposes), critical=True)
+        builder = builder.add_extension(x509.SubjectKeyIdentifier.from_public_key(public_key), critical=False)
+        builder = builder.add_extension(x509.AuthorityKeyIdentifier(signer_id, None, None), critical=False)
+        der = builder.sign(signer, hashes.SHA256()).public_bytes(serialization.Encoding.DER)
+        return sdk("credentials.cert").convert_x509_cert_to_chip_cert(der)
+
+
+def chains() -> list[Chain]:
+    """Chains an ecosystem may have. The reference device does not look at the validity of
+    certificates when they are installed; it does when a session is set up with them."""
+    now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None, microsecond=0)
+    day = datetime.timedelta(days=1)
+    return [
+        # The clock of the one who made it is a minute ahead of the device's.
+        Chain("begins-in-a-minute", now + datetime.timedelta(minutes=1)),
+        Chain("ended-yesterday", now - 30 * day, now - day),
+        Chain("one-key-for-root-and-intermediate", now - day, one_key=True),
+        Chain("of-another-root", now - day, foreign=True, accepted=False),
     ]
 
 
@@ -572,6 +674,37 @@ class Probe:
             self.report.equal(f"{label}/{root.name}", answer, expected)
             await self.give_up(self.admin)
 
+    async def node_certificates(self, label: str) -> None:
+        """Every chain the reference device takes in ``AddNOC`` is taken, and the other way
+        round. Nobody completes these fabrics: each is gone when its short fail-safe ends."""
+        admin = self.admin
+        before = await self.fabric_indices(admin)
+        for chain in chains():
+            await self.arm(admin, 1, seconds=CHAIN_FAIL_SAFE_SECONDS)
+            answer = await self.send(admin, OpCreds.Commands.CSRRequest(CSRNonce=os.urandom(32)))
+            request = x509.load_der_x509_csr(certificate_fields(answer.NOCSRElements)[1])
+            root, intermediate, node = chain.certificates(request.public_key())
+            answer = await self.refusal(admin, OpCreds.Commands.AddTrustedRootCertificate(root))
+            self.report.equal(f"{label}/{chain.name}/root", answer, None)
+            command = OpCreds.Commands.AddNOC(
+                NOCValue=node,
+                ICACValue=intermediate,
+                IPKValue=os.urandom(16),
+                caseAdminSubject=ADMIN_ID,
+                adminVendorId=0xFFF1,
+            )
+            answer = await self.refusal(admin, command)
+            status = getattr(answer, "statusCode", answer)
+            expected = NOC_OK if chain.accepted else NOC_INVALID
+            self.report.equal(f"{label}/{chain.name}/noc", status, expected)
+            if status == NOC_OK:
+                deadline = time.monotonic() + CHAIN_FAIL_SAFE_SECONDS + ANSWER_LIMIT_SECONDS
+                while (left := await self.fabric_indices(admin)) != before and time.monotonic() < deadline:
+                    await asyncio.sleep(0.5)
+                self.report.equal(f"{label}/{chain.name}/rolled-back", left, before)
+            else:
+                await self.give_up(admin)
+
     async def single_rules(self, other: Any, label: str) -> None:
         """Rules a commissioner may lean on that the usual order of the steps does not touch."""
         check = self.report
@@ -674,6 +807,7 @@ class Probe:
             await self.last_reports(reports, "subscription/added-again")
         await self.single_rules(second, "rules")
         await self.root_certificates("roots")
+        await self.node_certificates("chains")
         if subscription is not None:
             check.check("subscription/alive", not failures, failures)
             subscription.Shutdown()

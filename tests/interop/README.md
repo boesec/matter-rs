@@ -411,7 +411,9 @@ commissioning with a chain without an intermediate certificate, gives up after t
 certificate until the fail-safe ends, and joins on a new session, set up by a request to resume the
 old one, with an intermediate certificate and a CASE authenticated tag as administrator, while the
 second administrator tries to interfere. Then come single rules and a row of root certificates with
-unusual fields, each expected to be taken or refused as the reference device does.
+unusual fields, each expected to be taken or refused as the reference device does. The same follows
+with whole chains up to `AddNOC`: not valid yet, expired, with one key for root and intermediate
+certificate, and one of another root.
 
 | Test | What it proves |
 |---|---|
