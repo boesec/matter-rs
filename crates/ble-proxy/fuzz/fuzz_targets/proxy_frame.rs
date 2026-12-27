@@ -91,7 +91,7 @@ async fn play(data: &[u8]) {
     let hub = Hub::new(LIMITS);
     let secret = hub.open(Duration::from_secs(60)).expect("the hub opens");
     let ticket = hub.admit(secret.expose()).expect("the client is let in");
-    let (wire, mut remote) = Wire::pair(&LIMITS);
+    let (wire, remote) = Wire::pair(&LIMITS);
     let session = tokio::spawn({
         let hub = hub.clone();
         async move { hub.serve(ticket, wire).await }
