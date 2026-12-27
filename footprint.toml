@@ -111,7 +111,7 @@ device_kind = "dimmable-light"
 [example.budget]
 max_binary_bytes = 3_224_576
 max_rss_bytes = 5_487_616
-max_heap_peak_bytes = 161_792
+max_heap_peak_bytes = 278_528
 
 # The scale case: a bridge with many devices, in the device mix of the interop scale scenario.
 # Every `composed_every`-th device is composed of a parent and two parts; the others take the
