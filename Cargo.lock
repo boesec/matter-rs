@@ -2543,6 +2543,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "matter-rs-ble-proxy"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "getrandom 0.4.3",
+ "log",
+ "matter-rs-engine",
+ "serde_json",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "matter-rs-bridge"
 version = "0.0.0"
 dependencies = [
