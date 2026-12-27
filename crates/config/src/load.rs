@@ -786,9 +786,9 @@ fn device_endpoints(_device: &crate::model::DeviceSection) -> usize {
 /// The endpoint capacity of the configuration: what the devices of the file and of its devices
 /// file (`included_endpoints`, the endpoints of each of its devices) need against
 /// `node.max_endpoints`, or against the limit derived from the need, which in controller mode
-/// has room for bridged-on parts. A configuration that needs
-/// more than the limit is an error that names both. One whose devices take more endpoints than
-/// Amazon Alexa was seen to commission gets a warning.
+/// has room for bridged-on parts. A configuration that needs more than the limit is an error
+/// that names both. One whose devices take more endpoints than Amazon Alexa was seen to
+/// commission gets a warning.
 fn check_endpoint_capacity(
     file: &ConfigFile,
     included_endpoints: &[usize],

@@ -328,8 +328,8 @@ quarter more endpoints than the configured devices need, at least 16, and in `co
 for 32 more on top, for the parts; to bridge on more, set
 [`node.max_endpoints`](config.md#node) (it counts everything, the 32 are not added to it). A part
 that finds no room is not bridged on, which the log says at `warn`, once, with the value
-`node.max_endpoints` needs at least; the others are not concerned. It is tried again when room appears, whether or not its device reports anything: at
-once when another part of a controlled device is taken off the node, and once a minute for
+`node.max_endpoints` needs at least; the others are not concerned. It is tried again when room
+appears, whether or not its device reports anything: at once when another part of a controlled device is taken off the node, and once a minute for
 endpoints that configured devices have given up. Parts that wait are tried in the order of their
 node id and endpoint, and come before a part that is switched on at that moment.
 
