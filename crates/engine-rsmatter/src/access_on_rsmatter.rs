@@ -109,6 +109,7 @@ fn thermostat() -> EndpointDescription {
             (VENDOR, VENDOR_OPERATED, Value::U8(0)),
         ],
         tags: vec![],
+        groups: false,
     }
 }
 
@@ -221,7 +222,12 @@ fn write_with(privilege: Privilege, attributes: &[(ClusterId, AttributeId)]) -> 
     let table = Rc::new(RefCell::new(Table::new(AGGREGATOR, 4)));
     table.borrow_mut().add(thermostat()).unwrap();
     let shared = Arc::new(Shared::new());
-    let handler = DynamicHandler::new(Rc::clone(&table), Arc::clone(&shared), PRODUCT_TIMEOUT);
+    let handler = DynamicHandler::new(
+        Rc::clone(&table),
+        Arc::clone(&shared),
+        PRODUCT_TIMEOUT,
+        &node,
+    );
     let data_model = (
         TableMetadata(Rc::clone(&table)),
         EthSysHandlerBuilder::new()

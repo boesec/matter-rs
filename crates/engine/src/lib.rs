@@ -114,6 +114,7 @@
 //!     parent: None,
 //!     initial_values: vec![(ON_OFF, ON_OFF_ATTRIBUTE, Value::Bool(false))],
 //!     tags: vec![],
+//!     groups: false,
 //! }))
 //! .expect("the endpoint is added");
 //! // That was the last one: a node that is already commissioned answers controllers from here.
@@ -211,7 +212,8 @@ pub use controller::{
 pub use description::{ClusterDescription, DeviceType, EndpointDescription, SemanticTag};
 pub use engine::{
     AttributeValue, BoxFuture, Capabilities, CommissioningState, Correlation, Engine, Event,
-    FabricInfo, PairingInfo, Response, Running, StopReason, Window, bridged_device, descriptor,
+    FabricInfo, GroupLimits, PairingInfo, Response, Running, StopReason, Window, bridged_device,
+    descriptor, groups,
 };
 pub use error::Error;
 pub use id::{

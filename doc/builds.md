@@ -21,6 +21,37 @@ process adapter is left out on purpose: with it, the configuration can name a pr
 service to start. The sizes of the builds are kept within the budgets
 of [`footprint.toml`](../footprint.toml).
 
+## Groups
+
+With the feature `groups` (`cargo build --release --features groups`) the lights and plugs of
+the bridge serve the Groups cluster, which the Matter device library makes mandatory for them:
+a controller can put them into a group, and a command for the group switches every member.
+`matter-rs features` says whether a binary has it.
+
+**It is off by default, and not ready for daily use.** The controllers of today (chip-tool and
+everything built on the connectedhomeip SDK, and matter.js) send every group message with
+header privacy, and the Matter engine does not read such messages yet. A bridge with the
+feature takes groups from these controllers, keeps them over restarts and lists them, but a
+command for a group does not reach it. A group message without header privacy switches the
+group. The default will change when the engine reads both.
+
+What else to know:
+
+- **Port 5540.** A controller sends a message for a group to a multicast address and always to
+  UDP port 5540, because it does not know the members and so not their ports. A node on another
+  port (`[network] port`) serves the cluster and keeps its groups, but no group message reaches
+  it; the service says so once in its log when the first group is joined.
+- **Five devices of one bridge in a group.** The engine's group table holds at most 5 endpoints
+  of the node in one group, 32 groups and 5 group key sets for each fabric. A controller that
+  adds a sixth device to a group gets `ResourceExhausted` for it. A larger group has to be split
+  on the controller's side until the engine's table grows.
+- **An update announces the cluster.** A bridge that is updated from a build without groups
+  comes back with the Groups cluster on its lights and plugs and a higher
+  `ConfigurationVersion`; its fabrics, and everything stored for them, stay as they are.
+- **Group keys are secrets.** They are stored with the fabric in the state directory and are
+  never logged by the service; see the warning at `engine_level` in the configuration
+  reference before raising the engine's own log level.
+
 ## The minimal controller
 
 ```sh

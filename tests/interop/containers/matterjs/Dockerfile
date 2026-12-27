@@ -14,7 +14,7 @@ COPY package.json package-lock.json ./
 # code, which this image neither needs (IP only) nor has a compiler for.
 RUN npm ci --ignore-scripts && npm cache clean --force
 
-COPY device.mjs ./
+COPY device.mjs group-controller.mjs ./
 
 # Colour-free logs for the collected log files.
 ENV MATTER_LOG_FORMAT=plain

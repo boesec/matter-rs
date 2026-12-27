@@ -310,6 +310,7 @@ fn with_node<R>(
         Rc::clone(&table),
         Arc::new(Shared::new()),
         Duration::from_secs(10),
+        &node,
     );
     let data_model = (
         TableMetadata(table),

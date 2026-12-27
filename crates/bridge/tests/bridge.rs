@@ -24,7 +24,7 @@ use matter_rs_bridge::{
 };
 use matter_rs_engine::testing::{EmittedEvent, FakeEngine, block_on};
 use matter_rs_engine::{
-    Attestation, AttributeId, BoxFuture, ClusterDescription, ClusterId, CommandId,
+    Attestation, AttributeId, BoxFuture, Capabilities, ClusterDescription, ClusterId, CommandId,
     EndpointDescription, EndpointId, MemoryStorage, NetworkConfig, NodeIdentity, ProductId,
     Response, Secret, Status, Storage, StorageError, Value, VendorId, bridged_device,
 };
@@ -116,7 +116,16 @@ impl Harness {
         storage: Arc<MemoryStorage>,
         options: Options,
     ) -> Self {
-        let fake = FakeEngine::new();
+        Self::start_engine(FakeEngine::new(), used, storage, options)
+    }
+
+    /// Starts the bridge on the engine `fake`.
+    fn start_engine(
+        fake: FakeEngine,
+        used: Arc<dyn Storage>,
+        storage: Arc<MemoryStorage>,
+        options: Options,
+    ) -> Self {
         let bridge = block_on(Bridge::start_with(
             Box::new(fake.clone()),
             identity(),
@@ -3469,5 +3478,215 @@ fn positions_on_the_way_keep_the_target_and_the_timeout_ends_where_the_covering_
     clock.fire(timeout);
     eventually("the movement ended", || status() == Some(Value::U8(0)));
     assert_eq!(target(), Some(Value::U16(6000)));
+    harness.stop();
+}
+
+// --- groups -------------------------------------------------------------------------------------
+
+const EVERY_KIND: [DeviceKind; 14] = [
+    DeviceKind::OnOffLight,
+    DeviceKind::DimmableLight,
+    DeviceKind::ColorTemperatureLight,
+    DeviceKind::ExtendedColorLight,
+    DeviceKind::OnOffPlugInUnit,
+    DeviceKind::ContactSensor,
+    DeviceKind::TemperatureSensor,
+    DeviceKind::HumiditySensor,
+    DeviceKind::PressureSensor,
+    DeviceKind::LightSensor,
+    DeviceKind::OccupancySensor,
+    DeviceKind::GenericSwitch,
+    DeviceKind::WindowCovering,
+    DeviceKind::Thermostat,
+];
+
+/// Adds one device of every kind that needs no feature to be described, and says which of
+/// their endpoints ask the engine for the Groups cluster.
+fn kinds_with_groups(harness: &Harness) -> Vec<DeviceKind> {
+    let mut with_groups = Vec::new();
+    for kind in EVERY_KIND.into_iter().filter(|kind| {
+        !matches!(
+            kind,
+            DeviceKind::GenericSwitch | DeviceKind::WindowCovering | DeviceKind::Thermostat
+        )
+    }) {
+        let handle = harness.add(
+            DeviceSpec::single(key(kind.name()), kind.name(), kind),
+            required_values(kind),
+        );
+        let endpoint = handle.endpoints().unwrap()[0].endpoint;
+        let description = harness.endpoint(endpoint.raw());
+        // The cluster is the engine's: the bridge never lists it itself.
+        assert!(
+            description
+                .clusters
+                .iter()
+                .all(|cluster| cluster.id != matter_rs_engine::groups::CLUSTER),
+            "{kind:?} lists the Groups cluster"
+        );
+        if description.groups {
+            with_groups.push(kind);
+        }
+    }
+    with_groups
+}
+
+#[test]
+fn the_lights_and_the_plug_serve_groups_where_the_engine_has_them() {
+    // The kinds for which the device library makes the Groups cluster mandatory.
+    let owed = [
+        DeviceKind::OnOffLight,
+        DeviceKind::DimmableLight,
+        DeviceKind::ColorTemperatureLight,
+        DeviceKind::ExtendedColorLight,
+        DeviceKind::OnOffPlugInUnit,
+    ];
+    let harness = Harness::start();
+    assert_eq!(kinds_with_groups(&harness), owed);
+    for kind in EVERY_KIND {
+        assert_eq!(kind.serves_groups(), owed.contains(&kind), "{kind:?}");
+    }
+    harness.stop();
+
+    // An engine without groups is asked for none, and serves the same devices.
+    let storage = Arc::new(MemoryStorage::new());
+    let fake = FakeEngine::with_capabilities(Capabilities {
+        groups: None,
+        ..Capabilities::unbounded()
+    });
+    let harness = Harness::start_engine(
+        fake,
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        storage,
+        Options::default(),
+    );
+    assert_eq!(kinds_with_groups(&harness), []);
+    harness.stop();
+}
+
+#[test]
+fn the_parts_of_a_composed_device_serve_groups_and_its_parent_does_not() {
+    let harness = Harness::start();
+    let (spec, initial) = composed_strip();
+    let strip = harness.add(spec, initial);
+    for plan in strip.endpoints().unwrap() {
+        let description = harness.endpoint(plan.endpoint.raw());
+        assert_eq!(
+            description.groups,
+            plan.kind.is_some_and(DeviceKind::serves_groups),
+            "endpoint {:?}",
+            plan.endpoint
+        );
+    }
+    assert!(
+        strip
+            .endpoints()
+            .unwrap()
+            .iter()
+            .any(|plan| plan.kind.is_none())
+    );
+    harness.stop();
+}
+
+#[test]
+fn a_command_for_a_group_switches_every_member() {
+    let harness = Harness::start();
+    harness.on_off_light("hall", false);
+    harness.dimmable_light("desk", false, 100);
+    harness.on_off_light("porch", false);
+    harness.add(
+        DeviceSpec::single(key("heater"), "heater", DeviceKind::OnOffPlugInUnit),
+        InitialValues::new().value(Attribute::OnOff, false),
+    );
+    const GROUP: u16 = 0x0101;
+    for member in [2, 3, 5] {
+        harness.fake.join_group(GROUP, ep(member)).unwrap();
+    }
+
+    let reached = harness
+        .fake
+        .invoke_group(GROUP, on_off::CLUSTER, on_off::ON, &Value::Null)
+        .unwrap();
+    assert_eq!(reached, [ep(2), ep(3), ep(5)]);
+    let mut switched = Vec::new();
+    for _ in 0..3 {
+        let event = harness.next_command();
+        assert_eq!(event.command, DeviceCommand::SetOnOff { on: true });
+        switched.push(event.key);
+    }
+    assert_eq!(switched, [key("hall"), key("desk"), key("heater")]);
+    harness.no_command();
+    for (endpoint, on) in [(2, true), (3, true), (4, false), (5, true)] {
+        assert_eq!(
+            harness.read(endpoint, Attribute::OnOff),
+            Some(Value::Bool(on)),
+            "endpoint {endpoint}"
+        );
+    }
+
+    // A command that only some members have goes to those.
+    let reached = harness
+        .fake
+        .invoke_group(
+            GROUP,
+            lc::CLUSTER,
+            lc::MOVE_TO_LEVEL,
+            &fields(&[
+                (0, Value::U8(40)),
+                (1, Value::Null),
+                (2, Value::U8(0)),
+                (3, Value::U8(0)),
+            ]),
+        )
+        .unwrap();
+    assert_eq!(reached, [ep(3)]);
+    let event = harness.next_command();
+    assert_eq!(event.key, key("desk"));
+    assert!(matches!(
+        event.command,
+        DeviceCommand::SetLevel { level: 40, .. }
+    ));
+    harness.no_command();
+    harness.stop();
+}
+
+/// A group is as large as the engine allows; the bridge adds no limit of its own, and one
+/// group message becomes one command for each member without the bridge waiting in between.
+#[test]
+fn a_group_of_a_hundred_lamps_is_switched_at_once() {
+    const LAMPS: u16 = 100;
+    const GROUP: u16 = 0x0102;
+    let harness = Harness::start();
+    for n in 0..LAMPS {
+        harness.on_off_light(&format!("lamp-{n}"), false);
+        harness.fake.join_group(GROUP, ep(2 + n)).unwrap();
+    }
+    let started = std::time::Instant::now();
+    let reached = harness
+        .fake
+        .invoke_group(GROUP, on_off::CLUSTER, on_off::ON, &Value::Null)
+        .unwrap();
+    assert_eq!(reached.len(), usize::from(LAMPS));
+    for n in 0..LAMPS {
+        let event = harness.next_command();
+        assert_eq!(event.key, key(&format!("lamp-{n}")));
+        assert_eq!(event.command, DeviceCommand::SetOnOff { on: true });
+    }
+    let took = started.elapsed();
+    // The node answers others meanwhile and after: a read and a command to a single lamp.
+    assert_eq!(harness.read(2, Attribute::OnOff), Some(Value::Bool(true)));
+    assert_eq!(
+        harness.invoke(2, on_off::CLUSTER, on_off::OFF, Value::Null),
+        Status::Success
+    );
+    assert_eq!(
+        harness.next_command().command,
+        DeviceCommand::SetOnOff { on: false }
+    );
+    println!("a group of {LAMPS} lamps: all commands at the adapter after {took:?}");
+    assert!(
+        took < Duration::from_secs(5),
+        "a group of {LAMPS} lamps took {took:?}"
+    );
     harness.stop();
 }

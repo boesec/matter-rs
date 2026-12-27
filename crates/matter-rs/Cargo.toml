@@ -59,6 +59,14 @@ role-controller = [
     "tokio/io-util",
     "rustix/termios",
 ]
+# Matter groups: the lights and plugs of the bridge serve the Groups cluster, the node keeps
+# the group keys its administrators write and switches every member of a group when a command
+# for the group arrives by multicast. Off by default, although the device library makes the
+# cluster mandatory for lights and plugs: the controllers of today send group messages with
+# header privacy, which the engine does not read yet, so a bridge that offered the cluster
+# would take groups and then ignore the commands for them. Without it the bridge leaves the
+# cluster out, as it did before, and nothing of group messaging is built.
+groups = ["role-bridge", "matter-rs-engine-rsmatter/groups"]
 # Adapters: `adapter-<name>`. Each one pulls in its adapter crate and its config section.
 adapter-mqtt = ["dep:matter-rs-adapter-mqtt", "matter-rs-config/adapter-mqtt"]
 # The process adapter (`kind = "process"`): the service starts a program of the user's and

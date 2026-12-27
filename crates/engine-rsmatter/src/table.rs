@@ -12,7 +12,10 @@
 //! product's endpoints, each with a Descriptor cluster the engine serves itself. An endpoint
 //! described with semantic tags gets rs-matter's Descriptor metadata with `TagList` and the
 //! `TagList` feature; every other endpoint gets the plain one, so that `TagList` is never
-//! advertised empty.
+//! advertised empty. An endpoint described with groups gets the Groups cluster as well, with
+//! rs-matter's metadata of it (the access rules of its commands, their responses), the
+//! `GroupNames` feature and `NameSupport` as a value of the table like any other; its commands
+//! never reach the product, the handler hands them to rs-matter's group table.
 //!
 //! An endpoint id keeps its shape while it is present: a second `add` of a present id is a
 //! duplicate whatever its description says. Once removed, the id may come back with any shape.
@@ -24,8 +27,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use matter_rs_engine::{
-    AttributeId, AttributeValue, ClusterId, EndpointDescription, EndpointId, Error, EventId,
-    ROOT_ENDPOINT, Value, descriptor,
+    AttributeId, AttributeValue, ClusterDescription, ClusterId, EndpointDescription, EndpointId,
+    Error, EventId, ROOT_ENDPOINT, Value, descriptor, groups,
 };
 use rs_matter::dm::clusters::decl;
 use rs_matter::dm::clusters::desc::{CLUSTER_TAG_LIST, ClusterHandler as _, DescHandler};
@@ -50,6 +53,24 @@ const CLIENT_LIST: AttributeId = AttributeId::new(0x0002);
 pub(crate) const PARTS_LIST: AttributeId = AttributeId::new(0x0003);
 /// `Descriptor::TagList`, served for endpoints described with semantic tags.
 const TAG_LIST: AttributeId = descriptor::TAG_LIST;
+
+/// Whether this build serves groups.
+pub(crate) const GROUPS: bool = cfg!(feature = "groups");
+
+/// The Groups cluster as the engine serves it, in the shape of a product's cluster, so that
+/// its metadata, its data version and its one attribute are kept like those of the others.
+fn groups_cluster() -> ClusterDescription {
+    ClusterDescription {
+        id: groups::CLUSTER,
+        revision: groups::REVISION,
+        feature_map: groups::FEATURE_GROUP_NAMES,
+        attributes: vec![groups::NAME_SUPPORT],
+        accepted_commands: groups::ACCEPTED_COMMANDS.to_vec(),
+        generated_commands: groups::GENERATED_COMMANDS.to_vec(),
+        events: vec![],
+        manage_writes: vec![],
+    }
+}
 
 /// What an add or a removal changed, for the interaction model's subscribers.
 ///
@@ -307,7 +328,8 @@ fn event_metadata(known: Option<&Cluster<'static>>, id: u32) -> Event {
 /// An endpoint the product added.
 pub(crate) struct ProductEndpoint {
     /// The description as the product gave it, without its initial values: those live in
-    /// `values` and nowhere else.
+    /// `values` and nowhere else. An endpoint described with groups lists the Groups cluster
+    /// here as well.
     pub(crate) description: EndpointDescription,
     /// The value of every listed attribute. Their number is fixed by the description, so they
     /// sit in one allocation of exactly that size.
@@ -383,6 +405,14 @@ impl Table {
         }
         if let Some(problem) = description.tag_problem() {
             return Err(invalid(problem));
+        }
+        if let Some(problem) = description.groups_problem() {
+            return Err(invalid(problem));
+        }
+        if description.groups && !GROUPS {
+            return Err(Error::Unsupported {
+                operation: "groups",
+            });
         }
         for device_type in &description.device_types {
             if u16::try_from(device_type.id.raw()).is_err() {
@@ -471,6 +501,15 @@ impl Table {
     /// As [`matter_rs_engine::Running::add_endpoint`].
     pub(crate) fn add(&mut self, mut description: EndpointDescription) -> Result<Changed, Error> {
         self.validate(&description)?;
+        if description.groups {
+            // Never listed by the product (validated above).
+            description.clusters.push(groups_cluster());
+            description.initial_values.push((
+                groups::CLUSTER,
+                groups::NAME_SUPPORT,
+                Value::U8(groups::NAME_SUPPORT_GROUP_NAMES),
+            ));
+        }
         let shapes: Vec<ClusterShape> = description
             .clusters
             .iter()
@@ -701,6 +740,27 @@ impl Table {
     }
 
     /// The data version of a cluster on an endpoint the engine serves (aggregator or product).
+    /// Whether the engine serves the Groups cluster on `endpoint`.
+    #[cfg(feature = "groups")]
+    pub(crate) fn serves_groups(&self, endpoint: u16) -> bool {
+        self.product
+            .get(&EndpointId::new(endpoint))
+            .is_some_and(|endpoint| endpoint.description.groups)
+    }
+
+    /// Whether `endpoint` is identifying itself: its Identify cluster has an `IdentifyTime`
+    /// above zero. An endpoint without the cluster never is.
+    #[cfg(feature = "groups")]
+    pub(crate) fn identifying(&self, endpoint: u16) -> bool {
+        /// The Identify cluster and its `IdentifyTime` attribute.
+        const IDENTIFY_TIME: (ClusterId, AttributeId) =
+            (ClusterId::new(0x0003), AttributeId::new(0x0000));
+        self.product
+            .get(&EndpointId::new(endpoint))
+            .and_then(|endpoint| endpoint.values.get(&IDENTIFY_TIME))
+            .is_some_and(|time| !matches!(time, Value::U16(0) | Value::Null))
+    }
+
     pub(crate) fn dataver(&self, endpoint: u16, cluster: u32) -> Result<u32, PathError> {
         if endpoint == self.aggregator.raw() {
             return if cluster == DESCRIPTOR.raw() {
@@ -960,6 +1020,7 @@ mod tests {
                 ),
             ],
             tags: vec![],
+            groups: false,
         }
     }
 
@@ -1287,6 +1348,7 @@ mod tests {
                 Value::Bool(true),
             )],
             tags: vec![],
+            groups: false,
         }
     }
 

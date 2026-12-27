@@ -594,14 +594,18 @@ class MqttServiceDut(ServiceDut):
         login: BrokerLogin | None = None,
         wait_connected: bool = True,
         mode: str = "bridge",
+        sections: str | None = None,
     ) -> None:
+        """``sections`` replaces the device tables of :func:`mqtt_sections`: the adapter table
+        and the devices of a scenario that brings its own."""
         super().__init__(
             binary, config, work_dir, logs_dir, redactor, logger, port=port, discriminator=discriminator, mode=mode
         )
         self.broker_port = broker_port
         self.tls = tls_ca is not None
         self._wait_connected = wait_connected
-        sections = mqtt_sections(broker_port, tls_ca=tls_ca, login=login)
+        if sections is None:
+            sections = mqtt_sections(broker_port, tls_ca=tls_ca, login=login)
         text = self.config_path.read_text(encoding="utf-8") + "\n" + sections
         self.config_path.write_text(text, encoding="utf-8")
 

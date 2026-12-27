@@ -28,7 +28,7 @@ from harness.redact import Redactor
 
 REPOSITORY_ROOT = INTEROP_ROOT.parent.parent
 SERVICE_READY_PATTERN = r"node is running"
-# The service runs next to the matter.js light (5540/3840) and the engine example (5541/3841).
+# The service runs next to the matter.js light (5571/3840) and the engine example (5541/3841).
 DEFAULT_SERVICE_PORT = 5542
 DEFAULT_SERVICE_DISCRIMINATOR = 3842
 # The stop timeout of the systemd unit; the service gives up on its own after 15 seconds.
@@ -61,14 +61,20 @@ def cargo_target_dir(env: dict[str, str] | None = None) -> Path:
     return Path(configured).resolve() if configured else REPOSITORY_ROOT / "target"
 
 
-def build_service_binary(logger: logging.Logger, env: dict[str, str] | None = None) -> ServiceBuild:
+def build_service_binary(
+    logger: logging.Logger, env: dict[str, str] | None = None, *, features: tuple[str, ...] = ()
+) -> ServiceBuild:
     """The service binary: ``INTEROP_SERVICE_DUT`` if it names a file, else a fresh release build.
+
+    ``features`` are Cargo features the binary needs beyond the defaults. With them the binary
+    is always built here, in a target directory of its own under the usual one, so that the
+    binary every other scenario runs stays as it is.
 
     Raises :class:`HarnessError` when neither works; the message says why.
     """
     env = dict(os.environ if env is None else env)
     given = env.get("INTEROP_SERVICE_DUT")
-    if given:
+    if given and not features:
         binary = Path(given).resolve()
         if not binary.is_file():
             raise HarnessError(f"INTEROP_SERVICE_DUT names {binary}, which is not a file")
@@ -77,6 +83,10 @@ def build_service_binary(logger: logging.Logger, env: dict[str, str] | None = No
     if cargo is None:
         raise HarnessError("cargo is not on PATH; build matter-rs and name it with INTEROP_SERVICE_DUT")
     command = [cargo, "build", "--release", "-p", "matter-rs"]
+    target_dir = cargo_target_dir(env)
+    if features:
+        target_dir = target_dir / ("interop-" + "-".join(features))
+        command += ["--features", ",".join(features), "--target-dir", str(target_dir)]
     logger.info("service DUT: building with %s", " ".join(command))
     started = time.monotonic()
     result = subprocess.run(
@@ -92,7 +102,7 @@ def build_service_binary(logger: logging.Logger, env: dict[str, str] | None = No
     if result.returncode != 0:
         raise HarnessError(f"cargo build of matter-rs failed after {seconds:.0f} s:\n{output[-4000:]}")
     suffix = ".exe" if os.name == "nt" else ""
-    binary = cargo_target_dir(env) / "release" / f"matter-rs{suffix}"
+    binary = target_dir / "release" / f"matter-rs{suffix}"
     if not binary.is_file():
         raise HarnessError(f"cargo build succeeded but {binary} does not exist")
     logger.info("service DUT: release build of matter-rs took %.1f s", seconds)

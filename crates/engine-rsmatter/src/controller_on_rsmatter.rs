@@ -168,6 +168,7 @@ pub(crate) fn light_endpoint(id: EndpointId, on: bool) -> EndpointDescription {
         parent: Some(AGGREGATOR),
         initial_values: vec![(ON_OFF, ON_OFF_ATTRIBUTE, Value::Bool(on))],
         tags: vec![],
+        groups: false,
     }
 }
 

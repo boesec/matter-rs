@@ -9,7 +9,7 @@
 //! The suite covers what can be shown in process, without a Matter client: the node lifecycle,
 //! the endpoint rules, attribute and event paths, commissioning windows, factory reset, the
 //! storage namespace and the handling of secrets. Where a rule is about what the engine serves
-//! itself (the Descriptor's semantic tags), the case looks at it through
+//! itself (the Descriptor's semantic tags, the Groups cluster), the case looks at it through
 //! [`EngineUnderTest::read_attribute`], an in-process view each implementation provides.
 //! Everything else a client sees (reads over the wire, subscription reports, the status of a
 //! command or a write) belongs to the client-driven scenarios of the interop harness and is not
@@ -77,6 +77,7 @@ pub use cases::{
     commissioning_state_readable, duplicate_endpoint_rejected, endpoint_can_be_re_added,
     endpoints_ready_at_any_time, engine_keys_are_namespaced, errors_never_contain_the_passcode,
     factory_reset_reopens_window_and_clears_engine_keys, global_attribute_in_list_rejected,
+    groups_are_served_where_asked_or_refused, groups_cluster_in_list_rejected,
     manage_write_of_unlisted_attribute_rejected, missing_initial_value_rejected,
     pairing_info_redacted_and_stable, remove_cascades_to_composed_parts,
     respond_unknown_correlation_rejected, second_start_is_already_running,
@@ -254,6 +255,14 @@ pub const CASES: &[(&str, Case)] = &[
         "tags_are_served_on_the_descriptor",
         tags_are_served_on_the_descriptor,
     ),
+    (
+        "groups_are_served_where_asked_or_refused",
+        groups_are_served_where_asked_or_refused,
+    ),
+    (
+        "groups_cluster_in_list_rejected",
+        groups_cluster_in_list_rejected,
+    ),
 ];
 
 /// Expands to one `#[test]` function per case of the engine contract suite.
@@ -293,6 +302,8 @@ macro_rules! contract_tests {
             set_reachable_on_bridged_endpoint,
             errors_never_contain_the_passcode,
             tags_are_served_on_the_descriptor,
+            groups_are_served_where_asked_or_refused,
+            groups_cluster_in_list_rejected,
         }
     };
     (@cases $eut:expr; $($case:ident),* $(,)?) => {
@@ -627,7 +638,7 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), CASES.len(), "every case is listed once");
-        assert_eq!(CASES.len(), 23);
+        assert_eq!(CASES.len(), 25);
     }
 
     #[test]

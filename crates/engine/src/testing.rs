@@ -6,7 +6,9 @@
 //! product's response, [`FakeEngine::read`] looks at the value the engine would report,
 //! [`FakeEngine::add_fabric`] and [`FakeEngine::set_commissioning_state`] simulate
 //! commissioning, and [`FakeEngine::attribute_log`] and [`FakeEngine::event_log`] record every
-//! attribute change and every emitted event. Capacity limits are configurable so that the error
+//! attribute change and every emitted event, and [`FakeEngine::join_group`] with
+//! [`FakeEngine::invoke_group`] play a controller that forms a group and sends it a command.
+//! Capacity limits are configurable so that the error
 //! paths of a product can be tested.
 //!
 //! The controller side has a fake of its own: [`FakeControllerEngine`] with its simulated
@@ -27,7 +29,7 @@
 
 mod controller;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Wake, Waker};
@@ -37,7 +39,8 @@ use std::time::Duration;
 use crate::description::EndpointDescription;
 use crate::engine::{
     AttributeValue, BoxFuture, Capabilities, CommissioningState, Correlation, Engine, Event,
-    FabricInfo, PairingInfo, Response, Running, StopReason, Window, bridged_device, descriptor,
+    FabricInfo, GroupLimits, PairingInfo, Response, Running, StopReason, Window, bridged_device,
+    descriptor, groups,
 };
 use crate::error::Error;
 use crate::id::{
@@ -56,8 +59,9 @@ pub use controller::{
     FakeEffect, FakeEndpoint, FakeInvocation, FakeReach, LIVENESS_ALLOWANCE, light,
 };
 
-/// The global `FeatureMap` attribute, which the fake reports for the Descriptor cluster.
-const DESCRIPTOR_FEATURE_MAP: AttributeId = AttributeId::new(0xFFFC);
+/// The global `FeatureMap` attribute, which the fake reports for the clusters it serves
+/// itself: the Descriptor and Groups.
+const FEATURE_MAP: AttributeId = AttributeId::new(0xFFFC);
 
 /// An event the product emitted, as recorded by [`FakeEngine::event_log`].
 #[derive(Debug, Clone, PartialEq)]
@@ -125,6 +129,8 @@ struct State {
     next_correlation: u64,
     attribute_log: Vec<AttributeValue>,
     event_log: Vec<EmittedEvent>,
+    /// The members of every group, by endpoint id; kept while an endpoint is absent.
+    groups: BTreeMap<u16, BTreeSet<EndpointId>>,
 }
 
 #[derive(Debug)]
@@ -143,6 +149,8 @@ struct Pending {
 #[derive(Debug)]
 enum PendingKind {
     Command,
+    /// A command that came for a group: nobody waits for its answer.
+    GroupCommand,
     Write {
         endpoint: EndpointId,
         cluster: ClusterId,
@@ -185,6 +193,7 @@ impl FakeEngine {
                     next_correlation: 1,
                     attribute_log: Vec::new(),
                     event_log: Vec::new(),
+                    groups: BTreeMap::new(),
                 }),
             }),
         }
@@ -293,6 +302,121 @@ impl FakeEngine {
         self.await_outcome(outcome)
     }
 
+    /// Makes `endpoint` a member of `group`, as a controller does with `AddGroup`.
+    ///
+    /// The membership stays while the endpoint is absent, as the contract says.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotRunning`] when no node runs, [`Error::UnknownEndpoint`] when the endpoint
+    /// does not exist, [`Error::Unsupported`] when it was described without
+    /// [`EndpointDescription::groups`], [`Error::CapacityExceeded`] when the group or the
+    /// group table is full by the fake's [`Capabilities::groups`].
+    pub fn join_group(&self, group: u16, endpoint: EndpointId) -> Result<(), Error> {
+        let mut state = self.shared.lock();
+        state.require_running()?;
+        let Some(present) = state.endpoints.get(&endpoint) else {
+            return Err(Error::UnknownEndpoint(endpoint));
+        };
+        if !present.description.groups {
+            return Err(Error::Unsupported {
+                operation: "groups on an endpoint described without them",
+            });
+        }
+        let limits = state
+            .capabilities
+            .groups
+            .unwrap_or(GroupLimits::unbounded());
+        let known = state.groups.contains_key(&group);
+        if !known
+            && limits
+                .groups_per_fabric
+                .is_some_and(|max| state.groups.len() >= max)
+        {
+            return Err(Error::CapacityExceeded { what: "groups" });
+        }
+        let members = state.groups.entry(group).or_default();
+        if !members.contains(&endpoint)
+            && limits
+                .endpoints_per_group
+                .is_some_and(|max| members.len() >= max)
+        {
+            return Err(Error::CapacityExceeded {
+                what: "endpoints of a group",
+            });
+        }
+        members.insert(endpoint);
+        Ok(())
+    }
+
+    /// Takes `endpoint` out of `group`, as a controller does with `RemoveGroup`; nothing
+    /// happens when it is no member.
+    pub fn leave_group(&self, group: u16, endpoint: EndpointId) {
+        let mut state = self.shared.lock();
+        if let Some(members) = state.groups.get_mut(&group) {
+            members.remove(&endpoint);
+            if members.is_empty() {
+                state.groups.remove(&group);
+            }
+        }
+    }
+
+    /// The members of `group`, present or not, in the order of their ids.
+    #[must_use]
+    pub fn group_members(&self, group: u16) -> Vec<EndpointId> {
+        let state = self.shared.lock();
+        state
+            .groups
+            .get(&group)
+            .map(|members| members.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Injects a command for a group as a Matter client would: one
+    /// [`Event::CommandInvoked`] for every member that is present and accepts the command, in
+    /// the order of the endpoint ids, all queued before this returns. Nothing waits for the
+    /// product's answers; they are taken and dropped. Returns the endpoints the command went
+    /// to.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotRunning`] when no node runs.
+    pub fn invoke_group(
+        &self,
+        group: u16,
+        cluster: ClusterId,
+        command: CommandId,
+        payload: &Value,
+    ) -> Result<Vec<EndpointId>, Error> {
+        let mut state = self.shared.lock();
+        state.require_running()?;
+        let members: Vec<EndpointId> = state
+            .groups
+            .get(&group)
+            .map(|members| members.iter().copied().collect())
+            .unwrap_or_default();
+        let mut reached = Vec::new();
+        for endpoint in members {
+            if state
+                .check_command_path(endpoint, cluster, command)
+                .is_some()
+            {
+                continue;
+            }
+            let correlation = state.issue(PendingKind::GroupCommand);
+            state.push_event(Event::CommandInvoked {
+                correlation,
+                endpoint,
+                cluster,
+                command,
+                payload: payload.clone(),
+                fabric: None,
+            });
+            reached.push(endpoint);
+        }
+        Ok(reached)
+    }
+
     /// Turns the outcome of injecting a request into the future that yields its response:
     /// an error or an engine-made response immediately, a correlation when the product answers.
     fn await_outcome(
@@ -313,6 +437,8 @@ impl FakeEngine {
     /// Of the Descriptor cluster, which the engine serves itself, the fake answers the parts
     /// that come from the description beyond its ids: `TagList` (present only when the
     /// endpoint has semantic tags) and `FeatureMap` (with the `TagList` feature exactly then).
+    /// Of the Groups cluster, on an endpoint described with it, the fake answers
+    /// `NameSupport` and `FeatureMap`.
     #[must_use]
     pub fn read(
         &self,
@@ -325,11 +451,19 @@ impl FakeEngine {
         if cluster == descriptor::CLUSTER {
             return match attribute {
                 descriptor::TAG_LIST => e.description.tag_list(),
-                DESCRIPTOR_FEATURE_MAP => Some(Value::U32(if e.description.tags.is_empty() {
+                FEATURE_MAP => Some(Value::U32(if e.description.tags.is_empty() {
                     0
                 } else {
                     descriptor::FEATURE_TAG_LIST
                 })),
+                _ => None,
+            };
+        }
+        if cluster == groups::CLUSTER {
+            return match attribute {
+                _ if !e.description.groups => None,
+                groups::NAME_SUPPORT => Some(Value::U8(groups::NAME_SUPPORT_GROUP_NAMES)),
+                FEATURE_MAP => Some(Value::U32(groups::FEATURE_GROUP_NAMES)),
                 _ => None,
             };
         }
@@ -544,6 +678,14 @@ impl State {
         }
         if let Some(problem) = description.tag_problem() {
             return Err(invalid(problem));
+        }
+        if let Some(problem) = description.groups_problem() {
+            return Err(invalid(problem));
+        }
+        if description.groups && self.capabilities.groups.is_none() {
+            return Err(Error::Unsupported {
+                operation: "groups",
+            });
         }
         for (i, cluster) in description.clusters.iter().enumerate() {
             if description.clusters[..i].iter().any(|c| c.id == cluster.id) {
@@ -768,6 +910,11 @@ impl State {
         if pending.response.is_some() {
             return Err(Error::UnknownCorrelation(correlation));
         }
+        if matches!(pending.kind, PendingKind::GroupCommand) {
+            // Nobody waits for it.
+            self.pending.remove(&correlation);
+            return Ok(());
+        }
         let waker = pending.waker.take();
         let accepted_write = match &pending.kind {
             PendingKind::Write {
@@ -781,7 +928,7 @@ impl State {
                 attribute: *attribute,
                 value: value.clone(),
             }),
-            PendingKind::Write { .. } | PendingKind::Command => None,
+            PendingKind::Write { .. } | PendingKind::Command | PendingKind::GroupCommand => None,
         };
         pending.response = Some(Ok(response));
         if let Some(value) = accepted_write {
@@ -819,6 +966,10 @@ impl State {
             return Err(Error::UnknownFabric(fabric));
         }
         self.push_event(Event::FabricRemoved(fabric));
+        if self.fabrics.is_empty() {
+            // The fake's groups are those of its one client, which is gone with the last fabric.
+            self.groups.clear();
+        }
         if self.fabrics.is_empty() && self.commissioned {
             self.commissioned = false;
             self.push_commissioning_changed();
@@ -848,6 +999,7 @@ impl State {
             self.fabrics.remove(&index);
             self.push_event(Event::FabricRemoved(index));
         }
+        self.groups.clear();
         self.commissioned = false;
         self.window = None;
         self.push_commissioning_changed();

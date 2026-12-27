@@ -202,6 +202,12 @@ impl Request {
 }
 
 /// A command or write that waits for the product's response.
+/// How many commands for a group may wait for the product's answer at the same time before
+/// the oldest is forgotten. A group command is one command for every member, so this is room
+/// for several commands to a group of a hundred endpoints.
+#[cfg(feature = "groups")]
+pub(crate) const UNAWAITED_ANSWERS: usize = 1024;
+
 struct Pending {
     response: Option<Response>,
     waker: Option<Waker>,
@@ -225,6 +231,10 @@ struct SharedState {
     product_waker: Option<Waker>,
     /// Commands and writes that wait for the product's response, by correlation.
     pending: BTreeMap<u64, Pending>,
+    /// Commands for a group that the product has not answered yet, oldest first. Nobody
+    /// waits for their answers; the product gives them all the same.
+    #[cfg(feature = "groups")]
+    unawaited: VecDeque<u64>,
     /// The next correlation to issue.
     next_correlation: u64,
     /// The event queue of the controller that runs on this node, which ends with the node.
@@ -247,6 +257,8 @@ impl Shared {
                 events: VecDeque::new(),
                 product_waker: None,
                 pending: BTreeMap::new(),
+                #[cfg(feature = "groups")]
+                unawaited: VecDeque::new(),
                 next_correlation: 1,
                 #[cfg(feature = "controller")]
                 controller: None,
@@ -337,6 +349,22 @@ impl Shared {
         Correlation::new(correlation)
     }
 
+    /// Issues the correlation of a command nobody waits for the answer to: a command for a
+    /// group. The product's answer is taken once and dropped. The engine remembers the last
+    /// [`UNAWAITED_ANSWERS`] such commands; the answer to an older one that comes only then
+    /// is [`Error::UnknownCorrelation`], as it is for a command whose client gave up.
+    #[cfg(feature = "groups")]
+    pub(crate) fn issue_unawaited(&self) -> Correlation {
+        let mut state = lock(&self.state);
+        let correlation = state.next_correlation;
+        state.next_correlation += 1;
+        if state.unawaited.len() >= UNAWAITED_ANSWERS {
+            state.unawaited.pop_front();
+        }
+        state.unawaited.push_back(correlation);
+        Correlation::new(correlation)
+    }
+
     /// Waits for the product's response to `correlation`; for the engine thread. `None` when
     /// the node stopped before the product answered.
     pub(crate) fn await_response(
@@ -380,6 +408,15 @@ impl Shared {
         if !state.running {
             return Err(Error::NotRunning);
         }
+        #[cfg(feature = "groups")]
+        if let Some(position) = state
+            .unawaited
+            .iter()
+            .position(|unawaited| *unawaited == correlation.raw())
+        {
+            state.unawaited.remove(position);
+            return Ok(());
+        }
         let Some(pending) = state.pending.get_mut(&correlation.raw()) else {
             return Err(Error::UnknownCorrelation(correlation));
         };
@@ -412,6 +449,8 @@ impl Shared {
                 .filter_map(|pending| pending.waker.take())
                 .collect();
             state.pending.clear();
+            #[cfg(feature = "groups")]
+            state.unawaited.clear();
             wakers.extend(state.product_waker.take());
             wakers.extend(state.engine_waker.take());
             (requests, wakers)

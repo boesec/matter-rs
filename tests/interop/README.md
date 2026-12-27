@@ -39,11 +39,11 @@ uploads `logs/` as an artefact.
 |---|---|
 | `conftest.py` | Fixtures: configuration, redactor, harness log, both DUTs, their chip-tools, the commissioned DUTs |
 | `harness/` | The harness: process control with log collection (`process.py`), redaction (`redact.py`), chip-tool with its interactive session (`chiptool.py`), the lookup of bridged devices by id (`devices.py`), the engine DUT driver (`enginedut.py`), the controller probe driver (`controllerprobe.py`), the registry probe driver (`registryprobe.py`), the plan and the DUT of the scale scenario (`scale.py`), the service DUT (`servicedut.py`), the service in controller mode with its command line and its management API (`controllerservice.py`), the Mosquitto broker (plain, or with TLS and a password on a CA generated at test time) and the service with an MQTT adapter (`mqtt.py`), the shell (`shell.py`), the Python framework runner (`pythontc.py`), pins and configuration (`config.py`), manual pairing code and QR text (`pairing.py`), the Bluetooth mock on a bus of its own (`bluetooth.py`) |
-| `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_engine_restart.py` those of a node that restarts, `test_scale.py` the scenarios with several hundred bridged devices, `test_controller.py`, `test_controller_attestation.py` and `test_controller_subscriptions.py` the scenarios of the engine's controller, `test_controller_registry.py` those of the controller's node registry, `test_controller_bluetooth.py` the commissioning over Bluetooth, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios, `test_service_controller.py`, `test_service_controller_admins.py`, `test_service_controller_adapters.py` and `test_service_controller_scale.py` those of the service in controller mode |
+| `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_engine_restart.py` those of a node that restarts, `test_scale.py` the scenarios with several hundred bridged devices, `test_controller.py`, `test_controller_attestation.py` and `test_controller_subscriptions.py` the scenarios of the engine's controller, `test_controller_registry.py` those of the controller's node registry, `test_controller_bluetooth.py` the commissioning over Bluetooth, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios, `test_groups.py` the group scenarios of the bridge, `test_service_controller.py`, `test_service_controller_admins.py`, `test_service_controller_adapters.py` and `test_service_controller_scale.py` those of the service in controller mode |
 | `selftest/test_*.py` | Tests of the harness itself; run without Docker |
 | `containers/images.toml` | Every image with tag and digest; the harness pulls by digest |
-| `containers/matterjs/` | `Dockerfile`, `package.json`, `package-lock.json` and `device.mjs` of the matter.js image |
-| `pics/` | Hand-written PICS files, one per DUT (`matterjs-onoff.pics`, `engine-onoff-node.pics`) |
+| `containers/matterjs/` | `Dockerfile`, `package.json`, `package-lock.json`, `device.mjs` (the matter.js light) and `group-controller.mjs` (a matter.js controller that forms a group and switches it) of the matter.js image |
+| `pics/` | Hand-written PICS files, one per DUT (`matterjs-onoff.pics`, `engine-onoff-node.pics`, `service-bridge-groups.pics`) |
 | `requirements.txt`, `pyproject.toml` | Pinned Python tools; pytest and ruff configuration |
 | `logs/` | Collected logs of the last run (git-ignored) |
 
@@ -502,6 +502,36 @@ and finds a part of a composed device (a button of the remote) by the label of i
 | `test_mqtt_broker_restart_recovers` | after `docker stop` the service logs the lost connection and keeps the devices reachable; after `docker start` it reconnects, `matter/connected` `2`, `matter/info` and the commissioning items are on the broker again (the broker lost its retained state with the restart), and a new level flows to `CurrentLevel` (the subscriptions were made anew) |
 | `test_mqtt_sections_are_complete` | the appended configuration names the adapter, the broker port and the devices with the events tables of the switches, the blind's position mapping and the valve's setpoint mapping; the percentage-to-level and percentage-to-position arithmetic the scenarios use (no Docker needed) |
 
+### Groups on the bridge
+
+`scenarios/test_groups.py` runs the service with an `mqtt` adapter and five devices of its own:
+three lights (`hall`, `desk`, `porch`), a plug (`heater`) and a temperature sensor, on a broker
+of its own (port 1889), discriminator 3852, chip-tool node id 51. The node has UDP port **5540**:
+a controller sends every message for a group to the group's IPv6 multicast address and to that
+port, whatever port the members use, so a node on another port never receives one. No other
+device of a run uses 5540 (the matter.js light has 5571). The binary needs the feature `groups`,
+which is off by default: when the service binary of the run does not have it, the module builds
+one with `--features groups` in a target directory of its own (`target/interop-groups`), which
+takes a full release build.
+
+| Test | What it proves |
+|---|---|
+| `test_groups_cluster_is_on_the_lights_and_the_plug` | the lights and the plug list the Groups cluster with the group-names feature and `NameSupport`; the sensor does not |
+| `test_groups_chiptool_forms_a_group` | chip-tool writes its group key set and the group key map, adds two lights and the plug to a group and adds an access control entry for the group: `ViewGroup` answers with the name and the group table lists the three members |
+| `test_groups_chiptool_switches_its_group` | **expected to fail**: chip-tool sends `on` to its group. chip-tool, like every controller built on the connectedhomeip SDK, sends each group message privacy-enhanced (the P flag of the message header, with the counter and the node ids obfuscated), and rs-matter does not read such messages, so the node drops it. The test is strict: once the engine reads them it fails as "unexpectedly passed" and the marker goes |
+| `test_groups_matterjs_forms_a_group` | the matter.js controller (`containers/matterjs/group-controller.mjs`) joins as a second fabric through a commissioning window, writes its own key set, key map and access control entry and adds a light and the plug to a group of its fabric; `ViewGroup` answers with the name, and chip-tool's fabric still sees only its own group |
+| `test_groups_matterjs_switches_its_group` | **expected to fail**, strict, for the same reason: matter.js sends every group message privacy-enhanced too |
+| `test_groups_a_message_without_privacy_switches_the_group` | the same message sent without the privacy flag (`--privacy=off`) switches the two members of the matter.js group and nobody else: the members get `set/<device>/on_off true` on the broker, the other lights nothing. Everything but the header privacy works between a controller and the node |
+| `test_groups_a_restart_keeps_the_groups` | after a stop and a start on the same state both fabrics' groups answer `ViewGroup` with their names, the group table lists the members, and a message for the matter.js group (without privacy) switches its members |
+| `test_groups_a_removed_member_is_left_alone` | an endpoint that left its group with `RemoveGroup` is gone from the group table and is not switched with the group any more |
+| `test_groups_certification_scripts` | `TC_G_2_2.py` (the commands of the Groups cluster, on one light) and `TC_SC_5_1.py` (adding a member, once for every endpoint with the cluster) pass through the connectedhomeip Python framework with `pics/service-bridge-groups.pics`, on a fabric the framework commissions itself. `TC_SC_5_2.py` (receiving group messages) is run and has to stop at its first group message, for the reason above; if it passes, the test fails and the exception goes. Runs last: the other fabrics leave their groups before it, and the framework's cleanup removes them |
+
+chip-tool loads the group data of the SDK's tests at every start and forgets what `groupsettings`
+changed in the run before, so its group is the one it has (0x0101) and the node is given the key
+set chip-tool sends with (0x01A1, three public test keys). The key of the matter.js group is made
+for each run and registered with the redactor before a command line that carries it is logged,
+like every other secret of the harness.
+
 ### The MQTT adapter over TLS
 
 `scenarios/test_mqtt_tls.py` runs the service with an `mqtts://` adapter against a second
@@ -673,7 +703,7 @@ All settings are environment variables with defaults (`harness/config.py`):
 | `INTEROP_PASSCODE` | `20202021` | Setup passcode of the DUT (a secret for the logs) |
 | `INTEROP_DISCRIMINATOR` | `3840` | Long discriminator of the DUT |
 | `INTEROP_VENDOR_ID`, `INTEROP_PRODUCT_ID` | `0xFFF1`, `0x8000` | Test vendor and product id |
-| `INTEROP_DUT_PORT` | `5540` | UDP port of the DUT |
+| `INTEROP_DUT_PORT` | `5571` | UDP port of the DUT. Not 5540: the node of the group scenarios needs that port, because group messages are always sent to it |
 | `INTEROP_CHIP_IMAGE` | from `images.toml` | Certification image reference |
 | `INTEROP_MATTERJS_IMAGE` | `matter-rs-interop-matterjs:local` | The matter.js image built from `containers/matterjs` |
 | `INTEROP_DBUS_SOCKET` | `/var/run/dbus/system_bus_socket` | Host D-Bus socket for Avahi |
