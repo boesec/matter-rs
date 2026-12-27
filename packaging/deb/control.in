@@ -3,12 +3,16 @@ Version: @VERSION@
 Architecture: @ARCH@
 Maintainer: matter-rs authors <noreply@users.noreply.github.com>
 Depends: procps
+Recommends: ca-certificates
+Suggests: bluez
 Section: net
 Priority: optional
 Homepage: https://github.com/boesec/matter-rs
-Description: Matter bridge service
+Description: Matter bridge and controller service
  matter-rs bridges devices of other systems (MQTT first) into a Matter
- fabric. The binary is statically linked and has no dependencies.
+ fabric, and with mode = "controller" also commissions Matter devices,
+ over Bluetooth too where the system has BlueZ. It runs as a bridge until
+ configured otherwise. The binary is statically linked.
  .
  The package registers a systemd unit and generates a starter configuration
  in /etc/matter-rs/config.toml on first install. The unit is enabled but not
