@@ -6,7 +6,8 @@ use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use matter_rs_adapter_api::controlled::{
-    ControlledDevices, ControlledHub, ControlledSet, ControlledState, SetError,
+    ControlledDevices, ControlledHub, ControlledSet, ControlledState, Measured, NotExposedReason,
+    Reading, SetError,
 };
 use matter_rs_adapter_api::{Supervisor, SupervisorOptions, TokioTimer};
 use matter_rs_bridge::{
@@ -335,6 +336,235 @@ async fn a_commissioned_node_is_shown_to_the_adapters_with_its_parts_and_values(
     assert_eq!(
         devices.set(NodeId::new(node), EP1, &set_on(false)).await,
         Err(SetError::UnknownDevice)
+    );
+    host.stop().await;
+}
+
+const POWER_MEASUREMENT: ClusterId = ClusterId::new(0x0090);
+const ENERGY_MEASUREMENT: ClusterId = ClusterId::new(0x0091);
+const VOLTAGE: AttributeId = AttributeId::new(0x0004);
+const ACTIVE_CURRENT: AttributeId = AttributeId::new(0x0005);
+const ACTIVE_POWER: AttributeId = AttributeId::new(0x0008);
+const ENERGY_IMPORTED: AttributeId = AttributeId::new(0x0001);
+const ENERGY_EXPORTED: AttributeId = AttributeId::new(0x0002);
+
+fn measuring(id: ClusterId, attributes: Vec<(AttributeId, Value)>) -> FakeCluster {
+    FakeCluster {
+        id,
+        attributes: attributes
+            .into_iter()
+            .map(|(id, value)| FakeAttribute::read_only(id, value))
+            .collect(),
+        commands: Vec::new(),
+        events: Vec::new(),
+    }
+}
+
+/// An energy as the Electrical Energy Measurement cluster carries it: the energy with the
+/// time since the device counts.
+fn energy(milliwatt_hours: i64) -> Value {
+    Value::Struct(vec![
+        (0, Value::I64(milliwatt_hours)),
+        (3, Value::U64(0)),
+        (4, Value::U64(60_000)),
+    ])
+}
+
+/// A plug that measures on its own endpoint, as a measuring plug does (the plug-in unit
+/// and the electrical sensor on one endpoint), with an electrical sensor on endpoint 2
+/// that counts what flows back and is nothing else.
+fn measuring_plug(discriminator: u16) -> FakeDeviceConfig {
+    let mut config = FakeDeviceConfig::light(discriminator);
+    let plug = config
+        .endpoints
+        .iter_mut()
+        .find(|endpoint| endpoint.id == light::ENDPOINT)
+        .expect("the plug");
+    let device_type = |id: u32| Value::Struct(vec![(0, Value::U32(id)), (1, Value::U16(1))]);
+    plug.clusters.push(measuring(
+        DESCRIPTOR,
+        vec![(
+            DEVICE_TYPE_LIST,
+            Value::List(vec![device_type(0x010A), device_type(0x0510)]),
+        )],
+    ));
+    plug.clusters.push(measuring(
+        POWER_MEASUREMENT,
+        vec![
+            (VOLTAGE, Value::I64(231_400)),
+            // The device cannot say its current yet.
+            (ACTIVE_CURRENT, Value::Null),
+            (ACTIVE_POWER, Value::I64(0)),
+        ],
+    ));
+    plug.clusters.push(measuring(
+        ENERGY_MEASUREMENT,
+        vec![(ENERGY_IMPORTED, energy(18_250_000))],
+    ));
+    config.endpoints.push(FakeEndpoint {
+        id: EP2,
+        clusters: vec![
+            descriptor(0x0510),
+            measuring(ENERGY_MEASUREMENT, vec![(ENERGY_EXPORTED, energy(7))]),
+        ],
+    });
+    config
+}
+
+fn measured(state: &ControlledState, endpoint: EndpointId, reading: Reading) -> Option<Measured> {
+    state.readings.get(&(endpoint, reading)).copied()
+}
+
+/// What a device measures reaches the adapters from the registry: at commissioning, with
+/// every report, and after a restart from what was stored, without the device.
+#[tokio::test(start_paused = true)]
+async fn the_readings_of_a_measuring_plug_are_shown_and_follow_its_reports() {
+    let mut world = World::new();
+    let host = world.start().await;
+    let service = host.service();
+    let devices = world.devices();
+    let device = world.fake.add_device(measuring_plug(1));
+    let node = commission_with(
+        &service,
+        &device,
+        Some("Desk Plug"),
+        ExposureArgs::default(),
+    )
+    .await;
+    let state = shown(&devices, node, |state| {
+        state.reachable && state.readings.len() == 5
+    })
+    .await;
+
+    // The plug is the part it always was; the sensor of its own is no part, and both
+    // are meters.
+    assert_eq!(state.device.parts.len(), 1);
+    assert_eq!(state.device.parts[0].kind, DeviceKind::OnOffPlugInUnit);
+    assert_eq!(on(&state), Some(&Value::Bool(false)));
+    let sensor = state
+        .device
+        .not_exposed
+        .iter()
+        .find(|entry| entry.endpoint == EP2)
+        .expect("the sensor is no part");
+    assert_eq!(sensor.reason, NotExposedReason::NoKind);
+    let meters: Vec<(EndpointId, &[Reading])> = state
+        .device
+        .meters
+        .iter()
+        .map(|meter| (meter.endpoint, meter.readings.as_slice()))
+        .collect();
+    assert_eq!(
+        meters,
+        [
+            (
+                EP1,
+                &[
+                    Reading::Power,
+                    Reading::Voltage,
+                    Reading::Current,
+                    Reading::EnergyImported
+                ][..]
+            ),
+            (EP2, &[Reading::EnergyExported][..]),
+        ]
+    );
+    assert_eq!(measured(&state, EP1, Reading::Power), Some(Some(0)));
+    assert_eq!(measured(&state, EP1, Reading::Voltage), Some(Some(231_400)));
+    // A null is a null, not a zero.
+    assert_eq!(measured(&state, EP1, Reading::Current), Some(None));
+    assert_eq!(
+        measured(&state, EP1, Reading::EnergyImported),
+        Some(Some(18_250_000))
+    );
+    assert_eq!(
+        measured(&state, EP2, Reading::EnergyExported),
+        Some(Some(7))
+    );
+
+    // The device reports: a number beyond what a double holds arrives whole, a null
+    // replaces a number, an energy is read out of its structure.
+    let path =
+        |endpoint, cluster, attribute| ConcreteAttributePath::new(endpoint, cluster, attribute);
+    let power = path(EP1, POWER_MEASUREMENT, ACTIVE_POWER);
+    device
+        .set_attribute(power, Value::I64(9_007_199_254_740_993))
+        .expect("the device has the attribute");
+    shown(&devices, node, |state| {
+        measured(state, EP1, Reading::Power) == Some(Some(9_007_199_254_740_993))
+    })
+    .await;
+    device
+        .set_attribute(path(EP1, POWER_MEASUREMENT, VOLTAGE), Value::Null)
+        .expect("the device has the attribute");
+    device
+        .set_attribute(
+            path(EP1, POWER_MEASUREMENT, ACTIVE_CURRENT),
+            Value::I64(-265),
+        )
+        .expect("the device has the attribute");
+    device
+        .set_attribute(path(EP2, ENERGY_MEASUREMENT, ENERGY_EXPORTED), energy(8))
+        .expect("the device has the attribute");
+    let state = shown(&devices, node, |state| {
+        measured(state, EP2, Reading::EnergyExported) == Some(Some(8))
+            && measured(state, EP1, Reading::Current) == Some(Some(-265))
+            && measured(state, EP1, Reading::Voltage) == Some(None)
+    })
+    .await;
+    // The plug's own value and the other readings are what they were.
+    assert_eq!(on(&state), Some(&Value::Bool(false)));
+    assert_eq!(
+        measured(&state, EP1, Reading::EnergyImported),
+        Some(Some(18_250_000))
+    );
+
+    // Something that is no energy says nothing: the reading is not known any more, and
+    // nothing else is touched.
+    device
+        .set_attribute(
+            path(EP1, ENERGY_MEASUREMENT, ENERGY_IMPORTED),
+            Value::Utf8(String::from("a lot")),
+        )
+        .expect("the device has the attribute");
+    let state = shown(&devices, node, |state| {
+        measured(state, EP1, Reading::EnergyImported).is_none()
+    })
+    .await;
+    assert_eq!(state.readings.len(), 4);
+    device
+        .set_attribute(
+            path(EP1, ENERGY_MEASUREMENT, ENERGY_IMPORTED),
+            energy(18_260_000),
+        )
+        .expect("the device has the attribute");
+    shown(&devices, node, |state| {
+        measured(state, EP1, Reading::EnergyImported) == Some(Some(18_260_000))
+    })
+    .await;
+
+    // A restart with the device away: the readings are there from what was stored, for a
+    // node that was commissioned before, and nothing is commissioned again.
+    host.stop().await;
+    device.go_offline();
+    let host = world.start().await;
+    let devices = world.devices();
+    shown_ready(&devices).await;
+    let state = devices
+        .device(NodeId::new(node))
+        .expect("the node is loaded");
+    assert!(!state.reachable);
+    assert_eq!(state.device.meters.len(), 2);
+    assert_eq!(
+        state.readings,
+        [
+            ((EP1, Reading::Power), Some(9_007_199_254_740_993)),
+            ((EP1, Reading::Voltage), None),
+            ((EP1, Reading::Current), Some(-265)),
+            ((EP1, Reading::EnergyImported), Some(18_260_000)),
+            ((EP2, Reading::EnergyExported), Some(8)),
+        ]
+        .into()
     );
     host.stop().await;
 }

@@ -4,11 +4,11 @@ use core::fmt;
 use std::path::Path;
 use std::time::SystemTime;
 
-use matter_rs_adapter_api::{AdapterId, Health, NodeState};
+use matter_rs_adapter_api::{AdapterId, Health, NodeState, WindowDuration};
 use matter_rs_config::{
     ConfigSource, Diagnostic, Environment, Loaded, Platform, SystemEnvironment, load_source,
 };
-use matter_rs_engine::{BoxFuture, Secret};
+use matter_rs_engine::{BoxFuture, Secret, Window};
 
 /// The state of the service: its version, the node and the adapters.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,6 +147,44 @@ pub struct Pairing {
     pub product_id: u16,
     /// The node's commissioning state; `None` while the node is not running.
     pub state: Option<NodeState>,
+    /// The kind of the commissioning window that is open; `None` when none is, and when the
+    /// kind is not known.
+    pub window: Option<Window>,
+    /// How many seconds the open window has left; `None` when none is open, and when the
+    /// service does not know because somebody else opened the window.
+    pub window_seconds_left: Option<u64>,
+    /// How many fabrics the node has places for; `None` when that is not limited or not known.
+    pub max_fabrics: Option<u32>,
+}
+
+/// Why a commissioning window was not opened. Nothing in it may hold a secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowRefusal {
+    /// Every place for a fabric is taken: nobody could join through the window.
+    NoFreePlace {
+        /// How many fabrics the node is part of.
+        fabrics: u32,
+        /// How many it has places for.
+        max_fabrics: u32,
+    },
+    /// The window cannot be changed right now, with the reason for the client.
+    Unavailable(String),
+}
+
+impl fmt::Display for WindowRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoFreePlace {
+                fabrics,
+                max_fabrics,
+            } => write!(
+                f,
+                "the node is part of {fabrics} fabrics and has places for {max_fabrics}: no \
+                 further ecosystem can add it before it is removed from one of them"
+            ),
+            Self::Unavailable(reason) => f.write_str(reason),
+        }
+    }
 }
 
 /// The codes a commissioner pairs with. Both encode the setup passcode.
@@ -236,6 +274,39 @@ pub trait ManagementSource: Send + Sync + 'static {
 
     /// The pairing codes. The API hands them out to clients that presented the token only.
     fn pairing_code(&self) -> BoxFuture<'_, Result<PairingCode, Unavailable>>;
+
+    /// Opens a basic commissioning window of the node for `duration`: one that takes the
+    /// node's own pairing code. A window that is open already is replaced, so that the
+    /// duration counts from now; the result says whether there was one. The API calls it for
+    /// clients that presented the token only. The default is a source without a window to
+    /// open.
+    ///
+    /// # Errors
+    ///
+    /// [`WindowRefusal`] when nothing was opened.
+    fn open_window(&self, duration: WindowDuration) -> BoxFuture<'_, Result<bool, WindowRefusal>> {
+        let _ = duration;
+        Box::pin(async {
+            Err(WindowRefusal::Unavailable(String::from(
+                "this service does not open a commissioning window",
+            )))
+        })
+    }
+
+    /// Closes the commissioning window of the node, whoever opened it; the result says
+    /// whether one was open. The API calls it for clients that presented the token only. The
+    /// default is a source without a window to close.
+    ///
+    /// # Errors
+    ///
+    /// [`Unavailable`] when the window cannot be closed right now.
+    fn close_window(&self) -> BoxFuture<'_, Result<bool, Unavailable>> {
+        Box::pin(async {
+            Err(Unavailable(String::from(
+                "this service does not close a commissioning window",
+            )))
+        })
+    }
 
     /// The configuration file of the service: the file the API shows and writes.
     fn config_path(&self) -> &Path;
@@ -329,6 +400,7 @@ pub trait ManagementSource: Send + Sync + 'static {
 mod tests {
     use std::path::Path;
 
+    use matter_rs_adapter_api::WindowDuration;
     use matter_rs_engine::BoxFuture;
 
     use super::{
@@ -361,6 +433,9 @@ mod tests {
                     vendor_id: 0,
                     product_id: 0,
                     state: None,
+                    window: None,
+                    window_seconds_left: None,
+                    max_fabrics: None,
                 }
             })
         }
@@ -380,6 +455,23 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "this service does not reload its configuration"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_source_without_a_window_says_so() {
+        let refused = Minimal
+            .open_window(WindowDuration::DEFAULT)
+            .await
+            .expect_err("no window");
+        assert_eq!(
+            refused.to_string(),
+            "this service does not open a commissioning window"
+        );
+        let refused = Minimal.close_window().await.expect_err("no window");
+        assert_eq!(
+            refused.to_string(),
+            "this service does not close a commissioning window"
         );
     }
 

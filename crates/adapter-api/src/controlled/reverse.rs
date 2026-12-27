@@ -385,7 +385,7 @@ fn tag_label(value: Option<&Value>) -> Option<&str> {
 
 /// The label of a part: the name of the bridged device the endpoint is or belongs to, and
 /// the label of the endpoint's semantic tag.
-fn label_of<'v>(
+pub(super) fn label_of<'v>(
     structure: &NodeStructure,
     endpoint: EndpointId,
     value: &impl Fn(EndpointId, ClusterId, AttributeId) -> Option<&'v Value>,

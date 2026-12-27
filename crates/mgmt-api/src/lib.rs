@@ -22,9 +22,10 @@
 //! (`Authorization: Bearer <token>`, compared in constant time). Without one the server only
 //! binds a loopback address, the read endpoints are open to local clients that address it as
 //! `localhost` or by a loopback address, and the endpoints that reveal secrets or change the
-//! service (the pairing codes, writing the configuration, reloading it) answer 403. Secrets never leave through
-//! another door: the configuration is shown redacted, and neither log lines nor error bodies
-//! contain a token, a passcode, a pairing code or a password.
+//! service (the pairing codes, the commissioning window, writing the configuration, reloading
+//! it) answer 403. Secrets never leave through another door: the configuration is shown
+//! redacted, and neither log lines nor error bodies contain a token, a passcode, a pairing
+//! code or a password.
 
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
@@ -47,7 +48,7 @@ pub use server::Server;
 pub use site::{CONTENT_SECURITY_POLICY, Site, SiteFile};
 pub use source::{
     AdapterStatus, Device, DevicePart, ManagementSource, Pairing, PairingCode, ReloadFailure,
-    ReloadReport, ReloadResult, Status, Unavailable,
+    ReloadReport, ReloadResult, Status, Unavailable, WindowRefusal,
 };
 #[cfg(feature = "controller")]
 pub use source::{ControllerFailure, ControllerSummary};

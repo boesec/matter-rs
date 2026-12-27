@@ -15,20 +15,13 @@ use matter_rs_ui_core::controller::{
     Admin, Administrators, Admins, DEFAULT_WINDOW_MINUTES, WINDOW_MINUTES, Window, words,
 };
 use serde::de::IgnoredAny;
-use web_sys::js_sys::Date;
 
-use super::code_view;
 use super::controller::{note, refusal};
+use super::{code_view, now};
 use crate::session::Session;
 
 /// How often the time left is counted.
 const TICK: Duration = Duration::from_secs(1);
-
-/// The clock of the browser, since the Unix epoch. Not the time since the page was loaded: that
-/// one may stand still while the machine sleeps.
-fn now() -> Duration {
-    Duration::try_from_secs_f64(Date::now() / 1000.0).unwrap_or_default()
-}
 
 /// The commissioning window of a node: opening it, its code once, closing it. `changed`
 /// counts the windows that were closed: another administrator may have come in through one.

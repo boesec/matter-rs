@@ -591,7 +591,10 @@ async fn serve_bridge(
     let (commissioning_host, mut window_requests) = crate::commissioning::channel();
     adapters
         .supervisor
-        .set_commissioning_host(commissioning_host);
+        .set_commissioning_host(Arc::<crate::commissioning::Host>::clone(
+            &commissioning_host,
+        ));
+    let window_end = crate::commissioning::WindowEnd::default();
     // In controller mode the adapters also see the devices the node controls: the picture
     // is there before the first adapter starts and is filled by the controller. The parts
     // the operator switched on are bridged on by a built-in adapter, a consumer of the same
@@ -629,7 +632,7 @@ async fn serve_bridge(
         return Err(error);
     }
     adapters.run();
-    let mut events = tokio::spawn(pump_events(adapters.supervisor.clone()));
+    let mut events = tokio::spawn(pump_events(adapters.supervisor.clone(), window_end.clone()));
     // The controller starts on the running node. It cannot stop the start: one that fails
     // says why to whoever asks, and the bridge runs.
     #[cfg(feature = "role-controller")]
@@ -684,6 +687,10 @@ async fn serve_bridge(
             adapters.supervisor.clone(),
             reloader.clone(),
             path,
+            crate::management::NodeWindow {
+                host: commissioning_host,
+                end: window_end.clone(),
+            },
             #[cfg(feature = "role-controller")]
             controller.as_ref().map(crate::controller::Started::service),
         )
@@ -722,13 +729,18 @@ async fn serve_bridge(
             }
             signal = window.next() => {
                 #[cfg(unix)]
-                crate::commissioning::on_signal(adapters.supervisor.bridge(), &state_dir, signal)
-                    .await;
+                crate::commissioning::on_signal(
+                    adapters.supervisor.bridge(),
+                    &state_dir,
+                    signal,
+                    &window_end,
+                )
+                .await;
                 #[cfg(not(unix))]
                 let _ = signal;
             }
             Some(request) = window_requests.recv() => {
-                request.serve(adapters.supervisor.bridge()).await;
+                request.serve(adapters.supervisor.bridge(), &window_end).await;
             }
             ended = &mut events => {
                 // The node stopped on its own: the engine failed.
@@ -828,7 +840,10 @@ async fn drop_adapters(adapters: Adapters) {
 /// Device commands never arrive here: the supervisor routes them to the adapters, and it passes
 /// every change of the commissioning state or the fabrics on to them itself.
 #[cfg(feature = "role-bridge")]
-async fn pump_events(supervisor: Supervisor) -> StopReason {
+async fn pump_events(
+    supervisor: Supervisor,
+    window_end: crate::commissioning::WindowEnd,
+) -> StopReason {
     let events = supervisor.events();
     loop {
         match events.next().await {
@@ -838,6 +853,7 @@ async fn pump_events(supervisor: Supervisor) -> StopReason {
                     window = ?state.window,
                     "commissioning state changed"
                 );
+                window_end.settle(supervisor.bridge()).await;
             }
             Some(BridgeEvent::FabricAdded(fabric)) => {
                 info!(

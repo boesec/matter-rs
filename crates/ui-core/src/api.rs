@@ -224,6 +224,19 @@ impl Request {
         Self::new(Method::Get, "/pairing/code")
     }
 
+    /// `POST /pairing/window`: opens the commissioning window of the node itself for
+    /// `minutes`. The answer has no code: the window takes the node's own.
+    #[must_use]
+    pub fn open_own_window(minutes: u64) -> Self {
+        Self::new(Method::Post, "/pairing/window").with_json(&json!({ "minutes": minutes }))
+    }
+
+    /// `DELETE /pairing/window`: closes the commissioning window of the node itself.
+    #[must_use]
+    pub fn close_own_window() -> Self {
+        Self::new(Method::Delete, "/pairing/window")
+    }
+
     /// `POST /config/reload`.
     #[must_use]
     pub fn reload() -> Self {
@@ -746,7 +759,7 @@ pub struct DevicePart {
 }
 
 /// `GET /pairing`: what identifies the node to a commissioner.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct Pairing {
     /// The discriminator.
     #[serde(default)]
@@ -763,6 +776,19 @@ pub struct Pairing {
     /// Whether the commissioning window is open; unknown while the node does not run.
     #[serde(default)]
     pub window_open: Option<bool>,
+    /// `basic` for a window that takes the node's own code, `enhanced` for one with a code of
+    /// its own; absent without a window.
+    #[serde(default)]
+    pub window_kind: Option<String>,
+    /// How many seconds the window has left; absent when the service does not know.
+    #[serde(default)]
+    pub window_seconds_left: Option<u64>,
+    /// How many fabrics the node is part of; unknown while it does not run.
+    #[serde(default)]
+    pub fabric_count: Option<u64>,
+    /// How many it has places for; absent when that is not limited or not known.
+    #[serde(default)]
+    pub max_fabrics: Option<u64>,
 }
 
 /// `GET /pairing/code`: the codes a commissioner pairs with. Both encode the setup passcode;
@@ -1018,6 +1044,14 @@ mod tests {
                 "POST /api/v1/controller/nodes/7/window",
                 r#"{"minutes":15}"#
             )
+        );
+        assert_eq!(
+            shown(Request::open_own_window(5)),
+            with("POST /api/v1/pairing/window", r#"{"minutes":5}"#)
+        );
+        assert_eq!(
+            shown(Request::close_own_window()),
+            plain("DELETE /api/v1/pairing/window")
         );
         assert_eq!(
             shown(Request::close_window(7)),

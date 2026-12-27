@@ -7,7 +7,7 @@ mod common;
 
 use std::fs;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use axum::Router;
 use axum::body::Body;
@@ -17,28 +17,30 @@ use common::{
     BROKER_PASSWORD, FakeSource, MANUAL_CODE, PASSCODE, QR_PAYLOAD, TOKEN, assert_no_secret,
     scratch,
 };
-use matter_rs_engine::Secret;
+use matter_rs_engine::{Secret, Window};
 use matter_rs_mgmt_api::{ReloadReport, ReloadResult, router_with_site};
 use matter_rs_ui_core::api::{
     Devices, Document, Failure, File, Pairing, PairingCode, Request, Response, Status,
     TOKEN_MISSING, TOKEN_WRONG, Token,
 };
 use matter_rs_ui_core::editor::{Editor, Level};
+use matter_rs_ui_core::pairing::{Board, WindowState, open_request};
 use matter_rs_ui_core::qr::Modules;
 use matter_rs_ui_core::text::split_parts;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use tower::ServiceExt as _;
 
 /// The service the UI talks to: the router with the UI's site, over a fake source.
 struct Service {
     app: Router,
     path: std::path::PathBuf,
+    source: Arc<FakeSource>,
 }
 
 fn service(name: &str, with_token: bool) -> Service {
     let mut source = FakeSource::new(&scratch(name));
     source.reload = Some(Ok(ReloadReport {
-        time: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_765_800_000),
+        time: SystemTime::UNIX_EPOCH + Duration::from_secs(1_765_800_000),
         trigger: String::from("api"),
         result: ReloadResult::Applied,
         message: String::from("the configuration was reloaded"),
@@ -54,9 +56,15 @@ fn service(name: &str, with_token: bool) -> Service {
     }));
     let path = source.path.clone();
     let token = with_token.then(|| Secret::new(String::from(TOKEN)));
+    let source = Arc::new(source);
     Service {
-        app: router_with_site(Arc::new(source), token, matter_rs_ui::site()),
+        app: router_with_site(
+            Arc::<FakeSource>::clone(&source),
+            token,
+            matter_rs_ui::site(),
+        ),
         path,
+        source,
     }
 }
 
@@ -207,6 +215,77 @@ async fn the_pairing_code_and_its_qr_code_come_with_the_token_only() {
     // The rest of the pairing page is open there.
     let pairing: Pairing = without_token.call(Request::pairing(), None).await.unwrap();
     assert_eq!(pairing.discriminator, 2049);
+}
+
+/// What the pairing page does when it asks for the state.
+async fn look(service: &Service, board: &mut Board, token: Option<&Token>) {
+    let number = board.ask();
+    let answer = service.call(Request::pairing(), token).await;
+    board.answered(number, Duration::ZERO, Duration::ZERO, answer);
+}
+
+#[tokio::test]
+async fn the_pairing_page_opens_closes_and_follows_the_window() {
+    let service = service("ui-window", true);
+    let token = token();
+    let mut board = Board::default();
+
+    // Without the token the page learns nothing, and nothing opens.
+    look(&service, &mut board, None).await;
+    assert_eq!(board.state(), WindowState::Unknown);
+    let refused = service
+        .call::<IgnoredAny>(open_request("15").unwrap(), None)
+        .await;
+    board.acted(refused);
+    assert!(board.notice().unwrap().contains("management token"));
+    assert!(service.source.fake_window().asked.is_empty());
+
+    // A bridge that nobody commissioned: open by itself.
+    look(&service, &mut board, Some(&token)).await;
+    assert_eq!(board.state(), WindowState::Open);
+    assert_eq!(board.seconds_left(), None);
+    assert!(board.meaning().unwrap().0.contains("by itself"));
+
+    // A commissioning closed it; the page opens and closes one of its own.
+    service.source.set_node(Some(1), None, None);
+    look(&service, &mut board, Some(&token)).await;
+    assert_eq!(board.state(), WindowState::Closed);
+    assert!(board.meaning().unwrap().0.contains("not accepted now"));
+    let answer = service
+        .call::<IgnoredAny>(open_request("5").unwrap(), Some(&token))
+        .await;
+    board.acted(answer);
+    assert_eq!(board.notice(), None);
+    look(&service, &mut board, Some(&token)).await;
+    assert_eq!(
+        (board.state(), board.seconds_left()),
+        (WindowState::Open, Some(300))
+    );
+    let answer = service
+        .call::<IgnoredAny>(Request::close_own_window(), Some(&token))
+        .await;
+    board.acted(answer);
+    look(&service, &mut board, Some(&token)).await;
+    assert_eq!(board.state(), WindowState::Closed);
+
+    // An ecosystem opened one with a code of its own.
+    service
+        .source
+        .set_node(Some(1), Some(Window::Enhanced), None);
+    look(&service, &mut board, Some(&token)).await;
+    assert_eq!(board.state(), WindowState::OpenForAnotherCode);
+
+    // No free place: said before the user asks, and by the service all the same.
+    service.source.fake_window().max_fabrics = Some(1);
+    service.source.set_node(Some(1), None, None);
+    let answer = service
+        .call::<IgnoredAny>(open_request("5").unwrap(), Some(&token))
+        .await;
+    board.acted(answer);
+    assert!(board.notice().unwrap().contains("places for 1"));
+    look(&service, &mut board, Some(&token)).await;
+    assert_eq!(board.full(), Some(1));
+    assert!(!board.can_open());
 }
 
 #[tokio::test]
