@@ -22,7 +22,7 @@ Bluetooth goes with either controller build (`--features role-controller,ble`): 
 then also finds new Wi-Fi devices over the Bluetooth service of Linux and gives them their
 network, see [Bluetooth](controller.md#bluetooth). It is the only part that brings D-Bus code,
 1.0 to 1.3 MB of binary depending on the target; the [release packages](#release-packages) have
-it. A controller that runs where there is no Bluetooth, in a container for example, borrows the
+it, and a lent radio too. A controller that runs where there is no Bluetooth, in a container for example, borrows the
 radio of a machine next to the new device instead (`--features role-controller,ble-proxy`,
 see [A radio on another machine](controller.md#a-radio-on-another-machine)); that feature
 brings the management API with WebSockets and no D-Bus code, and goes together with `ble`.
@@ -33,16 +33,19 @@ of [`footprint.toml`](../footprint.toml).
 ## Release packages
 
 The `.deb`, the tarball and the [container image](../packaging/container/Dockerfile) are built
-with the default features and `role-controller,ble`:
+with the default features and `role-controller,ble,ble-proxy`:
 
 ```sh
-cargo build --release --features role-controller,ble
+cargo build --release --features role-controller,ble,ble-proxy
 ```
 
-So a package contains the full bridge, the controller and Bluetooth; it does not contain the
-management API, the web UI or the process adapter. An installation runs as a bridge until its
-configuration says `mode = "controller"`, and Bluetooth is used only with a `[bluetooth]`
-section. They are built with the Cargo profile `release`, which prefers speed to size, and the
+So a package contains the full bridge, the controller, Bluetooth, lent Bluetooth radios and the
+management API they come in through; it does not contain the web UI or the process adapter. An
+installation runs as a bridge until its configuration says `mode = "controller"`, and Bluetooth
+is used only with a `[bluetooth]` section. The management API is off until there is a
+`[management]` section with `enabled = true` (see [mgmt-api.md](mgmt-api.md)), and no machine
+can lend its radio without a `[bluetooth.proxy]` table and `matter-rs nodes radio open`
+([A radio on another machine](controller.md#a-radio-on-another-machine)). They are built with the Cargo profile `release`, which prefers speed to size, and the
 release workflow refuses a binary of more than 30,000,000 bytes.
 
 What the system has to provide:
@@ -51,8 +54,9 @@ What the system has to provide:
   HTTPS. The `.deb` recommends the package and the container image contains it.
 - **Bluetooth**, only for commissioning over it: BlueZ (`apt install bluez`) and the D-Bus
   policy that lets the service user talk to it, which the `.deb` installs and the tarball
-  carries. Inside a container Bluetooth does not work: no adapter is visible there, see
-  [Bluetooth](controller.md#bluetooth).
+  carries. Inside a container no adapter is visible, see [Bluetooth](controller.md#bluetooth);
+  the controller there uses a [lent radio](controller.md#a-radio-on-another-machine), which
+  needs none of this.
 
 ## Groups
 
