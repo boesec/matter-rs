@@ -18,6 +18,9 @@ const METHODS: [&str; 8] = [
 /// Whether the document's operation is one this build serves: the routes of the controller
 /// exist with the Cargo feature `controller` only.
 fn served_by_this_build(path: &str) -> bool {
+    if path.starts_with("/api/v1/controller/bluetooth/proxy") {
+        return cfg!(feature = "ble-proxy");
+    }
     cfg!(feature = "controller") || !path.starts_with("/api/v1/controller")
 }
 
@@ -156,9 +159,12 @@ fn every_operation_documents_the_authentication_failures() {
     let operations = operations(&document());
     assert_eq!(operations.len(), routes().len());
     for operation in operations {
-        // An operation that only starts something answers 202 and never 200.
+        // An operation that only starts something answers 202 and never 200, and one that
+        // becomes a WebSocket answers 101.
         assert!(
-            operation.responses.contains("200") || operation.responses.contains("202"),
+            ["200", "202", "101"]
+                .iter()
+                .any(|status| operation.responses.contains(*status)),
             "{} {} documents no successful answer",
             operation.method,
             operation.path

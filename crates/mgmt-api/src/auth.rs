@@ -16,6 +16,10 @@ pub enum Access {
     /// Revealing or changing secrets: always needs the token. A server without a token
     /// refuses these routes.
     Token,
+    /// The path itself ends in a secret that is given out for a limited time. The token is
+    /// not used, and without the secret the path answers as one that does not exist.
+    #[cfg(feature = "ble-proxy")]
+    Secret,
 }
 
 /// Why a request is refused.

@@ -33,10 +33,14 @@ pub use crate::auth::Access;
 use crate::auth::{Refusal, TokenVerifier, check};
 use crate::config_file::{self, Current};
 use crate::source::{ManagementSource, ReloadReport, ReloadResult};
+#[cfg(feature = "ble-proxy")]
+pub use radio::LENT_RADIO_PATH;
 
 #[cfg(feature = "controller")]
 mod controller;
 mod devices_file;
+#[cfg(feature = "ble-proxy")]
+mod radio;
 mod window;
 
 /// The path prefix of every route.
@@ -240,20 +244,41 @@ fn table() -> Vec<Entry> {
             axum::routing::delete(controller::cancel),
         ),
     ]);
+    // The way in for machines that lend their Bluetooth radio is opened and closed by
+    // whoever has the token. The route they connect to is not in this table: it has a gate
+    // of its own ([`radio`]).
+    #[cfg(feature = "ble-proxy")]
+    table.extend([
+        entry(radio::PATH, Method::POST, Access::Token, post(radio::open)),
+        entry(
+            radio::PATH,
+            Method::DELETE,
+            Access::Token,
+            axum::routing::delete(radio::close),
+        ),
+    ]);
     table
 }
 
 /// Every route the API serves, in the order of the documentation.
 #[must_use]
 pub fn routes() -> Vec<Route> {
-    table()
+    #[cfg_attr(not(feature = "ble-proxy"), allow(unused_mut))]
+    let mut routes: Vec<Route> = table()
         .into_iter()
         .map(|entry| Route {
             method: entry.method,
             path: format!("{API_PREFIX}{}", entry.path),
             access: entry.access,
         })
-        .collect()
+        .collect();
+    #[cfg(feature = "ble-proxy")]
+    routes.push(Route {
+        method: Method::GET,
+        path: format!("{API_PREFIX}{}", radio::CONNECT_PATH),
+        access: Access::Secret,
+    });
+    routes
 }
 
 /// The router of the management API over `source`.
@@ -311,6 +336,13 @@ fn build(
         // Everything else (unknown paths, wrong methods) is gated as reading, so that a server
         // with a token answers nothing at all without it.
         .layer(gate(Access::Read));
+    // After the gate for reading, so that it does not stand in front of this route: a
+    // machine that lends its radio has the secret of the path and no token.
+    #[cfg(feature = "ble-proxy")]
+    let router = router.route(
+        &format!("{API_PREFIX}{}", radio::CONNECT_PATH),
+        axum::routing::any(radio::connect),
+    );
     extend(router, &state)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn(common_headers))
@@ -361,7 +393,10 @@ pub(crate) fn refused(request: &Request, refusal: Refusal) -> Response {
     // The log names who asked for what, never what was presented: neither the
     // `Authorization` header nor the query string, where a client may have put a token by
     // mistake.
-    let path: String = request.uri().path().chars().take(120).collect();
+    let path: String = loggable_path(request.uri().path())
+        .chars()
+        .take(120)
+        .collect();
     log::warn!(
         "management API: {} {path} from {} refused: {}",
         request.method(),
@@ -369,6 +404,19 @@ pub(crate) fn refused(request: &Request, refusal: Refusal) -> Response {
         refusal_reason(refusal)
     );
     refuse(refusal).into_response()
+}
+
+/// A path as a log line may show it.
+#[cfg(not(feature = "ble-proxy"))]
+fn loggable_path(path: &str) -> &str {
+    path
+}
+
+/// A path as a log line may show it: what follows the route of the lent radios is the
+/// secret of that route, or an attempt at it, and is left out.
+#[cfg(feature = "ble-proxy")]
+fn loggable_path(path: &str) -> std::borrow::Cow<'_, str> {
+    radio::without_secret(path)
 }
 
 fn refusal_reason(refusal: Refusal) -> &'static str {
@@ -482,6 +530,11 @@ impl IntoResponse for ApiError {
 }
 
 async fn not_found() -> ApiError {
+    no_such_endpoint()
+}
+
+/// The answer to a request for a path the API does not have.
+fn no_such_endpoint() -> ApiError {
     ApiError::new(
         StatusCode::NOT_FOUND,
         "not_found",
@@ -1000,7 +1053,13 @@ mod tests {
         let routes = routes();
         assert_eq!(
             routes.len(),
-            if cfg!(feature = "controller") { 29 } else { 14 }
+            if cfg!(feature = "ble-proxy") {
+                32
+            } else if cfg!(feature = "controller") {
+                29
+            } else {
+                14
+            }
         );
         for route in &routes {
             assert!(route.path.starts_with(API_PREFIX), "{route:?}");

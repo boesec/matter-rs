@@ -56,6 +56,7 @@ behind a reverse proxy that adds TLS. The token travels in clear text.
 | `POST /config/reload` | `403 token_required` | token |
 | `GET /controller`, `/controller/nodes` | open to clients on the same machine | token |
 | Everything else under `/controller` | `403 token_required` | token |
+| `GET /controller/bluetooth/proxy/{secret}` (a WebSocket) | the secret in the path, from any machine | the secret in the path; no token |
 
 - The token is sent as `Authorization: Bearer <token>` and compared in constant time. A wrong or
   missing token is answered with `401` and logged with the client's address, never with the value
@@ -73,6 +74,10 @@ behind a reverse proxy that adds TLS. The token travels in clear text.
   for afterwards is a request to this API and follows the table above. Without a token the
   page is served under the rule for reading: local clients that address the service as
   `localhost` or by a loopback address.
+- The WebSocket of a [lent Bluetooth radio](#a-lent-bluetooth-radio) is the one route that
+  does not follow these rules: the program that connects to it can only be given an address.
+  Its path ends in a secret that is given out for a limited time, to a client with the token.
+  Without that secret the path answers exactly as one that does not exist.
 - Use a long random token (the loader warns below 16 characters), for example
   `openssl rand -hex 32`, and keep it in a file only the service user can read.
 
@@ -122,14 +127,14 @@ Every error has the same shape; `error` is a stable code, `message` is for peopl
 | `401` | `unauthorized` |
 | `403` | `token_required`, `not_local`, `host_not_allowed` |
 | `404`, `405` | `not_found`, `no_devices_file` (the configuration names none), `method_not_allowed`, `unknown_node`, `unknown_commissioning`, `unknown_admin` |
-| `409` | `no_free_fabric` (no place for a further fabric), `reload_refused` (the reloaded file needs more endpoints than the node runs with), `not_controller_mode`, `commissioning_in_progress`, `too_many_nodes`, `window_already_open`, `no_window_open`, `own_fabric`, `admin_changed`, `topic_taken` (another node has the topic name) |
+| `409` | `radio_not_enabled` (no lent Bluetooth radios are accepted), `no_free_fabric` (no place for a further fabric), `reload_refused` (the reloaded file needs more endpoints than the node runs with), `not_controller_mode`, `commissioning_in_progress`, `too_many_nodes`, `window_already_open`, `no_window_open`, `own_fabric`, `admin_changed`, `topic_taken` (another node has the topic name) |
 | `412` | `config_changed`, `devices_file_changed`, `exposure_changed` (the answer carries the current `ETag`) |
 | `413` | `body_too_large` |
 | `422` | `invalid_config`, `invalid_devices_file` (with `diagnostics`), `invalid_pairing_code`, `network_credentials_missing` (a device needs a network and none was given) |
 | `428` | `if_match_required` |
 | `500` | `config_unreadable`, `config_not_shown`, `config_not_written`, `devices_file_unreadable`, `devices_file_not_shown`, `devices_file_not_written`, `internal`, `storage` (the controller could not write its state) |
 | `502` | `device_refused` (a device of the controller answered and refused), `network_refused` (a device could not join the network it was given) |
-| `503` | `pairing_code_unavailable`, `window_unavailable`, `reload_unavailable`, `controller_unavailable`, `stopping`, `busy`, `bluetooth_unavailable` (with `reason`: Bluetooth was asked for alone and cannot be used) |
+| `503` | `pairing_code_unavailable`, `window_unavailable`, `reload_unavailable`, `controller_unavailable`, `stopping`, `busy`, `bluetooth_unavailable` (with `reason`: Bluetooth was asked for alone and cannot be used), `too_many_radios` (as many machines as may lend their Bluetooth radio are connected) |
 | `504` | `timeout` (the controller did not answer in time), `node_unreachable` (a device of the controller did not answer), `device_not_found` (no device with the pairing code's discriminator answered) |
 
 Error messages and diagnostics never contain a secret.
@@ -449,6 +454,9 @@ build without the feature has no such routes (`404`).
   `503 bluetooth_unavailable` and the same `reason`. A commissioning over Bluetooth can also
   end with `device_not_found`, `network_credentials_missing` or `network_refused` (the last
   two with the `kind` of network). See [Bluetooth](controller.md#bluetooth).
+  With radios that other machines lend, `reason` can also be `no-remote-radio`, and
+  `bluetooth.lent` says how many are connected and whether the way in is open; see
+  [below](#a-lent-bluetooth-radio).
 - **Removing** always removes the node from the controller. `fabric` says what happened on the
   device: `removed`, or `may-remain` with the `reason` when the device could not be told. In the
   second case the device still holds the controller's fabric until it is reset.
@@ -472,3 +480,40 @@ build without the feature has no such routes (`404`).
 - **A controller that is not running** (`state` is `failed`) answers every other route
   `503 controller_unavailable` with the reason. The bridge and the rest of the API are not
   affected.
+
+### A lent Bluetooth radio
+
+A build with the Cargo feature `ble-proxy` and a configuration with `[bluetooth.proxy]` lets
+another machine lend its Bluetooth radio to the controller; the
+[controller guide](controller.md#a-radio-on-another-machine) says what that is for and how it
+is set up behind a reverse proxy. A build without the feature has none of these routes (`404`).
+
+| Method and path | Answer |
+|---|---|
+| `POST /controller/bluetooth/proxy` | Body (optional): `{"minutes": 15}` (1 to 60). Lets lending machines in for that time and answers `path` (the path of the WebSocket, ending in the secret), `url` (the whole address when `bluetooth.proxy.url` is configured, else `null`), `minutes` and `valid_s`, this once. Always needs the token |
+| `DELETE /controller/bluetooth/proxy` | Lets nobody in any more and disconnects the machines that are in; `was_open` and `disconnected`. Always needs the token |
+| `GET /controller/bluetooth/proxy/{secret}` | The WebSocket of the BLE proxy protocol of matterjs-server, version 1. No token; the secret is the admission |
+
+- **The secret** is 32 random bytes, written as 43 characters. It exists in the answer to the
+  `POST` and in the memory of the service, nowhere else: it is not logged, not stored, not
+  shown by `GET /controller`, and compared in constant time. It ends with its time, with the
+  `DELETE`, with the next `POST` and with the service; a secret of before a restart is unknown
+  to the service that runs now.
+- **Without the secret of the moment the route is not there.** A wrong, old or cut-off
+  secret, another method, or a request that is no WebSocket request gets what a request for
+  an unknown path gets from this server: `401` with a token configured and none presented,
+  `403` from another machine when no token is configured, `404` otherwise. Nothing tells the
+  route apart from a path that never existed, so it cannot be searched for.
+- **The log never names the path.** A refused request is logged with the client's address
+  and `/api/v1/controller/bluetooth/proxy/<not shown>`; a machine that is let in is logged
+  with its address only. Mind the other places an address is written down: an access log of
+  a reverse proxy in front of the service, and the lending machine itself, where
+  `matter-ble-proxy` logs the address it connects to and the shell keeps the command. The
+  secret is short-lived for that reason; close the way in when the radio is no longer needed.
+- **What a client sends is bounded.** A text message of more than 32 KiB, a binary one of
+  more than 1024 bytes, a message that is no JSON or none of the protocol, a first message
+  that is no `hello`: each ends that connection (close codes 1002, 1009) and nothing else.
+  At most four machines are connected (`503 too_many_radios` for a fifth), each with at most
+  16 commands in flight; a client that does not answer a ping for 45 seconds is dropped.
+- **`409 radio_not_enabled`** from the `POST` and the `DELETE`: the configuration has no
+  `[bluetooth.proxy]`, or Bluetooth is switched off.

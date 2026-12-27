@@ -124,11 +124,17 @@ tracing-log = { version = "0.2", default-features = false, features = ["log-trac
 tracing-journald = "0.3.2"
 # The HTTP stack of the management API (`matter-rs-mgmt-api`, behind the binary's feature
 # `mgmt-api`): axum on the tokio runtime the service runs on, with HTTP/1 and JSON only. No
-# routing macros, query or form extractors, HTTP/2 or WebSockets, to keep the feature small.
+# routing macros, query or form extractors or HTTP/2, to keep the feature small; WebSockets
+# only where the management API's feature `ble-proxy` adds them.
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 # Drives the router in the management API's tests without a socket (dev-dependency only; axum
 # is built on it).
 tower = { version = "0.5.3", default-features = false, features = ["util"] }
+# Tests only: the WebSocket client that plays a machine lending its Bluetooth radio. The HTTP
+# stack's own WebSocket support (`axum/ws`) is built on the same crate, so nothing new is
+# linked; `futures-util` gives the test its send and receive.
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 # The constant-time comparison of the management API's bearer token. Already in the dependency
 # graph through rs-matter's cryptography.
 subtle = "2.6"

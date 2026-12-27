@@ -40,6 +40,8 @@ mod site;
 mod source;
 
 pub use error::Error;
+#[cfg(feature = "ble-proxy")]
+pub use router::LENT_RADIO_PATH;
 #[cfg(feature = "site")]
 pub use router::router_with_site;
 pub use router::{API_PREFIX, Access, MAX_BODY_BYTES, Route, router, routes};

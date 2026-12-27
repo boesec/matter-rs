@@ -1357,6 +1357,149 @@ paths:
           $ref: "#/components/responses/NotControllerMode"
         "503":
           $ref: "#/components/responses/ControllerUnavailable"
+  /api/v1/controller/bluetooth/proxy:
+    post:
+      operationId: openLentRadios
+      summary: Lets machines in that lend their Bluetooth radio to the controller.
+      description: |
+        A controller without a Bluetooth radio where the new device is can borrow the radio of
+        a machine next to the device: that machine runs a client of the BLE proxy protocol
+        (`matter-ble-proxy`) and connects to the WebSocket below. This operation opens the way
+        in for a limited time and answers with the address to give to the client. Needs a
+        build with the Cargo feature `ble-proxy` (the paths do not exist without it) and
+        `[bluetooth.proxy]` in the configuration.
+
+        The address ends in a secret that is made for this opening. **This is the only time
+        it is given out**: the service keeps it in memory only, no other operation returns it,
+        and it is in no log. Whoever has it can connect a radio until the time is over, so
+        the operation always needs the token. Opening again replaces the secret; a machine
+        that is connected stays connected until the DELETE of this path.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                minutes:
+                  description: For how long machines are let in. Anything else is refused.
+                  type: integer
+                  minimum: 1
+                  maximum: 60
+                  default: 15
+      responses:
+        "200":
+          description: Machines are let in; the address they connect to.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenedLentRadios"
+        "400":
+          $ref: "#/components/responses/ControllerInvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: |
+            `radio_not_enabled`: the configuration accepts no lent radios (it has no
+            `[bluetooth.proxy]`, or Bluetooth is switched off). Or `not_controller_mode`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/BodyTooLarge"
+        "503":
+          $ref: "#/components/responses/ControllerUnavailable"
+    delete:
+      operationId: closeLentRadios
+      summary: Lets no machine in any more and ends the connections of those that are in.
+      description: |
+        The secret of the last opening is worth nothing from now on, and every machine that
+        lends its radio is disconnected; a commissioning that runs over one of them fails.
+        Always needs the token.
+      responses:
+        "200":
+          description: Nobody is let in any more.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [closed, was_open, disconnected]
+                properties:
+                  closed:
+                    type: boolean
+                    const: true
+                  was_open:
+                    type: boolean
+                    description: Whether machines were being let in.
+                  disconnected:
+                    type: integer
+                    description: How many machines were connected.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: "`radio_not_enabled`, or `not_controller_mode`."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/ControllerUnavailable"
+  /api/v1/controller/bluetooth/proxy/{secret}:
+    get:
+      operationId: lendRadio
+      summary: The WebSocket a machine that lends its Bluetooth radio connects to.
+      description: |
+        Speaks the BLE proxy protocol of matterjs-server, version 1
+        (https://github.com/matter-js/matterjs-server/blob/main/docs/ble-proxy-protocol.md),
+        with the service as the server; `matter-ble-proxy --server <address>` is a client.
+
+        The path is the whole admission. The management token is not used here, and the
+        request need not come from the machine itself: the secret in the path, as the POST
+        above gave it out, is what lets a client in. A request without the secret of the
+        moment, with one whose time is over, after the DELETE above, after a restart of the
+        service, with another method, or that is no WebSocket request, is answered exactly
+        like a request for a path this API does not have: 401, 403 or 404 by the rules for
+        reading. The path of such a request is logged without what follows `proxy/`.
+
+        The client is not trusted. A text message may be at most 32 KiB and a binary one
+        1024 bytes; a message that is larger or is none of the protocol ends that
+        connection and no other. At most four machines are connected at a time.
+      security: []
+      parameters:
+        - name: secret
+          in: path
+          required: true
+          description: The secret of the opening, as the last segment of the address the POST answered.
+          schema:
+            type: string
+      responses:
+        "101":
+          description: The connection is a WebSocket from here on.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: |
+            `not_found`: this is not the secret of the moment, or the request is no WebSocket
+            request. The same answer as for any path the API does not have.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: |
+            `too_many_radios`: the secret is right and as many machines as may lend their
+            radio are connected.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 components:
   securitySchemes:
     bearerToken:
@@ -2364,7 +2507,7 @@ components:
         Whether the controller can reach devices over Bluetooth right now, asked from the
         system for every answer: an adapter that is plugged in later, or a Bluetooth service
         that is started later, shows here and is used without a restart.
-      required: [enabled, adapter, available, reason, message, default_wifi]
+      required: [enabled, adapter, available, reason, message, default_wifi, lent]
       properties:
         enabled:
           type: boolean
@@ -2378,7 +2521,8 @@ components:
           type: [string, "null"]
           description: |
             Why Bluetooth cannot be used; null when it can. `not-built`, `disabled`,
-            `no-adapter`, `service-unreachable`, `access-denied`, `not-supported` or `failed`.
+            `no-adapter`, `service-unreachable`, `access-denied`, `not-supported`,
+            `no-remote-radio` (no machine that lends its radio is connected) or `failed`.
         message:
           type: [string, "null"]
           description: The reason in words, with what to do about it.
@@ -2387,6 +2531,51 @@ components:
           description: |
             Whether the configuration has a default Wi-Fi network (`[controller.wifi]`).
             Which one is never said.
+        lent:
+          description: |
+            The radios other machines lend (Cargo feature `ble-proxy`, `[bluetooth.proxy]`);
+            null where the build or the configuration accepts none. Never the secret of the
+            way in.
+          oneOf:
+            - type: "null"
+            - type: object
+              required: [open, open_s, radios, links, max_radios]
+              properties:
+                open:
+                  type: boolean
+                  description: Whether machines are being let in.
+                open_s:
+                  type: [integer, "null"]
+                  description: For how many seconds they are still let in; null when not.
+                radios:
+                  type: integer
+                  description: How many machines are connected and lend their radio.
+                links:
+                  type: integer
+                  description: How many devices are connected to through them.
+                max_radios:
+                  type: integer
+                  description: How many machines may be connected at a time.
+    OpenedLentRadios:
+      type: object
+      description: |
+        The address a machine that lends its Bluetooth radio connects to. It ends in a secret:
+        treat the whole answer as one.
+      required: [url, path, minutes, valid_s]
+      properties:
+        url:
+          type: [string, "null"]
+          description: |
+            The whole address, when the configuration names where the management API is
+            reached from outside (`bluetooth.proxy.url`); null otherwise.
+        path:
+          type: string
+          description: The path of the WebSocket with the secret as its last segment.
+        minutes:
+          type: integer
+        valid_s:
+          type: integer
+          description: For how many seconds a machine is let in with this address.
     Commissionable:
       type: object
       required: [instance_name, addresses, discriminator, medium, window]
