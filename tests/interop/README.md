@@ -39,7 +39,7 @@ uploads `logs/` as an artefact.
 |---|---|
 | `conftest.py` | Fixtures: configuration, redactor, harness log, both DUTs, their chip-tools, the commissioned DUTs |
 | `harness/` | The harness: process control with log collection (`process.py`), redaction (`redact.py`), chip-tool with its interactive session (`chiptool.py`), the lookup of bridged devices by id (`devices.py`), the engine DUT driver (`enginedut.py`), the controller probe driver (`controllerprobe.py`), the registry probe driver (`registryprobe.py`), the plan and the DUT of the scale scenario (`scale.py`), the service DUT (`servicedut.py`), the service in controller mode with its command line and its management API (`controllerservice.py`), the Mosquitto broker (plain, or with TLS and a password on a CA generated at test time) and the service with an MQTT adapter (`mqtt.py`), the shell (`shell.py`), the Python framework runner (`pythontc.py`), pins and configuration (`config.py`), manual pairing code and QR text (`pairing.py`), the Bluetooth mock on a bus of its own and the machine that lends its radio (`bluetooth.py`) |
-| `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_engine_restart.py` those of a node that restarts, `test_scale.py` the scenarios with several hundred bridged devices, `test_controller.py`, `test_controller_attestation.py` and `test_controller_subscriptions.py` the scenarios of the engine's controller, `test_controller_registry.py` those of the controller's node registry, `test_controller_bluetooth.py` the commissioning over Bluetooth, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios, `test_groups.py` the group scenarios of the bridge, `test_second_fabric.py` those of a second fabric over an existing session, `test_service_controller.py`, `test_service_controller_admins.py`, `test_service_controller_adapters.py`, `test_service_controller_readings.py`, `test_service_controller_scale.py`, `test_service_controller_bluetooth.py` and `test_service_controller_lent_radio.py` those of the service in controller mode |
+| `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_engine_restart.py` those of a node that restarts, `test_scale.py` the scenarios with several hundred bridged devices, `test_controller.py`, `test_controller_attestation.py` and `test_controller_subscriptions.py` the scenarios of the engine's controller, `test_controller_registry.py` those of the controller's node registry, `test_controller_bluetooth.py` the commissioning over Bluetooth, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios, `test_service_own_product.py` those of the service as a product of one's own, `test_groups.py` the group scenarios of the bridge, `test_second_fabric.py` those of a second fabric over an existing session, `test_service_controller.py`, `test_service_controller_admins.py`, `test_service_controller_adapters.py`, `test_service_controller_readings.py`, `test_service_controller_scale.py`, `test_service_controller_bluetooth.py` and `test_service_controller_lent_radio.py` those of the service in controller mode |
 | `probes/` | Programs that run inside the certification image on connectedhomeip's Python controller (`second_fabric.py`) |
 | `selftest/test_*.py` | Tests of the harness itself; run without Docker |
 | `containers/images.toml` | Every image with tag and digest; the harness pulls by digest |
@@ -428,6 +428,24 @@ engine's dependencies, so only the binary's own crates are compiled.
 |---|---|
 | `test_service_commission_restart_keeps_fabric` | chip-tool commissions the service; the aggregator's `PartsList` is empty (no adapters yet); `SIGTERM` stops it with exit code 0 within the 20-second stop timeout; restarted on the same state directory, the node reports itself commissioned and chip-tool reads `PartsList` and the configured `NodeLabel` without commissioning again |
 | `test_service_config_text_is_complete` | the generated configuration holds the passcode, discriminator, port, interface, state directory and the bridge role (no Docker needed) |
+
+### The service as a product of one's own
+
+`scenarios/test_service_own_product.py` runs the service binary with what a product of one's own
+configures: the attestation credentials from four files (`[node.attestation]`), the details of the
+product, and the verifier of the harness passcode in place of the passcode
+(`[node.passcode_verifier]`). The credentials are a published test vector of the Matter SDK for
+vendor `0xFFF1`, product `0x8000` (`crates/engine-rsmatter/tests/vectors/attestation`), written
+to files when the scenario starts; the verifier is computed in the scenario from the passcode. The
+service has the port and discriminator of `test_service.py` and a chip-tool fabric of its own (node
+id 22); it runs in bridge mode only, because attestation and identity do not depend on the mode.
+Logs are in `logs/own-product/`.
+
+| Test | What it proves |
+|---|---|
+| `test_own_credentials_are_what_the_commissioner_sees` | chip-tool, which refuses a device whose attestation is not in order, commissions the service by the passcode although the service has only its verifier; the DAC and the PAI the service answers to `CertificateChainRequest` are the files, byte for byte; the log says that there is no pairing code to show and does not hold the private key |
+| `test_own_product_details_are_read_back` | vendor and product id, serial number, hardware version and its text, manufacturing date, part number, product URL and label are read back as configured, and the numeric software version is not 0 |
+| the others | the verifier the scenario computes is the published one of the SDK for the same input; the generated configuration; how chip-tool's octet strings are read (no Docker needed) |
 
 ### A second fabric over the session of the first
 
