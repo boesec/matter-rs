@@ -108,13 +108,17 @@ struct Pipe {
 struct PipeState {
     queue: VecDeque<Vec<u8>>,
     closed: bool,
+    /// The link the pipe is open for.
+    link: u32,
     waiter: Option<Waker>,
 }
 
 impl Pipe {
-    fn push(&self, data: Vec<u8>) {
+    /// Puts `data` into the pipe if it is open for `link`: what a link before it still had
+    /// to say is not heard on this one.
+    fn push(&self, link: u32, data: Vec<u8>) {
         let mut state = lock(&self.state);
-        if !state.closed {
+        if !state.closed && state.link == link {
             state.queue.push_back(data);
         }
         let waiter = state.waiter.take();
@@ -124,16 +128,16 @@ impl Pipe {
         }
     }
 
-    /// The next bytes, or `None` once the pipe is closed. Nothing is lost when the future is
-    /// dropped.
-    async fn pop(&self) -> Option<Vec<u8>> {
+    /// The next bytes and the link they came over, or `None` once the pipe is closed.
+    /// Nothing is lost when the future is dropped.
+    async fn pop(&self) -> Option<(u32, Vec<u8>)> {
         poll_fn(|cx| {
             let mut state = lock(&self.state);
             if state.closed {
                 return Poll::Ready(None);
             }
             match state.queue.pop_front() {
-                Some(data) => Poll::Ready(Some(data)),
+                Some(data) => Poll::Ready(Some((state.link, data))),
                 None => {
                     state.waiter = Some(cx.waker().clone());
                     Poll::Pending
@@ -154,8 +158,9 @@ impl Pipe {
         }
     }
 
-    fn open(&self) {
+    fn open(&self, link: u32) {
         let mut state = lock(&self.state);
+        state.link = link;
         state.closed = false;
         state.queue.clear();
     }
@@ -178,12 +183,14 @@ struct Antenna {
 }
 
 impl Antenna {
-    fn connect(&self) {
-        self.written.open();
-        self.indicated.open();
+    /// Begins a link and returns its number.
+    fn connect(&self) -> u32 {
+        let link = self.link.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        self.written.open(link);
+        self.indicated.open(link);
         self.subscribed.store(false, Ordering::SeqCst);
-        self.link.fetch_add(1, Ordering::SeqCst);
         self.connected.store(true, Ordering::SeqCst);
+        link
     }
 
     /// Ends the link from either side.
@@ -345,7 +352,7 @@ impl Radio for FakeRadio {
                     "the device does not advertise",
                 )));
             }
-            antenna.connect();
+            let number = antenna.connect();
             assert_eq!(
                 self.air.links.fetch_add(1, Ordering::SeqCst),
                 0,
@@ -354,6 +361,7 @@ impl Radio for FakeRadio {
             let link: Box<dyn RadioLink> = Box::new(FakeLink {
                 air: Arc::clone(&self.air),
                 antenna,
+                number,
                 open: AtomicBool::new(true),
             });
             Ok(link)
@@ -417,6 +425,8 @@ impl Drop for FakeScan {
 struct FakeLink {
     air: Arc<Air>,
     antenna: Arc<Antenna>,
+    /// The number of this link at the lamp.
+    number: u32,
     open: AtomicBool,
 }
 
@@ -445,7 +455,7 @@ impl RadioLink for FakeLink {
     fn write(&self, data: Vec<u8>) -> RadioFuture<'_, ()> {
         Box::pin(async move {
             self.alive()?;
-            self.antenna.written.push(data);
+            self.antenna.written.push(self.number, data);
             Ok(())
         })
     }
@@ -464,6 +474,7 @@ impl RadioLink for FakeLink {
                 .indicated
                 .pop()
                 .await
+                .map(|(_, data)| data)
                 .ok_or(RadioError::Disconnected)
         })
     }
@@ -489,7 +500,13 @@ pub(crate) struct LampKind {
     /// Whether the lamp has one radio for Bluetooth and its network: it drops the link when
     /// it is told to join, without an answer.
     pub(crate) drops_link: bool,
+    /// Whether the lamp takes its time with every indication, so that each step of its
+    /// commissioning lasts long enough to be cancelled in.
+    pub(crate) slow: bool,
 }
+
+/// How long a slow lamp waits before each indication.
+const SLOW_INDICATION: Duration = Duration::from_millis(10);
 
 /// What the lamp's thread and the test share.
 struct LampShared {
@@ -935,16 +952,28 @@ where
         .await
     };
     // What the engine writes to C1.
+    // The link the lamp's side of the transport protocol is in.
+    let serving = std::cell::Cell::new(0_u32);
     let written = async {
-        let mut link = 0;
         loop {
             match antenna.written.pop().await {
-                Some(data) => {
-                    let current = antenna.link.load(Ordering::SeqCst);
-                    if current != link {
-                        // A new link begins with a new handshake.
-                        link = current;
+                Some((current, data)) => {
+                    if current != serving.get() {
+                        // A new link begins with a new handshake, and what the link before
+                        // left unfinished ended with it: a device gives up a session and a
+                        // passcode handshake whose Bluetooth connection is gone, as the
+                        // devices of the reference SDK do. Without that a commissioner that
+                        // let go in the middle of the handshake would be told for the next
+                        // half minute that the device is busy with another one.
+                        serving.set(current);
                         btp.reset();
+                        matter.with_state(|state| {
+                            state.pase.session_timeout = None;
+                            state.sessions.expire_where(|session| {
+                                session.get_peer_addr() == Address::Btp(CENTRAL)
+                                    && !session.is_expired()
+                            });
+                        });
                     }
                     btp.process_incoming(Some(MTU), CENTRAL, &data)?;
                 }
@@ -961,11 +990,17 @@ where
                 continue;
             }
             loop {
+                let link = serving.get();
                 let len = btp.process_outgoing(Some(MTU), &mut buffer)?;
                 if len == 0 {
                     break;
                 }
-                antenna.indicated.push(buffer[..len].to_vec());
+                if shared.kind.slow {
+                    Timer::after(SLOW_INDICATION).await;
+                }
+                // For the link the segment was made in: a link that began meanwhile
+                // does not hear it.
+                antenna.indicated.push(link, buffer[..len].to_vec());
             }
             select(btp.wait_outgoing(), Timer::after(TICK)).await;
         }
@@ -1016,7 +1051,11 @@ where
         }
         select3(written, indicated, watch).coalesce().await
     };
-    let mut respond = pin!(responder.run::<4, 4>());
+    // More handlers than a device usually has: a commissioner that lets go in the middle of
+    // a handshake leaves a handler waiting for its next message until the exchange times
+    // out, and a test that does so several times in a row is not about a device that is
+    // busy.
+    let mut respond = pin!(responder.run::<8, 4>());
     let mut im_job = pin!(im.run());
     let jobs = select4(
         &mut transport,

@@ -605,6 +605,18 @@ impl BluetoothUnderTest for FakeBluetooth<'_> {
             crate::ble_fake::LampKind {
                 network,
                 drops_link: false,
+                slow: false,
+            },
+        ))
+    }
+
+    fn slow_light(&self, network: LightNetwork) -> Box<dyn BluetoothLight> {
+        Box::new(crate::ble_fake::BluetoothLamp::new(
+            self.air,
+            crate::ble_fake::LampKind {
+                network,
+                drops_link: false,
+                slow: true,
             },
         ))
     }

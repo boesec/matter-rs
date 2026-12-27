@@ -35,6 +35,7 @@ fn lamp(fixture: &Fixture, network: LightNetwork) -> BluetoothLamp {
         LampKind {
             network,
             drops_link: false,
+            slow: false,
         },
     )
 }
@@ -92,6 +93,7 @@ fn a_lamp_that_drops_bluetooth_to_join_is_found_on_the_network() {
         LampKind {
             network: LightNetwork::Wifi,
             drops_link: true,
+            slow: false,
         },
     );
 
@@ -506,6 +508,7 @@ fn a_lamp_is_commissioned_through_the_bluetooth_service_of_linux() {
         LampKind {
             network: LightNetwork::Wifi,
             drops_link: false,
+            slow: false,
         },
         OnBluez {
             bus,

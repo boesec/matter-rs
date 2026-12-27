@@ -2292,6 +2292,62 @@ pub fn refused_network_is_named_and_rolled_back(eut: &dyn ControllerUnderTest) {
     stop_and_drain(eut, &started);
 }
 
+/// How long [`wait_for_step`] lets pass between two looks at the events: short, so that a
+/// cancel reaches a commissioning in the step it was meant for.
+const STEP_WATCH: Duration = Duration::from_millis(5);
+
+/// Waits until the commissioning of `node` reports a step that is `at` or comes after it,
+/// and returns that step; `None` when `finished` says that the commissioning ended first.
+/// Events of an earlier attempt, which may still be queued, are older than the search this
+/// attempt begins with and are skipped.
+fn wait_for_step(
+    eut: &dyn ControllerUnderTest,
+    fixture: &dyn ControllerFixture,
+    controller: &dyn ControllerRunning,
+    node: NodeId,
+    at: CommissioningStep,
+    finished: impl Fn() -> bool,
+) -> Option<CommissioningStep> {
+    let deadline = std::time::Instant::now() + eut.timeout();
+    let mut begun = false;
+    loop {
+        // Asked before the events are looked at: what a commissioning reported before it
+        // ended is still seen.
+        let ended = finished();
+        let mut waited = true;
+        loop {
+            let mut event = controller.next_event();
+            let mut context = core::task::Context::from_waker(core::task::Waker::noop());
+            let core::task::Poll::Ready(event) = event.as_mut().poll(&mut context) else {
+                break;
+            };
+            waited = false;
+            let event = event.unwrap_or_else(|error| panic!("the event stream ended ({error})"));
+            let ControllerEvent::CommissioningStep { node: of, step } = event else {
+                continue;
+            };
+            if of != node {
+                continue;
+            }
+            begun = begun || step == CommissioningStep::Discovering;
+            if begun && step >= at {
+                return Some(step);
+            }
+        }
+        if ended {
+            return None;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no step from {at} on was reported within {:?}",
+            eut.timeout()
+        );
+        if waited {
+            fixture.pass_time(STEP_WATCH);
+        }
+    }
+}
+
 /// Rule "Bluetooth is a second way to a device, and optional", its end: a commissioning over
 /// Bluetooth that is cancelled in any of its steps resolves as cancelled, leaves no scan and
 /// no connection behind and leaves the device commissionable, which the next attempt shows.
@@ -2309,62 +2365,70 @@ pub fn bluetooth_cancel_in_every_step_leaves_nothing_behind(eut: &dyn Controller
 
     let mut light = bluetooth.slow_light(LightNetwork::Wifi);
     for at in CommissioningStep::ALL {
-        let policy = accepting_bluetooth_policy(&*light);
-        let (outcome, cancelled_in) = thread::scope(|scope| {
-            let target = light.pairing_target();
-            let options = options.clone();
-            let commissioning = scope.spawn(move || {
-                run(
-                    eut,
-                    controller.commission_with(target, NODE, policy, options),
+        // A commissioning that was through before the cancel reached it says nothing about
+        // the step: it is given back and the step is tried again on a new light. An engine
+        // that ignores a cancel is through every time.
+        let mut too_late = 0;
+        loop {
+            let policy = accepting_bluetooth_policy(&*light);
+            let (outcome, cancelled_in) = thread::scope(|scope| {
+                let target = light.pairing_target();
+                let options = options.clone();
+                let commissioning = scope.spawn(move || {
+                    run(
+                        eut,
+                        controller.commission_with(target, NODE, policy, options),
+                    )
+                });
+                // The first step that is `at` or comes after it: an engine may leave a step
+                // out. Without one the commissioning ended by itself, and how says why.
+                let reached = wait_for_step(eut, &*fixture, controller, NODE, at, || {
+                    commissioning.is_finished()
+                });
+                // Whether the cancel still found the commissioning shows in how it ended.
+                let _ = run(eut, controller.cancel_commissioning(NODE));
+                (
+                    commissioning
+                        .join()
+                        .expect("the commissioning thread ended"),
+                    reached,
                 )
             });
-            // This attempt begins with its search; what an earlier attempt still reported
-            // after its cancel comes before that.
-            let mut step = CommissioningStep::Discovering;
-            wait_for_event(eut, &*fixture, controller, |event| {
-                matches!(event, ControllerEvent::CommissioningStep { node, step: begun }
-                    if *node == NODE && *begun == step)
-            });
-            // The first step that is `at` or comes after it: an engine may leave a step out.
-            if at > step {
-                let (_, event) = wait_for_event(eut, &*fixture, controller, |event| {
-                    matches!(event, ControllerEvent::CommissioningStep { node, step }
-                        if *node == NODE && *step >= at)
-                });
-                let ControllerEvent::CommissioningStep { step: reached, .. } = event else {
-                    unreachable!("the wait returned another event");
-                };
-                step = reached;
+            let cancelled_in = cancelled_in.map_or_else(
+                || String::from("a step that was never reached"),
+                |step| step.to_string(),
+            );
+            match outcome {
+                Err(Error::CommissioningCancelled(node)) => {
+                    assert_eq!(node, NODE);
+                    assert!(
+                        bluetooth.is_idle(),
+                        "a cancel while {cancelled_in} left a scan or a connection behind"
+                    );
+                    break;
+                }
+                Ok(_) => {
+                    too_late += 1;
+                    assert!(
+                        at >= CommissioningStep::FindingOperational || too_late < 4,
+                        "a cancel while {cancelled_in} was ignored {too_late} times"
+                    );
+                    // Too late: the device is commissioned. It is given back, and the
+                    // steps that are left are cancelled on a new one.
+                    run_passing_time(eut, &*fixture, controller.decommission(NODE))
+                        .expect("the device that was commissioned after all is given back");
+                    light = bluetooth.slow_light(LightNetwork::Wifi);
+                    assert!(
+                        bluetooth.is_idle(),
+                        "a commissioning that was cancelled too late left a scan or a connection behind"
+                    );
+                    if at >= CommissioningStep::FindingOperational {
+                        break;
+                    }
+                }
+                Err(other) => panic!("a cancel while {cancelled_in} ended with {other:?}"),
             }
-            // Whether the cancel still found the commissioning shows in how it ended.
-            let _ = run(eut, controller.cancel_commissioning(NODE));
-            (
-                commissioning
-                    .join()
-                    .expect("the commissioning thread ended"),
-                step,
-            )
-        });
-        match outcome {
-            Err(Error::CommissioningCancelled(node)) => assert_eq!(node, NODE),
-            Ok(_) => {
-                assert!(
-                    cancelled_in >= CommissioningStep::FindingOperational,
-                    "a cancel while {cancelled_in} was ignored"
-                );
-                // Too late: the device is commissioned. It is given back, and the steps
-                // that are left are cancelled on a new one.
-                run_passing_time(eut, &*fixture, controller.decommission(NODE))
-                    .expect("the device that was commissioned after all is given back");
-                light = bluetooth.slow_light(LightNetwork::Wifi);
-            }
-            Err(other) => panic!("a cancel while {cancelled_in} ended with {other:?}"),
         }
-        assert!(
-            bluetooth.is_idle(),
-            "a cancel while {cancelled_in} left a scan or a connection behind"
-        );
     }
 
     run_passing_time(
