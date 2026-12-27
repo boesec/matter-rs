@@ -70,7 +70,7 @@
 //! # The rs-matter pin and how to upgrade it
 //!
 //! The workspace manifest pins `rs-matter` and `rs-matter-macros` to one git revision of the
-//! fork <https://github.com/boesec/rs-matter>: `f59ccdd24a60413a5d3a6d641e24404d2080468a`, the
+//! fork <https://github.com/boesec/rs-matter>: `cb26a9d83d3f49201f50ccc030340d9f37567f02`, the
 //! head of its branch `matter-rs`. That is `a6785099f09055d57bb6185b69c4f67f34b3daf3` of
 //! 2026-12-22 of <https://github.com/project-chip/rs-matter>, 0.5.1 plus the unreleased changes
 //! up to that commit, with the fork's own changes merged on top. "Why a fork" below lists
@@ -124,6 +124,7 @@
 //! | `fix/persist-fabric-label` | The label that `UpdateFabricLabel` sets is stored; a label that is too long no longer empties the one before it |
 //! | `fix/persist-during-report` | The stored record of a subscription stays when another subscription comes or goes while a report to its subscriber is under way |
 //! | `feat/case-fallback-address` | An address of a peer that stays silent holds up the next one for about a second, not for all retransmissions: those go to the next address as well |
+//! | `fix/mdns-frees-receive-buffer` | An mDNS query during an announcement no longer holds up the receiving of Matter messages until the announcement is over |
 //!
 //! The pin goes back to upstream with the first upgrade to a revision that has all of them.
 //!
@@ -443,6 +444,18 @@
 //!   a time answers other controllers with "busy" for those seconds.
 //! - Only for CASE over UDP, and for two addresses at a time: the one whose turn it is and
 //!   the next. The address an answer came from (see `e421c4d`) is the last of them.
+//!
+//! **The fork's `f59ccdd` to its `cb26a9d` (2026-12-27).** No upstream change; one more change
+//! of the fork, in the built-in mDNS responder. It kept the only receive buffer while it waited
+//! to answer a query, and an announcement kept it waiting from its first packet to its last,
+//! random delays included. Every fabric is one more service to announce, so with five of them
+//! Matter messages waited up to 1.5 seconds after a start, when all controllers come back, and
+//! up to a second whenever the services changed. Now the socket is locked for one packet at a
+//! time and no buffer is held during a delay: the same messages wait for up to 0.25 seconds
+//! after a start (measured on a desktop machine), which are taken to be the handshakes of all
+//! controllers on one thread. A query that asks for the types of all services along with
+//! something else is answered without the random delay. No API this crate uses changed; the
+//! log lines that moved name services and addresses only, at `trace`.
 //! - `Matter` is larger by 80 bytes, and every open exchange by 32. No API this crate uses
 //!   changed. Two log lines were added, both with addresses only.
 //!
@@ -944,7 +957,7 @@
 //! # Secrets
 //!
 //! No log line of this crate contains the passcode, the pairing code or key material. rs-matter's
-//! log statements are audited at every pinned revision (last at `f59ccdd`): the only ones that
+//! log statements are audited at every pinned revision (last at `cb26a9d`): the only ones that
 //! print the pairing code or the QR text are `Matter::print_standard_qr_text`,
 //! `print_standard_qr_code` and `print_standard_nfc_ndef`, which this crate never calls; the
 //! commissioning data's `Debug` output is rs-matter's redacting `CryptoSensitive` wrapper.

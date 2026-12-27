@@ -58,7 +58,10 @@ features or versions.
 
 ## Apple Home
 
-- Setting it up against a bridge that had four fabrics (December 2026, with a version that took
-  five) was only partly observed: Apple Home joined as the fifth, then began a second fabric,
-  which the bridge had no place for, and stopped. The bridge rolled that second one back.
-- Not tested yet with room for both.
+- Not working yet. In December 2026, with a version that took five fabrics, Apple Home joined a
+  bridge and then began a second fabric over the connection of the first. It stopped after the
+  bridge had taken the root certificate of the second one, and the app said that the accessory
+  could not be added. The bridge rolled the second one back; the first one stays and has to be
+  removed before the next attempt.
+- This happened with a full table and with one free place, so the number of fabrics is not the
+  only reason. The cause is not known.
