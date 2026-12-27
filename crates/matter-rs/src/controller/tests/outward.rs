@@ -191,6 +191,8 @@ async fn commission_with(
             code: device.manual_code(),
             label: label.map(String::from),
             exposure,
+            over: None,
+            wifi: None,
         })
         .await
         .expect("the commissioning starts");
@@ -622,6 +624,8 @@ async fn the_settings_of_a_node_are_changed_checked_and_kept() {
                 topic: Some(String::from("hall")),
                 ..ExposureArgs::default()
             },
+            over: None,
+            wifi: None,
         })
         .await
         .expect_err("refused");

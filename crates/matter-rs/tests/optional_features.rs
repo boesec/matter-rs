@@ -1,8 +1,8 @@
 //! The optional parts of the binary that a small build leaves out: JSON log output (feature
 //! `log-json`), the schema export (feature `schema`), TLS for the MQTT adapter (feature
 //! `mqtt-tls`), the `Zigbee2MQTT` import (feature `z2m-import`) and the management API (feature
-//! `mgmt-api`, off by default) and the process adapter (feature `adapter-process`, off by
-//! default). A build without them refuses the function clearly, naming the feature, and never falls back silently; a build with them uses
+//! `mgmt-api`, off by default), the process adapter (feature `adapter-process`, off by
+//! default) and Bluetooth (feature `ble`, off by default). A build without them refuses the function clearly, naming the feature, and never falls back silently; a build with them uses
 //! it. Which half of each pair runs depends on the features the test build has, so the quality
 //! gate runs this file with the default features and with `role-bridge` alone.
 
@@ -168,6 +168,7 @@ fn features_list_the_optional_parts() {
         listed.contains(&"adapter-process"),
         cfg!(feature = "adapter-process")
     );
+    assert_eq!(listed.contains(&"ble"), cfg!(feature = "ble"));
 }
 
 /// A starter configuration with a process adapter.
@@ -457,6 +458,148 @@ fn controller_mode_is_accepted_with_the_feature() {
         "remove",
     ] {
         assert!(help.contains(command), "{command}: {help}");
+    }
+    let _ = fs::remove_dir_all(&directory);
+}
+
+/// A starter configuration in controller mode with what `tables` adds.
+#[cfg(feature = "role-controller")]
+fn bluetooth_config(directory: &Path, tables: &str) -> PathBuf {
+    let path = controller_mode_config(directory);
+    let text = fs::read_to_string(&path).expect("read the configuration");
+    fs::write(&path, format!("{text}\n{tables}")).expect("write the configuration");
+    path
+}
+
+/// A build without Bluetooth refuses the section and the default network, each by the name
+/// of the feature, and never shows the password. It still has the options of the command
+/// line, which the running service answers.
+#[cfg(all(feature = "role-controller", not(feature = "ble")))]
+#[test]
+fn bluetooth_needs_the_feature() {
+    for (directory, tables, named) in [
+        (
+            scratch("bluetooth-refused"),
+            "[bluetooth]\n",
+            "the `[bluetooth]` section needs the Cargo feature `ble`",
+        ),
+        (
+            scratch("wifi-refused"),
+            "[controller.wifi]\nssid = \"home\"\npassword = \"a-password-in-the-file\"\n",
+            "`[controller.wifi]` needs the Cargo feature `ble`",
+        ),
+    ] {
+        let path = bluetooth_config(&directory, tables);
+        for command in ["validate", "run"] {
+            let output = if command == "validate" {
+                run(matter_rs().arg("validate").arg(&path))
+            } else {
+                run(matter_rs().arg("--config").arg(&path).arg("run"))
+            };
+            assert_eq!(output.status.code(), Some(1), "{}", describe(&output));
+            let shown = describe(&output);
+            assert!(shown.contains(named), "{command}: {shown}");
+            assert!(!shown.contains("a-password-in-the-file"), "{shown}");
+        }
+        let _ = fs::remove_dir_all(&directory);
+    }
+    let listed = text(&run(matter_rs().arg("features")).stdout);
+    assert!(!listed.lines().any(|line| line == "ble"), "{listed}");
+}
+
+/// With the feature the section and the default network are accepted.
+#[cfg(feature = "ble")]
+#[test]
+fn bluetooth_is_accepted_with_the_feature() {
+    let directory = scratch("bluetooth-accepted");
+    let path = bluetooth_config(
+        &directory,
+        "[bluetooth]\nadapter = \"hci0\"\n\n[controller.wifi]\nssid = \"home\"\n\
+         password = \"a-password-in-the-file\"\n",
+    );
+    let output = run(matter_rs().arg("validate").arg(&path));
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    assert!(
+        !describe(&output).contains("a-password-in-the-file"),
+        "{}",
+        describe(&output)
+    );
+    let listed = text(&run(matter_rs().arg("features")).stdout);
+    assert!(listed.lines().any(|line| line == "ble"), "{listed}");
+    let _ = fs::remove_dir_all(&directory);
+}
+
+/// Where to look and which network to give are options of every build with the controller;
+/// the password of the network is never one of them.
+#[cfg(all(feature = "role-controller", unix))]
+#[test]
+fn the_command_line_has_no_argument_for_a_password() {
+    for command in ["discover", "commission"] {
+        let help = run(matter_rs().args(["nodes", command, "--help"]));
+        assert_eq!(help.status.code(), Some(0), "{}", describe(&help));
+        let help = text(&help.stdout);
+        assert!(help.contains("--over <WHERE>"), "{command}: {help}");
+    }
+    let help = text(&run(matter_rs().args(["nodes", "commission", "--help"])).stdout);
+    assert!(help.contains("--wifi-ssid <NAME>"), "{help}");
+    assert!(help.contains("--wifi-password-file <PATH>"), "{help}");
+    let options: Vec<&str> = help
+        .lines()
+        .map(str::trim_start)
+        .filter(|line| line.starts_with("--"))
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    for option in &options {
+        assert!(
+            !option.contains("password") || *option == "--wifi-password-file",
+            "an option takes a password: {option}"
+        );
+        assert!(*option != "--code" && *option != "--passcode", "{option}");
+    }
+
+    let directory = scratch("bluetooth-usage");
+    for (arguments, named) in [
+        (
+            &["nodes", "discover", "--over", "radio"][..],
+            "`network`, `bluetooth` or `both`",
+        ),
+        (
+            &["nodes", "commission", "--wifi-password-file", "x"],
+            "--wifi-ssid",
+        ),
+        (
+            &[
+                "nodes",
+                "commission",
+                "--over",
+                "network",
+                "--wifi-ssid",
+                "home",
+            ],
+            "with `--over network` no device is given one",
+        ),
+        (&["nodes", "commission", "--wifi-ssid", ""], "1 to 32 bytes"),
+        (
+            &[
+                "nodes",
+                "commission",
+                "--wifi-ssid",
+                "home",
+                "--code-file",
+                "-",
+                "--wifi-password-file",
+                "-",
+            ],
+            "cannot both come from standard input",
+        ),
+    ] {
+        let output = run(matter_rs().current_dir(&directory).args(arguments));
+        assert_eq!(output.status.code(), Some(2), "{}", describe(&output));
+        assert!(
+            text(&output.stderr).contains(named),
+            "{arguments:?}: {}",
+            describe(&output)
+        );
     }
     let _ = fs::remove_dir_all(&directory);
 }

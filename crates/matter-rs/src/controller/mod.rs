@@ -39,10 +39,22 @@
 //! given up is dropped, which the engine honours while it waits. A commissioning is
 //! cancelled explicitly: once it has begun, dropping its future would not stop it.
 //!
+//! # Bluetooth
+//!
+//! A device that is not on a network yet is found and commissioned over Bluetooth, where the
+//! build has it (Cargo feature `ble`) and the configuration switches it on ([`Radio`]). The
+//! radio is the engine's; this module only says where to look and which network to offer.
+//! Nothing here depends on a radio being there: the state asks the engine every time it is
+//! read and names why Bluetooth cannot be used (not built, not switched on, no adapter, a
+//! Bluetooth service that does not answer or does not let the service in), a search over
+//! both ways goes on over the network, and only a request for Bluetooth alone fails, with
+//! that reason. Nothing is remembered, so an adapter that is plugged in later is used.
+//!
 //! # Secrets
 //!
 //! The pairing code enters as a [`Secret`] and goes to the engine
-//! and nowhere else. Attribute values leave through the answer to a node request only. The
+//! and nowhere else. So does the Wi-Fi network a device found over Bluetooth is given: its
+//! name and its password are in no log line, no answer and no state. Attribute values leave through the answer to a node request only. The
 //! log names nodes, states, steps and counts: an engine event that carries a report is
 //! logged by its kind, never formatted.
 //!
@@ -59,9 +71,10 @@ use matter_rs_adapter_api::controlled::ControlledHub;
 use matter_rs_controller::AdminConfirmation;
 use matter_rs_controller::subscription::Timer;
 use matter_rs_engine::{
-    AttestationFinding, AttestationPolicy, BoxFuture, CommissionableFilter, CommissioningStep,
-    ControllerFabricInfo, ControllerRunning, Discriminator, FabricIndex, NodeId, ProductId, Secret,
-    Storage, VendorId,
+    AttestationFinding, AttestationPolicy, BluetoothFault, BluetoothState, BoxFuture,
+    CommissionableFilter, CommissioningOptions, CommissioningStep, ControllerFabricInfo,
+    ControllerRunning, Discriminator, FabricIndex, NetworkCredentials, NodeId, ProductId,
+    SearchOver, Secret, Storage, VendorId,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
@@ -69,7 +82,8 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use crate::control::protocol::{
-    ErrorCode, ExposureArgs, Failure, MAX_WINDOW_MINUTES, MIN_WINDOW_MINUTES, Request,
+    ErrorCode, ExposureArgs, Failure, MAX_WINDOW_MINUTES, MIN_WINDOW_MINUTES, Over, Request,
+    WifiArgs,
 };
 
 mod actor;
@@ -87,6 +101,10 @@ pub(crate) const OWN_NODE: NodeId = NodeId::new(1);
 /// How long a commissioning may take before the service cancels it. A commissioning on the
 /// IP network takes some tens of seconds; the device's own fail-safe is shorter than this.
 pub(crate) const COMMISSION_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// How long the state waits for the engine to say whether Bluetooth can be used. The engine
+/// asks the Bluetooth service of the system, which answers at once or not at all.
+const BLUETOOTH_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long a request waits for the actor: it answers from memory.
 const ACTOR_TIMEOUT: Duration = Duration::from_secs(10);
@@ -122,6 +140,125 @@ pub(crate) struct Settings {
     pub(crate) fabric_label: String,
     /// Which attestation findings a commissioning accepts.
     pub(crate) policy: AttestationPolicy,
+    /// Whether the controller has a Bluetooth radio to look for devices with.
+    pub(crate) radio: Radio,
+    /// The Wi-Fi network a device found over Bluetooth is given when its commissioning
+    /// names none. Its `Debug` output shows neither the name nor the password.
+    pub(crate) wifi: Option<NetworkCredentials>,
+}
+
+/// What the build and the configuration say about Bluetooth.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(
+    dead_code,
+    reason = "a build has Bluetooth or it has not: each one constructs its own variants"
+)]
+pub(crate) enum Radio {
+    /// The build has no Bluetooth (Cargo feature `ble`).
+    NotBuilt,
+    /// The configuration does not switch Bluetooth on.
+    Disabled,
+    /// Bluetooth is switched on.
+    Enabled {
+        /// The adapter the configuration names; the first one of the system without a name.
+        adapter: Option<String>,
+    },
+}
+
+impl Radio {
+    /// What the configuration says about Bluetooth in this build.
+    #[cfg_attr(
+        not(feature = "ble"),
+        allow(
+            unused_variables,
+            reason = "a build without Bluetooth has no such section"
+        )
+    )]
+    pub(crate) fn configured(config: &matter_rs_config::Config) -> Self {
+        #[cfg(feature = "ble")]
+        {
+            match &config.bluetooth {
+                Some(bluetooth) if bluetooth.enabled => Self::Enabled {
+                    adapter: bluetooth.adapter.clone(),
+                },
+                _ => Self::Disabled,
+            }
+        }
+        #[cfg(not(feature = "ble"))]
+        {
+            Self::NotBuilt
+        }
+    }
+
+    /// Why Bluetooth cannot be used whatever the system has: the stable name and the
+    /// sentence. `None` when it is switched on.
+    const fn off(&self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::NotBuilt => Some((
+                "not-built",
+                "this build has no Bluetooth (Cargo feature `ble`)",
+            )),
+            Self::Disabled => Some((
+                "disabled",
+                "Bluetooth is not switched on: add a `[bluetooth]` section to the configuration",
+            )),
+            Self::Enabled { .. } => None,
+        }
+    }
+}
+
+/// What to tell somebody whose Bluetooth does not work, for each reason the engine names.
+fn fault_advice(fault: BluetoothFault) -> &'static str {
+    match fault {
+        BluetoothFault::NoAdapter => {
+            "the Bluetooth service has no adapter, or not the one `bluetooth.adapter` names: \
+             plug one in (`bluetoothctl list` shows what is there); it is used as soon as it \
+             is there"
+        }
+        BluetoothFault::ServiceUnreachable => {
+            "the Bluetooth service of the system does not answer: BlueZ (`bluetooth.service`) \
+             or the system's D-Bus is not running, or this is a container, which has no \
+             Bluetooth of its own"
+        }
+        BluetoothFault::AccessDenied => {
+            "the system does not let the service use Bluetooth: its user may not talk to \
+             BlueZ over D-Bus (the package ships a D-Bus policy for the user `matter-rs`)"
+        }
+        BluetoothFault::NotSupported => {
+            "the service has no Bluetooth radio on this platform: it uses the Bluetooth \
+             service of Linux"
+        }
+        _ => "the Bluetooth radio failed; the log of the service has the details",
+    }
+}
+
+/// The failure for a request that needs Bluetooth when it cannot be used.
+fn bluetooth_unavailable(reason: &str, message: &str) -> Failure {
+    Failure::new(
+        ErrorCode::BluetoothUnavailable,
+        format!("Bluetooth is not available: {message}"),
+    )
+    .with("reason", json!(reason))
+}
+
+/// The failure for a fault of the radio.
+pub(super) fn bluetooth_fault(fault: BluetoothFault) -> Failure {
+    bluetooth_unavailable(fault.name(), fault_advice(fault))
+}
+
+/// A commissioning as it is asked for.
+#[derive(Debug)]
+pub(crate) struct Order {
+    /// The pairing code. A secret.
+    pub(crate) code: Secret<String>,
+    /// The label the node gets.
+    pub(crate) label: Option<String>,
+    /// How the node is shown to the outside, where that is not the default.
+    pub(crate) exposure: ExposureArgs,
+    /// Where the device is looked for; the default without it.
+    pub(crate) over: Option<Over>,
+    /// The Wi-Fi network the device is given; the configured one without it. A secret.
+    pub(crate) wifi: Option<WifiArgs>,
 }
 
 /// The seconds since the Unix epoch, as answers carry a time.
@@ -357,6 +494,8 @@ enum Op {
         code: Secret<String>,
         label: Option<String>,
         exposure: ExposureArgs,
+        /// Where the device is looked for and which network it may be given.
+        options: CommissioningOptions,
         reply: oneshot::Sender<Result<Arc<Commissioning>, Failure>>,
     },
     /// How a node is shown to the outside.
@@ -433,20 +572,29 @@ impl ControllerService {
                 discriminator,
                 vendor_id,
                 product_id,
+                over,
             } => {
                 let filter = CommissionableFilter {
                     discriminator: discriminator.map(Discriminator::Long),
                     vendor_id: vendor_id.map(VendorId::new),
                     product_id: product_id.map(ProductId::new),
                 };
-                self.discover(filter, window).await
+                self.discover(filter, window, over).await
             }
             Request::Commission {
                 code,
                 label,
                 exposure,
+                over,
+                wifi,
             } => self
-                .commission(code, label, exposure)
+                .commission(Order {
+                    code,
+                    label,
+                    exposure,
+                    over,
+                    wifi,
+                })
                 .await
                 .map(|commissioning| commissioning.to_json()),
             Request::Commissioning(id) => self
@@ -624,6 +772,28 @@ impl ControllerService {
         Ok(json!({ "node": node, "removed": view::admin(&removed) }))
     }
 
+    /// Where a request looks that says `over`, or nothing: both ways where Bluetooth is
+    /// switched on, the network otherwise.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::BluetoothUnavailable`] for Bluetooth alone in a build without it or
+    /// with a configuration that does not switch it on. Whether the radio is there is the
+    /// engine's to say, when it looks.
+    fn search(&self, over: Option<Over>) -> Result<SearchOver, Failure> {
+        let radio = &self.shared.settings.radio;
+        match (over, radio.off()) {
+            (None | Some(Over::Both), None) => Ok(SearchOver::Both),
+            (Some(Over::Bluetooth), None) => Ok(SearchOver::Bluetooth),
+            (Some(Over::Bluetooth), Some((reason, message))) => {
+                Err(bluetooth_unavailable(reason, message))
+            }
+            // Both ways without Bluetooth is the network: that is what "both" does when the
+            // radio is missing, too.
+            (None | Some(Over::Network | Over::Both), _) => Ok(SearchOver::Network),
+        }
+    }
+
     /// Starts a commissioning with the pairing code; the answer is its first state.
     ///
     /// # Errors
@@ -631,18 +801,41 @@ impl ControllerService {
     /// [`ErrorCode::CommissioningInProgress`] while another one runs,
     /// [`ErrorCode::TooManyNodes`] when the registry is full, [`ErrorCode::Storage`] when no
     /// node id can be recorded, [`ErrorCode::TopicTaken`] and [`ErrorCode::InvalidRequest`]
-    /// for a topic name that another node has or that is none; nothing was sent to any
-    /// device then.
-    pub(crate) async fn commission(
-        &self,
-        code: Secret<String>,
-        label: Option<String>,
-        exposure: ExposureArgs,
-    ) -> Result<Arc<Commissioning>, Failure> {
+    /// for a topic name that another node has or that is none,
+    /// [`ErrorCode::BluetoothUnavailable`] for Bluetooth alone where it is not built or not
+    /// switched on; nothing was sent to any device then.
+    pub(crate) async fn commission(&self, order: Order) -> Result<Arc<Commissioning>, Failure> {
+        let Order {
+            code,
+            label,
+            exposure,
+            over,
+            wifi,
+        } = order;
+        let search = self.search(over)?;
+        let mut options = CommissioningOptions::new().over(search);
+        // A network is of use to a device found over Bluetooth only.
+        if search.bluetooth() {
+            let network = match wifi {
+                Some(wifi) => Some(NetworkCredentials::wifi(
+                    wifi.ssid.expose().clone(),
+                    wifi.password.expose().clone(),
+                )),
+                None => self.shared.settings.wifi.clone(),
+            };
+            if let Some(network) = network {
+                options = options.with_network(network);
+            }
+        }
+        // The engine's words name what is wrong and never the value.
+        options
+            .check()
+            .map_err(|error| Failure::new(ErrorCode::InvalidRequest, error.to_string()))?;
         self.ask(|reply| Op::Commission {
             code,
             label,
             exposure,
+            options,
             reply,
         })
         .await?
@@ -688,10 +881,12 @@ impl ControllerService {
         &self,
         filter: CommissionableFilter,
         window: Duration,
+        over: Option<Over>,
     ) -> Result<Value, Failure> {
         if let Some(refusal) = self.shared.refusal() {
             return Err(refusal);
         }
+        let search = self.search(over)?;
         let Some(controller) = &self.controller else {
             return Err(stopping());
         };
@@ -707,13 +902,17 @@ impl ControllerService {
         // is then never carried out.
         match tokio::time::timeout(
             window + DISCOVER_MARGIN,
-            controller.discover(filter, window),
+            controller.discover_over(filter, window, search),
         )
         .await
         {
             Ok(Ok(found)) => {
                 let devices: Vec<Value> = found.iter().map(view::commissionable).collect();
-                Ok(json!({ "window_s": window.as_secs(), "devices": devices }))
+                Ok(json!({
+                    "window_s": window.as_secs(),
+                    "over": search.name(),
+                    "devices": devices,
+                }))
             }
             Ok(Err(error)) => Err(actor::engine_failure(&error)),
             Err(_) => Err(Failure::new(
@@ -723,11 +922,49 @@ impl ControllerService {
         }
     }
 
+    /// Whether Bluetooth can be used right now, and why not: what the build and the
+    /// configuration say, and for a radio that is switched on what the engine finds when it
+    /// asks the system at this moment.
+    async fn bluetooth(&self) -> Value {
+        let settings = &self.shared.settings;
+        let (adapter, enabled) = match &settings.radio {
+            Radio::Enabled { adapter } => (adapter.clone(), true),
+            _ => (None, false),
+        };
+        let unavailable = match (settings.radio.off(), &self.controller) {
+            (Some((reason, message)), _) => Some((reason, message)),
+            (None, None) => Some(("failed", "the controller is not running")),
+            (None, Some(controller)) => {
+                match tokio::time::timeout(BLUETOOTH_PROBE_TIMEOUT, controller.bluetooth()).await {
+                    Ok(Ok(BluetoothState::Ready)) => None,
+                    Ok(Ok(BluetoothState::Unavailable(fault))) => {
+                        Some((fault.name(), fault_advice(fault)))
+                    }
+                    Ok(Err(_)) => Some(("failed", "the controller is not running")),
+                    Err(_) => Some((
+                        BluetoothFault::ServiceUnreachable.name(),
+                        "the Bluetooth service of the system did not answer in time",
+                    )),
+                }
+            }
+        };
+        json!({
+            "enabled": enabled,
+            "adapter": adapter,
+            "available": unavailable.is_none(),
+            "reason": unavailable.map(|(reason, _)| reason),
+            "message": unavailable.map(|(_, message)| message),
+            // Whether a default network is configured; which one is not said here.
+            "default_wifi": settings.wifi.is_some(),
+        })
+    }
+
     /// The controller's state and capacity. Always answers, also when the controller is not
     /// running: then it says why.
     pub(crate) async fn state(&self) -> Value {
         // The counts come from the actor; without it there are none.
         let nodes = self.ask(Op::Counts).await.ok();
+        let bluetooth = self.bluetooth().await;
         let commissioning = self
             .commissioning
             .borrow()
@@ -756,6 +993,7 @@ impl ControllerService {
             "report_interval_s": settings.report_interval.as_secs(),
             "nodes": nodes,
             "commissioning": commissioning,
+            "bluetooth": bluetooth,
             "attestation": {
                 "accept": settings.policy.accepted().map(|kind| kind.name()).collect::<Vec<_>>(),
                 "trust": self.shared.trust.as_ref().map(trust::Status::to_json),
@@ -769,6 +1007,35 @@ impl ControllerService {
             },
             "removals": health.removals,
         })
+    }
+
+    /// Says in the log, once and beside everything else, whether the Bluetooth that is
+    /// switched on can be used. A radio that is missing is a warning and stops nothing.
+    fn announce_bluetooth(&self) {
+        let (Radio::Enabled { adapter }, Some(controller)) =
+            (self.shared.settings.radio.clone(), self.controller.clone())
+        else {
+            return;
+        };
+        tokio::spawn(async move {
+            let adapter = adapter.as_deref().unwrap_or("the first one");
+            match tokio::time::timeout(BLUETOOTH_PROBE_TIMEOUT, controller.bluetooth()).await {
+                Ok(Ok(BluetoothState::Ready)) => info!(adapter, "Bluetooth is ready"),
+                Ok(Ok(BluetoothState::Unavailable(fault))) => warn!(
+                    adapter,
+                    reason = fault.name(),
+                    "Bluetooth is not available: {}; devices on the network are commissioned \
+                     as before",
+                    fault_advice(fault)
+                ),
+                Ok(Err(_)) => {}
+                Err(_) => warn!(
+                    adapter,
+                    "Bluetooth is not available: the Bluetooth service of the system did not \
+                     answer in time; devices on the network are commissioned as before"
+                ),
+            }
+        });
     }
 
     /// The controller in one line for the service's status: its state and, when it is not
@@ -1026,6 +1293,13 @@ pub(crate) async fn start(
         report_interval: section.report_interval,
         fabric_label: section.fabric_label.clone(),
         policy: section.attestation.policy.clone(),
+        radio: Radio::configured(config),
+        #[cfg(feature = "ble")]
+        wifi: section.wifi.as_ref().map(|wifi| {
+            NetworkCredentials::wifi(wifi.ssid.clone(), wifi.password.expose().clone())
+        }),
+        #[cfg(not(feature = "ble"))]
+        wifi: None,
     };
     let trust = trust::Trust::new(
         &section.attestation,
@@ -1090,6 +1364,7 @@ pub(crate) async fn start(
         }
     };
     let host = Host::start_with(controller, fabric, storage, settings, Some(status), outward);
+    host.service().announce_bluetooth();
     let trust = trust.follow(Arc::new(move |roots| {
         let engine = Arc::clone(&engine);
         Box::pin(async move { engine.set_attestation_trust(roots).await })

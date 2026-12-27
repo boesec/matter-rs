@@ -223,6 +223,23 @@ pub(crate) fn engine(config: &Config) -> RsMatterEngine {
     } else {
         engine
     };
+    // The radio of this machine, where the configuration switches Bluetooth on. Giving it to
+    // the engine touches nothing: the Bluetooth service is asked when a radio is needed, so
+    // a machine without one starts as any other.
+    #[cfg(all(feature = "ble", target_os = "linux"))]
+    let engine = match &config.bluetooth {
+        Some(bluetooth)
+            if bluetooth.enabled && config.mode == matter_rs_config::Mode::Controller =>
+        {
+            let radio = matter_rs_engine_rsmatter::ble::BluezRadio::new();
+            let radio = match &bluetooth.adapter {
+                Some(adapter) => radio.with_adapter(adapter.as_str()),
+                None => radio,
+            };
+            engine.with_radio(Arc::new(radio))
+        }
+        _ => engine,
+    };
     engine
 }
 

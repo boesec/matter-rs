@@ -67,6 +67,19 @@ role-controller = [
 # would take groups and then ignore the commands for them. Without it the bridge leaves the
 # cluster out, as it did before, and nothing of group messaging is built.
 groups = ["role-bridge", "matter-rs-engine-rsmatter/groups"]
+# Bluetooth LE for the controller: devices that are not on a network yet are found and
+# commissioned over Bluetooth and handed their Wi-Fi network (`[bluetooth]`,
+# `[controller.wifi]`, `matter-rs nodes commission --over bluetooth`). Off by default. On Linux
+# the radio is the one of the machine, through the Bluetooth service of the system (BlueZ) on
+# D-Bus, which brings the D-Bus client zbus; elsewhere the feature adds no radio. A build
+# without it links no D-Bus code and refuses the section and the table, naming the feature.
+# The service never depends on a radio being there: it starts without one and says why
+# Bluetooth cannot be used.
+ble = [
+    "role-controller",
+    "matter-rs-engine-rsmatter/ble",
+    "matter-rs-config/ble",
+]
 # Adapters: `adapter-<name>`. Each one pulls in its adapter crate and its config section.
 adapter-mqtt = ["dep:matter-rs-adapter-mqtt", "matter-rs-config/adapter-mqtt"]
 # The process adapter (`kind = "process"`): the service starts a program of the user's and

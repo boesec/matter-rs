@@ -20,7 +20,7 @@ use matter_rs_engine::{
 };
 use serde_json::{Value, json};
 
-use super::{CancelReason, ControllerService, Host, OWN_NODE, Settings};
+use super::{CancelReason, ControllerService, Host, OWN_NODE, Order, Radio, Settings};
 use crate::control::protocol::{ErrorCode, ExposureArgs, Failure, Request};
 
 /// A storage that can be told to refuse every write.
@@ -69,6 +69,8 @@ fn settings(max_nodes: usize, policy: AttestationPolicy) -> Settings {
         report_interval: Duration::from_secs(60),
         fabric_label: String::from("cellar"),
         policy,
+        radio: Radio::Disabled,
+        wifi: None,
     }
 }
 
@@ -156,6 +158,8 @@ fn commission(device: &FakeDevice, label: Option<&str>) -> Request {
         code: device.manual_code(),
         label: label.map(String::from),
         exposure: ExposureArgs::default(),
+        over: None,
+        wifi: None,
     }
 }
 
@@ -211,6 +215,7 @@ async fn a_device_is_commissioned_shown_labelled_and_removed() {
             discriminator: None,
             vendor_id: None,
             product_id: None,
+            over: None,
         })
         .await
         .expect("the discovery answers");
@@ -345,6 +350,8 @@ async fn a_wrong_pairing_code_fails_by_name_and_leaves_the_device_commissionable
             code: Secret::new(String::from("12345")),
             label: None,
             exposure: ExposureArgs::default(),
+            over: None,
+            wifi: None,
         })
         .await
         .expect("the commissioning starts");
@@ -361,6 +368,8 @@ async fn a_wrong_pairing_code_fails_by_name_and_leaves_the_device_commissionable
             code: other,
             label: None,
             exposure: ExposureArgs::default(),
+            over: None,
+            wifi: None,
         })
         .await
         .expect("the commissioning starts");
@@ -489,7 +498,13 @@ async fn a_client_that_went_away_cancels_with_its_own_reason() {
     let device = world.light(1);
     device.set_step_delay(Duration::from_secs(1));
     let started = service
-        .commission(device.manual_code(), None, ExposureArgs::default())
+        .commission(Order {
+            code: device.manual_code(),
+            label: None,
+            exposure: ExposureArgs::default(),
+            over: None,
+            wifi: None,
+        })
         .await
         .expect("the commissioning starts");
     service
@@ -740,7 +755,8 @@ async fn a_controller_that_did_not_start_answers_with_the_reason() {
                     window: Duration::from_secs(1),
                     discriminator: None,
                     vendor_id: None,
-                    product_id: None
+                    product_id: None,
+                    over: None,
                 })
                 .await
         ),
@@ -877,6 +893,8 @@ async fn the_log_names_nodes_and_steps_and_never_a_code_or_a_value() {
             code: second.qr_text(),
             label: None,
             exposure: ExposureArgs::default(),
+            over: None,
+            wifi: None,
         })
         .await
         .expect("the commissioning starts");
@@ -1434,4 +1452,5 @@ async fn the_codes_of_a_window_are_in_its_answer_and_nowhere_else() {
     }
 }
 
+mod bluetooth;
 mod outward;
