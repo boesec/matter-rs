@@ -1,0 +1,41 @@
+[package]
+name = "matter-rs-thread-radio"
+description = "The Thread radio of matter-rs: OpenThread's border router agent as a companion service, its arguments from the configuration and its D-Bus interface."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[features]
+default = []
+# The client of the agent on D-Bus (Linux). Without it the crate is the settings, the arguments
+# of the agent and the types of the state, and links no D-Bus code: that is what the
+# configuration needs.
+dbus = ["dep:zbus", "dep:serde"]
+# A bus with an agent and a service manager on it that say what a test tells them to, for the
+# tests of this crate and of the service.
+testing = ["dbus"]
+
+[dependencies]
+# `Secret`, which keeps a dataset out of every formatted text, and the boxed future of the
+# facade's traits.
+matter-rs-engine = { workspace = true, features = ["std"] }
+thiserror = { workspace = true, features = ["std"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { workspace = true, optional = true }
+# The bounds of what a call sends; what zbus is built on.
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros", "time"] }
+
+# The client against the bus of the tests.
+[[test]]
+name = "agent"
+required-features = ["testing"]
+
+[lints]
+workspace = true

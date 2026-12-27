@@ -2572,6 +2572,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "matter-rs-thread-radio"
+version = "0.0.0"
+dependencies = [
+ "matter-rs-engine",
+ "serde",
+ "thiserror 2.0.21",
+ "tokio",
+ "zbus",
+]
+
+[[package]]
 name = "matter-rs-ui"
 version = "0.0.0"
 dependencies = [
