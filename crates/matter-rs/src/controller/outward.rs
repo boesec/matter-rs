@@ -23,8 +23,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use matter_rs_adapter_api::controlled::{
-    ControlRequest, ControlledDevice, ControlledHost, ControlledHub, ControlledPart, SetError,
-    ValueChange, reverse,
+    ControlRequest, ControlledDevice, ControlledHost, ControlledHub, ControlledPart, Measured,
+    Reading, ReadingChange, SetError, ValueChange, readings, reverse,
 };
 use matter_rs_bridge::Attribute;
 use matter_rs_controller::{NodeState, NodeView};
@@ -83,6 +83,14 @@ const fn reachable_in(state: NodeState) -> Option<bool> {
     }
 }
 
+/// A node as the consumers see it: what is fixed about it, the values of its parts and the
+/// readings of its meters.
+type Described = (
+    ControlledDevice,
+    BTreeMap<(EndpointId, Attribute), Value>,
+    BTreeMap<(EndpointId, Reading), Measured>,
+);
+
 /// Keeps the hub's picture of the nodes current.
 pub(super) struct Outward {
     hub: Arc<ControlledHub>,
@@ -122,11 +130,9 @@ impl Outward {
                 == Some(self.own_unique_id.as_str())
     }
 
-    /// The node as the consumers see it, with the values of its parts.
-    fn describe(
-        &self,
-        view: &NodeView<'_>,
-    ) -> (ControlledDevice, BTreeMap<(EndpointId, Attribute), Value>) {
+    /// The node as the consumers see it, with the values of its parts and the readings of
+    /// its meters.
+    fn describe(&self, view: &NodeView<'_>) -> Described {
         let exposure = view.exposure();
         let (mut parts, not_exposed) =
             reverse::describe(view.structure(), |endpoint, cluster, attribute| {
@@ -145,6 +151,21 @@ impl Outward {
                 }
             }
         }
+        // What the node measures of its electricity, on whichever endpoint it does.
+        let meters = readings::meters(view.structure(), |endpoint, cluster, attribute| {
+            lookup(view, endpoint, cluster, attribute)
+        });
+        let mut measured = BTreeMap::new();
+        for meter in &meters {
+            for reading in &meter.readings {
+                let value = meter.value(*reading, |cluster, attribute| {
+                    lookup(view, meter.endpoint, cluster, attribute)
+                });
+                if let Some(value) = value {
+                    measured.insert((meter.endpoint, *reading), value);
+                }
+            }
+        }
         let name = view
             .label()
             .map(str::trim)
@@ -159,8 +180,9 @@ impl Outward {
             set_allowed: exposure.set_allowed,
             parts,
             not_exposed,
+            meters,
         };
-        (device, values)
+        (device, values, measured)
     }
 
     /// Puts the node into the picture, or what changed about it.
@@ -171,8 +193,8 @@ impl Outward {
                 .device(view.id())
                 .is_some_and(|known| known.reachable)
         });
-        let (device, values) = self.describe(view);
-        self.hub.put(device, reachable, values);
+        let (device, values, measured) = self.describe(view);
+        self.hub.put_measured(device, reachable, values, measured);
     }
 
     /// The registry is loaded: every node it has is in the picture.
@@ -216,6 +238,23 @@ impl Outward {
         if !changes.is_empty() {
             self.hub.values(view.id(), changes);
         }
+        let measured: Vec<ReadingChange> = paths
+            .iter()
+            .filter_map(|path| {
+                let meter = known.device.meter(path.endpoint)?;
+                let reading = meter.reading_from(path.cluster, path.attribute)?;
+                Some(ReadingChange {
+                    endpoint: path.endpoint,
+                    reading,
+                    value: meter.value(reading, |cluster, id| {
+                        lookup(view, path.endpoint, cluster, id)
+                    }),
+                })
+            })
+            .collect();
+        if !measured.is_empty() {
+            self.hub.readings(view.id(), measured);
+        }
     }
 
     /// Passes the events of the node's switches on.
@@ -252,7 +291,7 @@ impl Outward {
     /// with what became of each, and the endpoints that are none.
     pub(super) fn exposure(&self, view: &NodeView<'_>) -> Json {
         let exposure = view.exposure();
-        let (device, _) = self.describe(view);
+        let (device, ..) = self.describe(view);
         let bridged = match &exposure.bridged {
             matter_rs_controller::Bridged::All => json!("all"),
             matter_rs_controller::Bridged::Endpoints(endpoints) if endpoints.is_empty() => {

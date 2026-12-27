@@ -11,19 +11,31 @@ mod support;
 
 use std::path::PathBuf;
 
-use matter_rs_adapter_api::controlled::{ControlledSet, ControlledState};
-use matter_rs_adapter_mqtt::{discovery, nodes};
+use matter_rs_adapter_api::controlled::{ControlledSet, ControlledState, Measured, Reading};
+use matter_rs_adapter_mqtt::{attributes, discovery, nodes, payload};
 use matter_rs_bridge::{Attribute, DeviceKind};
 use matter_rs_engine::{EndpointId, NodeId, Value};
 use serde_json::{Value as Json, json};
 
-use support::controlled::{device, values};
+use support::controlled::{Readings, device, measured, measuring_plug, values};
 
 fn state(kinds: &[DeviceKind], reported: &[(u16, Attribute, Value)]) -> ControlledState {
     ControlledState {
         device: device(7, "Hall", "hall", kinds).into(),
         reachable: true,
         values: values(reported),
+        readings: Readings::new(),
+    }
+}
+
+/// A plug that measures, with an electrical sensor of its own on endpoint 2, and what it
+/// reported.
+fn plug(reported: &[(u16, Reading, Measured)]) -> ControlledState {
+    ControlledState {
+        device: measuring_plug(7, "Plug", "plug", true).into(),
+        reachable: true,
+        values: values(&[(1, Attribute::OnOff, Value::Bool(true))]),
+        readings: measured(reported),
     }
 }
 
@@ -210,6 +222,139 @@ fn a_set_is_read_plain_or_as_an_object_and_checked_against_the_item() {
     assert!(part.command_for(&set, |_| None).is_err());
 }
 
+/// The largest number a reader that keeps numbers as doubles still holds exactly.
+const EXACT_IN_A_DOUBLE: i64 = 9_007_199_254_740_992;
+
+#[test]
+fn a_reading_is_published_where_it_is_measured_and_only_when_it_was_reported() {
+    let state = plug(&[
+        (1, Reading::Power, Some(1_234_500)),
+        // A null the device reported is null.
+        (1, Reading::Voltage, None),
+        (1, Reading::EnergyImported, Some(0)),
+        // The sensor on its own endpoint is no part, and has its topic all the same.
+        (2, Reading::EnergyExported, Some(42)),
+    ]);
+    assert_eq!(
+        published(&state),
+        [
+            item("nodes/plug/reachable", json!(true)),
+            item("nodes/plug/1/on_off", json!(true)),
+            item("nodes/plug/1/power", json!(1_234_500)),
+            item("nodes/plug/1/voltage", Json::Null),
+            // The current was never reported: it has no topic, and nothing stands in.
+            item("nodes/plug/1/energy_imported", json!(0)),
+            item("nodes/plug/2/energy_exported", json!(42)),
+        ]
+    );
+
+    // A device that reported nothing has no reading topics at all.
+    assert_eq!(
+        published(&plug(&[])),
+        [
+            item("nodes/plug/reachable", json!(true)),
+            item("nodes/plug/1/on_off", json!(true)),
+        ]
+    );
+
+    // A reading the state holds for an endpoint that measures nothing of the kind is not
+    // published: the device does not serve it.
+    assert_eq!(
+        published(&plug(&[
+            (2, Reading::Power, Some(1)),
+            (3, Reading::Power, Some(1))
+        ]))
+        .len(),
+        2
+    );
+
+    // A plug that does not measure looks as before.
+    let plain = state_of_plain_plug();
+    assert_eq!(
+        published(&plain),
+        [
+            item("nodes/hall/reachable", json!(true)),
+            item("nodes/hall/1/on_off", json!(false)),
+        ]
+    );
+}
+
+fn state_of_plain_plug() -> ControlledState {
+    state(
+        &[DeviceKind::OnOffPlugInUnit],
+        &[(1, Attribute::OnOff, Value::Bool(false))],
+    )
+}
+
+#[test]
+fn a_reading_of_64_bits_reaches_the_payload_with_every_digit() {
+    for (value, digits) in [
+        (i64::MAX, "9223372036854775807"),
+        (i64::MIN, "-9223372036854775808"),
+        // One more than a double holds exactly, and the largest value the clusters allow.
+        (EXACT_IN_A_DOUBLE + 1, "9007199254740993"),
+        (-EXACT_IN_A_DOUBLE - 1, "-9007199254740993"),
+        (1 << 62, "4611686018427387904"),
+        (0, "0"),
+        (-1, "-1"),
+    ] {
+        for reading in Reading::ALL {
+            let endpoint = if reading == Reading::EnergyExported {
+                2
+            } else {
+                1
+            };
+            let state = plug(&[(endpoint, reading, Some(value))]);
+            let published = published(&state);
+            let (topic, json) = published.last().expect("the reading");
+            assert_eq!(
+                *topic,
+                format!("nodes/plug/{endpoint}/{}", nodes::reading_item(reading))
+            );
+            // An integer, not a float: no fraction, no exponent, nothing rounded.
+            assert_eq!(json.as_i64(), Some(value), "{reading:?}");
+            assert_eq!(payload::encode_plain(json), digits, "{reading:?}");
+            let object = payload::encode_status(json.clone(), 1, 1);
+            assert_eq!(object, format!(r#"{{"val":{digits},"ts":1,"lc":1}}"#));
+            // What a reader that keeps integers gets back is the number itself.
+            let read: Json = serde_json::from_str(&object).expect("JSON");
+            assert_eq!(read["val"].as_i64(), Some(value));
+        }
+    }
+}
+
+#[test]
+fn a_reading_has_an_item_of_its_own_and_cannot_be_set() {
+    let names: Vec<&str> = Reading::ALL.into_iter().map(nodes::reading_item).collect();
+    assert_eq!(
+        names,
+        [
+            "power",
+            "voltage",
+            "current",
+            "energy_imported",
+            "energy_exported"
+        ]
+    );
+    // No item of any kind has one of these names: a reading never hides a value of a part.
+    for kind in DeviceKind::ALL {
+        for attribute in attributes::of_kind(kind) {
+            assert!(
+                !names.contains(&attribute.item),
+                "{kind:?}: {}",
+                attribute.item
+            );
+        }
+    }
+    let plug = measuring_plug(7, "Plug", "plug", true);
+    for name in names {
+        let refused = nodes::set_of(&plug.parts[0], name, b"5").expect_err("read-only");
+        assert_eq!(refused, "the part has no such item");
+    }
+    // The plug itself is set as ever.
+    assert!(nodes::set_of(&plug.parts[0], "on_off", b"true").is_ok());
+}
+
 fn golden(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/discovery")
@@ -279,6 +424,106 @@ fn every_kind_is_announced_as_its_golden_file_says() {
             }
         }
     }
+}
+
+#[test]
+fn the_readings_are_announced_as_sensors_beside_the_plug_they_belong_to() {
+    let measuring = measuring_plug(7, "Hall", "hall", true);
+    let document = discovery::document(INSTANCE, &measuring).expect("announced");
+    check_golden("measuring-plug", &document);
+
+    let components = document["components"].as_object().expect("components");
+    let keys: Vec<&str> = components.keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        [
+            "e1_switch",
+            "e1_power",
+            "e1_voltage",
+            "e1_current",
+            "e1_energy_imported",
+            "e2_energy_exported"
+        ]
+    );
+    // The entity of the plug is the one a plug without readings has, id and all.
+    let plain = discovery::document(
+        INSTANCE,
+        &device(7, "Hall", "hall", &[DeviceKind::OnOffPlugInUnit]),
+    )
+    .expect("announced");
+    assert_eq!(components["e1_switch"], plain["components"]["e1_switch"]);
+    assert_eq!(
+        plain["components"].as_object().expect("components").len(),
+        1
+    );
+    assert_eq!(document["device"], plain["device"]);
+
+    for (key, class, state_class, unit, factor) in [
+        ("e1_power", "power", "measurement", "W", "v / 1000"),
+        ("e1_voltage", "voltage", "measurement", "V", "v / 1000"),
+        ("e1_current", "current", "measurement", "A", "v / 1000"),
+        (
+            "e1_energy_imported",
+            "energy",
+            "total_increasing",
+            "kWh",
+            "v / 1000000",
+        ),
+        (
+            "e2_energy_exported",
+            "energy",
+            "total_increasing",
+            "kWh",
+            "v / 1000000",
+        ),
+    ] {
+        let sensor = &components[key];
+        assert_eq!(sensor["platform"], "sensor", "{key}");
+        assert_eq!(sensor["device_class"], class, "{key}");
+        assert_eq!(sensor["state_class"], state_class, "{key}");
+        assert_eq!(sensor["unit_of_measurement"], unit, "{key}");
+        assert_eq!(
+            sensor["unique_id"],
+            format!("matter-rs_matter_node_7_{key}")
+        );
+        let (endpoint, item) = key[1..].split_once('_').expect("endpoint and item");
+        assert_eq!(
+            sensor["state_topic"],
+            format!("matter/status/nodes/hall/{endpoint}/{item}")
+        );
+        // The topic keeps the unit of the cluster; the template converts, and a null
+        // gives no value.
+        assert_eq!(
+            sensor["value_template"],
+            format!("{{% set v = value_json.val %}}{{{{ ({factor}) if v is number else None }}}}")
+        );
+        // A reading is nothing to set.
+        assert_eq!(sensor.get("command_topic"), None, "{key}");
+    }
+
+    // With plain payloads the value is the payload itself.
+    let plain_payloads = discovery::Instance {
+        json_payloads: false,
+        ..INSTANCE
+    };
+    let document = discovery::document(plain_payloads, &measuring).expect("announced");
+    assert_eq!(
+        document["components"]["e1_power"]["value_template"],
+        "{% set v = value_json %}{{ (v / 1000) if v is number else None }}"
+    );
+
+    // A device that only measures is announced with its sensors alone.
+    let mut sensor_only = measuring_plug(7, "Hall", "hall", true);
+    sensor_only.parts.clear();
+    let document = discovery::document(INSTANCE, &sensor_only).expect("announced");
+    assert!(document["components"].get("e1_switch").is_none());
+    assert_eq!(
+        document["components"]
+            .as_object()
+            .expect("components")
+            .len(),
+        5
+    );
 }
 
 #[test]

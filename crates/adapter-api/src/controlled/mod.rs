@@ -9,9 +9,10 @@
 //! - a **snapshot** of every controlled device ([`ControlledDevices::snapshot`]): its
 //!   [parts](ControlledPart) in the terms of the bridge (device kind, features, typed
 //!   attributes), the endpoints that are no part, the operator's settings for it, whether
-//!   it is reachable, and the last value of every attribute;
+//!   it is reachable, the last value of every attribute, and what the device measures
+//!   of the electricity that flows through it ([`readings`]);
 //! - a **watch** on what changes ([`ControlledDevices::watch`]): a device came, changed
-//!   or left, values, events, reachability ([`ControlledChange`]);
+//!   or left, values, readings, events, reachability ([`ControlledChange`]);
 //! - **set** ([`ControlledDevices::set`]) for a value that comes from the adapter's side,
 //!   and **command** ([`ControlledDevices::command`]) for a command of a Matter controller
 //!   to a part that is bridged on.
@@ -30,7 +31,8 @@
 //!
 //! The host creates one [`ControlledHub`], gives it to the supervisor
 //! (`Supervisor::set_controlled`) and feeds it: [`ControlledHub::put`] for a device that
-//! came or changed, [`ControlledHub::values`], [`ControlledHub::event`],
+//! came or changed, [`ControlledHub::values`], [`ControlledHub::readings`],
+//! [`ControlledHub::event`],
 //! [`ControlledHub::reachable`], [`ControlledHub::remove`]. It carries out what consumers
 //! ask for through its [`ControlledHost`]. The hub holds the picture the consumers read,
 //! so a consumer that starts late or is restarted gets everything from the snapshot.
@@ -55,10 +57,12 @@ use matter_rs_engine::{AttributeId, BoxFuture, ClusterId, CommandId, EndpointId,
 
 use crate::sync::Lock;
 
+pub mod readings;
 pub mod reverse;
 #[cfg(all(test, feature = "std"))]
 mod tests;
 
+pub use readings::{Measured, Meter, Reading};
 pub use reverse::{
     ControlledPart, NotExposed, NotExposedReason, PartAttribute, Source, SwitchAction,
 };
@@ -86,6 +90,9 @@ pub struct ControlledDevice {
     pub parts: Vec<ControlledPart>,
     /// The endpoints that are no part.
     pub not_exposed: Vec<NotExposed>,
+    /// The endpoints that measure electricity, in ascending order; see [`readings`]. Such
+    /// an endpoint may be one of the parts, or one of those that are no part.
+    pub meters: Vec<Meter>,
 }
 
 impl ControlledDevice {
@@ -93,6 +100,12 @@ impl ControlledDevice {
     #[must_use]
     pub fn part(&self, endpoint: EndpointId) -> Option<&ControlledPart> {
         self.parts.iter().find(|part| part.endpoint == endpoint)
+    }
+
+    /// The meter on `endpoint`.
+    #[must_use]
+    pub fn meter(&self, endpoint: EndpointId) -> Option<&Meter> {
+        self.meters.iter().find(|meter| meter.endpoint == endpoint)
     }
 }
 
@@ -108,6 +121,10 @@ pub struct ControlledState {
     /// The value of every attribute of every part that is known, by endpoint and
     /// attribute. An attribute the device never reported is not in it.
     pub values: BTreeMap<(EndpointId, Attribute), Value>,
+    /// Every reading of every meter that is known, by endpoint and reading. A reading the
+    /// device never reported, or reported as something that is no value of it, is not in
+    /// it; one it reported as null is, as `None`.
+    pub readings: BTreeMap<(EndpointId, Reading), Measured>,
 }
 
 /// One value of a part that changed.
@@ -119,6 +136,18 @@ pub struct ValueChange {
     pub attribute: Attribute,
     /// The new value; `None` when the value is not known any more.
     pub value: Option<Value>,
+}
+
+/// One reading of a meter that changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadingChange {
+    /// The endpoint of the meter.
+    pub endpoint: EndpointId,
+    /// The reading.
+    pub reading: Reading,
+    /// What the device reports now: a number or null. `None` when the reading is not
+    /// known any more.
+    pub value: Option<Measured>,
 }
 
 /// What changed about the controlled devices.
@@ -136,6 +165,13 @@ pub enum ControlledChange {
         node: NodeId,
         /// The values, each attribute once.
         values: Vec<ValueChange>,
+    },
+    /// Readings of a device changed.
+    Readings {
+        /// The device.
+        node: NodeId,
+        /// The readings, each once.
+        readings: Vec<ReadingChange>,
     },
     /// A part reported an event: a press of a button.
     Event {
@@ -263,6 +299,7 @@ struct Entry {
     device: Arc<ControlledDevice>,
     reachable: bool,
     values: BTreeMap<(EndpointId, Attribute), Value>,
+    readings: BTreeMap<(EndpointId, Reading), Measured>,
 }
 
 impl Entry {
@@ -271,6 +308,7 @@ impl Entry {
             device: Arc::clone(&self.device),
             reachable: self.reachable,
             values: self.values.clone(),
+            readings: self.readings.clone(),
         }
     }
 }
@@ -383,17 +421,39 @@ impl ControlledHub {
 
     /// Adds a device or replaces what is fixed about one, with all its values. Nothing is
     /// reported when nothing differs.
+    ///
+    /// The device has no readings afterwards: a host whose devices measure uses
+    /// [`put_measured`](Self::put_measured).
     pub fn put(
         &self,
         device: ControlledDevice,
         reachable: bool,
         values: BTreeMap<(EndpointId, Attribute), Value>,
     ) {
+        self.put_measured(device, reachable, values, BTreeMap::new());
+    }
+
+    /// As [`put`](Self::put), with all the readings of the device's meters. A reading of
+    /// an endpoint that is no meter of the device, or that the meter does not have, is
+    /// dropped.
+    pub fn put_measured(
+        &self,
+        device: ControlledDevice,
+        reachable: bool,
+        values: BTreeMap<(EndpointId, Attribute), Value>,
+        mut readings: BTreeMap<(EndpointId, Reading), Measured>,
+    ) {
+        readings.retain(|(endpoint, reading), _| {
+            device
+                .meter(*endpoint)
+                .is_some_and(|meter| meter.has(*reading))
+        });
         self.change(|state| {
             if let Some(known) = state.devices.get(&device.node)
                 && *known.device == device
                 && known.reachable == reachable
                 && known.values == values
+                && known.readings == readings
             {
                 return None;
             }
@@ -401,6 +461,7 @@ impl ControlledHub {
                 device: Arc::new(device),
                 reachable,
                 values,
+                readings,
             };
             let change = ControlledChange::Device(entry.state());
             state.devices.insert(entry.device.node, entry);
@@ -443,6 +504,39 @@ impl ControlledHub {
             (!changed.is_empty()).then_some(ControlledChange::Values {
                 node,
                 values: changed,
+            })
+        });
+    }
+
+    /// Takes in readings of a device. Only what differs from what was known is reported:
+    /// a device that repeats a reading says nothing new. A reading of a device or a meter
+    /// the hub does not have is dropped.
+    pub fn readings(&self, node: NodeId, readings: Vec<ReadingChange>) {
+        self.change(|state| {
+            let entry = state.devices.get_mut(&node)?;
+            let mut changed = Vec::new();
+            for change in readings {
+                let key = (change.endpoint, change.reading);
+                let differs = match change.value {
+                    Some(value) => {
+                        entry
+                            .device
+                            .meter(change.endpoint)
+                            .is_some_and(|meter| meter.has(change.reading))
+                            && entry.readings.insert(key, value) != Some(value)
+                    }
+                    None => entry.readings.remove(&key).is_some(),
+                };
+                if differs {
+                    changed.retain(|earlier: &ReadingChange| {
+                        (earlier.endpoint, earlier.reading) != key
+                    });
+                    changed.push(change);
+                }
+            }
+            (!changed.is_empty()).then_some(ControlledChange::Readings {
+                node,
+                readings: changed,
             })
         });
     }

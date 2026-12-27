@@ -11,7 +11,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use matter_rs_adapter_api::controlled::{
-    ControlRequest, ControlledDevice, ControlledHost, SetError, reverse,
+    ControlRequest, ControlledDevice, ControlledHost, Measured, Reading, SetError, readings,
+    reverse,
 };
 use matter_rs_bridge::{Attribute, DeviceKind};
 use matter_rs_controller::NodeStructure;
@@ -22,6 +23,9 @@ use matter_rs_engine::{
 
 /// The values of a controlled device as the hub takes them.
 pub type Values = BTreeMap<(EndpointId, Attribute), Value>;
+
+/// The readings of a controlled device as the hub takes them.
+pub type Readings = BTreeMap<(EndpointId, Reading), Measured>;
 
 /// A cluster of a sample: id, feature map, attributes.
 type Cluster = (u32, u32, &'static [u32]);
@@ -122,7 +126,91 @@ pub fn device(node: u64, name: &str, topic: &str, kinds: &[DeviceKind]) -> Contr
         set_allowed: true,
         parts,
         not_exposed,
+        meters: readings::meters(&structure, |_, _, _| None),
     }
+}
+
+/// The Electrical Power Measurement cluster with `Voltage`, `ActiveCurrent` and
+/// `ActivePower`, and the Electrical Energy Measurement cluster with the cumulative
+/// imported energy.
+const POWER: Cluster = (0x0090, 0b10, &[0x0000, 0x0004, 0x0005, 0x0008]);
+const ENERGY_IMPORTED: Cluster = (0x0091, 0b101, &[0x0000, 0x0001]);
+/// The Electrical Energy Measurement cluster with the cumulative exported energy only.
+const ENERGY_EXPORTED: Cluster = (0x0091, 0b110, &[0x0000, 0x0002]);
+/// The device type of an electrical sensor.
+const ELECTRICAL_SENSOR: u32 = 0x0510;
+
+fn serves(
+    mut endpoint: EndpointStructure,
+    device_type: Option<u32>,
+    clusters: &[Cluster],
+) -> EndpointStructure {
+    endpoint
+        .device_types
+        .extend(device_type.map(|id| DeviceType {
+            id: DeviceTypeId::new(id),
+            revision: 1,
+        }));
+    for (id, features, attributes) in clusters {
+        endpoint.clusters.insert(
+            ClusterId::new(*id),
+            ClusterStructure {
+                attributes: attributes.iter().map(|id| AttributeId::new(*id)).collect(),
+                feature_map: Some(*features),
+                revision: Some(1),
+                ..ClusterStructure::default()
+            },
+        );
+    }
+    endpoint
+}
+
+/// A plug that measures: on endpoint 1 the plug with power, voltage, current and the
+/// imported energy on the same endpoint, as a measuring plug has them; on endpoint 2 an
+/// electrical sensor of its own that counts the exported energy and is no part. Without
+/// `sensor` the device has endpoint 1 only.
+pub fn measuring_plug(node: u64, name: &str, topic: &str, sensor: bool) -> ControlledDevice {
+    let mut endpoints = vec![(
+        EndpointId::new(1),
+        serves(
+            endpoint(DeviceKind::OnOffPlugInUnit),
+            Some(ELECTRICAL_SENSOR),
+            &[POWER, ENERGY_IMPORTED],
+        ),
+    )];
+    if sensor {
+        endpoints.push((
+            EndpointId::new(2),
+            serves(
+                EndpointStructure::default(),
+                Some(ELECTRICAL_SENSOR),
+                &[ENERGY_EXPORTED],
+            ),
+        ));
+    }
+    let structure = NodeStructure {
+        endpoints: endpoints.into_iter().collect(),
+    };
+    let (parts, not_exposed) = reverse::describe(&structure, |_, _, _| None);
+    assert_eq!(parts.len(), 1, "{not_exposed:?}");
+    ControlledDevice {
+        node: NodeId::new(node),
+        name: name.into(),
+        topic: topic.into(),
+        mirrored: true,
+        set_allowed: true,
+        parts,
+        not_exposed,
+        meters: readings::meters(&structure, |_, _, _| None),
+    }
+}
+
+/// The readings of a device from `(endpoint, reading, value)`.
+pub fn measured(readings: &[(u16, Reading, Measured)]) -> Readings {
+    readings
+        .iter()
+        .map(|(endpoint, reading, value)| ((EndpointId::new(*endpoint), *reading), *value))
+        .collect()
 }
 
 /// The values of a device from `(endpoint, attribute, value)`.

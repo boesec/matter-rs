@@ -20,6 +20,16 @@
 //! | `thermostat` | `climate` | modes by what the part does, setpoints and temperature in °C, what it does right now |
 //! | `generic-switch` | device triggers | one per action the part can report |
 //!
+//! An endpoint that measures electricity adds one `sensor` per reading, whether it is a
+//! part or not; the entities of a part stay what they are without them.
+//!
+//! | Reading | Device class | State class | Unit |
+//! |---|---|---|---|
+//! | `power` | `power` | `measurement` | W, from mW |
+//! | `voltage` | `voltage` | `measurement` | V, from mV |
+//! | `current` | `current` | `measurement` | A, from mA |
+//! | `energy_imported`, `energy_exported` | `energy` | `total_increasing` | kWh, from mWh |
+//!
 //! The units are converted in templates: the topics keep the units of the items. Hue,
 //! saturation and the colour coordinates of a colour light are not announced: Home
 //! Assistant takes a colour as one value on one topic, and the items are separate.
@@ -27,9 +37,9 @@
 //! Every entity is available when the instance is connected (`<name>/connected` is not
 //! `0`) and the node is reachable (`.../reachable`).
 
-use matter_rs_adapter_api::controlled::{ControlledDevice, ControlledPart};
+use matter_rs_adapter_api::controlled::{ControlledDevice, ControlledPart, Meter, Reading};
 use matter_rs_bridge::{DeviceKind, PartFeature};
-use matter_rs_engine::NodeId;
+use matter_rs_engine::{EndpointId, NodeId};
 use serde_json::{Map, Value as Json, json};
 
 use crate::instance::discovery_id;
@@ -89,10 +99,14 @@ struct Builder<'a> {
 
 impl Builder<'_> {
     fn status(&self, part: &ControlledPart, item: &str) -> String {
+        self.status_on(part.endpoint, item)
+    }
+
+    fn status_on(&self, endpoint: EndpointId, item: &str) -> String {
         format!(
             "{}/status/{}",
             self.instance.name,
-            nodes::part_topic(&self.device.topic, part.endpoint, item)
+            nodes::part_topic(&self.device.topic, endpoint, item)
         )
     }
 
@@ -115,7 +129,11 @@ impl Builder<'_> {
     }
 
     fn name(part: &ControlledPart, what: Option<&str>) -> Json {
-        match (part.label.as_deref(), what) {
+        Self::labelled(part.label.as_deref(), what)
+    }
+
+    fn labelled(label: Option<&str>, what: Option<&str>) -> Json {
+        match (label, what) {
             (Some(label), Some(what)) => json!(format!("{label} {what}")),
             (Some(label), None) => json!(label),
             (None, Some(what)) => json!(what),
@@ -372,6 +390,38 @@ impl Builder<'_> {
         }
     }
 
+    /// The sensors of an endpoint that measures: one per reading. Their keys are the
+    /// items of the readings, which no entity of a part has.
+    fn meter(&mut self, meter: &Meter) {
+        for reading in &meter.readings {
+            // The topics keep the units of the clusters, thousandths of the usual ones;
+            // an energy is counted in kilowatt hours.
+            let (what, class, unit, expression) = match reading {
+                Reading::Power => ("Power", "power", "W", "v / 1000"),
+                Reading::Voltage => ("Voltage", "voltage", "V", "v / 1000"),
+                Reading::Current => ("Current", "current", "A", "v / 1000"),
+                Reading::EnergyImported => ("Energy", "energy", "kWh", "v / 1000000"),
+                Reading::EnergyExported => ("Energy exported", "energy", "kWh", "v / 1000000"),
+                // A reading added later is announced when this table names its sensor.
+                _ => continue,
+            };
+            let item = nodes::reading_item(*reading);
+            let key = format!("e{}_{item}", meter.endpoint.raw());
+            let sensor = json!({
+                "platform": "sensor",
+                "name": Self::labelled(meter.label.as_deref(), Some(what)),
+                "device_class": class,
+                // An energy only grows until the device resets its count.
+                "state_class": if reading.is_cumulative() { "total_increasing" } else { "measurement" },
+                "unit_of_measurement": unit,
+                "state_topic": self.status_on(meter.endpoint, item),
+                "value_template": self.scaled(expression),
+                "unique_id": format!("{}_{key}", self.id),
+            });
+            self.components.insert(key, sensor);
+        }
+    }
+
     fn part(&mut self, part: &ControlledPart) {
         match part.kind {
             DeviceKind::OnOffLight
@@ -414,8 +464,8 @@ impl Builder<'_> {
     }
 }
 
-/// The discovery message of a node: `None` for a node that is not mirrored or has no part
-/// to announce, whose message is then deleted.
+/// The discovery message of a node: `None` for a node that is not mirrored or has neither
+/// a part nor a reading to announce, whose message is then deleted.
 #[must_use]
 pub fn document(instance: Instance<'_>, device: &ControlledDevice) -> Option<Json> {
     if !device.mirrored {
@@ -429,6 +479,9 @@ pub fn document(instance: Instance<'_>, device: &ControlledDevice) -> Option<Jso
     };
     for part in &device.parts {
         builder.part(part);
+    }
+    for meter in &device.meters {
+        builder.meter(meter);
     }
     if builder.components.is_empty() {
         return None;

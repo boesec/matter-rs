@@ -165,6 +165,23 @@ impl Mirror {
                 }
                 self.refresh(node);
             }
+            ControlledChange::Readings { node, readings } => {
+                let Some(state) = self.nodes.get_mut(&node) else {
+                    return;
+                };
+                for change in readings {
+                    let key = (change.endpoint, change.reading);
+                    match change.value {
+                        Some(value) => {
+                            state.readings.insert(key, value);
+                        }
+                        None => {
+                            state.readings.remove(&key);
+                        }
+                    }
+                }
+                self.refresh(node);
+            }
             ControlledChange::Reachable { node, reachable } => {
                 let Some(state) = self.nodes.get_mut(&node) else {
                     return;

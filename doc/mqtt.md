@@ -1207,6 +1207,7 @@ one switch for all of them, `mirror_nodes` (on by default); in bridge mode it ha
 |---|---|---|---|
 | `<name>/status/nodes/<node>/reachable` | yes | status object with a boolean | Whether the device answers the controller |
 | `<name>/status/nodes/<node>/<endpoint>/<item>` | yes | status object with the item's value | A value of a part of the device, as the device reported it |
+| `<name>/status/nodes/<node>/<endpoint>/<reading>` | yes | status object with an integer or `null` | What the endpoint measures of its electricity: `power`, `voltage`, `current`, `energy_imported`, `energy_exported`; see [Power and energy](#61-power-and-energy) |
 | `<name>/status/nodes/<node>/<endpoint>/action` | **no** | status object with a word | What a button did: `press`, `multi-press-<n>`, `long-press`, `long-release` |
 | `<name>/set/nodes/<node>/<endpoint>/<item>` | – | the value, plain or `{ "val": ... }` | Asks the device for that value |
 
@@ -1223,8 +1224,10 @@ one switch for all of them, `mirror_nodes` (on by default); in bridge mode it ha
   as the bitmaps of the clusters. A `system_mode` the device reports that is none of the four
   words is published as `null`.
 - A part is an endpoint of the device whose device type is one of the [device
-  kinds](config.md#devicesid); other endpoints have no topics, and `matter-rs nodes expose`
-  lists them with the reason.
+  kinds](config.md#devicesid); other endpoints have no items, and `matter-rs nodes expose`
+  lists them with the reason. The one exception is an endpoint that measures electricity:
+  its readings are published whether it is a part or not
+  ([Power and energy](#61-power-and-energy)).
 
 **Values.** An item is published when the device reports it: a null it reports is `null`, and an
 attribute it never reported has no topic. `ts` is the moment the instance took the value, `lc`
@@ -1266,7 +1269,64 @@ nodes are loaded. With `mirror_nodes = false` no node is shown and what is there
 
 `<name>/info` says nothing about the nodes.
 
-### 6.1 Home Assistant discovery
+### 6.1 Power and energy
+
+A device that measures the electricity flowing through it (a plug with a meter, say) serves
+Matter's Electrical Power Measurement cluster, its Electrical Energy Measurement cluster, or
+both. What it reports there is published as readings:
+
+| Item | Unit | From | Meaning |
+|---|---|---|---|
+| `power` | mW | `ActivePower` | The active power of the moment; negative when power flows out |
+| `voltage` | mV | `Voltage` | The voltage of the moment |
+| `current` | mA | `ActiveCurrent` | The active current of the moment; negative when it flows out |
+| `energy_imported` | mWh | `Energy` of `CumulativeEnergyImported` | The energy taken in since the device began to count |
+| `energy_exported` | mWh | `Energy` of `CumulativeEnergyExported` | The energy given out since the device began to count |
+
+```
+matter/status/nodes/desk_plug/1/power            {"val":61250,"ts":1798365600000,"lc":1798365600000}
+matter/status/nodes/desk_plug/1/voltage          {"val":231400,"ts":1798365600000,"lc":1798365600000}
+matter/status/nodes/desk_plug/1/current          {"val":265,"ts":1798365600000,"lc":1798365600000}
+matter/status/nodes/desk_plug/1/energy_imported  {"val":18250000,"ts":1798365600000,"lc":1798365600000}
+```
+
+- **Where they appear.** A reading is published below the endpoint that serves the cluster,
+  with that endpoint's number. For a plug that measures on its own endpoint that is the
+  endpoint of the plug, beside its `on_off`. A device that keeps its meter on an endpoint of
+  its own (the electrical sensor device type) has the readings below that endpoint, which
+  then has no other item and is still listed by `matter-rs nodes expose` as no part. Which
+  endpoint a meter belongs to is not worked out: the readings are where the device has them.
+- **What is published.** Only what the device reports. A reading the device does not serve
+  has no topic; one it serves and has not reported yet has none either; a null (the device
+  cannot measure right now) is `null`. Nothing stands in for a missing reading: no zero, no
+  power worked out from voltage and current. A reading the device reports as something that
+  is no number of 64 bits is ignored, as if it had not been reported, and its topic is deleted
+  if it had one. The other attributes of the two clusters (reactive and apparent values, RMS
+  values, frequency, the periodic energies, accuracy) are not published.
+- **Units.** Those of the clusters, thousandths of the usual ones, like every other item
+  keeps the unit of its cluster: `61250` is 61.25 W, `18250000` is 18.25 kWh.
+- **Large numbers.** A reading is a signed 64-bit integer and is always written as a JSON
+  integer with every digit: no fraction, no exponent, never rounded and never a string. A
+  reader that keeps JSON numbers as doubles (JavaScript, and most tools built on it) holds
+  them exactly up to 2^53 = 9 007 199 254 740 992, which is 9 billion kWh of energy and
+  9 billion kW of power; beyond that such a reader rounds to the nearest double, an error
+  of at most one part in 2^53. The clusters allow up to 2^62, so a reader that needs
+  the last digit there must read the number as an integer. The same holds for `ts` and `lc`,
+  which are integers of milliseconds and far below 2^53.
+- **How often.** A reading is published when the device reports a value that differs from
+  the last one, and not otherwise: the rate is that of the device's own reports, which
+  Matter lets a device thin out for these attributes. The instance neither polls nor
+  repeats, so a steady load is silent. `ts` and `lc` are as for every item of a node.
+- **Retained.** A reading is state like a temperature and is retained (section 3.2): a
+  reader that connects later gets the last value, and the node's `reachable` says whether
+  the device still answers.
+- **Read-only.** A reading has no `set` topic; a `set` on it is refused like one on an item
+  the part does not have.
+- **Earlier devices.** Nothing has to be commissioned again: the controller has kept these
+  attributes of every node since it was commissioned, so the readings appear at the first
+  start of a version that publishes them, with the last value known.
+
+### 6.2 Home Assistant discovery
 
 With `ha_discovery = true` in the adapter table the instance announces every mirrored node to
 Home Assistant: one retained [device discovery
@@ -1296,6 +1356,23 @@ broker are not recognised.
 | `window-covering` | `cover` | open, close, stop; position and tilt in percent, where 100 is open |
 | `thermostat` | `climate` | the modes the part has, setpoints and temperature in °C, what it does right now |
 | `generic-switch` | device triggers | one per action the part can report |
+
+An endpoint that measures electricity adds one `sensor` per reading it serves, beside the
+entity of the part when it is one:
+
+| Reading | Device class | State class | Unit, converted in the template |
+|---|---|---|---|
+| `power` | `power` | `measurement` | W |
+| `voltage` | `voltage` | `measurement` | V |
+| `current` | `current` | `measurement` | A |
+| `energy_imported`, `energy_exported` | `energy` | `total_increasing` | kWh |
+
+The sensors are named `Power`, `Voltage`, `Current`, `Energy` and `Energy exported`, after
+the label of the endpoint where it has one. Their ids are
+`<device id>_e<endpoint>_<reading>`. The entities a node had before it was announced with
+readings keep their ids: a plug stays the same switch. An energy is announced as
+`total_increasing` because the count only grows until the device resets it, which Home
+Assistant then takes as a new start.
 
 The topics keep the units of the items; the messages convert them in templates. Every entity
 is available when `<name>/connected` is not `0` and the node's `reachable` is `true`. Hue,
@@ -1330,6 +1407,6 @@ stay.
 | Section 3.3, a `set` is answered by the status | a `set` for a node is never echoed: the status follows only when the device reports the value | The device decides; an echo would show a value the device may have refused. |
 | Section 4, a status item is retained | `<name>/status/nodes/<node>/<endpoint>/action` is not retained | A press is something that happened, not a state (as for the buttons read from the broker). |
 | Section 8, the interface description (Home Assistant MQTT discovery) | published for the nodes of the controller only, and only with `ha_discovery = true`; off by default | A device that is paired with Home Assistant over Matter as well would show there twice. Whoever has Home Assistant on MQTT only switches it on. |
-| Section 8, units in the interface description | the items keep the units of the Matter clusters (hundredths of a degree, levels 1 to 254); the discovery messages convert them in templates | The same item reads the same whether a device is controlled here or mapped from another source. |
+| Section 8, units in the interface description | the items keep the units of the Matter clusters (hundredths of a degree, levels 1 to 254; mW, mV, mA and mWh for the readings of a meter); the discovery messages convert them in templates to the usual ones (W, V, A, kWh) | The same item reads the same whether a device is controlled here or mapped from another source. |
 | Section 3.3, a rejected or failed `set` is logged at `warn` with its topic and payload | for a `set` of a node (`<name>/set/nodes/...`) the warning names the topic and the reason, not the payload | The values of devices do not belong in the log an operator keeps. The raw message is in the `debug` log (see [section 4](#4-logging)). |
 | Section 8, each device of a bridging adapter is linked to the bridge's device with `via_device` | the devices of the nodes have no `via_device` | The instance announces no device of its own that they could point to. |

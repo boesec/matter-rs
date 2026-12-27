@@ -938,6 +938,7 @@ fn lamp(node: NodeId, topic: &str) -> ControlledDevice {
         set_allowed: true,
         parts,
         not_exposed,
+        meters: Vec::new(),
     }
 }
 
@@ -1223,4 +1224,313 @@ fn a_level_from_an_adapter_switches_a_light_on_and_one_of_a_controller_keeps_its
         }),
         Ok(vec![invoke(0x0008, 0x00, fields)])
     );
+}
+
+/// The Electrical Power Measurement cluster with `Voltage`, `ActiveCurrent` and
+/// `ActivePower`, and the Electrical Energy Measurement cluster with the cumulative
+/// imported energy, as a plug that measures serves them.
+const POWER: (u32, u32, &[u32]) = (0x0090, 0b10, &[0x0000, 0x0004, 0x0005, 0x0008]);
+const ENERGY: (u32, u32, &[u32]) = (0x0091, 0b101, &[0x0000, 0x0001]);
+
+#[test]
+fn what_a_device_reports_for_a_reading_is_read_tolerantly_and_without_loss() {
+    let energy = |fields: Vec<(u64, Value)>| Value::Struct(fields);
+    for reading in [Reading::Power, Reading::Voltage, Reading::Current] {
+        // Any integer that fits, at every width; the ends of 64 bits stay what they are.
+        assert_eq!(reading.read(&Value::I64(i64::MAX)), Some(Some(i64::MAX)));
+        assert_eq!(reading.read(&Value::I64(i64::MIN)), Some(Some(i64::MIN)));
+        assert_eq!(
+            reading.read(&Value::I64(9_007_199_254_740_993)),
+            Some(Some(9_007_199_254_740_993))
+        );
+        assert_eq!(reading.read(&Value::U8(7)), Some(Some(7)));
+        assert_eq!(reading.read(&Value::I8(-7)), Some(Some(-7)));
+        assert_eq!(reading.read(&Value::U16(700)), Some(Some(700)));
+        assert_eq!(reading.read(&Value::I16(-700)), Some(Some(-700)));
+        assert_eq!(reading.read(&Value::U32(70_000)), Some(Some(70_000)));
+        assert_eq!(reading.read(&Value::I32(-70_000)), Some(Some(-70_000)));
+        assert_eq!(reading.read(&Value::U64(1 << 62)), Some(Some(1 << 62)));
+        assert_eq!(reading.read(&Value::Null), Some(None));
+        // What is no integer of 64 bits says nothing.
+        for wrong in [
+            Value::U64(u64::MAX),
+            Value::Bool(true),
+            Value::F64(1.5),
+            Value::Utf8(String::from("12")),
+            Value::List(vec![Value::I64(1)]),
+            energy(vec![(0, Value::I64(1))]),
+        ] {
+            assert_eq!(reading.read(&wrong), None, "{reading:?} {wrong:?}");
+        }
+        assert!(!reading.is_cumulative());
+    }
+    for reading in [Reading::EnergyImported, Reading::EnergyExported] {
+        assert!(reading.is_cumulative());
+        assert_eq!(reading.read(&Value::Null), Some(None));
+        // The energy alone, with every optional field, and with fields nobody knows.
+        assert_eq!(
+            reading.read(&energy(vec![(0, Value::I64(i64::MAX))])),
+            Some(Some(i64::MAX))
+        );
+        assert_eq!(
+            reading.read(&energy(vec![
+                (1, Value::U32(800_000_000)),
+                (2, Value::U32(800_000_060)),
+                (3, Value::U64(1)),
+                (4, Value::U64(60_001)),
+                (0, Value::U32(123_456)),
+                (5, Value::I64(9)),
+                (6, Value::I64(9)),
+                (77, Value::Utf8(String::from("?"))),
+            ])),
+            Some(Some(123_456))
+        );
+        // The wrong shape says nothing: no energy, an energy that is no integer or does
+        // not fit, a bare number, a list.
+        for wrong in [
+            energy(Vec::new()),
+            energy(vec![(1, Value::U32(5))]),
+            energy(vec![(0, Value::Null)]),
+            energy(vec![(0, Value::Utf8(String::from("5")))]),
+            energy(vec![(0, Value::U64(u64::MAX))]),
+            energy(vec![(0, energy(vec![(0, Value::I64(5))]))]),
+            Value::I64(5),
+            Value::List(vec![energy(vec![(0, Value::I64(5))])]),
+            Value::Bool(false),
+        ] {
+            assert_eq!(reading.read(&wrong), None, "{reading:?} {wrong:?}");
+        }
+    }
+    // Every reading has an attribute of its own.
+    for reading in Reading::ALL {
+        let (cluster, attribute) = reading.path();
+        assert_eq!(Reading::from_path(cluster, attribute), Some(reading));
+    }
+    assert_eq!(
+        Reading::from_path(ClusterId::new(0x0090), AttributeId::new(0x000B)),
+        None
+    );
+    assert_eq!(
+        Reading::from_path(ClusterId::new(0x0006), AttributeId::new(0x0008)),
+        None
+    );
+}
+
+#[test]
+fn the_meters_of_a_node_are_the_endpoints_that_serve_a_reading() {
+    let structure = node(vec![
+        (0, endpoint(&[0x0016], &[(0x0028, 0, &[0x0003])])),
+        // A plug that measures on its own endpoint.
+        (1, endpoint(&[0x010A, 0x0510], &[ON_OFF, POWER, ENERGY])),
+        // An electrical sensor on an endpoint of its own, with the exported energy only.
+        (
+            2,
+            endpoint(&[0x0510], &[(0x0091, 0b110, &[0x0000, 0x0002])]),
+        ),
+        // A plug that does not measure, and one whose cluster has none of the attributes.
+        (3, endpoint(&[0x010A], &[ON_OFF])),
+        (
+            4,
+            endpoint(&[0x010A], &[ON_OFF, (0x0090, 0b10, &[0x0000, 0x000B])]),
+        ),
+    ]);
+    let label = Value::List(vec![Value::Struct(vec![(
+        3,
+        Value::Utf8(String::from("Solar")),
+    )])]);
+    let meters = readings::meters(&structure, |endpoint, cluster, attribute| {
+        ((endpoint.raw(), cluster.raw(), attribute.raw()) == (2, 0x001D, 0x0004)).then_some(&label)
+    });
+    assert_eq!(
+        meters,
+        vec![
+            Meter {
+                endpoint: EndpointId::new(1),
+                label: None,
+                readings: vec![
+                    Reading::Power,
+                    Reading::Voltage,
+                    Reading::Current,
+                    Reading::EnergyImported
+                ],
+            },
+            Meter {
+                endpoint: EndpointId::new(2),
+                label: Some(String::from("Solar")),
+                readings: vec![Reading::EnergyExported],
+            },
+        ]
+    );
+    // The parts are what they were: the plug is a part, the sensor is none.
+    let (parts, not_exposed) = describe(&structure, no_values);
+    assert_eq!(
+        parts
+            .iter()
+            .map(|part| part.endpoint.raw())
+            .collect::<Vec<_>>(),
+        [1, 3, 4]
+    );
+    assert_eq!(
+        not_exposed
+            .iter()
+            .map(|entry| (entry.endpoint.raw(), entry.reason))
+            .collect::<Vec<_>>(),
+        [
+            (0, NotExposedReason::Structure),
+            (2, NotExposedReason::NoKind)
+        ]
+    );
+
+    // A meter reads its own readings and no others.
+    let power = Value::I64(1_234);
+    let exported = Value::Struct(vec![(0, Value::I64(5))]);
+    let reported =
+        |cluster: ClusterId, attribute: AttributeId| match (cluster.raw(), attribute.raw()) {
+            (0x0090, 0x0008) => Some(&power),
+            (0x0091, 0x0002) => Some(&exported),
+            _ => None,
+        };
+    assert_eq!(meters[0].value(Reading::Power, reported), Some(Some(1_234)));
+    assert_eq!(meters[0].value(Reading::Voltage, reported), None);
+    assert_eq!(meters[0].value(Reading::EnergyExported, reported), None);
+    assert_eq!(
+        meters[1].value(Reading::EnergyExported, reported),
+        Some(Some(5))
+    );
+    assert_eq!(
+        meters[0].reading_from(ClusterId::new(0x0090), AttributeId::new(0x0008)),
+        Some(Reading::Power)
+    );
+    assert_eq!(
+        meters[1].reading_from(ClusterId::new(0x0090), AttributeId::new(0x0008)),
+        None
+    );
+}
+
+fn plug(node: NodeId) -> ControlledDevice {
+    let structure = self::node(vec![
+        (3, endpoint(&[0x010A, 0x0510], &[ON_OFF, POWER, ENERGY])),
+        (4, endpoint(&[0x0510], &[POWER])),
+    ]);
+    let (parts, not_exposed) = describe(&structure, no_values);
+    ControlledDevice {
+        node,
+        name: String::from("Plug"),
+        topic: String::from("plug"),
+        mirrored: true,
+        set_allowed: true,
+        parts,
+        not_exposed,
+        meters: readings::meters(&structure, no_values),
+    }
+}
+
+fn reading(endpoint: EndpointId, reading: Reading, value: Option<Measured>) -> ReadingChange {
+    ReadingChange {
+        endpoint,
+        reading,
+        value,
+    }
+}
+
+#[test]
+fn readings_are_kept_with_the_device_and_reported_only_when_they_differ() {
+    const SENSOR: EndpointId = EndpointId::new(4);
+    let hub = ControlledHub::new();
+    let devices = hub.devices();
+    hub.put_measured(
+        plug(NODE),
+        true,
+        BTreeMap::new(),
+        [
+            ((EP, Reading::Power), Some(1_000)),
+            ((EP, Reading::Voltage), None),
+            // No meter there, and a reading the meter does not have: dropped.
+            ((EndpointId::new(9), Reading::Power), Some(1)),
+            ((SENSOR, Reading::EnergyImported), Some(1)),
+        ]
+        .into(),
+    );
+    let (snapshot, mut changes) = devices.watch();
+    assert_eq!(
+        snapshot[0].readings,
+        [
+            ((EP, Reading::Power), Some(1_000)),
+            ((EP, Reading::Voltage), None)
+        ]
+        .into()
+    );
+
+    // The same again says nothing.
+    let now = devices.device(NODE).expect("known");
+    hub.put_measured(plug(NODE), true, now.values.clone(), now.readings.clone());
+    hub.readings(
+        NODE,
+        vec![
+            // Unchanged: not reported, a number as little as a null.
+            reading(EP, Reading::Power, Some(Some(1_000))),
+            reading(EP, Reading::Voltage, Some(None)),
+            // The last of two counts.
+            reading(EP, Reading::Current, Some(Some(1))),
+            reading(EP, Reading::Current, Some(Some(i64::MAX))),
+            reading(SENSOR, Reading::Power, Some(Some(-5))),
+            // No meter, no such reading on the meter, nothing to forget: dropped.
+            reading(EndpointId::new(9), Reading::Power, Some(Some(1))),
+            reading(SENSOR, Reading::EnergyImported, Some(Some(1))),
+            reading(SENSOR, Reading::Voltage, None),
+        ],
+    );
+    hub.readings(NODE, vec![reading(EP, Reading::Power, Some(Some(1_000)))]);
+    hub.readings(NODE, vec![reading(SENSOR, Reading::Power, Some(Some(-5)))]);
+    // A null after a number, and a reading that is not known any more.
+    hub.readings(
+        NODE,
+        vec![
+            reading(EP, Reading::Power, Some(None)),
+            reading(EP, Reading::Voltage, None),
+        ],
+    );
+    hub.readings(
+        NodeId::new(99),
+        vec![reading(EP, Reading::Power, Some(None))],
+    );
+
+    assert_eq!(
+        block_on(changes.next()),
+        Some(ControlledChange::Readings {
+            node: NODE,
+            readings: vec![
+                reading(EP, Reading::Current, Some(Some(i64::MAX))),
+                reading(SENSOR, Reading::Power, Some(Some(-5))),
+            ],
+        })
+    );
+    assert_eq!(
+        block_on(changes.next()),
+        Some(ControlledChange::Readings {
+            node: NODE,
+            readings: vec![
+                reading(EP, Reading::Power, Some(None)),
+                reading(EP, Reading::Voltage, None),
+            ],
+        })
+    );
+    assert_eq!(poll_once(changes.next()), None);
+    assert_eq!(
+        devices.device(NODE).expect("known").readings,
+        [
+            ((EP, Reading::Power), None),
+            ((EP, Reading::Current), Some(i64::MAX)),
+            ((SENSOR, Reading::Power), Some(-5)),
+        ]
+        .into()
+    );
+
+    // A device that is put without readings has none; values and readings do not mix.
+    hub.put(plug(NODE), true, BTreeMap::new());
+    let Some(ControlledChange::Device(state)) = block_on(changes.next()) else {
+        panic!("the device changed");
+    };
+    assert!(state.readings.is_empty());
+    assert_eq!(state.device.meters.len(), 2);
 }
