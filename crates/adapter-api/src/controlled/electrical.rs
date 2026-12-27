@@ -101,8 +101,8 @@ pub fn fits(cluster: ClusterId, attribute: AttributeId, value: &Value) -> bool {
     match (cluster, attribute.raw()) {
         // PowerMode, NumberOfMeasurementTypes.
         (power::CLUSTER, 0x0000 | 0x0001) => integer,
-        // Accuracy, Ranges.
-        (power::CLUSTER, 0x0002 | 0x0003) => list,
+        // Accuracy, Ranges; AvailableEndpoints, ActiveEndpoints of the Power Topology.
+        (power::CLUSTER, 0x0002 | 0x0003) | (power_topology::CLUSTER, 0x0000 | 0x0001) => list,
         // Voltage to Frequency, PowerFactor, NeutralCurrent.
         (power::CLUSTER, 0x0004..=0x000E | 0x0011 | 0x0012) => integer || null,
         // HarmonicCurrents, HarmonicPhases.
@@ -111,8 +111,6 @@ pub fn fits(cluster: ClusterId, attribute: AttributeId, value: &Value) -> bool {
         (energy::CLUSTER, 0x0000) => structure,
         // The four energies, CumulativeEnergyReset.
         (energy::CLUSTER, 0x0001..=0x0005) => structure || null,
-        // AvailableEndpoints, ActiveEndpoints.
-        (power_topology::CLUSTER, 0x0000 | 0x0001) => list,
         _ => true,
     }
 }
