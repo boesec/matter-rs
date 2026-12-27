@@ -211,7 +211,10 @@ pub(crate) fn network(config: &Config) -> NetworkConfig {
 /// The engine for the configuration: sized for the endpoints the configuration allows. The
 /// limit of the configuration counts endpoint 0 and the aggregator; the engine's capacity is
 /// what the bridged devices may take besides the two.
-pub(crate) fn engine(config: &Config) -> RsMatterEngine {
+pub(crate) fn engine(
+    config: &Config,
+    #[cfg(feature = "ble-proxy")] lent: Option<&crate::lent_radio::LentRadios>,
+) -> RsMatterEngine {
     let engine = RsMatterEngine::new().with_endpoint_capacity(config.node.endpoints.bridged());
     // In controller mode the engine holds one subscription per node of the controller.
     #[cfg(feature = "role-controller")]
@@ -227,7 +230,7 @@ pub(crate) fn engine(config: &Config) -> RsMatterEngine {
     // the engine touches nothing: the Bluetooth service is asked when a radio is needed, so
     // a machine without one starts as any other.
     #[cfg(all(feature = "ble", target_os = "linux"))]
-    let engine = match &config.bluetooth {
+    let own: Option<Arc<dyn matter_rs_engine_rsmatter::ble::Radio>> = match &config.bluetooth {
         Some(bluetooth)
             if bluetooth.enabled && config.mode == matter_rs_config::Mode::Controller =>
         {
@@ -236,9 +239,29 @@ pub(crate) fn engine(config: &Config) -> RsMatterEngine {
                 Some(adapter) => radio.with_adapter(adapter.as_str()),
                 None => radio,
             };
-            engine.with_radio(Arc::new(radio))
+            Some(Arc::new(radio))
         }
-        _ => engine,
+        _ => None,
+    };
+    #[cfg(all(feature = "ble-proxy", not(all(feature = "ble", target_os = "linux"))))]
+    let own: Option<Arc<dyn matter_rs_engine_rsmatter::ble::Radio>> = None;
+    // The radios other machines lend, where the configuration accepts them. With a radio of
+    // its own as well the controller uses both: a device is connected to through the one
+    // that heard it.
+    #[cfg(feature = "ble-proxy")]
+    let radio = match (own, lent.map(crate::lent_radio::LentRadios::radio)) {
+        (Some(own), Some(lent)) => Some(Arc::new(matter_rs_engine_rsmatter::ble::Both::new(
+            own, lent,
+        ))
+            as Arc<dyn matter_rs_engine_rsmatter::ble::Radio>),
+        (own, lent) => own.or(lent),
+    };
+    #[cfg(all(feature = "ble", target_os = "linux", not(feature = "ble-proxy")))]
+    let radio = own;
+    #[cfg(any(feature = "ble-proxy", all(feature = "ble", target_os = "linux")))]
+    let engine = match radio {
+        Some(radio) => engine.with_radio(radio),
+        None => engine,
     };
     engine
 }
@@ -542,7 +565,16 @@ async fn serve_bridge(
     #[cfg(feature = "role-controller")]
     let own_unique_id = identity.unique_id.clone();
     let network = network(&config);
-    let engine = Arc::new(engine(&config));
+    // The radios other machines lend: one hub for the engine, which uses it as its radio,
+    // the management API, where the machines connect, and the controller, which lets them
+    // in.
+    #[cfg(feature = "ble-proxy")]
+    let lent = crate::lent_radio::LentRadios::configured(&config);
+    let engine = Arc::new(engine(
+        &config,
+        #[cfg(feature = "ble-proxy")]
+        lent.as_ref(),
+    ));
     let endpoints = config.node.endpoints;
     info!(
         needed = endpoints.needed,
@@ -670,6 +702,8 @@ async fn serve_bridge(
                     Arc::clone(&storage),
                     &state_dir,
                     outward,
+                    #[cfg(feature = "ble-proxy")]
+                    lent.clone(),
                 )
                 .await,
             )
@@ -712,6 +746,8 @@ async fn serve_bridge(
             },
             #[cfg(feature = "role-controller")]
             controller.as_ref().map(crate::controller::Started::service),
+            #[cfg(feature = "ble-proxy")]
+            lent.clone(),
         )
     });
 
@@ -768,6 +804,10 @@ async fn serve_bridge(
                     Ok(other) => format!("{other:?}"),
                     Err(error) => format!("the event task ended: {error}"),
                 };
+                #[cfg(feature = "ble-proxy")]
+                if let Some(lent) = &lent {
+                    lent.shut_down();
+                }
                 #[cfg(feature = "mgmt-api")]
                 if let Some(management) = management {
                     management.stop().await;
@@ -804,6 +844,13 @@ async fn serve_bridge(
     info!(signal, "stop signal received, shutting down");
 
     let shutdown = async move {
+        // The machines that lend their radio are let go first: their connections are the
+        // one thing the management API would wait for, and a commissioning that runs over
+        // one of them ends with a named error instead of a timeout.
+        #[cfg(feature = "ble-proxy")]
+        if let Some(lent) = &lent {
+            lent.shut_down();
+        }
         // The API reads from the supervisor and the bridge, so it stops before them.
         #[cfg(feature = "mgmt-api")]
         if let Some(management) = management {
@@ -925,7 +972,13 @@ mod tests {
             mode: None,
         };
         let loaded = load_source(&source, &SystemEnvironment).expect("the configuration loads");
-        engine(&loaded.config).capabilities().max_endpoints
+        engine(
+            &loaded.config,
+            #[cfg(feature = "ble-proxy")]
+            None,
+        )
+        .capabilities()
+        .max_endpoints
     }
 
     const NODE: &str =

@@ -23,7 +23,7 @@ use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::net::UdpSocket;
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Poll, Waker};
 use std::thread::{self, JoinHandle};
@@ -205,6 +205,9 @@ impl Antenna {
 /// The networks of a test world, and everything in radio range of its radio.
 pub(crate) struct Air {
     plugged: AtomicBool,
+    /// How many more things the radio does before it goes away; negative for a radio that
+    /// stays.
+    remaining: AtomicI64,
     scans: AtomicUsize,
     links: AtomicUsize,
     antennas: Mutex<Vec<Arc<Antenna>>>,
@@ -224,6 +227,7 @@ impl Air {
         dataset.extend(*b"thread-key-31415");
         Arc::new(Self {
             plugged: AtomicBool::new(true),
+            remaining: AtomicI64::new(-1),
             scans: AtomicUsize::new(0),
             links: AtomicUsize::new(0),
             antennas: Mutex::new(Vec::new()),
@@ -271,6 +275,40 @@ impl Air {
         self.plugged.store(true, Ordering::SeqCst);
     }
 
+    /// Lets the radio do `operations` more things and then go away, as a radio on another
+    /// machine does when the connection to that machine ends: everything it is asked from
+    /// then on fails with [`RadioError::RadioLost`].
+    pub(crate) fn lose_after(&self, operations: u32) {
+        self.remaining
+            .store(i64::from(operations), Ordering::SeqCst);
+    }
+
+    /// The radio is back and stays.
+    pub(crate) fn come_back(&self) {
+        self.remaining.store(-1, Ordering::SeqCst);
+    }
+
+    /// Whether the radio has gone away.
+    pub(crate) fn is_gone(&self) -> bool {
+        self.remaining.load(Ordering::SeqCst) == 0
+    }
+
+    /// Counts one thing the radio is asked to do, and says whether the radio is still there
+    /// to do it.
+    fn there(&self) -> Result<(), RadioError> {
+        let gone = self
+            .remaining
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                (left > 0).then(|| left - 1)
+            })
+            .is_err_and(|left| left == 0);
+        if gone {
+            Err(RadioError::RadioLost)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Whether no scan and no link exists.
     /// The name and the password of the Wi-Fi network, and the Thread dataset: what no log
     /// line may show.
@@ -286,11 +324,20 @@ impl Air {
         self.scans.load(Ordering::SeqCst) == 0 && self.links.load(Ordering::SeqCst) == 0
     }
 
+    /// Whether the radio can be asked for one more thing, which this counts.
     fn adapter(&self) -> Result<(), RadioError> {
-        if self.plugged.load(Ordering::SeqCst) {
-            Ok(())
-        } else {
+        self.plugged()?;
+        self.there()
+    }
+
+    /// Whether the radio is there, without asking anything of it: for what waits on it.
+    fn plugged(&self) -> Result<(), RadioError> {
+        if !self.plugged.load(Ordering::SeqCst) {
             Err(RadioError::Unavailable(BluetoothFault::NoAdapter))
+        } else if self.remaining.load(Ordering::SeqCst) == 0 {
+            Err(RadioError::RadioLost)
+        } else {
+            Ok(())
         }
     }
 
@@ -386,8 +433,9 @@ impl FakeScan {
 impl RadioScan for FakeScan {
     fn next(&mut self) -> RadioFuture<'_, Sighting> {
         Box::pin(async {
+            self.air.adapter()?;
             loop {
-                self.air.adapter()?;
+                self.air.plugged()?;
                 let seen = lock(&self.air.antennas)
                     .iter()
                     .find(|antenna| {
@@ -454,6 +502,7 @@ impl RadioLink for FakeLink {
 
     fn write(&self, data: Vec<u8>) -> RadioFuture<'_, ()> {
         Box::pin(async move {
+            self.air.there()?;
             self.alive()?;
             self.antenna.written.push(self.number, data);
             Ok(())
@@ -462,6 +511,7 @@ impl RadioLink for FakeLink {
 
     fn subscribe(&self) -> RadioFuture<'_, ()> {
         Box::pin(async {
+            self.air.there()?;
             self.alive()?;
             self.antenna.subscribed.store(true, Ordering::SeqCst);
             Ok(())
@@ -470,6 +520,7 @@ impl RadioLink for FakeLink {
 
     fn indication(&self) -> RadioFuture<'_, Vec<u8>> {
         Box::pin(async {
+            self.air.there()?;
             self.antenna
                 .indicated
                 .pop()

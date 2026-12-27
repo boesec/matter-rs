@@ -12,7 +12,9 @@
 //! (`controller_contract_only_with_the_controller_role`); the web UI is part of a build only
 //! with the feature `ui`, and then as one crate that embeds the built browser application
 //! (`ui_only_with_its_feature`); the D-Bus client that reaches the Bluetooth service of the
-//! system is part of a build only with the feature `ble` (`dbus_only_with_bluetooth`).
+//! system is part of a build only with the feature `ble` (`dbus_only_with_bluetooth`), and
+//! the server for radios lent by other machines only with the feature `ble-proxy`, which
+//! brings no D-Bus client (`lent_radios_only_with_their_feature`).
 //!
 //! The checker is pure (packages in, violations out) so that it can be tested with fabricated
 //! violations: a test that only ever sees the real, correct workspace would not prove that it
@@ -38,7 +40,9 @@ const WORKSPACE_PREFIX: &str = "matter-rs";
 /// not exist yet are listed so that the rule is in place when they come. The engine
 /// implementation is reserved for the binary: only the service wires an engine in. The
 /// development tasks (`xtask`) build and run the binaries as processes and depend on no
-/// workspace crate. The logic of the web UI (`ui-core`) and its browser application (`ui-app`)
+/// workspace crate. The Bluetooth proxy (`ble-proxy`) is named by the management API, which
+/// serves its route, and by the binary, which makes it the engine's radio; the UI serves no
+/// such route and does not name it. The logic of the web UI (`ui-core`) and its browser application (`ui-app`)
 /// are compiled for the browser and depend on nothing of the service; the UI crate and the
 /// binary name the logic for their tests only.
 const RULES: &[(&str, &[&str])] = &[
@@ -48,6 +52,7 @@ const RULES: &[(&str, &[&str])] = &[
     ("matter-rs-bridge", &["matter-rs-engine"]),
     ("matter-rs-controller", &["matter-rs-engine"]),
     ("matter-rs-paa", &["matter-rs-engine"]),
+    ("matter-rs-ble-proxy", &["matter-rs-engine"]),
     (
         "matter-rs-adapter-api",
         &[
@@ -88,6 +93,7 @@ const RULES: &[(&str, &[&str])] = &[
         "matter-rs-mgmt-api",
         &[
             "matter-rs-config",
+            "matter-rs-ble-proxy",
             "matter-rs-adapter-api",
             "matter-rs-adapter-mqtt",
             "matter-rs-engine",
@@ -125,6 +131,7 @@ const RULES: &[(&str, &[&str])] = &[
             "matter-rs-bridge",
             "matter-rs-controller",
             "matter-rs-paa",
+            "matter-rs-ble-proxy",
         ],
     ),
 ];
@@ -812,7 +819,7 @@ fn minimal_controller_has_no_mqtt_and_no_dbus() {
     );
 }
 
-/// Every feature of the binary but Bluetooth.
+/// Every feature of the binary but the two that bring a Bluetooth radio.
 const ALL_BUT_BLUETOOTH: &str = "role-bridge,role-controller,groups,adapter-mqtt,adapter-process,\
                                  mqtt-tls,z2m-import,journald,log-json,schema,mgmt-api,ui";
 
@@ -834,7 +841,7 @@ fn dbus_only_with_bluetooth() {
         .expect("a features table")
         .keys()
         .map(String::as_str)
-        .filter(|name| *name != "default" && *name != "ble")
+        .filter(|name| !["default", "ble", "ble-proxy"].contains(name))
         .collect();
     declared.sort_unstable();
     let mut listed: Vec<&str> = ALL_BUT_BLUETOOTH.split(',').collect();
@@ -883,4 +890,68 @@ fn dbus_only_with_bluetooth() {
     assert!(engine.contains("ble"), "{engine:?}");
     let config = features_of("matter-rs-config", &arguments);
     assert!(config.contains("ble"), "{config:?}");
+}
+
+/// What only the server for lent radios brings: our crate for it and the WebSocket
+/// implementation of the HTTP stack.
+const LENT_RADIO_STACK: [&str; 3] = ["matter-rs-ble-proxy", "tungstenite", "tokio-tungstenite"];
+
+/// Radios lent by other machines are optional and mean absent when not chosen: no build
+/// without the feature `ble-proxy` resolves anything of them, the build with the host's own
+/// Bluetooth included. The feature alone gives the engine its radio seam without a D-Bus
+/// client, so such a controller runs on a machine without Bluetooth and without its libraries.
+#[test]
+fn lent_radios_only_with_their_feature() {
+    const ENGINE: &str = "matter-rs-engine-rsmatter";
+    let all_but_these = format!("{ALL_BUT_BLUETOOTH},ble");
+    for arguments in [
+        &[][..],
+        &["--no-default-features", "--features", "role-bridge"],
+        &["--no-default-features", "--features", "role-controller"],
+        &["--no-default-features", "--features", "ble"],
+        &["--no-default-features", "--features", &all_but_these],
+    ] {
+        let packages = resolved_packages(arguments);
+        let found: Vec<&str> = LENT_RADIO_STACK
+            .iter()
+            .copied()
+            .filter(|name| packages.contains(*name))
+            .collect();
+        assert!(found.is_empty(), "{arguments:?} resolves {found:?}");
+        for package in ["matter-rs-config", "matter-rs-mgmt-api"] {
+            if packages.contains(package) {
+                let features = features_of(package, arguments);
+                assert!(
+                    !features.contains("ble-proxy"),
+                    "{arguments:?}: {features:?}"
+                );
+            }
+        }
+    }
+
+    // The feature alone: the controller, the management API that carries the connection,
+    // the radio seam of the engine, and no D-Bus.
+    let arguments = ["--no-default-features", "--features", "ble-proxy"];
+    let packages = resolved_packages(&arguments);
+    for name in LENT_RADIO_STACK
+        .iter()
+        .chain(&["matter-rs-controller", "matter-rs-mgmt-api"])
+    {
+        assert!(packages.contains(*name), "`ble-proxy` resolves no {name}");
+    }
+    let found: Vec<&str> = DBUS_STACK
+        .iter()
+        .copied()
+        .filter(|name| packages.contains(*name))
+        .collect();
+    assert!(found.is_empty(), "`ble-proxy` alone resolves {found:?}");
+    let engine = features_of(ENGINE, &arguments);
+    assert!(engine.contains("ble-transport"), "{engine:?}");
+    assert!(!engine.contains("ble"), "{engine:?}");
+    for package in ["matter-rs-config", "matter-rs-mgmt-api"] {
+        let features = features_of(package, &arguments);
+        assert!(features.contains("ble-proxy"), "{package}: {features:?}");
+    }
+    let config = features_of("matter-rs-config", &arguments);
+    assert!(!config.contains("ble"), "{config:?}");
 }

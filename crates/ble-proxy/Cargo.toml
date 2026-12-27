@@ -1,0 +1,35 @@
+[package]
+name = "matter-rs-ble-proxy"
+description = "A Bluetooth radio on another machine for the matter-rs controller: the server side of the BLE proxy protocol of matterjs-server."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+# Facade types only: `Secret` for the secret of an opened route.
+matter-rs-engine = { workspace = true, features = ["std"] }
+thiserror = { workspace = true, features = ["std"] }
+log = { workspace = true }
+# The control messages of the protocol are JSON objects.
+serde_json = { workspace = true }
+# Characteristic values and advertisement data travel as base64 in those objects. Already in
+# the dependency graph through the HTTP stack.
+base64 = { workspace = true }
+# The secret of an opened route.
+getrandom = { workspace = true }
+# Its comparison in constant time. Already in the dependency graph through rs-matter's
+# cryptography.
+subtle = { workspace = true }
+# The channels between a client's connection and whoever uses its radio, and the timers of a
+# connection (handshake, ping, the wait for an answer).
+tokio = { workspace = true, features = ["sync", "time", "macros"] }
+
+[dev-dependencies]
+# The paused clock: the tests wait for timeouts without taking the time.
+tokio = { workspace = true, features = ["sync", "time", "macros", "rt", "test-util"] }
+
+[lints]
+workspace = true

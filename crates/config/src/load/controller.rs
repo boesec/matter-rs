@@ -37,7 +37,7 @@ pub struct ControllerConfig {
     /// Device attestation.
     pub attestation: AttestationConfig,
     /// The Wi-Fi network devices commissioned over Bluetooth are given by default.
-    #[cfg(feature = "ble")]
+    #[cfg(feature = "bluetooth")]
     pub wifi: Option<WifiConfig>,
 }
 
@@ -45,7 +45,7 @@ pub struct ControllerConfig {
 ///
 /// Its [`Debug`](core::fmt::Debug) output shows neither the name nor the password: the
 /// password is a secret, and the name says where somebody lives.
-#[cfg(feature = "ble")]
+#[cfg(feature = "bluetooth")]
 #[derive(Clone, PartialEq, Eq)]
 pub struct WifiConfig {
     /// The name of the network (SSID).
@@ -54,7 +54,7 @@ pub struct WifiConfig {
     pub password: matter_rs_engine::Secret<String>,
 }
 
-#[cfg(feature = "ble")]
+#[cfg(feature = "bluetooth")]
 impl core::fmt::Debug for WifiConfig {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("WifiConfig")
@@ -65,10 +65,10 @@ impl core::fmt::Debug for WifiConfig {
 }
 
 /// The longest name of a Wi-Fi network, in bytes.
-#[cfg(feature = "ble")]
+#[cfg(feature = "bluetooth")]
 pub const MAX_WIFI_SSID_LEN: usize = 32;
 /// The longest password of a Wi-Fi network, in bytes: a key of 64 hexadecimal digits.
-#[cfg(feature = "ble")]
+#[cfg(feature = "bluetooth")]
 pub const MAX_WIFI_PASSWORD_LEN: usize = 64;
 
 impl Default for ControllerConfig {
@@ -78,7 +78,7 @@ impl Default for ControllerConfig {
             report_interval: Duration::from_secs(u64::from(DEFAULT_REPORT_INTERVAL)),
             fabric_label: String::from(DEFAULT_FABRIC_LABEL),
             attestation: AttestationConfig::default(),
-            #[cfg(feature = "ble")]
+            #[cfg(feature = "bluetooth")]
             wifi: None,
         }
     }
@@ -153,7 +153,7 @@ pub(super) fn resolve_controller(
     document: &Spanned<DeTable<'_>>,
     source: &ConfigSource<'_>,
     #[cfg_attr(
-        not(feature = "ble"),
+        not(feature = "bluetooth"),
         allow(
             unused_variables,
             reason = "resolves the Wi-Fi password, which needs `ble`"
@@ -256,7 +256,7 @@ pub(super) fn resolve_controller(
             );
         }
     }
-    #[cfg(feature = "ble")]
+    #[cfg(feature = "bluetooth")]
     let wifi = resolve_wifi(controller.wifi.as_ref(), document, source, environment, out);
     if !usable {
         return None;
@@ -282,14 +282,14 @@ pub(super) fn resolve_controller(
                 refresh: refresh?,
             },
         },
-        #[cfg(feature = "ble")]
+        #[cfg(feature = "bluetooth")]
         wifi: wifi?,
     }))
 }
 
 /// Checks `[controller.wifi]` and resolves its password. The outer `None` means the table is
 /// not usable (everything is reported); no message repeats the name or the password.
-#[cfg(feature = "ble")]
+#[cfg(feature = "bluetooth")]
 fn resolve_wifi(
     section: Option<&crate::model::WifiSection>,
     document: &Spanned<DeTable<'_>>,

@@ -5,3 +5,6 @@ PyYAML==6.0.3
 ruff==0.17.3
 # The BlueZ mock of the Bluetooth scenario (the one connectedhomeip tests with).
 bluezoo==1.0.2
+# The program of matterjs-server that lends a Bluetooth radio over a WebSocket, unchanged: the
+# counterpart of the lent-radio scenario. It needs Python 3.12; an older harness skips it.
+matter-ble-proxy==1.6.2; python_version >= "3.12"

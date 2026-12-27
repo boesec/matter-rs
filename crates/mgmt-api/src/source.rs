@@ -369,6 +369,14 @@ pub trait ManagementSource: Send + Sync + 'static {
         })
     }
 
+    /// The Bluetooth radios other machines lend to the controller: who may connect is
+    /// decided there, and each connection is handed to it. `None`, the default, for a
+    /// service that accepts none; the route then answers as one that does not exist.
+    #[cfg(feature = "ble-proxy")]
+    fn lent_radios(&self) -> Option<matter_rs_ble_proxy::Hub> {
+        None
+    }
+
     /// Loads a configuration from its text, as the service would at its next start. The
     /// default uses the real environment (variables, secret files) of the process.
     ///

@@ -43,6 +43,8 @@ mod control;
 mod controller;
 #[cfg(feature = "z2m-import")]
 mod import;
+#[cfg(feature = "ble-proxy")]
+mod lent_radio;
 mod logging;
 #[cfg(all(feature = "mgmt-api", feature = "role-bridge"))]
 mod management;
@@ -184,6 +186,8 @@ A device whose attestation is not accepted is not commissioned; the answer names
 
 `window open` opens a commissioning window on a device of the controller, so that another ecosystem can add it as well, and prints the pairing codes of that window: the manual code and the text of the QR code. They are made for this one window, are printed this once and are stored nowhere; the window closes by itself after 15 minutes (`--minutes`, 3 to 15) or with `window close`. `admins list` reads from the device which administrators it has, this controller among them; `admins remove` takes another one off the device after a confirmation that names it (`--yes` skips the question), and never the controller itself.
 
+`radio open` lets a machine lend its Bluetooth radio to a controller that has none where the new device is: a laptop or a small board next to the device runs `matter-ble-proxy` (from PyPI) with the address this command prints, and `discover` and `commission --over bluetooth` then go through that machine's radio. The address ends in a secret made for this opening; it is printed this once, stored nowhere, and worth nothing after 15 minutes (`--minutes`, 1 to 60), after `radio close`, after another `radio open` and after a restart of the service. A machine that is in stays connected until `radio close`. It needs `[bluetooth.proxy]` in the configuration and a build with the Cargo feature `ble-proxy`.
+
 How it works: `matter-rs run` in controller mode listens on the Unix socket control.sock in its state directory, which only the user of the service and root can open. Run the command as one of them. The state directory is taken from the configuration file; name it with --state-dir when the command's environment differs from the service's. The management API offers the same operations under /api/v1/controller.
 
 With --json the answer is printed as one JSON object on standard output; a failure is `{\"error\": {\"code\": ..., \"message\": ...}}` and the message also goes to standard error.
@@ -313,6 +317,26 @@ enum NodesCommand {
         #[command(subcommand)]
         command: NodeAdminsCommand,
     },
+    /// Let a machine lend its Bluetooth radio to the controller, or stop that.
+    Radio {
+        #[command(subcommand)]
+        command: NodeRadioCommand,
+    },
+}
+
+#[cfg(feature = "role-controller")]
+#[derive(Debug, Subcommand)]
+enum NodeRadioCommand {
+    /// Let machines in that lend their Bluetooth radio, and print the address to give to
+    /// `matter-ble-proxy` on such a machine, once. The address ends in a secret that is
+    /// made for this opening.
+    Open {
+        /// For how many minutes machines are let in, 1 to 60. One that is in stays.
+        #[arg(long, value_name = "MINUTES", default_value_t = 15, value_parser = clap::value_parser!(u64).range(1..=60))]
+        minutes: u64,
+    },
+    /// Let no machine in any more and end the connections of those that are in.
+    Close,
 }
 
 #[cfg(feature = "role-controller")]
@@ -723,6 +747,12 @@ fn nodes(
         NodesCommand::Window {
             command: NodeWindowCommand::Close { node },
         } => Action::Ask(Request::WindowClose(node)),
+        NodesCommand::Radio {
+            command: NodeRadioCommand::Open { minutes },
+        } => Action::Ask(Request::RadioOpen { minutes }),
+        NodesCommand::Radio {
+            command: NodeRadioCommand::Close,
+        } => Action::Ask(Request::RadioClose),
         NodesCommand::Admins {
             command: NodeAdminsCommand::List { node },
         } => Action::Ask(Request::Admins(node)),
@@ -871,6 +901,9 @@ fn enabled_features() -> Vec<&'static str> {
     }
     if cfg!(feature = "ble") {
         features.push("ble");
+    }
+    if cfg!(feature = "ble-proxy") {
+        features.push("ble-proxy");
     }
     features
 }

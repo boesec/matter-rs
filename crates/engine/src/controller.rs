@@ -867,6 +867,9 @@ pub enum BluetoothFault {
     ServiceUnreachable,
     /// The system does not let this process use Bluetooth.
     AccessDenied,
+    /// The radio is on another machine, which lends it over the network, and no such
+    /// machine is connected right now.
+    NoRemoteRadio,
     /// The radio failed for another reason; the engine's log has the details.
     Failed,
 }
@@ -880,6 +883,7 @@ impl BluetoothFault {
             Self::NoAdapter => "no-adapter",
             Self::ServiceUnreachable => "service-unreachable",
             Self::AccessDenied => "access-denied",
+            Self::NoRemoteRadio => "no-remote-radio",
             Self::Failed => "failed",
         }
     }
@@ -892,6 +896,7 @@ impl fmt::Display for BluetoothFault {
             Self::NoAdapter => "no Bluetooth adapter was found",
             Self::ServiceUnreachable => "the Bluetooth service of the system does not answer",
             Self::AccessDenied => "the system does not let this process use Bluetooth",
+            Self::NoRemoteRadio => "no machine that lends its Bluetooth radio is connected",
             Self::Failed => "the Bluetooth radio failed",
         })
     }
@@ -1946,6 +1951,11 @@ mod tests {
         assert_eq!(Medium::Bluetooth.to_string(), "bluetooth");
         assert_eq!(NetworkKind::Thread.to_string(), "thread");
         assert_eq!(BluetoothFault::NoAdapter.name(), "no-adapter");
+        assert_eq!(BluetoothFault::NoRemoteRadio.name(), "no-remote-radio");
+        assert_eq!(
+            BluetoothFault::NoRemoteRadio.to_string(),
+            "no machine that lends its Bluetooth radio is connected"
+        );
         assert_eq!(
             BluetoothState::Unavailable(BluetoothFault::AccessDenied),
             BluetoothState::Unavailable(BluetoothFault::AccessDenied)

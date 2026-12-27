@@ -103,6 +103,8 @@ impl Bluetooth {
         match radio.probe().await {
             Ok(()) => Ok(Arc::clone(radio)),
             Err(RadioError::Unavailable(fault)) => Err(fault),
+            // A lent radio that went away before it was used is no radio.
+            Err(RadioError::RadioLost) => Err(BluetoothFault::NoRemoteRadio),
             Err(error) => {
                 log::warn!("the Bluetooth radio cannot be used: {error}");
                 Err(BluetoothFault::Failed)
@@ -175,8 +177,7 @@ impl Bluetooth {
                 "no handshake to begin with",
             ))));
         }
-        link.write(buffer[..len].to_vec()).await?;
-        link.subscribe().await?;
+        link.begin(buffer[..len].to_vec()).await?;
 
         let incoming = async {
             loop {

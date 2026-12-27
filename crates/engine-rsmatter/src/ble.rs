@@ -15,7 +15,8 @@
 //! of any of them, and nothing more: looking for devices, connecting to one, writing C1,
 //! hearing C2 and disconnecting. An engine is given its radio with
 //! [`RsMatterEngine::with_radio`](crate::RsMatterEngine::with_radio); without one it has no
-//! Bluetooth.
+//! Bluetooth. Two radios are one with [`Both`]: whichever of them hears a device connects
+//! to it.
 //!
 //! # Rules for a radio
 //!
@@ -41,6 +42,9 @@ use matter_rs_engine::BluetoothFault;
 
 #[cfg(all(feature = "ble", target_os = "linux"))]
 mod bluez;
+mod both;
+
+pub use both::Both;
 
 #[cfg(all(feature = "ble", target_os = "linux"))]
 pub use bluez::BluezRadio;
@@ -72,6 +76,9 @@ pub enum RadioError {
     NoMatterService,
     /// The link to the device is gone.
     Disconnected,
+    /// The radio itself went away while it was in use: a radio on another machine whose
+    /// connection ended. Everything that ran over it has ended with it.
+    RadioLost,
     /// Anything else, in words that carry no secret.
     Failed(String),
 }
@@ -85,6 +92,9 @@ impl fmt::Display for RadioError {
             }
             Self::NoMatterService => f.write_str("the device does not serve the Matter service"),
             Self::Disconnected => f.write_str("the Bluetooth connection to the device was lost"),
+            Self::RadioLost => f.write_str(
+                "the Bluetooth radio went away: the machine that lent it is no longer connected",
+            ),
             Self::Failed(reason) => write!(f, "the Bluetooth radio failed: {reason}"),
         }
     }
@@ -141,6 +151,20 @@ pub trait RadioLink: Send + Sync {
     /// Subscribes to the indications of C2. Called once, after the first write: a device
     /// answers the handshake when it is subscribed to.
     fn subscribe(&self) -> RadioFuture<'_, ()>;
+
+    /// Begins the transport: writes `handshake` to C1 and then subscribes to the
+    /// indications of C2. The engine calls this once, first, and neither [`RadioLink::write`]
+    /// before it nor [`RadioLink::subscribe`] at all.
+    ///
+    /// It is the two calls in that order unless a radio has a better way: one that is far
+    /// from its device does both in one step there, so that the answer to the handshake
+    /// cannot arrive between the two.
+    fn begin(&self, handshake: Vec<u8>) -> RadioFuture<'_, ()> {
+        Box::pin(async move {
+            self.write(handshake).await?;
+            self.subscribe().await
+        })
+    }
 
     /// The next indication of C2. The future may be dropped and the call repeated.
     ///
@@ -251,6 +275,10 @@ mod tests {
         assert_eq!(
             RadioError::Disconnected.to_string(),
             "the Bluetooth connection to the device was lost"
+        );
+        assert_eq!(
+            RadioError::RadioLost.to_string(),
+            "the Bluetooth radio went away: the machine that lent it is no longer connected"
         );
     }
 }

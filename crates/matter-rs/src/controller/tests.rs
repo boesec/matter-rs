@@ -72,6 +72,8 @@ fn settings(max_nodes: usize, policy: AttestationPolicy) -> Settings {
         policy,
         radio: Radio::Disabled,
         wifi: None,
+        #[cfg(feature = "ble-proxy")]
+        lent: None,
     }
 }
 

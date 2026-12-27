@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -17,10 +19,12 @@ from harness.bluetooth import (
     LAMP_WIFI_PASSWORD,
     LAMP_WIFI_SSID,
     MockBluetooth,
+    adapter_seed,
     bluezoo_command,
     bus_command,
     engine_test_command,
     lamp_command,
+    radio_client_command,
     refusing_bus_config,
 )
 from harness.config import HarnessConfig
@@ -117,3 +121,45 @@ def test_the_configuration_of_the_service_can_switch_bluetooth_on(tmp_path: Path
     # Without them the configuration is the one every other scenario runs with.
     plain = controller_config_text(HarnessConfig.from_env({}), tmp_path / "state", ControllerSettings(), "token")
     assert "bluetooth" not in plain and "wifi" not in plain
+
+
+def test_the_radio_client_is_the_installed_one_on_the_bus_of_the_mock() -> None:
+    command = radio_client_command("/venv/bin/matter-ble-proxy", "unix:path=/tmp/x/bus", "ws://127.0.0.1:1/p/s", 7)
+
+    # Nothing but its environment and its own two options: the client is not changed.
+    assert command == (
+        "env",
+        "DBUS_SYSTEM_BUS_ADDRESS=unix:path=/tmp/x/bus",
+        "PYTHONHASHSEED=7",
+        "/venv/bin/matter-ble-proxy",
+        "--server",
+        "ws://127.0.0.1:1/p/s",
+        "--log-level",
+        "DEBUG",
+    )
+
+
+def test_the_seed_makes_the_client_take_the_adapter_the_device_is_not_on() -> None:
+    seed = adapter_seed(sys.executable)
+
+    # An interpreter started with the seed takes the controller's adapter first, whichever
+    # way the two were added; the same question for the other adapter has another answer.
+    for order in ("{a, b}", "{b, a}"):
+        first = subprocess.run(
+            [sys.executable, "-c", f"a, b = '/org/bluez/hci1', '/org/bluez/hci0'; print(next(iter({order})))"],
+            env={"PYTHONHASHSEED": str(seed)},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert first.stdout.strip() == "/org/bluez/hci1"
+    assert adapter_seed(sys.executable, adapter="hci0", other="hci1") != seed
+
+
+def test_the_configuration_of_the_service_can_accept_lent_radios(tmp_path: Path) -> None:
+    settings = ControllerSettings(extra="[bluetooth.proxy]")
+    text = controller_config_text(HarnessConfig.from_env({}), tmp_path / "state", settings, "token")
+
+    # The connection of a lending machine is carried by the management API.
+    assert "[bluetooth.proxy]\n" in text
+    assert "[management]\nenabled = true\n" in text

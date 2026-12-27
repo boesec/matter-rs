@@ -1,0 +1,27 @@
+[package]
+name = "matter-rs-ble-proxy-fuzz"
+description = "Fuzz target of the BLE proxy protocol: the frames a client sends to the service, run with cargo-fuzz."
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+matter-rs-ble-proxy = { path = ".." }
+tokio = { version = "1", features = ["rt", "time", "test-util"] }
+
+# A workspace of its own: the fuzz crate needs a nightly toolchain and libFuzzer, so it stays
+# out of the main workspace (which also lists it under `exclude`).
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "proxy_frame"
+path = "fuzz_targets/proxy_frame.rs"
+test = false
+doc = false
+bench = false

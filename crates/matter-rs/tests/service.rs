@@ -3270,6 +3270,190 @@ mod controller {
         assert!(exit.success(), "{}", output.join("\n"));
     }
 
+    /// The whole way of a lent radio through the running service: the operator opens the way
+    /// in on the command line and is shown the address once; a machine connects with it,
+    /// without a token and by any name; a guess is answered like a path that does not exist;
+    /// closing ends the connection; after a restart the old address opens nothing; a stop
+    /// does not wait for a connected machine; and the log never has the secret.
+    #[cfg(feature = "ble-proxy")]
+    #[test]
+    fn a_radio_is_lent_to_the_running_service_and_the_address_stays_secret() {
+        use std::net::{SocketAddr, TcpStream};
+
+        const TOKEN: &str = "e2e-radio-token-0123456789abcdef";
+        const BASE: &str = "/api/v1/controller/bluetooth/proxy";
+
+        /// Asks for a WebSocket at `path` and gives the status line of the answer with the
+        /// connection, which stays open after a `101`.
+        fn dial(address: SocketAddr, path: &str, host: &str) -> (String, TcpStream) {
+            let mut stream = TcpStream::connect(address).expect("connect to the management API");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .expect("set the read timeout");
+            let request = format!(
+                "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\n\
+                 Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+            );
+            stream
+                .write_all(request.as_bytes())
+                .expect("send the request");
+            let mut head = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                match stream.read(&mut byte) {
+                    Ok(1) => head.push(byte[0]),
+                    other => panic!("the answer ended early ({other:?}): {head:?}"),
+                }
+            }
+            let head = String::from_utf8_lossy(&head).into_owned();
+            let status = head.lines().next().unwrap_or_default().to_owned();
+            (status, stream)
+        }
+
+        /// The address the management API of a starting service listens on.
+        fn listening(service: &Service) -> SocketAddr {
+            let line = service.wait_for("management API listening", START_TIMEOUT);
+            line.split_whitespace()
+                .find_map(|word| word.strip_prefix("address="))
+                .and_then(|address| address.parse().ok())
+                .unwrap_or_else(|| panic!("no address in {line:?}"))
+        }
+
+        /// The path with its secret that `nodes radio open` shows.
+        fn open(state: &Path) -> String {
+            let (code, opened) =
+                json_of(nodes(state).args(["--json", "radio", "open", "--minutes", "5"]));
+            assert_eq!(code, Some(0), "the way in opens");
+            assert_eq!(opened["minutes"], 5);
+            let path = opened["path"].as_str().expect("a path").to_owned();
+            // The configured public address is shown in front of it.
+            assert_eq!(
+                opened["url"].as_str().expect("an address"),
+                format!("wss://matter.example.net{path}")
+            );
+            path
+        }
+
+        let directory = scratch("controller-lent-radio");
+        let config = controller_config(
+            &directory,
+            &format!(
+                "\n[management]\nenabled = true\nlisten = \"127.0.0.1:0\"\ntoken = \"{TOKEN}\"\n\n\
+                 [bluetooth.proxy]\nurl = \"wss://matter.example.net\"\n"
+            ),
+        );
+        let state = directory.join("state");
+        // Never the Bluetooth of this machine, in a build that also has a radio of its own:
+        // the system bus is an address nothing listens on.
+        let bus = format!("unix:path={}", directory.join("no-such-bus").display());
+        let environment = [("DBUS_SYSTEM_BUS_ADDRESS", bus.as_str())];
+        let service = Service::start_with_env(&config, &environment);
+        let address = listening(&service);
+        service.wait_for(STARTED, START_TIMEOUT);
+
+        // Before anybody opened it there is no way in, and the state says so.
+        let (code, status) = json_of(nodes(&state).args(["--json", "status"]));
+        assert_eq!(code, Some(0), "{status}");
+        assert_eq!(status["bluetooth"]["enabled"], true, "{status}");
+        assert_eq!(status["bluetooth"]["available"], false, "{status}");
+        // With a radio of its own as well, the reason is that radio's.
+        let reason = if cfg!(feature = "ble") {
+            "service-unreachable"
+        } else {
+            "no-remote-radio"
+        };
+        assert_eq!(status["bluetooth"]["reason"], reason, "{status}");
+        assert_eq!(status["bluetooth"]["lent"]["open"], false, "{status}");
+        let unknown = dial(address, "/api/v1/no-such-path", "localhost").0;
+        assert!(unknown.contains("401"), "{unknown}");
+        let guess = format!("{BASE}/a-GUESS-that-is-no-secret-0123456789abcdefgh");
+        assert_eq!(dial(address, &guess, "localhost").0, unknown);
+
+        let path = open(&state);
+        let secret = path.rsplit('/').next().expect("a secret").to_owned();
+        assert!(
+            path.starts_with(BASE) && secret.len() >= 43,
+            "the path has a secret"
+        );
+        // A guess is still answered like a path that does not exist; the secret lets in,
+        // without the token and under the name a reverse proxy passes on.
+        assert_eq!(dial(address, &guess, "localhost").0, unknown);
+        let (status_line, mut lent) = dial(address, &path, "matter.example.net");
+        assert!(status_line.contains("101"), "{status_line}");
+        service.wait_for("lends its Bluetooth radio", START_TIMEOUT);
+        let (code, status) = json_of(nodes(&state).args(["--json", "status"]));
+        assert_eq!(code, Some(0), "{status}");
+        assert_eq!(status["bluetooth"]["lent"]["open"], true, "{status}");
+        assert!(
+            !status.to_string().contains(&secret),
+            "the state has the secret"
+        );
+        let (code, text) = run_once(nodes(&state).arg("status"));
+        assert_eq!(code, Some(0), "{text}");
+        assert!(!text.contains(&secret), "the state has the secret");
+
+        // Closing takes the address back and ends the connection of the machine.
+        let (code, closed) = json_of(nodes(&state).args(["--json", "radio", "close"]));
+        assert_eq!(code, Some(0), "{closed}");
+        assert_eq!(closed["was_open"], true, "{closed}");
+        let mut rest = Vec::new();
+        let _ = lent.read_to_end(&mut rest);
+        service.wait_for("is gone", START_TIMEOUT);
+        assert_eq!(dial(address, &path, "localhost").0, unknown);
+
+        // A second opening has a new address; the service stops at once with a machine
+        // connected to it.
+        let second = open(&state);
+        assert_ne!(second, path);
+        let (status_line, mut lent) = dial(address, &second, "localhost");
+        assert!(status_line.contains("101"), "{status_line}");
+        service.wait_for_lines(&["lends its Bluetooth radio"], 2, START_TIMEOUT);
+        service.signal("TERM");
+        let (exit, output, took) = service.wait_exit(STOP_TIMEOUT);
+        assert!(exit.success(), "{}", output.join("\n"));
+        assert!(took < Duration::from_secs(10), "the stop took {took:?}");
+        let _ = lent.read_to_end(&mut rest);
+        let mut log = output.join("\n");
+
+        // After a restart the address of before opens nothing, and nothing is open.
+        let service = Service::start_with_env(&config, &environment);
+        let address = listening(&service);
+        service.wait_for(STARTED, START_TIMEOUT);
+        let unknown = dial(address, "/api/v1/no-such-path", "localhost").0;
+        assert!(unknown.contains("401"), "{unknown}");
+        for old in [&path, &second] {
+            assert_eq!(dial(address, old, "localhost").0, unknown);
+        }
+        let (code, status) = json_of(nodes(&state).args(["--json", "status"]));
+        assert_eq!(code, Some(0), "{status}");
+        assert_eq!(status["bluetooth"]["lent"]["open"], false, "{status}");
+        service.signal("TERM");
+        let (exit, output, _) = service.wait_exit(STOP_TIMEOUT);
+        assert!(exit.success(), "{}", output.join("\n"));
+        log.push_str(&output.join("\n"));
+
+        // The log, at the debug level, tells what happened and never by which address.
+        for line in [
+            "the way in for lent Bluetooth radios is open",
+            "the way in for lent Bluetooth radios is closed",
+            "/api/v1/controller/bluetooth/proxy/<not shown>",
+        ] {
+            assert!(log.contains(line), "the log lacks {line:?}:\n{log}");
+        }
+        for (name, hidden) in [
+            ("first secret", secret.as_str()),
+            (
+                "second secret",
+                second.rsplit('/').next().expect("a secret"),
+            ),
+            ("guess", "a-GUESS-that-is-no-secret"),
+            ("token", TOKEN),
+        ] {
+            assert!(!log.contains(hidden), "the log contains the {name}");
+        }
+    }
+
     #[cfg(feature = "mgmt-api")]
     #[test]
     fn the_management_api_serves_the_controller() {

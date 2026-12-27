@@ -31,7 +31,9 @@ fn build() -> Build {
         log_json: true,
         mgmt_api: true,
         role_controller: cfg!(feature = "role-controller"),
-        ble: cfg!(feature = "ble"),
+        // Both radios whenever the build knows the section, whichever feature brought it.
+        ble: cfg!(feature = "bluetooth"),
+        ble_proxy: cfg!(feature = "bluetooth"),
     }
 }
 
@@ -2680,7 +2682,7 @@ mod controller {
                         report_interval: Duration::from_secs(300),
                         fabric_label: String::from("matter-rs"),
                         attestation: expected.clone(),
-                        #[cfg(feature = "ble")]
+                        #[cfg(feature = "bluetooth")]
                         wifi: None,
                     }),
                     "{text}"
@@ -3085,6 +3087,7 @@ mod bluetooth {
     fn without_ble() -> Build {
         Build {
             ble: false,
+            ble_proxy: false,
             ..build()
         }
     }
@@ -3105,8 +3108,8 @@ mod bluetooth {
             assert_eq!(errors[0].location, at(4, 2));
             assert_eq!(
                 errors[0].message,
-                "the `[bluetooth]` section needs the Cargo feature `ble`, which is not compiled \
-                 into this build"
+                "the `[bluetooth]` section needs the Cargo feature `ble` or `ble-proxy`, neither \
+                 of which is compiled into this build"
             );
         }
         load_with_build(&source(MINIMAL), &environment(), &without_ble()).unwrap();
@@ -3123,16 +3126,16 @@ mod bluetooth {
         assert_eq!(errors.len(), 1, "{errors:#?}");
         assert_eq!(
             errors[0].message,
-            "`[controller.wifi]` needs the Cargo feature `ble`, which is not compiled into this \
-             build"
+            "`[controller.wifi]` needs the Cargo feature `ble` or `ble-proxy`, neither of which \
+             is compiled into this build"
         );
         assert!(!errors[0].to_string().contains("a-password-of-the-test"));
     }
 
-    #[cfg(feature = "ble")]
+    #[cfg(feature = "bluetooth")]
     mod with_the_feature {
         use super::*;
-        use crate::{BluetoothConfig, WifiConfig};
+        use crate::{BluetoothConfig, BluetoothProxyConfig, WifiConfig};
 
         const CONTROLLER: &str = "mode = \"controller\"\n[node]\npasscode = 13572468\n\
                                   discriminator = 3840\n[bridge]\n";
@@ -3151,7 +3154,8 @@ mod bluetooth {
                 loaded.config.bluetooth,
                 Some(BluetoothConfig {
                     enabled: true,
-                    adapter: None
+                    adapter: None,
+                    proxy: None,
                 })
             );
             assert!(warnings(&loaded).is_empty(), "{:?}", warnings(&loaded));
@@ -3167,7 +3171,8 @@ mod bluetooth {
                 loaded.config.bluetooth,
                 Some(BluetoothConfig {
                     enabled: false,
-                    adapter: Some(String::from("hci1"))
+                    adapter: Some(String::from("hci1")),
+                    proxy: None,
                 })
             );
         }
@@ -3206,6 +3211,153 @@ mod bluetooth {
             // Switched off, it says nothing.
             let loaded = super::loaded(&format!("{MINIMAL}[bluetooth]\nenabled = false\n"));
             assert!(super::warnings(&loaded).is_empty());
+        }
+
+        const MANAGEMENT: &str = "[management]\nenabled = true\n";
+
+        /// A build that has only the one radio or only the other.
+        fn only(ble: bool) -> Build {
+            Build {
+                ble,
+                ble_proxy: !ble,
+                ..build()
+            }
+        }
+
+        #[test]
+        fn lent_radios_are_accepted_by_their_table() {
+            let proxy = |text: &str| {
+                loaded(&format!("{CONTROLLER}[bluetooth]\n{text}{MANAGEMENT}"))
+                    .config
+                    .bluetooth
+                    .expect("the section is present")
+                    .proxy
+            };
+            assert_eq!(proxy(""), None);
+            assert_eq!(
+                proxy("[bluetooth.proxy]\n"),
+                Some(BluetoothProxyConfig { url: None })
+            );
+            assert_eq!(proxy("[bluetooth.proxy]\nenabled = false\n"), None);
+            // The address is kept without the slash the path begins with.
+            for url in [
+                "wss://matter.example:8443/lab",
+                "wss://matter.example:8443/lab/",
+            ] {
+                assert_eq!(
+                    proxy(&format!("[bluetooth.proxy]\nurl = \"{url}\"\n")),
+                    Some(BluetoothProxyConfig {
+                        url: Some(String::from("wss://matter.example:8443/lab"))
+                    })
+                );
+            }
+            let loaded = loaded(&format!(
+                "{CONTROLLER}[bluetooth]\n[bluetooth.proxy]\n{MANAGEMENT}"
+            ));
+            assert!(warnings(&loaded).is_empty(), "{:?}", warnings(&loaded));
+        }
+
+        #[test]
+        fn the_address_of_lent_radios_is_an_address() {
+            for bad in [
+                "\"\"",
+                "\"matter.example\"",
+                "\"https://matter.example\"",
+                "\"wss://matter.example/?secret=1\"",
+                "\"wss://someone:word@matter.example\"",
+                "7",
+            ] {
+                let errors = errors(&format!(
+                    "{CONTROLLER}[bluetooth]\n[bluetooth.proxy]\nurl = {bad}\n{MANAGEMENT}"
+                ));
+                assert_eq!(errors.len(), 1, "{bad}: {errors:#?}");
+                assert!(
+                    errors[0].message.contains("bluetooth.proxy.url"),
+                    "{bad}: {}",
+                    errors[0]
+                );
+            }
+            let errors = errors(&format!(
+                "{CONTROLLER}[bluetooth]\n[bluetooth.proxy]\nsecret = \"x\"\n{MANAGEMENT}"
+            ));
+            assert_eq!(errors.len(), 1, "{errors:#?}");
+            assert!(errors[0].message.contains("unknown key `secret`"));
+        }
+
+        #[test]
+        fn lent_radios_need_the_management_api() {
+            for management in ["", "[management]\n", "[management]\nenabled = false\n"] {
+                let errors = errors(&format!(
+                    "{CONTROLLER}[bluetooth]\n[bluetooth.proxy]\n{management}"
+                ));
+                assert_eq!(errors.len(), 1, "{management:?}: {errors:#?}");
+                assert_eq!(
+                    errors[0].message,
+                    "`[bluetooth.proxy]` is served by the management API, which is not \
+                     switched on: add a `[management]` section with `enabled = true`"
+                );
+            }
+            // A table that accepts nobody, or a radio that is off, needs nothing.
+            for section in [
+                "[bluetooth]\n[bluetooth.proxy]\nenabled = false\n",
+                "[bluetooth]\nenabled = false\n[bluetooth.proxy]\n",
+            ] {
+                loaded(&format!("{CONTROLLER}{section}"));
+            }
+        }
+
+        #[test]
+        fn each_radio_is_refused_by_the_name_of_its_feature() {
+            let load = |text: &str, build: &Build| {
+                let text = format!("{CONTROLLER}{text}{MANAGEMENT}");
+                load_with_build(&source(&text), &environment(), build)
+            };
+            // Only the radio of the machine: the table of lent ones is refused.
+            let errors = errors_with(
+                &format!("{CONTROLLER}[bluetooth]\n[bluetooth.proxy]\nx = 1\n{MANAGEMENT}"),
+                &environment(),
+                &only(true),
+            );
+            assert!(
+                errors.iter().any(|error| error.message
+                    == "`[bluetooth.proxy]` needs the Cargo feature `ble-proxy`, which is not \
+                        compiled into this build"),
+                "{errors:#?}"
+            );
+            load("[bluetooth]\nadapter = \"hci0\"\n", &only(true)).unwrap();
+            // Only lent radios: the adapter is refused, and the section alone does nothing.
+            let errors = errors_with(
+                &format!(
+                    "{CONTROLLER}[bluetooth]\nadapter = \"hci0\"\n[bluetooth.proxy]\n{MANAGEMENT}"
+                ),
+                &environment(),
+                &only(false),
+            );
+            assert_eq!(errors.len(), 1, "{errors:#?}");
+            assert_eq!(
+                errors[0].message,
+                "`bluetooth.adapter` names a radio of this machine, which needs the Cargo \
+                 feature `ble`, not compiled into this build"
+            );
+            let lent = load("[bluetooth]\n[bluetooth.proxy]\n", &only(false)).unwrap();
+            assert!(warnings(&lent).is_empty(), "{:?}", warnings(&lent));
+            for section in [
+                "[bluetooth]\n",
+                "[bluetooth]\n[bluetooth.proxy]\nenabled = false\n",
+            ] {
+                let alone = load(section, &only(false)).unwrap();
+                let warnings = warnings(&alone);
+                assert_eq!(warnings.len(), 1, "{warnings:?}");
+                assert!(
+                    warnings[0].contains("this build has no radio of its own"),
+                    "{warnings:?}"
+                );
+            }
+            // The default network is known with either radio.
+            let network = "[bluetooth]\n[bluetooth.proxy]\n[controller.wifi]\nssid = \"home\"\n\
+                           password = \"a-password-of-the-test\"\n";
+            let loaded = load(network, &only(false)).unwrap();
+            assert!(warnings(&loaded).is_empty(), "{:?}", warnings(&loaded));
         }
 
         fn wifi(text: &str, environment: &FakeEnvironment) -> Option<WifiConfig> {

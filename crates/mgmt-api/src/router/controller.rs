@@ -52,7 +52,8 @@ pub fn status_of(code: &str) -> StatusCode {
         | "no_window_open"
         | "own_fabric"
         | "admin_changed"
-        | "topic_taken" => StatusCode::CONFLICT,
+        | "topic_taken"
+        | "radio_not_enabled" => StatusCode::CONFLICT,
         "exposure_changed" => StatusCode::PRECONDITION_FAILED,
         // The request is well formed and cannot be carried out as it is: a pairing code that
         // is none, a device that needs a network the request did not name.
@@ -87,7 +88,9 @@ fn invalid(message: &str) -> ControllerFailure {
 }
 
 /// The request body as the arguments of an operation: a JSON object, or nothing at all.
-fn arguments(body: Result<Bytes, BytesRejection>) -> Result<Map<String, Value>, ControllerFailure> {
+pub(super) fn arguments(
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Map<String, Value>, ControllerFailure> {
     let bytes = body.map_err(|rejection| {
         if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
             ControllerFailure {
@@ -115,7 +118,7 @@ fn id(text: &str, what: &str) -> Result<Value, ControllerFailure> {
         .map_err(|_| invalid(&format!("{what} in the path must be a decimal number")))
 }
 
-async fn call(
+pub(super) async fn call(
     state: &AppState,
     op: &'static str,
     arguments: Map<String, Value>,
@@ -123,7 +126,7 @@ async fn call(
     state.source.controller(op, arguments).await
 }
 
-fn answer(result: Result<Value, ControllerFailure>) -> Response {
+pub(super) fn answer(result: Result<Value, ControllerFailure>) -> Response {
     match result {
         Ok(value) => Json(value).into_response(),
         Err(refused) => failure(refused),

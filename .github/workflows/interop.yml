@@ -138,7 +138,7 @@ jobs:
           started=$(date +%s)
           cargo build --release -p matter-rs-engine-rsmatter --features controller \
             --example onoff_node --example controller_probe
-          cargo build --release -p matter-rs --features role-controller,mgmt-api,ble \
+          cargo build --release -p matter-rs --features role-controller,mgmt-api,ble,ble-proxy \
             --bin matter-rs --example registry_probe
           ended=$(date +%s)
           echo "ENGINE_BUILD_SECONDS=$((ended - started))" >> "$GITHUB_ENV"

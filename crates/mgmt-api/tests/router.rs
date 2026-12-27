@@ -359,6 +359,15 @@ async fn without_a_token_reads_are_open_to_local_clients_only() {
                 assert_eq!(answer.status, StatusCode::FORBIDDEN, "{name}");
                 assert_eq!(answer.json()["error"], "token_required", "{name}");
             }
+            // Without its secret the route is one that does not exist.
+            #[cfg(feature = "ble-proxy")]
+            Access::Secret => {
+                let answer = request().send(&app).await;
+                assert_eq!(answer.status, StatusCode::NOT_FOUND, "{name}");
+                let answer = request().peer(Some("192.168.1.20:40000")).send(&app).await;
+                assert_eq!(answer.status, StatusCode::FORBIDDEN, "{name}");
+                assert_eq!(answer.json()["error"], "not_local", "{name}");
+            }
         }
     }
     assert_eq!(fs::read_to_string(&path).unwrap(), before);

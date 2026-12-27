@@ -738,6 +738,9 @@ async fn a_service_in_bridge_mode_answers_by_name() {
     for route in routes()
         .into_iter()
         .filter(|route| route.path.starts_with("/api/v1/controller"))
+        // Where a lent radio connects is no operation of the controller: without its
+        // secret the path does not exist, in any mode.
+        .filter(|route| !route.path.ends_with("/{secret}"))
     {
         let path = route
             .path

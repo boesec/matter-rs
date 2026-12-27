@@ -311,6 +311,143 @@ def lamp_command(address: str, directory: Path, cargo: str | None = None) -> tup
     return ("env", f"{LAMP_DIRECTORY_VARIABLE}={directory}", *command[:-1], LAMP_TEST)
 
 
+# The program of matterjs-server that lends the Bluetooth radio of its machine over a
+# WebSocket (PyPI: ``matter-ble-proxy``), as it is installed, and what it logs at the debug
+# level when it is told to connect to a device.
+RADIO_CLIENT = "matter-ble-proxy"
+RADIO_CLIENT_CONNECTED = r"Connected\. BLE proxy active"
+RADIO_CLIENT_TOLD_TO_CONNECT = r"\[←CMD\] id=\S+ connect\b"
+RADIO_CLIENT_START_TIMEOUT = 60.0
+# The shortest secret of a way in: 32 bytes in base64 without padding.
+SECRET_LENGTH = 43
+# The seeds that are tried for the order of the client's adapters.
+HASH_SEEDS = range(256)
+
+
+def find_radio_client() -> str | None:
+    """The ``matter-ble-proxy`` executable: on the path, or next to the Python that runs the
+    harness. It needs Python 3.12; an older harness has none."""
+    found = shutil.which(RADIO_CLIENT)
+    if found:
+        return found
+    beside = Path(sys.executable).parent / RADIO_CLIENT
+    return str(beside) if beside.is_file() else None
+
+
+def radio_client_python(client: str) -> str:
+    """The Python the installed client runs in: the interpreter of its first line."""
+    with Path(client).open(encoding="utf-8", errors="replace") as script:
+        first = script.readline().strip()
+    if first.startswith("#!") and Path(first[2:].split()[0]).is_file():
+        return first[2:].split()[0]
+    return sys.executable
+
+
+def adapter_seed(python: str, adapter: str = CONTROLLER_ADAPTER, other: str = DEVICE_ADAPTER) -> int:
+    """A value of ``PYTHONHASHSEED`` with which the client uses ``adapter``.
+
+    The client has no option for the adapter: its Bluetooth library takes the first one of
+    a set of D-Bus paths, and the order of a set of texts follows the seed of the
+    interpreter. The mock shows an adapter no device of its own, so the client has to scan
+    on the other one than the device advertises on. The seed is found by asking the
+    client's interpreter itself, for both orders the paths can be added in.
+    """
+    wanted, unwanted = f"/org/bluez/{adapter}", f"/org/bluez/{other}"
+    probe = (
+        "import sys; a, b = sys.argv[1:3]; sys.exit(0 if next(iter({a, b})) == a and next(iter({b, a})) == a else 1)"
+    )
+    for seed in HASH_SEEDS:
+        answer = subprocess.run(
+            [python, "-c", probe, wanted, unwanted],
+            env={"PYTHONHASHSEED": str(seed)},
+            capture_output=True,
+            timeout=CALL_TIMEOUT,
+            check=False,
+        )
+        if answer.returncode == 0:
+            return seed
+    raise HarnessError(f"no hash seed makes {python} take {wanted} before {unwanted}")
+
+
+def radio_client_command(client: str, address: str, url: str, seed: int) -> tuple[str, ...]:
+    """The command of the unchanged client: the bus of the mock for the system bus, the seed
+    that chooses its adapter, and the address of the service it lends its radio to."""
+    return (
+        "env",
+        f"DBUS_SYSTEM_BUS_ADDRESS={address}",
+        f"PYTHONHASHSEED={seed}",
+        client,
+        "--server",
+        url,
+        "--log-level",
+        "DEBUG",
+    )
+
+
+class RadioClient:
+    """A machine that lends its Bluetooth radio: the unchanged ``matter-ble-proxy`` on the
+    adapter ``hci1`` of the mock, connected to the address ``url`` of a service.
+
+    The address holds the secret of the way in: it is a secret of the redactor before the
+    client is started, because the client logs it on its side.
+    """
+
+    def __init__(
+        self,
+        mock: MockBluetooth,
+        url: str,
+        logs_dir: Path,
+        redactor: Redactor,
+        logger: logging.Logger,
+        name: str = "radio-client",
+    ) -> None:
+        client = find_radio_client()
+        if client is None:
+            raise HarnessError(f"{RADIO_CLIENT} is not installed (pip install -r requirements.txt)")
+        # The last segment alone: the path in front of it is no secret, and the service
+        # logs it.
+        # A path without a secret ends in a word of the route, which is none.
+        last = url.rsplit("/", 1)[-1]
+        if len(last) >= SECRET_LENGTH:
+            redactor.add_secret(last)
+        seed = adapter_seed(radio_client_python(client))
+        self._process = ManagedProcess(
+            name,
+            radio_client_command(client, mock.address, url, seed),
+            logs_dir / f"{name}.log",
+            redactor,
+            logger,
+        )
+
+    def start(self) -> RadioClient:
+        """Start the client and wait until the service let it in."""
+        self._process.start()
+        try:
+            self._process.wait_for(RADIO_CLIENT_CONNECTED, RADIO_CLIENT_START_TIMEOUT)
+        except BaseException:
+            self.stop()
+            raise
+        return self
+
+    def wait_told_to_connect(self, timeout: float) -> None:
+        """Wait until the service told the client to connect to a device."""
+        self._process.wait_for(RADIO_CLIENT_TOLD_TO_CONNECT, timeout)
+
+    def wait_exit(self, timeout: float) -> int:
+        """Wait until the client ended by itself, and return its exit code."""
+        return self._process.wait(timeout)
+
+    def vanish(self) -> None:
+        """The machine is gone at once: the client is killed and says nothing to anybody."""
+        self._process.kill()
+
+    def tail(self) -> str:
+        return self._process.tail()
+
+    def stop(self) -> None:
+        self._process.stop()
+
+
 class LampHost:
     """The engine's Bluetooth test lamp, advertising on ``hci0`` of the mock until it is
     stopped: an on/off light that is on no network, takes the Wi-Fi network

@@ -16,6 +16,11 @@ site = []
 # The routes of the controller under `/controller`. Selected by the binary's `role-controller`
 # feature; without it none of them is compiled and the paths answer 404.
 controller = []
+# A Bluetooth radio lent by another machine: the WebSocket route such a machine connects to
+# and the two routes that open and close the way in. Selected by the binary's `ble-proxy`
+# feature; without it nothing of it is compiled, the WebSocket code of the HTTP stack
+# included, and the paths answer 404.
+ble-proxy = ["controller", "dep:matter-rs-ble-proxy", "axum/ws", "tokio/macros", "tokio/time"]
 
 [dependencies]
 # The configuration file is read, checked and redacted by the config crate; a build with this
@@ -25,6 +30,8 @@ matter-rs-config = { workspace = true, features = ["mgmt-api"] }
 matter-rs-engine = { workspace = true, features = ["std"] }
 # The health of the adapters and the node's commissioning state, as the supervisor reports them.
 matter-rs-adapter-api = { workspace = true, features = ["std"] }
+# The lent radios: who is let in is decided there, and each connection is handed to it.
+matter-rs-ble-proxy = { workspace = true, optional = true }
 thiserror = { workspace = true, features = ["std"] }
 serde_json = { workspace = true }
 log = { workspace = true }
@@ -38,6 +45,10 @@ subtle = { workspace = true }
 matter-rs-config = { workspace = true, features = ["mgmt-api", "role-bridge", "adapter-mqtt"] }
 tokio = { workspace = true, features = ["net", "rt", "sync", "macros", "time", "io-util"] }
 tower = { workspace = true }
+# The lent radios of the tests, and the client that connects to them.
+matter-rs-ble-proxy = { workspace = true }
+tokio-tungstenite = { workspace = true }
+futures-util = { workspace = true }
 
 [lints]
 workspace = true

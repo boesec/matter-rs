@@ -2,8 +2,9 @@
 resolver = "3"
 members = ["crates/*"]
 # The fuzz crates of the config parser, the MQTT adapter, the web UI's forms, the readers of
-# attestation roots, the device attestation check and the records of the node registry are
-# built by `cargo fuzz` on their own (nightly, Linux) and are not part of the normal build.
+# attestation roots, the device attestation check, the records of the node registry and the
+# BLE proxy protocol are built by `cargo fuzz` on their own (nightly, Linux) and are not part
+# of the normal build.
 exclude = [
     "crates/config/fuzz",
     "crates/adapter-mqtt/fuzz",
@@ -13,6 +14,7 @@ exclude = [
     "crates/engine-rsmatter/fuzz",
     "crates/controller/fuzz",
     "crates/matter-rs/fuzz",
+    "crates/ble-proxy/fuzz",
 ]
 
 [workspace.package]
@@ -30,6 +32,7 @@ matter-rs-engine-rsmatter = { path = "crates/engine-rsmatter" }
 matter-rs-bridge = { path = "crates/bridge", default-features = false }
 matter-rs-controller = { path = "crates/controller", default-features = false }
 matter-rs-paa = { path = "crates/paa" }
+matter-rs-ble-proxy = { path = "crates/ble-proxy" }
 matter-rs-adapter-api = { path = "crates/adapter-api", default-features = false }
 matter-rs-adapter-process = { path = "crates/adapter-process" }
 matter-rs-adapter-mqtt = { path = "crates/adapter-mqtt" }
@@ -123,14 +126,23 @@ tracing-log = { version = "0.2", default-features = false, features = ["log-trac
 tracing-journald = "0.3.2"
 # The HTTP stack of the management API (`matter-rs-mgmt-api`, behind the binary's feature
 # `mgmt-api`): axum on the tokio runtime the service runs on, with HTTP/1 and JSON only. No
-# routing macros, query or form extractors, HTTP/2 or WebSockets, to keep the feature small.
+# routing macros, query or form extractors or HTTP/2, to keep the feature small; WebSockets
+# only where the management API's feature `ble-proxy` adds them.
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 # Drives the router in the management API's tests without a socket (dev-dependency only; axum
 # is built on it).
 tower = { version = "0.5.3", default-features = false, features = ["util"] }
+# Tests only: the WebSocket client that plays a machine lending its Bluetooth radio. The HTTP
+# stack's own WebSocket support (`axum/ws`) is built on the same crate, so nothing new is
+# linked; `futures-util` gives the test its send and receive.
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 # The constant-time comparison of the management API's bearer token. Already in the dependency
 # graph through rs-matter's cryptography.
 subtle = "2.6"
+# Base64 for the values the BLE proxy protocol carries in JSON (`matter-rs-ble-proxy`, behind
+# the binary's feature `ble-proxy`). Already in the dependency graph through the HTTP client.
+base64 = "0.22"
 # The web UI (`matter-rs-ui-core`, `matter-rs-ui-app`; the binary's feature `ui`). The
 # application is compiled to WebAssembly and committed as a built bundle, so none of these
 # crates is part of a build of the service: Leptos renders in the browser (`csr`), `web-sys`

@@ -212,6 +212,10 @@ fn explain(failure: &Failure) -> String {
             "\nGive the network with `--wifi-ssid <name>` (the password is asked for), or \
              configure `[controller.wifi]`",
         ),
+        ErrorCode::RadioNotEnabled => text.push_str(
+            "\nA lent radio needs a build with the Cargo feature `ble-proxy`, \
+             `[bluetooth.proxy]` and `[management]` in the configuration",
+        ),
         ErrorCode::WindowAlreadyOpen => text.push_str(
             "\n`matter-rs nodes window close` closes a window that is open; a window that \
              another administrator opened has pairing codes only that one knows",
@@ -713,6 +717,11 @@ fn render(request: &Request, answer: &Value) -> String {
         Request::WindowClose(_) => {
             format!("commissioning window of node {} closed\n", answer["node"])
         }
+        Request::RadioOpen { .. } => render_radio(answer),
+        Request::RadioClose => format!(
+            "no machine is let in any more to lend its Bluetooth radio; {} disconnected\n",
+            answer["disconnected"]
+        ),
         Request::Admins(_) => render_admins(answer),
         Request::Exposure(_) | Request::Expose { .. } => render_exposure(answer),
         Request::AdminRemove { .. } => {
@@ -865,6 +874,27 @@ fn render_window(answer: &Value) -> String {
     )
 }
 
+/// The address a machine that lends its Bluetooth radio is started with.
+fn render_radio(answer: &Value) -> String {
+    let address = match answer["url"].as_str() {
+        Some(url) => shown(url),
+        // The configuration names no address: the host is the operator's to add.
+        None => format!(
+            "ws://<address of the management API>{}",
+            text(&answer["path"])
+        ),
+    };
+    format!(
+        "machines that lend their Bluetooth radio are let in for {minutes} minutes\n\
+         On a machine next to the device run:\n\
+         \x20 matter-ble-proxy --server {address}\n\
+         The address ends in a secret that is made for this opening and is shown this once: \
+         whoever has it can connect a radio until the time is over. A machine that is in \
+         stays connected; `matter-rs nodes radio close` ends that\n",
+        minutes = answer["minutes"],
+    )
+}
+
 /// The label of an administrator's fabric; many leave it empty.
 fn label(value: &Value) -> String {
     match value.as_str() {
@@ -948,6 +978,17 @@ fn render_state(state: &Value) -> String {
                 "bluetooth: not available{adapter}: {} ({})\n",
                 text(&bluetooth["message"]),
                 text(&bluetooth["reason"])
+            ));
+        }
+        let lent = &bluetooth["lent"];
+        if lent.is_object() {
+            let way_in = match lent["open_s"].as_u64() {
+                Some(left) => format!("open for {} more minutes", left.div_ceil(60)),
+                None => String::from("closed (`matter-rs nodes radio open`)"),
+            };
+            out.push_str(&format!(
+                "lent radios: {} of at most {} connected, the way in is {way_in}\n",
+                lent["radios"], lent["max_radios"]
             ));
         }
         if bluetooth["enabled"] == true {
@@ -1443,6 +1484,46 @@ mod tests {
             ),
             "commissioning window of node 2 closed\n"
         );
+    }
+
+    #[test]
+    fn an_opened_way_in_shows_the_address_to_start_the_lending_machine_with() {
+        let open = Request::RadioOpen { minutes: 15 };
+        let path = "/api/v1/controller/bluetooth/proxy/the-secret-of-the-opening";
+        let text = render(
+            &open,
+            &json!({"url": format!("wss://matter.example{path}"), "path": path,
+                    "minutes": 15, "valid_s": 900}),
+        );
+        assert!(
+            text.contains(&format!(
+                "\n  matter-ble-proxy --server wss://matter.example{path}\n"
+            )),
+            "{text}"
+        );
+        assert!(text.starts_with("machines that lend their Bluetooth radio are let in for 15"));
+        assert!(text.contains("shown this once"), "{text}");
+        assert!(text.contains("matter-rs nodes radio close"), "{text}");
+        // Without a configured address the host is left to the operator.
+        let text = render(
+            &open,
+            &json!({"url": null, "path": path, "minutes": 15, "valid_s": 900}),
+        );
+        assert!(
+            text.contains(&format!(
+                "matter-ble-proxy --server ws://<address of the management API>{path}\n"
+            )),
+            "{text}"
+        );
+        assert_eq!(
+            render(
+                &Request::RadioClose,
+                &json!({"closed": true, "was_open": true, "disconnected": 1})
+            ),
+            "no machine is let in any more to lend its Bluetooth radio; 1 disconnected\n"
+        );
+        let refused = Failure::new(ErrorCode::RadioNotEnabled, "no lent radios");
+        assert!(explain(&refused).contains("ble-proxy"));
     }
 
     #[test]

@@ -65,7 +65,7 @@
       "$ref": "#/$defs/ControllerSection"
     },
     "bluetooth": {
-      "description": "Bluetooth LE: the radio the controller finds and commissions devices with that are not\non a network yet. The section's presence switches Bluetooth on. It needs a build with\nthe Cargo feature `ble` and, on Linux, the Bluetooth service of the system (`bluetoothd`),\nwhich the service talks to over D-Bus. The service starts and runs without a usable\nradio: `matter-rs nodes status` and the management API say why Bluetooth is not\navailable, and an adapter that appears later is used without a restart. In bridge mode\nthe section has no effect and the validation says so. Changing it takes a restart.",
+      "description": "Bluetooth LE: the radio the controller finds and commissions devices with that are not\non a network yet. The section's presence switches Bluetooth on. The radio is the one of\nthe machine itself, one that another machine lends (`[bluetooth.proxy]`), or both. The\nmachine's own radio needs a build with the Cargo feature `ble` and, on Linux, the\nBluetooth service of the system (`bluetoothd`), which the service talks to over D-Bus;\na lent radio needs a build with the Cargo feature `ble-proxy`. The service starts and\nruns without a usable radio: `matter-rs nodes status` and the management API say why\nBluetooth is not available, and a radio that appears later is used without a restart.\nIn bridge mode the section has no effect and the validation says so. Changing it takes\na restart.",
       "$ref": "#/$defs/BluetoothSection"
     }
   },
@@ -807,12 +807,34 @@
         },
         "adapter": {
           "type": "string",
-          "description": "The Bluetooth adapter to use, by the name the system gives it, such as `\"hci0\"`\n(`bluetoothctl list` and `hciconfig` show the adapters). Without it the first adapter\nthe Bluetooth service has is used.",
+          "description": "The Bluetooth adapter to use, by the name the system gives it, such as `\"hci0\"`\n(`bluetoothctl list` and `hciconfig` show the adapters). Without it the first adapter\nthe Bluetooth service has is used. Needs a build with the Cargo feature `ble`.",
           "minLength": 1,
           "maxLength": 32
+        },
+        "proxy": {
+          "description": "A radio that another machine lends: a laptop or a small board next to the new device\nruns the program `matter-ble-proxy` and connects to the management API, and the\ncontroller scans and commissions through that machine's Bluetooth. The table's\npresence allows it; nobody can connect until the operator opens the way in for a\nlimited time (`matter-rs nodes radio open`). Needs a build with the Cargo feature\n`ble-proxy` and a served management API (`[management]`).",
+          "$ref": "#/$defs/BluetoothProxySection"
         }
       },
       "description": "Bluetooth LE."
+    },
+    "BluetoothProxySection": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Whether lent radios are accepted. `false` keeps the table and accepts none.",
+          "default": true
+        },
+        "url": {
+          "type": "string",
+          "description": "The address the lending machine reaches the management API at, as that machine sees\nit: `ws://` or `wss://`, a host, and a port and a path prefix where a reverse proxy\nadds them, such as `\"wss://matter.example\"`. It is used for one thing only: opening\nthe way in prints the whole address to give to `matter-ble-proxy`. Without it the path\nis printed and the host is the operator's to add.",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "description": "A Bluetooth radio lent by another machine."
     }
   }
 }
