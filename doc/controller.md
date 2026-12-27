@@ -105,6 +105,8 @@ The commands talk to the running service. Run them as the user of the service or
 | `matter-rs nodes window close <node>` | Closes the commissioning window that is open on the device |
 | `matter-rs nodes admins list <node>` | The administrators the device has now, this controller among them |
 | `matter-rs nodes admins remove <node> <index>` | Removes another administrator from the device after a confirmation; `--yes` skips the question |
+| `matter-rs nodes radio open` | Lets a machine lend its Bluetooth radio and prints the address to start `matter-ble-proxy` with on it, once; `--minutes` says for how long machines are let in (default 15, 1 to 60) ([A radio on another machine](#a-radio-on-another-machine)) |
+| `matter-rs nodes radio close` | Lets no machine in any more and disconnects those that lend their radio |
 
 Every command takes `--config` or `--state-dir` to find the service, and `--json` to print its
 answer as one JSON object; a failure is then `{"error": {"code": ..., "message": ...}}`. The
@@ -242,8 +244,9 @@ available. `matter-rs nodes status` and `GET /api/v1/controller` say it at any t
 
 | `reason` | What it means |
 |---|---|
-| `not-built` | The build has no feature `ble` |
-| `disabled` | There is no `[bluetooth]` section, or it has `enabled = false` |
+| `not-built` | The build has neither the feature `ble` nor `ble-proxy` |
+| `disabled` | There is no `[bluetooth]` section, or it has `enabled = false`; in a build with `ble-proxy` alone also: there is no `[bluetooth.proxy]` |
+| `no-remote-radio` | The controller uses radios that other machines lend, and none is connected ([A radio on another machine](#a-radio-on-another-machine)) |
 | `no-adapter` | BlueZ runs and has no adapter, or not the one `bluetooth.adapter` names |
 | `service-unreachable` | BlueZ or the system's D-Bus does not answer: not installed, not running, or a container |
 | `access-denied` | The system does not let the user of the service talk to BlueZ |
@@ -272,8 +275,189 @@ from the system: `apt install bluez`.
 namespace of the host only, so a BlueZ inside a container (LXC, Docker, Podman) finds no
 adapter, whatever is passed through to it: the state says `no-adapter`, or
 `service-unreachable` where the container has no BlueZ at all. Run the service in a virtual machine that is given
-the adapter (USB passthrough), or on the host. A proxy that lends the radio of another
-machine to a service in a container is planned.
+the adapter (USB passthrough), or on the host, or let another machine lend its radio to the
+service in the container, which is the next section.
+
+## A radio on another machine
+
+The machine the controller runs on is often not where a new device is: it is a server in the
+basement, a container, a virtual machine without a radio. Bluetooth reaches about ten metres.
+So the controller can borrow the radio of a machine that stands next to the device, a laptop
+or a Raspberry Pi, for the minutes a commissioning takes. That machine runs a small program
+that connects to the service and does what it is told: scan, connect to the device, pass
+messages on. Everything else stays where it is: the pairing code, the Wi-Fi password, the
+fabric and the node registry are the controller's, and after the commissioning the device is
+reached over the network and the other machine is no longer needed.
+
+The program is not ours. The service speaks the server side of the
+[BLE proxy protocol](https://github.com/matter-js/matterjs-server/blob/main/docs/ble-proxy-protocol.md)
+of matterjs-server, version 1, so the client that exists for it works unchanged:
+[`matter-ble-proxy`](https://pypi.org/project/matter-ble-proxy/) from PyPI.
+
+**Build and configuration.** The feature is `ble-proxy`, off by default. It needs the
+management API, where the lending machine connects, and brings it along. It does not need
+`ble`: a build without `ble` links no D-Bus code and has lent radios as its only ones. With
+both features the controller uses the radio of its own machine and the lent ones together.
+
+```sh
+cargo build --release --features role-controller,ble-proxy
+```
+
+```toml
+mode = "controller"
+
+[management]
+enabled = true
+listen = "127.0.0.1:8080"          # behind a reverse proxy, see below
+token_file = "/etc/matter-rs/token"
+
+[bluetooth]                        # switches Bluetooth on
+[bluetooth.proxy]                  # accepts radios that other machines lend
+url = "wss://matter.example"       # optional: where those machines reach the management API
+
+[controller.wifi]                  # as with a radio of its own
+ssid = "home"
+password = { file = "/etc/matter-rs/wifi-password" }
+```
+
+`[bluetooth.proxy]` without a served `[management]` is refused when the file is loaded; in a
+build without the feature the table is refused by the name of the feature. Like the rest of
+`[bluetooth]` it is read at start.
+
+**Lending a radio**, step by step:
+
+1. On the machine of the service, open the way in. It prints the address for the other
+   machine, once:
+
+   ```sh
+   matter-rs nodes radio open
+   ```
+
+   ```text
+   machines that lend their Bluetooth radio are let in for 15 minutes
+   On a machine next to the device run:
+     matter-ble-proxy --server wss://matter.example/api/v1/controller/bluetooth/proxy/<secret>
+   ```
+
+   Without `bluetooth.proxy.url` the service does not know under which name it is reached,
+   prints the path and leaves the host to you. The management API does the same with
+   `POST /api/v1/controller/bluetooth/proxy` for a client with the token.
+
+2. On the machine next to the device (Linux with BlueZ, macOS or Windows; Python 3.12 or
+   later), install the client once and start it with that address:
+
+   ```sh
+   pipx install matter-ble-proxy
+   matter-ble-proxy --server wss://matter.example/api/v1/controller/bluetooth/proxy/<secret>
+   ```
+
+3. Back at the service, `matter-rs nodes status` shows `lent radios: 1 of at most 4
+   connected`, and searching and commissioning work as with a radio of the machine:
+
+   ```sh
+   matter-rs nodes discover --over bluetooth
+   matter-rs nodes commission --over bluetooth --label "Plug"
+   ```
+
+4. When the device is commissioned, stop the client (Ctrl-C) or close the way in, which
+   also disconnects every machine that is in:
+
+   ```sh
+   matter-rs nodes radio close
+   ```
+
+**Who is let in.** The published client can be given an address and nothing else, no token.
+The address therefore carries the admission: it ends in a secret of 32 random bytes that is
+made when the way in is opened. Whoever presents it within the time is let in; nobody else
+is, and to everybody else the path looks exactly like one the service does not have. The
+secret is worth nothing after its time (15 minutes unless `--minutes` says otherwise, 60 at
+most), after `radio close`, after the next `radio open`, and after a restart of the service:
+it lives in the memory of the service and nowhere else. A machine that was let in stays
+connected when the time ends; only letting further ones in ends. The management token is not
+used for this route and is never given to the lending machine.
+
+The service never writes the address down: not in its log, not in an error, not in the state
+`nodes status` shows. Two other places do, and are yours to mind. The lending machine: the
+client logs the address it connects to, and the shell keeps the command in its history. And
+a reverse proxy in front of the service, whose access log records request paths unless told
+otherwise (the example below switches it off for this path). That is what the short time is
+for: an address found later opens nothing.
+
+**Behind a reverse proxy with TLS.** The management API speaks plain HTTP and is meant to
+listen on a loopback address with a reverse proxy in front that adds TLS; the lending
+machine then connects with `wss://`. The proxy has to pass the WebSocket upgrade on, which
+most do only when told. With nginx:
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name matter.example;
+    ssl_certificate     /etc/ssl/matter.example.crt;
+    ssl_certificate_key /etc/ssl/matter.example.key;
+
+    # The radio of another machine: a WebSocket, admitted by the secret in its path.
+    location /api/v1/controller/bluetooth/proxy/ {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 120s;   # the service pings every 15 seconds
+        access_log off;            # the path ends in the secret
+    }
+
+    # The rest of the management API, as before.
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+    }
+}
+```
+
+Caddy passes WebSockets on by itself (`reverse_proxy 127.0.0.1:8080`); switch its access log
+off for the path or leave it off. The certificate has to be one the lending machine trusts:
+with a private certificate authority, give the client its root certificate
+(`SSL_CERT_FILE=/path/to/root.pem matter-ble-proxy ...`). Set `bluetooth.proxy.url` to the
+outside address (`wss://matter.example`), so that `radio open` prints the whole address.
+Without a reverse proxy, in a trusted network, the address is `ws://<host>:<port>/...` of
+`management.listen`; then the secret travels in clear text and can be read by anybody on
+the way, for as long as it is valid.
+
+**What the lending machine can see and do.** It carries the messages between the controller
+and the device and can read what is sent in the clear: that a device with a certain
+discriminator is being commissioned, and the first messages of the passcode session. It
+cannot derive the passcode from them, and everything after that is encrypted between the
+controller and the device, end to end: the Wi-Fi password, a Thread dataset, the
+certificates and keys of the fabric pass through it unreadable and unchangeable. What it
+can do is disturb: delay or drop messages, refuse to connect, or report a device that is
+not there, each of which ends that commissioning with an error and nothing else. It is
+never given the pairing code, the management token or anything of the controller's state.
+Lend the radio of a machine you would also let commission the device by hand.
+
+**What the service does not trust.** Whatever the client sends is bounded and checked: a
+message that is too large or is none of the protocol closes that client's connection and no
+other, and never stops the service. At most four machines are connected at a time, a client
+that does not answer for 45 seconds is dropped, and a command that is not answered within a
+minute fails.
+
+**Several machines.** All connected machines scan. A device belongs to the machine that
+reported it first, and the connection to it goes through that one; if that machine goes
+away, the device passes to the next one that has seen it. With the feature `ble` as well,
+the radio of the service's own machine takes part in the same way.
+
+**When the lending machine goes away** in the middle of a commissioning (its program is
+stopped, the laptop is closed, the network between them breaks), the commissioning fails at
+the step it was in with `commissioning_failed` and says that the Bluetooth radio went away
+because the machine that lent it is no longer connected. The device is left commissionable,
+nothing of the attempt remains in the controller, and other commissionings and the other
+machines are not affected. Connect a machine again and repeat it. One moment is different: once the
+device has been told to join its network, the radio is no longer needed, and a device with a
+single radio drops Bluetooth then anyway. A machine that goes away from that moment on
+changes nothing: the controller looks for the device on the network and completes the
+commissioning there, or, if the device never got there, ends it with `network_refused`. What
+a device keeps of a commissioning that broke off is the device's own business: most take a
+new one at once, some only after their fail-safe timer has run out, a minute or so later.
+With no machine connected at all, a search over Bluetooth alone is refused with
+`bluetooth_unavailable` and the reason `no-remote-radio`; a search over both goes on over
+the network.
 
 ## Showing nodes to the outside
 

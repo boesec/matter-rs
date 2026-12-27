@@ -15,13 +15,18 @@ themselves are described in [ARCHITECTURE.md](../ARCHITECTURE.md#9-cargo-feature
 | Controller | `--features role-controller` | The full bridge and the controller | A controller whose devices are also shown on MQTT |
 | Minimal controller | `--no-default-features --features role-controller` | The bridge and the controller: no MQTT, no adapter, no journal or JSON logging, no schema export | A controller for devices on the IP network that needs no broker |
 
-The management API (`mgmt-api`), the web UI (`ui`), Bluetooth (`ble`) and the process adapter (`adapter-process`)
+The management API (`mgmt-api`), the web UI (`ui`), Bluetooth (`ble`), a lent Bluetooth radio
+(`ble-proxy`) and the process adapter (`adapter-process`)
 are part of no other build; add them to the feature list of any build that needs them.
 Bluetooth goes with either controller build (`--features role-controller,ble`): the controller
 then also finds new Wi-Fi devices over the Bluetooth service of Linux and gives them their
 network, see [Bluetooth](controller.md#bluetooth). It is the only part that brings D-Bus code,
 1.0 to 1.3 MB of binary depending on the target; the [release packages](#release-packages) have
-it. The process adapter is left out on purpose: with it, the configuration can name a program for the
+it. A controller that runs where there is no Bluetooth, in a container for example, borrows the
+radio of a machine next to the new device instead (`--features role-controller,ble-proxy`,
+see [A radio on another machine](controller.md#a-radio-on-another-machine)); that feature
+brings the management API with WebSockets and no D-Bus code, and goes together with `ble`.
+The process adapter is left out on purpose: with it, the configuration can name a program for the
 service to start. The sizes of the builds are kept within the budgets
 of [`footprint.toml`](../footprint.toml).
 

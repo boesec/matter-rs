@@ -28,6 +28,8 @@
 //! | `remove` | `node`, `wait_s` (optional) | how the removal ended, or that it still runs |
 //! | `window_open` | `node`, `minutes` (optional, 3 to 15) | the pairing codes of the window, once |
 //! | `window_close` | `node` | that the window is closed |
+//! | `radio_open` | `minutes` (optional, 1 to 60) | the address a machine that lends its Bluetooth radio connects to, once |
+//! | `radio_close` | – | that nobody is let in any more, and how many machines were connected |
 //! | `admins` | `node` | the administrators the device has, read from it now |
 //! | `admin_remove` | `node`, `fabric_index`, `vendor_id`, `fabric_id` | the administrator that was removed |
 //! | `exposure` | `node` | how the node is shown to the outside: settings, parts, endpoints that are none |
@@ -52,6 +54,11 @@
 //! The answer to `window_open` is the one answer that carries a secret: the pairing codes of
 //! the window the controller opened on a device, which exist for that window alone. They go
 //! to whoever asked, once, and are kept nowhere; no later answer repeats them.
+//!
+//! The answer to `radio_open` carries a secret in the same way: the address a machine that
+//! lends its Bluetooth radio connects to ends in a secret that is made for this opening and
+//! is worth nothing when its time is over, when the way in is closed or opened again, and
+//! when the service stops.
 //!
 //! `admin_remove` takes the vendor id and the fabric id of the administrator next to its
 //! index as the confirmation of the removal: the index alone names whatever the device has
@@ -98,6 +105,16 @@ pub const MIN_WINDOW_MINUTES: u64 = 3;
 /// The longest time a commissioning window on a device stays open, in minutes, and the
 /// default.
 pub const MAX_WINDOW_MINUTES: u64 = 15;
+
+/// The shortest time machines that lend their Bluetooth radio are let in, in minutes.
+pub const MIN_RADIO_MINUTES: u64 = 1;
+
+/// The longest time machines that lend their Bluetooth radio are let in, in minutes.
+pub const MAX_RADIO_MINUTES: u64 = 60;
+
+/// The time machines that lend their Bluetooth radio are let in when the request names
+/// none, in minutes.
+pub const DEFAULT_RADIO_MINUTES: u64 = 15;
 
 /// The largest fabric index a device hands out.
 pub const MAX_FABRIC_INDEX: u64 = 254;
@@ -426,6 +443,15 @@ pub enum Request {
     },
     /// Close the commissioning window that is open on a node.
     WindowClose(u64),
+    /// Let machines in that lend their Bluetooth radio. The answer carries the address
+    /// they connect to, with its secret.
+    RadioOpen {
+        /// For how long they are let in: [`MIN_RADIO_MINUTES`] to [`MAX_RADIO_MINUTES`].
+        minutes: u64,
+    },
+    /// Let no machine in any more that lends its Bluetooth radio, and end the connections
+    /// of those that are in.
+    RadioClose,
     /// The administrators a node has: the fabrics the device is on.
     Admins(u64),
     /// Remove another administrator from a node.
@@ -518,6 +544,9 @@ pub enum ErrorCode {
     ExposureChanged,
     /// Bluetooth was asked for and cannot be used; `reason` and the message say why.
     BluetoothUnavailable,
+    /// A machine was to lend its Bluetooth radio, and the service accepts none: the build
+    /// or the configuration has no part for it.
+    RadioNotEnabled,
     /// Bluetooth was looked at and no device with the discriminator of the pairing code was
     /// seen there.
     DeviceNotFound,
@@ -531,7 +560,7 @@ pub enum ErrorCode {
 
 impl ErrorCode {
     /// Every code.
-    pub const ALL: [ErrorCode; 32] = [
+    pub const ALL: [ErrorCode; 33] = [
         Self::InvalidRequest,
         Self::UnsupportedVersion,
         Self::Forbidden,
@@ -560,6 +589,7 @@ impl ErrorCode {
         Self::TopicTaken,
         Self::ExposureChanged,
         Self::BluetoothUnavailable,
+        Self::RadioNotEnabled,
         Self::DeviceNotFound,
         Self::NetworkCredentialsMissing,
         Self::NetworkRefused,
@@ -598,6 +628,7 @@ impl ErrorCode {
             Self::TopicTaken => "topic_taken",
             Self::ExposureChanged => "exposure_changed",
             Self::BluetoothUnavailable => "bluetooth_unavailable",
+            Self::RadioNotEnabled => "radio_not_enabled",
             Self::DeviceNotFound => "device_not_found",
             Self::NetworkCredentialsMissing => "network_credentials_missing",
             Self::NetworkRefused => "network_refused",
@@ -904,6 +935,21 @@ pub fn request_from(op: &str, arguments: &Map<String, Value>) -> Result<Request,
             },
         }),
         "window_close" => node(arguments).map(Request::WindowClose),
+        "radio_open" => Ok(Request::RadioOpen {
+            minutes: match arguments.get("minutes") {
+                None | Some(Value::Null) => DEFAULT_RADIO_MINUTES,
+                Some(value) => value
+                    .as_u64()
+                    .filter(|minutes| (MIN_RADIO_MINUTES..=MAX_RADIO_MINUTES).contains(minutes))
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "`minutes` must be a whole number from {MIN_RADIO_MINUTES} to \
+                             {MAX_RADIO_MINUTES}"
+                        ))
+                    })?,
+            },
+        }),
+        "radio_close" => Ok(Request::RadioClose),
         "admins" => node(arguments).map(Request::Admins),
         "admin_remove" => {
             let node = node(arguments)?;
@@ -1064,6 +1110,11 @@ pub fn request_line(request: &Request) -> String {
             put("op", json!("window_close"));
             put("node", json!(node));
         }
+        Request::RadioOpen { minutes } => {
+            put("op", json!("radio_open"));
+            put("minutes", json!(minutes));
+        }
+        Request::RadioClose => put("op", json!("radio_close")),
         Request::Admins(node) => {
             put("op", json!("admins"));
             put("node", json!(node));
@@ -1325,6 +1376,9 @@ mod tests {
                 minutes: 3,
             },
             Request::WindowClose(17),
+            Request::RadioOpen { minutes: 1 },
+            Request::RadioOpen { minutes: 60 },
+            Request::RadioClose,
             Request::Admins(u64::MAX),
             Request::AdminRemove {
                 node: 17,
@@ -1492,6 +1546,10 @@ mod tests {
             r#"{"v":1,"op":"window_open","node":4,"minutes":7.5}"#,
             r#"{"v":1,"op":"window_open","node":4,"minutes":"15"}"#,
             r#"{"v":1,"op":"window_close"}"#,
+            r#"{"v":1,"op":"radio_open","minutes":0}"#,
+            r#"{"v":1,"op":"radio_open","minutes":61}"#,
+            r#"{"v":1,"op":"radio_open","minutes":1.5}"#,
+            r#"{"v":1,"op":"radio_open","minutes":"15"}"#,
             r#"{"v":1,"op":"admins"}"#,
             r#"{"v":1,"op":"admin_remove","node":4}"#,
             r#"{"v":1,"op":"admin_remove","node":4,"fabric_index":0}"#,

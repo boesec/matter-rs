@@ -424,6 +424,8 @@ mod tests {
                     policy: AttestationPolicy::strict(),
                     radio: crate::controller::Radio::Disabled,
                     wifi: None,
+                    #[cfg(feature = "ble-proxy")]
+                    lent: None,
                 },
                 None,
             );

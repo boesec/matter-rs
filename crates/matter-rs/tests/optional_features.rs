@@ -169,6 +169,7 @@ fn features_list_the_optional_parts() {
         cfg!(feature = "adapter-process")
     );
     assert_eq!(listed.contains(&"ble"), cfg!(feature = "ble"));
+    assert_eq!(listed.contains(&"ble-proxy"), cfg!(feature = "ble-proxy"));
 }
 
 /// A starter configuration with a process adapter.
@@ -474,19 +475,23 @@ fn bluetooth_config(directory: &Path, tables: &str) -> PathBuf {
 /// A build without Bluetooth refuses the section and the default network, each by the name
 /// of the feature, and never shows the password. It still has the options of the command
 /// line, which the running service answers.
-#[cfg(all(feature = "role-controller", not(feature = "ble")))]
+#[cfg(all(
+    feature = "role-controller",
+    not(feature = "ble"),
+    not(feature = "ble-proxy")
+))]
 #[test]
 fn bluetooth_needs_the_feature() {
     for (directory, tables, named) in [
         (
             scratch("bluetooth-refused"),
             "[bluetooth]\n",
-            "the `[bluetooth]` section needs the Cargo feature `ble`",
+            "the `[bluetooth]` section needs the Cargo feature `ble` or `ble-proxy`",
         ),
         (
             scratch("wifi-refused"),
             "[controller.wifi]\nssid = \"home\"\npassword = \"a-password-in-the-file\"\n",
-            "`[controller.wifi]` needs the Cargo feature `ble`",
+            "`[controller.wifi]` needs the Cargo feature `ble` or `ble-proxy`",
         ),
     ] {
         let path = bluetooth_config(&directory, tables);
@@ -504,7 +509,83 @@ fn bluetooth_needs_the_feature() {
         let _ = fs::remove_dir_all(&directory);
     }
     let listed = text(&run(matter_rs().arg("features")).stdout);
-    assert!(!listed.lines().any(|line| line == "ble"), "{listed}");
+    assert!(
+        !listed.lines().any(|line| line.starts_with("ble")),
+        "{listed}"
+    );
+}
+
+/// Each of the two radios is refused by the name of its own feature in a build that has
+/// only the other one: the radio of this machine without `ble`, radios lent by other
+/// machines without `ble-proxy`.
+#[cfg(any(feature = "ble", feature = "ble-proxy"))]
+#[test]
+fn each_radio_needs_its_own_feature() {
+    let (tables, named) = if cfg!(all(feature = "ble", feature = "ble-proxy")) {
+        return;
+    } else if cfg!(feature = "ble") {
+        (
+            "[bluetooth.proxy]\n",
+            "`[bluetooth.proxy]` needs the Cargo feature `ble-proxy`",
+        )
+    } else {
+        (
+            "[bluetooth]\nadapter = \"hci0\"\n",
+            "needs the Cargo feature `ble`,",
+        )
+    };
+    let directory = scratch("radio-refused");
+    let path = bluetooth_config(&directory, tables);
+    for command in ["validate", "run"] {
+        let output = if command == "validate" {
+            run(matter_rs().arg("validate").arg(&path))
+        } else {
+            run(matter_rs().arg("--config").arg(&path).arg("run"))
+        };
+        assert_eq!(output.status.code(), Some(1), "{}", describe(&output));
+        assert!(describe(&output).contains(named), "{}", describe(&output));
+    }
+    let _ = fs::remove_dir_all(&directory);
+}
+
+/// With the feature for lent radios the table is accepted together with the management
+/// API that carries their connections, the default network too, and refused without the
+/// API, which it names.
+#[cfg(feature = "ble-proxy")]
+#[test]
+fn lent_radios_are_accepted_with_the_feature() {
+    let directory = scratch("lent-radios-accepted");
+    let tables = "[bluetooth.proxy]\nurl = \"wss://matter.example.net\"\n\n[controller.wifi]\n\
+                  ssid = \"home\"\npassword = \"a-password-in-the-file\"\n";
+    let path = bluetooth_config(&directory, tables);
+    let output = run(matter_rs().arg("validate").arg(&path));
+    assert_eq!(output.status.code(), Some(1), "{}", describe(&output));
+    assert!(
+        describe(&output).contains("[management]"),
+        "{}",
+        describe(&output)
+    );
+
+    let text_of_file = fs::read_to_string(&path).expect("read the configuration");
+    fs::write(
+        &path,
+        format!("{text_of_file}\n[management]\nenabled = true\nlisten = \"127.0.0.1:0\"\n"),
+    )
+    .expect("write the configuration");
+    let output = run(matter_rs().arg("validate").arg(&path));
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    assert!(
+        !describe(&output).contains("a-password-in-the-file"),
+        "{}",
+        describe(&output)
+    );
+    let listed = text(&run(matter_rs().arg("features")).stdout);
+    assert!(listed.lines().any(|line| line == "ble-proxy"), "{listed}");
+    let help = text(&run(matter_rs().args(["nodes", "radio", "--help"])).stdout);
+    for command in ["open", "close"] {
+        assert!(help.contains(command), "{help}");
+    }
+    let _ = fs::remove_dir_all(&directory);
 }
 
 /// With the feature the section and the default network are accepted.

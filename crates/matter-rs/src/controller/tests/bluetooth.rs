@@ -131,6 +131,7 @@ async fn the_state_says_why_bluetooth_cannot_be_used_and_when_it_can_again() {
             "reason": null,
             "message": null,
             "default_wifi": false,
+            "lent": null,
         })
     );
     // Each thing that can be wrong with the system has its own name, and the controller
@@ -143,6 +144,11 @@ async fn the_state_says_why_bluetooth_cannot_be_used_and_when_it_can_again() {
             "does not answer",
         ),
         (BluetoothFault::AccessDenied, "access-denied", "D-Bus"),
+        (
+            BluetoothFault::NoRemoteRadio,
+            "no-remote-radio",
+            "matter-rs nodes radio open",
+        ),
         (BluetoothFault::Failed, "failed", "log"),
     ] {
         world.fake.set_bluetooth(BluetoothState::Unavailable(fault));
@@ -427,4 +433,87 @@ async fn the_wifi_network_is_in_no_log_line_answer_state_or_debug_output() {
         assert!(!log.contains(secret), "a log line holds {secret}: {log}");
         assert!(!shown.contains(secret), "an answer holds {secret}: {shown}");
     }
+}
+
+/// A service that accepts no lent radios says so to whoever wants to open the way in, and
+/// names what is missing: the part of the configuration, or the feature of the build.
+#[tokio::test(start_paused = true)]
+async fn lent_radios_are_refused_by_name_where_the_service_accepts_none() {
+    let world = World::new();
+    let host = world.start_with(with_radio(false)).await;
+    let service = host.service();
+    for request in [Request::RadioOpen { minutes: 15 }, Request::RadioClose] {
+        let refused = service.call(request).await.expect_err("no lent radios");
+        assert_eq!(refused.code, ErrorCode::RadioNotEnabled);
+        let missing = if cfg!(feature = "ble-proxy") {
+            "[bluetooth.proxy]"
+        } else {
+            "Cargo feature `ble-proxy`"
+        };
+        assert!(refused.message.contains(missing), "{}", refused.message);
+    }
+    assert!(bluetooth(&service).await["lent"].is_null());
+    host.stop().await;
+}
+
+/// The way in for machines that lend their radio is opened and closed through the service:
+/// the answer to the opening carries the address with its secret, and nothing else ever
+/// does, neither the state nor the debug output of the settings.
+#[cfg(feature = "ble-proxy")]
+#[tokio::test(start_paused = true)]
+async fn the_way_in_for_lent_radios_is_opened_and_closed_through_the_service() {
+    let world = World::new();
+    let lent = crate::lent_radio::LentRadios::new(None);
+    let host = world
+        .start_with(Settings {
+            lent: Some(lent.clone()),
+            ..with_radio(false)
+        })
+        .await;
+    let service = host.service();
+    assert_eq!(
+        bluetooth(&service).await["lent"],
+        json!({"open": false, "open_s": null, "radios": 0, "links": 0, "max_radios": 4})
+    );
+
+    let opened = service
+        .call(Request::RadioOpen { minutes: 5 })
+        .await
+        .expect("the way in opens");
+    let path = opened["path"].as_str().expect("a path");
+    let secret = path.rsplit('/').next().expect("a last segment");
+    assert_eq!(opened["minutes"], 5);
+    assert!(opened["url"].is_null(), "no address is configured");
+    // The secret of the answer is the one the route lets in with.
+    drop(lent.hub().admit(secret).expect("the secret lets in"));
+
+    let state = service.call(Request::State).await.expect("the state");
+    assert_eq!(state["bluetooth"]["lent"]["open"], true, "{state}");
+    assert_eq!(state["bluetooth"]["lent"]["open_s"], 300, "{state}");
+    assert!(!state.to_string().contains(secret), "{state}");
+    assert!(!format!("{lent:?}").contains(secret));
+
+    // Its time ends by itself.
+    tokio::time::sleep(Duration::from_secs(301)).await;
+    assert_eq!(bluetooth(&service).await["lent"]["open"], false);
+    assert!(lent.hub().admit(secret).is_err());
+
+    // Closing takes the address back at once.
+    let again = service
+        .call(Request::RadioOpen { minutes: 60 })
+        .await
+        .expect("the way in opens again");
+    let secret = again["path"]
+        .as_str()
+        .and_then(|path| path.rsplit('/').next())
+        .expect("a path")
+        .to_owned();
+    let closed = service.call(Request::RadioClose).await.expect("closed");
+    assert_eq!(
+        closed,
+        json!({"closed": true, "was_open": true, "disconnected": 0})
+    );
+    assert!(lent.hub().admit(&secret).is_err());
+    assert_eq!(bluetooth(&service).await["lent"]["open"], false);
+    host.stop().await;
 }

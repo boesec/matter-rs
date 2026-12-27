@@ -145,6 +145,9 @@ pub(crate) struct Settings {
     /// The Wi-Fi network a device found over Bluetooth is given when its commissioning
     /// names none. Its `Debug` output shows neither the name nor the password.
     pub(crate) wifi: Option<NetworkCredentials>,
+    /// The radios other machines lend, where the configuration accepts them.
+    #[cfg(feature = "ble-proxy")]
+    pub(crate) lent: Option<crate::lent_radio::LentRadios>,
 }
 
 /// What the build and the configuration say about Bluetooth.
@@ -154,7 +157,7 @@ pub(crate) struct Settings {
     reason = "a build has Bluetooth or it has not: each one constructs its own variants"
 )]
 pub(crate) enum Radio {
-    /// The build has no Bluetooth (Cargo feature `ble`).
+    /// The build has no Bluetooth (Cargo features `ble` and `ble-proxy`).
     NotBuilt,
     /// The configuration does not switch Bluetooth on.
     Disabled,
@@ -168,23 +171,30 @@ pub(crate) enum Radio {
 impl Radio {
     /// What the configuration says about Bluetooth in this build.
     #[cfg_attr(
-        not(feature = "ble"),
+        not(any(feature = "ble", feature = "ble-proxy")),
         allow(
             unused_variables,
             reason = "a build without Bluetooth has no such section"
         )
     )]
     pub(crate) fn configured(config: &matter_rs_config::Config) -> Self {
-        #[cfg(feature = "ble")]
+        #[cfg(any(feature = "ble", feature = "ble-proxy"))]
         {
             match &config.bluetooth {
-                Some(bluetooth) if bluetooth.enabled => Self::Enabled {
-                    adapter: bluetooth.adapter.clone(),
-                },
+                // A build without a radio of its own has one only where lent ones are
+                // accepted.
+                Some(bluetooth)
+                    if bluetooth.enabled
+                        && (cfg!(feature = "ble") || bluetooth.proxy.is_some()) =>
+                {
+                    Self::Enabled {
+                        adapter: bluetooth.adapter.clone(),
+                    }
+                }
                 _ => Self::Disabled,
             }
         }
-        #[cfg(not(feature = "ble"))]
+        #[cfg(not(any(feature = "ble", feature = "ble-proxy")))]
         {
             Self::NotBuilt
         }
@@ -196,11 +206,18 @@ impl Radio {
         match self {
             Self::NotBuilt => Some((
                 "not-built",
-                "this build has no Bluetooth (Cargo feature `ble`)",
+                "this build has no Bluetooth (Cargo feature `ble` for the radio of this \
+                 machine, `ble-proxy` for one that another machine lends)",
             )),
             Self::Disabled => Some((
                 "disabled",
-                "Bluetooth is not switched on: add a `[bluetooth]` section to the configuration",
+                if cfg!(feature = "ble") {
+                    "Bluetooth is not switched on: add a `[bluetooth]` section to the \
+                     configuration"
+                } else {
+                    "Bluetooth is not switched on: this build uses radios that other machines \
+                     lend, so add `[bluetooth]` and `[bluetooth.proxy]` to the configuration"
+                },
             )),
             Self::Enabled { .. } => None,
         }
@@ -223,6 +240,11 @@ fn fault_advice(fault: BluetoothFault) -> &'static str {
         BluetoothFault::AccessDenied => {
             "the system does not let the service use Bluetooth: its user may not talk to \
              BlueZ over D-Bus (the package ships a D-Bus policy for the user `matter-rs`)"
+        }
+        BluetoothFault::NoRemoteRadio => {
+            "no machine that lends its Bluetooth radio is connected: `matter-rs nodes radio \
+             open` prints the address to start `matter-ble-proxy` with on a machine next to \
+             the device"
         }
         BluetoothFault::NotSupported => {
             "the service has no Bluetooth radio on this platform: it uses the Bluetooth \
@@ -644,6 +666,8 @@ impl ControllerService {
             }
             Request::WindowOpen { node, minutes } => self.open_window(node, minutes).await,
             Request::WindowClose(node) => self.close_window(node).await,
+            Request::RadioOpen { minutes } => self.lend(Some(minutes)),
+            Request::RadioClose => self.lend(None),
             Request::Admins(node) => self.admins(node).await,
             Request::AdminRemove {
                 node,
@@ -773,6 +797,50 @@ impl ControllerService {
             "administrator removed from a node"
         );
         Ok(json!({ "node": node, "removed": view::admin(&removed) }))
+    }
+
+    /// The radios other machines lend.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::RadioNotEnabled`] when the build or the configuration accepts none.
+    #[cfg(feature = "ble-proxy")]
+    fn lent_radios(&self) -> Result<&crate::lent_radio::LentRadios, Failure> {
+        self.shared.settings.lent.as_ref().ok_or_else(|| {
+            Failure::new(
+                ErrorCode::RadioNotEnabled,
+                "the service accepts no lent Bluetooth radios: add `[bluetooth]` and \
+                 `[bluetooth.proxy]` to the configuration and restart it",
+            )
+        })
+    }
+
+    /// Lets machines in that lend their Bluetooth radio, or lets nobody in any more.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::RadioNotEnabled`] when the build or the configuration accepts none.
+    #[cfg(feature = "ble-proxy")]
+    fn lend(&self, minutes: Option<u64>) -> Result<Value, Failure> {
+        let radios = self.lent_radios()?;
+        match minutes {
+            Some(minutes) => radios.open(minutes),
+            None => Ok(radios.close()),
+        }
+    }
+
+    /// A build without the feature has no lent radios, and says so.
+    #[cfg(not(feature = "ble-proxy"))]
+    #[allow(
+        clippy::unused_self,
+        clippy::unnecessary_wraps,
+        reason = "the same call as in a build that has lent radios"
+    )]
+    fn lend(&self, _minutes: Option<u64>) -> Result<Value, Failure> {
+        Err(Failure::new(
+            ErrorCode::RadioNotEnabled,
+            "this build accepts no lent Bluetooth radios (Cargo feature `ble-proxy`)",
+        ))
     }
 
     /// Where a request looks that says `over`, or nothing: both ways where Bluetooth is
@@ -972,7 +1040,25 @@ impl ControllerService {
             "message": unavailable.map(|(_, message)| message),
             // Whether a default network is configured; which one is not said here.
             "default_wifi": settings.wifi.is_some(),
+            // The radios other machines lend; `null` where none are accepted.
+            "lent": self.lent_status(),
         })
+    }
+
+    /// What the lent radios say about themselves; `null` where none are accepted.
+    fn lent_status(&self) -> Value {
+        #[cfg(feature = "ble-proxy")]
+        {
+            self.shared
+                .settings
+                .lent
+                .as_ref()
+                .map_or(Value::Null, crate::lent_radio::LentRadios::status)
+        }
+        #[cfg(not(feature = "ble-proxy"))]
+        {
+            Value::Null
+        }
     }
 
     /// The controller's state and capacity. Always answers, also when the controller is not
@@ -1304,6 +1390,7 @@ pub(crate) async fn start(
     storage: Arc<dyn Storage>,
     state_dir: &std::path::Path,
     outward: Outward,
+    #[cfg(feature = "ble-proxy")] lent: Option<crate::lent_radio::LentRadios>,
 ) -> Started {
     use matter_rs_engine::Engine as _;
 
@@ -1314,12 +1401,14 @@ pub(crate) async fn start(
         fabric_label: section.fabric_label.clone(),
         policy: section.attestation.policy.clone(),
         radio: Radio::configured(config),
-        #[cfg(feature = "ble")]
+        #[cfg(any(feature = "ble", feature = "ble-proxy"))]
         wifi: section.wifi.as_ref().map(|wifi| {
             NetworkCredentials::wifi(wifi.ssid.clone(), wifi.password.expose().clone())
         }),
-        #[cfg(not(feature = "ble"))]
+        #[cfg(not(any(feature = "ble", feature = "ble-proxy")))]
         wifi: None,
+        #[cfg(feature = "ble-proxy")]
+        lent,
     };
     let trust = trust::Trust::new(
         &section.attestation,

@@ -141,6 +141,7 @@ pub(crate) fn start(
     path: &Path,
     window: NodeWindow,
     #[cfg(feature = "role-controller")] controller: Option<crate::controller::ControllerService>,
+    #[cfg(feature = "ble-proxy")] lent: Option<crate::lent_radio::LentRadios>,
 ) -> Running {
     info!(
         address = %server.local_addr(),
@@ -165,6 +166,8 @@ pub(crate) fn start(
         window,
         #[cfg(feature = "role-controller")]
         controller,
+        #[cfg(feature = "ble-proxy")]
+        lent,
     });
     let (stop, stopped) = oneshot::channel::<()>();
     let task = tokio::spawn(async move {
@@ -204,6 +207,9 @@ struct ServiceSource {
     /// The controller; `None` in bridge mode.
     #[cfg(feature = "role-controller")]
     controller: Option<crate::controller::ControllerService>,
+    /// The radios other machines lend; `None` where the configuration accepts none.
+    #[cfg(feature = "ble-proxy")]
+    lent: Option<crate::lent_radio::LentRadios>,
 }
 
 /// A reload report as the management API carries it.
@@ -384,6 +390,11 @@ impl ManagementSource for ServiceSource {
                 details: failure.details,
             })
         })
+    }
+
+    #[cfg(feature = "ble-proxy")]
+    fn lent_radios(&self) -> Option<matter_rs_ble_proxy::Hub> {
+        self.lent.as_ref().map(|lent| lent.hub().clone())
     }
 
     fn reload(&self) -> BoxFuture<'_, Result<ReloadReport, Unavailable>> {

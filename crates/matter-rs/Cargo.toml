@@ -79,6 +79,21 @@ ble = [
     "matter-rs-engine-rsmatter/ble",
     "matter-rs-config/ble",
 ]
+# A Bluetooth radio lent by another machine: a laptop or a small board next to the new device
+# runs a client of the BLE proxy protocol (`matter-ble-proxy`), connects to the management
+# API, and the controller scans and commissions through its radio (`[bluetooth.proxy]`,
+# `matter-rs nodes radio open`). Off by default. It works without `ble` and then links no
+# D-Bus code; with both, the controller uses the radio of the machine and the lent ones. It
+# needs the management API, where the lending machine connects, and adds WebSockets to it. A
+# build without it contains none of it and refuses the table, naming the feature.
+ble-proxy = [
+    "role-controller",
+    "mgmt-api",
+    "dep:matter-rs-ble-proxy",
+    "matter-rs-engine-rsmatter/ble-transport",
+    "matter-rs-config/ble-proxy",
+    "matter-rs-mgmt-api/ble-proxy",
+]
 # Adapters: `adapter-<name>`. Each one pulls in its adapter crate and its config section.
 adapter-mqtt = ["dep:matter-rs-adapter-mqtt", "matter-rs-config/adapter-mqtt"]
 # The process adapter (`kind = "process"`): the service starts a program of the user's and
@@ -128,6 +143,7 @@ matter-rs-engine-rsmatter = { workspace = true }
 matter-rs-bridge = { workspace = true, features = ["std"], optional = true }
 matter-rs-controller = { workspace = true, features = ["std"], optional = true }
 matter-rs-paa = { workspace = true, optional = true }
+matter-rs-ble-proxy = { workspace = true, optional = true }
 matter-rs-adapter-api = { workspace = true, features = ["std"] }
 matter-rs-adapter-mqtt = { workspace = true, optional = true }
 matter-rs-adapter-process = { workspace = true, optional = true }
