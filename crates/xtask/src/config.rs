@@ -1,5 +1,6 @@
-//! The budget file `footprint.toml`: the build profiles, the targets, the engine example and
-//! the budgets, how it is read and checked, and how `--bless` writes it back.
+//! The budget file `footprint.toml`: the build profiles, the targets, the engine example, the
+//! budgets and the reference values, how it is read and checked, and how `--bless` and
+//! `--bless-references` write it back.
 //!
 //! The file is ours, so it is read strictly: unknown keys are refused, because a misspelt
 //! budget key would otherwise silently turn a budget into "measure only". TOML has no `null`;
@@ -54,7 +55,8 @@ pub(crate) struct Profile {
     pub(crate) budget: BTreeMap<String, Budget>,
 }
 
-/// The budgets of one subject on one target; `None` is "measure only".
+/// The budgets of one subject on one target (`None` is "measure only") and the reference values
+/// that jumps are measured against (`None` is "no reference").
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Budget {
@@ -64,6 +66,12 @@ pub(crate) struct Budget {
     pub(crate) max_rss_bytes: Option<u64>,
     /// The heap peak the counting allocator reports.
     pub(crate) max_heap_peak_bytes: Option<u64>,
+    /// The reference size of the stripped binary.
+    pub(crate) reference_binary_bytes: Option<u64>,
+    /// The reference resident set size.
+    pub(crate) reference_rss_bytes: Option<u64>,
+    /// The reference heap peak.
+    pub(crate) reference_heap_peak_bytes: Option<u64>,
 }
 
 /// The engine example with bridged devices: the stand-in for the service with devices until
@@ -135,6 +143,25 @@ impl Budget {
             Metric::Rss => self.max_rss_bytes,
             Metric::HeapPeak => self.max_heap_peak_bytes,
             Metric::RssHighWater => None,
+        }
+    }
+
+    /// The reference value for `metric`; the peak RSS has none.
+    pub(crate) fn reference(&self, metric: Metric) -> Option<u64> {
+        match metric {
+            Metric::BinarySize => self.reference_binary_bytes,
+            Metric::Rss => self.reference_rss_bytes,
+            Metric::HeapPeak => self.reference_heap_peak_bytes,
+            Metric::RssHighWater => None,
+        }
+    }
+
+    fn set_reference(&mut self, metric: Metric, value: u64) {
+        match metric {
+            Metric::BinarySize => self.reference_binary_bytes = Some(value),
+            Metric::Rss => self.reference_rss_bytes = Some(value),
+            Metric::HeapPeak => self.reference_heap_peak_bytes = Some(value),
+            Metric::RssHighWater => {}
         }
     }
 
@@ -242,13 +269,17 @@ impl Footprint {
                         "profile {name}: {target} is neither the host target nor a cross target"
                     ));
                 }
-                if budget.max_heap_peak_bytes.is_some() {
+                if budget.max_heap_peak_bytes.is_some()
+                    || budget.reference_heap_peak_bytes.is_some()
+                {
                     return Err(format!(
                         "profile {name}: the service binary's heap peak is not measured yet; \
-                         only the example has max_heap_peak_bytes"
+                         only the example has a heap peak budget and reference"
                     ));
                 }
-                if *target != self.host_target && budget.max_rss_bytes.is_some() {
+                if *target != self.host_target
+                    && (budget.max_rss_bytes.is_some() || budget.reference_rss_bytes.is_some())
+                {
                     return Err(format!(
                         "profile {name}: {target} is a cross target, only its binary size is measured"
                     ));
@@ -309,74 +340,91 @@ impl Footprint {
                 ));
             }
         }
-        if scale.example_budget.max_binary_bytes.is_some()
-            || scale.profile_budget.max_binary_bytes.is_some()
+        if [&scale.example_budget, &scale.profile_budget]
+            .iter()
+            .any(|budget| {
+                budget.max_binary_bytes.is_some() || budget.reference_binary_bytes.is_some()
+            })
         {
             return Err(String::from(
                 "scale: the binaries are those of the other cases; only memory is budgeted",
             ));
         }
-        if scale.profile_budget.max_heap_peak_bytes.is_some() {
+        if scale.profile_budget.max_heap_peak_bytes.is_some()
+            || scale.profile_budget.reference_heap_peak_bytes.is_some()
+        {
             return Err(String::from(
                 "scale: the service binary's heap peak is not measured yet; only the example \
-                 has max_heap_peak_bytes",
+                 has a heap peak budget and reference",
             ));
         }
         Ok(())
     }
 
-    /// Writes the budgets of every measured row: its value plus `margin_percent`, rounded up to
-    /// a whole KiB. Budgets of what was not measured stay as they are; the peak RSS is never
-    /// budgeted.
+    /// Writes the budgets of the engine example, in both its cases: each measured value plus
+    /// `margin_percent`, rounded up to a whole KiB. The limits of the service profiles are fixed
+    /// by a decision, not by a measurement, so they are never written. Budgets of what was not
+    /// measured stay as they are; the peak RSS is never budgeted.
     pub(crate) fn bless(&mut self, rows: &[Row], margin_percent: u32) {
+        let example_subject = self.example.name.clone();
+        let scale_subject = self
+            .scale
+            .as_ref()
+            .map(|scale| scale.example_subject(&self.example));
         for row in rows {
+            let of_example =
+                row.subject == example_subject || Some(&row.subject) == scale_subject.as_ref();
             let Some(value) = row.value else { continue };
-            if row.metric == Metric::RssHighWater {
+            if !of_example {
                 continue;
             }
-            let budget = with_margin(value, margin_percent);
-            if row.subject == self.example.name {
-                if row.target == self.host_target {
-                    self.example.budget.set(row.metric, budget);
-                }
-                continue;
-            }
-            if let Some(scale) = &mut self.scale {
-                let example_subject = scale.example_subject(&self.example);
-                let profile_subject = scale.profile_subject();
-                // The scale case measures memory on the host only; its service has no heap
-                // peak.
-                let target = if row.subject == example_subject {
-                    Some((&mut scale.example_budget, true))
-                } else if row.subject == profile_subject {
-                    Some((&mut scale.profile_budget, false))
-                } else {
-                    None
-                };
-                if let Some((target, heap_peak)) = target {
-                    let applies = match row.metric {
-                        Metric::Rss => true,
-                        Metric::HeapPeak => heap_peak,
-                        Metric::BinarySize | Metric::RssHighWater => false,
-                    };
-                    if applies && row.target == self.host_target {
-                        target.set(row.metric, budget);
-                    }
-                    continue;
-                }
-            }
-            if let Some(profile) = self
-                .profiles
-                .iter_mut()
-                .find(|profile| profile.name == row.subject && !profile.planned)
-            {
-                profile
-                    .budget
-                    .entry(row.target.clone())
-                    .or_default()
-                    .set(row.metric, budget);
+            if let Some(budget) = self.measured_budget(row) {
+                budget.set(row.metric, with_margin(value, margin_percent));
             }
         }
+    }
+
+    /// Writes every measured value as its reference, without a margin and without touching a
+    /// budget. References of what was not measured stay as they are.
+    pub(crate) fn bless_references(&mut self, rows: &[Row]) {
+        for row in rows {
+            let Some(value) = row.value else { continue };
+            if let Some(budget) = self.measured_budget(row) {
+                budget.set_reference(row.metric, value);
+            }
+        }
+    }
+
+    /// The table a measured row is written into; `None` for what the file keeps nothing of
+    /// (the peak RSS, a binary of the scale case, a heap peak of the service, memory on a cross
+    /// target, an unknown or planned subject).
+    fn measured_budget(&mut self, row: &Row) -> Option<&mut Budget> {
+        let host = row.target == self.host_target;
+        let memory = matches!(row.metric, Metric::Rss | Metric::HeapPeak);
+        if row.metric == Metric::RssHighWater {
+            return None;
+        }
+        if row.subject == self.example.name {
+            return host.then_some(&mut self.example.budget);
+        }
+        if let Some(scale) = &mut self.scale {
+            if row.subject == scale.example_subject(&self.example) {
+                return (host && memory).then_some(&mut scale.example_budget);
+            }
+            if row.subject == scale.profile_subject() {
+                return (host && row.metric == Metric::Rss).then_some(&mut scale.profile_budget);
+            }
+        }
+        if row.metric == Metric::HeapPeak || (!host && row.metric != Metric::BinarySize) {
+            return None;
+        }
+        if !host && !self.cross_targets.contains(&row.target) {
+            return None;
+        }
+        self.profiles
+            .iter_mut()
+            .find(|profile| profile.name == row.subject && !profile.planned)
+            .map(|profile| profile.budget.entry(row.target.clone()).or_default())
     }
 
     /// The file's text in its one canonical layout, with the explaining comments.
@@ -405,11 +453,22 @@ impl Footprint {
             let _ = writeln!(out, "[profile.budget.{}]", self.host_target);
             render_key(&mut out, "max_binary_bytes", host.max_binary_bytes);
             render_key(&mut out, "max_rss_bytes", host.max_rss_bytes);
+            render_reference(
+                &mut out,
+                "reference_binary_bytes",
+                host.reference_binary_bytes,
+            );
+            render_reference(&mut out, "reference_rss_bytes", host.reference_rss_bytes);
             for target in &self.cross_targets {
                 let cross = profile.budget.get(target).unwrap_or(&empty);
                 out.push('\n');
                 let _ = writeln!(out, "[profile.budget.{target}]");
                 render_key(&mut out, "max_binary_bytes", cross.max_binary_bytes);
+                render_reference(
+                    &mut out,
+                    "reference_binary_bytes",
+                    cross.reference_binary_bytes,
+                );
             }
         }
         let example = &self.example;
@@ -435,6 +494,21 @@ impl Footprint {
             "max_heap_peak_bytes",
             example.budget.max_heap_peak_bytes,
         );
+        render_reference(
+            &mut out,
+            "reference_binary_bytes",
+            example.budget.reference_binary_bytes,
+        );
+        render_reference(
+            &mut out,
+            "reference_rss_bytes",
+            example.budget.reference_rss_bytes,
+        );
+        render_reference(
+            &mut out,
+            "reference_heap_peak_bytes",
+            example.budget.reference_heap_peak_bytes,
+        );
         if let Some(scale) = &self.scale {
             out.push('\n');
             out.push_str(SCALE_COMMENT);
@@ -456,6 +530,16 @@ impl Footprint {
                 "max_heap_peak_bytes",
                 scale.example_budget.max_heap_peak_bytes,
             );
+            render_reference(
+                &mut out,
+                "reference_rss_bytes",
+                scale.example_budget.reference_rss_bytes,
+            );
+            render_reference(
+                &mut out,
+                "reference_heap_peak_bytes",
+                scale.example_budget.reference_heap_peak_bytes,
+            );
             out.push('\n');
             out.push_str(SCALE_PROFILE_BUDGET_COMMENT);
             out.push_str("[scale.profile_budget]\n");
@@ -463,6 +547,11 @@ impl Footprint {
                 &mut out,
                 "max_rss_bytes",
                 scale.profile_budget.max_rss_bytes,
+            );
+            render_reference(
+                &mut out,
+                "reference_rss_bytes",
+                scale.profile_budget.reference_rss_bytes,
             );
         }
         out
@@ -477,14 +566,20 @@ const HEADER: &str = "\
 # below; a measurement above its budget fails the run and the footprint workflow. A budget key
 # that is commented out means \"measure only\" (TOML has no null).
 #
-# `cargo xtask footprint --bless` writes the measured values plus a margin (15 % by default)
-# into this file. It rewrites the whole file in this layout, so edit the values only. It refuses
-# to run in CI, where the budgets are checked, never changed.
+# The `reference_*` keys are the values of an earlier run. A measurement more than 10 % above
+# its reference is a jump: it is marked in the table and as a warning of the workflow, and does
+# not fail the run. A measurement without such a key is shown as having no reference.
+#
+# `cargo xtask footprint --bless-references` writes the measured values as the references;
+# with `--from-report <report.json>` they come from the report of a workflow run, where the
+# check runs. `cargo xtask footprint --bless` writes the budgets of the engine example, the
+# measured values plus a margin (15 % by default). Both rewrite the whole file in this layout,
+# so edit the values only, and both refuse to run in CI, which checks and never changes.
 #
 # The profiles of the service and its scale case have fixed limits instead of measured values: a
-# binary of at most 30 MB and at most 30 MB of resident memory, the same on every platform. Do not
-# bless them. A jump far below a limit is still looked into: compare the table of the run with the
-# one before. Memory is measured on the host target only. The engine example keeps measured values.
+# binary of at most 30 MB and at most 30 MB of resident memory, the same on every platform.
+# `--bless` does not write them. A jump far below a limit is still looked into. Memory is
+# measured on the host target only.
 
 ";
 
@@ -534,6 +629,13 @@ fn render_key(out: &mut String, key: &str, value: Option<u64>) {
         None => {
             let _ = writeln!(out, "# {key} = (measure only)");
         }
+    }
+}
+
+/// A reference line; a measurement without a reference has none.
+fn render_reference(out: &mut String, key: &str, value: Option<u64>) {
+    if let Some(value) = value {
+        let _ = writeln!(out, "{key} = {}", grouped(value));
     }
 }
 
@@ -587,6 +689,7 @@ mod tests {
             value,
             budget: None,
             verdict: Verdict::MeasureOnly,
+            reference: None,
         }
     }
 
@@ -608,7 +711,7 @@ mod tests {
 
     #[test]
     fn invalid_files_are_refused_with_a_reason() {
-        let cases: [(&str, &str, &str); 17] = [
+        let cases: [(&str, &str, &str); 19] = [
             (
                 "max_binary_bytes = 4_000_000",
                 "max_binarry_bytes = 4_000_000",
@@ -653,6 +756,16 @@ name = \"full-bridge\"",
 [profile.budget.x86_64-unknown-linux-gnu]
 ",
                 "planned and cannot have budgets",
+            ),
+            (
+                "[profile.budget.aarch64-unknown-linux-musl]\n",
+                "[profile.budget.aarch64-unknown-linux-musl]\nreference_rss_bytes = 1\n",
+                "only its binary size",
+            ),
+            (
+                "[scale.profile_budget]\n",
+                "[scale.profile_budget]\nreference_heap_peak_bytes = 1\n",
+                "scale: the service binary's heap peak",
             ),
             (
                 "devices = 250",
@@ -765,57 +878,95 @@ name = \"full-bridge\"",
         assert_eq!(with_margin(u64::MAX, 15), u64::MAX);
     }
 
+    /// Rows of every kind a run produces, and of kinds the file keeps nothing of.
+    fn measured_rows(host: &str, cross: &str) -> Vec<Row> {
+        vec![
+            row("minimal-bridge", host, Metric::BinarySize, Some(1_000_000)),
+            row("minimal-bridge", host, Metric::Rss, Some(900_000)),
+            row("minimal-bridge", host, Metric::RssHighWater, Some(9)),
+            row("minimal-bridge", cross, Metric::BinarySize, Some(2_000_000)),
+            row("full-bridge", cross, Metric::BinarySize, None),
+            row("onoff_node", host, Metric::HeapPeak, Some(3_000_000)),
+            row("controller", host, Metric::BinarySize, Some(5)),
+            row("onoff_node-scale", host, Metric::Rss, Some(1_000_000)),
+            row("onoff_node-scale", host, Metric::RssHighWater, Some(9)),
+            row("full-bridge-scale", host, Metric::Rss, Some(2_000_000)),
+            // Neither a heap peak of the service nor memory on a cross target is kept.
+            row("full-bridge-scale", host, Metric::HeapPeak, Some(7)),
+            row("full-bridge-scale", cross, Metric::Rss, Some(7)),
+            row("minimal-bridge", cross, Metric::Rss, Some(7)),
+            row("minimal-bridge", host, Metric::HeapPeak, Some(7)),
+        ]
+    }
+
     #[test]
-    fn bless_writes_measured_values_with_margin_and_keeps_the_rest() {
-        let mut footprint = Footprint::parse(FIXTURE).expect("the fixture is valid");
+    fn bless_writes_the_example_budgets_and_no_service_limit() {
+        let before = Footprint::parse(FIXTURE).expect("the fixture is valid");
+        let mut footprint = before.clone();
         let host = footprint.host_target.clone();
         let cross = footprint.cross_targets[0].clone();
-        let untouched = footprint.profiles[1].budget[&cross].clone();
-        footprint.bless(
-            &[
-                row("minimal-bridge", &host, Metric::BinarySize, Some(1_000_000)),
-                row("minimal-bridge", &host, Metric::RssHighWater, Some(9)),
-                row(
-                    "minimal-bridge",
-                    &cross,
-                    Metric::BinarySize,
-                    Some(2_000_000),
-                ),
-                row("full-bridge", &cross, Metric::BinarySize, None),
-                row("onoff_node", &host, Metric::HeapPeak, Some(3_000_000)),
-                row("controller", &host, Metric::BinarySize, Some(5)),
-                row("onoff_node-scale", &host, Metric::Rss, Some(1_000_000)),
-                row("onoff_node-scale", &host, Metric::RssHighWater, Some(9)),
-                row("full-bridge-scale", &host, Metric::Rss, Some(2_000_000)),
-                // Neither a heap peak of the service nor a cross target is budgeted.
-                row("full-bridge-scale", &host, Metric::HeapPeak, Some(7)),
-                row("full-bridge-scale", &cross, Metric::Rss, Some(7)),
-            ],
-            15,
+        footprint.bless(&measured_rows(&host, &cross), 15);
+        // The limits of the service, its scale case included, are decisions.
+        assert_eq!(footprint.profiles, before.profiles);
+        let scale = footprint.scale.as_ref().expect("the scale case");
+        assert_eq!(
+            Some(&scale.profile_budget),
+            before.scale.as_ref().map(|scale| &scale.profile_budget)
         );
-        let minimal = &footprint.profiles[0];
-        assert_eq!(minimal.budget[&host].max_binary_bytes, Some(1_150_976));
-        assert_eq!(minimal.budget[&host].max_rss_bytes, Some(12_000_000));
-        assert_eq!(minimal.budget[&cross].max_binary_bytes, Some(2_300_928));
-        assert_eq!(footprint.profiles[1].budget[&cross], untouched);
         assert_eq!(
             footprint.example.budget.max_heap_peak_bytes,
             Some(3_450_880)
         );
-        assert!(footprint.profiles[2].planned);
-        assert!(footprint.profiles[2].budget.is_empty());
-        let scale = footprint.scale.as_ref().expect("the scale case");
-        assert_eq!(scale.example_budget.max_rss_bytes, Some(1_150_976));
         // Not measured in this run: kept.
+        assert_eq!(footprint.example.budget.max_rss_bytes, Some(16_000_000));
+        assert_eq!(scale.example_budget.max_rss_bytes, Some(1_150_976));
         assert_eq!(scale.example_budget.max_heap_peak_bytes, Some(1_200_000));
-        assert_eq!(scale.profile_budget.max_rss_bytes, Some(2_300_928));
-        assert_eq!(scale.profile_budget.max_heap_peak_bytes, None);
-        // The full bridge's own budgets are not touched by its scale case.
-        assert_eq!(
-            footprint.profiles[1].budget[&host].max_rss_bytes,
-            Some(13_000_000)
-        );
+        assert_eq!(footprint.example.budget.reference_heap_peak_bytes, None);
         // The result is a valid file again.
+        assert_eq!(Footprint::parse(&footprint.render()), Ok(footprint));
+    }
+
+    #[test]
+    fn bless_references_writes_measured_values_and_no_budget() {
+        let before = Footprint::parse(FIXTURE).expect("the fixture is valid");
+        let mut footprint = before.clone();
+        let host = footprint.host_target.clone();
+        let cross = footprint.cross_targets[0].clone();
+        footprint.bless_references(&measured_rows(&host, &cross));
+        let minimal = &footprint.profiles[0];
+        assert_eq!(
+            minimal.budget[&host].reference_binary_bytes,
+            Some(1_000_000)
+        );
+        assert_eq!(minimal.budget[&host].reference_rss_bytes, Some(900_000));
+        assert_eq!(minimal.budget[&host].reference_heap_peak_bytes, None);
+        assert_eq!(
+            minimal.budget[&cross].reference_binary_bytes,
+            Some(2_000_000)
+        );
+        assert_eq!(minimal.budget[&cross].reference_rss_bytes, None);
+        assert_eq!(footprint.profiles[1], before.profiles[1]);
+        assert!(footprint.profiles[2].budget.is_empty());
+        assert_eq!(
+            footprint.example.budget.reference_heap_peak_bytes,
+            Some(3_000_000)
+        );
+        let scale = footprint.scale.as_ref().expect("the scale case");
+        assert_eq!(scale.example_budget.reference_rss_bytes, Some(1_000_000));
+        assert_eq!(scale.profile_budget.reference_rss_bytes, Some(2_000_000));
+        assert_eq!(scale.profile_budget.reference_heap_peak_bytes, None);
+        // Budgets are as they were.
+        for metric in [Metric::BinarySize, Metric::Rss, Metric::HeapPeak] {
+            assert_eq!(
+                minimal.budget[&host].get(metric),
+                before.profiles[0].budget[&host].get(metric)
+            );
+            assert_eq!(
+                footprint.example.budget.get(metric),
+                before.example.budget.get(metric)
+            );
+        }
+        // The references are written and read back.
         assert_eq!(Footprint::parse(&footprint.render()), Ok(footprint));
     }
 

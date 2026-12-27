@@ -1,6 +1,6 @@
 //! Runs the built `xtask` binary: the exit code follows the budgets, the reports are written,
-//! `--bless` writes budgets with the margin and refuses to run in CI, and a measurement off
-//! Linux says that it measures on Linux.
+//! `--bless` writes the example's budgets with the margin, `--bless-references` the references,
+//! both refuse to run in CI, and a measurement off Linux says that it measures on Linux.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -147,7 +147,7 @@ fn budgets_that_hold_exit_with_0_and_write_both_reports() {
 }
 
 #[test]
-fn bless_writes_the_measured_values_with_the_margin() {
+fn bless_writes_the_example_budgets_with_the_margin() {
     let dir = scratch("bless");
     let config = dir.join("footprint.toml");
     fs::copy(FIXTURE_BUDGETS, &config).expect("copy");
@@ -155,11 +155,16 @@ fn bless_writes_the_measured_values_with_the_margin() {
         &["--from-report", FIXTURE_REPORT, "--bless"],
         &config,
     ));
-    assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+    // The service's limit that the report exceeds is not written, so the run still fails.
+    assert_eq!(code, Some(1), "{stdout}\n{stderr}");
     let written = fs::read_to_string(&config).expect("the budget file");
-    // 3_000_000 + 15 % = 3_450_000, rounded up to a whole KiB.
     assert!(
-        written.contains("max_binary_bytes = 3_450_880"),
+        written.contains("max_binary_bytes = 5_000_000"),
+        "{written}"
+    );
+    assert!(!written.contains("3_450_880"), "{written}");
+    assert!(
+        written.contains("[scale.profile_budget]\nmax_rss_bytes = 14_000_000\n"),
         "{written}"
     );
     // The example's binary had no budget and gets one; 2_500_000 + 15 % -> 2_875_392.
@@ -167,21 +172,12 @@ fn bless_writes_the_measured_values_with_the_margin() {
         written.contains("max_binary_bytes = 2_875_392"),
         "{written}"
     );
-    // The scale case gets its memory budgets: 12_000_000 + 15 % -> 13_800_448 for the
-    // service, 6_000_000 + 15 % -> 6_900_736 for the example.
-    assert!(
-        written.contains("[scale.profile_budget]\nmax_rss_bytes = 13_800_448\n"),
-        "{written}"
-    );
+    // The example of the scale case: 6_000_000 + 15 % -> 6_900_736.
     assert!(
         written.contains("[scale.example_budget]\nmax_rss_bytes = 6_900_736\n"),
         "{written}"
     );
-    // The full bridge's armv7 binary was not measured and keeps its budget.
-    assert!(
-        written.contains("max_binary_bytes = 4_500_000"),
-        "{written}"
-    );
+    assert!(!written.contains("reference_binary_bytes ="), "{written}");
 
     // With another margin.
     fs::copy(FIXTURE_BUDGETS, &config).expect("copy");
@@ -189,12 +185,43 @@ fn bless_writes_the_measured_values_with_the_margin() {
         &["--from-report", FIXTURE_REPORT, "--bless", "--margin", "0"],
         &config,
     ));
-    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(code, Some(1), "{stderr}");
     let written = fs::read_to_string(&config).expect("the budget file");
     assert!(
-        written.contains("max_binary_bytes = 3_000_320"),
+        written.contains("max_binary_bytes = 2_500_608"),
         "{written}"
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bless_references_writes_the_values_a_later_run_compares_with() {
+    let dir = scratch("references");
+    let config = dir.join("footprint.toml");
+    fs::copy(FIXTURE_BUDGETS, &config).expect("copy");
+    let (_, stdout, _) = run(xtask(&["--from-report", FIXTURE_REPORT], &config));
+    assert!(stdout.contains("| no reference |"), "{stdout}");
+    let (code, stdout, stderr) = run(xtask(
+        &["--from-report", FIXTURE_REPORT, "--bless-references"],
+        &config,
+    ));
+    // A limit that is exceeded stays exceeded.
+    assert_eq!(code, Some(1), "{stdout}\n{stderr}");
+    let written = fs::read_to_string(&config).expect("the budget file");
+    assert!(
+        written.contains("reference_binary_bytes = 3_000_000"),
+        "{written}"
+    );
+    assert!(
+        written.contains("max_binary_bytes = 4_000_000"),
+        "{written}"
+    );
+    let (_, stdout, _) = run(xtask(&["--from-report", FIXTURE_REPORT], &config));
+    assert!(
+        stdout.contains("0 jumps of more than 10 %, 0 without a reference"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("+0.0 %"), "{stdout}");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -203,16 +230,21 @@ fn bless_refuses_to_run_in_ci() {
     let dir = scratch("bless-ci");
     let config = dir.join("footprint.toml");
     fs::copy(FIXTURE_BUDGETS, &config).expect("copy");
-    let mut command = xtask(&["--from-report", FIXTURE_REPORT, "--bless"], &config);
-    command.env("CI", "true");
-    let (code, stdout, stderr) = run(command);
-    assert_eq!(code, Some(1), "{stdout}\n{stderr}");
-    assert!(stderr.contains("refuses to run in CI"), "{stderr}");
-    assert_eq!(
-        fs::read_to_string(&config).expect("the budget file"),
-        fs::read_to_string(FIXTURE_BUDGETS).expect("the fixture"),
-        "the budget file is unchanged"
-    );
+    for option in ["--bless", "--bless-references"] {
+        let mut command = xtask(&["--from-report", FIXTURE_REPORT, option], &config);
+        command.env("CI", "true");
+        let (code, stdout, stderr) = run(command);
+        assert_eq!(code, Some(1), "{stdout}\n{stderr}");
+        assert!(
+            stderr.contains(&format!("{option} refuses to run in CI")),
+            "{stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(&config).expect("the budget file"),
+            fs::read_to_string(FIXTURE_BUDGETS).expect("the fixture"),
+            "the budget file is unchanged"
+        );
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 

@@ -1,11 +1,15 @@
-//! The measurements, their comparison with the budgets, and the report: a Markdown table for
-//! the terminal and the step summary, and JSON for the artefact and `--from-report`.
+//! The measurements, their comparison with the budgets and the references, and the report: a
+//! Markdown table for the terminal and the step summary, warnings for jumps, and JSON for the
+//! artefact and `--from-report`.
 
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::Footprint;
+
+/// A measurement more than this far above its reference, in percent, is a jump.
+pub(crate) const JUMP_PERCENT: u64 = 10;
 
 /// What is measured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -75,6 +79,26 @@ pub(crate) struct Row {
     pub(crate) budget: Option<u64>,
     /// The outcome.
     pub(crate) verdict: Verdict,
+    /// The reference value, absent for "no reference".
+    #[serde(default)]
+    pub(crate) reference: Option<u64>,
+}
+
+impl Row {
+    /// Whether the value is more than [`JUMP_PERCENT`] above its reference.
+    pub(crate) fn jumped(&self) -> bool {
+        match (self.value, self.reference) {
+            (Some(value), Some(reference)) => {
+                u128::from(value) * 100 > u128::from(reference) * u128::from(100 + JUMP_PERCENT)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the row is compared with a reference at all: the peak RSS never is.
+    fn lacks_reference(&self) -> bool {
+        self.value.is_some() && self.reference.is_none() && self.metric != Metric::RssHighWater
+    }
 }
 
 /// A complete report as the JSON artefact holds it.
@@ -97,9 +121,9 @@ pub(crate) fn compare(footprint: &Footprint, measurements: &[Measurement]) -> Ve
     let mut rows: Vec<Row> = measurements
         .iter()
         .map(|measurement| {
-            let budget = footprint
-                .budget(&measurement.subject, &measurement.target)
-                .and_then(|budget| budget.get(measurement.metric));
+            let table = footprint.budget(&measurement.subject, &measurement.target);
+            let budget = table.and_then(|budget| budget.get(measurement.metric));
+            let reference = table.and_then(|budget| budget.reference(measurement.metric));
             let verdict = match budget {
                 None => Verdict::MeasureOnly,
                 Some(budget) if measurement.value > budget => Verdict::Exceeded,
@@ -112,6 +136,7 @@ pub(crate) fn compare(footprint: &Footprint, measurements: &[Measurement]) -> Ve
                 value: Some(measurement.value),
                 budget,
                 verdict,
+                reference,
             }
         })
         .collect();
@@ -153,6 +178,9 @@ pub(crate) fn compare(footprint: &Footprint, measurements: &[Measurement]) -> Ve
             .iter()
             .any(|row| row.subject == subject && row.target == target && row.metric == metric);
         if !measured {
+            let reference = footprint
+                .budget(&subject, &target)
+                .and_then(|budget| budget.reference(metric));
             rows.push(Row {
                 subject,
                 target,
@@ -160,6 +188,7 @@ pub(crate) fn compare(footprint: &Footprint, measurements: &[Measurement]) -> Ve
                 value: None,
                 budget: Some(budget),
                 verdict: Verdict::NotMeasured,
+                reference,
             });
         }
     }
@@ -189,8 +218,16 @@ pub(crate) fn render_markdown(rows: &[Row], notes: &[(String, String)]) -> Strin
         count(Verdict::MeasureOnly),
         count(Verdict::NotMeasured),
     );
-    out.push_str("| Subject | Target | Measurement | Value | Budget | Result |\n");
-    out.push_str("|---|---|---|---|---|---|\n");
+    let _ = writeln!(
+        out,
+        "Against the references: {} jumps of more than {JUMP_PERCENT} %, {} without a reference.\n",
+        rows.iter().filter(|row| row.jumped()).count(),
+        rows.iter().filter(|row| row.lacks_reference()).count(),
+    );
+    out.push_str(
+        "| Subject | Target | Measurement | Value | Budget | Result | Reference | Change |\n",
+    );
+    out.push_str("|---|---|---|---|---|---|---|---|\n");
     for row in rows {
         let note = notes
             .iter()
@@ -214,13 +251,70 @@ pub(crate) fn render_markdown(rows: &[Row], notes: &[(String, String)]) -> Strin
             (Verdict::NotMeasured, ..) => String::from("not measured"),
             _ => String::from("measured only"),
         };
+        let reference = row.reference.map_or_else(|| String::from("–"), bytes);
+        let change = match (row.value, row.reference) {
+            (Some(value), Some(reference)) if row.jumped() => {
+                format!("**jump** {}", change(value, reference))
+            }
+            (Some(value), Some(reference)) => change(value, reference),
+            _ if row.lacks_reference() => String::from("no reference"),
+            _ if row.value.is_some() => String::from("not compared"),
+            _ => String::from("–"),
+        };
         let _ = writeln!(
             out,
-            "| {} | {} | {measurement} | {value} | {budget} | {result} |",
+            "| {} | {} | {measurement} | {value} | {budget} | {result} | {reference} | {change} |",
             row.subject, row.target
         );
     }
     out
+}
+
+/// One warning per jump. In GitHub Actions (`annotations`) each is a workflow command that
+/// annotates the run; anywhere else it is a plain line.
+pub(crate) fn jump_warnings(rows: &[Row], annotations: bool) -> Vec<String> {
+    rows.iter()
+        .filter(|row| row.jumped())
+        .filter_map(|row| {
+            let (value, reference) = (row.value?, row.reference?);
+            let text = format!(
+                "{} on {}, {}: {} is {} from the reference {}",
+                row.subject,
+                row.target,
+                row.metric.label(),
+                bytes(value),
+                change(value, reference),
+                bytes(reference),
+            );
+            Some(if annotations {
+                format!("::warning title=Footprint jump::{}", escape_command(&text))
+            } else {
+                format!("footprint: warning: jump: {text}")
+            })
+        })
+        .collect()
+}
+
+/// The message of a workflow command: `%` and line ends are escaped.
+fn escape_command(text: &str) -> String {
+    text.replace('%', "%25")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A")
+}
+
+/// The difference of `value` to `reference` as `+1.3 %`. A rise is rounded up and a fall
+/// towards zero, so that no jump reads as exactly the threshold.
+fn change(value: u64, reference: u64) -> String {
+    if reference == 0 {
+        return String::from(if value == 0 { "+0.0 %" } else { "from 0" });
+    }
+    let difference = u128::from(value.abs_diff(reference)) * 1000;
+    let (sign, tenths) = if value >= reference {
+        ('+', difference.div_ceil(u128::from(reference)))
+    } else {
+        ('-', difference / u128::from(reference))
+    };
+    format!("{sign}{}.{} %", tenths / 10, tenths % 10)
 }
 
 /// Bytes as `1.23 MiB (1_289_748)`, with integer arithmetic.
@@ -245,7 +339,10 @@ fn percent(value: u64, budget: u64) -> u128 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Metric, Report, Row, Verdict, any_exceeded, bytes, compare, render_markdown};
+    use super::{
+        Metric, Report, Row, Verdict, any_exceeded, bytes, change, compare, jump_warnings,
+        render_markdown,
+    };
     use crate::config::Footprint;
 
     /// A report of a run with `--cross`, every value below the fixture budgets except the
@@ -402,6 +499,7 @@ mod tests {
                 value: Some(3_145_728),
                 budget: Some(4_194_304),
                 verdict: Verdict::Within,
+                reference: Some(3_145_728),
             },
             Row {
                 subject: String::from("onoff_node"),
@@ -410,6 +508,7 @@ mod tests {
                 value: Some(17_825_792),
                 budget: Some(16_777_216),
                 verdict: Verdict::Exceeded,
+                reference: Some(14_000_000),
             },
             Row {
                 subject: String::from("onoff_node"),
@@ -418,6 +517,7 @@ mod tests {
                 value: Some(18_000_000),
                 budget: None,
                 verdict: Verdict::MeasureOnly,
+                reference: None,
             },
             Row {
                 subject: String::from("full-bridge-scale"),
@@ -426,6 +526,7 @@ mod tests {
                 value: Some(12_582_912),
                 budget: Some(13_656_064),
                 verdict: Verdict::Within,
+                reference: None,
             },
             Row {
                 subject: String::from("full-bridge"),
@@ -434,6 +535,7 @@ mod tests {
                 value: None,
                 budget: Some(6_000_000),
                 verdict: Verdict::NotMeasured,
+                reference: Some(5_000_000),
             },
         ];
         let notes = vec![
@@ -448,13 +550,15 @@ mod tests {
 
 **Failed**: 2 within budget, 1 exceeded, 1 measured only, 1 not measured.
 
-| Subject | Target | Measurement | Value | Budget | Result |
-|---|---|---|---|---|---|
-| minimal-bridge | x86_64-unknown-linux-gnu | stripped binary | 3.00 MiB (3_145_728) | 4.00 MiB (4_194_304) | ok (75 %) |
-| onoff_node | x86_64-unknown-linux-gnu | RSS (20 devices) | 17.00 MiB (17_825_792) | 16.00 MiB (16_777_216) | **exceeded** (106 %) |
-| onoff_node | x86_64-unknown-linux-gnu | peak RSS (VmHWM) (20 devices) | 17.17 MiB (18_000_000) | – | measured only |
-| full-bridge-scale | x86_64-unknown-linux-gnu | RSS (250 devices, 350 endpoints, no broker) | 12.00 MiB (12_582_912) | 13.02 MiB (13_656_064) | ok (92 %) |
-| full-bridge | armv7-unknown-linux-musleabihf | stripped binary | – | 5.72 MiB (6_000_000) | not measured |
+Against the references: 1 jumps of more than 10 %, 1 without a reference.
+
+| Subject | Target | Measurement | Value | Budget | Result | Reference | Change |
+|---|---|---|---|---|---|---|---|
+| minimal-bridge | x86_64-unknown-linux-gnu | stripped binary | 3.00 MiB (3_145_728) | 4.00 MiB (4_194_304) | ok (75 %) | 3.00 MiB (3_145_728) | +0.0 % |
+| onoff_node | x86_64-unknown-linux-gnu | RSS (20 devices) | 17.00 MiB (17_825_792) | 16.00 MiB (16_777_216) | **exceeded** (106 %) | 13.35 MiB (14_000_000) | **jump** +27.4 % |
+| onoff_node | x86_64-unknown-linux-gnu | peak RSS (VmHWM) (20 devices) | 17.17 MiB (18_000_000) | – | measured only | – | not compared |
+| full-bridge-scale | x86_64-unknown-linux-gnu | RSS (250 devices, 350 endpoints, no broker) | 12.00 MiB (12_582_912) | 13.02 MiB (13_656_064) | ok (92 %) | – | no reference |
+| full-bridge | armv7-unknown-linux-musleabihf | stripped binary | – | 5.72 MiB (6_000_000) | not measured | 4.77 MiB (5_000_000) | – |
 ";
         assert_eq!(render_markdown(&rows, &notes), expected);
         let passed = render_markdown(&rows[..1], &[]);
@@ -462,6 +566,78 @@ mod tests {
             passed.contains("Passed: 1 within budget, 0 exceeded"),
             "{passed}"
         );
+    }
+
+    /// A row of the full bridge's binary with the given value and reference.
+    fn binary_row(value: u64, reference: Option<u64>) -> Row {
+        Row {
+            subject: String::from("full-bridge"),
+            target: String::from("x86_64-unknown-linux-gnu"),
+            metric: Metric::BinarySize,
+            value: Some(value),
+            budget: Some(30_000_000),
+            verdict: Verdict::Within,
+            reference,
+        }
+    }
+
+    #[test]
+    fn a_jump_is_more_than_ten_percent_above_the_reference() {
+        assert!(!binary_row(1_100_000, Some(1_000_000)).jumped());
+        assert!(binary_row(1_100_001, Some(1_000_000)).jumped());
+        assert!(!binary_row(500_000, Some(1_000_000)).jumped());
+        assert!(!binary_row(u64::MAX, None).jumped());
+        assert!(binary_row(1, Some(0)).jumped());
+        // The shown change never reads as exactly the threshold for a jump.
+        assert_eq!(change(1_100_001, 1_000_000), "+10.1 %");
+        assert_eq!(change(1_100_000, 1_000_000), "+10.0 %");
+        assert_eq!(change(999_999, 1_000_000), "-0.0 %");
+        assert_eq!(change(900_000, 1_000_000), "-10.0 %");
+    }
+
+    #[test]
+    fn jumps_are_warnings_of_the_workflow() {
+        let rows = [
+            binary_row(1_200_000, Some(1_000_000)),
+            binary_row(1_000_000, Some(1_000_000)),
+            binary_row(9_000_000, None),
+        ];
+        assert_eq!(
+            jump_warnings(&rows, true),
+            [
+                "::warning title=Footprint jump::full-bridge on x86_64-unknown-linux-gnu, \
+              stripped binary: 1.14 MiB (1_200_000) is +20.0 %25 from the reference \
+              0.95 MiB (1_000_000)"
+            ]
+        );
+        let plain = jump_warnings(&rows, false);
+        assert_eq!(plain.len(), 1);
+        assert!(
+            plain[0].starts_with("footprint: warning: jump: "),
+            "{plain:?}"
+        );
+        assert!(plain[0].contains("+20.0 % from"), "{plain:?}");
+    }
+
+    #[test]
+    fn references_are_compared_apart_from_the_budgets() {
+        let (mut footprint, report) = fixture();
+        let host = footprint.host_target.clone();
+        // A reference far below the value, a budget far above it.
+        let budget = footprint.profiles[0]
+            .budget
+            .get_mut(&host)
+            .expect("the host budget");
+        budget.reference_binary_bytes = Some(1);
+        let rows = compare(&footprint, &report.measurements);
+        assert_eq!(rows[0].reference, Some(1));
+        assert!(rows[0].jumped());
+        assert_eq!(rows[0].verdict, Verdict::Within);
+        // Everything else has no reference, and says so.
+        assert!(rows[1..].iter().all(|row| row.reference.is_none()));
+        let markdown = render_markdown(&rows, &[]);
+        assert!(markdown.contains("no reference"), "{markdown}");
+        assert!(!markdown.contains("+0.0 %"), "{markdown}");
     }
 
     #[test]
