@@ -39,11 +39,11 @@ uploads `logs/` as an artefact.
 |---|---|
 | `conftest.py` | Fixtures: configuration, redactor, harness log, both DUTs, their chip-tools, the commissioned DUTs |
 | `harness/` | The harness: process control with log collection (`process.py`), redaction (`redact.py`), chip-tool with its interactive session (`chiptool.py`), the lookup of bridged devices by id (`devices.py`), the engine DUT driver (`enginedut.py`), the controller probe driver (`controllerprobe.py`), the registry probe driver (`registryprobe.py`), the plan and the DUT of the scale scenario (`scale.py`), the service DUT (`servicedut.py`), the service in controller mode with its command line and its management API (`controllerservice.py`), the Mosquitto broker (plain, or with TLS and a password on a CA generated at test time) and the service with an MQTT adapter (`mqtt.py`), the shell (`shell.py`), the Python framework runner (`pythontc.py`), pins and configuration (`config.py`), manual pairing code and QR text (`pairing.py`), the Bluetooth mock on a bus of its own (`bluetooth.py`) |
-| `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_engine_restart.py` those of a node that restarts, `test_scale.py` the scenarios with several hundred bridged devices, `test_controller.py`, `test_controller_attestation.py` and `test_controller_subscriptions.py` the scenarios of the engine's controller, `test_controller_registry.py` those of the controller's node registry, `test_controller_bluetooth.py` the commissioning over Bluetooth, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios, `test_groups.py` the group scenarios of the bridge, `test_second_fabric.py` those of a second fabric over an existing session, `test_service_controller.py`, `test_service_controller_admins.py`, `test_service_controller_adapters.py` and `test_service_controller_scale.py` those of the service in controller mode |
+| `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_engine_restart.py` those of a node that restarts, `test_scale.py` the scenarios with several hundred bridged devices, `test_controller.py`, `test_controller_attestation.py` and `test_controller_subscriptions.py` the scenarios of the engine's controller, `test_controller_registry.py` those of the controller's node registry, `test_controller_bluetooth.py` the commissioning over Bluetooth, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios, `test_groups.py` the group scenarios of the bridge, `test_second_fabric.py` those of a second fabric over an existing session, `test_service_controller.py`, `test_service_controller_admins.py`, `test_service_controller_adapters.py`, `test_service_controller_readings.py` and `test_service_controller_scale.py` those of the service in controller mode |
 | `probes/` | Programs that run inside the certification image on connectedhomeip's Python controller (`second_fabric.py`) |
 | `selftest/test_*.py` | Tests of the harness itself; run without Docker |
 | `containers/images.toml` | Every image with tag and digest; the harness pulls by digest |
-| `containers/matterjs/` | `Dockerfile`, `package.json`, `package-lock.json`, `device.mjs` (the matter.js light) and `group-controller.mjs` (a matter.js controller that forms a group and switches it) of the matter.js image |
+| `containers/matterjs/` | `Dockerfile`, `package.json`, `package-lock.json`, `device.mjs` (the matter.js light), `measuring-plug.mjs` (a matter.js plug with power and energy readings) and `group-controller.mjs` (a matter.js controller that forms a group and switches it) of the matter.js image |
 | `pics/` | Hand-written PICS files, one per DUT (`matterjs-onoff.pics`, `engine-onoff-node.pics`, `service-bridge-groups.pics`) |
 | `requirements.txt`, `pyproject.toml` | Pinned Python tools; pytest and ruff configuration |
 | `logs/` | Collected logs of the last run (git-ignored) |
@@ -523,6 +523,25 @@ each other.
 The harness broker keeps nothing over a restart of its own, so that items are deleted after the
 broker was away during a removal is shown in the adapter's own tests, with a broker that keeps
 its retained messages behind a proxy that cuts the connection.
+
+`scenarios/test_service_controller_readings.py` shows the power and energy readings of a
+controlled plug to another fabric: a service of its own in controller mode (ports 5580 and
+5581, discriminator `0x999`, two nodes at most, no MQTT adapter), a factory-new matter.js plug that measures
+(`measuring-plug.mjs`, port 5582, discriminator `0x777`: one endpoint that is an On/Off Plug-in
+Unit and an Electrical Sensor, whose power grows by one milliwatt and whose energy by one watt
+hour every two seconds, both above 32 bits, with a current that is null), and a matter.js shell
+with a fabric of its own that commissions the node of the service. It needs the matter.js image
+only, so it also runs on an amd64 machine. The scenarios run in file order and hand the node on
+to each other.
+
+| Test | What it proves |
+|---|---|
+| `test_measuring_plug_is_commissioned_with_its_readings` | the command line commissions the plug with all parts bridged on; the controller holds the device's power and voltage as the numbers they are, and the log says that the part is bridged on with its electrical sensor |
+| `test_shell_finds_the_plug_with_its_electrical_sensor` | the shell commissions the node of the service and finds exactly one bridged device: the plug, the Electrical Sensor and the Bridged Node on one endpoint without parts of its own, with the three clusters of the sensor, the features of the device's measuring clusters, and the power topology of a sensor that measures its own endpoint where the device said its node |
+| `test_shell_reads_the_readings_of_the_device` | the shell reads the voltage, the current as a null, the power between two values the controller held of the device before and after, the cumulative energy as a structure with a 64-bit energy, and the accuracies with their ranges as the device has them |
+| `test_shell_is_reported_what_changes_and_nothing_else` | a subscription of the shell is reported the new power and energy readings in ascending order and the `CumulativeEnergyMeasured` event with its measurement; the voltage, the current and the accuracies, which never change, are not reported again |
+| `test_bridged_plug_keeps_its_endpoint_and_its_sensor_over_a_restart` | after a restart of the service the plug has the same endpoint with the same device types, and its power goes on growing for the shell |
+| `test_service_logged_no_secret` | no line of the service at `debug` carries a secret |
 
 ### The service with the MQTT adapter
 
