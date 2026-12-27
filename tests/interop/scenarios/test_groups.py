@@ -49,10 +49,18 @@ NODE_ID = 51
 # it commissioned the node, which a write of the access control list has to keep.
 CHIP_TOOL_NODE_ID = 112233
 
+# chip-tool starts every run with the group data of the SDK's tests and forgets what
+# `groupsettings` changed in the run before: group 0x0101 is bound to key set 0x01A1, whose three
+# epoch keys are the public test values below
+# (https://github.com/project-chip/connectedhomeip/blob/master/src/lib/support/TestGroupData.h).
+# A group that chip-tool is to send to therefore has these ids, and the node is given this key
+# set. The keys are no secrets: everybody has them.
 GROUP = 0x0101
 GROUP_NAME = "Evening"
 KEY_SET = 0x01A1
-EPOCH_START = 2220000
+CHIP_TOOL_EPOCH_KEYS = tuple(
+    (1110000 + index, bytes(range(first, first + 16)).hex()) for index, first in enumerate((0xA0, 0xB0, 0xC0))
+)
 # The node id a controller addresses a group with.
 GROUP_NODE_ID = f"0x{0xFFFF_FFFF_FFFF_0000 | GROUP:016x}"
 
@@ -135,10 +143,8 @@ class World:
         self.redactor = redactor
         self.logger = logger
         self.devices = BridgedDevices(tool, NODE_ID)
-        # The key of the group is a secret like every key: made for this run, and registered
-        # with the redactor before any command line that carries it is logged.
-        self.epoch_key = secrets.token_hex(16)
-        redactor.add_secret(self.epoch_key)
+        # The key of matter.js's group is a secret like every key: made for this run, and
+        # registered with the redactor before any command line that carries it is logged.
         self.matterjs_epoch_key = secrets.token_hex(16)
         redactor.add_secret(self.matterjs_epoch_key)
         self.matterjs_volume = config.volume_name("groups-matterjs")
@@ -312,18 +318,12 @@ def test_groups_cluster_is_on_the_lights_and_the_plug(world: World) -> None:
 
 
 def test_groups_chiptool_forms_a_group_and_switches_it(world: World) -> None:
-    """chip-tool gives the node a group key, adds two lights and the plug to a group, lets the
-    group operate them and switches all three with one message."""
-    key_set = {
-        "groupKeySetID": KEY_SET,
-        "groupKeySecurityPolicy": 0,
-        "epochKey0": f"hex:{world.epoch_key}",
-        "epochStartTime0": EPOCH_START,
-        "epochKey1": None,
-        "epochStartTime1": None,
-        "epochKey2": None,
-        "epochStartTime2": None,
-    }
+    """chip-tool gives the node its group key set, adds two lights and the plug to a group, lets
+    the group operate them and switches all three with one message."""
+    key_set: dict[str, object] = {"groupKeySetID": KEY_SET, "groupKeySecurityPolicy": 0}
+    for index, (start, key) in enumerate(CHIP_TOOL_EPOCH_KEYS):
+        key_set[f"epochKey{index}"] = f"hex:{key}"
+        key_set[f"epochStartTime{index}"] = start
     world.chip("key-set-write", "groupkeymanagement", "key-set-write", json.dumps(key_set), NODE_ID, 0)
     key_map = [{"fabricIndex": 1, "groupId": GROUP, "groupKeySetID": KEY_SET}]
     world.chip("group-key-map", "groupkeymanagement", "write", "group-key-map", json.dumps(key_map), NODE_ID, 0)
@@ -340,11 +340,6 @@ def test_groups_chiptool_forms_a_group_and_switches_it(world: World) -> None:
     table = world.chip("group-table", "groupkeymanagement", "read", "group-table", NODE_ID, 0)
     assert group_table_endpoints(table.lines) == {world.endpoint(device) for device in MEMBERS}, table.tail()
     table.expect_pattern(rf"GroupName: \"?{GROUP_NAME}\b")
-
-    # chip-tool's own side of the group: the same key under the same ids.
-    world.chip("settings-group", "groupsettings", "add-group", GROUP_NAME, GROUP)
-    world.chip("settings-keyset", "groupsettings", "add-keysets", KEY_SET, 0, EPOCH_START, f"hex:{world.epoch_key}")
-    world.chip("settings-bind", "groupsettings", "bind-keyset", GROUP, KEY_SET)
 
     watcher = world.broker.subscribe(f"{SOURCE}/set/#", "group-on")
     try:
@@ -453,6 +448,14 @@ def test_groups_certification_scripts(world: World) -> None:
     member, once for every endpoint with the cluster) and `TC_SC_5_2` (receiving group
     messages). The framework commissions the node as a fabric of its own."""
     assert PICS_FILE.is_file(), f"PICS file missing: {PICS_FILE}"
+    # For these scripts the engine logs what it does with every message: their keys are the
+    # public test values of the SDK, and a group message that is dropped is named only there.
+    world.dut.stop()
+    text = world.dut.config_path.read_text(encoding="utf-8")
+    world.dut.config_path.write_text(
+        text.replace('level = "info"', 'level = "info"\nengine_level = "debug"', 1), encoding="utf-8"
+    )
+    world.dut.start()
     code = world.tool.open_commissioning_window(NODE_ID, (GROUPS_DISCRIMINATOR + 2) & 0xFFF)
     runner = PythonTestRunner(
         world.config,
