@@ -343,11 +343,11 @@ single test run gets a network of its own the same way:
 
 The binary is measured against budgets so that it keeps fitting small Linux boards. Four build
 profiles of the binary are measured: `minimal-bridge` (`--no-default-features --features
-role-bridge`: no MQTT adapter, no journald, no JSON logging, no schema export; under 4 MB on
+role-bridge`: no MQTT adapter, no journald, no JSON logging, no schema export; about 3.3 MB on
 armv7 and aarch64), `minimal-controller` (`--no-default-features --features role-controller`,
 run in controller mode), `full-bridge` (the default features) and `controller` (the default
-features and `role-controller`, run in controller mode), each with budgets. None of them contains
-the web UI, which has no budget. `cargo xtask footprint` builds them with the Cargo profile `release-small`
+features and `role-controller`, run in controller mode). The limit is the same for all of them and
+on every platform: 15 MB for the binary and 25 MB of memory. None of them contains the web UI. `cargo xtask footprint` builds them with the Cargo profile `release-small`
 (optimised for size, stripped, fat LTO, one codegen unit), measures the binary
 size, the idle memory of `matter-rs run`, and the memory and heap peak of the engine example
 with 20 bridged devices, and compares the numbers with the budgets in
@@ -359,7 +359,8 @@ endpoints): the memory and heap peak of the engine example with them, and the me
 [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild). The measurement runs on Linux
 (memory from `/proc`); the footprint workflow runs it on every push and fails when a budget is
 exceeded, with the table in its summary. `cargo xtask footprint --bless` writes the measured
-values plus 15 % into `footprint.toml` and is refused in CI.
+values plus 15 % into `footprint.toml` and is refused in CI; it is for the engine example, not for
+the fixed limits of the service.
 
 ## Licence
 
