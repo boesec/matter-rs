@@ -441,7 +441,10 @@ minute fails.
 **Several machines.** All connected machines scan. A device belongs to the machine that
 reported it first, and the connection to it goes through that one; if that machine goes
 away, the device passes to the next one that has seen it. With the feature `ble` as well,
-the radio of the service's own machine takes part in the same way.
+the radio of the service's own machine takes part in the same way. A device that a machine
+reported within the last 30 seconds is known to the next search at once: the client reports
+a device again only when something about it changed, and a commissioning right after a
+search would otherwise wait for news that does not come.
 
 **When the lending machine goes away** in the middle of a commissioning (its program is
 stopped, the laptop is closed, the network between them breaks), the commissioning fails at

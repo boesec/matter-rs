@@ -390,6 +390,45 @@ async fn a_device_nobody_reported_for_fifteen_minutes_is_forgotten_with_the_next
     assert_eq!(hub.connect(LAMP).await.unwrap_err(), Error::UnknownDevice);
 }
 
+/// The program on the other machine reports a device again only when something about it
+/// changed. A search that is followed by a commissioning scans twice: the second scan is
+/// handed what the first one saw a moment ago, and not what was seen long ago.
+#[tokio::test(start_paused = true)]
+async fn a_new_scan_is_handed_at_once_what_was_reported_a_moment_ago() {
+    let (hub, secret) = open_hub(Limits::default());
+    let mut client = FakeClient::join(&hub, &secret).await;
+    seen(&hub, &mut client, LAMP).await;
+
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let scanning = scan_on(&hub);
+    client.scans().await;
+    let mut scan = scanning.await.expect("no panic").expect("the scan runs");
+    // The client says nothing, and the device is there with what it advertised.
+    let sighting = tokio::time::timeout(Duration::from_secs(1), scan.next())
+        .await
+        .expect("handed at once")
+        .expect("a device");
+    assert_eq!(sighting.address, LAMP);
+    assert!(!sighting.service_data.is_empty());
+    // A new report of it is handed on as well.
+    client.sees(LAMP).await;
+    assert_eq!(scan.next().await.expect("a device").address, LAMP);
+    stop(scan, &mut [&mut client]).await;
+
+    // Later than that only what a client reports during the scan counts.
+    idle(&mut client, 2).await;
+    let scanning = scan_on(&hub);
+    client.scans().await;
+    let mut scan = scanning.await.expect("no panic").expect("the scan runs");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), scan.next())
+            .await
+            .is_err(),
+        "a device of long ago is handed to a scan"
+    );
+    stop(scan, &mut [&mut client]).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_link_carries_the_handshake_the_writes_and_the_indications() {
     let (hub, secret) = open_hub(Limits::default());

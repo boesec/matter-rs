@@ -38,6 +38,13 @@ pub const CONNECT_TIMEOUT_MS: u64 = 30_000;
 /// the end of the last scan, whichever is later.
 pub const OWNERSHIP_TIME: Duration = Duration::from_secs(15 * 60);
 
+/// For how long after its last report a device is handed to a new scan at once. The program
+/// on the other machine reports a device again only when something about it changed, and
+/// the Bluetooth service below it may know a device from the scan before and say nothing
+/// new: a search that is followed by a commissioning would not see the device a second time.
+/// It is the time such a service keeps a device it no longer hears.
+pub const REMEMBERED_TIME: Duration = Duration::from_secs(30);
+
 /// How often a connection looks for commands that were not answered in time.
 const TICK: Duration = Duration::from_secs(1);
 
@@ -270,6 +277,8 @@ struct Peripheral {
     /// one owns it.
     seen_by: Vec<u64>,
     last_report: Instant,
+    /// What it advertised for the Matter service in that report.
+    service_data: Vec<u8>,
 }
 
 struct ActiveScan {
@@ -1001,12 +1010,14 @@ impl Hub {
                 peripheral.seen_by.push(id);
             }
             peripheral.last_report = now;
+            peripheral.service_data.clone_from(&service_data);
         } else if room {
             state.peripherals.insert(
                 discovery.address.clone(),
                 Peripheral {
                     seen_by: vec![id],
                     last_report: now,
+                    service_data: service_data.clone(),
                 },
             );
         } else {
@@ -1095,11 +1106,25 @@ impl Hub {
                 });
                 now.saturating_duration_since(last) <= OWNERSHIP_TIME
             });
+            // What was reported a moment ago is there for this scan at once. It is not noted
+            // as queued: a new report of the device is handed on as well.
+            let remembered: VecDeque<Sighting> = state
+                .peripherals
+                .iter()
+                .filter(|(_, peripheral)| {
+                    now.saturating_duration_since(peripheral.last_report) <= REMEMBERED_TIME
+                })
+                .take(self.inner.limits.sighting_queue)
+                .map(|(address, peripheral)| Sighting {
+                    address: address.clone(),
+                    service_data: peripheral.service_data.clone(),
+                })
+                .collect();
             let id = state.next_scan;
             state.next_scan += 1;
             state.scan = Some(ActiveScan {
                 id,
-                sightings: VecDeque::new(),
+                sightings: remembered,
                 queued: BTreeSet::new(),
                 refusal: None,
                 ended: None,
