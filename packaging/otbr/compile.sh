@@ -148,7 +148,7 @@ install -m 0755 "$work/otbr-build/src/agent/otbr-agent" "$out/otbr-agent"
 
 echo "== simulated radio (tests only)"
 cmake_build "$work/ot-br-posix/third_party/openthread/repo" "$work/rcp-build" ot-rcp \
-    -DOT_PLATFORM=simulation -DOT_FTD=OFF -DOT_MTD=OFF -DOT_RCP=ON -DOT_APP_CLI=OFF \
+    -DCMAKE_EXE_LINKER_FLAGS=-s -DOT_PLATFORM=simulation -DOT_FTD=OFF -DOT_MTD=OFF -DOT_RCP=ON -DOT_APP_CLI=OFF \
     -DOT_PACKAGE_VERSION="${OTBR_COMMIT:0:12}"
 install -m 0755 "$(find "$work/rcp-build" -type f -name ot-rcp)" "$out/ot-rcp"
 

@@ -1,0 +1,25 @@
+#!/bin/sh
+# A removal keeps the unit enabled or disabled as the administrator left it. Purge disables it, but
+# keeps /var/lib/matter-rs-otbr (the Thread network with its keys) and /etc/matter-rs-otbr: without
+# them every device of that network would have to be set up again.
+set -e
+
+case "$1" in
+    purge)
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl disable matter-rs-otbr.service >/dev/null 2>&1 || true
+        fi
+        # The unit file is gone by now, so the link is not left to systemctl alone.
+        rm -f /etc/systemd/system/multi-user.target.wants/matter-rs-otbr.service
+        ;;
+esac
+
+case "$1" in
+    remove|purge)
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+        fi
+        ;;
+esac
+
+exit 0
