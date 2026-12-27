@@ -95,9 +95,28 @@ impl Drop for FixtureEngine {
 /// stays within what one light grants one subscriber.
 const SUBSCRIPTIONS: usize = 3;
 
+/// The variable with the discriminators, separated by commas, a parent reserved for the
+/// process it starts.
+pub(crate) const HANDED_DISCRIMINATORS: &str = "MATTER_RS_TEST_DISCRIMINATORS";
+
 /// A discriminator no other node of this test run has. The tests of this crate run several
 /// commissionable nodes at once on one network; a device is found by its discriminator.
 pub(crate) fn unique_discriminator() -> u16 {
+    // A process a test starts for itself takes those its parent reserved for it: where its
+    // own numbers would begin, the parent's other tests may well be.
+    static HANDED: OnceLock<Mutex<Vec<u16>>> = OnceLock::new();
+    let handed = HANDED.get_or_init(|| {
+        let handed = std::env::var(HANDED_DISCRIMINATORS).unwrap_or_default();
+        Mutex::new(
+            handed
+                .split(',')
+                .filter_map(|number| number.parse().ok())
+                .collect(),
+        )
+    });
+    if let Some(discriminator) = lock(handed).pop() {
+        return discriminator;
+    }
     static NEXT: OnceLock<AtomicU16> = OnceLock::new();
     let next = NEXT.get_or_init(|| {
         // Processes that run at the same time start at different places.
