@@ -28,6 +28,9 @@
 //! - `testing`: [`testing::FakeBus`], a bus in a thread with an agent and a service manager
 //!   that say what a test tells them to.
 
+#![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
+
 mod agent;
 #[cfg(all(feature = "dbus", target_os = "linux"))]
 mod dbus;
