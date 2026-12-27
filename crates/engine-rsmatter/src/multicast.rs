@@ -321,13 +321,13 @@ mod tests {
     }
 
     /// On a real socket: a datagram to a group address arrives once the address is joined
-    /// on the interface, and no longer after it is left. The test needs an interface with
-    /// IPv6 and multicast besides the loopback; the network of its own that the quality gate
-    /// gives every test binary has one.
+    /// on the interface, and no longer after it is left. The test sends multicast, so it runs
+    /// only in the network of its own that the quality gate gives every test binary
+    /// (`scripts/own-network.sh`), and never puts a datagram on a real network.
     #[test]
     fn a_joined_address_receives_on_a_real_socket() {
         let Some((index, source)) = multicast_interface() else {
-            eprintln!("skipped: no interface with a link-local IPv6 address and multicast");
+            eprintln!("skipped: not in the test network of scripts/own-network.sh");
             return;
         };
         let receiver =
@@ -374,13 +374,16 @@ mod tests {
         );
     }
 
-    /// An interface that is no loopback and has a link-local IPv6 address: its index and
-    /// that address.
+    /// The interface of the test network, which leads nowhere: its index and its link-local
+    /// address. `None` on any other network. The interface is known by the address
+    /// `scripts/own-network.sh` gives it, from the range reserved for documentation.
     fn multicast_interface() -> Option<(u32, Ipv6Addr)> {
+        const TEST_NETWORK: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0xffff, 0, 0, 0, 0, 1);
         crate::network::system_interfaces()
             .ok()?
             .into_iter()
             .filter(|interface| !interface.loopback && interface.index != 0)
+            .filter(|interface| interface.ipv6.contains(&TEST_NETWORK))
             .find_map(|interface| {
                 interface
                     .ipv6
