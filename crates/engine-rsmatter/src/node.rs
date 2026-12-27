@@ -23,13 +23,14 @@ use std::time::{Duration, Instant};
 use async_io::Async;
 use embassy_time::Timer;
 use matter_rs_engine::{
-    Attestation, AttributeValue, CommissioningState, EndpointId, Error, FabricIndex, FabricInfo,
-    NetworkConfig, NodeIdentity, NodeRole, StopReason, Storage, Value, VendorId, Window,
-    bridged_device,
+    Attestation, AttributeId, AttributeValue, CommissioningState, EndpointId, Error, FabricIndex,
+    FabricInfo, NetworkConfig, NodeIdentity, NodeRole, StopReason, Storage, Value, VendorId,
+    Window, bridged_device,
 };
 use rs_matter::Matter;
 use rs_matter::crypto::{Crypto, default_crypto};
 use rs_matter::dm::clusters::basic_info::{BasicInfoConfig, PairingHintFlags};
+use rs_matter::dm::clusters::decl::basic_information::AttributeId as BasicInformation;
 use rs_matter::dm::devices::DEV_TYPE_AGGREGATOR;
 use rs_matter::dm::endpoints::{EthSysHandlerBuilder, ROOT_ENDPOINT_ID};
 use rs_matter::dm::networks::SysNetifs;
@@ -38,7 +39,6 @@ use rs_matter::im::ReportDataHandler;
 use rs_matter::im::encoding::EventPriority;
 use rs_matter::im::subscriptions::DEFAULT_MAX_SUBSCRIPTIONS;
 use rs_matter::im::{InteractionModel, InteractionModelState};
-use rs_matter::pairing::DevCommData;
 use rs_matter::persist::KvBlobStoreAccess;
 use rs_matter::respond::{DefaultResponder, Responder};
 use rs_matter::sc::pase::{
@@ -128,6 +128,26 @@ const _: () = assert!(
     rs_matter::im::subscriptions::MAX_CHANGED_ATTRS == 256,
     "rs-matter is built without its feature `max-changed-attrs-256`"
 );
+
+/// The attributes of Basic Information the node leaves out, because the product says nothing
+/// about them: those Matter makes optional.
+fn unreported(identity: &NodeIdentity) -> Vec<AttributeId> {
+    let product = &identity.product;
+    [
+        (
+            BasicInformation::ManufacturingDate,
+            &product.manufacturing_date,
+        ),
+        (BasicInformation::PartNumber, &product.part_number),
+        (BasicInformation::ProductURL, &product.product_url),
+        (BasicInformation::ProductLabel, &product.product_label),
+        (BasicInformation::SerialNumber, &identity.serial_number),
+    ]
+    .into_iter()
+    .filter(|(_, value)| value.is_none())
+    .map(|(attribute, _)| AttributeId::new(attribute as u32))
+    .collect()
+}
 
 /// Everything the engine thread needs to build the node.
 pub(crate) struct NodeConfig {
@@ -237,15 +257,26 @@ fn run_node(
     let attestation = NodeAttestation::from_facade(attestation)?;
     let interface = interfaces.select(&network)?;
 
-    let serial_number = identity.serial_number.clone().unwrap_or_default();
+    // What the product does not say is empty here, and the table takes the attribute off
+    // Basic Information where Matter allows that.
+    fn text(value: &Option<String>) -> &str {
+        value.as_deref().unwrap_or_default()
+    }
+    let product = &identity.product;
     let basic_info = BasicInfoConfig {
         vendor_name: &identity.vendor_name,
         vid: identity.vendor_id.raw(),
         product_name: &identity.product_name,
         pid: identity.product_id.raw(),
+        hw_ver: product.hardware_version.unwrap_or(0),
+        hw_ver_str: text(&product.hardware_version_string),
+        manufacturing_date: text(&product.manufacturing_date),
+        part_number: text(&product.part_number),
+        product_url: text(&product.product_url),
+        product_label: text(&product.product_label),
         sw_ver: identity.software_version,
         sw_ver_str: &identity.software_version_string,
-        serial_no: &serial_number,
+        serial_no: text(&identity.serial_number),
         unique_id: &identity.unique_id,
         device_name: &identity.product_name,
         // The commissionable DNS-SD record carries these two. The device type of the root
@@ -268,7 +299,7 @@ fn run_node(
         .port();
     let matter = new_matter(
         &basic_info,
-        DevCommData::Passcode(pairing::commissioning_data(&identity)),
+        pairing::commissioning_data(&identity)?,
         attestation.as_dyn(),
         port,
     );
@@ -284,7 +315,9 @@ fn run_node(
     let im_state: InteractionModelState<DEFAULT_MAX_SUBSCRIPTIONS, EVENT_BUFFER_SIZE> =
         InteractionModelState::new();
 
-    let table = Rc::new(RefCell::new(Table::new(aggregator, endpoint_capacity)));
+    let table = Rc::new(RefCell::new(
+        Table::new(aggregator, endpoint_capacity).leaving_out(&unreported(&identity)),
+    ));
     let handler = DynamicHandler::new(
         Rc::clone(&table),
         Arc::clone(shared),

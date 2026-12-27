@@ -495,10 +495,11 @@ async fn run(options: &Options) -> Result<bool, String> {
         product_name: "Registry probe".into(),
         node_label: "Registry probe".into(),
         serial_number: None,
+        product: Default::default(),
         software_version: 1,
         software_version_string: env!("CARGO_PKG_VERSION").into(),
         unique_id: "registry-probe".into(),
-        passcode: Secret::new(options.passcode),
+        setup: Secret::new(options.passcode).into(),
         discriminator: options.discriminator,
     };
     let network = NetworkConfig {

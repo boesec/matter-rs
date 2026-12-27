@@ -47,9 +47,7 @@ use crate::error::Error;
 use crate::id::{
     AttributeId, ClusterId, CommandId, EndpointId, EventId, FabricIndex, ROOT_ENDPOINT,
 };
-use crate::identity::{
-    Attestation, MAX_DISCRIMINATOR, NetworkConfig, NodeIdentity, NodeRole, is_valid_passcode,
-};
+use crate::identity::{Attestation, MAX_DISCRIMINATOR, NetworkConfig, NodeIdentity, NodeRole};
 use crate::secret::Secret;
 use crate::status::Status;
 use crate::storage::Storage;
@@ -1004,7 +1002,12 @@ impl State {
         let identity = self.identity.as_ref().ok_or(Error::NotRunning)?;
         let passcode = match self.window {
             Some(Window::Enhanced) => String::from("TEMPORARY"),
-            Some(Window::Basic) | None => identity.passcode.expose().to_string(),
+            Some(Window::Basic) | None => identity
+                .setup
+                .passcode()
+                .ok_or(Error::PairingCodeUnknown)?
+                .expose()
+                .to_string(),
         };
         let discriminator = identity.discriminator;
         Ok(PairingInfo {
@@ -1070,11 +1073,9 @@ impl State {
                 ),
             });
         }
-        if !is_valid_passcode(*identity.passcode.expose()) {
+        if let Err(reason) = identity.setup.check() {
             return Err(Error::InvalidIdentity {
-                reason: String::from(
-                    "the passcode is outside 1..=99999998 or one of the forbidden passcodes",
-                ),
+                reason: String::from(reason),
             });
         }
         if !network.ipv4 && !network.ipv6 {

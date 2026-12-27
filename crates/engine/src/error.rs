@@ -51,6 +51,13 @@ pub enum Error {
         /// What is wrong, without the offending value when the value is a secret.
         reason: String,
     },
+    /// The node has the verifier of its setup passcode and not the passcode, so it cannot
+    /// tell its pairing codes.
+    #[error(
+        "the node has only the verifier of its setup passcode, not the passcode itself, so it \
+         does not know its pairing code"
+    )]
+    PairingCodeUnknown,
     /// No endpoint with this id exists.
     #[error("unknown endpoint {0}")]
     UnknownEndpoint(EndpointId),

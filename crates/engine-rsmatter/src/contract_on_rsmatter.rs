@@ -62,10 +62,11 @@ pub(crate) fn identity() -> NodeIdentity {
         product_name: "Test node".into(),
         node_label: "Test node".into(),
         serial_number: None,
+        product: Default::default(),
         software_version: 1,
         software_version_string: "0.0.0".into(),
         unique_id: "contract-test".into(),
-        passcode: Secret::new(PASSCODE),
+        setup: Secret::new(PASSCODE).into(),
         discriminator: 3840,
     }
 }

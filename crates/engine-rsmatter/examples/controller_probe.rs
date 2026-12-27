@@ -481,10 +481,11 @@ fn run(options: &Options) -> Result<(), String> {
         product_name: "Controller probe".into(),
         node_label: "Controller probe".into(),
         serial_number: None,
+        product: Default::default(),
         software_version: 1,
         software_version_string: env!("CARGO_PKG_VERSION").into(),
         unique_id: "controller-probe".into(),
-        passcode: Secret::new(options.passcode),
+        setup: Secret::new(options.passcode).into(),
         discriminator: options.discriminator,
     };
     let network = NetworkConfig {

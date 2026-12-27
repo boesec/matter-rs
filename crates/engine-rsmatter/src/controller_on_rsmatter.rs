@@ -146,10 +146,11 @@ fn identity_with(name: &str, discriminator: u16) -> NodeIdentity {
         product_name: name.into(),
         node_label: name.into(),
         serial_number: None,
+        product: Default::default(),
         software_version: 1,
         software_version_string: "0.0.0".into(),
         unique_id: format!("{name}-{}-{discriminator}", std::process::id()),
-        passcode: Secret::new(PASSCODE),
+        setup: Secret::new(PASSCODE).into(),
         discriminator,
     }
 }
@@ -197,6 +198,7 @@ pub(crate) fn light_endpoint(id: EndpointId, on: bool) -> EndpointDescription {
 struct LightState {
     engine: FixtureEngine,
     identity: NodeIdentity,
+    attestation: Attestation,
     storage: Arc<dyn Storage>,
     on: AtomicBool,
     node: Mutex<Option<Arc<dyn Running>>>,
@@ -314,10 +316,32 @@ impl Light {
         storage: Arc<dyn Storage>,
         keeps_port: bool,
     ) -> Self {
+        Self::built_with(engine, identity, Attestation::Test, storage, keeps_port)
+    }
+
+    /// A light with an identity and attestation credentials of its own.
+    pub(crate) fn attesting(identity: NodeIdentity, attestation: Attestation) -> Self {
+        Self::built_with(
+            RsMatterEngine::new(),
+            identity,
+            attestation,
+            Arc::new(MemoryStorage::new()),
+            false,
+        )
+    }
+
+    fn built_with(
+        engine: RsMatterEngine,
+        identity: NodeIdentity,
+        attestation: Attestation,
+        storage: Arc<dyn Storage>,
+        keeps_port: bool,
+    ) -> Self {
         let light = Self {
             state: Arc::new(LightState {
                 engine: FixtureEngine::new(engine),
                 identity,
+                attestation,
                 storage,
                 on: AtomicBool::new(false),
                 node: Mutex::new(None),
@@ -363,7 +387,7 @@ impl Light {
                     port: state.port.load(Ordering::SeqCst),
                     ..network()
                 },
-                Attestation::Test,
+                state.attestation.clone(),
                 NodeRole::Bridge {
                     aggregator: AGGREGATOR,
                 },
@@ -1182,7 +1206,7 @@ fn a_device_is_commissioned_behind_another_one_with_its_discriminator() {
     let namesake = Light::new();
     let identity = NodeIdentity {
         unique_id: format!("behind-a-namesake-{}", std::process::id()),
-        passcode: Secret::new(WRONG_PASSCODE),
+        setup: Secret::new(WRONG_PASSCODE).into(),
         ..identity_with("light", namesake.discriminator())
     };
     let target = PairingTarget::Code(

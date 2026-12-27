@@ -107,6 +107,14 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "404":
+          description: |
+            The node has only the verifier of its passcode and knows no codes
+            (`pairing_code_unknown`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "503":
           description: The node cannot give the codes right now (`pairing_code_unavailable`).
           content:
@@ -1934,6 +1942,7 @@ components:
         - window_seconds_left
         - fabric_count
         - max_fabrics
+        - code_known
       properties:
         discriminator:
           type: integer
@@ -1972,6 +1981,11 @@ components:
           type: [integer, "null"]
           minimum: 0
           description: How many fabrics the node has places for. Null without a known limit.
+        code_known:
+          type: boolean
+          description: |
+            Whether the service has the pairing codes. False for a node that was given only the
+            verifier of its passcode; `GET /pairing/code` then answers `pairing_code_unknown`.
     PairingCode:
       type: object
       required: [qr_payload, manual_code]

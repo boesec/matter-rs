@@ -137,9 +137,54 @@
           "minLength": 1,
           "maxLength": 32
         },
+        "hardware_version": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535,
+          "description": "Version number of the hardware. Matter requires a node to have one; without this key it\nis reported as 0."
+        },
+        "hardware_version_string": {
+          "type": "string",
+          "description": "Version of the hardware as text, up to 64 bytes. Matter requires a node to have one;\nwithout this key it is reported empty.",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "manufacturing_date": {
+          "type": "string",
+          "description": "Date of manufacture as `YYYYMMDD`; up to 8 characters of the vendor's own may follow.\nNot reported when absent.",
+          "minLength": 8,
+          "maxLength": 16
+        },
+        "part_number": {
+          "type": "string",
+          "description": "Part number of the product, up to 32 bytes. Not reported when absent.",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "product_url": {
+          "type": "string",
+          "description": "Address of a page about the product, starting with `https://`. Not reported when absent.",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "product_label": {
+          "type": "string",
+          "description": "A more detailed name of the product, up to 64 bytes. Not reported when absent.",
+          "minLength": 1,
+          "maxLength": 64
+        },
         "passcode": {
-          "$ref": "#/$defs/SecretValue",
-          "description": "Setup passcode for commissioning: 1 to 99999998, without the trivial values the Matter\nspecification forbids. A secret: write it here, or read it with `{ env = \"NAME\" }` or\n`{ file = \"PATH\" }`."
+          "description": "Setup passcode for commissioning: 1 to 99999998, without the trivial values the Matter\nspecification forbids. A secret: write it here, or read it with `{ env = \"NAME\" }` or\n`{ file = \"PATH\" }`. Required, unless `[node.passcode_verifier]` stands in its place;\nboth at once are refused.",
+          "$ref": "#/$defs/SecretValue"
+        },
+        "passcode_verifier": {
+          "description": "The verifier of a passcode the node is not to know, in place of `passcode`.",
+          "$ref": "#/$defs/PasscodeVerifierSection"
+        },
+        "attestation": {
+          "description": "The attestation credentials of a product of your own. When absent the node attests with\nthe test credentials of vendor `0xFFF1`.",
+          "$ref": "#/$defs/NodeAttestationSection"
         },
         "discriminator": {
           "type": "integer",
@@ -157,7 +202,6 @@
         }
       },
       "required": [
-        "passcode",
         "discriminator"
       ],
       "description": "Identity and commissioning data of the Matter node."
@@ -208,6 +252,79 @@
         "file"
       ],
       "description": "Names the file that holds a secret."
+    },
+    "PasscodeVerifierSection": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "verifier": {
+          "$ref": "#/$defs/SecretValue2",
+          "description": "The verifier, 97 bytes as base64. A secret: write it here, or read it with\n`{ env = \"NAME\" }` or `{ file = \"PATH\" }`."
+        },
+        "salt": {
+          "type": "string",
+          "description": "The salt, 16 to 32 bytes as base64."
+        },
+        "iterations": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1000,
+          "description": "The iteration count, 1000 to 100000.",
+          "maximum": 100000
+        }
+      },
+      "required": [
+        "verifier",
+        "salt",
+        "iterations"
+      ],
+      "description": "What a node needs to be commissioned with a passcode it does not know: the SPAKE2+ verifier\ncomputed from the passcode, with the salt and the iteration count it was computed with. The\ntool `spake2p` of the Matter SDK writes all three (`spake2p gen-verifier`). The node cannot\nshow a pairing code then: the code is where the passcode is, for example on a label."
+    },
+    "SecretValue2": {
+      "anyOf": [
+        {
+          "type": "string",
+          "description": "The secret written into the configuration file itself."
+        },
+        {
+          "$ref": "#/$defs/EnvSource",
+          "description": "The secret is read from an environment variable."
+        },
+        {
+          "$ref": "#/$defs/FileSource",
+          "description": "The secret is read from a file."
+        }
+      ],
+      "description": "A secret: the value itself, `{ env = \"NAME\" }` to read it from an environment variable, or `{ file = \"PATH\" }` to read it from a file (surrounding whitespace is ignored)."
+    },
+    "NodeAttestationSection": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "certification_declaration": {
+          "type": "string",
+          "description": "The certification declaration (CD)."
+        },
+        "pai": {
+          "type": "string",
+          "description": "The certificate of the product attestation intermediate (PAI)."
+        },
+        "dac": {
+          "type": "string",
+          "description": "The device attestation certificate (DAC)."
+        },
+        "dac_key": {
+          "type": "string",
+          "description": "The private key of the DAC: a DER `ECPrivateKey`, also inside PKCS#8, or the 32 bytes of\nthe key itself. Keep the file readable for the service only; a file every user can read\nis warned about. The key is never logged or shown."
+        }
+      },
+      "required": [
+        "certification_declaration",
+        "pai",
+        "dac",
+        "dac_key"
+      ],
+      "description": "The device attestation credentials of a product of your own, each in a file in DER form. The\nsection needs all four keys; every path is absolute. The files are read and checked when the\nconfiguration is loaded: they must belong together and be issued for `vendor_id` and\n`product_id`. A changed file takes effect with the next start."
     },
     "NetworkSection": {
       "type": "object",
@@ -458,7 +575,7 @@
             "env": {
               "type": "object",
               "additionalProperties": {
-                "$ref": "#/$defs/SecretValue2"
+                "$ref": "#/$defs/SecretValue3"
               },
               "description": "The environment of the program: these variables and no others. Nothing is inherited\nfrom the service, not even `PATH` or `HOME`. Every value is treated as a secret: write\nit here, or read it with `{ env = \"NAME\" }` (a variable of the service) or\n`{ file = \"PATH\" }`."
             },
@@ -531,7 +648,7 @@
       },
       "description": "Reconnect delays after a lost broker connection: the delay starts at `initial`, doubles with\nevery failed attempt and never exceeds `max`. A successful connection resets it."
     },
-    "SecretValue2": {
+    "SecretValue3": {
       "description": "A secret value: the text itself, `{ env = \"NAME\" }` to read it from an environment variable of the service, or `{ file = \"PATH\" }` to read it from a file (surrounding whitespace is ignored).",
       "anyOf": [
         {
@@ -668,7 +785,7 @@
         },
         "token": {
           "description": "The bearer token clients present (`Authorization: Bearer <token>`): printable ASCII\nwithout spaces. A secret: write it here, or read it with `{ env = \"NAME\" }` or\n`{ file = \"PATH\" }`. With a token every endpoint needs it.",
-          "$ref": "#/$defs/SecretValue3"
+          "$ref": "#/$defs/SecretValue2"
         },
         "token_file": {
           "type": "string",
@@ -676,23 +793,6 @@
         }
       },
       "description": "The local management API.\n\nThe API speaks plain HTTP. Without a token it must listen on a loopback address, where the\nread endpoints are then open; the pairing codes and writing the configuration always need a\ntoken."
-    },
-    "SecretValue3": {
-      "anyOf": [
-        {
-          "type": "string",
-          "description": "The secret written into the configuration file itself."
-        },
-        {
-          "$ref": "#/$defs/EnvSource",
-          "description": "The secret is read from an environment variable."
-        },
-        {
-          "$ref": "#/$defs/FileSource",
-          "description": "The secret is read from a file."
-        }
-      ],
-      "description": "A secret: the value itself, `{ env = \"NAME\" }` to read it from an environment variable, or `{ file = \"PATH\" }` to read it from a file (surrounding whitespace is ignored)."
     },
     "ControllerSection": {
       "type": "object",
@@ -788,7 +888,7 @@
         },
         "password": {
           "description": "The password of the network, at most 64 bytes. Leave it out for an open network. What a\nfile or an environment variable holds is used without its surrounding whitespace.",
-          "$ref": "#/$defs/SecretValue3"
+          "$ref": "#/$defs/SecretValue2"
         }
       },
       "required": [

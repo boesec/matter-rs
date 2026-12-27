@@ -789,6 +789,10 @@ pub struct Pairing {
     /// How many it has places for; absent when that is not limited or not known.
     #[serde(default)]
     pub max_fabrics: Option<u64>,
+    /// Whether the service has the pairing codes; `false` for a node that was given only the
+    /// verifier of its passcode, absent from a service that does not say.
+    #[serde(default)]
+    pub code_known: Option<bool>,
 }
 
 /// `GET /pairing/code`: the codes a commissioner pairs with. Both encode the setup passcode;

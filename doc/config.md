@@ -39,7 +39,9 @@ a whole. Every other key keeps the value the service started with; a reload that
 them changed says that a restart is required and names it:
 
 `mode`, `node.vendor_id`, `node.product_id`, `node.vendor_name`, `node.product_name`,
-`node.node_label`, `node.serial_number`, `node.passcode`, `node.discriminator`,
+`node.node_label`, `node.serial_number`, `node.hardware_version`, `node.hardware_version_string`,
+`node.manufacturing_date`, `node.part_number`, `node.product_url`, `node.product_label`,
+`node.passcode`, `node.passcode_verifier`, `node.attestation`, `node.discriminator`,
 `node.max_endpoints`, `network.interface`, `network.ipv4`, `network.ipv6`, `network.port`,
 `state.dir`, `log.engine_level`, `log.format`, `log.journald`, `bridge.enabled`,
 `management.enabled`, `management.listen`, `management.token`, `controller.max_nodes`,
@@ -70,9 +72,38 @@ This section is required.
 | `product_name` | string, 1 to 32 characters | `"matter-rs bridge"` | Product name shown by controllers. |
 | `node_label` | string, at most 32 characters | `"matter-rs"` | User-visible label of the node. |
 | `serial_number` | string, 1 to 32 characters | – | Serial number announced by the node, if any. |
-| `passcode` | integer, at least 0, or a table with `env`, or a table with `file` | required | Setup passcode for commissioning: 1 to 99999998, without the trivial values the Matter specification forbids. A secret: write it here, or read it with `{ env = "NAME" }` or `{ file = "PATH" }`. |
+| `hardware_version` | integer, 0 to 65535 | – | Version number of the hardware. Matter requires a node to have one; without this key it is reported as 0. |
+| `hardware_version_string` | string, 1 to 64 characters | – | Version of the hardware as text, up to 64 bytes. Matter requires a node to have one; without this key it is reported empty. |
+| `manufacturing_date` | string, 8 to 16 characters | – | Date of manufacture as `YYYYMMDD`; up to 8 characters of the vendor's own may follow. Not reported when absent. |
+| `part_number` | string, 1 to 32 characters | – | Part number of the product, up to 32 bytes. Not reported when absent. |
+| `product_url` | string, 1 to 256 characters | – | Address of a page about the product, starting with `https://`. Not reported when absent. |
+| `product_label` | string, 1 to 64 characters | – | A more detailed name of the product, up to 64 bytes. Not reported when absent. |
+| `passcode` | integer, at least 0, or a table with `env`, or a table with `file` | – | Setup passcode for commissioning: 1 to 99999998, without the trivial values the Matter specification forbids. A secret: write it here, or read it with `{ env = "NAME" }` or `{ file = "PATH" }`. Required, unless `[node.passcode_verifier]` stands in its place; both at once are refused. |
+| `passcode_verifier` | a table with `verifier`, `salt`, `iterations` | – | The verifier of a passcode the node is not to know, in place of `passcode`. |
+| `attestation` | a table with `certification_declaration`, `pai`, `dac`, `dac_key` | – | The attestation credentials of a product of your own. When absent the node attests with the test credentials of vendor `0xFFF1`. |
 | `discriminator` | integer, 0 to 4095 | required | Discriminator that commissioners use to find the node, 0 to 4095. |
 | `max_endpoints` | integer, 2 to 65535 | – | The most endpoints the node serves, with endpoint 0 and the aggregator counted. A single device takes one endpoint; a composed device takes one per part and one for itself, a split one (`layout = "split"`) one per part. When absent the limit follows the configured devices: what they need plus a quarter of that, at least 16, as room for devices that are added while the node runs. In `controller` mode this limit has 32 endpoints more, for the parts of controlled devices that are bridged on; a value set here counts as it is, parts included. A file whose devices need more endpoints than the limit is refused. A device added beyond the limit while the node runs is refused on its own; the others keep working. |
+
+#### `node.passcode_verifier`
+
+What a node needs to be commissioned with a passcode it does not know: the SPAKE2+ verifier computed from the passcode, with the salt and the iteration count it was computed with. The tool `spake2p` of the Matter SDK writes all three (`spake2p gen-verifier`). The node cannot show a pairing code then: the code is where the passcode is, for example on a label.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `verifier` | string, or a table with `env`, or a table with `file` | required | The verifier, 97 bytes as base64. A secret: write it here, or read it with `{ env = "NAME" }` or `{ file = "PATH" }`. |
+| `salt` | string | required | The salt, 16 to 32 bytes as base64. |
+| `iterations` | integer, 1000 to 100000 | required | The iteration count, 1000 to 100000. |
+
+#### `node.attestation`
+
+The device attestation credentials of a product of your own, each in a file in DER form. The section needs all four keys; every path is absolute. The files are read and checked when the configuration is loaded: they must belong together and be issued for `vendor_id` and `product_id`. A changed file takes effect with the next start.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `certification_declaration` | string | required | The certification declaration (CD). |
+| `pai` | string | required | The certificate of the product attestation intermediate (PAI). |
+| `dac` | string | required | The device attestation certificate (DAC). |
+| `dac_key` | string | required | The private key of the DAC: a DER `ECPrivateKey`, also inside PKCS#8, or the 32 bytes of the key itself. Keep the file readable for the service only; a file every user can read is warned about. The key is never logged or shown. |
 
 ## `[network]`
 

@@ -19,8 +19,10 @@ use matter_rs_adapter_mqtt::z2m::{
     parse_device_list, plan_import, read_device_options,
 };
 use matter_rs_bridge::Layout;
-use matter_rs_config::{AdapterConfig, Environment, Error, Platform, SystemEnvironment, load};
+use matter_rs_config::{AdapterConfig, Environment, Error, Platform, load};
+use matter_rs_engine::{Attestation, SetupCredentials};
 
+use crate::identity::ServiceEnvironment;
 use crate::{ImportArgs, ImportLayout, config_path, error_chain, fail};
 
 /// The system as the import sees it: like the real one, but a devices file that does not exist
@@ -30,26 +32,47 @@ struct ImportEnvironment;
 
 impl Environment for ImportEnvironment {
     fn var(&self, name: &str) -> Option<String> {
-        SystemEnvironment.var(name)
+        ServiceEnvironment.var(name)
     }
 
     fn read_file(&self, path: &Path) -> io::Result<String> {
-        SystemEnvironment.read_file(path)
+        ServiceEnvironment.read_file(path)
     }
 
     fn read_devices_file(&self, path: &Path) -> io::Result<String> {
-        match SystemEnvironment.read_file(path) {
+        match ServiceEnvironment.read_file(path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
             other => other,
         }
     }
 
+    fn read_credential_file(&self, path: &Path) -> io::Result<Vec<u8>> {
+        ServiceEnvironment.read_credential_file(path)
+    }
+
+    fn file_mode(&self, path: &Path) -> Option<u32> {
+        ServiceEnvironment.file_mode(path)
+    }
+
+    fn check_setup(&self, setup: &SetupCredentials) -> Result<(), String> {
+        ServiceEnvironment.check_setup(setup)
+    }
+
+    fn check_attestation(
+        &self,
+        vendor_id: u16,
+        product_id: u16,
+        attestation: &Attestation,
+    ) -> Result<(), String> {
+        ServiceEnvironment.check_attestation(vendor_id, product_id, attestation)
+    }
+
     fn platform(&self) -> Platform {
-        SystemEnvironment.platform()
+        ServiceEnvironment.platform()
     }
 
     fn is_privileged(&self) -> bool {
-        SystemEnvironment.is_privileged()
+        ServiceEnvironment.is_privileged()
     }
 }
 

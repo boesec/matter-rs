@@ -175,6 +175,7 @@ async fn pairing_names_the_node_without_any_code() {
                 "window_kind": "basic",
                 "window_seconds_left": null,
                 "fabric_count": 0,
+                "code_known": true,
                 "max_fabrics": 7,
             })
         );
@@ -258,6 +259,29 @@ async fn pairing_code_says_when_the_node_has_none() {
             .contains("the node is not running"),
         "{body}"
     );
+}
+
+/// A node that has only the verifier of its passcode knows no code, now or later: that is not
+/// a service that is unavailable, and `GET /pairing` says so beforehand.
+#[tokio::test]
+async fn pairing_code_of_a_node_with_a_verifier_is_unknown() {
+    let mut source = FakeSource::new(&scratch("code-unknown"));
+    source.code_known = false;
+    let app = app_over(source, true);
+    let pairing = get(PAIRING).authorized().send(&app).await;
+    assert_eq!(pairing.json()["code_known"], false, "{}", pairing.text);
+
+    let answer = get(PAIRING_CODE).authorized().send(&app).await;
+    assert_eq!(answer.status, StatusCode::NOT_FOUND, "{}", answer.text);
+    let body = answer.json();
+    assert_eq!(body["error"], "pairing_code_unknown");
+    assert!(
+        body["message"].as_str().unwrap().contains("verifier"),
+        "{body}"
+    );
+    // Whether there is a code is for those who may read it.
+    let refused = get(PAIRING_CODE).send(&app).await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

@@ -116,6 +116,50 @@ Secrets such as the setup passcode can be written into the file, or read from an
 variable (`passcode = { env = "MATTER_RS_PASSCODE" }`) or a file
 (`passcode = { file = "/etc/matter-rs/passcode" }`). Nothing ever prints them.
 
+**A product of your own.** Without further keys the node is a development device: it attests with
+the test credentials of the Matter SDK for the test vendor `0xFFF1`, which production ecosystems
+report as untrusted. A manufacturer sets the vendor and product id and names the files with the
+product's attestation credentials, all in DER form:
+
+```toml
+[node]
+vendor_id = 0xFFF1                     # yours, as in the credentials
+product_id = 0x8000
+discriminator = 3840
+hardware_version = 2                   # optional, like the next five
+hardware_version_string = "rev B"
+manufacturing_date = "20261224"
+part_number = "MB-2"
+product_url = "https://example.org/bridge"
+product_label = "Matter bridge for the hall"
+
+[node.passcode_verifier]               # in place of `passcode`
+verifier = { file = "/etc/matter-rs/verifier" }
+salt = "<16 to 32 bytes in base64>"
+iterations = 10000
+
+[node.attestation]
+certification_declaration = "/etc/matter-rs/attestation/cd.der"
+pai = "/etc/matter-rs/attestation/pai.der"
+dac = "/etc/matter-rs/attestation/dac.der"
+dac_key = "/etc/matter-rs/attestation/dac-key.der"
+```
+
+`matter-rs validate` and every start check that the credentials belong together and to the
+configured ids, and refuse them otherwise. Whether the root behind them is trusted, who signed the
+certification declaration and whether a certificate has expired is for the ecosystems to judge. The
+private key is never logged or shown; keep its file readable for the service only.
+
+With `[node.passcode_verifier]` the service never learns the setup passcode: it has the value the
+passcode is checked with (the tool `spake2p gen-verifier` of the Matter SDK computes it). It then
+cannot show a pairing code either; `pairing-info`, the log and the web UI say so. The code belongs
+on the label of the device. A verifier is still a secret: there are few enough passcodes to try
+them all.
+
+What is not configured is not reported to the ecosystems, except the hardware version and its
+text, which Matter requires: they are 0 and empty then. The numeric software version follows from
+the version of the program.
+
 Every section and key is described in the [configuration reference](doc/config.md); the
 [JSON schema](doc/config.schema.json) lets editors check the file while it is written. Both are
 generated from the code, and a test fails when they are out of date.

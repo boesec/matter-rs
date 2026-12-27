@@ -88,7 +88,8 @@ pub use model::{BluetoothProxySection, BluetoothSection, WifiSection};
 pub use model::{
     BridgeSection, ConfigFile, DEFAULT_MANAGEMENT_LISTEN, DEFAULT_PORT, DEFAULT_PRODUCT_ID,
     DEFAULT_VENDOR_ID, DeviceLayout, DeviceSection, LogFormat, LogLevel, LogSection,
-    ManagementSection, Mode, NetworkSection, NodeSection, PartSection, StateSection,
+    ManagementSection, Mode, NetworkSection, NodeAttestationSection, NodeSection, PartSection,
+    PasscodeVerifierSection, StateSection,
 };
 pub use passcode::{
     DISCRIMINATOR_MAX, PASSCODE_MAX, PasscodeError, TEST_PASSCODE, check_passcode,
@@ -126,24 +127,9 @@ pub fn load(path: &Path, environment: &dyn Environment) -> Result<Loaded, Error>
         name: &name,
         text: &text,
         directory: path.parent(),
-        mode: file_mode(path),
+        mode: environment::file_mode(path),
     };
     load_source(&source, environment)
-}
-
-/// The Unix permission bits of a file.
-#[cfg(unix)]
-fn file_mode(path: &Path) -> Option<u32> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .ok()
-        .map(|metadata| metadata.permissions().mode())
-}
-
-/// Windows has no Unix permission bits.
-#[cfg(not(unix))]
-fn file_mode(_path: &Path) -> Option<u32> {
-    None
 }
 
 // What only the management API needs: where the devices file is, and the schemas of the

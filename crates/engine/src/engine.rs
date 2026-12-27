@@ -322,6 +322,7 @@ pub trait Running: Send + Sync {
     ///
     /// # Errors
     ///
+    /// [`Error::PairingCodeUnknown`] when the node has only the verifier of its passcode,
     /// [`Error::NotRunning`] after `stop`.
     fn pairing_info(&self) -> BoxFuture<'_, Result<PairingInfo, Error>>;
 

@@ -48,6 +48,7 @@ enum SecretKind {
 fn secret_kind(path: &[&str]) -> Option<SecretKind> {
     match path {
         ["node", "passcode"]
+        | ["node", "passcode_verifier", "verifier"]
         | ["management", "token"]
         | ["controller", "wifi", "password"]
         | ["adapters", _, "password"]
@@ -189,7 +190,7 @@ fn refuse(name: &str, text: &str, message: &str) -> Error {
 
 /// The configuration `text` with every secret written into it replaced by `"<redacted>"`.
 ///
-/// Secrets are the setup passcode, the management token, the broker passwords and a broker URL
+/// Secrets are the setup passcode or its verifier, the management token, the broker passwords and a broker URL
 /// that carries credentials. A secret that is read from an environment variable or a file
 /// (`{ env = "NAME" }`, `{ file = "PATH" }`) names its source, not its value, and stays as it
 /// is. `name` is the file name used in diagnostics.

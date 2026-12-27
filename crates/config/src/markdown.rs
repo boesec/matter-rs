@@ -103,6 +103,9 @@ pub fn reference_markdown() -> String {
         } else {
             write_key_table(&validator, section, &mut out);
         }
+        if name == "node" {
+            write_subtables(&validator, section, name, &mut out);
+        }
         if name == "controller" {
             // The section is a tree of tables: `attestation` and, below it, `dcl`.
             write_subtables(&validator, section, name, &mut out);

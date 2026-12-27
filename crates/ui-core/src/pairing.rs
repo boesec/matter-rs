@@ -233,6 +233,16 @@ impl Board {
         })
     }
 
+    /// Why there is no pairing code to show; `None` when the service has it or does not say.
+    #[must_use]
+    pub fn no_code(&self) -> Option<&'static str> {
+        (self.pairing()?.code_known == Some(false)).then_some(
+            "This bridge does not know its pairing code: its configuration has only the \
+             verifier of the passcode (`[node.passcode_verifier]`). The code is where the \
+             passcode was made, for example on the label of the device.",
+        )
+    }
+
     /// Why no window can be opened, when every place is taken.
     #[must_use]
     pub fn no_place(&self) -> Option<String> {
@@ -316,6 +326,20 @@ mod tests {
         "window_seconds_left": null, "fabric_count": 1, "max_fabrics": 7 }"#;
     const OPEN: &str = r#"{ "commissioned": true, "window_open": true, "window_kind": "basic",
         "window_seconds_left": 900, "fabric_count": 1, "max_fabrics": 7 }"#;
+
+    /// A bridge with only a verifier has no code to show, which is said in place of the button;
+    /// its window works like any other.
+    #[test]
+    fn a_bridge_with_a_verifier_says_that_it_has_no_code() {
+        let board = told(&OPEN.replace("{ ", r#"{ "code_known": false, "#));
+        assert!(board.no_code().unwrap().contains("does not know"));
+        assert!(board.can_close());
+        for known in ["", r#""code_known": true, "#] {
+            let board = told(&OPEN.replace("{ ", &format!("{{ {known}")));
+            assert_eq!(board.no_code(), None);
+        }
+        assert_eq!(Board::default().no_code(), None);
+    }
 
     #[test]
     fn a_closed_window_of_a_commissioned_bridge_says_that_the_code_is_not_accepted() {

@@ -10,7 +10,8 @@ DESC.S.A0001=1
 DESC.S.A0002=1
 DESC.S.A0003=1
 
-# Basic Information (root endpoint): rs-matter's full cluster without Reachable
+# Basic Information (root endpoint): rs-matter's full cluster without Reachable and without the
+# optional attributes the product says nothing about (ManufacturingDate to SerialNumber)
 BINFO.S=1
 BINFO.S.A0000=1
 BINFO.S.A0001=1
@@ -23,11 +24,6 @@ BINFO.S.A0007=1
 BINFO.S.A0008=1
 BINFO.S.A0009=1
 BINFO.S.A000a=1
-BINFO.S.A000b=1
-BINFO.S.A000c=1
-BINFO.S.A000d=1
-BINFO.S.A000e=1
-BINFO.S.A000f=1
 BINFO.S.A0010=1
 BINFO.S.A0012=1
 BINFO.S.A0013=1

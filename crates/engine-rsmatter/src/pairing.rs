@@ -3,21 +3,80 @@
 //! Both come from rs-matter's own computation (the QR payload and the Verhoeff-checked manual
 //! code); rs-matter's `print_standard_qr_*` helpers, which log the codes, are never called.
 
-use matter_rs_engine::{MAX_DISCRIMINATOR, NodeIdentity, PairingInfo, Secret, is_valid_passcode};
-use rs_matter::BasicCommData;
-use rs_matter::pairing::DiscoveryCapabilities;
+use matter_rs_engine::{MAX_DISCRIMINATOR, NodeIdentity, PairingInfo, Secret, SetupCredentials};
+use rs_matter::crypto::{CanonEcPointRef, CanonEcScalarRef, Crypto, test_only_crypto};
 use rs_matter::pairing::qr::{CommFlowType, QrPayload, no_optional_data};
+use rs_matter::pairing::{BasicCommData, DevCommData, DiscoveryCapabilities, VerifierCommData};
 use rs_matter::sc::pase::{Spake2pVerifierPassword, Spake2pVerifierPasswordRef};
 
 use crate::Error;
 
-/// The commissioning data rs-matter needs: the passcode as a SPAKE2+ verifier password and the
-/// discriminator. The passcode is exposed here and nowhere else in this crate.
-pub(crate) fn commissioning_data(identity: &NodeIdentity) -> BasicCommData {
-    let passcode = identity.passcode.expose().to_le_bytes();
+/// The length of the scalar `w0` a passcode verifier starts with.
+const W0_LEN: usize = 32;
+
+/// The commissioning data rs-matter needs: the passcode as a SPAKE2+ verifier password, or the
+/// verifier itself, and the discriminator. Both secrets are exposed here and nowhere else in
+/// this crate but for their checks.
+///
+/// # Errors
+///
+/// [`matter_rs_engine::Error::InvalidIdentity`] for a verifier rs-matter does not take.
+pub(crate) fn commissioning_data(
+    identity: &NodeIdentity,
+) -> Result<DevCommData<'_>, matter_rs_engine::Error> {
+    match &identity.setup {
+        SetupCredentials::Passcode(passcode) => Ok(DevCommData::Passcode(passcode_data(
+            passcode,
+            identity.discriminator,
+        ))),
+        SetupCredentials::Verifier(verifier) => VerifierCommData::new(
+            identity.discriminator,
+            verifier.verifier.expose(),
+            &verifier.salt,
+            verifier.iterations,
+        )
+        .map(DevCommData::Verifier)
+        .map_err(|_| invalid("the passcode verifier is not one the engine takes")),
+    }
+}
+
+fn passcode_data(passcode: &Secret<u32>, discriminator: u16) -> BasicCommData {
+    let passcode = passcode.expose().to_le_bytes();
     BasicCommData {
         password: Spake2pVerifierPassword::new_from_ref(Spake2pVerifierPasswordRef::new(&passcode)),
-        discriminator: identity.discriminator,
+        discriminator,
+    }
+}
+
+fn invalid(reason: impl Into<String>) -> matter_rs_engine::Error {
+    matter_rs_engine::Error::InvalidIdentity {
+        reason: reason.into(),
+    }
+}
+
+/// Checks the setup credentials of a node the way the engine does before it starts one: the
+/// form, and for a verifier also that its numbers are a scalar and a point of the curve.
+///
+/// # Errors
+///
+/// [`matter_rs_engine::Error::InvalidIdentity`] with the reason; the message never contains
+/// the passcode or the verifier.
+pub fn check_setup_credentials(setup: &SetupCredentials) -> Result<(), matter_rs_engine::Error> {
+    setup.check().map_err(invalid)?;
+    let SetupCredentials::Verifier(verifier) = setup else {
+        return Ok(());
+    };
+    let (w0, point) = verifier.verifier.expose().split_at(W0_LEN);
+    // Reading numbers needs neither randomness nor a key of this node.
+    let crypto = test_only_crypto();
+    let on_curve = CanonEcScalarRef::try_new(w0).is_ok_and(|w0| crypto.ec_scalar(w0).is_ok())
+        && CanonEcPointRef::try_new(point).is_ok_and(|point| crypto.ec_point(point).is_ok());
+    if on_curve {
+        Ok(())
+    } else {
+        Err(invalid(
+            "the passcode verifier does not hold a scalar and a point of the curve P-256",
+        ))
     }
 }
 
@@ -25,25 +84,16 @@ pub(crate) fn commissioning_data(identity: &NodeIdentity) -> BasicCommData {
 ///
 /// # Errors
 ///
-/// [`matter_rs_engine::Error::InvalidIdentity`] for a discriminator beyond 12 bits or a
-/// passcode the specification forbids; the message never contains the passcode.
+/// [`matter_rs_engine::Error::InvalidIdentity`] for a discriminator beyond 12 bits, a passcode
+/// the specification forbids or an unusable verifier; the message contains neither.
 pub(crate) fn validate_identity(identity: &NodeIdentity) -> Result<(), matter_rs_engine::Error> {
     if identity.discriminator > MAX_DISCRIMINATOR {
-        return Err(matter_rs_engine::Error::InvalidIdentity {
-            reason: format!(
-                "discriminator {} exceeds the 12-bit maximum {MAX_DISCRIMINATOR}",
-                identity.discriminator
-            ),
-        });
+        return Err(invalid(format!(
+            "discriminator {} exceeds the 12-bit maximum {MAX_DISCRIMINATOR}",
+            identity.discriminator
+        )));
     }
-    if !is_valid_passcode(*identity.passcode.expose()) {
-        return Err(matter_rs_engine::Error::InvalidIdentity {
-            reason: String::from(
-                "the passcode is outside 1..=99999998 or one of the forbidden passcodes",
-            ),
-        });
-    }
-    Ok(())
+    check_setup_credentials(&identity.setup)
 }
 
 /// The pairing information of a node identity, without a running node.
@@ -55,11 +105,16 @@ pub(crate) fn validate_identity(identity: &NodeIdentity) -> Result<(), matter_rs
 /// # Errors
 ///
 /// [`Error::Engine`] with [`matter_rs_engine::Error::InvalidIdentity`] for a discriminator
-/// beyond 12 bits or an invalid passcode, [`Error::RsMatter`] when rs-matter cannot render the
+/// beyond 12 bits or an invalid passcode, with [`matter_rs_engine::Error::PairingCodeUnknown`]
+/// when the identity has only the verifier of the passcode, [`Error::RsMatter`] when rs-matter cannot render the
 /// payload.
 pub fn pairing_info_for(identity: &NodeIdentity) -> Result<PairingInfo, Error> {
     validate_identity(identity)?;
-    let commissioning = commissioning_data(identity);
+    let passcode = identity
+        .setup
+        .passcode()
+        .ok_or(matter_rs_engine::Error::PairingCodeUnknown)?;
+    let commissioning = passcode_data(passcode, identity.discriminator);
     let manual_code = commissioning.compute_pairing_code();
     let serial_number = identity.serial_number.as_deref().unwrap_or("");
     let payload = QrPayload::new(
@@ -96,10 +151,11 @@ mod tests {
             product_name: "On/Off node".into(),
             node_label: "Test node".into(),
             serial_number: None,
+            product: Default::default(),
             software_version: 1,
             software_version_string: "0.0.0".into(),
             unique_id: "onoff-node-test".into(),
-            passcode: Secret::new(20_202_021),
+            setup: Secret::new(20_202_021).into(),
             discriminator: 3840,
         }
     }
@@ -140,7 +196,7 @@ mod tests {
         assert!(error.to_string().contains("engine error"), "{error}");
 
         let mut identity = test_identity();
-        identity.passcode = Secret::new(12_345_678);
+        identity.setup = Secret::new(12_345_678).into();
         let error = pairing_info_for(&identity).unwrap_err();
         let chain = format!(
             "{error} / {}",
@@ -150,5 +206,36 @@ mod tests {
         );
         assert!(chain.contains("passcode"), "{chain}");
         assert!(!chain.contains("12345678"), "{chain}");
+    }
+
+    /// A verifier starts a node and gives no code; one whose numbers are not on the curve is
+    /// refused, and neither message shows anything of it.
+    #[test]
+    fn a_verifier_is_checked_and_gives_no_code() {
+        let mut identity = test_identity();
+        let verifier = matter_rs_engine::contract::default_passcode_verifier();
+        identity.setup = verifier.clone().into();
+        assert_eq!(super::validate_identity(&identity), Ok(()));
+        assert!(matches!(
+            pairing_info_for(&identity),
+            Err(crate::Error::Engine(
+                matter_rs_engine::Error::PairingCodeUnknown
+            ))
+        ));
+
+        for changed in [0, 60] {
+            let mut broken = verifier.clone();
+            let mut bytes = broken.verifier.expose().clone();
+            if changed == 0 {
+                // Beyond the order of the curve.
+                bytes[..32].fill(0xFF);
+            } else {
+                bytes[changed] ^= 1;
+            }
+            broken.verifier = Secret::new(bytes);
+            identity.setup = broken.into();
+            let error = super::validate_identity(&identity).unwrap_err().to_string();
+            assert!(error.contains("curve"), "{error}");
+        }
     }
 }

@@ -1651,7 +1651,7 @@ mod management {
     const TOKEN: &str = "e2e-management-token-0123456789";
 
     /// One HTTP/1.1 exchange on a connection of its own: the status code and the body.
-    fn http(
+    pub(super) fn http(
         address: SocketAddr,
         method: &str,
         path: &str,
@@ -1689,7 +1689,11 @@ mod management {
         (status, body.to_owned())
     }
 
-    fn get(address: SocketAddr, path: &str, token: Option<&str>) -> (u16, serde_json::Value) {
+    pub(super) fn get(
+        address: SocketAddr,
+        path: &str,
+        token: Option<&str>,
+    ) -> (u16, serde_json::Value) {
         let authorization = token.map(|token| format!("Bearer {token}"));
         let headers: Vec<(&str, &str)> = authorization
             .iter()
@@ -1702,7 +1706,7 @@ mod management {
     }
 
     /// The address the service says its management API listens on.
-    fn listen_address(service: &Service) -> SocketAddr {
+    pub(super) fn listen_address(service: &Service) -> SocketAddr {
         let line = service.wait_for("management API listening", START_TIMEOUT);
         line.split_whitespace()
             .find_map(|word| word.strip_prefix("address="))
@@ -4668,5 +4672,374 @@ runpy.run_path(lamp, run_name="__main__")
             text.contains("`adapters.lamp.command` must be an absolute path"),
             "{text}"
         );
+    }
+}
+
+/// A product of one's own: attestation credentials from files, what the product says about
+/// itself, and a passcode the node does not know. The credentials are published test vectors of
+/// the Matter SDK (see `crates/engine-rsmatter/tests/vectors/attestation`).
+mod own_product {
+    use std::path::{Path, PathBuf};
+
+    use super::{
+        READY, START_TIMEOUT, Service, fs, matter_rs, pairing_codes, run_once, scratch,
+        write_private,
+    };
+    use crate::common::workspace_root;
+
+    /// Credentials of vendor `0xFFF1`, product `0x8000`.
+    const VECTOR: &str = "struct_cd_version_number_match";
+    /// The same product with certificates and a key of its own.
+    const OTHER_VECTOR: &str = "struct_cd_cms_v3";
+
+    /// The file names of `[node.attestation]` with the field of the vector each is.
+    const FILES: [(&str, &str); 4] = [
+        ("certification_declaration", "certification_declaration"),
+        ("pai", "pai_cert"),
+        ("dac", "dac_cert"),
+        ("dac_key", "dac_private_key"),
+    ];
+
+    fn unhex(text: &str) -> Vec<u8> {
+        text.as_bytes()
+            .chunks(2)
+            .map(|pair| {
+                u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).expect("a hex digit")
+            })
+            .collect()
+    }
+
+    fn credential(vector: &str, field: &str) -> Vec<u8> {
+        let path = workspace_root()
+            .join("crates/engine-rsmatter/tests/vectors/attestation")
+            .join(format!("{vector}.json"));
+        let vector: serde_json::Value =
+            serde_json::from_str(&crate::common::read(&path)).expect("the vector is JSON");
+        unhex(vector[field].as_str().expect("a text field"))
+    }
+
+    /// Writes one credential of `vector` as the file `key`, for its owner only.
+    fn write_credential(directory: &Path, key: &str, vector: &str) {
+        let (_, field) = FILES.iter().find(|(name, _)| *name == key).unwrap();
+        let path = directory.join(format!("{key}.der"));
+        write_private(&path, "");
+        fs::write(path, credential(vector, field)).expect("write the credential");
+    }
+
+    /// The `[node.attestation]` section over the files in `directory`, which are written.
+    fn attestation(directory: &Path) -> String {
+        let mut section = String::from("[node.attestation]\n");
+        for (key, _) in FILES {
+            write_credential(directory, key, VECTOR);
+            let path = directory.join(format!("{key}.der"));
+            section.push_str(&format!("{key} = '{}'\n", path.display()));
+        }
+        section
+    }
+
+    /// A configuration with the given `[node]` lines and what follows them.
+    fn write(directory: &Path, node: &str) -> PathBuf {
+        let path = directory.join("config.toml");
+        write_private(
+            &path,
+            &format!(
+                "[network]\nipv6 = false\nport = 0\n\n[state]\ndir = \"state\"\n\n\
+                 [log]\nlevel = \"debug\"\nengine_level = \"trace\"\n\n[bridge]\n\n\
+                 [node]\ndiscriminator = 2049\n{node}"
+            ),
+        );
+        path
+    }
+
+    const PASSCODE_LINE: &str = "passcode = 73914826\n";
+
+    /// What `validate` and `run` say about a configuration both refuse.
+    fn refused(config: &Path) -> String {
+        let (code, validated) = run_once(matter_rs().arg("validate").arg(config));
+        assert_eq!(code, Some(1), "{validated}");
+        let (code, started) = run_once(matter_rs().arg("run").arg("--config").arg(config));
+        assert_eq!(code, Some(1), "{started}");
+        let errors = |text: &str| -> Vec<String> {
+            text.lines()
+                .filter(|line| line.contains(" error: "))
+                .map(str::to_owned)
+                .collect()
+        };
+        assert_eq!(errors(&validated), errors(&started));
+        assert_eq!(errors(&validated).len(), 1, "{validated}");
+        validated
+    }
+
+    /// The ways the private key could be written into a text.
+    fn assert_no_key(text: &str, context: &str) {
+        let key = credential(VECTOR, "dac_private_key");
+        let hex: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
+        let squeezed: String = text
+            .to_lowercase()
+            .chars()
+            .filter(|character| !character.is_whitespace())
+            .collect();
+        let decimal = format!("{key:?}").replace([' ', '[', ']'], "");
+        let listed: String = key
+            .iter()
+            .map(|byte| format!("{byte:x},"))
+            .collect::<String>();
+        for form in [hex.as_str(), decimal.as_str(), listed.as_str()] {
+            assert!(!squeezed.contains(form), "{context}: shows the private key");
+        }
+    }
+
+    #[test]
+    fn credentials_that_fit_are_valid_and_the_node_starts_with_them() {
+        let directory = scratch("own-credentials");
+        let node = format!(
+            "{PASSCODE_LINE}product_id = 0x8000\n{}",
+            attestation(&directory)
+        );
+        let config = write(&directory, &node);
+        let (code, text) = run_once(matter_rs().arg("validate").arg(&config));
+        assert_eq!(code, Some(0), "{text}");
+        // The one warning is about `log.engine_level`.
+        assert!(text.contains("valid, 1 warning"), "{text}");
+        assert_no_key(&text, "validate");
+
+        let service = Service::start(&config);
+        service.wait_for(READY, START_TIMEOUT);
+        assert_no_key(&service.kill().join("\n"), "the log");
+    }
+
+    #[test]
+    fn credentials_that_do_not_fit_are_refused_by_validate_and_at_the_start() {
+        let directory = scratch("wrong-credentials");
+        let section = attestation(&directory);
+        let node = format!("{PASSCODE_LINE}product_id = 0x8000\n{section}");
+        let config = write(&directory, &node);
+
+        for (key, expected) in [
+            ("dac_key", "the private key does not belong to"),
+            ("pai", "was not issued by"),
+        ] {
+            write_credential(&directory, key, OTHER_VECTOR);
+            let text = refused(&config);
+            assert!(text.contains(expected), "{expected:?} in {text}");
+            assert_no_key(&text, key);
+            write_credential(&directory, key, VECTOR);
+        }
+
+        // A missing file, and one the service may not read. Root reads everything.
+        let dac = directory.join("dac.der");
+        fs::remove_file(&dac).unwrap();
+        let text = refused(&config);
+        assert!(
+            text.contains("`node.attestation.dac`") && text.contains("cannot be read"),
+            "{text}"
+        );
+        write_credential(&directory, "dac", VECTOR);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |mode| fs::set_permissions(&dac, fs::Permissions::from_mode(mode)).unwrap();
+            mode(0o000);
+            if fs::read(&dac).is_err() {
+                let text = refused(&config);
+                assert!(text.contains("cannot be read"), "{text}");
+            }
+            mode(0o600);
+        }
+
+        for (ids, expected) in [
+            ("vendor_id = 0xFFF2\nproduct_id = 0x8000\n", "0xfff2"),
+            ("product_id = 0x8001\n", "0x8001"),
+        ] {
+            let config = write(&directory, &format!("{PASSCODE_LINE}{ids}{section}"));
+            let text = refused(&config);
+            assert!(
+                text.contains("`node.attestation`") && text.contains(expected),
+                "{text}"
+            );
+        }
+
+        let partial: String = section
+            .lines()
+            .filter(|line| !line.starts_with("dac_key"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let text = refused(&write(
+            &directory,
+            &format!("{PASSCODE_LINE}product_id = 0x8000\n{partial}"),
+        ));
+        assert!(
+            text.contains("missing required key `dac_key` in `[node.attestation]`"),
+            "{text}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_key_file_other_users_can_read_is_warned_about() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = scratch("readable-key");
+        let node = format!(
+            "{PASSCODE_LINE}product_id = 0x8000\n{}",
+            attestation(&directory)
+        );
+        let config = write(&directory, &node);
+        let key = directory.join("dac_key.der");
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+        let (code, text) = run_once(matter_rs().arg("validate").arg(&config));
+        assert_eq!(code, Some(0), "{text}");
+        assert!(
+            text.contains("warning: `node.attestation.dac_key`") && text.contains("mode 644"),
+            "{text}"
+        );
+        assert_no_key(&text, "the warning");
+    }
+
+    #[test]
+    fn test_credentials_of_another_vendor_are_warned_about() {
+        let directory = scratch("foreign-vendor");
+        let config = write(&directory, &format!("{PASSCODE_LINE}vendor_id = 0x1234\n"));
+        let (code, text) = run_once(matter_rs().arg("validate").arg(&config));
+        assert_eq!(code, Some(0), "{text}");
+        assert!(
+            text.contains("warning: `node.vendor_id` is 0x1234"),
+            "{text}"
+        );
+    }
+
+    /// The verifier of the passcode 20202021 with the salt `SPAKE2P Key Salt` and 1000
+    /// iterations, as the Matter SDK publishes it for its examples.
+    fn verifier_section() -> (String, String) {
+        use matter_rs_engine::contract::default_passcode_verifier;
+
+        let verifier = base64(default_passcode_verifier().verifier.expose());
+        let section = format!(
+            "[node.passcode_verifier]\nverifier = \"{verifier}\"\n\
+             salt = \"U1BBS0UyUCBLZXkgU2FsdA==\"\niterations = 1000\n"
+        );
+        (section, verifier)
+    }
+
+    fn base64(bytes: &[u8]) -> String {
+        const DIGITS: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut text = String::new();
+        for chunk in bytes.chunks(3) {
+            let mut group = [0; 3];
+            group[..chunk.len()].copy_from_slice(chunk);
+            let bits = u32::from_be_bytes([0, group[0], group[1], group[2]]);
+            for digit in 0..4 {
+                if digit > chunk.len() {
+                    text.push('=');
+                } else {
+                    let index = (bits >> (18 - 6 * digit)) & 0x3F;
+                    text.push(char::from(DIGITS[index as usize]));
+                }
+            }
+        }
+        text
+    }
+
+    #[test]
+    fn a_node_with_a_verifier_runs_and_says_that_it_has_no_code() {
+        let directory = scratch("verifier");
+        let (section, verifier) = verifier_section();
+        let config = write(&directory, &section);
+        let (code, text) = run_once(matter_rs().arg("validate").arg(&config));
+        assert_eq!(code, Some(0), "{text}");
+
+        let (code, text) = run_once(matter_rs().arg("pairing-info").arg(&config));
+        assert_eq!(code, Some(1), "{text}");
+        assert!(
+            text.contains("[node.passcode_verifier]") && text.contains("not known here"),
+            "{text}"
+        );
+        assert!(!text.contains("MT:") && !text.contains(&verifier), "{text}");
+
+        let service = Service::start(&config);
+        service.wait_for(READY, START_TIMEOUT);
+        service.wait_for("cannot show the pairing codes", START_TIMEOUT);
+        let log = service.kill().join("\n");
+        assert!(!log.contains("matter-rs pairing-info"), "{log}");
+        assert!(!log.contains(&verifier), "the log shows the verifier");
+    }
+
+    #[test]
+    fn a_passcode_next_to_a_verifier_and_a_broken_verifier_are_refused() {
+        let directory = scratch("verifier-refused");
+        let (section, verifier) = verifier_section();
+        let text = refused(&write(&directory, &format!("{PASSCODE_LINE}{section}")));
+        assert!(text.contains("are both set"), "{text}");
+        assert!(!text.contains("73914826"), "{text}");
+        let text = refused(&write(&directory, ""));
+        assert!(text.contains("missing required key `passcode`"), "{text}");
+
+        // The right form, but no point of the curve: only the engine can tell.
+        let broken = verifier.replacen(&verifier[60..64], "AAAA", 1);
+        let text = refused(&write(&directory, &section.replace(&verifier, &broken)));
+        assert!(text.contains("curve"), "{text}");
+        assert!(!text.contains(&broken), "{text}");
+    }
+
+    /// The management API shows neither the key nor the verifier, says that there is no code,
+    /// and refuses a configuration the node could not start with.
+    #[cfg(feature = "mgmt-api")]
+    #[test]
+    fn the_management_api_shows_no_key_and_knows_that_there_is_no_code() {
+        use super::management::{get, http, listen_address};
+
+        const TOKEN: &str = "own-product-management-token";
+        let directory = scratch("own-product-api");
+        let (section, verifier) = verifier_section();
+        let config = write(
+            &directory,
+            &format!("product_id = 0x8000\n{section}{}", attestation(&directory)),
+        );
+        let mut text = fs::read_to_string(&config).unwrap();
+        text.push_str(&format!(
+            "[management]\nenabled = true\nlisten = \"127.0.0.1:0\"\ntoken = \"{TOKEN}\"\n"
+        ));
+        write_private(&config, &text);
+
+        let service = Service::start(&config);
+        let address = listen_address(&service);
+        let (code, shown) = get(address, "/api/v1/config", Some(TOKEN));
+        assert_eq!(code, 200, "{shown}");
+        let verifier_shown = &shown["config"]["node"]["passcode_verifier"]["verifier"];
+        assert_eq!(verifier_shown, "<redacted>");
+        assert_no_key(&shown.to_string(), "the configuration");
+        assert!(!shown.to_string().contains(&verifier));
+
+        let (code, pairing) = get(address, "/api/v1/pairing", Some(TOKEN));
+        assert_eq!((code, &pairing["code_known"]), (200, &false.into()));
+        let (code, answer) = get(address, "/api/v1/pairing/code", Some(TOKEN));
+        assert_eq!(code, 404, "{answer}");
+        assert_eq!(answer["error"], "pairing_code_unknown");
+
+        // The checks of the engine are made for the API, too.
+        let wrong = text.replace("product_id = 0x8000", "product_id = 0x8001");
+        let (code, answer) = http(
+            address,
+            "POST",
+            "/api/v1/config/validate",
+            &[
+                ("Authorization", &format!("Bearer {TOKEN}")),
+                ("Content-Type", "application/toml"),
+            ],
+            &wrong,
+        );
+        assert!(answer.contains("0x8001"), "{code} {answer}");
+        assert_no_key(&answer, "the refusal");
+        assert_no_key(&service.kill().join("\n"), "the log");
+    }
+
+    /// A configuration without any of this still shows its codes.
+    #[test]
+    fn a_node_with_a_passcode_still_has_its_codes() {
+        let directory = scratch("own-product-passcode");
+        let config = write(&directory, PASSCODE_LINE);
+        let (manual, qr) = pairing_codes(&config);
+        assert!(manual.len() >= 11 && qr.starts_with("MT:"));
     }
 }

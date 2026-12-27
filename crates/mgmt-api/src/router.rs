@@ -728,10 +728,20 @@ async fn pairing(State(state): State<AppState>) -> Json<Value> {
         "window_seconds_left": pairing.window_seconds_left,
         "fabric_count": pairing.state.map(|state| state.fabric_count),
         "max_fabrics": pairing.max_fabrics,
+        "code_known": pairing.code_known,
     }))
 }
 
 async fn pairing_code(State(state): State<AppState>, request: Request) -> Response {
+    if !state.source.pairing().await.code_known {
+        return ApiError::new(
+            StatusCode::NOT_FOUND,
+            "pairing_code_unknown",
+            "the service has the verifier of the setup passcode and not the passcode, so it does \
+             not know the pairing codes; they are where the passcode was made",
+        )
+        .into_response();
+    }
     // Every access is logged, whoever asks; the codes themselves never are.
     log::info!(
         "management API: pairing codes read by {}",

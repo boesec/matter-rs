@@ -91,8 +91,8 @@ body may be at most 256 KiB (`413 body_too_large`).
 |---|---|
 | `GET /status` | `version`, the `node` state (`running`, `commissioned`, `window_open`, `fabric_count`; the last three are `null` while the node is not running), the health of every adapter, and `reload`: the last reload of the configuration since the start, `null` when there was none |
 | `GET /devices` | The configured devices: key, name, parts with kind and label, `layout` (`composed` or `split`), adapter, and `reachable` (`null` until the adapter has added the device). The parts of a split device (several parts and `layout = "split"`) also have `name`, what controllers show for each of them (the configured name, not a later rename by a controller); they share the device's `reachable` |
-| `GET /pairing` | `discriminator`, `vendor_id`, `product_id`, `commissioned`, `fabric_count` and `max_fabrics` (how many fabrics the node is part of and has places for), and the commissioning window: `window_open`, `window_kind`, `window_seconds_left` ([below](#the-commissioning-window)). Never the passcode or a pairing code |
-| `GET /pairing/code` | `qr_payload` and `manual_code`. Always needs the token |
+| `GET /pairing` | `discriminator`, `vendor_id`, `product_id`, `commissioned`, `fabric_count` and `max_fabrics` (how many fabrics the node is part of and has places for), and the commissioning window: `window_open`, `window_kind`, `window_seconds_left` ([below](#the-commissioning-window)). `code_known` is `false` for a node that has only the verifier of its passcode. Never the passcode or a pairing code |
+| `GET /pairing/code` | `qr_payload` and `manual_code`. Always needs the token. `404 pairing_code_unknown` when the node has only the verifier of its passcode (`[node.passcode_verifier]`): the codes are then where the passcode was made |
 | `POST /pairing/window` | Body (optional): `{"minutes": 15}` (3 to 15). Opens the commissioning window of the node; `minutes` and `replaced`, never a code. Always needs the token |
 | `DELETE /pairing/window` | Closes it; `closed` says whether one was open. Always needs the token |
 | `GET /config` | The configuration file as `toml` text and as `config` JSON, with every secret replaced by `"<redacted>"`, and its entity tag (`etag`, also the `ETag` header) |
@@ -127,7 +127,7 @@ Every error has the same shape; `error` is a stable code, `message` is for peopl
 | `400` | `bad_request` (the body is not UTF-8 text or cannot be read), `invalid_request` (an id in the path, the body or a member of it is unusable), `confirmation_missing` (the removal of an administrator without its vendor id and fabric id) |
 | `401` | `unauthorized` |
 | `403` | `token_required`, `not_local`, `host_not_allowed` |
-| `404`, `405` | `not_found`, `no_devices_file` (the configuration names none), `method_not_allowed`, `unknown_node`, `unknown_commissioning`, `unknown_admin` |
+| `404`, `405` | `not_found`, `no_devices_file` (the configuration names none), `method_not_allowed`, `pairing_code_unknown`, `unknown_node`, `unknown_commissioning`, `unknown_admin` |
 | `409` | `radio_not_enabled` (no lent Bluetooth radios are accepted), `no_free_fabric` (no place for a further fabric), `reload_refused` (the reloaded file needs more endpoints than the node runs with), `not_controller_mode`, `commissioning_in_progress`, `too_many_nodes`, `window_already_open`, `no_window_open`, `own_fabric`, `admin_changed`, `topic_taken` (another node has the topic name) |
 | `412` | `config_changed`, `devices_file_changed`, `exposure_changed` (the answer carries the current `ETag`) |
 | `413` | `body_too_large` |

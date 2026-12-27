@@ -34,10 +34,11 @@ fn identity() -> NodeIdentity {
         product_name: "Bridge".into(),
         node_label: "Bridge".into(),
         serial_number: Some("serial".into()),
+        product: Default::default(),
         software_version: 1,
         software_version_string: "0.1.0".into(),
         unique_id: "bridge-1".into(),
-        passcode: Secret::new(20_202_021),
+        setup: Secret::new(20_202_021).into(),
         discriminator: 3840,
     }
 }
@@ -950,7 +951,7 @@ fn invalid_identity_rejected() {
     );
 
     let mut forbidden_passcode = identity();
-    forbidden_passcode.passcode = Secret::new(12_345_678);
+    forbidden_passcode.setup = Secret::new(12_345_678).into();
     let error = start_with(forbidden_passcode, NetworkConfig::default()).unwrap_err();
     match &error {
         Error::InvalidIdentity { reason } => {
