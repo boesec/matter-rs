@@ -70,7 +70,7 @@
 //! # The rs-matter pin and how to upgrade it
 //!
 //! The workspace manifest pins `rs-matter` and `rs-matter-macros` to one git revision of the
-//! fork <https://github.com/boesec/rs-matter>: `cb26a9d83d3f49201f50ccc030340d9f37567f02`, the
+//! fork <https://github.com/boesec/rs-matter>: `606ddcd68286dc3afc321430c5027e64967e4b36`, the
 //! head of its branch `matter-rs`. That is `a6785099f09055d57bb6185b69c4f67f34b3daf3` of
 //! 2026-12-22 of <https://github.com/project-chip/rs-matter>, 0.5.1 plus the unreleased changes
 //! up to that commit, with the fork's own changes merged on top. "Why a fork" below lists
@@ -126,6 +126,8 @@
 //! | `fix/persist-during-report` | The stored record of a subscription stays when another subscription comes or goes while a report to its subscriber is under way |
 //! | `feat/case-fallback-address` | An address of a peer that stays silent holds up the next one for about a second, not for all retransmissions: those go to the next address as well |
 //! | `fix/mdns-frees-receive-buffer` | An mDNS query during an announcement no longer holds up the receiving of Matter messages until the announcement is over |
+//! | `feat/group-message-privacy` | Group messages with header privacy (the P flag) are read: the Matter SDK and matter.js send every group message that way |
+//! | `feat/group-table-100-endpoints` | A command or a write for a group reaches every member, however many there are; the Cargo features `max-group-endpoints-per-fabric-8` to `-128` |
 //!
 //! The pin goes back to upstream with the first upgrade to a revision that has all of them.
 //!
@@ -637,9 +639,21 @@
 //!   time an endpoint is not there, and comes back with the endpoint. A fabric record written
 //!   by a build without the feature loads with empty tables.
 //! - **Limits.** They are Cargo features of rs-matter, and this crate selects the largest
-//!   there are: 32 groups and 5 group key sets for a fabric, and **5 endpoints in one group**.
+//!   there are: 32 groups and 5 group key sets for a fabric, and **128 endpoints in one group**.
 //!   [`Capabilities::groups`](matter_rs_engine::Capabilities::groups) names the first and the last; an `AddGroup` beyond one of them
-//!   answers `ResourceExhausted`. A larger group needs a change in rs-matter.
+//!   answers `ResourceExhausted`. The table of a fabric takes 12 KB of the node's memory
+//!   whether it is used or not, 193 KB for the 16 fabrics. rs-matter stores a fabric as one
+//!   record, which is up to 16 KB with every group full; the feature selects
+//!   `kv-blob-store-32768` as the buffer for it, because rs-matter answers `AddGroup` with
+//!   success and stores nothing when the record does not fit. A test fills every group of a
+//!   fabric and restarts the node.
+//! - **Header privacy.** The controllers built on the Matter SDK and matter.js send every
+//!   group message with the privacy flag: the message counter and the node ids of the header
+//!   are obfuscated with a key derived from the group key. rs-matter uncovers them with
+//!   every group key the node has until one fits, which costs two key derivations for a key
+//!   that does not fit, about 2 microseconds on a desktop processor, and 0.4 milliseconds
+//!   for a message that fits none of the 240 keys a full node can have. Such a message is
+//!   dropped like any other that cannot be read. The node itself sends no group messages.
 //! - **Multicast.** A group has an IPv6 multicast address made of the fabric id and the group
 //!   id. rs-matter tells the module `multicast` which addresses the node's groups have; it
 //!   joins them on the Matter socket, on the interface the node serves, and joins them again
@@ -934,8 +948,8 @@
 //! - The node remembers 256 changed attributes that are not reported to every subscriber
 //!   yet. Beyond that, subscribers get whole clusters or endpoints, and at last everything,
 //!   once (see the upgrade to `399761c`).
-//! - With the feature `groups`, a group has at most 5 endpoints of this node and a fabric at
-//!   most 32 groups and 5 group key sets: rs-matter's largest tables (see "Groups").
+//! - With the feature `groups`, a group has at most 128 endpoints of this node and a fabric
+//!   at most 32 groups and 5 group key sets: rs-matter's largest tables (see "Groups").
 //! - 16 fabrics and 48 subscriptions are compile-time limits, and so are 64 sessions and one
 //!   DNS-SD lookup of an operational node at a time, or 256 and 16 with the feature
 //!   `controller` (see "Fabrics" below). The endpoint capacity is a run-time number ([`RsMatterEngine::with_endpoint_capacity`],
