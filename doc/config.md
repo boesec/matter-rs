@@ -46,7 +46,7 @@ them changed says that a restart is required and names it:
 `state.dir`, `log.engine_level`, `log.format`, `log.journald`, `bridge.enabled`,
 `management.enabled`, `management.listen`, `management.token`, `controller.max_nodes`,
 `controller.report_interval`, `controller.fabric_label`, `controller.attestation`,
-`controller.wifi`, `bluetooth.enabled`, `bluetooth.adapter`, `bluetooth.proxy`.
+`controller.wifi`, `bluetooth.enabled`, `bluetooth.adapter`, `bluetooth.proxy`, `thread.enabled`.
 
 ## Top-level keys
 
@@ -450,3 +450,13 @@ This section is optional.
 | `enabled` | boolean | `true` | Whether Bluetooth is used. `false` keeps the section and switches Bluetooth off. |
 | `adapter` | string, 1 to 32 characters | – | The Bluetooth adapter to use, by the name the system gives it, such as `"hci0"` (`bluetoothctl list` and `hciconfig` show the adapters). Without it the first adapter the Bluetooth service has is used. Needs a build with the Cargo feature `ble`. |
 | `proxy` | a table | – | A radio that another machine lends: a laptop or a small board next to the new device runs the program `matter-ble-proxy` and connects to the management API, and the controller scans and commissions through that machine's Bluetooth. The table's presence allows it; nobody can connect until the operator opens the way in for a limited time (`matter-rs nodes radio open`). Needs a build with the Cargo feature `ble-proxy` and a served management API (`[management]`). |
+
+## `[thread]`
+
+Thread networks: the controller keeps the datasets of the Thread networks its operator imports (`matter-rs thread import`) and hands the right one to a Thread device while it commissions it over Bluetooth. The section's presence switches that on. The datasets are not part of this file: they hold the network keys and are kept in the state directory. The service has no Thread radio and forms no network; the devices are reached through a border router of the network. It needs a build with the Cargo feature `thread`. In bridge mode the section has no effect and the validation says so. Changing it takes a restart.
+
+This section is optional.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | boolean | `true` | Whether Thread networks are used. `false` keeps the section and the stored networks and switches them off. |

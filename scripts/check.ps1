@@ -88,6 +88,13 @@ $steps = @(
     # some of them are about what that build lacks.
     @{ Name = 'controller-lent-radio-clippy'; Args = @('clippy', '-p', 'matter-rs', '-p', 'matter-rs-config', '--no-default-features', '--features', 'role-controller,ble-proxy', '--all-targets', '--', '-D', 'warnings') },
     @{ Name = 'controller-lent-radio-test';   Args = @('test', '-p', 'matter-rs', '-p', 'matter-rs-config', '--no-default-features', '--features', 'role-controller,ble-proxy'); TestMode = 'controller' },
+    # The controller with Thread networks and nothing else optional is a build of its own: it
+    # is linted, and its tests run in it. The builds before this one are the ones without
+    # Thread networks. The controller crate with its Thread networks must build without the
+    # standard library like the rest of it.
+    @{ Name = 'controller-thread-clippy'; Args = @('clippy', '-p', 'matter-rs', '-p', 'matter-rs-config', '--no-default-features', '--features', 'role-controller,thread', '--all-targets', '--', '-D', 'warnings') },
+    @{ Name = 'controller-thread-test';   Args = @('test', '-p', 'matter-rs', '-p', 'matter-rs-config', '--no-default-features', '--features', 'role-controller,thread'); TestMode = 'controller' },
+    @{ Name = 'no_std-thread'; Args = @('check', '--config', "build.warnings='deny'", '-p', 'matter-rs-controller', '--no-default-features', '--features', 'thread', '--target', 'thumbv7em-none-eabihf') },
     # Somebody who takes a single crate builds it without the features the binary turns on. The
     # configuration with the MQTT adapter and no role, the MQTT adapter with its configuration
     # types only and the adapter contract with its default features are linted, tests included.

@@ -106,6 +106,28 @@ pub struct ConfigFile {
     #[cfg(feature = "bluetooth")]
     #[serde(default)]
     pub bluetooth: Option<BluetoothSection>,
+    /// Thread networks: the controller keeps the datasets of the Thread networks its operator
+    /// imports (`matter-rs thread import`) and hands the right one to a Thread device while
+    /// it commissions it over Bluetooth. The section's presence switches that on. The
+    /// datasets are not part of this file: they hold the network keys and are kept in the
+    /// state directory. The service has no Thread radio and forms no network; the devices
+    /// are reached through a border router of the network. It needs a build with the Cargo
+    /// feature `thread`. In bridge mode the section has no effect and the validation says
+    /// so. Changing it takes a restart.
+    #[cfg(feature = "thread")]
+    #[serde(default)]
+    pub thread: Option<ThreadSection>,
+}
+
+/// Thread networks.
+#[cfg(feature = "thread")]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadSection {
+    /// Whether Thread networks are used. `false` keeps the section and the stored networks
+    /// and switches them off.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
 }
 
 /// Bluetooth LE.

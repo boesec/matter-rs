@@ -34,6 +34,10 @@ ble = ["bluetooth"]
 # feature. Without it the validation refuses the table, naming the feature. The lent radio
 # comes in over the management API, so the feature brings that section with it.
 ble-proxy = ["bluetooth", "mgmt-api"]
+# Configuration of Thread networks: the `[thread]` section. Selected by the binary's `thread`
+# feature. Without it the validation refuses the section, naming the feature. Thread networks
+# serve the controller, so the feature brings the controller's section with it.
+thread = ["role-controller"]
 # Configuration of the MQTT adapter. Selected by the binary's `adapter-mqtt` feature.
 adapter-mqtt = ["dep:matter-rs-adapter-mqtt"]
 # Configuration of the process adapter. Selected by the binary's `adapter-process` feature.

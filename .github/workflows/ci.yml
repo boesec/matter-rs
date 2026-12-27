@@ -81,6 +81,8 @@ jobs:
         run: cargo check --config "build.warnings='deny'" -p matter-rs-engine -p matter-rs-adapter-api -p matter-rs-bridge -p matter-rs-controller --no-default-features --target thumbv7em-none-eabihf
       - name: cargo check (adapter contract with controlled devices, no_std)
         run: cargo check --config "build.warnings='deny'" -p matter-rs-adapter-api --no-default-features --features role-controller --target thumbv7em-none-eabihf
+      - name: cargo check (controller with Thread networks, no_std)
+        run: cargo check --config "build.warnings='deny'" -p matter-rs-controller --no-default-features --features thread --target thumbv7em-none-eabihf
 
   features:
     name: binary feature sets
@@ -126,6 +128,14 @@ jobs:
         run: cargo clippy -p matter-rs -p matter-rs-config --no-default-features --features role-controller,ble-proxy --all-targets -- -D warnings
       - name: cargo test (controller with a lent radio)
         run: cargo test -p matter-rs -p matter-rs-config --no-default-features --features role-controller,ble-proxy
+        env:
+          MATTER_RS_TEST_MODE: controller
+      # The controller with Thread networks and nothing else optional. The builds before this
+      # one are the ones without Thread networks, and some of their tests are about that.
+      - name: cargo clippy (controller with Thread networks)
+        run: cargo clippy -p matter-rs -p matter-rs-config --no-default-features --features role-controller,thread --all-targets -- -D warnings
+      - name: cargo test (controller with Thread networks)
+        run: cargo test -p matter-rs -p matter-rs-config --no-default-features --features role-controller,thread
         env:
           MATTER_RS_TEST_MODE: controller
       # Single crates, as somebody builds them who takes one without the binary. One command per

@@ -170,6 +170,7 @@ fn features_list_the_optional_parts() {
     );
     assert_eq!(listed.contains(&"ble"), cfg!(feature = "ble"));
     assert_eq!(listed.contains(&"ble-proxy"), cfg!(feature = "ble-proxy"));
+    assert_eq!(listed.contains(&"thread"), cfg!(feature = "thread"));
 }
 
 /// A starter configuration with a process adapter.
@@ -607,6 +608,90 @@ fn bluetooth_is_accepted_with_the_feature() {
     );
     let listed = text(&run(matter_rs().arg("features")).stdout);
     assert!(listed.lines().any(|line| line == "ble"), "{listed}");
+    let _ = fs::remove_dir_all(&directory);
+}
+
+/// A build without Thread networks refuses the section with the name of the feature, keeps
+/// the name of the command, which answers the same, and has no option that names a Thread
+/// network.
+#[cfg(not(feature = "thread"))]
+#[test]
+fn thread_networks_need_the_feature() {
+    let directory = scratch("thread-refused");
+    let path = controller_mode_config(&directory);
+    let text_of = fs::read_to_string(&path).expect("read the configuration");
+    fs::write(&path, format!("{text_of}\n[thread]\n")).expect("write the configuration");
+    // A build without the controller refuses the mode first; the section is refused by
+    // every build without the feature.
+    #[cfg(feature = "role-controller")]
+    for command in ["validate", "run"] {
+        let output = if command == "validate" {
+            run(matter_rs().arg("validate").arg(&path))
+        } else {
+            run(matter_rs().arg("--config").arg(&path).arg("run"))
+        };
+        assert_eq!(output.status.code(), Some(1), "{}", describe(&output));
+        assert!(
+            describe(&output).contains("the `[thread]` section needs the Cargo feature `thread`"),
+            "{command}: {}",
+            describe(&output)
+        );
+    }
+    for arguments in [
+        &["thread"][..],
+        &["thread", "list"],
+        &["thread", "--json", "show", "home"],
+        &["thread", "import", "--file", "-"],
+    ] {
+        let output = run(matter_rs()
+            .current_dir(&directory)
+            .args(arguments)
+            .stdin(std::process::Stdio::null()));
+        assert_eq!(output.status.code(), Some(2), "{}", describe(&output));
+        assert!(
+            text(&output.stderr).contains("this build keeps no Thread networks (feature `thread`)"),
+            "{}",
+            describe(&output)
+        );
+        assert!(output.stdout.is_empty(), "{}", describe(&output));
+    }
+    let listed = text(&run(matter_rs().arg("features")).stdout);
+    assert!(!listed.lines().any(|line| line == "thread"), "{listed}");
+    let help = text(&run(matter_rs().arg("--help")).stdout);
+    assert!(!help.to_lowercase().contains("thread"), "{help}");
+    #[cfg(all(feature = "role-controller", unix))]
+    {
+        let help = text(&run(matter_rs().args(["nodes", "commission", "--help"])).stdout);
+        assert!(!help.contains("--thread-network"), "{help}");
+    }
+    let _ = fs::remove_dir_all(&directory);
+}
+
+/// With the feature the section is accepted, the build says that it has the feature, and
+/// the command exists; what it does is in `service.rs`.
+#[cfg(feature = "thread")]
+#[test]
+fn thread_networks_are_accepted_with_the_feature() {
+    let directory = scratch("thread-accepted");
+    let path = controller_mode_config(&directory);
+    let text_of = fs::read_to_string(&path).expect("read the configuration");
+    fs::write(&path, format!("{text_of}\n[thread]\n")).expect("write the configuration");
+    let output = run(matter_rs().arg("validate").arg(&path));
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let listed = text(&run(matter_rs().arg("features")).stdout);
+    assert!(listed.lines().any(|line| line == "thread"), "{listed}");
+    let help = run(matter_rs().args(["thread", "--help"]));
+    assert_eq!(help.status.code(), Some(0), "{}", describe(&help));
+    let help = text(&help.stdout);
+    for command in ["list", "show", "import", "forget", "default", "routers"] {
+        assert!(help.contains(command), "{command}: {help}");
+    }
+    assert!(help.contains("never an argument"), "{help}");
+    #[cfg(unix)]
+    {
+        let help = text(&run(matter_rs().args(["nodes", "commission", "--help"])).stdout);
+        assert!(help.contains("--thread-network <NAME>"), "{help}");
+    }
     let _ = fs::remove_dir_all(&directory);
 }
 

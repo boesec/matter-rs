@@ -3274,6 +3274,487 @@ mod controller {
         assert!(exit.success(), "{}", output.join("\n"));
     }
 
+    /// Thread networks through the running service and its command line: a dataset comes
+    /// from a file or from standard input and is never an argument; what is known is listed,
+    /// shown, made the default and forgotten, and kept over a restart in a file only the
+    /// user of the service can read; and no output and no log line has an octet of a key.
+    #[cfg(feature = "thread")]
+    #[test]
+    fn thread_networks_are_kept_through_the_command_line_and_their_keys_are_never_shown() {
+        // The dataset of the chip-tool guide of the Matter SDK
+        // (docs/development_controllers/chip-tool/chip_tool_guide.md of connectedhomeip) and
+        // an active dataset of the command line reference of OpenThread
+        // (src/cli/README_DATASET.md); their keys are public.
+        const HOME: &str = "0e080000000000010000000300001335060004001fffe002084fe76e9a8b5edaf50708fde46f999f0698e20510d47f5027a414ffeebaefa92285cc84fa030f4f70656e5468726561642d653439630102e49c0410b92f8c7fbb4f9f3e08492ee3915fbd2f0c0402a0fff8";
+        const HOME_KEY: &str = "d47f5027a414ffeebaefa92285cc84fa";
+        const HOME_PSKC: &str = "b92f8c7fbb4f9f3e08492ee3915fbd2f";
+        const GARDEN: &str = "0e08000000000001000000030000164a0300001735060004001fffe00208b182e6a17996cecc0708fd3f363fa8f1b0bc0510ebb6f6a447c96e1542176df3a834ac0e030f4f70656e5468726561642d3663393901026c99041096e9cdfe1eb1363a3676e2b94df0271b0c0402a0f7f8";
+        const GARDEN_KEY: &str = "ebb6f6a447c96e1542176df3a834ac0e";
+
+        fn thread(state: &Path) -> Command {
+            let mut command = matter_rs();
+            command.arg("thread").arg("--state-dir").arg(state);
+            command
+        }
+
+        /// Runs the command with `input` on its standard input.
+        fn with_input(command: &mut Command, input: &str) -> (Option<i32>, String) {
+            let mut child = command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("start the command");
+            child
+                .stdin
+                .take()
+                .expect("standard input")
+                .write_all(input.as_bytes())
+                .expect("written");
+            let output = child.wait_with_output().expect("the command ends");
+            (
+                output.status.code(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                ),
+            )
+        }
+
+        fn octets(hex: &str) -> Vec<u8> {
+            (0..hex.len())
+                .step_by(2)
+                .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).expect("hexadecimal"))
+                .collect()
+        }
+
+        /// The files below `directory` that hold `needle`.
+        fn holding(directory: &Path, needle: &[u8], found: &mut Vec<PathBuf>) {
+            for entry in fs::read_dir(directory).expect("a directory") {
+                let path = entry.expect("an entry").path();
+                if path.is_dir() {
+                    holding(&path, needle, found);
+                } else if fs::read(&path)
+                    .is_ok_and(|bytes| bytes.windows(needle.len()).any(|part| part == needle))
+                {
+                    found.push(path);
+                }
+            }
+        }
+
+        let directory = scratch("controller-thread");
+        let config = controller_config(&directory, "\n[thread]\n");
+        let state = directory.join("state");
+        let service = Service::start(&config);
+        service.wait_for(STARTED, START_TIMEOUT);
+        let said = std::cell::RefCell::new(String::new());
+        let say = |(code, text): (Option<i32>, String), expected: i32| {
+            assert_eq!(code, Some(expected), "{text}");
+            said.borrow_mut().push_str(&text);
+            text
+        };
+
+        let text = say(run_once(thread(&state).arg("list")), 0);
+        assert!(text.starts_with("no Thread network is known"), "{text}");
+        let text = say(run_once(nodes(&state).arg("status")), 0);
+        assert!(text.contains("thread: no network is known"), "{text}");
+
+        // From a file: the command line names the file, and the name of the network.
+        let file = directory.join("home.dataset");
+        write_private(&file, &format!("{HOME}\n"));
+        let text = say(
+            run_once(
+                thread(&state)
+                    .arg("import")
+                    .arg("--file")
+                    .arg(&file)
+                    .args(["--name", "home"]),
+            ),
+            0,
+        );
+        assert_eq!(
+            text,
+            "Thread network home imported; it is the default network\n"
+        );
+        // From standard input, under the name the dataset has.
+        let text = say(
+            with_input(thread(&state).args(["--json", "import"]), GARDEN),
+            0,
+        );
+        let garden: serde_json::Value = serde_json::from_str(text.trim()).expect("JSON");
+        assert_eq!(garden["name"], "OpenThread-6c99", "{garden}");
+        assert_eq!(garden["default"], false, "{garden}");
+        assert_eq!(garden["has_network_key"], true, "{garden}");
+        // The same network again, from `-`: its dataset is replaced and its name stays.
+        let text = say(
+            with_input(thread(&state).args(["import", "--file", "-"]), HOME),
+            0,
+        );
+        assert_eq!(
+            text,
+            "Thread network home updated with its new dataset; it is the default network\n"
+        );
+
+        // What is no dataset is refused, and what was read is not repeated.
+        let text = say(
+            with_input(thread(&state).arg("import"), &format!("{HOME}zz")),
+            1,
+        );
+        assert!(text.contains("not hexadecimal"), "{text}");
+        assert!(text.contains("ot-ctl dataset active -x"), "{text}");
+        let text = say(with_input(thread(&state).arg("import"), ""), 1);
+        assert!(text.contains("the dataset is empty"), "{text}");
+        // A dataset is no argument: there is no place for one.
+        let text = say(run_once(thread(&state).args(["import", "0e08"])), 2);
+        assert!(text.contains("unexpected argument"), "{text}");
+        let help = say(run_once(thread(&state).args(["import", "--help"])), 0);
+        let options: Vec<&str> = help
+            .lines()
+            .map(str::trim_start)
+            .filter(|line| line.starts_with("--"))
+            .filter_map(|line| line.split_whitespace().next())
+            .collect();
+        assert_eq!(
+            options,
+            [
+                "--config",
+                "--file",
+                "--state-dir",
+                "--json",
+                "--name",
+                "--default"
+            ],
+            "{help}"
+        );
+
+        let (code, list) = json_of(thread(&state).args(["--json", "list"]));
+        assert_eq!(code, Some(0), "{list}");
+        said.borrow_mut().push_str(&list.to_string());
+        assert_eq!(list["default"], "home", "{list}");
+        assert_eq!(list["networks"].as_array().map(Vec::len), Some(2), "{list}");
+        let text = say(run_once(thread(&state).arg("list")), 0);
+        assert!(text.contains("4fe76e9a8b5edaf5"), "{text}");
+        assert!(text.contains("b182e6a17996cecc"), "{text}");
+
+        let text = say(run_once(thread(&state).args(["show", "home"])), 0);
+        assert!(
+            text.starts_with("Thread network home (the default network)\n"),
+            "{text}"
+        );
+        assert!(text.contains("  channel: 19\n"), "{text}");
+        assert!(
+            text.contains("  network key: present (never shown)\n"),
+            "{text}"
+        );
+        let text = say(run_once(thread(&state).args(["show", "attic"])), 1);
+        assert!(text.contains("matter-rs thread list"), "{text}");
+
+        let text = say(
+            run_once(thread(&state).args(["default", "OpenThread-6c99"])),
+            0,
+        );
+        assert_eq!(text, "the default Thread network is OpenThread-6c99\n");
+
+        // A search for border routers asks the local network; who answers is not the
+        // test's to say, only that the answer is one.
+        let (code, routers) = json_of(thread(&state).args(["--json", "routers", "--window", "1"]));
+        said.borrow_mut().push_str(&routers.to_string());
+        match code {
+            Some(0) => assert!(routers["border_routers"].is_array(), "{routers}"),
+            // A machine without any network interface cannot ask.
+            _ => assert_eq!(routers["error"]["code"], "internal", "{routers}"),
+        }
+
+        // The network of a commissioning is one that is known, and of a device that is
+        // found over Bluetooth.
+        let text = say(
+            with_input(
+                nodes(&state).args(["commission", "--thread-network", "attic"]),
+                DEVICE_CODE,
+            ),
+            1,
+        );
+        assert!(text.contains("attic"), "{text}");
+        assert!(text.contains("matter-rs thread list"), "{text}");
+        let text = say(
+            with_input(
+                nodes(&state).args([
+                    "commission",
+                    "--over",
+                    "network",
+                    "--thread-network",
+                    "home",
+                ]),
+                DEVICE_CODE,
+            ),
+            2,
+        );
+        assert!(
+            text.contains("with `--over network` no device is given one"),
+            "{text}"
+        );
+
+        // What is known is one record in the state directory, for the service's user only.
+        let mut files = Vec::new();
+        holding(&state, &octets(HOME_KEY), &mut files);
+        assert_eq!(files.len(), 1, "{files:?}");
+        let mode = fs::metadata(&files[0])
+            .expect("the record")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+        let mode = fs::metadata(&state)
+            .expect("the state directory")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0, "{mode:o}");
+
+        // A restart knows the same networks.
+        service.signal("TERM");
+        let (exit, mut output, _) = service.wait_exit(STOP_TIMEOUT);
+        assert!(exit.success(), "{}", output.join("\n"));
+        let service = Service::start(&config);
+        service.wait_for(STARTED, START_TIMEOUT);
+        let text = say(run_once(nodes(&state).arg("status")), 0);
+        assert!(
+            text.contains("thread: 2 known, the default network is OpenThread-6c99\n"),
+            "{text}"
+        );
+        let text = say(
+            run_once(thread(&state).args(["forget", "OpenThread-6c99"])),
+            0,
+        );
+        assert_eq!(
+            text,
+            "Thread network OpenThread-6c99 forgotten; the default network is home\n"
+        );
+        let text = say(run_once(thread(&state).args(["forget", "home"])), 0);
+        assert_eq!(
+            text,
+            "Thread network home forgotten; no network is known any more\n"
+        );
+        // Nothing of a forgotten network stays behind.
+        let mut files = Vec::new();
+        holding(&state, &octets(HOME_KEY), &mut files);
+        holding(&state, &octets(GARDEN_KEY), &mut files);
+        assert_eq!(files, Vec::<PathBuf>::new());
+
+        service.signal("TERM");
+        let (exit, more, _) = service.wait_exit(STOP_TIMEOUT);
+        assert!(exit.success(), "{}", more.join("\n"));
+        output.extend(more);
+        let log = output.join("\n");
+        assert!(log.contains("Thread network imported"), "{log}");
+        assert!(log.contains("Thread network forgotten"), "{log}");
+        let said = said.borrow().clone();
+        for secret in [HOME_KEY, HOME_PSKC, GARDEN_KEY, HOME, GARDEN] {
+            for (name, text) in [("the log", &log), ("an output", &said)] {
+                assert!(
+                    !text.contains(secret) && !text.contains(&secret.to_uppercase()),
+                    "{name} holds {secret}"
+                );
+            }
+        }
+    }
+
+    /// A service whose configuration has no `[thread]` section answers by name, and so does
+    /// the command without a service.
+    #[cfg(feature = "thread")]
+    #[test]
+    fn thread_networks_need_their_section() {
+        let directory = scratch("controller-no-thread");
+        let config = controller_config(&directory, "");
+        let state = directory.join("state");
+        let service = Service::start(&config);
+        service.wait_for(STARTED, START_TIMEOUT);
+        let thread = |arguments: &[&str]| {
+            let mut command = matter_rs();
+            command.arg("thread").arg("--state-dir").arg(&state);
+            command.args(arguments);
+            command.stdin(Stdio::null());
+            command
+        };
+        let (code, refused) = json_of(&mut thread(&["--json", "list"]));
+        assert_eq!(code, Some(1), "{refused}");
+        assert_eq!(refused["error"]["code"], "thread_not_enabled", "{refused}");
+        let (code, text) = run_once(&mut thread(&["show", "home"]));
+        assert_eq!(code, Some(1), "{text}");
+        assert!(text.contains("`[thread]` section"), "{text}");
+        let (code, status) = json_of(nodes(&state).args(["--json", "status"]));
+        assert_eq!(code, Some(0), "{status}");
+        assert_eq!(status["thread"]["enabled"], false, "{status}");
+        let (code, text) = run_once(nodes(&state).arg("status"));
+        assert_eq!(code, Some(0), "{text}");
+        assert!(text.contains("thread: not switched on"), "{text}");
+        service.signal("TERM");
+        let (exit, output, _) = service.wait_exit(STOP_TIMEOUT);
+        assert!(exit.success(), "{}", output.join("\n"));
+
+        let (code, text) = run_once(&mut thread(&["list"]));
+        assert_eq!(code, Some(1), "{text}");
+        assert!(text.contains("no matter-rs controller runs"), "{text}");
+    }
+
+    /// The management API serves the same Thread networks as the command line, with the
+    /// token only, and gives no key out either.
+    #[cfg(all(feature = "thread", feature = "mgmt-api"))]
+    #[test]
+    fn the_management_api_serves_the_thread_networks() {
+        use std::net::{SocketAddr, TcpStream};
+
+        const TOKEN: &str = "e2e-thread-token-0123456789abcdef";
+        const HOME: &str = "0e080000000000010000000300001335060004001fffe002084fe76e9a8b5edaf50708fde46f999f0698e20510d47f5027a414ffeebaefa92285cc84fa030f4f70656e5468726561642d653439630102e49c0410b92f8c7fbb4f9f3e08492ee3915fbd2f0c0402a0fff8";
+        const HOME_KEY: &str = "d47f5027a414ffeebaefa92285cc84fa";
+
+        fn http(
+            address: SocketAddr,
+            method: &str,
+            path: &str,
+            token: Option<&str>,
+            body: &str,
+        ) -> (u16, String) {
+            let mut stream = TcpStream::connect(address).expect("connect to the management API");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .expect("set the read timeout");
+            let mut request = format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+                 Content-Length: {}\r\n",
+                body.len()
+            );
+            if let Some(token) = token {
+                request.push_str(&format!("Authorization: Bearer {token}\r\n"));
+            }
+            request.push_str("\r\n");
+            request.push_str(body);
+            stream
+                .write_all(request.as_bytes())
+                .expect("send the request");
+            let mut answer = Vec::new();
+            stream.read_to_end(&mut answer).expect("read the answer");
+            let answer = String::from_utf8_lossy(&answer).into_owned();
+            let status = answer
+                .split_whitespace()
+                .nth(1)
+                .and_then(|code| code.parse().ok())
+                .unwrap_or_else(|| panic!("no status code in {answer:?}"));
+            (status, answer)
+        }
+
+        fn body(answer: &str) -> serde_json::Value {
+            let (_, body) = answer.split_once("\r\n\r\n").expect("an HTTP answer");
+            serde_json::from_str(body).unwrap_or_else(|error| panic!("no JSON ({error}): {body}"))
+        }
+
+        let directory = scratch("controller-thread-api");
+        let config = controller_config(
+            &directory,
+            &format!(
+                "\n[thread]\n\n[management]\nenabled = true\nlisten = \"127.0.0.1:0\"\n\
+                 token = \"{TOKEN}\"\n"
+            ),
+        );
+        let state = directory.join("state");
+        let service = Service::start(&config);
+        let line = service.wait_for("management API listening", START_TIMEOUT);
+        let address: SocketAddr = line
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix("address="))
+            .and_then(|address| address.parse().ok())
+            .unwrap_or_else(|| panic!("no address in {line:?}"));
+        service.wait_for(STARTED, START_TIMEOUT);
+        let mut said = String::new();
+        let mut call = |method: &str, path: &str, token: Option<&str>, body: &str| {
+            let (status, answer) = http(address, method, path, token, body);
+            said.push_str(&answer);
+            (status, answer)
+        };
+        let networks = "/api/v1/controller/thread/networks";
+
+        // Nothing without the token, not even the names.
+        for (method, path) in [
+            ("GET", networks),
+            ("POST", networks),
+            ("GET", "/api/v1/controller/thread/networks/home"),
+            ("DELETE", "/api/v1/controller/thread/networks/home"),
+            ("PUT", "/api/v1/controller/thread/default"),
+            ("POST", "/api/v1/controller/thread/border-routers"),
+        ] {
+            let (status, answer) = call(method, path, None, "");
+            assert_eq!(status, 401, "{method} {path}: {answer}");
+        }
+
+        let import = format!(r#"{{"dataset": "{HOME}", "name": "home"}}"#);
+        let (status, answer) = call("POST", networks, Some(TOKEN), &import);
+        assert_eq!(status, 200, "{answer}");
+        let imported = body(&answer);
+        assert_eq!(imported["name"], "home", "{imported}");
+        assert_eq!(imported["default"], true, "{imported}");
+        assert_eq!(imported["has_network_key"], true, "{imported}");
+
+        // The command line shows what the API took in, and the API what the command line
+        // changed.
+        let (code, by_socket) = json_of(
+            matter_rs()
+                .arg("thread")
+                .arg("--state-dir")
+                .arg(&state)
+                .args(["--json", "list"]),
+        );
+        assert_eq!(code, Some(0), "{by_socket}");
+        let (status, answer) = call("GET", networks, Some(TOKEN), "");
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(body(&answer), by_socket);
+        assert_eq!(by_socket["default"], "home");
+
+        let (status, answer) = call(
+            "GET",
+            "/api/v1/controller/thread/networks/home",
+            Some(TOKEN),
+            "",
+        );
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(body(&answer)["extended_pan_id"], "4fe76e9a8b5edaf5");
+        let (status, answer) = call(
+            "PUT",
+            "/api/v1/controller/thread/default",
+            Some(TOKEN),
+            r#"{"name": "attic"}"#,
+        );
+        assert_eq!(status, 404, "{answer}");
+        assert_eq!(body(&answer)["error"], "unknown_thread_network");
+        let (status, answer) = call("POST", networks, Some(TOKEN), r#"{"dataset": "zz"}"#);
+        assert_eq!(status, 422, "{answer}");
+        assert_eq!(body(&answer)["error"], "invalid_dataset");
+        let (status, answer) = call("GET", "/api/v1/controller", Some(TOKEN), "");
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(body(&answer)["thread"]["networks"], 1, "{answer}");
+
+        let (status, answer) = call(
+            "DELETE",
+            "/api/v1/controller/thread/networks/home",
+            Some(TOKEN),
+            "",
+        );
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(body(&answer)["default"], serde_json::Value::Null);
+
+        service.signal("TERM");
+        let (exit, output, _) = service.wait_exit(STOP_TIMEOUT);
+        assert!(exit.success(), "{}", output.join("\n"));
+        let log = output.join("\n");
+        assert!(
+            log.contains("import of a Thread network requested by"),
+            "{log}"
+        );
+        for secret in [HOME_KEY, HOME] {
+            assert!(!log.contains(secret), "the log holds {secret}");
+            // The request of the test is not in `said`: only what the service answered.
+            assert!(!said.contains(secret), "an answer holds {secret}");
+        }
+    }
+
     /// The whole way of a lent radio through the running service: the operator opens the way
     /// in on the command line and is shown the address once; a machine connects with it,
     /// without a token and by any name; a guess is answered like a path that does not exist;

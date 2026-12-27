@@ -94,6 +94,22 @@ ble-proxy = [
     "matter-rs-config/ble-proxy",
     "matter-rs-mgmt-api/ble-proxy",
 ]
+# Thread networks for the controller: it keeps the datasets of the Thread networks its
+# operator imports (`[thread]`, `matter-rs thread import`), hands the right one to a Thread
+# device while it commissions it over Bluetooth, shows the border routers that announce
+# themselves and says, where it can be found out, why a device that joined is not reached.
+# Off by default. It brings no radio and no Thread stack and forms no network: a device is
+# reached through a border router of its network. Commissioning a Thread device needs
+# Bluetooth as well (`ble` or `ble-proxy`). `if-addrs` lists the interfaces the search for
+# border routers asks on; it is in the dependency graph through the engine already. A build
+# without the feature contains none of it and refuses the section, naming the feature.
+thread = [
+    "role-controller",
+    "dep:if-addrs",
+    "matter-rs-controller/thread",
+    "matter-rs-config/thread",
+    "matter-rs-mgmt-api?/thread",
+]
 # Adapters: `adapter-<name>`. Each one pulls in its adapter crate and its config section.
 adapter-mqtt = ["dep:matter-rs-adapter-mqtt", "matter-rs-config/adapter-mqtt"]
 # The process adapter (`kind = "process"`): the service starts a program of the user's and
@@ -151,6 +167,7 @@ matter-rs-config = { workspace = true }
 matter-rs-mgmt-api = { workspace = true, optional = true }
 matter-rs-ui = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
+if-addrs = { workspace = true, optional = true }
 clap = { workspace = true }
 getrandom = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "macros", "sync", "time"] }

@@ -11,7 +11,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-matter-rs-controller = { path = ".." }
+matter-rs-controller = { path = "..", features = ["thread"] }
 
 # A workspace of its own: the fuzz crate needs a nightly toolchain and libFuzzer, so it stays
 # out of the main workspace (which also lists it under `exclude`). See
@@ -22,6 +22,13 @@ members = ["."]
 [[bin]]
 name = "registry_records"
 path = "fuzz_targets/registry_records.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "thread_readers"
+path = "fuzz_targets/thread_readers.rs"
 test = false
 doc = false
 bench = false

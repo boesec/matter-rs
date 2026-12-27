@@ -244,6 +244,47 @@ fn table() -> Vec<Entry> {
             axum::routing::delete(controller::cancel),
         ),
     ]);
+    // The Thread networks of the controller. Their names and ids are what every border
+    // router announces, and all the same none of it is given out without the token.
+    #[cfg(feature = "thread")]
+    table.extend([
+        entry(
+            "/controller/thread/networks",
+            Method::GET,
+            Access::Token,
+            get(controller::thread::networks),
+        ),
+        entry(
+            "/controller/thread/networks",
+            Method::POST,
+            Access::Token,
+            post(controller::thread::import),
+        ),
+        entry(
+            "/controller/thread/networks/{name}",
+            Method::GET,
+            Access::Token,
+            get(controller::thread::network),
+        ),
+        entry(
+            "/controller/thread/networks/{name}",
+            Method::DELETE,
+            Access::Token,
+            axum::routing::delete(controller::thread::forget),
+        ),
+        entry(
+            "/controller/thread/default",
+            Method::PUT,
+            Access::Token,
+            put(controller::thread::set_default),
+        ),
+        entry(
+            "/controller/thread/border-routers",
+            Method::POST,
+            Access::Token,
+            post(controller::thread::routers),
+        ),
+    ]);
     // The way in for machines that lend their Bluetooth radio is opened and closed by
     // whoever has the token. The route they connect to is not in this table: it has a gate
     // of its own ([`radio`]).
@@ -1069,7 +1110,7 @@ mod tests {
                 29
             } else {
                 14
-            }
+            } + if cfg!(feature = "thread") { 6 } else { 0 }
         );
         for route in &routes {
             assert!(route.path.starts_with(API_PREFIX), "{route:?}");

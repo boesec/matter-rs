@@ -195,6 +195,7 @@ async fn commission_with(
             label: label.map(String::from),
             exposure,
             over: None,
+            thread: None,
             wifi: None,
         })
         .await
@@ -628,6 +629,7 @@ async fn the_settings_of_a_node_are_changed_checked_and_kept() {
                 ..ExposureArgs::default()
             },
             over: None,
+            thread: None,
             wifi: None,
         })
         .await
@@ -1849,6 +1851,7 @@ async fn without_the_controllers_fabric_no_node_is_reachable_until_it_is_back() 
             label: None,
             exposure: ExposureArgs::default(),
             over: None,
+            thread: None,
             wifi: None,
         })
         .await;

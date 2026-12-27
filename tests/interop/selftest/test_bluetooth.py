@@ -111,6 +111,43 @@ def test_the_lamp_and_its_network_are_those_of_the_engine_crate() -> None:
     assert f'b"{LAMP_WIFI_PASSWORD}"' in world
 
 
+def test_the_thread_network_of_the_lamp_is_the_one_of_the_engine_crate(tmp_path: Path) -> None:
+    """The dataset the harness imports is, octet for octet, the one the lamp's world has, and
+    the lamp is told to ask for a Thread network through the variable its host reads."""
+    sources = bluetooth.REPOSITORY / "crates" / "engine-rsmatter" / "src"
+    tests = (sources / "ble_on_rsmatter.rs").read_text(encoding="utf-8")
+    world = (sources / "ble_fake.rs").read_text(encoding="utf-8")
+
+    assert f'"{bluetooth.LAMP_NETWORK_VARIABLE}"' in tests
+    for part in (
+        "vec![0x00, 0x03, 0x00, 0x00, 0x0f]",
+        "[0x01, 0x02, 0x27, 0x18]",
+        "[0x02, 0x08, 0x4d, 0x52, 0x53, 0x2d, 0x74, 0x65, 0x73, 0x74]",
+        "[0x03, 0x05, b'w', b'o', b'r', b'l', b'd']",
+        "[0x05, 0x10]",
+        'b"thread-key-31415"',
+    ):
+        assert part in world, part
+    dataset = bytes.fromhex(bluetooth.LAMP_THREAD_DATASET)
+    assert dataset == (
+        bytes([0x00, 0x03, 0x00, 0x00, 0x0F, 0x01, 0x02, 0x27, 0x18, 0x02, 0x08])
+        + b"MRS-test"
+        + bytes([0x03, 0x05])
+        + b"world"
+        + bytes([0x05, 0x10])
+        + b"thread-key-31415"
+    )
+    assert bluetooth.LAMP_THREAD_KEY in bluetooth.LAMP_THREAD_DATASET
+
+    wifi = lamp_command("unix:path=/tmp/x/bus", tmp_path, cargo="cargo test")
+    assert not any(part.startswith(bluetooth.LAMP_NETWORK_VARIABLE) for part in wifi)
+    thread = lamp_command("unix:path=/tmp/x/bus", tmp_path, cargo="cargo test", network="thread")
+    assert f"{bluetooth.LAMP_NETWORK_VARIABLE}=thread" in thread
+    assert thread[-3:] == ("--ignored", "--exact", LAMP_TEST)
+    with pytest.raises(ValueError, match="wifi or a thread"):
+        lamp_command("unix:path=/tmp/x/bus", tmp_path, network="cable")
+
+
 def test_the_configuration_of_the_service_can_switch_bluetooth_on(tmp_path: Path) -> None:
     password_file = tmp_path / "wifi-password"
     settings = ControllerSettings(extra='[bluetooth]\nadapter = "hci1"', wifi=("home", password_file))

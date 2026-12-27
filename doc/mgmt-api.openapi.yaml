@@ -1214,7 +1214,9 @@ paths:
         away. The controller commissions one device at a time, and refuses a device beyond
         `controller.max_nodes` before anything is sent to it. The pairing code is a secret: it
         is never logged and no answer carries it. The same holds for `wifi`, the network a
-        device that is reached over Bluetooth is told to join. Always needs the token.
+        device that is reached over Bluetooth is told to join. A device that joins a Thread
+        network is given the dataset of a network the controller knows (`thread`, or the
+        default one; Cargo feature `thread`). Always needs the token.
       requestBody:
         required: true
         content:
@@ -1259,6 +1261,16 @@ paths:
                     password:
                       type: string
                       description: Its password, at most 64 bytes; left out for an open network.
+                thread:
+                  type: [string, "null"]
+                  description: |
+                    The name of the Thread network a device that is reached over Bluetooth is
+                    given, one of `GET /api/v1/controller/thread/networks`. Without it the
+                    default network is used. Who names a Thread network says what the device
+                    joins: the default Wi-Fi network of the configuration is then not offered
+                    next to it. Refused with `409 thread_not_enabled` where the build or the
+                    configuration has no Thread networks.
+                  maxLength: 32
       responses:
         "202":
           description: The commissioning has begun.
@@ -1282,7 +1294,14 @@ paths:
           description: |
             `commissioning_in_progress` (with `commissioning`, the id of the one that runs),
             `too_many_nodes` (with `nodes` and `max_nodes`), `topic_taken` (with `node`: the
-            topic name of `exposure` belongs to another node), or `not_controller_mode`.
+            topic name of `exposure` belongs to another node), `thread_not_enabled` (`thread`
+            names a network and there are none), or `not_controller_mode`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: "`thread` names a network that is not known (`unknown_thread_network`)."
           content:
             application/json:
               schema:
@@ -1290,7 +1309,10 @@ paths:
         "413":
           $ref: "#/components/responses/BodyTooLarge"
         "422":
-          description: The code has not the form of a pairing code (`invalid_pairing_code`).
+          description: |
+            The code has not the form of a pairing code (`invalid_pairing_code`), or the
+            dataset of the Thread network that `thread` names has no network key
+            (`invalid_dataset`).
           content:
             application/json:
               schema:
@@ -1363,6 +1385,371 @@ paths:
           $ref: "#/components/responses/UnknownCommissioning"
         "409":
           $ref: "#/components/responses/NotControllerMode"
+        "503":
+          $ref: "#/components/responses/ControllerUnavailable"
+  /api/v1/controller/thread/networks:
+    get:
+      operationId: listThreadNetworks
+      summary: Lists the Thread networks the controller knows.
+      description: |
+        The networks whose datasets were imported, and which one is the default: the one a
+        device that joins a Thread network is given when its commissioning names none. Needs
+        a build with the Cargo feature `thread` (the paths under `/controller/thread` do not
+        exist without it) and a `[thread]` section in the configuration.
+
+        A dataset holds the key of its network. No operation gives a dataset or a part of a
+        key out again: what is shown of a network is what every border router of it announces
+        on the local network, and of its keys whether they are there. All the same the
+        operations always need the token.
+      responses:
+        "200":
+          description: The networks, in the order they were imported.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [networks, default]
+                properties:
+                  networks:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ThreadNetwork"
+                  default:
+                    type: [string, "null"]
+                    description: The name of the default network; null when none is known.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: |
+            `thread_not_enabled`: the configuration has no `[thread]` section. Or
+            `not_controller_mode`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "500":
+          description: |
+            `storage`: the record of the networks in the state directory cannot be read or
+            written; the message says why, and never anything of a dataset.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/ControllerUnavailable"
+    post:
+      operationId: importThreadNetwork
+      summary: Takes the dataset of a Thread network in.
+      description: |
+        The dataset is the active operational dataset of the network as a border router gives
+        it out, as hexadecimal text (`ot-ctl dataset active -x`). A network is told from
+        another by its extended PAN id: a dataset of a network that is known replaces the
+        dataset of it and keeps its name. The first network is the default. A dataset without
+        a network key is taken and given to no device; a pending dataset and one without an
+        extended PAN id are refused.
+
+        The dataset is a secret: it is never logged, no answer carries it, and what is refused
+        is refused without repeating it. That an import was asked for is logged with who
+        asked. Always needs the token.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [dataset]
+              properties:
+                dataset:
+                  type: string
+                  description: The dataset as hexadecimal digits, at most 254 octets.
+                  maxLength: 1016
+                name:
+                  type: [string, "null"]
+                  description: |
+                    The name the network is known under: 1 to 32 bytes, no control characters,
+                    no space at its ends. Without it: the name the network has here already,
+                    or the network name of the dataset.
+                  maxLength: 32
+                default:
+                  type: boolean
+                  description: Whether the network becomes the default.
+                  default: false
+      responses:
+        "200":
+          description: The network as it is known now.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ThreadNetwork"
+                  - type: object
+                    required: [replaced]
+                    properties:
+                      replaced:
+                        type: boolean
+                        description: Whether the network was known and its dataset was replaced.
+        "400":
+          $ref: "#/components/responses/ControllerInvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: |
+            `thread_name_taken`: another network has the name. `thread_not_enabled`: the configuration has no `[thread]` section. Or
+            `not_controller_mode`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/BodyTooLarge"
+        "422":
+          description: |
+            `invalid_dataset`: the text is no dataset (not hexadecimal, cut short, too long),
+            it is a pending dataset, or it has no extended PAN id.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "500":
+          description: |
+            `storage`: the record of the networks in the state directory cannot be read or
+            written; the message says why, and never anything of a dataset.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/ControllerUnavailable"
+  /api/v1/controller/thread/networks/{name}:
+    get:
+      operationId: getThreadNetwork
+      summary: Shows one Thread network, without its keys.
+      description: Always needs the token.
+      parameters:
+        - $ref: "#/components/parameters/ThreadNetworkName"
+      responses:
+        "200":
+          description: The network.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ThreadNetwork"
+        "400":
+          $ref: "#/components/responses/ControllerInvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: No network is known under this name (`unknown_thread_network`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            `thread_not_enabled`: the configuration has no `[thread]` section. Or
+            `not_controller_mode`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "500":
+          description: |
+            `storage`: the record of the networks in the state directory cannot be read or
+            written; the message says why, and never anything of a dataset.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/ControllerUnavailable"
+    delete:
+      operationId: forgetThreadNetwork
+      summary: Forgets a Thread network.
+      description: |
+        The dataset is removed from the state directory. Devices that joined the network stay
+        on it. When the default is forgotten, the first network that remains becomes the
+        default. Always needs the token.
+      parameters:
+        - $ref: "#/components/parameters/ThreadNetworkName"
+      responses:
+        "200":
+          description: The network is forgotten.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [name, forgotten, default]
+                properties:
+                  name:
+                    type: string
+                  forgotten:
+                    type: boolean
+                    const: true
+                  default:
+                    type: [string, "null"]
+                    description: The default network afterwards; null when none is known.
+        "400":
+          $ref: "#/components/responses/ControllerInvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: No network is known under this name (`unknown_thread_network`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            `thread_not_enabled`: the configuration has no `[thread]` section. Or
+            `not_controller_mode`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "500":
+          description: |
+            `storage`: the record of the networks in the state directory cannot be read or
+            written; the message says why, and never anything of a dataset.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/ControllerUnavailable"
+  /api/v1/controller/thread/default:
+    put:
+      operationId: setDefaultThreadNetwork
+      summary: Makes a Thread network the default.
+      description: |
+        The default is the network a device that joins a Thread network is given when its
+        commissioning names none. Always needs the token.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name:
+                  type: string
+                  description: The name of the network.
+                  maxLength: 32
+      responses:
+        "200":
+          description: The default network.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [default]
+                properties:
+                  default:
+                    type: string
+        "400":
+          $ref: "#/components/responses/ControllerInvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: No network is known under this name (`unknown_thread_network`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            `thread_not_enabled`: the configuration has no `[thread]` section. Or
+            `not_controller_mode`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/BodyTooLarge"
+        "500":
+          description: |
+            `storage`: the record of the networks in the state directory cannot be read or
+            written; the message says why, and never anything of a dataset.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/ControllerUnavailable"
+  /api/v1/controller/thread/border-routers:
+    post:
+      operationId: findBorderRouters
+      summary: Looks for the Thread border routers on the local network.
+      description: |
+        Asks for the DNS-SD service `_meshcop._udp` on every network interface of the host
+        and answers after `window_s` seconds with the border routers that answered, each with
+        what it says about itself and with the name of the known network it is on. The
+        question is sent from a port of its own and answered to the asker alone: a firewall
+        on the host that drops those answers leaves every border router unseen, so an empty
+        list says that nobody answered, not that there is no border router. Always needs
+        the token.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                window_s:
+                  type: integer
+                  description: How long to listen.
+                  minimum: 1
+                  maximum: 30
+                  default: 3
+      responses:
+        "200":
+          description: The border routers that answered.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [window_s, border_routers]
+                properties:
+                  window_s:
+                    type: integer
+                  border_routers:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/BorderRouter"
+        "400":
+          $ref: "#/components/responses/ControllerInvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: |
+            `thread_not_enabled`: the configuration has no `[thread]` section. Or
+            `not_controller_mode`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/BodyTooLarge"
+        "500":
+          description: |
+            `internal`: the search could not be made, because the host has no network
+            interface to ask on.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "503":
           $ref: "#/components/responses/ControllerUnavailable"
   /api/v1/controller/bluetooth/proxy:
@@ -1523,6 +1910,15 @@ components:
       schema:
         type: integer
         minimum: 0
+    ThreadNetworkName:
+      name: name
+      in: path
+      required: true
+      description: The name the network is known under, percent-encoded where it needs it.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 32
     CommissioningId:
       name: id
       in: path
@@ -2258,6 +2654,25 @@ components:
           description: The removals that ended since the start, the latest last, at most 16.
           items:
             $ref: "#/components/schemas/Removal"
+        thread:
+          type: object
+          description: |
+            The Thread networks of the controller; present in a build with the Cargo feature
+            `thread` only.
+          required: [enabled, networks, default, error]
+          properties:
+            enabled:
+              type: boolean
+              description: Whether the configuration has a `[thread]` section.
+            networks:
+              type: [integer, "null"]
+              description: How many networks are known; null when they are not available.
+            default:
+              type: [string, "null"]
+              description: The name of the default network.
+            error:
+              type: [string, "null"]
+              description: Why the networks are not available, when their record cannot be read.
     TimedMessage:
       type: object
       required: [time, message]
@@ -2570,6 +2985,104 @@ components:
                 max_radios:
                   type: integer
                   description: How many machines may be connected at a time.
+    ThreadNetwork:
+      type: object
+      description: |
+        A Thread network the controller knows: what its dataset says that is no secret. A
+        member the dataset does not have is null.
+      required:
+        - name
+        - default
+        - network_name
+        - channel
+        - channel_page
+        - pan_id
+        - extended_pan_id
+        - mesh_local_prefix
+        - active_timestamp
+        - has_network_key
+        - has_pskc
+      properties:
+        name:
+          type: string
+          description: The name the network is known under here.
+        default:
+          type: boolean
+        network_name:
+          type: [string, "null"]
+          description: The network name of the dataset.
+        channel:
+          type: [integer, "null"]
+        channel_page:
+          type: [integer, "null"]
+        pan_id:
+          type: [string, "null"]
+          description: Four hexadecimal digits.
+        extended_pan_id:
+          type: [string, "null"]
+          description: Sixteen hexadecimal digits; what a network is told from another by.
+        mesh_local_prefix:
+          type: [string, "null"]
+          examples: ["fd00:db8:a0:0::/64"]
+        active_timestamp:
+          type: [integer, "null"]
+          description: The seconds of the active timestamp.
+        has_network_key:
+          type: boolean
+          description: |
+            Whether the dataset has the network key. Without it no device can join with the
+            dataset, and it is given to none. The key itself is in no answer.
+        has_pskc:
+          type: boolean
+          description: Whether the dataset has the PSKc. The PSKc itself is in no answer.
+    BorderRouter:
+      type: object
+      description: |
+        A Thread border router that answered a search, with what it says about itself. A
+        member it did not say is null; the texts are chosen by the border router.
+      required:
+        - instance
+        - host
+        - addresses
+        - vendor
+        - model
+        - network_name
+        - extended_pan_id
+        - thread_version
+        - thread_active
+        - omr_prefix
+        - known_as
+      properties:
+        instance:
+          type: string
+          description: The name of its service instance.
+        host:
+          type: [string, "null"]
+        addresses:
+          type: array
+          items:
+            type: string
+        vendor:
+          type: [string, "null"]
+        model:
+          type: [string, "null"]
+        network_name:
+          type: [string, "null"]
+          description: The name of its Thread network.
+        extended_pan_id:
+          type: [string, "null"]
+          description: The extended PAN id of its Thread network, sixteen hexadecimal digits.
+        thread_version:
+          type: [string, "null"]
+        thread_active:
+          type: [boolean, "null"]
+          description: Whether its Thread interface is active.
+        omr_prefix:
+          type: [string, "null"]
+          description: The prefix its Thread network is reached through from the local network.
+        known_as:
+          type: [string, "null"]
+          description: The name of the known network with its extended PAN id; null when none.
     OpenedLentRadios:
       type: object
       description: |
@@ -2676,6 +3189,14 @@ components:
             `network_credentials_missing` (with `kind`: the device needs a network and none
             was given) or `network_refused` (with `kind`: the device could not join the
             network it was given). The device is commissionable as before.
+
+            A device that was given a Thread network, joined it and was then not reached is
+            looked into, and where the reason was found the failure names it in `hint`, with
+            `thread_network`, and says it in `message`: `no-border-router` (with
+            `border_routers_seen`: no border router of that network answered a search on the
+            local network) or `no-route` (with `prefix` and `border_router`: the host has no
+            route to the prefix that border router names). There is no `hint` where nothing
+            was found out, or where it is not known that the device joined Thread.
           type: object
           required: [code, message]
           properties:

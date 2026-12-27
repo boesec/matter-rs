@@ -55,6 +55,24 @@ LAMP_TEST = "ble_on_rsmatter::a_lamp_waits_on_the_bluetooth_service_of_linux_for
 LAMP_DIRECTORY_VARIABLE = "MATTER_RS_TEST_LAMP_DIR"
 LAMP_WIFI_SSID = "world-of-the-test"
 LAMP_WIFI_PASSWORD = "wifi-password-2718"
+# The Thread network of the same world, as the dataset a border router would give out for
+# it and as the lamp expects it octet for octet: channel 15, PAN id 0x2718, the extended PAN
+# id "MRS-test", the network name "world" and the network key. The variable tells the lamp
+# which of its networks it asks for; without it, Wi-Fi.
+LAMP_NETWORK_VARIABLE = "MATTER_RS_TEST_LAMP_NETWORK"
+LAMP_THREAD_NAME = "world"
+LAMP_THREAD_EXTENDED_PAN_ID = b"MRS-test".hex()
+LAMP_THREAD_KEY = b"thread-key-31415".hex()
+LAMP_THREAD_DATASET = (
+    "000300000f"
+    + "01022718"
+    + "0208"
+    + LAMP_THREAD_EXTENDED_PAN_ID
+    + "0305"
+    + b"world".hex()
+    + "0510"
+    + LAMP_THREAD_KEY
+)
 # The interface the mock has beside BlueZ's, to add and remove adapters while it runs.
 MOCK_NAME = "org.bluez"
 MOCK_MANAGER = ("/org/bluezoo", "org.bluezoo.Manager1")
@@ -326,11 +344,15 @@ class MockBluetooth:
         self.stop()
 
 
-def lamp_command(address: str, directory: Path, cargo: str | None = None) -> tuple[str, ...]:
-    """The command that hosts the engine's Bluetooth test lamp on the bus at ``address``."""
+def lamp_command(address: str, directory: Path, cargo: str | None = None, network: str = "wifi") -> tuple[str, ...]:
+    """The command that hosts the engine's Bluetooth test lamp on the bus at ``address``;
+    ``network`` is the kind of network the lamp asks for, ``wifi`` or ``thread``."""
+    if network not in ("wifi", "thread"):
+        raise ValueError(f"the lamp joins a wifi or a thread network, not {network!r}")
     command = engine_test_command(address, cargo)
     assert command[-1] == ENGINE_TEST
-    return ("env", f"{LAMP_DIRECTORY_VARIABLE}={directory}", *command[:-1], LAMP_TEST)
+    kind = () if network == "wifi" else (f"{LAMP_NETWORK_VARIABLE}={network}",)
+    return ("env", f"{LAMP_DIRECTORY_VARIABLE}={directory}", *kind, *command[:-1], LAMP_TEST)
 
 
 # The program of matterjs-server that lends the Bluetooth radio of its machine over a
@@ -475,18 +497,28 @@ class LampHost:
     stopped: an on/off light that is on no network, takes the Wi-Fi network
     :data:`LAMP_WIFI_SSID` over Bluetooth and is then reached over the network of this machine.
 
+    With ``network="thread"`` the lamp asks for a Thread network instead and joins the one
+    of :data:`LAMP_THREAD_DATASET`. It has no Thread radio: once it was given the dataset it
+    is reached over the network of this machine, as the Wi-Fi lamp is.
+
     The lamp is hosted by a test of the engine crate; building it takes most of the start.
     Its pairing code is a secret of the redactor.
     """
 
     def __init__(
-        self, mock: MockBluetooth, logs_dir: Path, redactor: Redactor, logger: logging.Logger, name: str = "lamp"
+        self,
+        mock: MockBluetooth,
+        logs_dir: Path,
+        redactor: Redactor,
+        logger: logging.Logger,
+        name: str = "lamp",
+        network: str = "wifi",
     ) -> None:
         self._redactor = redactor
         self._directory = Path(tempfile.mkdtemp(prefix="mrs-lamp-"))
         self._process = ManagedProcess(
             f"bluetooth-{name}",
-            lamp_command(mock.address, self._directory),
+            lamp_command(mock.address, self._directory, network=network),
             logs_dir / f"bluetooth-{name}.log",
             redactor,
             logger,

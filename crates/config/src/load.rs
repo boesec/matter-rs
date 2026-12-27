@@ -89,6 +89,11 @@ pub struct Config {
     /// `ble` refuses the section and has no such field.
     #[cfg(feature = "bluetooth")]
     pub bluetooth: Option<BluetoothConfig>,
+    /// Whether Thread networks are used: the `[thread]` section is present and not switched
+    /// off. A build without the Cargo feature `thread` refuses the section and has no such
+    /// field.
+    #[cfg(feature = "thread")]
+    pub thread: bool,
     /// Bridged devices by id, each with the mapping of its adapter's kind: those of the file
     /// and those of its devices file.
     #[cfg(feature = "role-bridge")]
@@ -236,6 +241,8 @@ pub(crate) struct Build {
     pub(crate) ble: bool,
     /// Whether the binary can use a radio another machine lends it (feature `ble-proxy`).
     pub(crate) ble_proxy: bool,
+    /// Whether the binary keeps Thread networks (feature `thread`).
+    pub(crate) thread: bool,
 }
 
 impl Build {
@@ -249,6 +256,7 @@ impl Build {
             role_controller: cfg!(feature = "role-controller"),
             ble: cfg!(feature = "ble"),
             ble_proxy: cfg!(feature = "ble-proxy"),
+            thread: cfg!(feature = "thread"),
         }
     }
 
@@ -365,6 +373,21 @@ pub(crate) fn load_with_build(
     let mut all_sections = sections(&document);
     #[cfg(not(feature = "role-bridge"))]
     let all_sections = sections(&document);
+    // The section has one key, which the structure check has read; what is left to say is
+    // that it does nothing in bridge mode.
+    #[cfg(feature = "thread")]
+    let thread = file
+        .as_ref()
+        .and_then(|file| file.thread.as_ref())
+        .is_some_and(|section| section.enabled);
+    #[cfg(feature = "thread")]
+    if thread && str_at(&document, &["mode"]) != Some("controller") {
+        out.warning(
+            &span_at(&document, &["thread"]),
+            "the `[thread]` section has no effect in bridge mode: Thread networks are used by \
+             the controller (`mode = \"controller\"`)",
+        );
+    }
     #[allow(unused_mut)]
     let mut report = out.into_report();
     #[cfg(feature = "role-bridge")]
@@ -414,6 +437,10 @@ pub(crate) fn load_with_build(
             {
                 config.bluetooth = bluetooth;
             }
+            #[cfg(feature = "thread")]
+            {
+                config.thread = thread;
+            }
             config.devices_file = devices_file;
             Ok(Loaded {
                 config,
@@ -452,6 +479,7 @@ fn check_structure(
             (!build.mgmt_api).then_some("management"),
             (!build.role_controller).then_some("controller"),
             (!build.bluetooth()).then_some("bluetooth"),
+            (!build.thread).then_some("thread"),
         ]
         .into_iter()
         .flatten()
@@ -506,6 +534,11 @@ fn check_structure(
                 &key.span(),
                 "the `[bluetooth]` section needs the Cargo feature `ble` or `ble-proxy`, neither \
                  of which is compiled into this build",
+            ),
+            "thread" if !build.thread => out.error(
+                &key.span(),
+                "the `[thread]` section needs the Cargo feature `thread`, which is not compiled \
+                 into this build",
             ),
             _ => {}
         }
@@ -933,6 +966,8 @@ fn build_config(
         controller: None,
         #[cfg(feature = "bluetooth")]
         bluetooth: None,
+        #[cfg(feature = "thread")]
+        thread: false,
         #[cfg(feature = "role-bridge")]
         devices,
         // Set by the caller, which read the file.

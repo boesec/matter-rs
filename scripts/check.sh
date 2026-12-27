@@ -150,6 +150,16 @@ run controller-lent-radio-clippy clippy -p matter-rs -p matter-rs-config --no-de
     --features role-controller,ble-proxy --all-targets -- -D warnings
 MATTER_RS_TEST_MODE=controller run_tests controller-lent-radio-test test -p matter-rs \
     -p matter-rs-config --no-default-features --features role-controller,ble-proxy
+# The controller with Thread networks and nothing else optional is a build of its own: it is
+# linted, and its tests run in it. The builds before this one are the ones without Thread
+# networks, and some of their tests are about what they lack. The controller crate with its
+# Thread networks must build without the standard library like the rest of it.
+run controller-thread-clippy clippy -p matter-rs -p matter-rs-config --no-default-features \
+    --features role-controller,thread --all-targets -- -D warnings
+MATTER_RS_TEST_MODE=controller run_tests controller-thread-test test -p matter-rs \
+    -p matter-rs-config --no-default-features --features role-controller,thread
+run no_std-thread check --config "build.warnings='deny'" -p matter-rs-controller \
+    --no-default-features --features thread --target thumbv7em-none-eabihf
 # Somebody who takes a single crate builds it without the features the binary turns on. The
 # configuration with the MQTT adapter and no role, the MQTT adapter with its configuration types
 # only and the adapter contract with its default features are linted, tests included. The

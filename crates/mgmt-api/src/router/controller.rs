@@ -44,7 +44,9 @@ pub fn status_of(code: &str) -> StatusCode {
         }
         "forbidden" => StatusCode::FORBIDDEN,
         "body_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
-        "unknown_node" | "unknown_commissioning" | "unknown_admin" => StatusCode::NOT_FOUND,
+        "unknown_node" | "unknown_commissioning" | "unknown_admin" | "unknown_thread_network" => {
+            StatusCode::NOT_FOUND
+        }
         "not_controller_mode"
         | "commissioning_in_progress"
         | "too_many_nodes"
@@ -53,11 +55,16 @@ pub fn status_of(code: &str) -> StatusCode {
         | "own_fabric"
         | "admin_changed"
         | "topic_taken"
-        | "radio_not_enabled" => StatusCode::CONFLICT,
+        | "radio_not_enabled"
+        | "thread_not_enabled"
+        | "thread_name_taken" => StatusCode::CONFLICT,
         "exposure_changed" => StatusCode::PRECONDITION_FAILED,
         // The request is well formed and cannot be carried out as it is: a pairing code that
         // is none, a device that needs a network the request did not name.
-        "invalid_pairing_code" | "network_credentials_missing" => StatusCode::UNPROCESSABLE_ENTITY,
+        // Or a dataset that is none, or one no device can join a network with.
+        "invalid_pairing_code" | "network_credentials_missing" | "invalid_dataset" => {
+            StatusCode::UNPROCESSABLE_ENTITY
+        }
         // A device of the controller answered and refused.
         "device_refused" | "network_refused" => StatusCode::BAD_GATEWAY,
         // Bluetooth can come back without a restart, like the controller itself.
@@ -479,6 +486,76 @@ pub(super) async fn remove_admin(
     answer(result.await)
 }
 
+/// The Thread networks of the controller (Cargo feature `thread`), under
+/// `/controller/thread`.
+///
+/// The dataset of a network arrives in the body of the request that imports it and goes to
+/// the source. It holds the key of the network: it is never logged, and no answer carries
+/// it or a part of it.
+#[cfg(feature = "thread")]
+pub(super) mod thread {
+    use super::{
+        Bytes, BytesRejection, ConnectInfo, Extension, Map, Path, Response, SocketAddr, State,
+        Value, answer, arguments, call, json, peer_text,
+    };
+    use crate::router::AppState;
+
+    fn named(name: String) -> Map<String, Value> {
+        let mut arguments = Map::new();
+        arguments.insert(String::from("name"), json!(name));
+        arguments
+    }
+
+    pub(in crate::router) async fn networks(State(state): State<AppState>) -> Response {
+        answer(call(&state, "thread_networks", Map::new()).await)
+    }
+
+    pub(in crate::router) async fn network(
+        State(state): State<AppState>,
+        Path(name): Path<String>,
+    ) -> Response {
+        answer(call(&state, "thread_network", named(name)).await)
+    }
+
+    /// Takes the dataset of a network in; the answer is the network as it is known now.
+    pub(in crate::router) async fn import(
+        State(state): State<AppState>,
+        peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+        body: Result<Bytes, BytesRejection>,
+    ) -> Response {
+        // Who asked is logged; the body, which holds the dataset, never is.
+        log::info!(
+            "management API: import of a Thread network requested by {}",
+            peer_text(peer.map(|Extension(ConnectInfo(peer))| peer))
+        );
+        let result = async { call(&state, "thread_import", arguments(body)?).await };
+        answer(result.await)
+    }
+
+    pub(in crate::router) async fn forget(
+        State(state): State<AppState>,
+        Path(name): Path<String>,
+    ) -> Response {
+        answer(call(&state, "thread_forget", named(name)).await)
+    }
+
+    pub(in crate::router) async fn set_default(
+        State(state): State<AppState>,
+        body: Result<Bytes, BytesRejection>,
+    ) -> Response {
+        let result = async { call(&state, "thread_default", arguments(body)?).await };
+        answer(result.await)
+    }
+
+    pub(in crate::router) async fn routers(
+        State(state): State<AppState>,
+        body: Result<Bytes, BytesRejection>,
+    ) -> Response {
+        let result = async { call(&state, "thread_routers", arguments(body)?).await };
+        answer(result.await)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use axum::http::StatusCode;
@@ -518,6 +595,10 @@ mod tests {
                 StatusCode::UNPROCESSABLE_ENTITY,
             ),
             ("network_refused", StatusCode::BAD_GATEWAY),
+            ("thread_not_enabled", StatusCode::CONFLICT),
+            ("thread_name_taken", StatusCode::CONFLICT),
+            ("unknown_thread_network", StatusCode::NOT_FOUND),
+            ("invalid_dataset", StatusCode::UNPROCESSABLE_ENTITY),
             (
                 "a code of a later version",
                 StatusCode::INTERNAL_SERVER_ERROR,

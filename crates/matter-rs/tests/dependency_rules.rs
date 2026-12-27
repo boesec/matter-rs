@@ -821,7 +821,7 @@ fn minimal_controller_has_no_mqtt_and_no_dbus() {
 
 /// Every feature of the binary but the two that bring a Bluetooth radio.
 const ALL_BUT_BLUETOOTH: &str = "role-bridge,role-controller,groups,adapter-mqtt,adapter-process,\
-                                 mqtt-tls,z2m-import,journald,log-json,schema,mgmt-api,ui";
+                                 mqtt-tls,z2m-import,journald,log-json,schema,mgmt-api,ui,thread";
 
 /// Bluetooth is optional and means absent when it is not chosen: no build without the feature
 /// `ble` resolves a D-Bus client, whatever else it has, and none has the engine's radio. With
@@ -952,4 +952,48 @@ fn lent_radios_only_with_their_feature() {
     }
     let config = features_of("matter-rs-config", &arguments);
     assert!(!config.contains("ble"), "{config:?}");
+}
+
+/// Thread networks are optional and mean absent when they are not chosen: no build without
+/// the feature `thread` turns the feature on in any crate that has one. And the feature is
+/// no Thread stack: it adds no package to a controller build.
+#[test]
+fn thread_networks_only_with_their_feature() {
+    const PARTS: [&str; 3] = [
+        "matter-rs-controller",
+        "matter-rs-config",
+        "matter-rs-mgmt-api",
+    ];
+    let all_but_thread = ALL_BUT_BLUETOOTH.replace(",thread", "");
+    assert!(!all_but_thread.contains("thread"), "{all_but_thread}");
+    let all_but_thread = format!("{all_but_thread},ble,ble-proxy");
+    for arguments in [
+        &[][..],
+        &["--no-default-features", "--features", "role-controller"],
+        &["--no-default-features", "--features", &all_but_thread],
+    ] {
+        let packages = resolved_packages(arguments);
+        for part in PARTS {
+            if packages.contains(part) {
+                let features = features_of(part, arguments);
+                assert!(
+                    !features.contains("thread"),
+                    "{arguments:?} turns on `thread` of {part}: {features:?}"
+                );
+            }
+        }
+    }
+
+    // Guard against a vacuous pass: with the feature every one of them has it.
+    let with = ["--no-default-features", "--features", "thread,mgmt-api"];
+    for part in PARTS {
+        let features = features_of(part, &with);
+        assert!(features.contains("thread"), "{part}: {features:?}");
+    }
+    // The feature implies the controller and brings nothing else.
+    let controller = resolved_packages(&["--no-default-features", "--features", "role-controller"]);
+    let thread = resolved_packages(&["--no-default-features", "--features", "thread"]);
+    let added: Vec<&String> = thread.difference(&controller).collect();
+    assert!(added.is_empty(), "the feature `thread` adds {added:?}");
+    assert!(thread.contains("matter-rs-controller"), "{thread:?}");
 }

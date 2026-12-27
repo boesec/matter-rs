@@ -39,7 +39,7 @@ uploads `logs/` as an artefact.
 |---|---|
 | `conftest.py` | Fixtures: configuration, redactor, harness log, both DUTs, their chip-tools, the commissioned DUTs |
 | `harness/` | The harness: process control with log collection (`process.py`), redaction (`redact.py`), chip-tool with its interactive session (`chiptool.py`), the lookup of bridged devices by id (`devices.py`), the engine DUT driver (`enginedut.py`), the controller probe driver (`controllerprobe.py`), the registry probe driver (`registryprobe.py`), the plan and the DUT of the scale scenario (`scale.py`), the service DUT (`servicedut.py`), the service in controller mode with its command line and its management API (`controllerservice.py`), the Mosquitto broker (plain, or with TLS and a password on a CA generated at test time) and the service with an MQTT adapter (`mqtt.py`), the shell (`shell.py`), the Python framework runner (`pythontc.py`), pins and configuration (`config.py`), manual pairing code and QR text (`pairing.py`), the Bluetooth mock on a bus of its own and the machine that lends its radio (`bluetooth.py`) |
-| `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_engine_restart.py` those of a node that restarts, `test_scale.py` the scenarios with several hundred bridged devices, `test_controller.py`, `test_controller_attestation.py` and `test_controller_subscriptions.py` the scenarios of the engine's controller, `test_controller_registry.py` those of the controller's node registry, `test_controller_bluetooth.py` the commissioning over Bluetooth, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios, `test_service_own_product.py` those of the service as a product of one's own, `test_groups.py` the group scenarios of the bridge, `test_second_fabric.py` those of a second fabric over an existing session, `test_service_controller.py`, `test_service_controller_admins.py`, `test_service_controller_adapters.py`, `test_service_controller_readings.py`, `test_service_controller_scale.py`, `test_service_controller_bluetooth.py` and `test_service_controller_lent_radio.py` those of the service in controller mode |
+| `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_engine_restart.py` those of a node that restarts, `test_scale.py` the scenarios with several hundred bridged devices, `test_controller.py`, `test_controller_attestation.py` and `test_controller_subscriptions.py` the scenarios of the engine's controller, `test_controller_registry.py` those of the controller's node registry, `test_controller_bluetooth.py` the commissioning over Bluetooth, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios, `test_service_own_product.py` those of the service as a product of one's own, `test_groups.py` the group scenarios of the bridge, `test_second_fabric.py` those of a second fabric over an existing session, `test_service_controller.py`, `test_service_controller_admins.py`, `test_service_controller_adapters.py`, `test_service_controller_readings.py`, `test_service_controller_scale.py`, `test_service_controller_bluetooth.py`, `test_service_controller_lent_radio.py` and `test_service_controller_thread.py` those of the service in controller mode |
 | `probes/` | Programs that run inside the certification image on connectedhomeip's Python controller (`second_fabric.py`) |
 | `selftest/test_*.py` | Tests of the harness itself; run without Docker |
 | `containers/images.toml` | Every image with tag and digest; the harness pulls by digest |
@@ -340,6 +340,43 @@ The binary is `INTEROP_SERVICE_DUT`, which must then have been built with
 5566 (UDP) and 5567 (API). The scenario needs `dbus-daemon`, `dbus-send` and `bluezoo`; without
 them it skips, and fails with `INTEROP_REQUIRE_DOCKER=1`. Logs:
 `logs/controller-service-bluetooth/`.
+
+### The service gives a device its Thread network
+
+`scenarios/test_service_controller_thread.py` runs the service binary, built with the
+features `ble` and `thread` and configured with a `[bluetooth]` and a `[thread]` section,
+against the same mock. The device is the same lamp in its Thread form
+(`MATTER_RS_TEST_LAMP_NETWORK=thread` for the test that hosts it): it asks for a Thread
+network and accepts exactly the dataset of the world the engine's tests give it, which the
+harness holds as `LAMP_THREAD_DATASET` (a self-test compares it with the engine's sources).
+
+| Test | What it proves |
+|---|---|
+| `test_the_service_gives_a_lamp_its_thread_network_over_bluetooth[cli-default-network]` | the state and `thread list` say that no network is known; `thread import` takes the dataset on standard input, never as an argument, and answers the network with the channel, the PAN ids and the network name of the dataset and with `has_network_key`, without the key; the network is the default; `nodes commission` gives it to the lamp over Bluetooth, the steps `connecting-bluetooth`, `configuring-network` and `joining-network` are reported, the node is subscribed and its on/off state is read; the lamp confirms that it was given its own network and holds a fabric; neither the pairing code nor a dataset or a key of one is in a line of the service's log or in an answer |
+| `test_the_service_gives_a_lamp_its_thread_network_over_bluetooth[api-named-network]` | the same through `POST /controller/thread/networks` and `POST /controller/commissioning`, with another network imported first, so that it is the default, and the lamp's network named by `thread` in the request |
+| `test_a_thread_network_the_lamp_does_not_find_is_refused_by_name[cli-default-network]`, `[api-named-network]` | a name no network has is refused at once with `unknown_thread_network` (exit code 1, `404`); with the dataset of another network the commissioning ends with `network_refused` (kind `thread`), no node is left and the lamp still advertises over Bluetooth; the network is forgotten again, and nothing of a dataset was logged or answered |
+| `test_a_lamp_that_asks_for_a_thread_network_when_none_is_known_is_told_so` | with no network imported the commissioning ends with `network_credentials_missing` (kind `thread`) and no node is left |
+
+**What these scenarios do not show.** The lamp has no Thread radio and there is no border
+router: once it was given its dataset it is reached over the network of the machine. The way
+of a dataset from the import through the store and the engine over Bluetooth to a device that
+checks it is covered, and the commissioning to its end; that a device on a Thread mesh is
+reached through a border router is not. connectedhomeip tests that with `bluezoo`, an
+`otbr-agent` on a simulated radio (`ot-rcp`) and a Linux example application built with an
+embedded simulated OpenThread node (`--thread-node-id`). The pinned certification image has no
+such application: its examples know Thread only as `--thread`, which needs a second
+`otbr-agent` for the device and does not register the device with the border router's SRP
+server. A scenario of that kind needs a build of connectedhomeip of its own (about 30 to 60
+minutes on a hosted runner without a cache) and a border router built for the runner; it is
+not part of this harness. What the service says when a border router or the route to the
+Thread network is missing is tested in the service's own test suite against a described
+local network.
+
+The binary is `INTEROP_SERVICE_DUT`, which must then have been built with
+`--features role-controller,mgmt-api,ble,thread`; without the variable the fixture builds it.
+Ports: 5572 (UDP) and 5573 (API). The scenario needs `dbus-daemon`, `dbus-send` and `bluezoo`;
+without them it skips, and fails with `INTEROP_REQUIRE_DOCKER=1`. Logs:
+`logs/controller-service-thread/`.
 
 ### The service commissions with a radio another machine lends it
 

@@ -34,6 +34,7 @@ fn build() -> Build {
         // Both radios whenever the build knows the section, whichever feature brought it.
         ble: cfg!(feature = "bluetooth"),
         ble_proxy: cfg!(feature = "bluetooth"),
+        thread: cfg!(feature = "thread"),
     }
 }
 
@@ -3078,6 +3079,80 @@ mod process {
             "{}",
             errors[0]
         );
+    }
+}
+
+mod thread {
+    use super::*;
+
+    #[test]
+    fn section_without_the_feature_is_refused_by_its_name() {
+        let without = Build {
+            thread: false,
+            ..build()
+        };
+        for section in [
+            "[thread]\n",
+            "[thread]\nenabled = false\n",
+            "[thread]\nx = 1\n",
+        ] {
+            let errors = errors_with(&format!("{MINIMAL}{section}"), &environment(), &without);
+            assert_eq!(errors.len(), 1, "{errors:#?}");
+            assert_eq!(errors[0].location, at(4, 2));
+            assert_eq!(
+                errors[0].message,
+                "the `[thread]` section needs the Cargo feature `thread`, which is not compiled \
+                 into this build"
+            );
+        }
+        load_with_build(&source(MINIMAL), &environment(), &without).unwrap();
+    }
+
+    #[cfg(feature = "thread")]
+    mod with_the_feature {
+        use super::super::*;
+
+        const CONTROLLER: &str = "mode = \"controller\"\n[node]\npasscode = 13572468\n\
+                                  discriminator = 3840\n[bridge]\n";
+
+        #[test]
+        fn the_section_switches_thread_networks_on() {
+            let none = loaded(CONTROLLER);
+            assert!(!none.config.thread);
+            assert!(!none.sections.contains(&String::from("thread")));
+            let on = loaded(&format!("{CONTROLLER}[thread]\n"));
+            assert!(on.config.thread);
+            assert!(on.sections.contains(&String::from("thread")));
+            assert!(warnings(&on).is_empty());
+            assert!(
+                loaded(&format!("{CONTROLLER}[thread]\nenabled = true\n"))
+                    .config
+                    .thread
+            );
+            let off = loaded(&format!("{CONTROLLER}[thread]\nenabled = false\n"));
+            assert!(!off.config.thread);
+        }
+
+        #[test]
+        fn what_the_section_does_not_have_is_refused() {
+            for bad in ["enabled = 1", "dataset = \"0e08\"", "network = \"home\""] {
+                let errors = errors(&format!("{CONTROLLER}[thread]\n{bad}\n"));
+                assert_eq!(errors.len(), 1, "{bad}: {errors:#?}");
+            }
+        }
+
+        #[test]
+        fn thread_in_bridge_mode_is_a_warning() {
+            let loaded = loaded(&format!("{MINIMAL}[thread]\n"));
+            let warnings = warnings(&loaded);
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(
+                warnings[0].contains("has no effect in bridge mode"),
+                "{warnings:?}"
+            );
+            let off = super::super::loaded(&format!("{MINIMAL}[thread]\nenabled = false\n"));
+            assert!(super::super::warnings(&off).is_empty());
+        }
     }
 }
 

@@ -400,6 +400,9 @@ fn features_matches_cfg() {
     if cfg!(feature = "ble-proxy") {
         expected.push("ble-proxy");
     }
+    if cfg!(feature = "thread") {
+        expected.push("thread");
+    }
     assert_eq!(listed, expected);
 }
 

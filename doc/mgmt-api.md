@@ -518,3 +518,36 @@ is set up behind a reverse proxy. A build without the feature has none of these 
   16 commands in flight; a client that does not answer a ping for 45 seconds is dropped.
 - **`409 radio_not_enabled`** from the `POST` and the `DELETE`: the configuration has no
   `[bluetooth.proxy]`, or Bluetooth is switched off.
+
+### Thread networks
+
+A build with the Cargo feature `thread` and a configuration with a `[thread]` section keeps
+the datasets of Thread networks and gives them to devices that join one; the
+[controller guide](controller.md#thread-networks) says what that is for. A build without the
+feature has none of these routes (`404`). All of them always need the token.
+
+| Method and path | Answer |
+|---|---|
+| `GET /controller/thread/networks` | `networks` (each as below) and `default`, the name of the default network or `null` |
+| `POST /controller/thread/networks` | Body: `{"dataset": "<hexadecimal text>", "name": "garden", "default": false}`; `name` and `default` are optional. Takes the dataset in and answers the network as it is known now, with `replaced` |
+| `GET /controller/thread/networks/{name}` | One network: `name`, `default`, `network_name`, `channel`, `channel_page`, `pan_id`, `extended_pan_id`, `mesh_local_prefix`, `active_timestamp`, `has_network_key`, `has_pskc` |
+| `DELETE /controller/thread/networks/{name}` | Forgets the network; `default` is the default afterwards |
+| `PUT /controller/thread/default` | Body: `{"name": "garden"}`. Makes the network the default |
+| `POST /controller/thread/border-routers` | Body (optional): `{"window_s": 3}` (1 to 30). Looks for border routers on the local network and answers `border_routers`, each with `instance`, `host`, `addresses`, `vendor`, `model`, `network_name`, `extended_pan_id`, `thread_version`, `thread_active`, `omr_prefix` and `known_as`, the name of the known network it is on |
+
+- **The dataset is a secret**: it holds the key of its network. It arrives in the body of
+  the `POST` and goes to the store in the state directory. No answer carries a dataset, a key
+  or a part of one, a refusal does not repeat what was sent, and the log has that an import
+  was asked for and by whom, never the body. What is shown of a network is what every border
+  router of it announces anyway, and of its keys whether they are there (`has_network_key`,
+  `has_pskc`).
+- **What a member is when the dataset or the border router does not say it** is `null`,
+  never a default.
+- **`POST /controller/commissioning`** takes `thread`, the name of the network a device that
+  joins Thread is given; without it the default network is used.
+- **`404 unknown_thread_network`**, **`409 thread_name_taken`**, **`422 invalid_dataset`**
+  (no dataset, a pending one, one without an extended PAN id; in a commissioning: one
+  without a network key), **`409 thread_not_enabled`** (no `[thread]` section).
+- **`GET /controller`** has a `thread` member in a build with the feature: `enabled`,
+  `networks` (how many), `default` and `error` (why they are not available, when their record
+  in the state directory cannot be read; the controller runs all the same).

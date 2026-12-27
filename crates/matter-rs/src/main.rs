@@ -68,6 +68,7 @@ const EXIT_FAILURE: u8 = 1;
     feature = "schema",
     feature = "z2m-import",
     feature = "role-controller",
+    feature = "thread",
     unix
 )))]
 const EXIT_USAGE: u8 = 2;
@@ -169,6 +170,84 @@ enum Command {
         #[command(subcommand)]
         command: NodesCommand,
     },
+    /// Keep the Thread networks of the controller of the running service (Cargo feature
+    /// `thread`, Unix): import, list, show and forget them, choose the default; see --help.
+    #[cfg(feature = "thread")]
+    #[command(long_about = THREAD_ABOUT)]
+    Thread {
+        /// The state directory of the running service. Without it, the state directory of
+        /// the configuration file is used.
+        #[arg(long, global = true, value_name = "PATH")]
+        state_dir: Option<PathBuf>,
+        /// Print the answer as JSON instead of text.
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        command: ThreadCommand,
+    },
+}
+
+/// The long help of `thread`.
+#[cfg(feature = "thread")]
+const THREAD_ABOUT: &str = "Keep the Thread networks of the controller of the running service.
+
+A Thread device joins a Thread network when it is commissioned: the controller hands it the dataset of that network over Bluetooth. These commands keep the datasets of the networks you have. `import` takes the dataset of a network as a border router gives it out, in hexadecimal (for example `ot-ctl dataset active -x`, or the app of the border router); `list` and `show` print what is known, `forget` drops a network, `default` chooses the network a device is given when its commissioning names none (the first one imported, until you choose). `routers` looks for the border routers that announce themselves on the local network and says which known network each one is on. `matter-rs nodes commission --thread-network <name>` gives a device a certain network.
+
+The dataset holds the key of the network: whoever has it can join the network. It is never an argument, where every user of the machine could read it in the process list. `import` asks for it on the terminal without showing it; when standard input is no terminal it reads the dataset from there, and `--file` reads it from a file (`-` is standard input). The service keeps it in its state directory, readable by the user of the service only, and never gives it out again: `show` prints the names, the channel and the ids of a network, which every border router announces, and of its keys only whether they are there.
+
+The service has no Thread radio and forms no network. A device on a Thread network is reached through a border router of that network on the same local network as the service.
+
+How it works: as `matter-rs nodes` does, over the Unix socket control.sock in the state directory of the service, which only the user of the service and root can open. It needs `mode = \"controller\"` and a `[thread]` section in the configuration. The management API offers the same operations under /api/v1/controller/thread.
+
+With --json the answer is printed as one JSON object on standard output; a failure is `{\"error\": {\"code\": ..., \"message\": ...}}` and the message also goes to standard error.
+
+Exit codes: 0 when the service did it; 1 when no controller runs on the state directory or the request failed; 2 on wrong usage, on Windows and in a build without the feature; 130 after Ctrl-C at the prompt for the dataset.";
+
+#[cfg(feature = "thread")]
+#[derive(Debug, Subcommand)]
+enum ThreadCommand {
+    /// List the Thread networks the controller knows.
+    List,
+    /// Print one Thread network: its names, channel and ids, and whether its keys are
+    /// there. The keys themselves are never printed.
+    Show {
+        /// The name of the network, as `list` prints it.
+        #[arg(value_name = "NAME")]
+        name: String,
+    },
+    /// Take the dataset of a Thread network in. The dataset is asked for or read from
+    /// standard input or a file, never given as an argument.
+    Import {
+        /// Read the dataset from this file; `-` is standard input.
+        #[arg(long, value_name = "PATH")]
+        file: Option<PathBuf>,
+        /// The name the network is known under, up to 32 bytes. Without it: the network
+        /// name of the dataset, or the name the network has here already.
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+        /// Make the network the default.
+        #[arg(long)]
+        default: bool,
+    },
+    /// Forget a Thread network. Devices that joined it stay on it.
+    Forget {
+        /// The name of the network.
+        #[arg(value_name = "NAME")]
+        name: String,
+    },
+    /// Make a Thread network the default: the one a device is given when its commissioning
+    /// names none.
+    Default {
+        /// The name of the network.
+        #[arg(value_name = "NAME")]
+        name: String,
+    },
+    /// Look for the border routers that announce themselves on the local network.
+    Routers {
+        /// How many seconds to listen, up to 30.
+        #[arg(long, value_name = "SECONDS", default_value_t = 3, value_parser = clap::value_parser!(u64).range(1..=30))]
+        window: u64,
+    },
 }
 
 /// The long help of `nodes`.
@@ -240,6 +319,11 @@ enum NodesCommand {
         /// input. An empty file is an open network.
         #[arg(long, value_name = "PATH", requires = "wifi_ssid")]
         wifi_password_file: Option<PathBuf>,
+        /// The Thread network a device found over Bluetooth is given, by the name `matter-rs
+        /// thread list` prints, instead of the default network.
+        #[cfg(feature = "thread")]
+        #[arg(long, value_name = "NAME")]
+        thread_network: Option<String>,
         /// The label the node gets, up to 64 characters.
         #[arg(long, value_name = "TEXT")]
         label: Option<String>,
@@ -509,20 +593,29 @@ enum ImportLayout {
 }
 
 fn main() -> ExitCode {
-    #[cfg(feature = "role-controller")]
+    #[cfg(all(feature = "role-controller", feature = "thread"))]
     let cli = Cli::parse();
-    // A build without the controller has nothing of the command that operates it, not even
-    // its name; it still answers with the reason instead of as an unknown command.
-    #[cfg(not(feature = "role-controller"))]
+    // A build without the controller or without Thread networks has nothing of the command
+    // that operates them, not even its name; it still answers with the reason instead of as
+    // an unknown command.
+    #[cfg(not(all(feature = "role-controller", feature = "thread")))]
     let cli = Cli::try_parse().unwrap_or_else(|error| {
-        if error.kind() == ErrorKind::InvalidSubcommand
-            && std::env::args().any(|argument| argument == "nodes")
-        {
-            eprintln!(
-                "error: this build has no controller (feature `role-controller`); `matter-rs \
-                 nodes` needs a build that has it"
-            );
-            std::process::exit(i32::from(EXIT_USAGE));
+        if error.kind() == ErrorKind::InvalidSubcommand {
+            #[cfg(not(feature = "role-controller"))]
+            if std::env::args().any(|argument| argument == "nodes") {
+                eprintln!(
+                    "error: this build has no controller (feature `role-controller`); \
+                     `matter-rs nodes` needs a build that has it"
+                );
+                std::process::exit(i32::from(EXIT_USAGE));
+            }
+            if std::env::args().any(|argument| argument == "thread") {
+                eprintln!(
+                    "error: this build keeps no Thread networks (feature `thread`); `matter-rs \
+                     thread` needs a build that has it"
+                );
+                std::process::exit(i32::from(EXIT_USAGE));
+            }
         }
         error.exit()
     });
@@ -584,7 +677,72 @@ fn main() -> ExitCode {
             json,
             command,
         } => nodes(cli.config, state_dir, json, command),
+        #[cfg(feature = "thread")]
+        Command::Thread {
+            state_dir,
+            json,
+            command,
+        } => thread(cli.config, state_dir, json, command),
     }
+}
+
+/// Asks the controller of the running service about its Thread networks.
+#[cfg(all(feature = "thread", unix))]
+fn thread(
+    config: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
+    json: bool,
+    command: ThreadCommand,
+) -> ExitCode {
+    use std::time::Duration;
+
+    use control::client::Action;
+    use control::protocol::{Request, check_thread_name};
+
+    let checked = |name: String| {
+        if let Err(failure) = check_thread_name(&name) {
+            Cli::command()
+                .error(ErrorKind::ValueValidation, failure.message)
+                .exit();
+        }
+        name
+    };
+    let action = match command {
+        ThreadCommand::List => Action::Ask(Request::ThreadNetworks),
+        ThreadCommand::Show { name } => Action::Ask(Request::ThreadNetwork(checked(name))),
+        ThreadCommand::Import {
+            file,
+            name,
+            default,
+        } => Action::ThreadImport {
+            file,
+            name: name.map(checked),
+            default,
+        },
+        ThreadCommand::Forget { name } => Action::Ask(Request::ThreadForget(checked(name))),
+        ThreadCommand::Default { name } => Action::Ask(Request::ThreadDefault(checked(name))),
+        ThreadCommand::Routers { window } => Action::Ask(Request::ThreadRouters {
+            window: Duration::from_secs(window),
+        }),
+    };
+    control::client::run(config, state_dir, action, json)
+}
+
+/// Windows keeps the subcommand, so that it answers with the reason instead of as an unknown
+/// command.
+#[cfg(all(feature = "thread", not(unix)))]
+fn thread(
+    _config: Option<PathBuf>,
+    _state_dir: Option<PathBuf>,
+    _json: bool,
+    _command: ThreadCommand,
+) -> ExitCode {
+    eprintln!(
+        "error: `matter-rs thread` is not supported on Windows: it talks to the running \
+         service over a Unix socket. The management API offers the same operations under \
+         /api/v1/controller/thread"
+    );
+    ExitCode::from(2)
 }
 
 /// Reads where to look for devices: `network`, `bluetooth` or `both`.
@@ -660,6 +818,22 @@ fn nodes(
             password_file,
         })
     };
+    // What the command line can say about a Thread network: its name is one, and it is of
+    // use.
+    #[cfg(feature = "thread")]
+    let checked_thread = |over: Option<control::protocol::Over>, name: Option<String>| {
+        let name = name?;
+        if let Err(failure) = control::protocol::check_thread_name(&name) {
+            usage(&failure.message);
+        }
+        if over == Some(control::protocol::Over::Network) {
+            usage(
+                "`--thread-network` names the network of a device found over Bluetooth; with \
+                 `--over network` no device is given one",
+            );
+        }
+        Some(name)
+    };
     let code_file_is_stdin = match &command {
         NodesCommand::Commission { code_file, .. } => {
             use std::io::IsTerminal as _;
@@ -690,6 +864,8 @@ fn nodes(
             over,
             wifi_ssid,
             wifi_password_file,
+            #[cfg(feature = "thread")]
+            thread_network,
             label,
             topic,
             no_mirror,
@@ -699,6 +875,10 @@ fn nodes(
             code_file,
             over,
             wifi: checked_wifi(over, wifi_ssid, wifi_password_file, code_file_is_stdin),
+            #[cfg(feature = "thread")]
+            thread: checked_thread(over, thread_network),
+            #[cfg(not(feature = "thread"))]
+            thread: None,
             label: checked(label),
             exposure: control::protocol::ExposureArgs {
                 topic: checked_topic(topic),
@@ -903,6 +1083,9 @@ fn enabled_features() -> Vec<&'static str> {
     }
     if cfg!(feature = "ble-proxy") {
         features.push("ble-proxy");
+    }
+    if cfg!(feature = "thread") {
+        features.push("thread");
     }
     features
 }

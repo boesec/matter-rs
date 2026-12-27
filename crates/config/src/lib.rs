@@ -78,6 +78,8 @@ pub use load::{
 pub use load::{DeviceConfig, DeviceMapping, PartConfig};
 #[cfg(feature = "schema")]
 pub use markdown::reference_markdown;
+#[cfg(feature = "thread")]
+pub use model::ThreadSection;
 #[cfg(feature = "role-controller")]
 pub use model::{
     AttestationSection, ControllerSection, DEFAULT_DCL_REFRESH, DEFAULT_FABRIC_LABEL,

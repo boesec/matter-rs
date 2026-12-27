@@ -272,6 +272,7 @@ async fn serve(
                 exposure,
                 over,
                 wifi,
+                thread,
             }) => {
                 let order = Order {
                     code,
@@ -279,6 +280,7 @@ async fn serve(
                     exposure,
                     over,
                     wifi,
+                    thread,
                 };
                 if !commission(&service, order, &mut lines, &mut writer).await? {
                     return Ok(());
@@ -426,6 +428,7 @@ mod tests {
                     wifi: None,
                     #[cfg(feature = "ble-proxy")]
                     lent: None,
+                    threads: crate::controller::Threads::Disabled,
                 },
                 None,
             );
