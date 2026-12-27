@@ -510,18 +510,21 @@ of its own (port 1889), discriminator 3852, chip-tool node id 51. The node has U
 a controller sends every message for a group to the group's IPv6 multicast address and to that
 port, whatever port the members use, so a node on another port never receives one. No other
 device of a run uses 5540 (the matter.js light has 5571). The binary needs the feature `groups`,
-which is on by default; a binary without it fails the scenarios, or skips them outside CI.
+which is off by default: when the service binary of the run does not have it, the module builds
+one with `--features groups` in a target directory of its own (`target/interop-groups`), which
+takes a full release build.
 
 | Test | What it proves |
 |---|---|
 | `test_groups_cluster_is_on_the_lights_and_the_plug` | the lights and the plug list the Groups cluster with the group-names feature and `NameSupport`; the sensor does not |
-| `test_groups_chiptool_forms_a_group_and_switches_it` | chip-tool writes its group key set and the group key map, adds two lights and the plug to a group, adds an access control entry for the group and sends `on` to the group: the three members get `set/<device>/on_off true` on the broker and read back on, the third light gets nothing |
-| `test_groups_a_restart_keeps_the_group` | after a stop and a start on the same state the group answers `ViewGroup` with its name, the group table lists the members, and `off` to the group switches them |
-| `test_groups_a_removed_member_is_left_alone` | a light that left the group with `RemoveGroup` is not switched with it any more |
+| `test_groups_chiptool_forms_a_group` | chip-tool writes its group key set and the group key map, adds two lights and the plug to a group and adds an access control entry for the group: `ViewGroup` answers with the name and the group table lists the three members |
+| `test_groups_chiptool_switches_its_group` | **expected to fail**: chip-tool sends `on` to its group. chip-tool, like every controller built on the connectedhomeip SDK, sends each group message privacy-enhanced (the P flag of the message header, with the counter and the node ids obfuscated), and rs-matter does not read such messages, so the node drops it. The test is strict: once the engine reads them it fails as "unexpectedly passed" and the marker goes |
 | `test_groups_matterjs_forms_a_group` | the matter.js controller (`containers/matterjs/group-controller.mjs`) joins as a second fabric through a commissioning window, writes its own key set, key map and access control entry and adds a light and the plug to a group of its fabric; `ViewGroup` answers with the name, and chip-tool's fabric still sees only its own group |
-| `test_groups_matterjs_switches_its_group` | **expected to fail**: matter.js sends every group message privacy-enhanced (the P flag of the message header, with the counter and the node ids obfuscated), and rs-matter does not read such messages, so the node drops it. The test is strict: once the engine reads them it fails as "unexpectedly passed" and the marker goes |
-| `test_groups_matterjs_switches_its_group_without_message_privacy` | the same message sent without the privacy flag (`--privacy=off`, which is how chip-tool sends) switches the two members of the matter.js group and nobody else: everything but the header privacy works between matter.js and the node |
-| `test_groups_certification_scripts` | `TC_G_2_2.py` (the commands of the Groups cluster, on one light), `TC_SC_5_1.py` (adding a member, once for every endpoint with the cluster) and `TC_SC_5_2.py` (receiving group messages) pass through the connectedhomeip Python framework with `pics/service-bridge-groups.pics`, on a fabric the framework commissions itself. Runs last: the framework's cleanup removes the other fabrics |
+| `test_groups_matterjs_switches_its_group` | **expected to fail**, strict, for the same reason: matter.js sends every group message privacy-enhanced too |
+| `test_groups_a_message_without_privacy_switches_the_group` | the same message sent without the privacy flag (`--privacy=off`) switches the two members of the matter.js group and nobody else: the members get `set/<device>/on_off true` on the broker, the other lights nothing. Everything but the header privacy works between a controller and the node |
+| `test_groups_a_restart_keeps_the_groups` | after a stop and a start on the same state both fabrics' groups answer `ViewGroup` with their names, the group table lists the members, and a message for the matter.js group (without privacy) switches its members |
+| `test_groups_a_removed_member_is_left_alone` | an endpoint that left its group with `RemoveGroup` is gone from the group table and is not switched with the group any more |
+| `test_groups_certification_scripts` | `TC_G_2_2.py` (the commands of the Groups cluster, on one light) and `TC_SC_5_1.py` (adding a member, once for every endpoint with the cluster) pass through the connectedhomeip Python framework with `pics/service-bridge-groups.pics`, on a fabric the framework commissions itself. `TC_SC_5_2.py` (receiving group messages) is run and has to stop at its first group message, for the reason above; if it passes, the test fails and the exception goes. Runs last: the other fabrics leave their groups before it, and the framework's cleanup removes them |
 
 chip-tool loads the group data of the SDK's tests at every start and forgets what `groupsettings`
 changed in the run before, so its group is the one it has (0x0101) and the node is given the key

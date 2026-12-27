@@ -8,11 +8,13 @@
 //   node group-controller.mjs --step=send --command=on --group=257 --key-set=417 \
 //        --epoch-key=<32 hex digits> --storage-path=/state
 //   node group-controller.mjs --step=view --group=257 --members=2 --storage-path=/state
+//   node group-controller.mjs --step=leave --group=257 --members=2 --storage-path=/state
 //
 // `form` commissions the node with the pairing code, writes the group key set and the group key
 // map, lets the group operate the node, and adds the member endpoints to the group. `send`
 // sends one On/Off command to the group: a single multicast message that nobody answers.
-// `view` asks every member endpoint for the group and prints its name.
+// `view` asks every member endpoint for the group and prints its name. `leave` takes the
+// member endpoints out of the group again.
 //
 // matter.js does not keep a controller's own group keys across runs, so `send` is given the
 // key again. The key is a secret: this script never prints it.
@@ -184,6 +186,19 @@ async function view() {
     }
 }
 
+async function leave() {
+    const found = await peer();
+    for (const member of members) {
+        const answer = await found.endpoints
+            .require(member)
+            .act(agent => agent.get(GroupsClient).removeGroup({ groupId }));
+        console.log(`group-controller: remove-group endpoint ${member} status ${answer.status}`);
+        if (answer.status !== 0) {
+            fail(`endpoint ${member} answered RemoveGroup with status ${answer.status}`);
+        }
+    }
+}
+
 async function send() {
     const command = required("command", vars.string("command"));
     if (!["on", "off", "toggle"].includes(command)) {
@@ -205,6 +220,9 @@ try {
             break;
         case "view":
             await view();
+            break;
+        case "leave":
+            await leave();
             break;
         case "send":
             await send();
