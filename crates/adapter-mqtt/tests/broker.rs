@@ -6,6 +6,8 @@
 //! and its own adapter under the supervisor, so the tests run in parallel. A test client plays
 //! the source adapter (`hue`) and watches what the adapter publishes.
 
+#![cfg(feature = "role-bridge")]
+
 mod support;
 
 use std::time::Duration;

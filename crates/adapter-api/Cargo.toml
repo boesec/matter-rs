@@ -54,6 +54,9 @@ tokio = { workspace = true, features = ["rt", "sync", "time", "macros"], optiona
 
 [dev-dependencies]
 matter-rs-engine = { workspace = true, features = ["std", "testing"] }
+# The tests of the `no_std` build take the lock an embedded target would link in: this is the
+# implementation of it for the host.
+critical-section = { workspace = true, features = ["std"] }
 # `test-util` pauses the clock in the supervisor tests, so backoff and timeouts take no real time.
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros", "test-util"] }
 serde_json = { workspace = true }
