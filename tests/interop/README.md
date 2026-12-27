@@ -39,7 +39,8 @@ uploads `logs/` as an artefact.
 |---|---|
 | `conftest.py` | Fixtures: configuration, redactor, harness log, both DUTs, their chip-tools, the commissioned DUTs |
 | `harness/` | The harness: process control with log collection (`process.py`), redaction (`redact.py`), chip-tool with its interactive session (`chiptool.py`), the lookup of bridged devices by id (`devices.py`), the engine DUT driver (`enginedut.py`), the controller probe driver (`controllerprobe.py`), the registry probe driver (`registryprobe.py`), the plan and the DUT of the scale scenario (`scale.py`), the service DUT (`servicedut.py`), the service in controller mode with its command line and its management API (`controllerservice.py`), the Mosquitto broker (plain, or with TLS and a password on a CA generated at test time) and the service with an MQTT adapter (`mqtt.py`), the shell (`shell.py`), the Python framework runner (`pythontc.py`), pins and configuration (`config.py`), manual pairing code and QR text (`pairing.py`), the Bluetooth mock on a bus of its own (`bluetooth.py`) |
-| `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_engine_restart.py` those of a node that restarts, `test_scale.py` the scenarios with several hundred bridged devices, `test_controller.py`, `test_controller_attestation.py` and `test_controller_subscriptions.py` the scenarios of the engine's controller, `test_controller_registry.py` those of the controller's node registry, `test_controller_bluetooth.py` the commissioning over Bluetooth, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios, `test_groups.py` the group scenarios of the bridge, `test_service_controller.py`, `test_service_controller_admins.py`, `test_service_controller_adapters.py` and `test_service_controller_scale.py` those of the service in controller mode |
+| `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_engine_restart.py` those of a node that restarts, `test_scale.py` the scenarios with several hundred bridged devices, `test_controller.py`, `test_controller_attestation.py` and `test_controller_subscriptions.py` the scenarios of the engine's controller, `test_controller_registry.py` those of the controller's node registry, `test_controller_bluetooth.py` the commissioning over Bluetooth, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios, `test_groups.py` the group scenarios of the bridge, `test_second_fabric.py` those of a second fabric over an existing session, `test_service_controller.py`, `test_service_controller_admins.py`, `test_service_controller_adapters.py` and `test_service_controller_scale.py` those of the service in controller mode |
+| `probes/` | Programs that run inside the certification image on connectedhomeip's Python controller (`second_fabric.py`) |
 | `selftest/test_*.py` | Tests of the harness itself; run without Docker |
 | `containers/images.toml` | Every image with tag and digest; the harness pulls by digest |
 | `containers/matterjs/` | `Dockerfile`, `package.json`, `package-lock.json`, `device.mjs` (the matter.js light) and `group-controller.mjs` (a matter.js controller that forms a group and switches it) of the matter.js image |
@@ -362,6 +363,36 @@ engine's dependencies, so only the binary's own crates are compiled.
 |---|---|
 | `test_service_commission_restart_keeps_fabric` | chip-tool commissions the service; the aggregator's `PartsList` is empty (no adapters yet); `SIGTERM` stops it with exit code 0 within the 20-second stop timeout; restarted on the same state directory, the node reports itself commissioned and chip-tool reads `PartsList` and the configured `NodeLabel` without commissioning again |
 | `test_service_config_text_is_complete` | the generated configuration holds the passcode, discriminator, port, interface, state directory and the bridge role (no Docker needed) |
+
+### A second fabric over the session of the first
+
+An ecosystem that keeps its accessories on a fabric of their own adds that fabric over the
+operational session it has right after the commissioning: `ArmFailSafe` with 30 seconds,
+`CSRRequest`, 1.2 seconds later `AddTrustedRootCertificate`, `AddNOC`. When something it was told
+is not in order it stops without a word. `scenarios/test_second_fabric.py` goes that way with
+`probes/second_fabric.py`, an administrator on connectedhomeip's Python controller that runs in
+the certification image and judges every answer and what can be read in between, about 250 checks
+a run (`harness/secondfabric.py` starts it and reads its report).
+
+It runs against the service in both modes (port 5548, discriminator `0x666`) and against the
+engine example with 171 endpoints (the port of the scale scenario), each factory-new, and always
+with a wildcard subscription of the first administrator. One run joins on the session of the
+commissioning with a chain without an intermediate certificate, gives up after the root
+certificate until the fail-safe ends, and joins on a new session, set up by a request to resume the
+old one, with an intermediate certificate and a CASE authenticated tag as administrator, while the
+second administrator tries to interfere. Then come single rules and a row of root certificates with
+unusual fields, each expected to be taken or refused as the reference device does.
+
+| Test | What it proves |
+|---|---|
+| `test_second_fabric_over_the_first_ones_session` | both fabrics are added, and no check fails that no known defect explains: signature and form of the attestation answers, the certificate signing request, form, time and number of the answers, the lists of fabrics and certificates filtered and not, `Breadcrumb`, a read of the whole node while the fail-safe is armed, the subscription, access of the other administrator |
+| `test_second_fabric_known_defect` | one strict expected failure per entry of `KNOWN_DEFECTS`, whose reason says what is wrong; it turns red when the defect is gone, and then the entry is removed |
+| `test_python_tc_opcreds_3_2` | the certification test `TC_OPCREDS_3_2` passes against the service |
+
+`INTEROP_CHIP_PYTHON` names an interpreter that has the controller installed (the wheel
+`home-assistant-chip-core`, for example) and runs the probe without the image, which is the way on
+an amd64 machine; the certification test needs the image. The times of the answers and the facts
+the probe noted are in `harness.log`, everything else in `logs/second-fabric/`.
 
 ### The service in controller mode
 
@@ -711,6 +742,7 @@ All settings are environment variables with defaults (`harness/config.py`):
 | `INTEROP_READY_TIMEOUT` | `90` | Seconds to wait for the DUT's ready pattern |
 | `INTEROP_REQUIRE_DOCKER` | unset | `1`: missing Docker or images fail instead of skip |
 | `INTEROP_REQUIRE_SUDO` | unset | `1`: the scenario that needs a second user fails instead of skips when `sudo -n -u nobody` does not work |
+| `INTEROP_CHIP_PYTHON` | unset | A Python interpreter with connectedhomeip's controller that runs `probes/` in place of the certification image |
 | `INTEROP_RUN_ID` | random | Suffix of container and volume names (`interop-<id>-<component>`) |
 | `INTEROP_ENGINE_DUT` | unset | Path of the built `onoff_node` example; without it the engine scenarios skip (fail with `INTEROP_REQUIRE_DOCKER=1`) |
 | `INTEROP_ENGINE_INTERFACE` | unset | Network interface the engine example announces on (`--interface`); the engine chooses one when unset |
