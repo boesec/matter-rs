@@ -673,7 +673,7 @@ All settings are environment variables with defaults (`harness/config.py`):
 | `INTEROP_PASSCODE` | `20202021` | Setup passcode of the DUT (a secret for the logs) |
 | `INTEROP_DISCRIMINATOR` | `3840` | Long discriminator of the DUT |
 | `INTEROP_VENDOR_ID`, `INTEROP_PRODUCT_ID` | `0xFFF1`, `0x8000` | Test vendor and product id |
-| `INTEROP_DUT_PORT` | `5540` | UDP port of the DUT |
+| `INTEROP_DUT_PORT` | `5571` | UDP port of the DUT. Not 5540: the node of the group scenarios needs that port, because group messages are always sent to it |
 | `INTEROP_CHIP_IMAGE` | from `images.toml` | Certification image reference |
 | `INTEROP_MATTERJS_IMAGE` | `matter-rs-interop-matterjs:local` | The matter.js image built from `containers/matterjs` |
 | `INTEROP_DBUS_SOCKET` | `/var/run/dbus/system_bus_socket` | Host D-Bus socket for Avahi |

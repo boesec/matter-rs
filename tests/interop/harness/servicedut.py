@@ -28,7 +28,7 @@ from harness.redact import Redactor
 
 REPOSITORY_ROOT = INTEROP_ROOT.parent.parent
 SERVICE_READY_PATTERN = r"node is running"
-# The service runs next to the matter.js light (5540/3840) and the engine example (5541/3841).
+# The service runs next to the matter.js light (5571/3840) and the engine example (5541/3841).
 DEFAULT_SERVICE_PORT = 5542
 DEFAULT_SERVICE_DISCRIMINATOR = 3842
 # The stop timeout of the systemd unit; the service gives up on its own after 15 seconds.

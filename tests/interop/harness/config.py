@@ -30,7 +30,10 @@ DEFAULT_PASSCODE = 20202021
 DEFAULT_DISCRIMINATOR = 3840
 DEFAULT_VENDOR_ID = 0xFFF1
 DEFAULT_PRODUCT_ID = 0x8000
-DEFAULT_PORT = 5540
+# The matter.js DUT stays off 5540 on purpose: a controller sends every message for a group to
+# that port, whatever port the members use, so the one node of a run that is switched through
+# a group has it (see scenarios/test_groups.py).
+DEFAULT_PORT = 5571
 DEFAULT_DBUS_SOCKET = "/var/run/dbus/system_bus_socket"
 DEFAULT_MATTERJS_IMAGE = "matter-rs-interop-matterjs:local"
 DEFAULT_READY_TIMEOUT = 90.0

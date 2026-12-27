@@ -16,7 +16,7 @@ from pathlib import Path
 from harness.config import ENGINE_READY_PATTERN, DutSpec, HarnessConfig
 from harness.enginedut import EngineDut
 
-# The scale DUT runs next to the other devices under test (5540 to 5545, 3840 to 3845).
+# The scale DUT runs next to the other devices under test (5541 to 5545 and 5571, 3840 to 3845).
 DEFAULT_SCALE_PORT = 5546
 DEFAULT_SCALE_DISCRIMINATOR = 3846
 DEFAULT_SCALE_DEVICES = 250
