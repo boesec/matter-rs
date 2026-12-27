@@ -261,6 +261,12 @@ Most systems start BlueZ on demand: there a BlueZ that was only stopped
 (`systemctl stop bluetooth`) is started again by the next request of the service, and only a
 disabled one stays away and is reported as `service-unreachable`. A search in the first second
 after BlueZ started can fail once because the adapter is still being switched on; the next one works.
+Later than that, the first search can still miss a device that is there. BlueZ remembers a
+device for about 30 seconds after it was last heard, and a search lists it at once; a BlueZ that
+has just started remembers none, so the device has to be heard within the window. One that was
+just put into pairing mode advertises many times a second and is heard at once. One that has
+been waiting for a while may advertise only about once a second, and the radio does not catch
+every time: search longer then (`--window 15`), or put the device into pairing mode again.
 
 **The rights of the service.** The service opens no Bluetooth socket and no device itself, so
 the hardened unit needs nothing more for it. It needs the right to talk to BlueZ over the
