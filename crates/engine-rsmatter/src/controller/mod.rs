@@ -51,6 +51,8 @@ pub(crate) mod interact;
 #[cfg(feature = "ble-transport")]
 pub(crate) mod network_setup;
 #[cfg(test)]
+mod own_fabric_tests;
+#[cfg(test)]
 mod removal_tests;
 pub(crate) mod signal;
 pub(crate) mod state;

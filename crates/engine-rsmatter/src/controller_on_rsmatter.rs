@@ -515,6 +515,11 @@ pub(crate) struct ControllerNode {
 }
 
 impl ControllerNode {
+    /// The running node.
+    pub(crate) fn running(&self) -> &dyn Running {
+        &*self.node
+    }
+
     /// The administrator of another fabric of the node; it commissions the node the first
     /// time it is asked for, through the window a node nobody commissioned has open.
     pub(crate) fn with_other_admin<R>(&self, act: impl FnOnce(&SecondAdmin) -> R) -> R {
@@ -728,10 +733,10 @@ impl SecondAdmin {
     const VENDOR: VendorId = VendorId::new(0xFFF2);
     const FABRIC: u64 = 0x0B;
     /// The node id it gives the device it joins.
-    const NODE: NodeId = NodeId::new(0x21);
+    pub(crate) const NODE: NodeId = NodeId::new(0x21);
     /// How long one of its requests may take; a device that dropped its fabric is only known
     /// to be gone after the retransmissions and one more attempt to reach it.
-    const TIMEOUT: Duration = Duration::from_secs(120);
+    pub(crate) const TIMEOUT: Duration = Duration::from_secs(120);
 
     pub(crate) fn new() -> Self {
         Self::with(Fixture::named(RsMatterEngine::new(), "other-admin"))
@@ -761,6 +766,11 @@ impl SecondAdmin {
 }
 
 impl SecondAdmin {
+    /// Its controller, for what the suite's hand on it does not cover.
+    pub(crate) fn controller(&self) -> &dyn ControllerRunning {
+        &*self.controller
+    }
+
     /// Removes the fabric with the id `fabric_id` from the device it joined, as any
     /// administrator of a device may remove any fabric of it but, with this command, its own.
     pub(crate) fn remove_fabric(&self, fabric_id: u64) {

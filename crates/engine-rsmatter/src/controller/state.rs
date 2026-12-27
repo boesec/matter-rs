@@ -1575,6 +1575,10 @@ async fn supervise<C>(ctx: &Context<'_, '_, C>) {
 mod load_tests;
 
 #[cfg(test)]
+#[path = "fabric_loss_tests.rs"]
+mod fabric_loss_tests;
+
+#[cfg(test)]
 mod tests {
     use std::sync::Arc;
     use std::task::{Context, Poll, Waker};
@@ -1605,6 +1609,8 @@ mod tests {
         pub(crate) matter: OwnedMatter<'static>,
         pub(crate) controller: Controller,
         shared: Arc<ControllerShared>,
+        /// The storage of the node, for what is persisted after the start.
+        pub(crate) storage: Arc<dyn Storage>,
     }
 
     impl Bench {
@@ -1632,7 +1638,7 @@ mod tests {
             let index = Arc::new(KeyIndex::load(Arc::clone(&storage)).unwrap());
             let kv = matter.kv(FacadeKvStore::new(Arc::clone(&storage), index));
             matter.startup(&kv).unwrap();
-            let mut controller = Controller::new(&matter, storage, None);
+            let mut controller = Controller::new(&matter, Arc::clone(&storage), None);
             if let Some(allowance) = allowance {
                 controller.allowance = allowance;
             }
@@ -1660,14 +1666,19 @@ mod tests {
                 matter,
                 controller,
                 shared,
+                storage,
             }
         }
 
         /// Adds an established CASE session with `node` on the controller's fabric, as the
         /// controller's or the device's handshake leaves it, and returns its id.
-        fn open_session(&self, node: NodeId) -> u32 {
+        pub(crate) fn open_session(&self, node: NodeId) -> u32 {
+            self.open_session_on(self.controller.fabric_index().unwrap(), node)
+        }
+
+        /// Adds an established CASE session with `node` on the fabric `fabric` of the node.
+        pub(crate) fn open_session_on(&self, fabric: std::num::NonZeroU8, node: NodeId) -> u32 {
             let crypto = test_only_crypto();
-            let fabric = self.controller.fabric_index().unwrap();
             let mut reserved = ReservedSession::reserve_now(self.matter.transport(), &crypto)
                 .expect("the session table has room");
             let id = reserved.id();
@@ -1693,7 +1704,7 @@ mod tests {
             id
         }
 
-        fn sessions(&self) -> Vec<u32> {
+        pub(crate) fn sessions(&self) -> Vec<u32> {
             self.matter
                 .with_state(|state| state.sessions.iter().map(|session| session.id()).collect())
         }
