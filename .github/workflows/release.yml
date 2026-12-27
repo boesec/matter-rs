@@ -1,15 +1,23 @@
 # Release packages: builds the service binary for two static musl targets with cargo-zigbuild,
 # packs a tarball and a .deb per target, tests the amd64 .deb in a Debian container, and writes
-# SHA256SUMS over everything. A tag `v*` publishes the files as a GitHub Release (a pre-release
+# SHA256SUMS over everything. The optional package matter-rs-otbr (Thread border router agent, see
+# doc/otbr-package.md) is built from its pinned sources for the same two architectures, twice each to
+# show that the build is reproducible, and tested on both. A tag `v*` publishes the files as a GitHub Release (a pre-release
 # while the version is below 1.0) and fails when the tag is not `v` + the workspace version.
 # A manual run (workflow_dispatch) is a dry run: the files are workflow artefacts only, nothing
 # is published. Its optional `tag` input runs the tag check against a given name, to show that a
-# mismatch fails the job.
+# mismatch fails the job. A push to a branch that changes the package matter-rs-otbr builds and tests
+# only that package and publishes nothing.
 name: Release
 
 on:
   push:
     tags: ["v*"]
+    # The path filter does not apply to tags.
+    branches: ["**"]
+    paths:
+      - "packaging/otbr/**"
+      - ".github/workflows/release.yml"
   workflow_dispatch:
     inputs:
       tag:
@@ -30,6 +38,8 @@ env:
 jobs:
   version:
     name: version
+    # Everything but the matter-rs-otbr jobs depends on this one and is left out with it.
+    if: github.event_name != 'push' || github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -163,9 +173,87 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  otbr-build:
+    name: matter-rs-otbr ${{ matrix.deb_arch }}, build ${{ matrix.run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        deb_arch: [amd64, arm64]
+        run: [1, 2]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build the package from the pinned sources
+        run: packaging/otbr/build.sh ${{ matrix.deb_arch }} dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: otbr-${{ matrix.deb_arch }}-${{ matrix.run }}
+          path: dist/*
+          if-no-files-found: error
+
+  otbr-test:
+    name: matter-rs-otbr ${{ matrix.deb_arch }}, test
+    needs: otbr-build
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - deb_arch: amd64
+            runner: ubuntu-24.04
+          - deb_arch: arm64
+            runner: ubuntu-24.04-arm
+    env:
+      DEB_ARCH: ${{ matrix.deb_arch }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Lint the scripts
+        run: shellcheck -x packaging/otbr/*.sh packaging/otbr/{postinst,prerm,postrm}
+
+      - name: Test the licence check
+        run: python3 packaging/otbr/test_licenses.py
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: otbr-${{ matrix.deb_arch }}-*
+          path: builds
+
+      - name: Two builds on two machines give the same bytes
+        run: |
+          sha256sum builds/*/*
+          mkdir dist
+          cp "builds/otbr-$DEB_ARCH-1/"*.deb dist/
+          test "$(ls dist/*.deb | wc -l)" = 1
+          for deb in dist/*.deb; do
+            cmp "$deb" "builds/otbr-$DEB_ARCH-2/$(basename "$deb")"
+          done
+
+      - name: Check the .deb (architecture, contents, static ELF, licence texts)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq file
+          for deb in dist/*.deb; do packaging/otbr/check-package.sh "$deb" "$DEB_ARCH"; done
+
+      - name: Install, start with the simulated radio, remove and purge in a Debian container
+        run: |
+          rcp="builds/otbr-$DEB_ARCH-1/ot-rcp-$DEB_ARCH"
+          chmod +x "$rcp"
+          for deb in dist/*.deb; do packaging/otbr/test-install.sh "$deb" "$rcp"; done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages-otbr-${{ matrix.deb_arch }}
+          path: dist/*.deb
+          if-no-files-found: error
+
   checksums:
     name: checksums
-    needs: build
+    needs: [build, otbr-test]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -180,7 +268,8 @@ jobs:
         run: |
           ls -l
           test "$(ls *.tar.gz | wc -l)" = 2
-          test "$(ls *.deb | wc -l)" = 2
+          test "$(ls matter-rs_*.deb | wc -l)" = 2
+          test "$(ls matter-rs-otbr_*.deb | wc -l)" = 2
           sha256sum *.tar.gz *.deb > SHA256SUMS
           cat SHA256SUMS
           sha256sum --check SHA256SUMS

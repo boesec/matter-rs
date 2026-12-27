@@ -142,6 +142,10 @@ belonged to a user or group that no longer exists to `matter-rs`. If the old gro
 given to another group in the meantime, the package changes nothing there;
 `sudo chgrp -R matter-rs /etc/matter-rs` gives the configuration back to the service.
 
+**Thread border router agent (`.deb`, optional).** `matter-rs-otbr` brings OpenThread's border router
+agent for a Thread radio of your own. It is not needed for matter-rs, starts nothing when it is
+installed, and is described in [`doc/otbr-package.md`](doc/otbr-package.md).
+
 **Tarball (any Linux).** It holds the binary, the systemd unit, the example drop-in
 `config-write.conf.example`, the licence and this README.
 Unpack it and follow the steps in the header of `matter-rs.service` to create the user and the
