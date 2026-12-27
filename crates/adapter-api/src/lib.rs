@@ -314,6 +314,8 @@ mod id;
 #[cfg(feature = "role-bridge")]
 mod node;
 #[cfg(all(feature = "std", feature = "role-bridge"))]
+mod statistics;
+#[cfg(all(feature = "std", feature = "role-bridge"))]
 mod supervisor;
 mod sync;
 #[cfg(feature = "testing")]
@@ -337,6 +339,8 @@ pub use id::AdapterId;
 pub use matter_rs_engine::BoxFuture;
 #[cfg(feature = "role-bridge")]
 pub use node::{NodeIdentity, NodeInfo, NodeState, NodeStateWatch};
+#[cfg(all(feature = "std", feature = "role-bridge"))]
+pub use statistics::{AdapterCounts, NodeCounts, ServiceStatistics};
 #[cfg(all(feature = "std", feature = "role-bridge"))]
 pub use supervisor::{
     DEFAULT_DEVICES_TIMEOUT, DeviceUpdate, EventStream, Factory, Supervisor, SupervisorOptions,

@@ -625,7 +625,7 @@ async fn serve_bridge(
         if let Err(error) =
             adapters
                 .supervisor
-                .add_with_own_devices(crate::controller::bridged::adapter_id(), {
+                .add_built_in(crate::controller::bridged::adapter_id(), {
                     let outcomes = Arc::clone(&outcomes);
                     move || {
                         Ok(Box::new(crate::controller::bridged::BridgedNodes {

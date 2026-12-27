@@ -65,6 +65,7 @@ impl Adapter for Nothing {
 | `node()` | The node: `identity()` (vendor and product id, when the host gives them) and `state()`, a `NodeStateWatch` on its commissioning state (section 4) |
 | `commissioning()` | The `CommissioningControl`: `open(duration)` and `close()` pass a request for the node's commissioning window on to the host (section 4) |
 | `controlled()` | With the feature `role-controller`: the devices a controller in the same service commissioned, `None` in a bridge (section 8) |
+| `statistics()` | What the service counts about itself (`ServiceStatistics`): uptime, fabrics, endpoints and their limit, controlled devices, healthy adapters. Numbers only, so an adapter may publish them; a count that is not known is `None`. Counted anew at every call |
 | `commands()` | The `CommandStream`: `next().await` yields the next `CommandEvent` for one of your devices, `None` after shutdown |
 | `set_health(Health)` | Report `Starting`, `Healthy`, `Degraded(reason)` or `Failed(reason)` |
 | `shutdown()` | A future that resolves when the host asks you to stop; `is_shutting_down()` is the same as a flag |

@@ -180,8 +180,9 @@ adapter and, in `mapping`, the source (`hue/lamp` for `hue/status/lamp/...`); de
 convention and a fixed set of transforms (`scale`, `factor`, `map`, `path`, `invert`) cover other
 topic layouts and units. Matter commands leave as `set` messages and are never echoed as status,
 reachability follows the source's `connected` item, and the bridge itself appears on the broker as
-an mqtt-smarthome 2.0 instance (`matter/connected`, `matter/info`, its commissioning state and
-every device's reachability; never a pairing code; on request one `set` item that opens the
+an mqtt-smarthome 2.0 instance (`matter/connected`, `matter/info`, its commissioning state,
+every device's reachability and the statistics of the service on `matter/maintenance/stats`;
+never a pairing code; on request one `set` item that opens the
 commissioning window). The contract, with every deviation from the
 specification and its reason, is [`doc/mqtt.md`](doc/mqtt.md); the starter file carries a
 commented example.

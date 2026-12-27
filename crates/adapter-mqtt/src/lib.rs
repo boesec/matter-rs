@@ -5,8 +5,8 @@
 //! MQTT source with configurable topics) become bridged devices: their status items feed the
 //! typed attributes of the bridge, device commands of Matter controllers leave as `set`
 //! messages, and the bridge itself appears on the broker as an mqtt-smarthome 2.0 instance
-//! (`<name>/connected`, `<name>/info`, `<name>/status/...`, and on request one `set` item for
-//! the commissioning window). The public contract is
+//! (`<name>/connected`, `<name>/info`, `<name>/status/...`, the statistics of the service on
+//! `<name>/maintenance/stats`, and on request one `set` item for the commissioning window). The public contract is
 //! `doc/mqtt.md` in the repository.
 //!
 //! - [`Config`] is the `[adapters.<id>]` section of kind `mqtt`; [`Mapping`] the `mapping` of a
@@ -72,6 +72,8 @@ mod mirror;
 #[cfg(feature = "role-controller")]
 pub mod nodes;
 pub mod payload;
+#[cfg(feature = "role-bridge")]
+mod stats;
 #[cfg(all(feature = "tls", feature = "role-bridge"))]
 mod tls;
 pub mod transform;
@@ -83,8 +85,8 @@ pub use adapter::{KIND, MqttAdapter, QUERY_INTERVAL, resolve_devices};
 pub use availability::Availability;
 pub use config::{
     BrokerUrl, Config, ConfigIssue, DEFAULT_HA_PREFIX, DEFAULT_KEEP_ALIVE, DEFAULT_NAME,
-    DEFAULT_PORT, DEFAULT_RECONNECT_INITIAL, DEFAULT_RECONNECT_MAX, DEFAULT_TLS_PORT, Reconnect,
-    SecretText, TLS_BUILT, UrlProblem,
+    DEFAULT_PORT, DEFAULT_RECONNECT_INITIAL, DEFAULT_RECONNECT_MAX, DEFAULT_STATS_INTERVAL,
+    DEFAULT_TLS_PORT, Reconnect, SecretText, TLS_BUILT, UrlProblem,
 };
 pub use error::Error;
 #[cfg(feature = "role-bridge")]

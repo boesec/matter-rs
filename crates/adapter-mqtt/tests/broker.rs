@@ -318,7 +318,7 @@ async fn bridge_instance_topics() {
     assert_eq!(info["name"], "matter-rs");
     assert_eq!(info["spec"], "2.0");
     assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(info["maintenance"], false);
+    assert_eq!(info["maintenance"], true);
     assert!(info["pid"].is_number());
     assert!(info["started"].as_str().unwrap().ends_with('Z'));
     assert_eq!(info["matter"]["vendor_id"], 0xFFF1);
@@ -365,6 +365,7 @@ async fn bridge_instance_topics() {
         "matter/status/commissioning/fabric_count",
         "matter/status/devices/lamp/reachable",
         "matter/status/devices/thermometer/reachable",
+        "matter/maintenance/stats",
     ] {
         let message = stored
             .iter()
@@ -372,7 +373,7 @@ async fn bridge_instance_topics() {
             .unwrap_or_else(|| panic!("{topic} is not retained; stored: {stored:?}"));
         assert!(message.retain, "{topic} came live, not from the store");
     }
-    assert_eq!(stored.len(), 7, "{stored:?}");
+    assert_eq!(stored.len(), 8, "{stored:?}");
 
     // A commissioner joins the node: the supervisor feeds the new state, the commissioning
     // items follow (the window closes with the commissioning).

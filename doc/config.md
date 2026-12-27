@@ -147,6 +147,7 @@ An MQTT broker; see the MQTT contract in `doc/mqtt.md`.
 | `ha_discovery` | boolean | `false` | Announce the nodes that are shown on the broker to Home Assistant: one retained discovery message per node on `<ha_prefix>/device/<id>/config`. Off by default; with `false` the messages of an earlier run are deleted. The ids carry `name` with every character other than letters, digits, `-` and `_` turned into `_`: two adapters on one broker with one `ha_prefix` whose names give the same id are refused when at least one of them has this on. |
 | `ha_prefix` | string, not empty | `"homeassistant"` | The discovery prefix of Home Assistant. Must not be empty, begin or end with `/`, or contain `+` or `#`. |
 | `keep_alive` | integer, 0 to 65535 | `30` | Seconds between keep-alive pings when nothing else is sent; `0` switches them off. |
+| `stats_interval` | integer, at least 0 | `60` | Seconds between two messages with the statistics of the service (memory, processor use, uptime, counts of fabrics, endpoints, nodes and adapters), one retained JSON object on `<name>/maintenance/stats`. `0` switches them off and deletes the message of an earlier run. The fields are listed in `doc/mqtt.md`. |
 | `reconnect` | a table | – | How the adapter reconnects after the broker connection was lost. |
 
 #### `adapters.reconnect`

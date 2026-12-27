@@ -21,9 +21,9 @@ use matter_rs_bridge::{
 };
 use matter_rs_engine::testing::FakeEngine;
 use matter_rs_engine::{
-    Attestation, AttributeId, ClusterDescription, ClusterId, CommandId, EndpointId, FabricIndex,
-    FabricInfo, MemoryStorage, NetworkConfig, NodeIdentity, ProductId, REDACTED, Secret, Status,
-    StopReason, Value, VendorId, bridged_device,
+    Attestation, AttributeId, Capabilities, ClusterDescription, ClusterId, CommandId, EndpointId,
+    FabricIndex, FabricInfo, MemoryStorage, NetworkConfig, NodeIdentity, ProductId, REDACTED,
+    Secret, Status, StopReason, Value, VendorId, bridged_device,
 };
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout};
@@ -645,6 +645,80 @@ async fn health_follows_adapter_state() {
     assert_eq!(health[0].1, Health::Failed("bad mapping".into()));
     assert_eq!(health[1].1, Health::Failed("no topic".into()));
     assert_eq!(health[2].1, Health::Stopped);
+}
+
+#[tokio::test(start_paused = true)]
+async fn statistics_count_what_the_service_has() {
+    let fake = FakeEngine::with_capabilities(Capabilities {
+        max_endpoints: Some(30),
+        ..Capabilities::unbounded()
+    });
+    let supervisor = Supervisor::new(start_bridge(&fake).await, SupervisorOptions::default());
+    let (good, bad, own) = (MockControl::new(), MockControl::new(), MockControl::new());
+    supervisor.add(id("good"), good.factory()).unwrap();
+    supervisor.add(id("bad"), bad.factory()).unwrap();
+    supervisor.add_built_in(id("own"), own.factory()).unwrap();
+    // Before the run nothing is known about the node, and nothing is healthy yet.
+    let before = supervisor.statistics();
+    assert_eq!(before.fabrics, None);
+    assert_eq!(before.endpoints, 0);
+    assert_eq!(before.max_endpoints, Some(30));
+    assert_eq!(before.nodes, None);
+    assert_eq!((before.adapters.total, before.adapters.healthy), (2, 0));
+
+    let task = tokio::spawn({
+        let supervisor = supervisor.clone();
+        async move { supervisor.run().await }
+    });
+    for mock in [&good, &bad, &own] {
+        mock.wait_until_running().await;
+    }
+    let context = good.context().unwrap();
+    let statistics = || context.statistics().expect("the supervisor lives");
+    assert_eq!(statistics().fabrics, Some(0));
+
+    // A light takes one endpoint, a composed device one per part and one for its parent;
+    // the devices of a built-in part count like any other, the part itself does not.
+    add_light(&good, "lamp").await;
+    let strip = DeviceSpec {
+        key: key("strip"),
+        name: "strip".into(),
+        parts: vec![PartSpec::new(DeviceKind::OnOffPlugInUnit); 2],
+        layout: matter_rs_bridge::Layout::Composed,
+    };
+    let off =
+        InitialValues::new()
+            .with(0, Attribute::OnOff, false)
+            .with(1, Attribute::OnOff, false);
+    own.add_device(strip, off).await.expect("added");
+    assert_eq!(statistics().endpoints, 4);
+    good.remove_device(&key("lamp")).await.expect("removed");
+    assert_eq!(statistics().endpoints, 3);
+
+    good.report(Health::Healthy);
+    bad.report(Health::Degraded("broker unreachable".into()));
+    own.report(Health::Healthy);
+    wait_until(|| (statistics().adapters.healthy == 1).then_some(())).await;
+    bad.report(Health::Healthy);
+    wait_until(|| (statistics().adapters.healthy == 2).then_some(())).await;
+    assert_eq!(statistics().adapters.total, 2);
+
+    fake.add_fabric(FabricInfo {
+        index: FabricIndex::new(1),
+        fabric_id: 7,
+        node_id: 42,
+        vendor_id: VendorId::new(0xFFF1),
+        label: "Home".into(),
+    })
+    .unwrap();
+    wait_until(|| (statistics().fabrics == Some(1)).then_some(())).await;
+    assert!(statistics().uptime >= before.uptime);
+
+    // A context an adapter keeps does not keep the supervisor alive.
+    supervisor.shutdown();
+    task.await.unwrap().expect("orderly shutdown");
+    drop(supervisor);
+    assert_eq!(context.statistics(), None);
 }
 
 #[tokio::test(start_paused = true)]
