@@ -8,13 +8,18 @@
 //!   service did from a result file (see the [`files`] module);
 //! - **from an adapter**: the [`Host`] is the commissioning control the adapter contexts
 //!   offer. The MQTT adapter passes on what arrives on its `set` item, if the configuration
-//!   switches that on.
+//!   switches that on;
+//! - **from the management API** (Cargo feature `mgmt-api`): through the same [`Host`].
 //!
-//! Both end in [`apply`], one request at a time, on the task that runs the service. The window
+//! All end in [`apply`], one request at a time, on the task that runs the service. The window
 //! is always a basic one: it uses the node's own setup passcode and discriminator, so no new
 //! code comes into being, and nothing here logs, prints or stores a passcode or a pairing
 //! code. A window that is open already is closed first and opened again: the engine refuses a
 //! second window, and the new duration is meant to count from the request.
+//!
+//! The engine does not say when an open window closes. The service knows it for the windows it
+//! opened itself and keeps it in a [`WindowEnd`]; for the window of a node that starts without
+//! a fabric and for one a controller opened the end is not known, and nothing invents one.
 
 #[cfg(unix)]
 pub(crate) mod cli;
@@ -23,11 +28,12 @@ pub(crate) mod files;
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Instant;
 
 use matter_rs_adapter_api::{AdapterId, CommissioningHost, Error as AdapterError, WindowDuration};
 use matter_rs_bridge::Bridge;
 use matter_rs_engine::{BoxFuture, Window};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tracing::{info, warn};
 
 use crate::error_chain;
@@ -65,22 +71,27 @@ pub(crate) enum Route {
     Signal,
     /// An adapter instance, through the commissioning control of its context.
     Adapter(AdapterId),
+    /// A client of the management API.
+    #[cfg(feature = "mgmt-api")]
+    Api,
 }
 
 impl Route {
-    /// The route's name in the log: `signal`, or the adapter's kind (`mqtt`).
+    /// The route's name in the log: `signal`, `api`, or the adapter's kind (`mqtt`).
     fn name(&self) -> &'static str {
         match self {
             Self::Signal => "signal",
             Self::Adapter(id) => id.kind,
+            #[cfg(feature = "mgmt-api")]
+            Self::Api => "api",
         }
     }
 
-    /// The adapter instance behind the route; a signal has none.
+    /// The adapter instance behind the route; the others have none.
     fn adapter(&self) -> Option<&str> {
         match self {
-            Self::Signal => None,
             Self::Adapter(id) => Some(&id.instance),
+            _ => None,
         }
     }
 }
@@ -127,6 +138,73 @@ impl fmt::Display for Outcome {
     }
 }
 
+/// When the window the service opened last closes by itself; empty when no window is open and
+/// when somebody else opened the one that is.
+///
+/// The lock is held while a request is applied, so whoever looks at the window sees it before
+/// or after the request, never between the old window and the new one.
+#[derive(Clone, Default)]
+pub(crate) struct WindowEnd(Arc<Mutex<Option<Instant>>>);
+
+impl WindowEnd {
+    /// Forgets the end of a window that is closed. Called whenever the commissioning state
+    /// changed, so that the end is not taken for that of the next window, which may be a
+    /// controller's.
+    pub(crate) async fn settle(&self, bridge: &Bridge) {
+        let mut end = self.0.lock().await;
+        // Asked now: the change that led here may be older than a window opened since.
+        if let Ok(state) = bridge.commissioning_state().await
+            && state.window.is_none()
+        {
+            *end = None;
+        }
+    }
+
+    /// The node's fabrics and window as they are now, and how many whole seconds the window
+    /// has left, a begun one included. `None` while the node does not run.
+    #[cfg(feature = "mgmt-api")]
+    pub(crate) async fn look(&self, bridge: &Bridge) -> Option<Look> {
+        let end = self.0.lock().await;
+        let state = bridge.commissioning_state().await.ok()?;
+        let fabrics = bridge.fabrics().await.ok()?;
+        let left = end
+            .filter(|_| state.window.is_some())
+            .and_then(|end| end.checked_duration_since(Instant::now()));
+        Some(Look {
+            commissioned: state.commissioned,
+            fabrics: count(fabrics.len()),
+            window: state.window,
+            seconds_left: left.map(|left| left.as_secs() + u64::from(left.subsec_nanos() > 0)),
+        })
+    }
+}
+
+/// What [`WindowEnd::look`] saw.
+#[cfg(feature = "mgmt-api")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Look {
+    /// Whether the node is part of at least one fabric.
+    pub(crate) commissioned: bool,
+    /// How many fabrics it is part of.
+    pub(crate) fabrics: u32,
+    /// The window that is open.
+    pub(crate) window: Option<matter_rs_engine::Window>,
+    /// How long that window stays open, where the service knows.
+    pub(crate) seconds_left: Option<u64>,
+}
+
+#[cfg(feature = "mgmt-api")]
+fn count(number: usize) -> u32 {
+    u32::try_from(number).unwrap_or(u32::MAX)
+}
+
+/// How many fabrics the node behind `bridge` has places for, as its engine says; `None`
+/// without a limit.
+#[cfg(feature = "mgmt-api")]
+pub(crate) fn max_fabrics(bridge: &Bridge) -> Option<u32> {
+    bridge.capabilities().max_fabrics.map(count)
+}
+
 /// Opens or closes the window of the node behind `bridge` and logs what happened, with the
 /// route and the duration. The message of an error names what the engine refused; neither it
 /// nor the log carries a passcode or a pairing code.
@@ -134,8 +212,20 @@ pub(crate) async fn apply(
     bridge: &Bridge,
     action: Action,
     route: &Route,
+    end: &WindowEnd,
 ) -> Result<Outcome, String> {
-    let result = run(bridge, action).await;
+    let result = {
+        let mut end = end.0.lock().await;
+        // The time runs from here at the latest: the window never is shown for longer than
+        // it is open.
+        let asked = Instant::now();
+        let result = run(bridge, action).await;
+        *end = match &result {
+            Ok(Outcome::Opened { duration, .. }) => asked.checked_add(duration.duration()),
+            _ => None,
+        };
+        result
+    };
     let (route_name, adapter) = (route.name(), route.adapter());
     match &result {
         Ok(Outcome::Opened { duration, replaced }) => info!(
@@ -195,23 +285,23 @@ async fn run(bridge: &Bridge, action: Action) -> Result<Outcome, String> {
     }
 }
 
-/// A request of an adapter on its way to the task that runs the service.
+/// A request of an adapter or the management API on its way to the task that runs the service.
 pub(crate) struct Request {
     action: Action,
-    requester: AdapterId,
+    route: Route,
     reply: oneshot::Sender<Result<Outcome, String>>,
 }
 
 impl Request {
-    /// Applies the request to the node behind `bridge` and answers the adapter.
-    pub(crate) async fn serve(self, bridge: &Bridge) {
-        let result = apply(bridge, self.action, &Route::Adapter(self.requester)).await;
-        // The adapter may have stopped meanwhile; then nobody waits for the answer.
+    /// Applies the request to the node behind `bridge` and answers whoever asked.
+    pub(crate) async fn serve(self, bridge: &Bridge, end: &WindowEnd) {
+        let result = apply(bridge, self.action, &self.route, end).await;
+        // The requester may have stopped meanwhile; then nobody waits for the answer.
         let _ = self.reply.send(result);
     }
 }
 
-/// The commissioning control the adapters get: it hands every request to the task that runs
+/// The commissioning control the adapters and the management API get: it hands every request to the task that runs
 /// the service and waits for its answer. It holds no handle on the supervisor or the bridge,
 /// so the supervisor can keep it without keeping itself alive.
 pub(crate) struct Host {
@@ -226,29 +316,33 @@ pub(crate) fn channel() -> (Arc<Host>, mpsc::Receiver<Request>) {
 }
 
 impl Host {
-    async fn request(&self, requester: AdapterId, action: Action) -> Result<(), AdapterError> {
+    /// Asks the service for `action` and waits for what the node did with it.
+    pub(crate) async fn request(&self, route: Route, action: Action) -> Result<Outcome, String> {
         let (reply, answer) = oneshot::channel();
         self.requests
             .try_send(Request {
                 action,
-                requester,
+                route,
                 reply,
             })
             .map_err(|error| {
-                AdapterError::Internal(String::from(match error {
+                String::from(match error {
                     mpsc::error::TrySendError::Full(_) => {
                         "too many commissioning requests are waiting"
                     }
                     mpsc::error::TrySendError::Closed(_) => "the service is stopping",
-                }))
+                })
             })?;
-        match answer.await {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(reason)) => Err(AdapterError::Internal(reason)),
-            Err(_) => Err(AdapterError::Internal(String::from(
-                "the service is stopping",
-            ))),
-        }
+        answer
+            .await
+            .unwrap_or_else(|_| Err(String::from("the service is stopping")))
+    }
+
+    async fn adapter(&self, requester: AdapterId, action: Action) -> Result<(), AdapterError> {
+        self.request(Route::Adapter(requester), action)
+            .await
+            .map(|_| ())
+            .map_err(AdapterError::Internal)
     }
 }
 
@@ -258,11 +352,11 @@ impl CommissioningHost for Host {
         requester: &AdapterId,
         duration: WindowDuration,
     ) -> BoxFuture<'a, Result<(), AdapterError>> {
-        Box::pin(self.request(requester.clone(), Action::Open(duration)))
+        Box::pin(self.adapter(requester.clone(), Action::Open(duration)))
     }
 
     fn close<'a>(&'a self, requester: &AdapterId) -> BoxFuture<'a, Result<(), AdapterError>> {
-        Box::pin(self.request(requester.clone(), Action::Close))
+        Box::pin(self.adapter(requester.clone(), Action::Close))
     }
 }
 
@@ -275,6 +369,7 @@ pub(crate) async fn on_signal(
     bridge: &Bridge,
     state_dir: &std::path::Path,
     signal: crate::signals::WindowSignal,
+    end: &WindowEnd,
 ) {
     use crate::signals::WindowSignal;
     use files::{Asked, Taken};
@@ -295,7 +390,7 @@ pub(crate) async fn on_signal(
         Taken::Request { token, action } => (token, action),
     };
     let result = match action {
-        Ok(action) => apply(bridge, action, &Route::Signal).await,
+        Ok(action) => apply(bridge, action, &Route::Signal, end).await,
         Err(reason) => {
             warn!(
                 route = "signal",
@@ -316,7 +411,7 @@ pub(crate) async fn on_signal(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use matter_rs_adapter_api::{AdapterId, CommissioningHost, TokioTimer, WindowDuration};
@@ -327,9 +422,9 @@ mod tests {
         Secret, VendorId, Window,
     };
 
-    use super::{Action, Outcome, Route, apply, channel};
+    use super::{Action, Outcome, Route, WindowEnd, apply, channel};
 
-    async fn bridge(fake: &FakeEngine) -> Bridge {
+    pub(crate) async fn bridge(fake: &FakeEngine) -> Bridge {
         let identity = NodeIdentity {
             vendor_id: VendorId::new(0xFFF1),
             product_id: ProductId::new(0x8001),
@@ -371,10 +466,11 @@ mod tests {
         let fake = FakeEngine::new();
         let bridge = bridge(&fake).await;
         let route = Route::Signal;
+        let end = WindowEnd::default();
         // A fresh node has its basic window open: an open replaces it.
         assert_eq!(window(&bridge).await, Some(Window::Basic));
         assert_eq!(
-            apply(&bridge, Action::Open(seconds(300)), &route).await,
+            apply(&bridge, Action::Open(seconds(300)), &route, &end).await,
             Ok(Outcome::Opened {
                 duration: seconds(300),
                 replaced: true
@@ -383,17 +479,17 @@ mod tests {
         assert_eq!(window(&bridge).await, Some(Window::Basic));
 
         assert_eq!(
-            apply(&bridge, Action::Close, &route).await,
+            apply(&bridge, Action::Close, &route, &end).await,
             Ok(Outcome::Closed)
         );
         assert_eq!(window(&bridge).await, None);
         assert_eq!(
-            apply(&bridge, Action::Close, &route).await,
+            apply(&bridge, Action::Close, &route, &end).await,
             Ok(Outcome::NotOpen)
         );
 
         assert_eq!(
-            apply(&bridge, Action::Open(WindowDuration::DEFAULT), &route).await,
+            apply(&bridge, Action::Open(WindowDuration::DEFAULT), &route, &end).await,
             Ok(Outcome::Opened {
                 duration: seconds(900),
                 replaced: false
@@ -414,7 +510,13 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            apply(&bridge, Action::Open(seconds(180)), &Route::Signal).await,
+            apply(
+                &bridge,
+                Action::Open(seconds(180)),
+                &Route::Signal,
+                &WindowEnd::default()
+            )
+            .await,
             Ok(Outcome::Opened {
                 duration: seconds(180),
                 replaced: true
@@ -429,9 +531,14 @@ mod tests {
         let fake = FakeEngine::new();
         let bridge = bridge(&fake).await;
         bridge.stop().await.unwrap();
-        let error = apply(&bridge, Action::Open(seconds(300)), &Route::Signal)
-            .await
-            .unwrap_err();
+        let error = apply(
+            &bridge,
+            Action::Open(seconds(300)),
+            &Route::Signal,
+            &WindowEnd::default(),
+        )
+        .await
+        .unwrap_err();
         assert!(
             error.starts_with("the commissioning state cannot be read: "),
             "{error}"
@@ -452,13 +559,13 @@ mod tests {
                 .recv()
                 .await
                 .expect("a request")
-                .serve(&bridge)
+                .serve(&bridge, &WindowEnd::default())
                 .await;
             requests
                 .recv()
                 .await
                 .expect("a request")
-                .serve(&bridge)
+                .serve(&bridge, &WindowEnd::default())
                 .await;
         };
         let asked = async {
@@ -477,7 +584,7 @@ mod tests {
                 .recv()
                 .await
                 .expect("a request")
-                .serve(&bridge)
+                .serve(&bridge, &WindowEnd::default())
                 .await;
         });
         let refused = refused.unwrap_err().to_string();
@@ -550,5 +657,112 @@ mod tests {
             Outcome::NotOpen.to_string(),
             "no commissioning window was open"
         );
+    }
+
+    /// What the management API is told about the window.
+    #[cfg(feature = "mgmt-api")]
+    mod look {
+        use matter_rs_engine::{Capabilities, FabricIndex, FabricInfo};
+
+        use super::*;
+        use crate::commissioning::{Look, max_fabrics};
+
+        fn commissioned(window: Option<Window>) -> CommissioningState {
+            CommissioningState {
+                commissioned: true,
+                window,
+            }
+        }
+
+        #[tokio::test]
+        async fn the_time_left_is_that_of_a_window_of_the_service() {
+            let fake = FakeEngine::new();
+            let bridge = bridge(&fake).await;
+            let end = WindowEnd::default();
+            // The window a node without fabrics opens by itself: nobody said until when.
+            assert_eq!(
+                end.look(&bridge).await,
+                Some(Look {
+                    commissioned: false,
+                    fabrics: 0,
+                    window: Some(Window::Basic),
+                    seconds_left: None,
+                })
+            );
+
+            for route in [
+                Route::Signal,
+                Route::Adapter(AdapterId::new("mqtt", "home")),
+                Route::Api,
+            ] {
+                apply(&bridge, Action::Open(seconds(300)), &route, &end)
+                    .await
+                    .unwrap();
+                let look = end.look(&bridge).await.unwrap();
+                assert_eq!(look.window, Some(Window::Basic));
+                let left = look.seconds_left.expect("the end is known");
+                assert!((200..=300).contains(&left), "{left}");
+            }
+            // The news of the replaced window arrive after the new one is open.
+            end.settle(&bridge).await;
+            assert!(end.look(&bridge).await.unwrap().seconds_left.is_some());
+
+            apply(&bridge, Action::Close, &Route::Api, &end)
+                .await
+                .unwrap();
+            let look = end.look(&bridge).await.unwrap();
+            assert_eq!((look.window, look.seconds_left), (None, None));
+            bridge.stop().await.unwrap();
+            assert_eq!(end.look(&bridge).await, None, "a stopped node");
+        }
+
+        /// A commissioning closes the window of the service, then a controller opens one: its
+        /// end is not that of the first.
+        #[tokio::test]
+        async fn the_window_of_a_controller_has_no_known_end() {
+            let fake = FakeEngine::new();
+            let bridge = bridge(&fake).await;
+            let end = WindowEnd::default();
+            apply(&bridge, Action::Open(seconds(900)), &Route::Api, &end)
+                .await
+                .unwrap();
+            fake.set_commissioning_state(commissioned(None)).unwrap();
+            let look = end.look(&bridge).await.unwrap();
+            assert_eq!((look.window, look.seconds_left), (None, None));
+            end.settle(&bridge).await;
+            for window in [Window::Basic, Window::Enhanced] {
+                fake.set_commissioning_state(commissioned(Some(window)))
+                    .unwrap();
+                let look = end.look(&bridge).await.unwrap();
+                assert_eq!((look.window, look.seconds_left), (Some(window), None));
+            }
+            bridge.stop().await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn the_places_are_those_of_the_engine() {
+            let limited = |max_fabrics| Capabilities {
+                max_fabrics,
+                ..Capabilities::unbounded()
+            };
+            let fake = FakeEngine::with_capabilities(limited(None));
+            let unlimited = bridge(&fake).await;
+            assert_eq!(max_fabrics(&unlimited), None);
+            unlimited.stop().await.unwrap();
+
+            let fake = FakeEngine::with_capabilities(limited(Some(7)));
+            let bridge = bridge(&fake).await;
+            assert_eq!(max_fabrics(&bridge), Some(7));
+            fake.add_fabric(FabricInfo {
+                index: FabricIndex::new(1),
+                vendor_id: VendorId::new(0xFFF1),
+                fabric_id: 1,
+                node_id: 1,
+                label: String::from("Home"),
+            })
+            .unwrap();
+            assert_eq!(WindowEnd::default().look(&bridge).await.unwrap().fabrics, 1);
+            bridge.stop().await.unwrap();
+        }
     }
 }

@@ -113,6 +113,93 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+  /api/v1/pairing/window:
+    post:
+      operationId: openCommissioningWindow
+      summary: Opens the commissioning window of the node itself.
+      description: |
+        A commissioned node accepts its pairing code only while a commissioning window is open.
+        The window is a basic one, which takes the node's own code; the answer holds no code.
+        It is the operation of `matter-rs commissioning open`: a window that is open already is
+        replaced, whoever opened it, so that the time counts from now. It closes by itself when
+        its time is up or a commissioning has succeeded, or with the DELETE of this path.
+        Always needs the token.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                minutes:
+                  description: How long the window stays open. Anything else is refused.
+                  type: integer
+                  minimum: 3
+                  maximum: 15
+                  default: 15
+      responses:
+        "200":
+          description: The window is open.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [minutes, replaced]
+                properties:
+                  minutes:
+                    type: integer
+                    description: How long the window stays open.
+                  replaced:
+                    type: boolean
+                    description: Whether a window was open before and was closed for this one.
+        "400":
+          description: |
+            `invalid_request`: the body is no JSON object, or `minutes` is no whole number from
+            3 to 15.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: |
+            `no_free_fabric`: the node is part of as many fabrics as it has places for, so
+            nobody could join through a window. Nothing was changed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/BodyTooLarge"
+        "503":
+          $ref: "#/components/responses/WindowUnavailable"
+    delete:
+      operationId: closeCommissioningWindow
+      summary: Closes the commissioning window of the node itself.
+      description: |
+        Closes the window before its time is up, whoever opened it. It is no error when none is
+        open. Always needs the token.
+      responses:
+        "200":
+          description: No window is open.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [closed]
+                properties:
+                  closed:
+                    type: boolean
+                    description: Whether a window was open.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "503":
+          $ref: "#/components/responses/WindowUnavailable"
   /api/v1/config:
     get:
       operationId: getConfig
@@ -1320,6 +1407,14 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/Error"
+    WindowUnavailable:
+      description: |
+        The commissioning window cannot be changed right now (`window_unavailable`); the
+        message has the reason.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
     NotControllerMode:
       description: |
         `not_controller_mode`: the service runs in bridge mode. Set `mode = "controller"` in
@@ -1642,7 +1737,16 @@ components:
           description: Null while the adapter has not added the device to the node.
     Pairing:
       type: object
-      required: [discriminator, vendor_id, product_id, commissioned, window_open]
+      required:
+        - discriminator
+        - vendor_id
+        - product_id
+        - commissioned
+        - window_open
+        - window_kind
+        - window_seconds_left
+        - fabric_count
+        - max_fabrics
       properties:
         discriminator:
           type: integer
@@ -1658,6 +1762,29 @@ components:
         window_open:
           type: [boolean, "null"]
           description: Null while the node is not running.
+        window_kind:
+          type: [string, "null"]
+          enum: [basic, enhanced, null]
+          description: |
+            `basic`: the window takes the node's own pairing code. `enhanced`: a controller
+            opened it with a code of its own, and the node's code is not accepted. Null when no
+            window is open or its kind is not known.
+        window_seconds_left:
+          type: [integer, "null"]
+          minimum: 0
+          description: |
+            How long the window stays open. Null when no window is open, and when the service
+            does not know: it knows the time of the windows it opened itself (command line,
+            signal, MQTT, this API), not of the one a node without a fabric opens at its start
+            and not of one a controller opened.
+        fabric_count:
+          type: [integer, "null"]
+          minimum: 0
+          description: How many fabrics the node is part of. Null while the node is not running.
+        max_fabrics:
+          type: [integer, "null"]
+          minimum: 0
+          description: How many fabrics the node has places for. Null without a known limit.
     PairingCode:
       type: object
       required: [qr_payload, manual_code]

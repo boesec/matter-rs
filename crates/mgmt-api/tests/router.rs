@@ -90,8 +90,9 @@ async fn status_reports_version_node_and_adapters() {
 
 #[tokio::test]
 async fn status_of_a_node_that_is_not_running_invents_nothing() {
-    let mut source = FakeSource::new(&scratch("status-stopped"));
-    source.node = None;
+    let source = FakeSource::new(&scratch("status-stopped"));
+    source.set_node(None, None, None);
+    source.fake_window().max_fabrics = None;
     let app = app_over(source, false);
     let node = get(STATUS).send(&app).await.json()["node"].clone();
     assert_eq!(
@@ -171,6 +172,10 @@ async fn pairing_names_the_node_without_any_code() {
                 "product_id": 0x8001,
                 "commissioned": false,
                 "window_open": true,
+                "window_kind": "basic",
+                "window_seconds_left": null,
+                "fabric_count": 0,
+                "max_fabrics": 7,
             })
         );
         assert_no_secret(&answer.text, "GET /pairing");
