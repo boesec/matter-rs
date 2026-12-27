@@ -309,7 +309,7 @@ fn unknown_kind_rejected() {
     assert_eq!(error.location, at(5, 8));
     assert_eq!(
         error.message,
-        "unknown adapter kind `zigbee` in `[adapters.home]`; known kinds are `mqtt`, `test`, `absent`"
+        "unknown adapter kind `zigbee` in `[adapters.home]`; known kinds are `mqtt`, `process`, `test`, `absent`"
     );
 }
 
@@ -2870,5 +2870,176 @@ mod controller {
             assert!(messages.iter().any(|m| m.contains("nonce-mismatch")));
             assert!(messages.iter().any(|m| m.contains("refresh")));
         }
+    }
+}
+
+#[cfg(feature = "adapter-process")]
+mod process {
+    use std::path::Path;
+
+    use matter_rs_adapter_process::SecretValue;
+    use matter_rs_engine::Secret;
+
+    use super::{MINIMAL, environment, errors, errors_with, loaded, warnings};
+    use crate::adapters::AdapterConfig;
+    use crate::load::ConfigSource;
+
+    fn process(loaded: &crate::load::Loaded, id: &str) -> matter_rs_adapter_process::Config {
+        match &loaded.config.adapters[id] {
+            AdapterConfig::Process(config) => config.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_program_with_everything_loads() {
+        let loaded = loaded(&format!(
+            "{MINIMAL}[adapters.garden]\nkind = \"process\"\ncommand = \"/usr/bin/python3\"\n\
+             args = [\"/opt/garden/adapter.py\", \"--port\", \"/dev/ttyUSB0\"]\n\
+             cwd = \"/opt/garden\"\nenv = {{ LANG = \"C.UTF-8\" }}\n"
+        ));
+        let config = process(&loaded, "garden");
+        assert_eq!(config.command, Path::new("/usr/bin/python3"));
+        assert_eq!(
+            config.args,
+            ["/opt/garden/adapter.py", "--port", "/dev/ttyUSB0"]
+        );
+        assert_eq!(config.cwd.as_deref(), Some(Path::new("/opt/garden")));
+        assert_eq!(
+            config.env["LANG"],
+            SecretValue::Plain(Secret::new("C.UTF-8".into()))
+        );
+        assert_eq!(loaded.config.adapters["garden"].kind(), "process");
+        assert!(warnings(&loaded).is_empty(), "{:?}", warnings(&loaded));
+    }
+
+    #[test]
+    fn the_program_alone_is_enough() {
+        let loaded = loaded(&format!(
+            "{MINIMAL}[adapters.lamp]\nkind = \"process\"\ncommand = \"/opt/lamp\"\n"
+        ));
+        let config = process(&loaded, "lamp");
+        assert!(config.args.is_empty() && config.env.is_empty() && config.cwd.is_none());
+    }
+
+    #[test]
+    fn the_rules_of_the_program_have_locations() {
+        let text = format!(
+            "{MINIMAL}[adapters.lamp]\nkind = \"process\"\ncommand = \"lamp.py\"\n\
+             cwd = \"here\"\nenv = {{ \"A=B\" = \"x\" }}\n"
+        );
+        let messages: Vec<String> = errors(&text).iter().map(ToString::to_string).collect();
+        assert_eq!(
+            messages,
+            [
+                "config.toml:6:11: error: `adapters.lamp.command` must be an absolute path: \
+                 nothing is searched for and no shell is involved",
+                "config.toml:7:7: error: `adapters.lamp.cwd` must be an absolute path: nothing \
+                 is searched for and no shell is involved",
+                "config.toml:8:7: error: `adapters.lamp.env` has a variable whose name is empty \
+                 or contains `=`",
+            ]
+        );
+    }
+
+    #[test]
+    fn unknown_keys_and_a_missing_program_are_refused() {
+        let unknown = errors(&format!(
+            "{MINIMAL}[adapters.lamp]\nkind = \"process\"\ncommand = \"/opt/lamp\"\nshell = true\n"
+        ));
+        assert_eq!(unknown.len(), 1, "{unknown:#?}");
+        assert!(unknown[0].message.contains("shell"), "{}", unknown[0]);
+        let missing = errors(&format!("{MINIMAL}[adapters.lamp]\nkind = \"process\"\n"));
+        assert_eq!(missing.len(), 1, "{missing:#?}");
+        assert!(missing[0].message.contains("command"), "{}", missing[0]);
+    }
+
+    #[test]
+    fn the_environment_is_resolved_and_never_echoed() {
+        let text = format!(
+            "{MINIMAL}[adapters.lamp]\nkind = \"process\"\ncommand = \"/opt/lamp\"\n\n\
+             [adapters.lamp.env]\nPLAIN = \"written-here\"\nTOKEN = {{ env = \"LAMP_TOKEN\" }}\n\
+             KEY = {{ file = \"key.txt\" }}\n"
+        );
+        let environment = environment()
+            .with_var("LAMP_TOKEN", "from-env")
+            .with_file("/etc/matter-rs/key.txt", " from-file\n");
+        let source = ConfigSource {
+            directory: Some(Path::new("/etc/matter-rs")),
+            ..super::source(&text)
+        };
+        let loaded = super::load_with_build(&source, &environment, &super::build())
+            .unwrap_or_else(|error| panic!("{error}"));
+        let config = process(&loaded, "lamp");
+        let value = |name: &str| config.env[name].plain().unwrap().expose().clone();
+        assert_eq!(value("PLAIN"), "written-here");
+        assert_eq!(value("TOKEN"), "from-env");
+        assert_eq!(value("KEY"), "from-file");
+        let debug = format!("{:?}", loaded.config);
+        for secret in ["written-here", "from-env", "from-file"] {
+            assert!(!debug.contains(secret), "{debug}");
+        }
+
+        let errors = errors_with(&text, &super::environment(), &super::build());
+        let messages: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            messages,
+            [
+                "config.toml:10:9: error: `adapters.lamp.env`: the environment variable \
+                 `LAMP_TOKEN` is not set",
+                "config.toml:11:7: error: `adapters.lamp.env`: the secret file `key.txt` cannot \
+                 be read: file not found",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_value_from_a_file_is_held_to_the_bounds_and_not_repeated() {
+        let text = format!(
+            "{MINIMAL}[adapters.lamp]\nkind = \"process\"\ncommand = \"/opt/lamp\"\n\
+             env = {{ KEY = {{ file = \"/key\" }} }}\n"
+        );
+        let environment = environment().with_file("/key", "SECRET\0SECRET");
+        let errors = errors_with(&text, &environment, &super::build());
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        let message = errors[0].to_string();
+        assert!(
+            message.contains("variable `KEY`: the value contains a NUL character"),
+            "{message}"
+        );
+        assert!(!message.contains("SECRET"), "{message}");
+    }
+
+    #[test]
+    fn the_placeholder_is_no_value_of_the_environment() {
+        let errors = errors(&format!(
+            "{MINIMAL}[adapters.lamp]\nkind = \"process\"\ncommand = \"/opt/lamp\"\n\
+             env = {{ TOKEN = \"<redacted>\" }}\n"
+        ));
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        assert!(
+            errors[0].message.contains("is the placeholder"),
+            "{}",
+            errors[0]
+        );
+    }
+
+    /// The devices of a process adapter come from its program.
+    #[cfg(feature = "role-bridge")]
+    #[test]
+    fn a_device_of_the_configuration_cannot_name_a_program() {
+        let errors = errors(&format!(
+            "{MINIMAL}[adapters.lamp]\nkind = \"process\"\ncommand = \"/opt/lamp\"\n\n\
+             [devices.light]\nadapter = \"lamp\"\nname = \"Light\"\nkind = \"on-off-light\"\n\
+             mapping = {{ source = \"x\" }}\n"
+        ));
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        assert!(
+            errors[0]
+                .message
+                .contains("whose devices come from its program and not from the configuration"),
+            "{}",
+            errors[0]
+        );
     }
 }

@@ -28,7 +28,7 @@ API_TOKEN = { file = "/etc/matter-rs/garden.token" }
 |---|---|
 | `command` | The program, as an absolute path. It is started directly; there is no shell, so nothing is expanded, searched on a `PATH` or split at spaces. |
 | `args` | Its arguments, each passed as it is written. At most 256. |
-| `env` | Its environment: these variables and no others. A value is a text, `{ env = "NAME" }` (taken from the environment of the service) or `{ file = "/path" }` (the content of a file without its last line end). Values are treated as secrets: they are never logged or shown. At most 256. |
+| `env` | Its environment: these variables and no others. A value is a text, `{ env = "NAME" }` (taken from the environment of the service) or `{ file = "/path" }` (the content of a file, without surrounding whitespace; a relative path is relative to the configuration file). Values are treated as secrets: they are never logged, and the management API shows them redacted. At most 256. |
 | `cwd` | The directory the program runs in, as an absolute path. The directory of the service when absent. |
 
 The full reference is in [config.md](config.md). The devices of a process adapter come from the

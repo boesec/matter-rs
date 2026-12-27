@@ -40,7 +40,6 @@ pub fn excerpt(text: &str, max: usize) -> String {
 
 /// [`excerpt`] of bytes that need not be UTF-8: what is no text is shown as the replacement
 /// character's code point.
-#[cfg(feature = "role-bridge")]
 #[must_use]
 pub fn excerpt_bytes(bytes: &[u8], max: usize) -> String {
     // Never more than `max` characters are looked at, and a character has at most four bytes.
@@ -101,7 +100,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "role-bridge")]
     #[test]
     fn bytes_that_are_no_text_are_shown_all_the_same() {
         use super::excerpt_bytes;

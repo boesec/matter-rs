@@ -2430,6 +2430,7 @@ dependencies = [
  "getrandom 0.4.3",
  "matter-rs-adapter-api",
  "matter-rs-adapter-mqtt",
+ "matter-rs-adapter-process",
  "matter-rs-bridge",
  "matter-rs-controller",
  "matter-rs-engine",

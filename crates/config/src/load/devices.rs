@@ -131,7 +131,14 @@ pub(super) fn check_devices(
             }
             None => out.error(
                 &mapping.span(),
-                format!("adapter `{adapter_id}` is of kind `{kind}`, which feeds no devices",),
+                if kind.as_ref() == "process" {
+                    format!(
+                        "adapter `{adapter_id}` is of kind `process`, whose devices come from \
+                         its program and not from the configuration"
+                    )
+                } else {
+                    format!("adapter `{adapter_id}` is of kind `{kind}`, which feeds no devices")
+                },
             ),
         }
     }

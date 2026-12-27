@@ -15,6 +15,7 @@ role-bridge = [
     "dep:matter-rs-bridge",
     "matter-rs-adapter-api/role-bridge",
     "matter-rs-adapter-mqtt?/role-bridge",
+    "matter-rs-adapter-process?/role-bridge",
 ]
 # Configuration of the controller role: the `[controller]` section with the attestation policy.
 # Selected by the binary's `role-controller` feature. Without it the validation refuses the
@@ -22,6 +23,8 @@ role-bridge = [
 role-controller = ["dep:matter-rs-controller"]
 # Configuration of the MQTT adapter. Selected by the binary's `adapter-mqtt` feature.
 adapter-mqtt = ["dep:matter-rs-adapter-mqtt"]
+# Configuration of the process adapter. Selected by the binary's `adapter-process` feature.
+adapter-process = ["dep:matter-rs-adapter-process"]
 # The JSON schema as text and the Markdown configuration reference (`matter-rs schema`).
 # Selected by the binary's `schema` feature. Loading and validating a file does not need it: the
 # validation walks the schema generated from the config types in every build.
@@ -39,6 +42,7 @@ matter-rs-bridge = { workspace = true, features = ["std"], optional = true }
 matter-rs-controller = { workspace = true, features = ["std"], optional = true }
 matter-rs-adapter-api = { workspace = true, features = ["std"] }
 matter-rs-adapter-mqtt = { workspace = true, optional = true }
+matter-rs-adapter-process = { workspace = true, optional = true }
 thiserror = { workspace = true, features = ["std"] }
 toml = { workspace = true }
 serde = { workspace = true }

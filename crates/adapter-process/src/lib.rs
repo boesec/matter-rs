@@ -38,6 +38,7 @@ mod lines;
 mod process;
 #[cfg(feature = "role-bridge")]
 pub mod protocol;
+#[cfg(feature = "role-bridge")]
 mod text;
 
 #[cfg(feature = "role-bridge")]
