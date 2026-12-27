@@ -1175,3 +1175,176 @@ fn a_storage_that_fails_is_reported_and_the_values_are_written_later() {
     assert!(events.is_empty(), "{events:?}");
     assert_eq!(world.storage.stores(&RecordKind::Values.key(node)), 1);
 }
+
+fn engine_events(events: &[RegistryEvent]) -> Vec<&ControllerEvent> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            RegistryEvent::Engine(
+                event @ (ControllerEvent::FabricLost
+                | ControllerEvent::FabricRestoreFailed { .. }
+                | ControllerEvent::FabricRestored),
+            ) => Some(event),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Another administrator removes the controller's fabric from its node while two nodes are
+/// subscribed. Nobody asks the registry anything: it reports both nodes unreachable, hands
+/// the engine's events on, and has both subscribed again as soon as the fabric is back,
+/// with the handles they had and without a restart.
+#[test]
+fn a_removed_controller_fabric_is_noticed_and_the_nodes_come_back_by_themselves() {
+    let world = World::new();
+    let controller = world.start();
+    let mut registry = world.registry(&*controller);
+    let (first, hall) = world.commission(&*controller, &mut registry, bridge(0x100, &[1, 2]));
+    let (second, _attic) = world.commission(&*controller, &mut registry, bridge(0x200, &[1]));
+    world.drain(&mut registry);
+    let handles = (registry.subscription(first), registry.subscription(second));
+
+    world.fake.remove_controller_fabric();
+    let events = world.drain(&mut registry);
+
+    assert_eq!(
+        engine_events(&events),
+        [
+            &ControllerEvent::FabricLost,
+            &ControllerEvent::FabricRestored
+        ]
+    );
+    for node in [first, second] {
+        assert_eq!(
+            states(&events, node),
+            [
+                NodeState::Subscribing,
+                NodeState::Unreachable,
+                NodeState::Subscribed
+            ],
+            "node {node}"
+        );
+        assert_eq!(state(&registry, node), NodeState::Subscribed);
+    }
+    assert_eq!(
+        (registry.subscription(first), registry.subscription(second)),
+        handles
+    );
+    assert_eq!(hall.subscription_count(), 1);
+    // The values are followed again.
+    hall.set_attribute(on_off(1), Value::Bool(true)).unwrap();
+    assert_eq!(
+        world.drain(&mut registry),
+        [RegistryEvent::ValuesChanged {
+            node: first,
+            paths: vec![on_off(1)]
+        }]
+    );
+}
+
+/// The fabric table is full when the fabric is removed: every node is unreachable and stays
+/// so, with its last values, however much time passes, and no attempt is made on any device
+/// meanwhile. The reason is handed on once. Once the table has room the nodes are subscribed
+/// again at once.
+#[test]
+fn with_a_full_fabric_table_the_nodes_stay_unreachable_until_there_is_room() {
+    let world = World::new();
+    let controller = world.start();
+    let mut registry = world.registry(&*controller);
+    let (first, hall) = world.commission(&*controller, &mut registry, bridge(0x100, &[1, 2]));
+    let (second, attic) = world.commission(&*controller, &mut registry, bridge(0x200, &[1]));
+    world.drain(&mut registry);
+    world.fake.set_fabric_table_full(true);
+
+    world.fake.remove_controller_fabric();
+    let events = world.drain(&mut registry);
+
+    assert_eq!(
+        engine_events(&events),
+        [
+            &ControllerEvent::FabricLost,
+            &ControllerEvent::FabricRestoreFailed {
+                error: EngineError::CapacityExceeded { what: "fabrics" },
+            },
+        ]
+    );
+    for node in [first, second] {
+        assert_eq!(
+            states(&events, node),
+            [NodeState::Subscribing, NodeState::Unreachable],
+            "node {node}"
+        );
+        let view = registry.node(node).unwrap();
+        assert_eq!(view.freshness(), Freshness::LastKnown);
+        assert!(view.attribute_count() > 0, "the last values are kept");
+    }
+    // A day passes: nothing changes, nothing is tried and nothing more is said.
+    let events = world.advance(&mut registry, Duration::from_secs(86_400));
+    assert_eq!(events, [], "{events:?}");
+    assert_eq!(hall.subscription_count() + attic.subscription_count(), 0);
+    assert_eq!(state(&registry, first), NodeState::Unreachable);
+    assert_eq!(state(&registry, second), NodeState::Unreachable);
+
+    world.fake.set_fabric_table_full(false);
+    let events = world.drain(&mut registry);
+
+    assert_eq!(engine_events(&events), [&ControllerEvent::FabricRestored]);
+    for node in [first, second] {
+        assert_eq!(
+            states(&events, node),
+            [NodeState::Subscribed],
+            "node {node}"
+        );
+    }
+    assert_eq!(hall.subscription_count(), 1);
+    assert_eq!(attic.subscription_count(), 1);
+}
+
+/// The fabric is removed twice in a row, and once more while a node is being removed: the
+/// registry ends where it should every time, with every node subscribed that is still there.
+#[test]
+fn a_fabric_removed_again_and_again_leaves_no_node_behind() {
+    let world = World::new();
+    let controller = world.start();
+    let mut registry = world.registry(&*controller);
+    let (first, hall) = world.commission(&*controller, &mut registry, bridge(0x100, &[1, 2]));
+    let (second, attic) = world.commission(&*controller, &mut registry, bridge(0x200, &[1]));
+    world.drain(&mut registry);
+
+    // Twice before the registry looked at anything.
+    world.fake.remove_controller_fabric();
+    world.fake.remove_controller_fabric();
+    let events = world.drain(&mut registry);
+    assert_eq!(
+        engine_events(&events),
+        [
+            &ControllerEvent::FabricLost,
+            &ControllerEvent::FabricRestored,
+            &ControllerEvent::FabricLost,
+            &ControllerEvent::FabricRestored,
+        ]
+    );
+    assert_eq!(state(&registry, first), NodeState::Subscribed);
+    assert_eq!(state(&registry, second), NodeState::Subscribed);
+    assert_eq!(hall.subscription_count(), 1);
+    assert_eq!(attic.subscription_count(), 1);
+
+    // And while the second node is being removed and its device takes its time.
+    attic.set_response_delay(SECOND);
+    registry.remove(second).unwrap();
+    world.fake.set_fabric_table_full(true);
+    world.fake.remove_controller_fabric();
+    let events = world.drain(&mut registry);
+    assert_eq!(
+        removed(&events).len(),
+        1,
+        "the removal ends although the device cannot be told: {events:?}"
+    );
+    assert!(registry.node(second).is_none());
+    assert_eq!(state(&registry, first), NodeState::Unreachable);
+
+    world.fake.set_fabric_table_full(false);
+    world.drain(&mut registry);
+    assert_eq!(state(&registry, first), NodeState::Subscribed);
+    assert_eq!(hall.subscription_count(), 1);
+}

@@ -695,8 +695,9 @@ impl<'a, R: RandomSource> Registry<'a, R> {
                          not asked again: {error}"
                     );
                 }
-                // The controller stopped: nothing to tell.
-                Err(EngineError::NotRunning) => {}
+                // The controller stopped or is without its fabric: nothing to tell about
+                // the node.
+                Err(EngineError::NotRunning | EngineError::FabricMissing) => {}
                 Err(error) => {
                     if warned.insert(node) {
                         log::warn!(
@@ -727,8 +728,10 @@ impl<'a, R: RandomSource> Registry<'a, R> {
                 }
             }
             Ok(ManagerEvent::Engine(event)) => {
-                if matches!(event, ControllerEvent::Stopped(_)) {
-                    self.stopped(now, cx);
+                match event {
+                    ControllerEvent::Stopped(_) => self.stopped(now, cx),
+                    ControllerEvent::FabricLost => self.model.fabric_lost(now),
+                    _ => {}
                 }
                 self.model.push_event(RegistryEvent::Engine(event));
             }

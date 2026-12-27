@@ -1068,6 +1068,23 @@ impl Model {
         self.reads.clear();
     }
 
+    /// The controller's fabric is gone from its node: no device knows the controller until
+    /// it is back, so no node is subscribed and none answers. Each one is subscribed again
+    /// by the events of its subscription.
+    pub(crate) fn fabric_lost(&mut self, now: Duration) {
+        let nodes: Vec<NodeId> = self
+            .nodes
+            .iter()
+            .filter(|(_, entry)| {
+                matches!(entry.state, NodeState::Subscribed | NodeState::Subscribing)
+            })
+            .map(|(node, _)| *node)
+            .collect();
+        for node in nodes {
+            self.unsubscribed(node, now, NodeState::Unreachable);
+        }
+    }
+
     /// Marks a node as being removed: its subscription events no longer count.
     pub(crate) fn begin_removal(&mut self, node: NodeId) -> Result<(), Error> {
         match self.nodes.get_mut(&node) {

@@ -67,6 +67,12 @@
 //! - **The ceiling.** A maximum interval above [`MAX_INTERVAL_CEILING`] (300 s) is lowered to
 //!   it; a lower one is kept. The device may still settle on another interval, which
 //!   `Established` reports.
+//! - **The controller's fabric.** While the controller's fabric is missing on its node (the
+//!   engine's `FabricMissing`), an attempt says nothing about its device: it is reported as
+//!   `AttemptFailed` and, the first time, `Unreachable`, but it is not counted and no wait
+//!   is planned. The handle tries again as soon as the engine reports the fabric back
+//!   ([`ControllerEvent::FabricRestored`](matter_rs_engine::ControllerEvent)), announced by
+//!   `Resubscribing` with the wait zero; so does every handle that waits for another reason.
 //! - **Unsubscribing** works in every state and is final: the timer is gone, an attempt in
 //!   flight is disowned and its subscription ended as soon as the engine names it, and no
 //!   event of the handle follows, not even one that was ready to be handed out.

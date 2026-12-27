@@ -727,3 +727,173 @@ fn a_device_that_ends_the_subscription_is_subscribed_to_again() {
     assert_eq!(node, NODE);
     assert!(sent.keep_subscriptions, "the request is the consumer's");
 }
+
+/// Drops the engine events of `events` and returns those of `handle`.
+fn of_handle_only(events: Vec<ManagerEvent>, handle: SubscriptionHandle) -> Vec<SubscriptionEvent> {
+    of_handle(
+        events
+            .into_iter()
+            .filter(|event| matches!(event, ManagerEvent::Subscription { .. }))
+            .collect(),
+        handle,
+    )
+}
+
+/// The controller's fabric is removed from its node: the attempt that follows the loss fails
+/// for the missing fabric. It is not counted, no timer runs and nothing is tried, however
+/// much time passes, until the engine reports the fabric back; then the attempt is due at
+/// once, with the retry index of a first attempt.
+#[test]
+fn an_attempt_without_the_fabric_waits_for_the_fabric_and_not_for_a_timer() {
+    let mut machine = machine();
+    let handle = established_handle(&mut machine, 1);
+    machine.handle_event(T0, lost(1, NODE));
+    machine.handle_event(T0, ControllerEvent::FabricLost);
+    let (first, ..) = attempt(&mut machine, T0);
+    machine.attempt_failed(T0, first, EngineError::FabricMissing, Duration::ZERO);
+
+    assert_eq!(
+        of_handle_only(drain(&mut machine), handle),
+        [
+            SubscriptionEvent::Lost {
+                cause: SubscriptionLossCause::LivenessTimeout
+            },
+            SubscriptionEvent::Resubscribing {
+                attempt: 0,
+                wait: Duration::ZERO
+            },
+            SubscriptionEvent::AttemptFailed {
+                attempt: 0,
+                error: EngineError::FabricMissing
+            },
+            SubscriptionEvent::Unreachable,
+        ]
+    );
+    assert_eq!(
+        machine.next_deadline(),
+        None,
+        "no timer while the fabric is missing"
+    );
+    let much_later = T0 + Duration::from_secs(86_400);
+    assert_eq!(machine.poll_action(much_later), None);
+    // A failure to install the fabric again changes nothing, and neither does the node.
+    machine.handle_event(
+        much_later,
+        ControllerEvent::FabricRestoreFailed {
+            error: EngineError::CapacityExceeded { what: "fabrics" },
+        },
+    );
+    machine.handle_event(much_later, ControllerEvent::NodeAnnounced { node: NODE });
+    assert_eq!(machine.poll_action(much_later), None);
+    assert!(!machine.info(handle).unwrap().reachable);
+    drain(&mut machine);
+
+    machine.handle_event(much_later, ControllerEvent::FabricRestored);
+
+    assert_eq!(
+        of_handle_only(drain(&mut machine), handle),
+        [SubscriptionEvent::Resubscribing {
+            attempt: 0,
+            wait: Duration::ZERO
+        }]
+    );
+    assert_eq!(machine.next_deadline(), Some(much_later));
+    let (second, node, _) = attempt(&mut machine, much_later);
+    assert_eq!(node, NODE);
+    machine.attempt_succeeded(much_later, second, SubscriptionId::new(2));
+    machine.handle_event(much_later, established(2, NODE));
+    assert_eq!(
+        of_handle_only(drain(&mut machine), handle),
+        [
+            SubscriptionEvent::Established {
+                max_interval: Duration::from_secs(60)
+            },
+            SubscriptionEvent::Reachable,
+        ]
+    );
+}
+
+/// The fabric came back while the attempt that fails for it was in flight: the report of the
+/// return is taken in first, the failure after it. The next attempt is due at once, and
+/// nothing waits for a report that will not come a second time.
+#[test]
+fn an_attempt_that_fails_for_the_fabric_after_it_came_back_is_repeated_at_once() {
+    let mut machine = machine();
+    let handle = established_handle(&mut machine, 1);
+    machine.handle_event(T0, lost(1, NODE));
+    let (first, ..) = attempt(&mut machine, T0);
+    machine.handle_event(T0, ControllerEvent::FabricLost);
+    machine.handle_event(T0, ControllerEvent::FabricRestored);
+    drain(&mut machine);
+
+    machine.attempt_failed(T0, first, EngineError::FabricMissing, Duration::ZERO);
+
+    assert_eq!(
+        of_handle_only(drain(&mut machine), handle),
+        [
+            SubscriptionEvent::AttemptFailed {
+                attempt: 0,
+                error: EngineError::FabricMissing
+            },
+            SubscriptionEvent::Unreachable,
+            SubscriptionEvent::Resubscribing {
+                attempt: 0,
+                wait: Duration::ZERO
+            },
+        ]
+    );
+    let (second, ..) = attempt(&mut machine, T0);
+    // Removed a second time before this attempt was answered: it waits for the second
+    // return, not for the first one it has seen already.
+    machine.attempt_failed(T0, second, EngineError::FabricMissing, Duration::ZERO);
+    assert_eq!(machine.poll_action(T0 + Duration::from_secs(3600)), None);
+    machine.handle_event(T0, ControllerEvent::FabricRestored);
+    attempt(&mut machine, T0);
+}
+
+/// An attempt that failed for another reason while the fabric was missing waits by the
+/// schedule; the return of the fabric starts it at once, as an announcement of the node does.
+#[test]
+fn the_return_of_the_fabric_starts_the_attempts_that_wait_for_a_timer() {
+    let mut machine = machine();
+    let handle = established_handle(&mut machine, 1);
+    machine.handle_event(T0, lost(1, NODE));
+    let (first, ..) = attempt(&mut machine, T0);
+    machine.attempt_failed(T0, first, unreachable(), Duration::ZERO);
+    let due = machine
+        .next_deadline()
+        .expect("the next attempt is planned");
+    assert!(due > T0);
+    assert_eq!(machine.poll_action(T0), None);
+
+    machine.handle_event(T0, ControllerEvent::FabricRestored);
+
+    assert_eq!(machine.next_deadline(), Some(T0));
+    attempt(&mut machine, T0);
+    // The handle was told of the failure; the engine's event is handed on.
+    let events = drain(&mut machine);
+    assert!(events.contains(&ManagerEvent::Engine(ControllerEvent::FabricRestored)));
+    assert!(events.contains(&ManagerEvent::Subscription {
+        handle,
+        event: SubscriptionEvent::Unreachable
+    }));
+}
+
+/// A handle that waits for the fabric can be ended, and nothing of it follows.
+#[test]
+fn a_handle_that_waits_for_the_fabric_can_be_unsubscribed() {
+    let mut machine = machine();
+    let handle = established_handle(&mut machine, 1);
+    machine.handle_event(T0, lost(1, NODE));
+    let (first, ..) = attempt(&mut machine, T0);
+    machine.attempt_failed(T0, first, EngineError::FabricMissing, Duration::ZERO);
+
+    machine.unsubscribe(handle).unwrap();
+    machine.handle_event(T0, ControllerEvent::FabricRestored);
+
+    assert_eq!(machine.poll_action(T0), None);
+    assert_eq!(
+        drain(&mut machine),
+        [ManagerEvent::Engine(ControllerEvent::FabricRestored)]
+    );
+}

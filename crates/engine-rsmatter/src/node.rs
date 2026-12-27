@@ -460,6 +460,8 @@ fn run_node(
     let mut im_job = pin!(im.run_with_reporters::<REPORTERS>());
     let keep = KeepCommissionable::new(matter, side.hidden_fabric());
     let changes = ChangeWatch::new(shared, || {
+        // A fabric of the controller that somebody removed is no longer hidden.
+        side.check_fabric();
         let hidden = side.hidden_fabric();
         keep.check(&im, matter, hidden);
         snapshot(matter, hidden)
@@ -468,7 +470,7 @@ fn run_node(
         shared, &im, matter, &crypto, &kv, &table, &index, &identity, &hold, &changes, &side,
         stop_reply
     ));
-    let mut side_jobs = pin!(side.run());
+    let mut side_jobs = pin!(side.run(&kv));
     // While the node is held back none of rs-matter's jobs runs: it announces nothing, resumes
     // no subscription and takes no datagram. What a controller sends meanwhile waits in the
     // socket and is answered as soon as the node is released. The requests of the product are
@@ -589,8 +591,15 @@ trait ControllerSide {
         None
     }
 
+    /// Looks at what the node's fabric table holds of the controller. Called whenever the
+    /// node's state is observed for the product, which is after every poll of the thread.
+    fn check_fabric(&self) {}
+
     /// The controller's jobs; never completes.
-    async fn run(&self) -> Result<(), rs_matter::error::Error> {
+    async fn run<K: KvBlobStoreAccess + Copy>(
+        &self,
+        _kv: K,
+    ) -> Result<(), rs_matter::error::Error> {
         std::future::pending().await
     }
 
@@ -620,8 +629,12 @@ impl<C: Crypto> ControllerSide for ControllerContext<'_, '_, C> {
         self.link.controller.hidden_fabric()
     }
 
-    async fn run(&self) -> Result<(), rs_matter::error::Error> {
-        select(self.tasks.run(), run_controller(self)).await;
+    fn check_fabric(&self) {
+        self.link.controller.check_fabric(self.link.matter);
+    }
+
+    async fn run<K: KvBlobStoreAccess + Copy>(&self, kv: K) -> Result<(), rs_matter::error::Error> {
+        select(self.tasks.run(), run_controller(self, kv)).await;
         Ok(())
     }
 

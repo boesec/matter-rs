@@ -30,6 +30,13 @@
 //! and the same node, because a session carries only so many exchanges. Further ones wait
 //! for their node first and take a slot afterwards.
 //!
+//! **The fabric.** The controller's fabric is a fabric of the node's table, so an
+//! administrator of another fabric of the node can remove it. The node is looked at after
+//! every poll of the engine thread ([`Controller::check_fabric`]): a fabric that is gone
+//! ends every subscription and every commissioning in progress and is reported, and one job,
+//! [`Controller::keep_fabric`], installs it again from its record as a start does. Until it
+//! is back, whatever needs it fails with [`Error::FabricMissing`].
+//!
 //! **Liveness.** One job, [`Controller::watch`], sleeps until the earliest deadline of all
 //! subscriptions and reports those whose reports stayed away. A subscription that is
 //! established has no task and no timer of its own.
@@ -82,6 +89,46 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 /// nothing from anybody.
 const REGISTRATION_WAIT: Duration = Duration::from_secs(2);
 const REGISTRATION_STEP: Duration = Duration::from_millis(10);
+
+/// How long the controller waits before it installs its fabric again at the first step of
+/// the delay; the wait doubles with every further step. A step is an attempt that failed, or
+/// a removal that followed the last return of the fabric within [`RESTORE_SETTLED`]. The
+/// first attempt after a removal out of the blue has no delay at all.
+const RESTORE_DELAY: Duration = Duration::from_secs(1);
+
+/// The longest wait before the fabric is installed again.
+const MAX_RESTORE_DELAY: Duration = Duration::from_secs(300);
+
+/// How long the fabric has to stay in the table for its next removal to count as a first
+/// one again.
+const RESTORE_SETTLED: Duration = Duration::from_secs(600);
+
+/// The wait before the fabric is installed again at `step` of the delay.
+fn restore_delay(step: u32) -> Duration {
+    match step {
+        0 => Duration::ZERO,
+        step => RESTORE_DELAY
+            .saturating_mul(1_u32.checked_shl(step - 1).unwrap_or(u32::MAX))
+            .min(MAX_RESTORE_DELAY),
+    }
+}
+
+/// How the controller's fabric came and went, for installing it again.
+#[derive(Default)]
+struct Recovery {
+    /// How often the fabric was removed from the node. A request that began before a
+    /// removal tells by it why it ended.
+    losses: u64,
+    /// How many removals in a row followed a return of the fabric within
+    /// [`RESTORE_SETTLED`]: the step of the delay the next attempt begins at.
+    streak: u32,
+    /// When the fabric was last installed again.
+    restored: Option<Instant>,
+    /// Why the last attempt failed, once that was reported.
+    reported: Option<Error>,
+    /// How many fabrics the node's table held when an attempt found it full.
+    full_at: Option<usize>,
+}
 
 /// One subscription the controller holds or is establishing.
 struct Subscription {
@@ -159,6 +206,10 @@ pub(crate) struct Controller {
     /// How long the lookup of a node may take a subscription outside the queue of the
     /// absent.
     patience: Duration,
+    /// Given when the fabric is to be installed again: it was removed, or the node's
+    /// fabric table got room after an attempt that found it full.
+    restore: Notice,
+    recovery: RefCell<Recovery>,
 }
 
 /// A commissioning in progress, waiting for its turn included: taken off the controller's
@@ -209,6 +260,8 @@ impl Controller {
             deadlines: Notice::new(),
             allowance: LIVENESS_ALLOWANCE,
             patience: LOOKUP_PATIENCE,
+            restore: Notice::new(),
+            recovery: RefCell::new(Recovery::default()),
         }
     }
 
@@ -229,10 +282,178 @@ impl Controller {
     }
 
     /// The index of the controller's fabric, for a started controller.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::FabricMissing`] while the fabric is not in the node's fabric table,
+    /// [`Error::NotRunning`] for a controller that is not started.
     pub(crate) fn fabric_index(&self) -> Result<NonZeroU8, Error> {
         match (self.is_active(), self.fabric.get()) {
             (true, Some(index)) => Ok(index),
+            (true, None) => Err(Error::FabricMissing),
             _ => Err(Error::NotRunning),
+        }
+    }
+
+    /// Whether a started controller is without its fabric.
+    fn fabric_missing(&self) -> bool {
+        self.is_active() && self.fabric.get().is_none()
+    }
+
+    /// How often the fabric was removed from the node so far.
+    fn losses(&self) -> u64 {
+        self.recovery.borrow().losses
+    }
+
+    /// Looks whether the node's fabric table still holds the controller's fabric, and
+    /// whether it got room while the fabric waits for some. Called after every poll of the
+    /// engine thread, so a removal is noticed by the poll that carried it out.
+    ///
+    /// The fabric is known by its index: rs-matter hands an index out again only after all
+    /// others were used, so the fabric at that index between two polls is the same one.
+    pub(crate) fn check_fabric(&self, matter: &Matter<'_>) {
+        let Some(index) = self.fabric.get() else {
+            let full_at = self.recovery.borrow().full_at;
+            if full_at.is_some_and(|full_at| fabric_count(matter) < full_at) {
+                self.recovery.borrow_mut().full_at = None;
+                self.restore.notify();
+            }
+            return;
+        };
+        if matter.with_state(|state| state.fabrics.get(index).is_some()) {
+            return;
+        }
+        // Nothing of the table is hidden from the product's view of the node any more.
+        self.fabric.set(None);
+        self.fabric_lost();
+    }
+
+    /// The controller's fabric was removed from the node: nothing that was built on it
+    /// stands any more. rs-matter dropped the sessions on the fabric with it.
+    fn fabric_lost(&self) {
+        let mut active = self.active.borrow_mut();
+        let Some(active) = active.as_mut() else {
+            log::debug!("the fabric of the controller, which is not started, was removed");
+            return;
+        };
+        {
+            let mut recovery = self.recovery.borrow_mut();
+            recovery.losses += 1;
+            let settled = embassy_time::Duration::from_secs(RESTORE_SETTLED.as_secs());
+            if recovery
+                .restored
+                .is_none_or(|at| Instant::now().saturating_duration_since(at) >= settled)
+            {
+                recovery.streak = 0;
+            }
+            recovery.reported = None;
+            recovery.full_at = None;
+        }
+        log::debug!(
+            "the controller's fabric was removed from the node; {} subscription(s) and {} \
+             commissioning(s) end with it",
+            active.subscriptions.len(),
+            active.commissionings.len()
+        );
+        for (id, subscription) in std::mem::take(&mut active.subscriptions) {
+            subscription.end.raise();
+            if subscription.peer_id.is_some() {
+                active.shared.push_event(ControllerEvent::SubscriptionLost {
+                    subscription: SubscriptionId::new(id),
+                    node: subscription.node,
+                    cause: SubscriptionLossCause::SessionLost,
+                });
+            }
+        }
+        // A commissioning names the fabric by its index from its first step on.
+        for cancel in active.commissionings.values() {
+            cancel.raise();
+        }
+        active.shared.push_event(ControllerEvent::FabricLost);
+        self.restore.notify();
+    }
+
+    /// Installs the controller's fabric again whenever a started controller is without it;
+    /// never completes.
+    ///
+    /// The first attempt after a removal follows at once. An attempt that failed is repeated
+    /// with a growing delay ([`restore_delay`]), and at once when the node's fabric table got
+    /// room after it was found full. A fabric that is removed again shortly after it came
+    /// back is installed again with a growing delay too, so that an administrator who
+    /// removes it over and over does not make the node spin. Each reason for a failure is
+    /// reported once.
+    pub(crate) async fn keep_fabric<C, K>(&self, matter: &Matter<'_>, crypto: &C, kv: K)
+    where
+        C: Crypto,
+        K: KvBlobStoreAccess + Copy,
+    {
+        loop {
+            self.restore.wait().await;
+            let streak = self.recovery.borrow().streak;
+            let mut failures = 0_u32;
+            while self.fabric_missing() {
+                let wait = restore_delay(streak.saturating_add(failures));
+                if !wait.is_zero() {
+                    let wait = embassy_time::Duration::from_millis(
+                        u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+                    );
+                    // Room in the table cuts the wait short.
+                    select(Timer::after(wait), self.restore.wait()).await;
+                    if !self.fabric_missing() {
+                        break;
+                    }
+                }
+                if self.restore_fabric(matter, crypto, kv) {
+                    self.recovery.borrow_mut().streak = streak.saturating_add(1);
+                } else {
+                    failures = failures.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    /// Makes one attempt to install the fabric again from its record, as a start does.
+    /// `true` when the table holds it afterwards.
+    fn restore_fabric<C, K>(&self, matter: &Matter<'_>, crypto: &C, kv: K) -> bool
+    where
+        C: Crypto,
+        K: KvBlobStoreAccess,
+    {
+        let mut active = self.active.borrow_mut();
+        let Some(active) = active.as_mut() else {
+            return false;
+        };
+        let authority = &active.authority;
+        let installed = match authority.find(matter) {
+            Some(index) => Ok(index),
+            None => authority.install(matter, crypto, kv),
+        }
+        .and_then(|index| Ok((index, authority.info(matter, index)?)));
+        let mut recovery = self.recovery.borrow_mut();
+        match installed {
+            Ok((index, info)) => {
+                // Hidden before anything looks at the fabric table again.
+                self.fabric.set(Some(index));
+                active.info = info;
+                recovery.restored = Some(Instant::now());
+                recovery.reported = None;
+                recovery.full_at = None;
+                log::debug!("the controller's fabric is installed again, at index {index}");
+                active.shared.push_event(ControllerEvent::FabricRestored);
+                true
+            }
+            Err(error) => {
+                recovery.full_at =
+                    matches!(error, Error::CapacityExceeded { .. }).then(|| fabric_count(matter));
+                if recovery.reported.as_ref() != Some(&error) {
+                    log::debug!("the controller's fabric was not installed again: {error}");
+                    recovery.reported = Some(error.clone());
+                    active
+                        .shared
+                        .push_event(ControllerEvent::FabricRestoreFailed { error });
+                }
+                false
+            }
         }
     }
 
@@ -374,6 +595,14 @@ impl Controller {
         };
         // Hidden before anything looks at the fabric table again.
         self.fabric.set(Some(index));
+        {
+            // What the controller before this one went through says nothing about this one.
+            let mut recovery = self.recovery.borrow_mut();
+            *recovery = Recovery {
+                losses: recovery.losses,
+                ..Recovery::default()
+            };
+        }
         let info = authority.info(matter, index)?;
         log::info!(
             "controller started on fabric {:#x} as node {}",
@@ -745,10 +974,16 @@ impl Controller {
         A: Future<Output = Result<Primed, Error>>,
     {
         // Ended before it was established. Whoever ended it has taken the subscription out
-        // already; a controller that ended altogether answers its requests itself.
+        // already; a controller that ended altogether answers its requests itself. A
+        // subscription that ended with the controller's fabric says so.
+        let losses = self.losses();
         let ended = |reply: Reply<Result<SubscriptionId, Error>>| {
             if self.is_active() {
-                reply.complete(Err(Error::NodeUnreachable(node)));
+                reply.complete(Err(if self.losses() == losses {
+                    Error::NodeUnreachable(node)
+                } else {
+                    Error::FabricMissing
+                }));
             }
         };
         let result = loop {
@@ -944,6 +1179,11 @@ impl Controller {
     }
 }
 
+/// How many fabrics the node's fabric table holds.
+fn fabric_count(matter: &Matter<'_>) -> usize {
+    matter.with_state(|state| state.fabrics.iter().count())
+}
+
 fn deadline_after(wait: Duration) -> Instant {
     Instant::now()
         .checked_add(embassy_time::Duration::from_millis(
@@ -1124,12 +1364,24 @@ where
                 Ok((pairing, cancel)) => ctx.tasks.spawn(0, async move {
                     // Gone from the commissionings in progress however the task ends.
                     let _in_progress = Commissioning { controller, node };
+                    // A commissioning that the removal of the controller's fabric cancelled
+                    // ends with that reason.
+                    let losses = controller.losses();
+                    let why = move |error: Error| match error {
+                        Error::CommissioningCancelled(_) if controller.losses() != losses => {
+                            Error::FabricMissing
+                        }
+                        other => other,
+                    };
                     let cancelled = async {
                         cancel.wait().await;
-                        Error::CommissioningCancelled(node)
+                        why(Error::CommissioningCancelled(node))
                     };
-                    let work =
-                        commission::commission(link, pairing, node, &policy, &options, &cancel);
+                    let work = async {
+                        commission::commission(link, pairing, node, &policy, &options, &cancel)
+                            .await
+                            .map_err(why)
+                    };
                     controller.set_up(reply, cancelled, work).await;
                 }),
             }
@@ -1275,8 +1527,15 @@ where
 }
 
 /// The controller's jobs next to its tasks; never completes.
-pub(crate) async fn run<C>(ctx: &Context<'_, '_, C>) {
-    select(supervise(ctx), ctx.link.controller.watch()).await;
+pub(crate) async fn run<C, K>(ctx: &Context<'_, '_, C>, kv: K)
+where
+    C: Crypto,
+    K: KvBlobStoreAccess + Copy,
+{
+    let link = ctx.link;
+    let controller = link.controller;
+    let fabric = controller.keep_fabric(link.matter, link.crypto, kv);
+    select(select(supervise(ctx), controller.watch()), fabric).await;
 }
 
 /// Carries out the stops the product asks for; never completes. A stop gives the

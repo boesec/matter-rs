@@ -57,6 +57,9 @@ pub enum Action {
 enum State {
     /// The next attempt starts at `until`.
     Waiting { until: Duration },
+    /// The next attempt starts when the controller's fabric is back on its node: the last
+    /// one failed because it was missing.
+    Parked,
     /// An attempt is in flight.
     Attempting { attempt: AttemptId },
     /// The engine holds a subscription for the handle. It is `established` once the engine
@@ -87,6 +90,8 @@ struct Attempt {
     node: NodeId,
     /// The handle the attempt is for; `None` once that handle was unsubscribed.
     handle: Option<SubscriptionHandle>,
+    /// How often the controller's fabric had come back when the attempt began.
+    restores: u64,
 }
 
 /// The subscription state machine, without input or output of its own. The
@@ -123,6 +128,8 @@ pub struct SubscriptionMachine<R> {
     retired: VecDeque<SubscriptionId>,
     actions: VecDeque<Action>,
     output: VecDeque<ManagerEvent>,
+    /// How often the engine reported that the controller's fabric is back on its node.
+    restores: u64,
     stopped: bool,
 }
 
@@ -182,6 +189,7 @@ impl<R: RandomSource> SubscriptionMachine<R> {
             retired: VecDeque::new(),
             actions: VecDeque::new(),
             output: VecDeque::new(),
+            restores: 0,
             stopped: false,
         }
     }
@@ -246,7 +254,7 @@ impl<R: RandomSource> SubscriptionMachine<R> {
             .remove(&handle)
             .ok_or(Error::UnknownSubscriptionHandle(handle))?;
         match entry.state {
-            State::Waiting { .. } => {}
+            State::Waiting { .. } | State::Parked => {}
             State::Attempting { attempt } => {
                 if let Some(attempt) = self.attempts.get_mut(&attempt) {
                     attempt.handle = None;
@@ -296,6 +304,31 @@ impl<R: RandomSource> SubscriptionMachine<R> {
                     {
                         *until = (*until).min(now);
                     }
+                }
+            }
+            ControllerEvent::FabricRestored => {
+                self.restores += 1;
+                let mut resumed = Vec::new();
+                for (handle, entry) in &mut self.entries {
+                    match &mut entry.state {
+                        State::Parked => {
+                            entry.state = State::Waiting { until: now };
+                            resumed.push((*handle, entry.retry));
+                        }
+                        // Whatever the attempt failed for while the fabric was missing,
+                        // the node may answer now.
+                        State::Waiting { until } => *until = (*until).min(now),
+                        _ => {}
+                    }
+                }
+                for (handle, attempt) in resumed {
+                    self.emit(
+                        handle,
+                        SubscriptionEvent::Resubscribing {
+                            attempt,
+                            wait: Duration::ZERO,
+                        },
+                    );
                 }
             }
             ControllerEvent::Stopped(_) => {
@@ -410,6 +443,10 @@ impl<R: RandomSource> SubscriptionMachine<R> {
     /// The attempt `attempt` failed with `error`. The next attempt is planned by the
     /// schedule and is never earlier than `minimum_wait` from now: the wait a busy device
     /// asked for, [`Duration::ZERO`] when it asked for none.
+    ///
+    /// An attempt that failed with the engine's `FabricMissing` says nothing about the
+    /// device and is not counted. Its handle waits for the engine to report the fabric back
+    /// and tries then, or at once when that report came while the attempt was in flight.
     pub fn attempt_failed(
         &mut self,
         now: Duration,
@@ -417,15 +454,29 @@ impl<R: RandomSource> SubscriptionMachine<R> {
         error: matter_rs_engine::Error,
         minimum_wait: Duration,
     ) {
-        let Some(Attempt { handle, .. }) = self.attempts.remove(&attempt) else {
+        let Some(Attempt {
+            handle, restores, ..
+        }) = self.attempts.remove(&attempt)
+        else {
             return;
         };
+        let restored = self.restores > restores;
         if let Some((handle, entry)) =
             handle.and_then(|handle| Some((handle, self.entries.get_mut(&handle)?)))
         {
+            let without_fabric = matches!(error, matter_rs_engine::Error::FabricMissing);
             let failed = entry.retry;
-            entry.retry = entry.retry.saturating_add(1);
+            if !without_fabric {
+                entry.retry = entry.retry.saturating_add(1);
+            }
             let first = !core::mem::replace(&mut entry.unreachable, true);
+            if without_fabric {
+                entry.state = if restored {
+                    State::Waiting { until: now }
+                } else {
+                    State::Parked
+                };
+            }
             self.emit(
                 handle,
                 SubscriptionEvent::AttemptFailed {
@@ -436,7 +487,17 @@ impl<R: RandomSource> SubscriptionMachine<R> {
             if first {
                 self.emit(handle, SubscriptionEvent::Unreachable);
             }
-            self.schedule(now, handle, minimum_wait);
+            if !without_fabric {
+                self.schedule(now, handle, minimum_wait);
+            } else if restored {
+                self.emit(
+                    handle,
+                    SubscriptionEvent::Resubscribing {
+                        attempt: failed,
+                        wait: Duration::ZERO,
+                    },
+                );
+            }
         }
         self.replay(now);
     }
@@ -463,6 +524,7 @@ impl<R: RandomSource> SubscriptionMachine<R> {
             Attempt {
                 node: entry.node,
                 handle: Some(*handle),
+                restores: self.restores,
             },
         );
         Some(Action::Subscribe {

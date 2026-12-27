@@ -7,6 +7,7 @@
 //! they find each other over DNS-SD on the shared mDNS port and talk over their own ephemeral
 //! Matter ports. Nothing is simulated.
 
+use std::cell::RefCell;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -503,12 +504,44 @@ impl DeviceUnderControl for Light {
 }
 
 /// The node the controller lives on.
-pub(crate) struct ControllerNode(pub(crate) Box<dyn Running>);
+pub(crate) struct ControllerNode {
+    node: Box<dyn Running>,
+    /// How the node is found and commissioned while its window is open.
+    identity: NodeIdentity,
+    /// The fabric id of the controller that lives on the node.
+    controller_fabric: u64,
+    /// The administrator that commissioned the node to take the controller's fabric off it.
+    admin: RefCell<Option<SecondAdmin>>,
+}
+
+impl ControllerNode {
+    /// The administrator of another fabric of the node; it commissions the node the first
+    /// time it is asked for, through the window a node nobody commissioned has open.
+    pub(crate) fn with_other_admin<R>(&self, act: impl FnOnce(&SecondAdmin) -> R) -> R {
+        let mut admin = self.admin.borrow_mut();
+        let admin = admin.get_or_insert_with(|| {
+            let admin = SecondAdmin::new();
+            let code = pairing_info_for(&self.identity)
+                .expect("the node has a pairing code")
+                .qr_text;
+            admin
+                .join(PairingTarget::Code(code))
+                .expect("another administrator commissions the controller's node");
+            admin
+        });
+        act(admin)
+    }
+}
 
 impl NodeUnderController for ControllerNode {
     fn stop(&self) {
         // Stopping a node that stopped already is no failure of the fixture.
-        let _ = block_on_within(self.0.stop(), NODE_TIMEOUT);
+        let _ = block_on_within(self.node.stop(), NODE_TIMEOUT);
+    }
+
+    fn lose_controller_fabric(&self) {
+        let fabric = self.controller_fabric;
+        self.with_other_admin(|admin| admin.remove_fabric(fabric));
     }
 }
 
@@ -577,6 +610,17 @@ impl Fixture {
         Self::with(RsMatterEngine::new().with_interfaces(interfaces))
     }
 
+    /// Starts the engine's node as [`Fixture::start`] does, with the means to have another
+    /// administrator remove the controller's fabric from it.
+    pub(crate) fn node(&self, storage: Arc<dyn Storage>) -> ControllerNode {
+        ControllerNode {
+            node: self.start(storage),
+            identity: self.identity.clone(),
+            controller_fabric: ControllerFixture::identity(self).fabric_id,
+            admin: RefCell::new(None),
+        }
+    }
+
     /// Starts the engine's node as a bridge without endpoints.
     pub(crate) fn start(&self, storage: Arc<dyn Storage>) -> Box<dyn Running> {
         block_on_within(
@@ -603,7 +647,7 @@ impl ControllerFixture for Fixture {
     }
 
     fn start_node(&self, storage: Arc<dyn Storage>) -> Box<dyn NodeUnderController> {
-        Box::new(ControllerNode(self.start(storage)))
+        Box::new(self.node(storage))
     }
 
     fn light(&self) -> Box<dyn DeviceUnderControl> {
@@ -713,6 +757,24 @@ impl SecondAdmin {
             node,
             controller,
         }
+    }
+}
+
+impl SecondAdmin {
+    /// Removes the fabric with the id `fabric_id` from the device it joined, as any
+    /// administrator of a device may remove any fabric of it but, with this command, its own.
+    pub(crate) fn remove_fabric(&self, fabric_id: u64) {
+        let fabrics = block_on_within(self.controller.fabrics(Self::NODE), Self::TIMEOUT)
+            .expect("the other administrator lists the fabrics of the device");
+        let fabric = fabrics
+            .iter()
+            .find(|fabric| !fabric.ours && fabric.fabric_id == Some(fabric_id))
+            .unwrap_or_else(|| panic!("the device has no fabric {fabric_id:#x}: {fabrics:?}"));
+        block_on_within(
+            self.controller.remove_fabric(Self::NODE, fabric.index),
+            Self::TIMEOUT,
+        )
+        .expect("the other administrator removes the fabric");
     }
 }
 
