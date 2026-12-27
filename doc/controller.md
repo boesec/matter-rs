@@ -12,8 +12,11 @@ on MQTT, with its values and with `set` topics, and the parts that are switched 
 node is paired with, beside the devices of the adapters: see
 [Showing nodes to the outside](#showing-nodes-to-the-outside).
 
-What it does not do: devices are found on the IP network only (no Bluetooth), and devices that
-sleep (ICD) are not supported.
+Devices are found on the IP network, and in a build with the feature `ble` also over
+Bluetooth, which is how a new Wi-Fi device gets its network: see [Bluetooth](#bluetooth).
+
+What it does not do: Thread devices are not given their network, and devices that sleep (ICD)
+are not supported.
 
 A device can have several controllers at once. The controller joins a device that another
 ecosystem already has, lets another ecosystem join a device of its own, and shows and removes
@@ -91,8 +94,8 @@ The commands talk to the running service. Run them as the user of the service or
 | Command | What it does |
 |---|---|
 | `matter-rs nodes status` | The controller's state, its fabric, how many nodes it holds, the trust roots, and what went wrong |
-| `matter-rs nodes discover` | The commissionable devices that announce themselves on the network within `--window` seconds (default 5, up to 60); `--discriminator`, `--vendor-id` and `--product-id` narrow the search |
-| `matter-rs nodes commission` | Commissions a device with its pairing code; `--label` names the node; `--topic`, `--no-mirror`, `--read-only` and `--bridge-all` say how it is [shown to the outside](#showing-nodes-to-the-outside) from the start |
+| `matter-rs nodes discover` | The commissionable devices that announce themselves within `--window` seconds (default 5, up to 60); `--discriminator`, `--vendor-id` and `--product-id` narrow the search; `--over network\|bluetooth\|both` says where to look ([Bluetooth](#bluetooth)) |
+| `matter-rs nodes commission` | Commissions a device with its pairing code; `--label` names the node; `--over` as for `discover`; `--wifi-ssid` and `--wifi-password-file` name the network a device reached over Bluetooth is to join; `--topic`, `--no-mirror`, `--read-only` and `--bridge-all` say how it is [shown to the outside](#showing-nodes-to-the-outside) from the start |
 | `matter-rs nodes expose <node>` | Prints how the node is shown to the outside, or changes it: `--topic`, `--mirror on\|off`, `--set on\|off`, `--bridge all\|none\|<endpoints>` |
 | `matter-rs nodes list` | The nodes: id, label, state, and whether what is known of them is current |
 | `matter-rs nodes show <node>` | One node: endpoints, device types, clusters and the last value of every attribute |
@@ -173,6 +176,100 @@ answer says what happened on the device: the fabric was removed, or the device c
 told. In the second case the device still holds the controller's fabric until it is reset to
 factory settings; the controller has forgotten the node all the same. A service that is stopped
 during a removal ends the removal first and keeps no entry of the node.
+
+## Bluetooth
+
+A new Wi-Fi device is not on the network yet: it announces itself over Bluetooth, and whoever
+commissions it tells it which network to join. The controller does that in a build with the
+feature `ble` (off by default, Linux only), through the Bluetooth service of the system: BlueZ
+(`bluetooth.service`), reached over the system's D-Bus.
+
+```sh
+cargo build --release --features role-controller,ble
+```
+
+```toml
+mode = "controller"
+
+[bluetooth]                 # the section switches Bluetooth on
+# adapter = "hci0"          # a certain adapter; without it the first one BlueZ has
+
+[controller.wifi]           # optional: the network devices are told to join by default
+ssid = "home"
+password = { file = "/etc/matter-rs/wifi-password" }
+```
+
+A build without the feature refuses both sections and names the feature. `[bluetooth]` and
+`[controller.wifi]` are read at start; a change needs a restart. The password is a secret like
+the passcode: give it as `{ env = ... }` or `{ file = ... }` rather than in the file itself,
+and leave it out for an open network.
+
+**Searching and commissioning.** With Bluetooth switched on, `nodes discover` and
+`nodes commission` look on the network and over Bluetooth at once; `--over network` or
+`--over bluetooth` narrows that. `discover` shows how each device answered. A device that is
+reached over Bluetooth is told its network, then joins it, and everything after that happens
+over the network as for any other device; the commissioning shows the steps
+`connecting-bluetooth`, `configuring-network` and `joining-network`.
+
+```sh
+matter-rs nodes discover --over bluetooth
+matter-rs nodes commission --label "Plug"                    # the default network
+matter-rs nodes commission --wifi-ssid guests                # asks for the code, then the password
+matter-rs nodes commission --wifi-ssid guests --wifi-password-file /run/secrets/wifi
+```
+
+**The Wi-Fi password is never an argument**, like the pairing code. `commission` asks for it
+on the terminal without showing it, after the pairing code; `--wifi-password-file <path>`
+reads it from a file (`-` is standard input, which then cannot give the pairing code as
+well: use `--code-file` for that). An empty password is an open network. The service keeps
+the network of a request only for that commissioning. Neither the name nor the password of a
+network is logged or part of an answer; the state says only whether a default is configured.
+
+**When it fails.** `device_not_found`: no device with the discriminator of the code answered,
+on the network or over Bluetooth; the device is not in pairing mode or out of range.
+`network_credentials_missing`: the device needs a network, and neither the request nor the
+configuration named one. `network_refused`: the device could not join the network it was
+given; the name or the password is wrong, or the device is out of the network's reach (many
+devices use 2.4 GHz only). In every case the device stays commissionable.
+
+**Range.** Bluetooth Low Energy reaches about ten metres indoors, less through walls. The
+machine with the adapter has to be near the device while it is commissioned, and only then:
+afterwards the device is reached over the network.
+
+**When Bluetooth cannot be used**, the service starts and works as before: devices on the
+network are found and commissioned, and the log says once at start why Bluetooth is not
+available. `matter-rs nodes status` and `GET /api/v1/controller` say it at any time:
+
+| `reason` | What it means |
+|---|---|
+| `not-built` | The build has no feature `ble` |
+| `disabled` | There is no `[bluetooth]` section, or it has `enabled = false` |
+| `no-adapter` | BlueZ runs and has no adapter, or not the one `bluetooth.adapter` names |
+| `service-unreachable` | BlueZ or the system's D-Bus does not answer: not installed, not running, or a container |
+| `access-denied` | The system does not let the user of the service talk to BlueZ |
+| `failed` | Anything else; the log has the details |
+
+The state is asked from the system every time it is shown, and the radio is looked for anew at
+every search: an adapter that is plugged in later, or a BlueZ that is started later, is used
+without a restart of the service. A request that looks on the network as well goes on there; one that
+asks for Bluetooth alone (`--over bluetooth`) is refused with `bluetooth_unavailable` and
+the same reason. The service switches the adapter on when it searches, and does not switch it off.
+
+**The rights of the service.** The service opens no Bluetooth socket and no device itself, so
+the hardened unit needs nothing more for it. It needs the right to talk to BlueZ over the
+system bus. The package installs a D-Bus policy for that,
+`/usr/share/dbus-1/system.d/matter-rs-bluetooth.conf`: the user `matter-rs` may call the
+adapter, a device and a GATT characteristic of BlueZ, and nothing else there. (Some systems,
+Debian 13 among them, let every user talk to BlueZ; the file changes nothing there.) With the
+tarball, copy the file to that directory and run `systemctl reload dbus`. BlueZ itself comes
+from the system: `apt install bluez`.
+
+**A container cannot use Bluetooth.** The kernel has Bluetooth sockets in the network
+namespace of the host only, so a BlueZ inside a container (LXC, Docker, Podman) finds no
+adapter, whatever is passed through to it: the state says `no-adapter`, or
+`service-unreachable` where the container has no BlueZ at all. Run the service in a virtual machine that is given
+the adapter (USB passthrough), or on the host. A proxy that lends the radio of another
+machine to a service in a container is planned.
 
 ## Showing nodes to the outside
 
@@ -415,7 +512,7 @@ the controller goes on with what it has.
 ## What is logged
 
 The log names nodes, states, steps and counts. It never contains a pairing code, a passcode, a
-key or a value a device reported, at any level of `log.level` (the MQTT adapter logs what it
+key, the name or password of a Wi-Fi network or a value a device reported, at any level of `log.level` (the MQTT adapter logs what it
 publishes and receives at `debug`, as the [MQTT contract](mqtt.md#4-logging) says; nothing of
 a node's values above that). That holds for the pairing codes
 of a commissioning window the controller opened as well: the log says that a window was opened

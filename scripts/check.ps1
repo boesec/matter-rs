@@ -78,6 +78,9 @@ $steps = @(
     # build of its own: its tests run in it, the service scenarios in controller mode.
     @{ Name = 'minimal-controller-clippy'; Args = @('clippy', '-p', 'matter-rs', '-p', 'matter-rs-config', '--no-default-features', '--features', 'role-controller', '--all-targets', '--', '-D', 'warnings') },
     @{ Name = 'minimal-controller-test';   Args = @('test', '-p', 'matter-rs', '-p', 'matter-rs-config', '--no-default-features', '--features', 'role-controller'); TestMode = 'controller' },
+    # The controller with Bluetooth and nothing else optional is a build of its own: it is
+    # linted here, tests included. Its tests run with every feature in the workspace test run.
+    @{ Name = 'controller-bluetooth-clippy'; Args = @('clippy', '-p', 'matter-rs', '-p', 'matter-rs-config', '--no-default-features', '--features', 'role-controller,ble', '--all-targets', '--', '-D', 'warnings') },
     @{ Name = 'deny';          Args = @('deny', 'check') }
 )
 

@@ -116,6 +116,10 @@ jobs:
         run: cargo test -p matter-rs -p matter-rs-config --no-default-features --features role-controller
         env:
           MATTER_RS_TEST_MODE: controller
+      # The controller with Bluetooth and nothing else optional; its tests run with every
+      # feature above.
+      - name: cargo clippy (controller with Bluetooth)
+        run: cargo clippy -p matter-rs -p matter-rs-config --no-default-features --features role-controller,ble --all-targets -- -D warnings
 
   deny:
     name: cargo-deny
