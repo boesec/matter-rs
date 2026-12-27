@@ -24,6 +24,7 @@ use matter_rs_engine::{
 
 use crate::ble_fake::{BluetoothLamp, LAMP_ENDPOINT, LampKind};
 use crate::contract_on_rsmatter::{capture, line_with_a_secret};
+use crate::controller::commission::BusyRetry;
 use crate::controller_on_rsmatter::{
     COMMISSION_TIMEOUT, Fixture, LIGHT, Light, ON_OFF, ON_OFF_ATTRIBUTE, PASSCODE, accepting,
     alone, renderings, started, stop,
@@ -277,6 +278,71 @@ fn a_second_commissioning_waits_for_the_radio() {
     assert!(fixture.air.is_idle());
     assert_eq!(on_off(&*controller, FIRST), Value::Bool(false));
     assert_eq!(on_off(&*controller, SECOND), Value::Bool(false));
+    stop(&*node);
+}
+
+/// A lamp that is busy with another controller when it is reached over Bluetooth is asked again
+/// over the same link, and is commissioned once it is free.
+#[test]
+fn a_busy_lamp_is_asked_again_over_bluetooth() {
+    const NODE: NodeId = NodeId::new(0x57);
+    let fixture = Fixture::coming_back(BusyRetry {
+        interval: embassy_time::Duration::from_millis(200),
+        limit: embassy_time::Duration::from_secs(60),
+    });
+    let (node, controller) = started(&fixture, Arc::new(MemoryStorage::new()));
+    let lamp = lamp(&fixture, LightNetwork::Wifi);
+    lamp.set_busy(true);
+
+    let commissioning = controller.commission_with(
+        lamp.pairing_target(),
+        NODE,
+        accepting(),
+        over_bluetooth(&fixture),
+    );
+    loop {
+        let event = block_on_within(controller.next_event(), COMMISSION_TIMEOUT)
+            .expect("the commissioning reports its steps");
+        if matches!(event, ControllerEvent::CommissioningStep { step, .. }
+            if step == CommissioningStep::WaitingForDevice)
+        {
+            break;
+        }
+    }
+    lamp.set_busy(false);
+    block_on_within(commissioning, COMMISSION_TIMEOUT).expect("the lamp is commissioned");
+    assert!(fixture.air.is_idle(), "the radio is idle again");
+    assert_eq!(on_off(&*controller, NODE), Value::Bool(false));
+    stop(&*node);
+}
+
+/// A lamp that stays busy is named so, and the radio is free afterwards.
+#[test]
+fn a_lamp_that_stays_busy_is_named_as_busy() {
+    const NODE: NodeId = NodeId::new(0x58);
+    let fixture = Fixture::coming_back(BusyRetry {
+        interval: embassy_time::Duration::from_millis(200),
+        limit: embassy_time::Duration::from_secs(1),
+    });
+    let (node, controller) = started(&fixture, Arc::new(MemoryStorage::new()));
+    let lamp = lamp(&fixture, LightNetwork::Wifi);
+    lamp.set_busy(true);
+
+    let result = block_on_within(
+        controller.commission_with(
+            lamp.pairing_target(),
+            NODE,
+            accepting(),
+            over_bluetooth(&fixture),
+        ),
+        COMMISSION_TIMEOUT,
+    );
+    assert!(
+        matches!(&result, Err(Error::CommissioningFailed { step, reason, .. })
+            if *step == CommissioningStep::WaitingForDevice && reason.contains("busy")),
+        "{result:?}"
+    );
+    assert!(fixture.air.is_idle(), "the radio is idle again");
     stop(&*node);
 }
 

@@ -155,6 +155,11 @@ default of 5 seconds asks three times.
 - Two devices may have the same discriminator. When the device that was found refuses the
   passcode, the controller goes on looking for another one, until 10 seconds after it began
   to look. A code whose passcode is wrong is therefore reported after these 10 seconds.
+- A wrong passcode costs the device one of the 20 attempts after which it closes its
+  commissioning window: a device that refused is not asked again at its other addresses.
+- A device that is busy with another controller is asked again every 5 seconds, for up to 60
+  seconds, shown as the step `waiting-for-busy-device`. That costs it no attempt. When it stays
+  busy, the commissioning fails and says so.
 - A commissioning is given up after 180 seconds.
 
 ### Nodes, states and freshness

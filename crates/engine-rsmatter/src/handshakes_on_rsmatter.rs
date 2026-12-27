@@ -84,6 +84,11 @@ impl Start {
     }
 }
 
+/// The start of a commissioning that nobody follows up, as a datagram.
+pub(crate) fn commissioning_start() -> Vec<u8> {
+    Start::Commissioning.datagram()
+}
+
 /// A public key that is one: the base point of the curve P-256, uncompressed. A node goes on
 /// with a session start only when the key in it is a point of the curve.
 const PUBLIC_KEY: [u8; 65] = [

@@ -161,6 +161,9 @@ pub(crate) struct NodeConfig {
     pub(crate) interfaces: Interfaces,
     #[cfg(test)]
     pub(crate) floods: Option<crate::flood::Floods>,
+    /// How a commissioning comes back to a device that is busy.
+    #[cfg(feature = "controller")]
+    pub(crate) busy_retry: crate::controller::commission::BusyRetry,
     /// The Bluetooth radio of the controller, when the product gave it one.
     #[cfg(feature = "ble-transport")]
     pub(crate) radio: Option<Arc<dyn crate::ble::Radio>>,
@@ -244,6 +247,8 @@ fn run_node(
         interfaces,
         #[cfg(test)]
         floods,
+        #[cfg(feature = "controller")]
+        busy_retry,
         #[cfg(feature = "ble-transport")]
         radio,
         #[cfg(feature = "ble-transport")]
@@ -341,7 +346,8 @@ fn run_node(
         matter,
         Arc::clone(&storage),
         ipv6_joined.then_some(interface.index),
-    );
+    )
+    .with_busy_retry(busy_retry);
     #[cfg(feature = "controller")]
     let im = InteractionModel::new_with_reports(
         matter,

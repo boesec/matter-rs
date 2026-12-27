@@ -634,6 +634,11 @@ impl Fixture {
         Self::with(RsMatterEngine::new().with_controller_subscriptions(subscriptions))
     }
 
+    /// A fixture whose controller comes back to a busy device as `retry` says.
+    pub(crate) fn coming_back(retry: crate::controller::commission::BusyRetry) -> Self {
+        Self::with(RsMatterEngine::new().with_busy_retry(retry))
+    }
+
     /// A fixture whose node takes its addresses from `interfaces`.
     pub(crate) fn on_interfaces(interfaces: Interfaces) -> Self {
         Self::with(RsMatterEngine::new().with_interfaces(interfaces))
