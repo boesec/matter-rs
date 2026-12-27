@@ -15,7 +15,7 @@ mod common;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -85,6 +85,8 @@ fn wait<T>(what: &str, mut done: impl FnMut() -> Result<T, String>) -> T {
 /// A headless Firefox with one session, ended with the test.
 struct Browser {
     process: Child,
+    /// Some 40 MB, removed with the browser.
+    profile: PathBuf,
     stream: TcpStream,
     id: u64,
 }
@@ -119,6 +121,7 @@ impl Browser {
         stream.set_read_timeout(Some(TIMEOUT)).expect("a timeout");
         let mut browser = Self {
             process: process.0.take().expect("the process"),
+            profile,
             stream,
             id: 0,
         };
@@ -251,6 +254,13 @@ impl Drop for Started {
 impl Drop for Browser {
     fn drop(&mut self) {
         end(&mut self.process);
+        // The helper processes of the browser end a moment after it and may still write.
+        for _ in 0..50 {
+            if fs::remove_dir_all(&self.profile).is_ok() || !self.profile.exists() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
     }
 }
 
