@@ -122,3 +122,23 @@ pub(crate) fn inheritable_descriptors() -> Vec<u32> {
     #[cfg(not(target_os = "linux"))]
     Vec::new()
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::os::fd::AsRawFd;
+
+    use super::inheritable_descriptors;
+
+    /// A file the service opens itself is not inherited by a program; one that lost its
+    /// close-on-exec mark, as a descriptor handed in by a launcher has none, is found.
+    #[test]
+    fn descriptors_a_program_would_inherit_are_found() {
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let number = u32::try_from(file.as_raw_fd()).unwrap();
+        assert!(!inheritable_descriptors().contains(&number));
+        rustix::io::fcntl_setfd(&file, rustix::io::FdFlags::empty()).unwrap();
+        assert!(inheritable_descriptors().contains(&number));
+        rustix::io::fcntl_setfd(&file, rustix::io::FdFlags::CLOEXEC).unwrap();
+        assert!(!inheritable_descriptors().contains(&number));
+    }
+}

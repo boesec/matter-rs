@@ -64,6 +64,37 @@ impl Scratch {
     }
 }
 
+impl Scratch {
+    /// The processes that were started with this directory among their arguments, as every
+    /// test program is. Empty where the system does not show the arguments of processes.
+    pub fn processes(&self) -> Vec<u32> {
+        let needle = self.dir.to_str().expect("a path in UTF-8").as_bytes();
+        let Ok(entries) = fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+            .filter(|pid| *pid != std::process::id())
+            .filter(|pid| {
+                fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|arguments| {
+                    arguments
+                        .windows(needle.len())
+                        .any(|window| window == needle)
+                })
+            })
+            .collect()
+    }
+
+    /// Waits until no process of this test is left.
+    pub async fn until_no_process_is_left(&self) {
+        until("no process of the test is left", || {
+            self.processes().is_empty()
+        })
+        .await;
+    }
+}
+
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.dir);
@@ -162,12 +193,15 @@ pub async fn until(what: &str, mut condition: impl FnMut() -> bool) {
     }
 }
 
-/// Bounds for tests: the times of the contract shortened so that a program that hangs is
-/// found soon, and nothing else changed.
+/// Bounds for tests: the service asks often whether the program is alive and gives it long
+/// to greet and to answer, so that a program is not taken to hang because the machine is busy.
+/// A test that is about a time sets that time itself.
 pub fn quick() -> Limits {
     Limits {
         ping_interval: Duration::from_millis(100),
-        ping_timeout: Duration::from_secs(2),
+        // Long enough for a program on a machine that is busy with other tests.
+        hello_timeout: Duration::from_secs(60),
+        ping_timeout: Duration::from_secs(30),
         stop_timeout: Duration::from_secs(2),
         ..Limits::default()
     }

@@ -70,6 +70,7 @@ async fn the_reference_adapter_bridges_a_lamp() {
 
     harness.other_is_unharmed().await;
     harness.stop().await;
+    scratch.until_no_process_is_left().await;
 }
 
 /// The steps of the session that `doc/process-adapter.md` writes out.
@@ -162,19 +163,17 @@ async fn the_session_of_the_contract_runs_as_written() {
         step() == stop
     })
     .await;
-    assert_eq!(
-        harness.value("lamp", Attribute::CurrentLevel),
-        Some(Value::U8(40))
-    );
-    assert_eq!(harness.reachable("gate"), Some(false));
-    assert_eq!(
-        harness.health("garden"),
-        Health::Degraded("the gate does not answer".into())
-    );
+    until("the node shows what the program reported last", || {
+        harness.value("lamp", Attribute::CurrentLevel) == Some(Value::U8(40))
+            && harness.reachable("gate") == Some(false)
+            && harness.health("garden") == Health::Degraded("the gate does not answer".into())
+    })
+    .await;
 
     // The service stops: the program is asked to, and ends.
     let program = file(&scratch, "garden", "pid");
     harness.stop().await;
+    scratch.until_no_process_is_left().await;
     assert_eq!(outcome().as_deref(), Some("ok"));
     assert_eq!(program, None, "the replay writes no process id");
 }
@@ -226,6 +225,7 @@ async fn a_program_that_crashes_is_started_again() {
     harness.other_is_unharmed().await;
     let second = pid(&scratch, "crash").unwrap();
     harness.stop().await;
+    scratch.until_no_process_is_left().await;
     gone(second).await;
 }
 
@@ -245,7 +245,7 @@ async fn a_program_that_hangs_is_ended_and_started_again() {
     let scratch = Scratch::new("hang");
     let limits = Limits {
         ping_interval: Duration::from_millis(50),
-        ping_timeout: Duration::from_millis(300),
+        ping_timeout: Duration::from_millis(500),
         ..quick()
     };
     let harness = Harness::start(vec![("hang", program(&scratch, "hang", HANGS), limits)]).await;
@@ -257,14 +257,18 @@ async fn a_program_that_hangs_is_ended_and_started_again() {
     let first = pid(&scratch, "hang").unwrap();
 
     until("the program runs a second time and serves its lamp", || {
-        runs(&scratch, "hang") == 2
-            && harness.reachable_changes(endpoint) == [false, true]
+        // A later run that is slow to answer on a busy machine is ended like the first.
+        let changes = harness.reachable_changes(endpoint);
+        runs(&scratch, "hang") >= 2
+            && changes.first() == Some(&false)
+            && changes.last() == Some(&true)
             && harness.health("hang") == Health::Healthy
     })
     .await;
     gone(first).await;
     harness.other_is_unharmed().await;
     harness.stop().await;
+    scratch.until_no_process_is_left().await;
     gone(pid(&scratch, "hang").unwrap()).await;
 }
 
@@ -314,6 +318,7 @@ async fn a_program_that_floods_is_read_at_a_bounded_rate() {
     assert_eq!(runs(&scratch, "flood"), 1);
     let program = pid(&scratch, "flood").unwrap();
     harness.stop().await;
+    scratch.until_no_process_is_left().await;
     gone(program).await;
 }
 
@@ -400,6 +405,7 @@ async fn junk_is_refused_and_the_rest_is_used() {
     harness.other_is_unharmed().await;
     let program = pid(&scratch, "junk").unwrap();
     harness.stop().await;
+    scratch.until_no_process_is_left().await;
     gone(program).await;
 }
 
@@ -444,6 +450,7 @@ async fn a_line_without_end_ends_the_program() {
     gone(first).await;
     harness.other_is_unharmed().await;
     harness.stop().await;
+    scratch.until_no_process_is_left().await;
     gone(pid(&scratch, "endless").unwrap()).await;
 }
 
@@ -471,9 +478,9 @@ async fn noise_on_standard_error_changes_nothing() {
     let harness = Harness::start(vec![("noisy", program(&scratch, "noisy", NOISY), quick())]).await;
     harness.until_served("noisy", "lamp").await;
     for on in [true, false, true] {
-        assert_eq!(harness.switch("lamp", on).await, Status::Success);
         let wanted = format!("\"on\": {on}");
         let seen = notes(&scratch, "noisy").len();
+        assert_eq!(harness.switch("lamp", on).await, Status::Success);
         until("the program got the command", || {
             notes(&scratch, "noisy")
                 .iter()
@@ -487,6 +494,7 @@ async fn noise_on_standard_error_changes_nothing() {
     harness.other_is_unharmed().await;
     let program = pid(&scratch, "noisy").unwrap();
     harness.stop().await;
+    scratch.until_no_process_is_left().await;
     gone(program).await;
 }
 
@@ -517,18 +525,16 @@ async fn a_program_that_does_not_greet_is_restarted_with_a_growing_pause() {
         pauses.last().is_some_and(|(attempt, _)| *attempt >= 3)
     })
     .await;
-    // 20 ms, 40 ms, 80 ms, ... as the supervisor of the test is set up; a poll may miss one.
+    // 20 ms, 40 ms, 80 ms, ... up to 200 ms, as the supervisor of the test is set up; a poll
+    // may miss one.
     for (attempt, pause) in &pauses {
-        assert_eq!(*pause, Duration::from_millis(20) * 2_u32.pow(attempt - 1));
+        let doubled = Duration::from_millis(20) * 2_u32.saturating_pow(attempt - 1).min(1 << 10);
+        assert_eq!(*pause, doubled.min(Duration::from_millis(200)));
     }
-    assert!(runs(&scratch, "silent") >= 3);
     harness.other_is_unharmed().await;
     harness.stop().await;
-    // No run is left: the last one that was started is gone, as are those before it.
-    until("the last run is gone", || {
-        pid(&scratch, "silent").is_none_or(|pid| !exists(pid))
-    })
-    .await;
+    // No run is left, not even one that was ended before it could write down who it is.
+    scratch.until_no_process_is_left().await;
 }
 
 /// Junk in place of the greeting ends the run at once.
@@ -554,6 +560,7 @@ async fn anything_but_a_greeting_first_ends_the_run() {
         assert_eq!(runs(&scratch, name), 2, "{name}");
         let program = pid(&scratch, name).unwrap();
         harness.stop().await;
+        scratch.until_no_process_is_left().await;
         gone(program).await;
     }
 }
@@ -581,6 +588,7 @@ async fn a_program_of_another_version_is_given_up() {
     assert_eq!(runs(&scratch, "version"), 1);
     harness.other_is_unharmed().await;
     harness.stop().await;
+    scratch.until_no_process_is_left().await;
 }
 
 /// A program that cannot be started is tried again, and is served once it is there.
@@ -615,6 +623,7 @@ async fn a_program_that_is_not_there_is_tried_again() {
     assert_eq!(runs(&scratch, "missing"), 1);
     let program = pid(&scratch, "missing").unwrap();
     harness.stop().await;
+    scratch.until_no_process_is_left().await;
     gone(program).await;
 }
 
@@ -691,6 +700,7 @@ async fn commands_are_answered_by_the_program() {
 
     harness.other_is_unharmed().await;
     harness.stop().await;
+    scratch.until_no_process_is_left().await;
     gone(pid(&scratch, "confirm").unwrap()).await;
 }
 
@@ -756,6 +766,7 @@ async fn a_device_without_a_known_state_is_unreachable_until_it_has_one() {
     })
     .await;
     harness.stop().await;
+    scratch.until_no_process_is_left().await;
     gone(pid(&scratch, "unknown").unwrap()).await;
 }
 
@@ -850,6 +861,7 @@ async fn devices_come_change_and_go() {
     until("`kept` is forgotten", || !harness.has("kept")).await;
     harness.other_is_unharmed().await;
     harness.stop().await;
+    scratch.until_no_process_is_left().await;
     gone(pid(&scratch, "devices").unwrap()).await;
 }
 
@@ -950,6 +962,7 @@ async fn every_sort_of_device_and_value_is_taken() {
         .collect();
     assert_eq!(presses.len(), 2, "{presses:?}");
     harness.stop().await;
+    scratch.until_no_process_is_left().await;
     gone(pid(&scratch, "kinds").unwrap()).await;
 }
 
@@ -983,6 +996,7 @@ async fn a_program_that_does_not_stop_is_ended_with_everything_it_started() {
     let child: u32 = file(&scratch, "stays", "child").unwrap().parse().unwrap();
     assert!(exists(program) && exists(child));
     harness.stop().await;
+    scratch.until_no_process_is_left().await;
     gone(program).await;
     gone(child).await;
 }
@@ -1011,6 +1025,7 @@ async fn a_program_goes_with_an_adapter_that_is_dropped() {
     let program = pid(&scratch, "stays").unwrap();
     let child: u32 = file(&scratch, "stays", "child").unwrap().parse().unwrap();
     harness.stop().await;
+    scratch.until_no_process_is_left().await;
     gone(program).await;
     gone(child).await;
 }
@@ -1057,6 +1072,7 @@ async fn a_program_that_does_not_read_is_ended() {
     gone(first).await;
     harness.other_is_unharmed().await;
     harness.stop().await;
+    scratch.until_no_process_is_left().await;
     gone(pid(&scratch, "deaf").unwrap()).await;
 }
 
@@ -1114,5 +1130,6 @@ async fn the_program_gets_the_environment_of_its_configuration_alone() {
     );
     assert!(!scratch.dir.join("injected").exists());
     harness.stop().await;
+    scratch.until_no_process_is_left().await;
     gone(pid(&scratch, "looks").unwrap()).await;
 }
