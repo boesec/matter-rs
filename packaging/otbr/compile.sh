@@ -6,6 +6,8 @@
 # Writes to OUT_DIR:
 #   otbr-agent      the agent, stripped
 #   ot-rcp          OpenThread's simulated radio, for the tests only, never packaged
+#   ot-cli-ftd      OpenThread's command line node on a simulated radio, for the tests only, never
+#                   packaged
 #   dependencies    every source and header file the agent is compiled from
 #   copyright, licenses/   the licence texts of those parts (licenses.py)
 set -euo pipefail
@@ -151,6 +153,15 @@ cmake_build "$work/ot-br-posix/third_party/openthread/repo" "$work/rcp-build" ot
     -DCMAKE_EXE_LINKER_FLAGS=-s -DOT_PLATFORM=simulation -DOT_FTD=OFF -DOT_MTD=OFF -DOT_RCP=ON -DOT_APP_CLI=OFF \
     -DOT_PACKAGE_VERSION="${OTBR_COMMIT:0:12}"
 install -m 0755 "$(find "$work/rcp-build" -type f -name ot-rcp)" "$out/ot-rcp"
+
+echo "== simulated Thread device (tests only)"
+# OpenThread's command line node on the same simulated radio: the device that joins the network of
+# the agent in the tests.
+cmake_build "$work/ot-br-posix/third_party/openthread/repo" "$work/cli-build" ot-cli-ftd \
+    -DCMAKE_EXE_LINKER_FLAGS=-s -DOT_PLATFORM=simulation -DOT_FTD=ON -DOT_MTD=OFF -DOT_RCP=OFF -DOT_APP_CLI=ON \
+    -DOT_APP_NCP=OFF -DOT_APP_RCP=OFF \
+    -DOT_PACKAGE_VERSION="${OTBR_COMMIT:0:12}"
+install -m 0755 "$(find "$work/cli-build" -type f -name ot-cli-ftd)" "$out/ot-cli-ftd"
 
 echo "== licences"
 # Ninja knows every file each object was compiled from. Left out are the objects that are not in

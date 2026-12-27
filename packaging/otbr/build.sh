@@ -4,8 +4,9 @@
 #
 # Usage: packaging/otbr/build.sh DEB_ARCH OUT_DIR
 #   DEB_ARCH  amd64 or arm64
-# Writes OUT_DIR/matter-rs-otbr_<version>_<arch>.deb and OUT_DIR/ot-rcp-<arch>, OpenThread's
-# simulated radio for the tests, which is not part of the package.
+# Writes OUT_DIR/matter-rs-otbr_<version>_<arch>.deb and, for the tests and not part of the package,
+# OUT_DIR/ot-rcp-<arch>, OpenThread's simulated radio, and OUT_DIR/ot-cli-ftd-<arch>, OpenThread's
+# command line node on such a radio.
 #
 # Environment:
 #   CONTAINER_ENGINE   podman (default when installed) or docker
@@ -44,4 +45,5 @@ run=("$engine" run --rm --security-opt label=disable -v "$here:/packaging:ro")
         /packaging/compile.sh /sources "$ARCH" /tmp/compiled
         /packaging/pack.sh /tmp/compiled "$ARCH" /out
         install -m 0755 /tmp/compiled/ot-rcp "/out/ot-rcp-$ARCH"
+        install -m 0755 /tmp/compiled/ot-cli-ftd "/out/ot-cli-ftd-$ARCH"
     '
