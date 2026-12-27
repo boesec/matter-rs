@@ -49,6 +49,7 @@ $steps = @(
     @{ Name = 'fuzz-engine-rsmatter'; Args = @('check', '--manifest-path', 'crates/engine-rsmatter/fuzz/Cargo.toml', '--bins') },
     @{ Name = 'fuzz-controller';   Args = @('check', '--manifest-path', 'crates/controller/fuzz/Cargo.toml', '--bins') },
     @{ Name = 'fuzz-matter-rs';    Args = @('check', '--manifest-path', 'crates/matter-rs/fuzz/Cargo.toml', '--bins') },
+    @{ Name = 'fuzz-ble-proxy';    Args = @('check', '--manifest-path', 'crates/ble-proxy/fuzz/Cargo.toml', '--bins') },
     # The no_std tier must build without the standard library; the target comes from
     # rust-toolchain.toml and needs no linker for `cargo check`. Warnings fail these two steps
     # through cargo's `build.warnings`, which unlike RUSTFLAGS rebuilds nothing when it changes.
