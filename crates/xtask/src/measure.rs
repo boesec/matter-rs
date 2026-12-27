@@ -60,6 +60,8 @@ impl Workspace {
                 "--manifest-path",
             ])
             .arg(root.join("Cargo.toml"))
+            // Cargo reads its configuration from the current directory.
+            .current_dir(root)
             .output()
             .map_err(|error| format!("running cargo metadata: {error}"))?;
         if !output.status.success() {

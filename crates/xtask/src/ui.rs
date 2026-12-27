@@ -353,7 +353,7 @@ mod tests {
 
     #[test]
     fn the_workspace_lock_pins_the_version_the_manifest_names() {
-        let root = crate::workspace_root();
+        let root = crate::test_root();
         let lock = std::fs::read_to_string(root.join("Cargo.lock")).expect("Cargo.lock");
         let locked = locked_wasm_bindgen(&lock).expect("the lock names wasm-bindgen");
         let manifest = std::fs::read_to_string(root.join("Cargo.toml")).expect("Cargo.toml");
@@ -410,7 +410,7 @@ mod tests {
 
     #[test]
     fn the_generated_files_are_committed() {
-        let assets = crate::workspace_root().join(super::ASSETS);
+        let assets = crate::test_root().join(super::ASSETS);
         for name in GENERATED {
             let path = assets.join(name);
             assert!(

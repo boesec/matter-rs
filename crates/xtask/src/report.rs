@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
+use crate::checkout::Source;
 use crate::config::Footprint;
 
 /// A measurement more than this far above its reference, in percent, is a jump.
@@ -104,6 +105,9 @@ impl Row {
 /// A complete report as the JSON artefact holds it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Report {
+    /// The tree that was measured; absent in reports that do not name it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) source: Option<Source>,
     /// The raw measurements of the run.
     pub(crate) measurements: Vec<Measurement>,
     /// How long the run took, in seconds.
