@@ -20,7 +20,6 @@ publish = false
 controller = [
     "matter-rs-engine/controller",
     "dep:domain",
-    "dep:pinned-init",
     "rs-matter/max-sessions-256",
     "rs-matter/max-mdns-resolves-16",
     "embassy-time-queue-utils/generic-queue-128",
@@ -30,12 +29,10 @@ controller = [
 # default: a build without it serves no Groups cluster, keeps rs-matter's one group key set
 # per fabric and joins no multicast group besides DNS-SD. The numbers are the largest the
 # pinned rs-matter has: 32 groups and 5 key sets per fabric, 128 endpoints in a group. The
-# tables of every fabric (12 KB each) make the node's `Matter` object several times as large,
-# so it is built in place on the heap as with the controller (`pinned-init`). A fabric is
-# stored as one record, of up to 16 KB when all its groups are full: `kv-blob-store-32768` is
+# tables of every fabric (12 KB each) make the node's `Matter` object several times as large. A
+# fabric is stored as one record, of up to 16 KB when all its groups are full: `kv-blob-store-32768` is
 # the buffer that takes it, where the default of 4 KB would lose it.
 groups = [
-    "dep:pinned-init",
     "rs-matter/groups",
     "rs-matter/max-groups-per-fabric-32",
     "rs-matter/max-group-keys-per-fabric-5",
@@ -67,10 +64,10 @@ thiserror = { workspace = true, features = ["std"] }
 # Reads the TTL of DNS-SD records the controller sees, to tell a goodbye from an announcement.
 # The same crate and version rs-matter's mDNS responder is built on, so nothing new is linked.
 domain = { version = "0.12", default-features = false, features = ["heapless"], optional = true }
-# Builds rs-matter's `Matter` object in place on the heap (`Box::init`): with the controller's
+# Builds rs-matter's `Matter` object in place on the heap (`Box::init`): with its
 # session table it is too large for a thread's stack. The same crate and version rs-matter's own
 # initializers come from; named here only for its feature `std`, which adds `Box`.
-pinned-init = { version = "0.0.10", default-features = false, features = ["std"], optional = true }
+pinned-init = { version = "0.0.10", default-features = false, features = ["std"] }
 # Reads the stream of indications BlueZ delivers as D-Bus property changes. The same crate and
 # version zbus and rs-matter are built on, so nothing new is linked.
 futures-lite = { version = "2", default-features = false, features = ["std"], optional = true }

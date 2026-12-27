@@ -67,7 +67,7 @@ pub(crate) const MAX_PATHS_PER_REQUEST: usize = 32;
 ///
 /// Why 16. Each interaction in progress is an exchange the controller opened, most of them on
 /// a session it has to establish first after a start. The node has one receive and one send
-/// buffer and four responders for what devices open themselves, and after a power cut every
+/// buffer and a few responders for what devices open themselves, and after a power cut every
 /// device does open a session of its own to resume its subscription while the controller
 /// subscribes to all of them again
 /// (<https://github.com/project-chip/rs-matter/issues/721>). Devices that answer are served
@@ -90,13 +90,14 @@ pub(crate) const SUBSCRIBE_SLOTS: usize = 12;
 /// ones with that node wait for their turn in the order they were asked for, and hold no
 /// slot while they wait.
 ///
-/// A session carries five exchanges at a time in rs-matter, the minimum the specification
-/// asks of a node, counted over both directions. Measured with a light of this engine that
-/// holds a subscription of the controller: of six and more commands sent to it at the same
-/// moment, five were carried out and every further one failed at once with
-/// `NoSpaceExchanges`; and with five of the controller's exchanges open, the light's next
-/// report found no room, which makes rs-matter close the session, and the subscription was
-/// lost. A burst like that is what a scene makes of a bridge with a dozen lamps behind one
+/// The specification asks a node for five exchanges at a time in a session, counted over both
+/// directions, and many devices have no more. Measured with a light of this engine when its
+/// sessions carried five and it held a subscription of the controller: of six and more
+/// commands sent to it at the same moment, five were carried out and every further one failed
+/// at once with `NoSpaceExchanges`; and with five of the controller's exchanges open, the
+/// light's next report found no room, which made rs-matter close the session, and the
+/// subscription was lost. The sessions of this engine carry more now, those of other devices
+/// do not. A burst like that is what a scene makes of a bridge with a dozen lamps behind one
 /// node. With three, two exchanges of every session are left to what the device opens
 /// itself, the reports of two subscriptions at the same moment. The interactions with a
 /// device take milliseconds each, so the ones that wait lose next to nothing.

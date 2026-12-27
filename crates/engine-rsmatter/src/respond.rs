@@ -1,6 +1,6 @@
 //! What the node does with a request that opens an exchange: session starts go through a
 //! door of their own, so that they cannot keep the node from answering the peers it already
-//! has sessions with.
+//! has sessions with, and no peer with a session keeps it from answering the others.
 //!
 //! rs-matter answers every new exchange with one of a fixed number of handlers, and a
 //! handler stays with its exchange until the peer has acknowledged the last message or all
@@ -11,7 +11,10 @@
 //! handler that long. A few of those a second used to hold all of them, and the node
 //! answered nobody.
 //!
-//! Two things keep that from happening:
+//! A peer with a session can do the same: a controller that shows many devices reads them all
+//! at once, and one that disappears in the middle holds a handler for each of its requests.
+//!
+//! Three things keep that from happening:
 //!
 //! - A CASE start for a fabric the node is not on is refused here, in one message nobody
 //!   waits for. The refusal acknowledges the start and asks for no acknowledgement itself:
@@ -24,35 +27,49 @@
 //!   reference implementation of Matter answers while it is at a session start
 //!   (<https://github.com/project-chip/connectedhomeip/blob/master/src/protocols/secure_channel/CASEServer.cpp>).
 //!   That answer is not acknowledged either.
+//! - One peer has at most [`PEER_REQUESTS`] requests under way at the same time, over all its
+//!   sessions: as many as one session carries, so only a peer with several sessions ever
+//!   meets the limit. A request beyond it is answered with the status `Busy` of the
+//!   Interaction Model, which nobody waits for. With all of those and all session starts
+//!   under way, [`RESERVED`] handlers are left for the other peers.
 
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 
 use rs_matter::Matter;
 use rs_matter::crypto::Crypto;
 use rs_matter::error::Error;
+use rs_matter::im::{
+    ImStatusErrorCode, OpCode as ImOpCode, PROTO_ID_INTERACTION_MODEL, StatusResp,
+};
 use rs_matter::respond::ExchangeHandler;
 use rs_matter::sc::busy::BusySecureChannel;
 use rs_matter::tlv::TLVElement;
-use rs_matter::transport::exchange::Exchange;
+use rs_matter::transport::exchange::{Exchange, MessageMeta};
 use rs_matter::transport::proto::sc::{OpCode, PROTO_ID_SECURE_CHANNEL, SCStatusCodes};
+use rs_matter::transport::session::{MAX_EXCHANGES, SessionMode};
 
 /// How many requests the node answers at the same time.
 ///
 /// A handler stays with its request until the peer has acknowledged the answer. A peer that
 /// disappears in the middle (a phone that leaves the Wi-Fi) holds the handlers of the
 /// requests it had under way until their retransmissions have run out, for up to seven
-/// seconds; with as many handlers as before for session starts alone and as many again for
-/// everything else, it takes eight such requests at once, not four, before others wait.
-pub(crate) const RESPONDERS: usize = 8;
+/// seconds. So there are handlers for all requests of one such peer, for the session starts,
+/// and for everybody else.
+pub(crate) const RESPONDERS: usize = PEER_REQUESTS + STARTS + RESERVED;
 
-/// How many of the [`RESPONDERS`] no session start ever gets: they answer the peers that
-/// have a session, whatever arrives from those that have none.
-const RESERVED: usize = 4;
+/// How many requests of one peer are under way at the same time, over all its sessions.
+pub(crate) const PEER_REQUESTS: usize = 16;
 
 /// How many session starts are under way at the same time.
-const STARTS: usize = RESPONDERS - RESERVED;
+const STARTS: usize = 4;
 
-const _: () = assert!(RESERVED > 0 && STARTS > 0);
+/// How many of the [`RESPONDERS`] neither the session starts nor any single peer ever get:
+/// they answer the other peers that have a session, whatever arrives.
+const RESERVED: usize = 4;
+
+// A peer with one session is limited by its exchanges alone and never told that the node is
+// busy.
+const _: () = assert!(PEER_REQUESTS >= MAX_EXCHANGES && RESERVED > 0 && STARTS > 0);
 
 /// The handler of the node's responders: `inner` behind the door for session starts.
 pub(crate) struct Door<'a, C, H> {
@@ -61,6 +78,8 @@ pub(crate) struct Door<'a, C, H> {
     inner: H,
     /// How many session starts `inner` is handling.
     starts: Cell<usize>,
+    /// The requests of the peers that `inner` is handling.
+    requests: Requests,
 }
 
 impl<'a, C, H> Door<'a, C, H> {
@@ -70,6 +89,7 @@ impl<'a, C, H> Door<'a, C, H> {
             crypto,
             inner,
             starts: Cell::new(0),
+            requests: Requests::new(),
         }
     }
 }
@@ -89,6 +109,73 @@ impl<'a> Place<'a> {
 impl Drop for Place<'_> {
     fn drop(&mut self) {
         self.0.set(self.0.get() - 1);
+    }
+}
+
+/// Who a request comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Peer {
+    /// A node of the fabric with this index, over any of its sessions.
+    Node(u8, u64),
+    /// A peer that is no node of a fabric yet, by its one session.
+    Session(u32),
+}
+
+/// The requests under way: for each its peer. There are never more than [`RESPONDERS`].
+struct Requests {
+    peers: RefCell<Vec<Peer>>,
+    /// The peer the log named last for having too many: once until it has none under way.
+    named: Cell<Option<Peer>>,
+}
+
+impl Requests {
+    const fn new() -> Self {
+        Self {
+            peers: RefCell::new(Vec::new()),
+            named: Cell::new(None),
+        }
+    }
+
+    fn of(&self, peer: Peer) -> usize {
+        self.peers
+            .borrow()
+            .iter()
+            .filter(|other| **other == peer)
+            .count()
+    }
+
+    /// One of the [`PEER_REQUESTS`] places of `peer`; `None` when it has them all.
+    fn take(&self, peer: Peer) -> Option<Request<'_>> {
+        (self.of(peer) < PEER_REQUESTS).then(|| {
+            self.peers.borrow_mut().push(peer);
+            Request {
+                requests: self,
+                peer,
+            }
+        })
+    }
+
+    /// Whether the log is to name `peer` for having too many requests under way.
+    fn names(&self, peer: Peer) -> bool {
+        self.named.replace(Some(peer)) != Some(peer)
+    }
+}
+
+/// A place of a peer in [`Requests`], given back when it is dropped.
+struct Request<'a> {
+    requests: &'a Requests,
+    peer: Peer,
+}
+
+impl Drop for Request<'_> {
+    fn drop(&mut self) {
+        let mut peers = self.requests.peers.borrow_mut();
+        if let Some(index) = peers.iter().position(|peer| *peer == self.peer) {
+            peers.swap_remove(index);
+        }
+        if !peers.contains(&self.peer) && self.requests.named.get() == Some(self.peer) {
+            self.requests.named.set(None);
+        }
     }
 }
 
@@ -152,10 +239,54 @@ impl<C: Crypto, H> Door<'_, C, H> {
     }
 }
 
+impl<C, H: ExchangeHandler> Door<'_, C, H> {
+    /// The peer at the other end of `exchange`. `None` for a message to a group, which nobody
+    /// waits for, and when the session is gone.
+    fn peer(&self, exchange: &Exchange<'_>) -> Option<Peer> {
+        let id = exchange.id().session_id();
+        self.matter.with_state(|state| {
+            let session = state.sessions.get(id)?;
+            match (session.get_session_mode(), session.get_peer_node_id()) {
+                (SessionMode::Case { fab_idx, .. }, Some(node)) => {
+                    Some(Peer::Node(fab_idx.get(), node))
+                }
+                (SessionMode::Group { .. }, _) => None,
+                _ => Some(Peer::Session(id)),
+            }
+        })
+    }
+
+    /// Handles a request of the Interaction Model, unless its peer has too many under way.
+    async fn request(&self, mut exchange: Exchange<'_>) -> Result<(), Error> {
+        let Some(peer) = self.peer(&exchange) else {
+            return self.inner.handle(exchange).await;
+        };
+        let Some(_request) = self.requests.take(peer) else {
+            if self.requests.names(peer) {
+                log::warn!(
+                    "a peer has {PEER_REQUESTS} requests under way: further ones are answered busy"
+                );
+            }
+            return exchange
+                .send_with(|_, buffer| {
+                    StatusResp::write(buffer, ImStatusErrorCode::Busy.into())?;
+                    let meta: MessageMeta = ImOpCode::StatusResponse.into();
+                    // Nobody waits for an acknowledgement of it.
+                    Ok(Some(meta.reliable(false)))
+                })
+                .await;
+        };
+        self.inner.handle(exchange).await
+    }
+}
+
 impl<C: Crypto, H: ExchangeHandler> ExchangeHandler for Door<'_, C, H> {
     async fn handle(&self, mut exchange: Exchange<'_>) -> Result<(), Error> {
         let message = exchange.recv_fetch().await?;
         let meta = message.meta();
+        if meta.proto_id == PROTO_ID_INTERACTION_MODEL {
+            return self.request(exchange).await;
+        }
         let stranger = match Start::read(meta.proto_id, meta.proto_opcode, message.payload()) {
             Some(Start::Case {
                 random,
@@ -314,6 +445,42 @@ mod tests {
         drop(taken);
         assert_eq!(starts.get(), 0);
         assert!(Place::take(&starts).is_some());
+    }
+
+    #[test]
+    fn a_peer_has_so_many_requests_under_way_whatever_the_others_have() {
+        let requests = Requests::new();
+        let (one, other) = (Peer::Node(1, 7), Peer::Node(2, 7));
+        let mut taken: Vec<_> = (0..PEER_REQUESTS).map(|_| requests.take(one)).collect();
+        assert!(taken.iter().all(Option::is_some));
+        assert!(requests.take(one).is_none());
+        for peer in [other, Peer::Node(1, 8), Peer::Session(7)] {
+            assert!(requests.take(peer).is_some(), "{peer:?}");
+        }
+
+        taken.pop();
+        assert_eq!(requests.of(one), PEER_REQUESTS - 1);
+        assert!(requests.take(one).is_some());
+        drop(taken);
+        assert_eq!(requests.of(one), 0);
+        assert!(requests.peers.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_peer_with_too_many_requests_is_named_once() {
+        let requests = Requests::new();
+        let (one, other) = (Peer::Node(1, 7), Peer::Node(2, 7));
+        let first = requests.take(one);
+        let second = requests.take(one);
+        assert!(requests.names(one));
+        assert!(!requests.names(one));
+        drop(first);
+        assert!(!requests.names(one));
+        // It had none under way in between.
+        drop(second);
+        drop(requests.take(one));
+        assert!(requests.names(one));
+        assert!(requests.names(other));
     }
 
     #[test]

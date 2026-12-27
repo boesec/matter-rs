@@ -70,7 +70,7 @@
 //! # The rs-matter pin and how to upgrade it
 //!
 //! The workspace manifest pins `rs-matter` and `rs-matter-macros` to one git revision of the
-//! fork <https://github.com/boesec/rs-matter>: `0626b86f51906699897714d358710150d81f4fa4`, the
+//! fork <https://github.com/boesec/rs-matter>: `e5ded396d26ad82420067afa66d05a968d2d8c67`, the
 //! head of its branch `matter-rs`. That is `a6785099f09055d57bb6185b69c4f67f34b3daf3` of
 //! 2026-12-22 of <https://github.com/project-chip/rs-matter>, 0.5.1 plus the unreleased changes
 //! up to that commit, with the fork's own changes merged on top. "Why a fork" below lists
@@ -134,6 +134,7 @@
 //! | `fix/noc-chain-validity` (on the one before) | `AddNOC` and `UpdateNOC` take certificates outside their validity periods, which CASE goes on checking, and an intermediate certificate with the key of its root; the reason of a refused chain is logged at `info` |
 //! | `fix/acl-event-of-add-noc` | The access control event of `AddNOC` names the administrator that sent it over CASE |
 //! | `fix/fail-safe-expiry-breadcrumb` | The end of a fail-safe reports `Breadcrumb` and moves the data version |
+//! | `fix/exchange-overflow-keeps-session` | A request that finds all exchanges of its session in use no longer closes the session: it is dropped, and served when the peer sends it again, also when more than 32 other messages came in between |
 //! | `feat/log-refused-commissioning-commands` | A refused command of the commissioning clusters is logged at `info`, without its payload |
 //!
 //! The pin goes back to upstream with the first upgrade to a revision that has all of them.
@@ -483,6 +484,12 @@
 //! - The log says at its default level what a commissioner was refused: cluster, command and
 //!   status, never the payload.
 //! - `FailSafe::add_trusted_root_cert` lost its time argument. This crate does not call it.
+//!
+//! **The fork's `0626b86` to its `e5ded39` (2026-12-27).** No upstream change; one more change
+//! of the fork, for a peer that opens more exchanges in a session than there is room for. That
+//! closed the session. No API this crate uses changed; the feature
+//! `max-exchanges-per-session-16`, which upstream has, is selected with it. "Many requests of
+//! one peer" below says what both mean here.
 //!
 //! # Node bring-up
 //!
@@ -904,13 +911,13 @@
 //!   seconds for every eight of them when nothing is known yet, and not at all once they are
 //!   known as absent. The constants, the reasons and what the rule does not cover are at
 //!   `ABSENT_SLOTS` in the module `controller`.
-//! - **One device.** A session carries five exchanges, both directions together. More than
-//!   that at the same moment fail, and a report of the device that finds no room closes the
-//!   session, which loses the subscriptions on it. The controller has three interactions in
-//!   progress with one device at most; further ones wait for their device in the order they
-//!   were asked for (`NODE_SLOTS`). rs-matter's number of exchanges for a session is left
-//!   at its default: what a device carries is the device's limit, whatever the controller
-//!   could.
+//! - **One device.** The specification asks a device for five exchanges in a session, both
+//!   directions together, and many have no more. More than that at the same moment fail or
+//!   cost the session, depending on the device, and with the session the subscriptions on it. The
+//!   controller has three interactions in progress with one device at most; further ones wait
+//!   for their device in the order they were asked for (`NODE_SLOTS`). That a session of this
+//!   node carries 16 changes nothing here: what a device carries is the device's limit,
+//!   whatever the controller could.
 //! - **Sessions.** The table of 256 is full when 128 devices have restarted while the
 //!   controller went on: the session from before, which is dead, and the one the device
 //!   opened, for each. A further session then takes the place of the one that was used
@@ -949,8 +956,8 @@
 //! The number of responders was never what held devices up after a restart: that was the wait
 //! above, and the report upstream that led to the larger session table has 50 devices back in
 //! under six seconds with four responders and in under eight with 64
-//! (<https://github.com/project-chip/rs-matter/issues/721>). The node has eight for another
-//! reason, see "Session starts" below.
+//! (<https://github.com/project-chip/rs-matter/issues/721>). The node has more for another
+//! reason, see "Session starts" and "Many requests of one peer" below.
 //!
 //! # Session starts
 //!
@@ -995,23 +1002,49 @@
 //!   same while it is at a session start, one at a time
 //!   (<https://github.com/project-chip/connectedhomeip/blob/master/src/protocols/secure_channel/CASEServer.cpp>).
 //!   Before, the fifth start at the same moment was dropped and retransmitted. The four other
-//!   responders of now eight never see a session start, so peers with a session are answered
+//!   responders never see a session start, so peers with a session are answered
 //!   whatever arrives from those without one. A start for a fabric of the node that is given
 //!   up after the node's answer holds its place for the retransmissions of that answer, and
 //!   for more than half a minute when the answer was acknowledged and nothing followed.
 //! - A commissioning start holds one place at most, as before: rs-matter goes on with one
 //!   PASE session at a time and answers the others `Busy` itself.
 //!
-//! Eight responders cost 12 KB more of the engine thread's stack than four (2.9 KB each) and
-//! eight more buffers of the Interaction Model's pool; the resident memory of the example
-//! node at rest grew from 6.3 MB to 6.4 MB.
+//! # Many requests of one peer
 //!
-//! Not covered: a peer **with** a session that disappears while requests of it are under way
-//! holds one responder for each of them until the retransmissions of the answer have run
-//! out. The controller of this engine has one request per device under way, so it holds
-//! one; a controller with eight parallel requests could hold all eight. That needs the
-//! transport: rs-matter builds a retransmission anew from the handler, so the handler cannot
-//! leave before the acknowledgement.
+//! A controller that shows a bridge with many devices asks for all of them at the same moment.
+//! Apple Home was seen to have six requests under way in one session. A session of rs-matter
+//! carries five exchanges by default, and it answered the sixth by closing the session, which
+//! ended the five.
+//!
+//! - A session carries 16 exchanges (`max-exchanges-per-session-16`), the most rs-matter has.
+//! - A request beyond them is dropped as if the network had lost it (the fork's
+//!   `fix/exchange-overflow-keeps-session`): it is not acknowledged, so the peer sends it
+//!   again after 300 ms and more, a few times in all, and gets in when one has ended. The log
+//!   warns once. The reference implementation drops such a request too. A request over Bluetooth is not
+//!   sent again: it is lost, and its sender finds out when its own time is over.
+//! - One peer has 16 requests under way at most, over all its sessions (`PEER_REQUESTS` in the
+//!   module `respond`). Only a peer with several sessions can ask for more: those requests get
+//!   the status `Busy` in one message that asks for no acknowledgement. When that message is
+//!   lost, the peer hears no more of the request than an acknowledgement.
+//! - The node has 24 responders: 16 for one peer, four for session starts and four that
+//!   neither of them ever gets. So a peer that disappears in the middle of its requests, which
+//!   holds a responder for each of them until the retransmissions of the answers have run
+//!   out, leaves the others theirs. Two such peers at the same moment can still hold them all.
+//!
+//! The size of the `Matter` object, in which every session has its places:
+//!
+//! | Exchanges in a session | 64 sessions (bridge) | 256 sessions (controller) |
+//! |---|---|---|
+//! | 5 | 76.5 KB | 179.1 KB |
+//! | 8 | 89.9 KB | 232.4 KB |
+//! | 16 | 118.6 KB | 347.1 KB |
+//!
+//! Two of them on the stack, with the copies a debug build makes of a value, overflowed a test
+//! thread of a bridge build, so every build creates the object in place on the heap now, not
+//! only one with `controller` or `groups`.
+//! The 16 more responders and their 32 buffers of the Interaction Model's pool take about
+//! 100 KB when all of them are at work. The service in controller mode, at rest, has 1.26 MB of
+//! memory of its own instead of 1.11 MB, beside 8 MB and more of its program file.
 //!
 //! # Limits of this implementation
 //!
@@ -1184,6 +1217,8 @@ mod controller_on_rsmatter;
 mod engine;
 mod error;
 mod events;
+#[cfg(test)]
+mod exchanges_on_rsmatter;
 #[cfg(test)]
 mod fabrics_on_rsmatter;
 #[cfg(test)]

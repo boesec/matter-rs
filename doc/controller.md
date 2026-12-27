@@ -600,7 +600,8 @@ switched on.
 Commands, reads and writes for one device are carried out three at a time and the rest wait
 for that device in the order they were asked for; other devices are not held up by them. A
 burst for one device (a scene, a script) is therefore carried out completely, where a device
-would otherwise refuse what goes beyond the five exchanges a session carries.
+would otherwise refuse what goes beyond the exchanges it has in a session: the specification asks
+for five, and many devices have no more.
 
 Measured with simulated on/off devices on one x86_64 Linux machine (release build, log level
 `info`), every device shown on a Mosquitto broker; a device with more endpoints and attributes

@@ -2,9 +2,8 @@
 //! single-threaded executor until the product stops it.
 //!
 //! Everything rs-matter owns lives on this thread's stack for the life of the node: the
-//! `Matter` object, the interaction model, the responder, the sockets and the endpoint table.
-//! With the feature `controller` the `Matter` object, and with it the larger session table, is
-//! on the heap instead.
+//! interaction model, the responder, the sockets and the endpoint table. Only the `Matter`
+//! object, and with it the session table, is on the heap.
 //! The product side reaches them only through the request queue in [`Shared`], which the
 //! service loop below drains next to rs-matter's own jobs (transport, mDNS, responders,
 //! interaction model).
