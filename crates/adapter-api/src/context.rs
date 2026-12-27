@@ -53,6 +53,10 @@ struct Inner {
     commissioning: Arc<crate::commissioning::HostCell>,
     #[cfg(feature = "role-controller")]
     controlled: Arc<crate::controlled::HubCell>,
+    /// The supervisor that runs the adapter. Weak: a context an adapter leaves behind must not
+    /// keep the bridge and the engine alive.
+    #[cfg(all(feature = "std", feature = "role-bridge"))]
+    supervisor: alloc::sync::Weak<crate::supervisor::Inner>,
 }
 
 impl fmt::Debug for AdapterContext {
@@ -253,6 +257,8 @@ mod bridge {
         pub(crate) commissioning: Arc<HostCell>,
         #[cfg(feature = "role-controller")]
         pub(crate) controlled: Arc<crate::controlled::HubCell>,
+        #[cfg(feature = "std")]
+        pub(crate) supervisor: alloc::sync::Weak<crate::supervisor::Inner>,
         pub(crate) devices: Devices,
     }
 
@@ -271,6 +277,8 @@ mod bridge {
                     commissioning: placement.commissioning,
                     #[cfg(feature = "role-controller")]
                     controlled: placement.controlled,
+                    #[cfg(feature = "std")]
+                    supervisor: placement.supervisor,
                 }),
             }
         }
@@ -297,6 +305,21 @@ mod bridge {
         #[must_use]
         pub fn controlled(&self) -> Option<crate::controlled::ControlledDevices> {
             self.inner.controlled.get()
+        }
+
+        /// What the service counts about itself right now: uptime, fabrics, endpoints, the
+        /// devices it controls and the health of its adapters, as numbers without any id or
+        /// name. `None` once the service has given up its supervisor.
+        ///
+        /// It is counted anew at every call, with a look at every device: ask at the interval
+        /// of a statistic, not for every message.
+        #[cfg(feature = "std")]
+        #[must_use]
+        pub fn statistics(&self) -> Option<crate::statistics::ServiceStatistics> {
+            self.inner
+                .supervisor
+                .upgrade()
+                .map(|supervisor| supervisor.statistics())
         }
 
         /// The registrar through which the adapter adds, removes and forgets its devices.
@@ -907,6 +930,8 @@ mod tests {
                     commissioning: crate::commissioning::HostCell::new(),
                     #[cfg(feature = "role-controller")]
                     controlled: crate::controlled::HubCell::new(),
+                    #[cfg(feature = "std")]
+                    supervisor: alloc::sync::Weak::new(),
                     devices: super::bridge::Devices {
                         bridge: Arc::new(bridge),
                         ownership: super::bridge::Ownership::new(),
@@ -1149,6 +1174,8 @@ mod tests {
                     commissioning: Arc::clone(&ctx.inner.commissioning),
                     #[cfg(feature = "role-controller")]
                     controlled: Arc::clone(&ctx.inner.controlled),
+                    #[cfg(feature = "std")]
+                    supervisor: alloc::sync::Weak::new(),
                     devices: super::super::bridge::Devices {
                         bridge: Arc::clone(&ctx.inner.devices.bridge),
                         ownership: Arc::clone(&ctx.inner.devices.ownership),

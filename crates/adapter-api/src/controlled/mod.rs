@@ -657,6 +657,18 @@ impl ControlledDevices {
             .with(|state| state.devices.values().map(Entry::state).collect())
     }
 
+    /// How many devices there are and how many of them answer; `None` until the host has
+    /// loaded its devices, because until then a count is too low.
+    #[cfg(feature = "std")]
+    pub(crate) fn counts(&self) -> Option<crate::statistics::NodeCounts> {
+        self.hub.state.with(|state| {
+            let reachable = state.devices.values().filter(|entry| entry.reachable);
+            state
+                .ready
+                .then(|| crate::statistics::NodeCounts::new(state.devices.len(), reachable.count()))
+        })
+    }
+
     /// One controlled device with its state.
     #[must_use]
     pub fn device(&self, node: NodeId) -> Option<ControlledState> {
