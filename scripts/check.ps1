@@ -1,7 +1,8 @@
 # Local quality gate. Runs the same checks as the CI workflow (.github/workflows/ci.yml):
 # format check, clippy with warnings as errors, tests, a type check of the fuzz crates, the
-# no_std tier on a bare-metal target, the two feature sets of the binary, and cargo-deny. The minimal feature set of the binary is
-# also linted and tested here.
+# no_std tier on a bare-metal target, the two feature sets of the binary, single crates without
+# the binary's features, and cargo-deny. The minimal feature set of the binary is also linted and
+# tested here.
 #
 # Usage: ./scripts/check.ps1
 # Every step runs even if an earlier one fails; the script exits with 1 if any step failed.
@@ -81,6 +82,17 @@ $steps = @(
     # The controller with Bluetooth and nothing else optional is a build of its own: it is
     # linted here, tests included. Its tests run with every feature in the workspace test run.
     @{ Name = 'controller-bluetooth-clippy'; Args = @('clippy', '-p', 'matter-rs', '-p', 'matter-rs-config', '--no-default-features', '--features', 'role-controller,ble', '--all-targets', '--', '-D', 'warnings') },
+    # Somebody who takes a single crate builds it without the features the binary turns on. The
+    # configuration with the MQTT adapter and no role, the MQTT adapter with its configuration
+    # types only and the adapter contract with its default features are linted, tests included.
+    # The adapter contract without std has its test binaries linked, which needs an
+    # implementation of the critical section. Nothing runs here: the tests run in the workspace
+    # test run above. One command per crate, because in a shared one the features of one crate's
+    # dependencies would reach the others.
+    @{ Name = 'single-crate-config'; Args = @('clippy', '-p', 'matter-rs-config', '--no-default-features', '--features', 'adapter-mqtt', '--all-targets', '--', '-D', 'warnings') },
+    @{ Name = 'single-crate-adapter-mqtt'; Args = @('clippy', '-p', 'matter-rs-adapter-mqtt', '--no-default-features', '--all-targets', '--', '-D', 'warnings') },
+    @{ Name = 'single-crate-adapter-api'; Args = @('clippy', '-p', 'matter-rs-adapter-api', '--all-targets', '--', '-D', 'warnings') },
+    @{ Name = 'single-crate-adapter-api-no-std'; Args = @('build', '--config', "build.warnings='deny'", '-p', 'matter-rs-adapter-api', '--no-default-features', '--tests') },
     @{ Name = 'deny';          Args = @('deny', 'check') }
 )
 

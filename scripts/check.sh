@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Local quality gate. Runs the same checks as the CI workflow (.github/workflows/ci.yml):
 # format check, clippy with warnings as errors, tests, a type check of the fuzz crates, the
-# no_std tier on a bare-metal target, the two feature sets of the binary, and cargo-deny. The minimal feature set of the binary is
-# also linted and tested here.
+# no_std tier on a bare-metal target, the two feature sets of the binary, single crates without
+# the binary's features, and cargo-deny. The minimal feature set of the binary is also linted and
+# tested here.
 #
 # Usage: ./scripts/check.sh [--host-network]
 #
@@ -141,6 +142,20 @@ MATTER_RS_TEST_MODE=controller run_tests minimal-controller-test test -p matter-
 # builds before this one are the ones without Bluetooth.
 run controller-bluetooth-clippy clippy -p matter-rs -p matter-rs-config --no-default-features \
     --features role-controller,ble --all-targets -- -D warnings
+# Somebody who takes a single crate builds it without the features the binary turns on. The
+# configuration with the MQTT adapter and no role, the MQTT adapter with its configuration types
+# only and the adapter contract with its default features are linted, tests included. The
+# adapter contract without std has its test binaries linked, which needs an implementation of
+# the critical section. Nothing runs here: the tests run in the workspace test run above. One
+# command per crate, because in a shared one the features of one crate's dependencies would
+# reach the others.
+run single-crate-config clippy -p matter-rs-config --no-default-features --features adapter-mqtt \
+    --all-targets -- -D warnings
+run single-crate-adapter-mqtt clippy -p matter-rs-adapter-mqtt --no-default-features \
+    --all-targets -- -D warnings
+run single-crate-adapter-api clippy -p matter-rs-adapter-api --all-targets -- -D warnings
+run single-crate-adapter-api-no-std build --config "build.warnings='deny'" \
+    -p matter-rs-adapter-api --no-default-features --tests
 run deny deny check
 # The committed bundle of the web UI must be what the sources of the browser application
 # build. Rebuilding it needs the `wasm-bindgen` command, which nothing else here needs: without
