@@ -51,7 +51,8 @@ jobs:
       INTEROP_CONTROLLER_PROBE: ${{ github.workspace }}/target/release/examples/controller_probe
       # The controller's node registry under test, an example of the service package.
       INTEROP_REGISTRY_PROBE: ${{ github.workspace }}/target/release/examples/registry_probe
-      # The service binary, built below with the controller and the management API. The
+      # The service binary, built below with the controller, the management API and
+      # Bluetooth, which only the Bluetooth scenario switches on in its configuration. The
       # service scenarios in bridge mode run on the same binary.
       INTEROP_SERVICE_DUT: ${{ github.workspace }}/target/release/matter-rs
     steps:
@@ -137,7 +138,7 @@ jobs:
           started=$(date +%s)
           cargo build --release -p matter-rs-engine-rsmatter --features controller \
             --example onoff_node --example controller_probe
-          cargo build --release -p matter-rs --features role-controller,mgmt-api \
+          cargo build --release -p matter-rs --features role-controller,mgmt-api,ble \
             --bin matter-rs --example registry_probe
           ended=$(date +%s)
           echo "ENGINE_BUILD_SECONDS=$((ended - started))" >> "$GITHUB_ENV"

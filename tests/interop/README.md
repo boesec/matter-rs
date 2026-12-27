@@ -306,8 +306,38 @@ never falls back to the system bus); the scenario provides the bus and runs that
 | `test_controller_commissions_a_light_over_bluetooth` | the engine finds the light by the discriminator of its pairing code in what it advertises over the mock's adapters, connects, discovers the Matter service and its two characteristics, establishes the passcode session over Bluetooth with segmented messages in both directions, hands the light its Wi-Fi network, finds it on the network, completes the commissioning there and reads its `OnOff` over the network; exactly that one test ran and passed |
 
 Without `dbus-daemon` or `bluezoo` the scenario skips, and fails with `INTEROP_REQUIRE_DOCKER=1`.
-`bluezoo` comes with `requirements.txt`. Its log and the bus's are `logs/bluezoo.log` and
+`bluezoo` comes with `requirements.txt`. Its log and the bus's are `logs/bluezoo-1.log` and
 `logs/bluetooth-bus.log`, the test's output is `logs/bluetooth-commissioning.log`.
+
+### The service commissions over Bluetooth
+
+`scenarios/test_service_controller_bluetooth.py` runs the service binary, built with the
+feature `ble` and configured with a `[bluetooth]` section, against the same mock. The service
+takes the private bus for the system bus (`DBUS_SYSTEM_BUS_ADDRESS` in its environment only),
+so the Bluetooth of the machine is not touched here either.
+
+The device is the engine's Bluetooth test lamp in a process of its own: an ignored test of
+the engine crate hosts it on the adapter `hci0`, writes its pairing code into a directory of
+the harness and waits until it is told to end; then it passes when it is on its network and
+holds a fabric. The lamp is on no network. It is told its Wi-Fi network over Bluetooth
+(the network of the world the engine's tests give it) and is then reached over the network
+of the machine. The service is told to accept `unknown-root`, the finding of the lamp's test
+credentials.
+
+| Test | What it proves |
+|---|---|
+| `test_the_service_commissions_a_lamp_over_bluetooth[cli-default-network]` | the state says Bluetooth is available on the configured adapter; `nodes discover --over bluetooth` finds the lamp with the medium `bluetooth`; `nodes commission` with the pairing code on standard input commissions it with the network of `[controller.wifi]`, whose password is in a file; the steps `connecting-bluetooth`, `configuring-network` and `joining-network` are reported; the node is then subscribed over the network and its on/off state is read; the lamp confirms that it joined and holds a fabric; neither the pairing code nor the name or password of the network is in a line of the service's log or in an answer |
+| `test_the_service_commissions_a_lamp_over_bluetooth[cli-own-network]` | the same with `--wifi-ssid` and `--wifi-password-file` |
+| `test_the_service_commissions_a_lamp_over_bluetooth[api-own-network]` | the same through `POST /controller/discover` and `POST /controller/commissioning` with `wifi` in the body |
+| `test_a_wrong_wifi_password_is_refused_by_name[cli-own-network]`, `[api-own-network]` | a password the lamp's network does not have ends the commissioning with `network_refused` (kind `wifi`), no node is left, the lamp still advertises over Bluetooth, and nothing of it was logged. The commissioning after a refusal is not shown here: `bluezoo` cannot connect a second time to a device it was connected to; the engine's own tests have it |
+| `test_bluetooth_that_is_not_there_is_named_and_used_when_it_comes` | on a bus without a Bluetooth service the service starts, logs once that Bluetooth is not available, and its state says `service-unreachable` through the command line and the API; a search goes on over the network, and a search or a commissioning over Bluetooth alone is refused with `bluetooth_unavailable` and the reason (exit code 1, `503`); when the Bluetooth service starts without an adapter the reason becomes `no-adapter`; when an adapter is added Bluetooth is available and a search over it runs, all without a restart of the service; when the adapter is removed and the Bluetooth service stops, the reasons come back; the service stops cleanly |
+| `test_a_bus_that_refuses_the_service_is_named` | on a bus whose policy lets nobody call the Bluetooth service the state says `access-denied`, a search goes on over the network and Bluetooth alone is refused with that reason |
+
+The binary is `INTEROP_SERVICE_DUT`, which must then have been built with
+`--features role-controller,mgmt-api,ble`; without the variable the fixture builds it. Ports:
+5566 (UDP) and 5567 (API). The scenario needs `dbus-daemon`, `dbus-send` and `bluezoo`; without
+them it skips, and fails with `INTEROP_REQUIRE_DOCKER=1`. Logs:
+`logs/controller-service-bluetooth/`.
 
 ### A node with several hundred bridged devices
 
@@ -378,7 +408,8 @@ may have, asks its devices for a maximum interval of 5 seconds and holds one nod
 (`max_nodes = 1`), which makes the limit observable with one further device. A second service
 on its own port trusts nothing, for the attestation scenario. The ledger is switched off in
 both: no scenario talks to the public ledger. The binary is `INTEROP_SERVICE_DUT`, which must
-have been built with `--features role-controller,mgmt-api`; without the variable the fixture
+have been built with `--features role-controller,mgmt-api` (CI adds `ble` for the Bluetooth
+scenario; without a `[bluetooth]` section that changes nothing); without the variable the fixture
 builds it. Ports: 5562 (UDP) and 5563 (API on the loopback address) for the service, 5564 for
 the strict one.
 

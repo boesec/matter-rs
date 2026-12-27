@@ -254,6 +254,10 @@ every search: an adapter that is plugged in later, or a BlueZ that is started la
 without a restart of the service. A request that looks on the network as well goes on there; one that
 asks for Bluetooth alone (`--over bluetooth`) is refused with `bluetooth_unavailable` and
 the same reason. The service switches the adapter on when it searches, and does not switch it off.
+Most systems start BlueZ on demand: there a BlueZ that was only stopped
+(`systemctl stop bluetooth`) is started again by the next request of the service, and only a
+disabled one stays away and is reported as `service-unreachable`. A search in the first second
+after BlueZ started can fail once because the adapter is still being switched on; the next one works.
 
 **The rights of the service.** The service opens no Bluetooth socket and no device itself, so
 the hardened unit needs nothing more for it. It needs the right to talk to BlueZ over the
