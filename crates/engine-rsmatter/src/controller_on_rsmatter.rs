@@ -526,7 +526,7 @@ impl Fixture {
 
     /// A fixture whose engine has `radio` and not the fake one; nothing is in the range of
     /// its `air`, which is only the world a device joins.
-    #[cfg(feature = "ble")]
+    #[cfg(all(feature = "ble", target_os = "linux"))]
     pub(crate) fn on_radio(radio: Arc<dyn crate::ble::Radio>) -> Self {
         let engine = RsMatterEngine::new()
             .with_controller_subscriptions(SUBSCRIPTIONS)

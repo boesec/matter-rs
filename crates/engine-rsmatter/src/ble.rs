@@ -39,10 +39,10 @@ use std::pin::Pin;
 
 use matter_rs_engine::BluetoothFault;
 
-#[cfg(feature = "ble")]
+#[cfg(all(feature = "ble", target_os = "linux"))]
 mod bluez;
 
-#[cfg(feature = "ble")]
+#[cfg(all(feature = "ble", target_os = "linux"))]
 pub use bluez::BluezRadio;
 
 /// The 16-bit UUID of the Matter service a commissionable device advertises and serves.

@@ -239,7 +239,10 @@ Library crates carry only the features that the binary forwards to them, plus `s
 `no_std` tier. The engine facade and the rs-matter engine have one more each, `controller`: the controller
 contract, which the controller role crate turns on, and its implementation on the node, which
 `role-controller` turns on, so that a build without `role-controller` contains nothing of
-either. The binary builds with its defaults, with
+either. The rs-matter engine has two more for Bluetooth, both off by default and not yet forwarded by
+the binary: `ble-transport`, the commissioning over Bluetooth and the radio seam, without a new
+dependency, and `ble`, the radio of this machine through BlueZ over D-Bus (Linux; elsewhere the
+feature adds nothing beyond `ble-transport`). The binary builds with its defaults, with
 `--no-default-features --features role-bridge` and with
 `--no-default-features --features role-controller`; CI tests all three, so that a minimal build
 selects only its own features.

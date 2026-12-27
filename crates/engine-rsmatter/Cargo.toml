@@ -32,7 +32,7 @@ controller = [
 # needs only this. Off by default: a build without it contains nothing of Bluetooth.
 ble-transport = ["controller"]
 # The radio of this machine behind the seam: BlueZ over D-Bus, with rs-matter's `zbus`
-# proxies. Linux only. Off by default, so that a build without it links no D-Bus code.
+# proxies. Linux only: elsewhere it adds no radio. Off by default, so that a build without it links no D-Bus code.
 ble = ["ble-transport", "rs-matter/zbus", "dep:futures-lite"]
 
 [dependencies]

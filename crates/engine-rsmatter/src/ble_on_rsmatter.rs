@@ -474,7 +474,7 @@ fn bluetooth_logs_contain_no_secret() {
 }
 
 /// The variable that names the bus of the test below.
-#[cfg(feature = "ble")]
+#[cfg(all(feature = "ble", target_os = "linux"))]
 const BLUEZ_BUS: &str = "MATTER_RS_TEST_BLUEZ_BUS";
 
 /// The radio of this machine for real, as far as the engine can tell: the engine talks to a
@@ -483,7 +483,7 @@ const BLUEZ_BUS: &str = "MATTER_RS_TEST_BLUEZ_BUS";
 /// `bluezoo` with two virtual adapters on a bus of its own, so no Bluetooth hardware and
 /// no Bluetooth of the machine is touched: the test takes its bus from the environment and
 /// never falls back to the system bus.
-#[cfg(feature = "ble")]
+#[cfg(all(feature = "ble", target_os = "linux"))]
 #[test]
 #[ignore = "needs bluezoo with two virtual adapters on a private bus, named in MATTER_RS_TEST_BLUEZ_BUS"]
 fn a_lamp_is_commissioned_through_the_bluetooth_service_of_linux() {

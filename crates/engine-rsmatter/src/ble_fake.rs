@@ -519,13 +519,13 @@ struct LampShared {
     joined: AtomicBool,
     kind: LampKind,
     /// Where the lamp's Bluetooth is when it is not the fake radio.
-    #[cfg(feature = "ble")]
+    #[cfg(all(feature = "ble", target_os = "linux"))]
     bluez: Option<OnBluez>,
 }
 
 /// The Bluetooth of a lamp that is a peripheral of a `BlueZ`: rs-matter's own GATT
 /// peripheral, on the adapter `adapter` of the service on the bus at `bus`.
-#[cfg(feature = "ble")]
+#[cfg(all(feature = "ble", target_os = "linux"))]
 #[derive(Clone)]
 pub(crate) struct OnBluez {
     pub(crate) bus: String,
@@ -545,14 +545,14 @@ impl BluetoothLamp {
         Self::build(
             air,
             kind,
-            #[cfg(feature = "ble")]
+            #[cfg(all(feature = "ble", target_os = "linux"))]
             None,
         )
     }
 
     /// Builds a lamp whose Bluetooth is a peripheral of a `BlueZ` instead of the fake
     /// radio. Its network is still the world of `air`.
-    #[cfg(feature = "ble")]
+    #[cfg(all(feature = "ble", target_os = "linux"))]
     pub(crate) fn on_bluez(air: &Arc<Air>, kind: LampKind, bluez: OnBluez) -> Self {
         Self::build(air, kind, Some(bluez))
     }
@@ -560,7 +560,7 @@ impl BluetoothLamp {
     fn build(
         air: &Arc<Air>,
         kind: LampKind,
-        #[cfg(feature = "ble")] bluez: Option<OnBluez>,
+        #[cfg(all(feature = "ble", target_os = "linux"))] bluez: Option<OnBluez>,
     ) -> Self {
         let identity = identity("bluetooth-lamp");
         let [low, high] = identity.discriminator.to_le_bytes();
@@ -585,9 +585,9 @@ impl BluetoothLamp {
             written: Pipe::default(),
             indicated: Pipe::default(),
         });
-        #[cfg(feature = "ble")]
+        #[cfg(all(feature = "ble", target_os = "linux"))]
         let in_range = bluez.is_none();
-        #[cfg(not(feature = "ble"))]
+        #[cfg(not(all(feature = "ble", target_os = "linux")))]
         let in_range = true;
         if in_range {
             lock(&air.antennas).push(Arc::clone(&antenna));
@@ -600,7 +600,7 @@ impl BluetoothLamp {
             // A cable is plugged in from the start.
             joined: AtomicBool::new(kind.network == LightNetwork::Cable),
             kind,
-            #[cfg(feature = "ble")]
+            #[cfg(all(feature = "ble", target_os = "linux"))]
             bluez,
         });
         let thread_shared = Arc::clone(&shared);
@@ -1021,7 +1021,7 @@ where
         }
     };
     let radio = async {
-        #[cfg(feature = "ble")]
+        #[cfg(all(feature = "ble", target_os = "linux"))]
         if let Some(side) = &shared.bluez {
             use rs_matter::transport::network::btp::{AdvData, bluez};
             use rs_matter::utils::zbus;
