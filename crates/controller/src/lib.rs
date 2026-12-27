@@ -37,6 +37,9 @@
 //! - **Other administrators** ([`admin`]): what removing another administrator from a device
 //!   needs before the device is told: a confirmation that names the entry by more than its
 //!   index, a list read just now, and that the entry is not the controller's own.
+//! - **Thread networks** ([`thread`], Cargo feature `thread`): the datasets of the Thread
+//!   networks the operator imported, kept as secrets, the border routers that announce
+//!   themselves, and why a device that joined a Thread network is not reached.
 //!
 //! # Example
 //!
@@ -82,6 +85,8 @@ mod error;
 mod node_id;
 pub mod registry;
 pub mod subscription;
+#[cfg(feature = "thread")]
+pub mod thread;
 
 pub use admin::AdminConfirmation;
 pub use error::Error;
