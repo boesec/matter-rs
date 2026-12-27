@@ -175,8 +175,7 @@ impl Bluetooth {
                 "no handshake to begin with",
             ))));
         }
-        link.write(buffer[..len].to_vec()).await?;
-        link.subscribe().await?;
+        link.begin(buffer[..len].to_vec()).await?;
 
         let incoming = async {
             loop {
