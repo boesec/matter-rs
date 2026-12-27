@@ -550,10 +550,10 @@ mod tests {
         let engine = RsMatterEngine::new();
         let capabilities = engine.capabilities();
         assert_eq!(capabilities.max_endpoints, Some(DEFAULT_ENDPOINT_CAPACITY));
-        // One place of rs-matter's five is the controller's when it is built in.
-        let fabrics = if cfg!(feature = "controller") { 4 } else { 5 };
+        // One place of the 16 is the controller's when it is built in.
+        let fabrics = if cfg!(feature = "controller") { 15 } else { 16 };
         assert_eq!(capabilities.max_fabrics, Some(fabrics));
-        assert_eq!(capabilities.max_subscriptions, Some(15));
+        assert_eq!(capabilities.max_subscriptions, Some(48));
         assert!(!capabilities.enhanced_window);
         assert_eq!(engine.response_timeout, DEFAULT_RESPONSE_TIMEOUT);
 

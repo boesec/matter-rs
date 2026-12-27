@@ -14,6 +14,25 @@ features or versions.
 - Only one commissioning window can be open at a time. Close the bridge's own window
   (`matter-rs commissioning close`) before using an ecosystem's sharing feature.
 
+## How many ecosystems fit
+
+- A node takes 16 fabrics. An ecosystem usually needs one. In controller mode the node's own
+  controller has one of the 16.
+- Apple Home was seen to begin a second fabric right after its first, over the connection of the
+  first one. Count two places for it.
+- Every fabric is granted at least three subscriptions (48 in all) and three connections at the
+  same time. Reports go to four subscribers at a time; with more of them, one that is slow to
+  answer can hold up the others for up to about 45 seconds.
+- When all places are taken, a further ecosystem fails late in its setup: the bridge accepts its
+  root certificate and answers the next step, `AddNOC`, with the status `TableFull`. What the app
+  makes of that is up to the app. Remove the bridge from an ecosystem that no longer needs it to
+  free a place.
+- Versions before this limit took five fabrics. An update keeps the ecosystems and their
+  subscriptions. After going back to such a version with more than five, it serves the five that
+  joined first and leaves out the others; their records stay in the state directory, so they are
+  there again after the next update. To be safe, keep a copy of the state directory from before
+  an update.
+
 ## Home Assistant (Matter Server)
 
 - The Matter Server rejects the test certificate with the error "This device uses a test/development
@@ -39,4 +58,7 @@ features or versions.
 
 ## Apple Home
 
-Not tested yet.
+- Setting it up against a bridge that had four fabrics (December 2026, with a version that took
+  five) was only partly observed: Apple Home joined as the fifth, then began a second fabric,
+  which the bridge had no place for, and stopped. The bridge rolled that second one back.
+- Not tested yet with room for both.

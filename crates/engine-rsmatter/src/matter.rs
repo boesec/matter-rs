@@ -1,7 +1,10 @@
 //! The node's `Matter` object: how many sessions its table holds, and where it is built.
 //!
 //! rs-matter keeps every session of a node in one table of a fixed size inside the `Matter`
-//! object. A bridge has rs-matter's default of 16. A controller holds a session with every
+//! object. A bridge has 64: Matter grants every fabric three sessions, and the node takes 16
+//! fabrics (the features `max-sessions-64` and `max-fabrics-16` of the workspace manifest), so
+//! 48 is the least, and the rest is room for handshakes and for sessions whose peer is gone.
+//! rs-matter's default is 16, one for each fabric. A controller holds a session with every
 //! device it subscribes to, and for a moment two when both sides open one, so the feature
 //! `controller` selects the largest table the pinned rs-matter has, 256.
 //!
@@ -15,6 +18,7 @@
 use rs_matter::Matter;
 use rs_matter::dm::clusters::basic_info::BasicInfoConfig;
 use rs_matter::dm::clusters::dev_att::DeviceAttestation;
+use rs_matter::fabric::MAX_FABRICS;
 use rs_matter::pairing::DevCommData;
 use rs_matter::transport::network::mdns::MAX_MDNS_RESOLVES;
 use rs_matter::transport::session::MAX_SESSIONS;
@@ -23,12 +27,17 @@ use rs_matter::transport::session::MAX_SESSIONS;
 const SESSION_CAPACITY: usize = if cfg!(feature = "controller") {
     256
 } else {
-    16
+    64
 };
 
 // Checked by every build, not only by the tests: the size comes from a Cargo feature of
 // rs-matter, so a feature that got lost, or one enabled for a bridge by something else in the
 // dependency graph, would change it silently.
+const _: () = assert!(
+    MAX_FABRICS == 16 && MAX_SESSIONS / MAX_FABRICS >= 3,
+    "rs-matter has not the fabrics this build needs, or too few sessions for them"
+);
+
 const _: () = assert!(
     MAX_SESSIONS == SESSION_CAPACITY,
     "rs-matter's session table has not the size this build needs"
@@ -44,7 +53,7 @@ const _: () = assert!(
 );
 
 /// The node's `Matter` object as its owner holds it: on the heap, because the controller's
-/// session table makes it about five times as large as a bridge's.
+/// session table makes it about twice as large as a bridge's.
 #[cfg(feature = "controller")]
 pub(crate) type OwnedMatter<'a> = Box<Matter<'a>>;
 /// The node's `Matter` object as its owner holds it.
@@ -91,12 +100,12 @@ mod tests {
 
     use super::{OwnedMatter, new_matter};
 
-    /// The sessions a node must hold at once: 256 with the controller, 16 without. Written out
+    /// The sessions a node must hold at once: 256 with the controller, 64 without. Written out
     /// here and not taken from the constant under test.
     #[cfg(feature = "controller")]
     const EXPECTED: usize = 256;
     #[cfg(not(feature = "controller"))]
-    const EXPECTED: usize = 16;
+    const EXPECTED: usize = 64;
 
     fn node() -> OwnedMatter<'static> {
         new_matter(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, 5540)
@@ -124,12 +133,12 @@ mod tests {
         assert_eq!(fill(&node()), EXPECTED);
     }
 
-    /// Every fabric is told its share of the session table, over rs-matter's five fabrics.
+    /// Every fabric is told its share of the session table, over the 16 fabrics.
     #[test]
     fn the_share_of_a_fabric_follows_the_capacity() {
         assert_eq!(
             usize::from(CapabilityMinima::new().case_sessions_per_fabric),
-            EXPECTED / 5
+            EXPECTED / 16
         );
     }
 

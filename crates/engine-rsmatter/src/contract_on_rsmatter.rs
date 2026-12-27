@@ -309,8 +309,8 @@ fn configured_capacity_is_reported() {
     let expected = Capabilities {
         max_endpoints: Some(2),
         // One place of rs-matter's fabric table is the controller's when it is built in.
-        max_fabrics: Some(if cfg!(feature = "controller") { 4 } else { 5 }),
-        max_subscriptions: Some(15),
+        max_fabrics: Some(if cfg!(feature = "controller") { 15 } else { 16 }),
+        max_subscriptions: Some(48),
         enhanced_window: false,
     };
     assert_eq!(Engine::capabilities(&engine), expected);
@@ -422,8 +422,9 @@ fn several_hundred_endpoints_fit_a_capacity_sized_for_them() {
     stop(&*node);
 }
 
-/// Installs a fabric into `storage` the way a commissioner would leave it: a root CA, a node
-/// operational certificate signed by it and the fabric record under rs-matter's keys.
+/// Installs a fabric into `storage`, beside those it has, the way a commissioner would leave
+/// it: a root CA, a node operational certificate signed by it and the fabric record under
+/// rs-matter's keys.
 pub(crate) fn install_fabric(storage: &Arc<dyn Storage>, fabric_id: u64, node_id: u64) -> u8 {
     const IPK: [u8; 16] = [0x5a; 16];
 
@@ -452,8 +453,15 @@ pub(crate) fn install_fabric(storage: &Arc<dyn Storage>, fabric_id: u64, node_id
     // A node object only for its fabric table and persistence; it never runs.
     let matter = new_matter(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, 5540);
     let index = Arc::new(KeyIndex::load(Arc::clone(storage)).expect("key index"));
-    let kv = matter.kv(FacadeKvStore::new(Arc::clone(storage), index));
+    let kv = matter.kv(FacadeKvStore::new(Arc::clone(storage), Arc::clone(&index)));
     matter.with_state(|state| {
+        state
+            .fabrics
+            .load_persist(
+                FacadeKvStore::new(Arc::clone(storage), index),
+                &mut [0_u8; 4096],
+            )
+            .expect("the fabrics of the storage");
         let fabric = state
             .fabrics
             .add(
@@ -468,9 +476,14 @@ pub(crate) fn install_fabric(storage: &Arc<dyn Storage>, fabric_id: u64, node_id
             )
             .expect("fabric added");
         let index = fabric.fab_idx();
+        // No two fabrics of a node have the same label.
+        let label = match state.fabrics.iter().count() {
+            1 => String::from("contract"),
+            count => format!("contract {count}"),
+        };
         let fabric = state
             .fabrics
-            .update_label(index, "contract")
+            .update_label(index, &label)
             .expect("label set");
         let mut persist = FabricPersist::new(&kv);
         persist.store(fabric).expect("fabric stored");
