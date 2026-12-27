@@ -71,8 +71,23 @@
 //!   [`ControllerEvent::Stopped`], after which every method fails with [`Error::NotRunning`].
 //! - **One node never blocks another.** While a device is unreachable or being commissioned,
 //!   requests to other devices are served.
-//! - **Secrets stay secret.** Pairing codes and passcodes enter as [`Secret`] and appear in no
-//!   error, event or `Debug` output.
+//! - **Secrets stay secret.** Pairing codes, passcodes, Wi-Fi passwords and Thread datasets
+//!   enter as [`Secret`] and appear in no error, event or `Debug` output.
+//! - **Bluetooth is a second way to a device, and optional.** A commissioning says where the
+//!   device is looked for ([`SearchOver`]): on the network, over Bluetooth, or both. A device
+//!   found over Bluetooth is not on the network yet; it is given the network the
+//!   [`CommissioningOptions`] offer for its kind ([`NetworkCredentials`]) and joins it before
+//!   it is looked for under its new identity. A device that needs a network nobody offered is
+//!   refused with [`Error::NetworkCredentialsMissing`] before anything of the fabric is
+//!   installed on it; a device that does not take or cannot join the network it is given is
+//!   [`Error::NetworkRefused`]. A device with a cable needs no network and gets none. An
+//!   engine without Bluetooth, or whose radio is gone, says so
+//!   ([`ControllerRunning::bluetooth`]): a commissioning over Bluetooth alone fails with
+//!   [`Error::BluetoothUnavailable`] before it reports a step, one over both goes on over
+//!   the network. A device nobody found where Bluetooth was looked at is
+//!   [`Error::DeviceNotFound`]. One commissioning uses the radio at a time; a further one
+//!   waits for its turn. A commissioning that ends, however it ends, leaves no scan and no
+//!   connection behind.
 //! - **Capacity is reported, not hidden.** [`ControllerEngine::controller_capabilities`] states
 //!   the limits; an operation beyond one fails with [`Error::CapacityExceeded`] and changes
 //!   nothing.
@@ -154,7 +169,7 @@ pub trait ControllerRunning: Send + Sync {
     fn fabric(&self) -> BoxFuture<'_, Result<ControllerFabricInfo, Error>>;
 
     /// Looks for commissionable devices on the network for `window` and returns those that
-    /// fit `filter`.
+    /// fit `filter`: [`discover_over`](ControllerRunning::discover_over) the network.
     ///
     /// # Errors
     ///
@@ -163,7 +178,34 @@ pub trait ControllerRunning: Send + Sync {
         &self,
         filter: CommissionableFilter,
         window: Duration,
+    ) -> BoxFuture<'_, Result<Vec<Commissionable>, Error>> {
+        self.discover_over(filter, window, SearchOver::Network)
+    }
+
+    /// Looks for commissionable devices for `window` where `search` says and returns those
+    /// that fit `filter`. Each device says how it was seen ([`Commissionable::medium`]); a
+    /// device seen both ways is listed for each. Looking over both goes on over the network
+    /// when Bluetooth is not available.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::BluetoothUnavailable`] when only Bluetooth was asked for and the engine has
+    /// none or its radio is gone, [`Error::NotRunning`] after `stop`.
+    fn discover_over(
+        &self,
+        filter: CommissionableFilter,
+        window: Duration,
+        search: SearchOver,
     ) -> BoxFuture<'_, Result<Vec<Commissionable>, Error>>;
+
+    /// Whether the controller can use Bluetooth right now, and why not when it cannot. The
+    /// engine asks its radio; nothing is cached, so a radio that was plugged in later is
+    /// seen.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotRunning`] after `stop`.
+    fn bluetooth(&self) -> BoxFuture<'_, Result<BluetoothState, Error>>;
 
     /// Commissions the device `target` names into the controller's fabric as `node`.
     ///
@@ -188,6 +230,32 @@ pub trait ControllerRunning: Send + Sync {
         target: PairingTarget,
         node: NodeId,
         policy: AttestationPolicy,
+    ) -> BoxFuture<'_, Result<CommissionedNode, Error>> {
+        self.commission_with(target, node, policy, CommissioningOptions::default())
+    }
+
+    /// Commissions the device `target` names as [`commission`](ControllerRunning::commission)
+    /// does, looking for it where `options` say and giving it the network they offer when it
+    /// was found over Bluetooth and needs one.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`commission`](ControllerRunning::commission), and:
+    /// [`Error::InvalidRequest`] for a device at an address that is to be looked for over
+    /// Bluetooth only, and for network credentials no device could take (an empty network
+    /// name or dataset, a name or password of a length Wi-Fi does not have),
+    /// [`Error::BluetoothUnavailable`] when only Bluetooth was asked for and the engine has
+    /// none or its radio is gone, [`Error::DeviceNotFound`] when Bluetooth was looked at and
+    /// no device with the discriminator of the pairing code was seen,
+    /// [`Error::NetworkCredentialsMissing`] for a device that needs a network of a kind the
+    /// options do not offer, [`Error::NetworkRefused`] for a device that did not take the
+    /// network or did not join it.
+    fn commission_with(
+        &self,
+        target: PairingTarget,
+        node: NodeId,
+        policy: AttestationPolicy,
+        options: CommissioningOptions,
     ) -> BoxFuture<'_, Result<CommissionedNode, Error>>;
 
     /// Cancels the commissioning of `node` that is in progress; its
@@ -518,8 +586,313 @@ pub struct Commissionable {
     pub device_type: Option<DeviceTypeId>,
     /// The device name, when announced.
     pub device_name: Option<String>,
-    /// The kind of commissioning window the device has open.
+    /// The kind of commissioning window the device has open. An advertisement over Bluetooth
+    /// does not say which; a device seen there is listed with [`Window::Basic`], the window
+    /// of a device that is not on a network yet.
     pub window: Window,
+    /// How the device was seen. A device seen over Bluetooth has no addresses, and its
+    /// instance name is the name the radio knows it by.
+    pub medium: Medium,
+}
+
+/// Where the controller looks for a commissionable device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SearchOver {
+    /// On the IP network, over DNS-SD: a device that is on the network already.
+    #[default]
+    Network,
+    /// Over Bluetooth LE: a device that is not on a network yet.
+    Bluetooth,
+    /// Both at once; the device is commissioned where it is found first.
+    Both,
+}
+
+impl SearchOver {
+    /// Whether the network is looked at.
+    #[must_use]
+    pub const fn network(self) -> bool {
+        matches!(self, Self::Network | Self::Both)
+    }
+
+    /// Whether Bluetooth is looked at.
+    #[must_use]
+    pub const fn bluetooth(self) -> bool {
+        matches!(self, Self::Bluetooth | Self::Both)
+    }
+
+    /// A short, stable name for logs and messages.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Network => "network",
+            Self::Bluetooth => "bluetooth",
+            Self::Both => "both",
+        }
+    }
+}
+
+impl fmt::Display for SearchOver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// How a commissionable device was seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Medium {
+    /// On the IP network, by its DNS-SD announcement.
+    Network,
+    /// Over Bluetooth LE, by its advertisement.
+    Bluetooth,
+}
+
+impl Medium {
+    /// A short, stable name for logs and messages.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Network => "network",
+            Self::Bluetooth => "bluetooth",
+        }
+    }
+}
+
+impl fmt::Display for Medium {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// The kind of network a device joins with credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum NetworkKind {
+    /// Wi-Fi.
+    Wifi,
+    /// Thread.
+    Thread,
+}
+
+impl NetworkKind {
+    /// A short, stable name for logs and messages.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Wifi => "wifi",
+            Self::Thread => "thread",
+        }
+    }
+}
+
+impl fmt::Display for NetworkKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// The longest name a Wi-Fi network has, in bytes.
+pub const MAX_WIFI_SSID_LEN: usize = 32;
+
+/// The longest password of a Wi-Fi network, in bytes: a key of 64 hexadecimal digits.
+pub const MAX_WIFI_PASSWORD_LEN: usize = 64;
+
+/// The longest Thread operational dataset, in bytes.
+pub const MAX_THREAD_DATASET_LEN: usize = 254;
+
+/// A network a device is given while it is commissioned over Bluetooth.
+///
+/// The password and the dataset are secrets, and the name of a Wi-Fi network says where
+/// somebody lives: the `Debug` output shows none of them, and the engine logs none of them.
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NetworkCredentials {
+    /// A Wi-Fi network.
+    Wifi {
+        /// The name of the network, 1 to [`MAX_WIFI_SSID_LEN`] bytes.
+        ssid: Secret<String>,
+        /// The password, at most [`MAX_WIFI_PASSWORD_LEN`] bytes; empty for an open network.
+        password: Secret<String>,
+    },
+    /// A Thread network.
+    Thread {
+        /// The active operational dataset as the TLVs a border router hands out, 1 to
+        /// [`MAX_THREAD_DATASET_LEN`] bytes. It contains the network key.
+        dataset: Secret<Vec<u8>>,
+    },
+}
+
+impl NetworkCredentials {
+    /// A Wi-Fi network by its name and password.
+    #[must_use]
+    pub fn wifi(ssid: impl Into<String>, password: impl Into<String>) -> Self {
+        Self::Wifi {
+            ssid: Secret::new(ssid.into()),
+            password: Secret::new(password.into()),
+        }
+    }
+
+    /// A Thread network by its active operational dataset.
+    #[must_use]
+    pub fn thread(dataset: impl Into<Vec<u8>>) -> Self {
+        Self::Thread {
+            dataset: Secret::new(dataset.into()),
+        }
+    }
+
+    /// The kind of network the credentials are for.
+    #[must_use]
+    pub const fn kind(&self) -> NetworkKind {
+        match self {
+            Self::Wifi { .. } => NetworkKind::Wifi,
+            Self::Thread { .. } => NetworkKind::Thread,
+        }
+    }
+
+    /// Whether a device could take the credentials at all.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidRequest`] naming what is wrong, never the value: an empty or too long
+    /// network name, a too long password, an empty or too long dataset.
+    pub fn check(&self) -> Result<(), Error> {
+        let invalid = |reason: &str| Error::InvalidRequest {
+            reason: String::from(reason),
+        };
+        match self {
+            Self::Wifi { ssid, password } => {
+                let ssid = ssid.expose().len();
+                if ssid == 0 || ssid > MAX_WIFI_SSID_LEN {
+                    return Err(invalid("the name of a Wi-Fi network has 1 to 32 bytes"));
+                }
+                if password.expose().len() > MAX_WIFI_PASSWORD_LEN {
+                    return Err(invalid(
+                        "the password of a Wi-Fi network has at most 64 bytes",
+                    ));
+                }
+            }
+            Self::Thread { dataset } => {
+                let dataset = dataset.expose().len();
+                if dataset == 0 || dataset > MAX_THREAD_DATASET_LEN {
+                    return Err(invalid("a Thread dataset has 1 to 254 bytes"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for NetworkCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Not derived: the derived output would show how the fields are called and nothing
+        // else, and this says the same in one word that cannot grow a field by accident.
+        match self {
+            Self::Wifi { .. } => f.write_str("Wifi([REDACTED])"),
+            Self::Thread { .. } => f.write_str("Thread([REDACTED])"),
+        }
+    }
+}
+
+/// How a device is commissioned beyond its pairing target: where it is looked for and which
+/// networks it may be given. The default looks on the network and offers none, which is a
+/// commissioning as [`ControllerRunning::commission`] does it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct CommissioningOptions {
+    /// Where the device is looked for.
+    pub search: SearchOver,
+    /// The networks on offer. A device found over Bluetooth is given the first one of the
+    /// kind it joins; a device that is on the network already, or has a cable, gets none.
+    pub networks: Vec<NetworkCredentials>,
+}
+
+impl CommissioningOptions {
+    /// Looks on the network and offers no network.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Looks for the device where `search` says.
+    #[must_use]
+    pub fn over(mut self, search: SearchOver) -> Self {
+        self.search = search;
+        self
+    }
+
+    /// Offers `network` to a device that needs one of its kind.
+    #[must_use]
+    pub fn with_network(mut self, network: NetworkCredentials) -> Self {
+        self.networks.push(network);
+        self
+    }
+
+    /// The first network of `kind` on offer.
+    #[must_use]
+    pub fn network(&self, kind: NetworkKind) -> Option<&NetworkCredentials> {
+        self.networks.iter().find(|network| network.kind() == kind)
+    }
+
+    /// Whether the options ask for something a device could take.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidRequest`], see [`NetworkCredentials::check`].
+    pub fn check(&self) -> Result<(), Error> {
+        self.networks.iter().try_for_each(NetworkCredentials::check)
+    }
+}
+
+/// Why the controller cannot use Bluetooth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum BluetoothFault {
+    /// The engine has no Bluetooth: it was built without it, or the product gave it no
+    /// radio.
+    NotSupported,
+    /// The machine has no Bluetooth adapter, or not the one that was named.
+    NoAdapter,
+    /// The Bluetooth service of the system does not answer.
+    ServiceUnreachable,
+    /// The system does not let this process use Bluetooth.
+    AccessDenied,
+    /// The radio failed for another reason; the engine's log has the details.
+    Failed,
+}
+
+impl BluetoothFault {
+    /// A short, stable name for logs and messages.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::NotSupported => "not-supported",
+            Self::NoAdapter => "no-adapter",
+            Self::ServiceUnreachable => "service-unreachable",
+            Self::AccessDenied => "access-denied",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+impl fmt::Display for BluetoothFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NotSupported => "this controller has no Bluetooth",
+            Self::NoAdapter => "no Bluetooth adapter was found",
+            Self::ServiceUnreachable => "the Bluetooth service of the system does not answer",
+            Self::AccessDenied => "the system does not let this process use Bluetooth",
+            Self::Failed => "the Bluetooth radio failed",
+        })
+    }
+}
+
+/// Whether the controller can use Bluetooth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BluetoothState {
+    /// A radio is there and answers.
+    Ready,
+    /// Bluetooth cannot be used, and why.
+    Unavailable(BluetoothFault),
 }
 
 /// How the controller finds and authenticates the device it commissions.
@@ -543,13 +916,16 @@ pub enum PairingTarget {
 /// A step of commissioning a device, in the order the steps are taken.
 ///
 /// The order follows the commissioning flow of the Matter Core Specification
-/// ("Commissioning Flows") for a device that is already on the IP network; the comparison of
-/// two steps is that order.
+/// ("Commissioning Flows"); the comparison of two steps is that order. A device that is on
+/// the IP network already takes none of the steps that name Bluetooth or a network to join,
+/// and a device with a cable that is commissioned over Bluetooth none of the latter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum CommissioningStep {
-    /// Looking for the device on the network.
+    /// Looking for the device, on the network, over Bluetooth or both.
     Discovering,
+    /// Connecting to the device over Bluetooth. Only for a device found there.
+    ConnectingBluetooth,
     /// Establishing the passcode-authenticated session.
     EstablishingPase,
     /// Reading what the device says about itself and its commissioning state.
@@ -564,6 +940,12 @@ pub enum CommissioningStep {
     RequestingCsr,
     /// Installing the fabric's root certificate and the device's operational certificate.
     InstallingCredentials,
+    /// Giving the device the network it is to join. Only for a device found over Bluetooth
+    /// that needs one.
+    ConfiguringNetwork,
+    /// Telling the device to join that network. Only after
+    /// [`ConfiguringNetwork`](Self::ConfiguringNetwork).
+    JoiningNetwork,
     /// Finding the device under its new operational identity.
     FindingOperational,
     /// Establishing the certificate-authenticated session.
@@ -574,8 +956,9 @@ pub enum CommissioningStep {
 
 impl CommissioningStep {
     /// Every step in order.
-    pub const ALL: [CommissioningStep; 11] = [
+    pub const ALL: [CommissioningStep; 14] = [
         Self::Discovering,
+        Self::ConnectingBluetooth,
         Self::EstablishingPase,
         Self::ReadingDeviceInfo,
         Self::ArmingFailSafe,
@@ -583,16 +966,35 @@ impl CommissioningStep {
         Self::VerifyingAttestation,
         Self::RequestingCsr,
         Self::InstallingCredentials,
+        Self::ConfiguringNetwork,
+        Self::JoiningNetwork,
         Self::FindingOperational,
         Self::EstablishingCase,
         Self::Completing,
     ];
+
+    /// Whether only a device found over Bluetooth takes the step.
+    #[must_use]
+    pub const fn is_bluetooth_only(self) -> bool {
+        matches!(
+            self,
+            Self::ConnectingBluetooth | Self::ConfiguringNetwork | Self::JoiningNetwork
+        )
+    }
+
+    /// Whether the step gives a device its network: taken only by a device found over
+    /// Bluetooth that joins a network with credentials.
+    #[must_use]
+    pub const fn is_network_setup(self) -> bool {
+        matches!(self, Self::ConfiguringNetwork | Self::JoiningNetwork)
+    }
 
     /// A short, stable name for logs and messages.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Discovering => "discovering",
+            Self::ConnectingBluetooth => "connecting-bluetooth",
             Self::EstablishingPase => "establishing-pase",
             Self::ReadingDeviceInfo => "reading-device-info",
             Self::ArmingFailSafe => "arming-fail-safe",
@@ -600,6 +1002,8 @@ impl CommissioningStep {
             Self::VerifyingAttestation => "verifying-attestation",
             Self::RequestingCsr => "requesting-csr",
             Self::InstallingCredentials => "installing-credentials",
+            Self::ConfiguringNetwork => "configuring-network",
+            Self::JoiningNetwork => "joining-network",
             Self::FindingOperational => "finding-operational",
             Self::EstablishingCase => "establishing-case",
             Self::Completing => "completing",
@@ -1297,7 +1701,11 @@ mod tests {
         AttestationFinding, AttestationFindingKind, AttestationPolicy, AttributePath,
         Commissionable, CommissionableFilter, CommissioningStep, ConcreteAttributePath,
         ConcreteEventPath, ControllerCapabilities, Discriminator, EventPath, InvokeResult,
-        MAX_WINDOW_TIMEOUT, MIN_WINDOW_TIMEOUT, OpenedWindow, PairingTarget, PeerStatus,
+        MAX_WINDOW_TIMEOUT, MIN_WINDOW_TIMEOUT, Medium, OpenedWindow, PairingTarget, PeerStatus,
+    };
+    use super::{
+        BluetoothFault, BluetoothState, CommissioningOptions, MAX_THREAD_DATASET_LEN,
+        MAX_WIFI_PASSWORD_LEN, MAX_WIFI_SSID_LEN, NetworkCredentials, NetworkKind, SearchOver,
     };
     use crate::engine::Window;
     use crate::id::{AttributeId, ClusterId, CommandId, EndpointId, EventId, ProductId, VendorId};
@@ -1420,6 +1828,109 @@ mod tests {
     }
 
     #[test]
+    fn the_bluetooth_steps_sit_where_a_commissioning_takes_them() {
+        use CommissioningStep::{
+            ConfiguringNetwork, ConnectingBluetooth, Discovering, EstablishingPase,
+            FindingOperational, InstallingCredentials, JoiningNetwork,
+        };
+
+        assert!(Discovering < ConnectingBluetooth && ConnectingBluetooth < EstablishingPase);
+        assert!(InstallingCredentials < ConfiguringNetwork);
+        assert!(ConfiguringNetwork < JoiningNetwork && JoiningNetwork < FindingOperational);
+        let only: Vec<_> = CommissioningStep::ALL
+            .into_iter()
+            .filter(|step| step.is_bluetooth_only())
+            .collect();
+        assert_eq!(
+            only,
+            [ConnectingBluetooth, ConfiguringNetwork, JoiningNetwork]
+        );
+        assert!(!ConnectingBluetooth.is_network_setup());
+        assert!(ConfiguringNetwork.is_network_setup() && JoiningNetwork.is_network_setup());
+        assert_eq!(ConnectingBluetooth.to_string(), "connecting-bluetooth");
+        assert_eq!(ConfiguringNetwork.to_string(), "configuring-network");
+        assert_eq!(JoiningNetwork.to_string(), "joining-network");
+    }
+
+    #[test]
+    fn network_credentials_never_show_what_they_hold() {
+        let wifi = NetworkCredentials::wifi("home-network", "correct horse");
+        let thread = NetworkCredentials::thread(vec![0x0e, 0x08, 0xde, 0xad, 0xbe, 0xef]);
+        let options = CommissioningOptions::new()
+            .over(SearchOver::Both)
+            .with_network(wifi.clone())
+            .with_network(thread.clone());
+
+        let shown = format!("{wifi:?} {thread:?} {options:?}");
+        for secret in [
+            "home-network",
+            "correct horse",
+            "222",
+            "0xde",
+            "de, ad",
+            "dead",
+        ] {
+            assert!(!shown.contains(secret), "{secret} in {shown}");
+        }
+        assert!(shown.contains("Wifi([REDACTED])") && shown.contains("Thread([REDACTED])"));
+        assert_eq!(wifi.kind(), NetworkKind::Wifi);
+        assert_eq!(thread.kind(), NetworkKind::Thread);
+        assert_eq!(options.network(NetworkKind::Thread), Some(&thread));
+        assert_eq!(CommissioningOptions::new().network(NetworkKind::Wifi), None);
+        assert_eq!(CommissioningOptions::new().search, SearchOver::Network);
+    }
+
+    #[test]
+    fn credentials_no_device_could_take_are_refused_without_naming_them() {
+        let refused = [
+            NetworkCredentials::wifi("", "hunter22"),
+            NetworkCredentials::wifi("s".repeat(MAX_WIFI_SSID_LEN + 1), "hunter22"),
+            NetworkCredentials::wifi("ssid-name", "p".repeat(MAX_WIFI_PASSWORD_LEN + 1)),
+            NetworkCredentials::thread(Vec::new()),
+            NetworkCredentials::thread(vec![0x5a; MAX_THREAD_DATASET_LEN + 1]),
+        ];
+        for network in refused {
+            let error = CommissioningOptions::new()
+                .with_network(network)
+                .check()
+                .unwrap_err();
+            let message = error.to_string();
+            assert!(matches!(error, crate::Error::InvalidRequest { .. }));
+            for secret in ["hunter22", "ssid-name", "ppp", "sss", "90", "5a"] {
+                assert!(!message.contains(secret), "{secret} in {message}");
+            }
+        }
+        let accepted = [
+            NetworkCredentials::wifi("s".repeat(MAX_WIFI_SSID_LEN), ""),
+            NetworkCredentials::wifi("s", "p".repeat(MAX_WIFI_PASSWORD_LEN)),
+            NetworkCredentials::thread(vec![0x5a; MAX_THREAD_DATASET_LEN]),
+        ];
+        for network in accepted {
+            assert_eq!(network.check(), Ok(()));
+        }
+    }
+
+    #[test]
+    fn where_to_look_and_what_failed_have_stable_names() {
+        assert!(SearchOver::Network.network() && !SearchOver::Network.bluetooth());
+        assert!(!SearchOver::Bluetooth.network() && SearchOver::Bluetooth.bluetooth());
+        assert!(SearchOver::Both.network() && SearchOver::Both.bluetooth());
+        assert_eq!(SearchOver::default(), SearchOver::Network);
+        assert_eq!(SearchOver::Both.to_string(), "both");
+        assert_eq!(Medium::Bluetooth.to_string(), "bluetooth");
+        assert_eq!(NetworkKind::Thread.to_string(), "thread");
+        assert_eq!(BluetoothFault::NoAdapter.name(), "no-adapter");
+        assert_eq!(
+            BluetoothState::Unavailable(BluetoothFault::AccessDenied),
+            BluetoothState::Unavailable(BluetoothFault::AccessDenied)
+        );
+        assert_ne!(
+            BluetoothState::Ready,
+            BluetoothState::Unavailable(BluetoothFault::NotSupported)
+        );
+    }
+
+    #[test]
     fn peer_status_keeps_unknown_codes() {
         let unknown = PeerStatus::new(0x82);
         assert_eq!(unknown.status(), None);
@@ -1488,6 +1999,7 @@ mod tests {
             device_type: None,
             device_name: None,
             window: Window::Basic,
+            medium: Medium::Network,
         };
         assert!(CommissionableFilter::default().fits(&device));
         let by_vendor = CommissionableFilter {

@@ -57,6 +57,10 @@ pub struct RsMatterEngine {
     floods: Option<crate::flood::Floods>,
     #[cfg(feature = "controller")]
     controller_subscriptions: usize,
+    #[cfg(feature = "ble-transport")]
+    radio: Option<Arc<dyn crate::ble::Radio>>,
+    #[cfg(feature = "ble-transport")]
+    bluetooth_scan_time: Option<Duration>,
     inner: Mutex<Inner>,
 }
 
@@ -85,6 +89,10 @@ impl RsMatterEngine {
             floods: None,
             #[cfg(feature = "controller")]
             controller_subscriptions: crate::controller::DEFAULT_CONTROLLER_SUBSCRIPTIONS,
+            #[cfg(feature = "ble-transport")]
+            radio: None,
+            #[cfg(feature = "ble-transport")]
+            bluetooth_scan_time: None,
             inner: Mutex::new(Inner {
                 shared: None,
                 thread: None,
@@ -113,6 +121,24 @@ impl RsMatterEngine {
     #[must_use]
     pub fn with_controller_subscriptions(mut self, subscriptions: usize) -> Self {
         self.controller_subscriptions = subscriptions;
+        self
+    }
+
+    /// Gives the controller its Bluetooth radio: devices that are not on the network yet are
+    /// then found and commissioned over it. Without one the controller has no Bluetooth and
+    /// says so. See [`crate::ble`].
+    #[cfg(feature = "ble-transport")]
+    #[must_use]
+    pub fn with_radio(mut self, radio: Arc<dyn crate::ble::Radio>) -> Self {
+        self.radio = Some(radio);
+        self
+    }
+
+    /// Sets how long a commissioning looks for its device over Bluetooth. For in-process
+    /// tests, where a device that is not there should not take half a minute.
+    #[cfg(all(test, feature = "ble-transport"))]
+    pub(crate) fn with_bluetooth_scan_time(mut self, time: Duration) -> Self {
+        self.bluetooth_scan_time = Some(time);
         self
     }
 
@@ -251,6 +277,10 @@ impl Engine for RsMatterEngine {
                     interfaces: self.interfaces.clone(),
                     #[cfg(test)]
                     floods: self.floods.clone(),
+                    #[cfg(feature = "ble-transport")]
+                    radio: self.radio.clone(),
+                    #[cfg(feature = "ble-transport")]
+                    bluetooth_scan_time: self.bluetooth_scan_time,
                 };
                 let thread_shared = Arc::clone(&shared);
                 let thread = thread::Builder::new()

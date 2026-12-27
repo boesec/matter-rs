@@ -48,6 +48,8 @@ use matter_rs_engine::{
     AttestationTrust, ControllerEvent, ControllerFabricInfo, ControllerIdentity, Error, NodeId,
     StopReason, Storage, SubscriptionId, SubscriptionLossCause,
 };
+#[cfg(not(feature = "ble-transport"))]
+use matter_rs_engine::{BluetoothFault, BluetoothState};
 use rs_matter::Matter;
 use rs_matter::crypto::{CanonPkcSecretKey, Crypto};
 use rs_matter::im::{ImStatusErrorCode, ReportContext, ReportDataHandler, ReportDataResp};
@@ -1066,22 +1068,45 @@ where
         Command::Discover {
             filter,
             window,
+            search,
             reply,
         } => ctx.tasks.spawn(0, async move {
-            let discovery = async { Ok(link.discover(filter, window).await) };
+            let discovery = link.discover_over(filter, window, search);
             controller
                 .set_up(reply, std::future::pending(), discovery)
                 .await;
         }),
+        #[cfg(feature = "ble-transport")]
+        Command::Bluetooth(reply) => ctx.tasks.spawn(0, async move {
+            // Asking the radio is no work for a slot: nothing is sent to any device.
+            let state = select(link.bluetooth.state(), reply.abandoned()).await;
+            if let Either::First(state) = state {
+                reply.complete(Ok(state));
+            }
+        }),
+        #[cfg(not(feature = "ble-transport"))]
+        Command::Bluetooth(reply) => reply.complete(Ok(BluetoothState::Unavailable(
+            BluetoothFault::NotSupported,
+        ))),
         Command::Commission {
             target,
             node,
             policy,
+            options,
             reply,
         } => {
             let prepared = if is_operational_node_id(node) {
-                Pairing::parse(&target)
-                    .and_then(|pairing| Ok((pairing, controller.begin_commissioning(node)?)))
+                options
+                    .check()
+                    .and_then(|()| Pairing::parse(&target))
+                    .and_then(|pairing| {
+                        if pairing.is_address() && !options.search.network() {
+                            return Err(invalid(
+                                "a device at an address is not looked for over Bluetooth",
+                            ));
+                        }
+                        Ok((pairing, controller.begin_commissioning(node)?))
+                    })
             } else {
                 Err(invalid("the node id is no operational node id"))
             };
@@ -1094,7 +1119,8 @@ where
                         cancel.wait().await;
                         Error::CommissioningCancelled(node)
                     };
-                    let work = commission::commission(link, pairing, node, &policy, &cancel);
+                    let work =
+                        commission::commission(link, pairing, node, &policy, &options, &cancel);
                     controller.set_up(reply, cancelled, work).await;
                 }),
             }
@@ -1481,10 +1507,14 @@ mod tests {
     fn a_timeout_on_an_older_session_keeps_the_newer_session_and_its_subscription() {
         let bench = Bench::new();
         let crypto = test_only_crypto();
+        #[cfg(feature = "ble-transport")]
+        let bluetooth = crate::controller::bluetooth::Bluetooth::new(None, None);
         let link = Link {
             matter: &bench.matter,
             crypto: &crypto,
             controller: &bench.controller,
+            #[cfg(feature = "ble-transport")]
+            bluetooth: &bluetooth,
         };
         let older = bench.open_session(DEVICE);
         let subscription = bench.subscribe_over(DEVICE, 7, older);
@@ -1527,10 +1557,14 @@ mod tests {
     fn a_timeout_loses_only_the_subscriptions_over_that_session() {
         let bench = Bench::new();
         let crypto = test_only_crypto();
+        #[cfg(feature = "ble-transport")]
+        let bluetooth = crate::controller::bluetooth::Bluetooth::new(None, None);
         let link = Link {
             matter: &bench.matter,
             crypto: &crypto,
             controller: &bench.controller,
+            #[cfg(feature = "ble-transport")]
+            bluetooth: &bluetooth,
         };
         let older = bench.open_session(DEVICE);
         let newer = bench.open_session(DEVICE);
@@ -1555,10 +1589,14 @@ mod tests {
     fn a_timeout_on_the_only_session_loses_its_subscriptions_once() {
         let bench = Bench::new();
         let crypto = test_only_crypto();
+        #[cfg(feature = "ble-transport")]
+        let bluetooth = crate::controller::bluetooth::Bluetooth::new(None, None);
         let link = Link {
             matter: &bench.matter,
             crypto: &crypto,
             controller: &bench.controller,
+            #[cfg(feature = "ble-transport")]
+            bluetooth: &bluetooth,
         };
         let only = bench.open_session(DEVICE);
         let first = bench.subscribe_over(DEVICE, 1, only);
@@ -1586,10 +1624,14 @@ mod tests {
     fn a_timeout_leaves_other_nodes_alone() {
         let bench = Bench::new();
         let crypto = test_only_crypto();
+        #[cfg(feature = "ble-transport")]
+        let bluetooth = crate::controller::bluetooth::Bluetooth::new(None, None);
         let link = Link {
             matter: &bench.matter,
             crypto: &crypto,
             controller: &bench.controller,
+            #[cfg(feature = "ble-transport")]
+            bluetooth: &bluetooth,
         };
         let other_node = NodeId::new(0x3001);
         let other = bench.open_session(other_node);

@@ -875,7 +875,10 @@ impl log::Log for Capture {
     }
 
     fn log(&self, record: &log::Record<'_>) {
-        if self.2.load(Ordering::SeqCst) > 0 {
+        // A test device on a thread of its own is the other side: what it logs about the
+        // network it is given is not what this engine logs.
+        let other_side = std::thread::current().name() == Some("bluetooth-lamp");
+        if self.2.load(Ordering::SeqCst) > 0 && !other_side {
             // Formatted before the lock is taken, here and below: every node of the process
             // logs each packet of the network, and on a busy one they would all wait in turn.
             let line = format!("{} {}", record.level(), record.args()).into();

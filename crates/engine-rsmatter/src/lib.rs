@@ -985,6 +985,12 @@ mod addresses_on_rsmatter;
 mod attestation;
 #[cfg(all(test, feature = "controller"))]
 mod attestation_on_rsmatter;
+#[cfg(feature = "ble-transport")]
+pub mod ble;
+#[cfg(all(test, feature = "ble-transport"))]
+mod ble_fake;
+#[cfg(all(test, feature = "ble-transport"))]
+mod ble_on_rsmatter;
 mod changes;
 mod channel;
 #[cfg(test)]

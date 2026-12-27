@@ -66,6 +66,9 @@ pub(crate) struct Link<'t, C> {
     pub(crate) matter: &'t Matter<'t>,
     pub(crate) crypto: &'t C,
     pub(crate) controller: &'t Controller,
+    /// The Bluetooth side of the node.
+    #[cfg(feature = "ble-transport")]
+    pub(crate) bluetooth: &'t super::bluetooth::Bluetooth,
 }
 
 impl<C> Clone for Link<'_, C> {
@@ -545,6 +548,35 @@ impl<'t, C: Crypto> Link<'t, C> {
                 AttributeOutcome::Value { value, .. } => Some(value),
                 AttributeOutcome::Status(_) => None,
             }))
+    }
+}
+
+#[cfg(feature = "ble-transport")]
+impl<C: Crypto> Link<'_, C> {
+    /// Reads `paths` of the device at the other end of the session `session`, for the
+    /// commissioner: what the device reported for them.
+    pub(crate) async fn read_paths_on_session(
+        self,
+        session: u32,
+        paths: &[AttributePath],
+    ) -> Result<Vec<AttributeReport>, RsError> {
+        let exchange =
+            Exchange::initiate_for_session(self.matter.transport(), self.crypto, session)?;
+        let paths: Vec<AttrPath> = paths.iter().map(attr_path).collect();
+        read_on(exchange, &paths, true).await
+    }
+
+    /// Invokes `command` on the device at the other end of the session `session`, for the
+    /// commissioner.
+    pub(crate) async fn invoke_on_session(
+        self,
+        session: u32,
+        command: CommandPath,
+        fields: &Value,
+    ) -> Result<InvokeResult, RsError> {
+        let exchange =
+            Exchange::initiate_for_session(self.matter.transport(), self.crypto, session)?;
+        invoke_on(exchange, command, fields, None).await
     }
 }
 
