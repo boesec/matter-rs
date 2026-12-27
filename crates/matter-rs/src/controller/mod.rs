@@ -92,6 +92,8 @@ pub(crate) mod outcome;
 mod outward;
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "thread")]
+pub(crate) mod thread;
 pub(crate) mod trust;
 mod view;
 
@@ -148,7 +150,62 @@ pub(crate) struct Settings {
     /// The radios other machines lend, where the configuration accepts them.
     #[cfg(feature = "ble-proxy")]
     pub(crate) lent: Option<crate::lent_radio::LentRadios>,
+    /// The Thread networks the controller knows, where the build and the configuration
+    /// have them.
+    pub(crate) threads: Threads,
 }
+
+/// What the build and the configuration say about Thread networks.
+#[derive(Debug, Clone)]
+#[allow(
+    dead_code,
+    reason = "a build has Thread networks or it has not: each one constructs its own variants"
+)]
+pub(crate) enum Threads {
+    /// The build keeps no Thread networks (Cargo feature `thread`).
+    NotBuilt,
+    /// The configuration does not switch them on.
+    Disabled,
+    /// They are switched on.
+    #[cfg(feature = "thread")]
+    Enabled(Arc<thread::Part>),
+}
+
+impl Threads {
+    /// Why no Thread network can be used, for a request that asks for one.
+    fn refusal(&self) -> Failure {
+        let message = match self {
+            Self::NotBuilt => "this build keeps no Thread networks (Cargo feature `thread`)",
+            _ => {
+                "Thread networks are not switched on: add a `[thread]` section to the \
+                 configuration and restart the service"
+            }
+        };
+        Failure::new(ErrorCode::ThreadNotEnabled, message)
+    }
+}
+
+/// What was found out about a commissioning that failed, beyond what the engine says.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(
+    not(feature = "thread"),
+    allow(dead_code, reason = "only Thread networks look into a failure so far")
+)]
+pub(crate) struct Found {
+    /// The stable name of the reason.
+    pub(crate) hint: &'static str,
+    /// The reason, for people: added to the message of the failure.
+    pub(crate) message: String,
+    /// Further members of the failure.
+    pub(crate) details: Vec<(&'static str, Value)>,
+}
+
+/// What looks into a commissioning that failed: it is given the engine's error and the
+/// steps the commissioning took, and names a reason where it finds one out.
+pub(crate) type Diagnosis = Box<
+    dyn FnOnce(&matter_rs_engine::Error, &[CommissioningStep]) -> BoxFuture<'static, Option<Found>>
+        + Send,
+>;
 
 /// What the build and the configuration say about Bluetooth.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -281,6 +338,8 @@ pub(crate) struct Order {
     pub(crate) over: Option<Over>,
     /// The Wi-Fi network the device is given; the configured one without it. A secret.
     pub(crate) wifi: Option<WifiArgs>,
+    /// The Thread network the device is given, by its name; the default one without it.
+    pub(crate) thread: Option<String>,
 }
 
 /// The seconds since the Unix epoch, as answers carry a time.
@@ -521,6 +580,8 @@ enum Op {
         exposure: ExposureArgs,
         /// Where the device is looked for and which network it may be given.
         options: CommissioningOptions,
+        /// What looks into its failure, where something can.
+        diagnosis: Option<Diagnosis>,
         reply: oneshot::Sender<Result<Arc<Commissioning>, Failure>>,
     },
     /// How a node is shown to the outside.
@@ -588,6 +649,17 @@ impl ControllerService {
     ///
     /// The [`Failure`] for the request; see [`ErrorCode`] for what each code means.
     pub(crate) async fn call(&self, request: Request) -> Result<Value, Failure> {
+        if matches!(
+            request,
+            Request::ThreadNetworks
+                | Request::ThreadNetwork(_)
+                | Request::ThreadImport { .. }
+                | Request::ThreadForget(_)
+                | Request::ThreadDefault(_)
+                | Request::ThreadRouters { .. }
+        ) {
+            return self.thread_request(request).await;
+        }
         match request {
             Request::State => Ok(self.state().await),
             Request::Nodes => self.ask(Op::Nodes).await,
@@ -612,6 +684,7 @@ impl ControllerService {
                 exposure,
                 over,
                 wifi,
+                thread,
             } => self
                 .commission(Order {
                     code,
@@ -619,6 +692,7 @@ impl ControllerService {
                     exposure,
                     over,
                     wifi,
+                    thread,
                 })
                 .await
                 .map(|commissioning| commissioning.to_json()),
@@ -669,6 +743,13 @@ impl ControllerService {
             Request::RadioOpen { minutes } => self.lend(Some(minutes)),
             Request::RadioClose => self.lend(None),
             Request::Admins(node) => self.admins(node).await,
+            // Answered above.
+            Request::ThreadNetworks
+            | Request::ThreadNetwork(_)
+            | Request::ThreadImport { .. }
+            | Request::ThreadForget(_)
+            | Request::ThreadDefault(_)
+            | Request::ThreadRouters { .. } => Err(self.shared.settings.threads.refusal()),
             Request::AdminRemove {
                 node,
                 fabric_index,
@@ -843,6 +924,85 @@ impl ControllerService {
         ))
     }
 
+    /// Serves a request about the Thread networks. The networks are in the state directory
+    /// and are served whether or not the controller's fabric runs.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::ThreadNotEnabled`] where the build or the configuration has none, and
+    /// what the request itself fails with.
+    #[cfg(feature = "thread")]
+    async fn thread_request(&self, request: Request) -> Result<Value, Failure> {
+        let Threads::Enabled(part) = &self.shared.settings.threads else {
+            return Err(self.shared.settings.threads.refusal());
+        };
+        match request {
+            Request::ThreadNetworks => part.list(),
+            Request::ThreadNetwork(name) => part.show(&name),
+            Request::ThreadImport {
+                name,
+                dataset,
+                default,
+            } => part.import(name.as_deref(), &dataset, default),
+            Request::ThreadForget(name) => part.forget(&name),
+            Request::ThreadDefault(name) => part.set_default(&name),
+            Request::ThreadRouters { window } => part.routers(window).await,
+            _ => Err(Failure::new(
+                ErrorCode::InvalidRequest,
+                "the request is none about Thread networks",
+            )),
+        }
+    }
+
+    /// A build without the feature has no Thread networks, and says so.
+    #[cfg(not(feature = "thread"))]
+    #[allow(
+        clippy::unused_async,
+        reason = "the same call as in a build that has Thread networks"
+    )]
+    async fn thread_request(&self, _request: Request) -> Result<Value, Failure> {
+        Err(self.shared.settings.threads.refusal())
+    }
+
+    /// The Thread network a commissioning offers, and what looks into its failure. `named`
+    /// is the network the request names, `other` whether the device is offered a network
+    /// of another kind as well.
+    ///
+    /// # Errors
+    ///
+    /// For a network that is named: [`ErrorCode::ThreadNotEnabled`],
+    /// [`ErrorCode::UnknownThreadNetwork`], [`ErrorCode::InvalidDataset`].
+    #[cfg(feature = "thread")]
+    fn thread_offer(
+        &self,
+        named: Option<&str>,
+        other: bool,
+    ) -> Result<Option<(NetworkCredentials, Diagnosis)>, Failure> {
+        let Threads::Enabled(part) = &self.shared.settings.threads else {
+            return match named {
+                Some(_) => Err(self.shared.settings.threads.refusal()),
+                None => Ok(None),
+            };
+        };
+        Ok(part.offer(named)?.map(|offer| {
+            let diagnosis = part.diagnosis(&offer, !other);
+            (offer.credentials, diagnosis)
+        }))
+    }
+
+    /// A build without the feature offers no Thread network, and refuses one that is named.
+    #[cfg(not(feature = "thread"))]
+    fn thread_offer(
+        &self,
+        named: Option<&str>,
+        _other: bool,
+    ) -> Result<Option<(NetworkCredentials, Diagnosis)>, Failure> {
+        match named {
+            Some(_) => Err(self.shared.settings.threads.refusal()),
+            None => Ok(None),
+        }
+    }
+
     /// Where a request looks that says `over`, or nothing: both ways where Bluetooth is
     /// switched on, the network otherwise.
     ///
@@ -882,20 +1042,31 @@ impl ControllerService {
             exposure,
             over,
             wifi,
+            thread,
         } = order;
         let search = self.search(over)?;
         let mut options = CommissioningOptions::new().over(search);
-        // A network is of use to a device found over Bluetooth only.
+        let mut diagnosis = None;
+        // A network is of use to a device found over Bluetooth only. A Thread network that
+        // is named is looked up all the same: a name that is none is said at once.
+        let wifi = match wifi {
+            Some(wifi) => Some(NetworkCredentials::wifi(
+                wifi.ssid.expose().clone(),
+                wifi.password.expose().clone(),
+            )),
+            // Who names a Thread network says what the device joins: the default Wi-Fi
+            // network is not offered next to it.
+            None if thread.is_some() => None,
+            None => self.shared.settings.wifi.clone(),
+        };
+        let offered = self.thread_offer(thread.as_deref(), wifi.is_some())?;
         if search.bluetooth() {
-            let network = match wifi {
-                Some(wifi) => Some(NetworkCredentials::wifi(
-                    wifi.ssid.expose().clone(),
-                    wifi.password.expose().clone(),
-                )),
-                None => self.shared.settings.wifi.clone(),
-            };
-            if let Some(network) = network {
+            if let Some(network) = wifi {
                 options = options.with_network(network);
+            }
+            if let Some((network, looks)) = offered {
+                options = options.with_network(network);
+                diagnosis = Some(looks);
             }
         }
         // The engine's words name what is wrong and never the value.
@@ -914,6 +1085,7 @@ impl ControllerService {
             label,
             exposure,
             options,
+            diagnosis,
             reply,
         })
         .await?
@@ -1081,7 +1253,8 @@ impl ControllerService {
             Phase::Stopped => ("stopped", None),
         };
         let settings = &self.shared.settings;
-        json!({
+        #[allow(unused_mut, reason = "a build with Thread networks adds their state")]
+        let mut state = json!({
             "mode": "controller",
             "state": state,
             "reason": reason,
@@ -1109,7 +1282,16 @@ impl ControllerService {
                 "unreadable_records": health.unreadable_records,
             },
             "removals": health.removals,
-        })
+        });
+        // A build without Thread networks says nothing of them, as before.
+        #[cfg(feature = "thread")]
+        {
+            state["thread"] = match &settings.threads {
+                Threads::Enabled(part) => part.status(),
+                _ => json!({ "enabled": false, "networks": null, "default": null, "error": null }),
+            };
+        }
+        state
     }
 
     /// Says in the log, once and beside everything else, whether the Bluetooth that is
@@ -1409,6 +1591,17 @@ pub(crate) async fn start(
         wifi: None,
         #[cfg(feature = "ble-proxy")]
         lent,
+        #[cfg(feature = "thread")]
+        threads: if config.thread {
+            Threads::Enabled(Arc::new(thread::Part::load(
+                Arc::clone(&storage),
+                Arc::new(thread::MdnsLan::new()),
+            )))
+        } else {
+            Threads::Disabled
+        },
+        #[cfg(not(feature = "thread"))]
+        threads: Threads::NotBuilt,
     };
     let trust = trust::Trust::new(
         &section.attestation,

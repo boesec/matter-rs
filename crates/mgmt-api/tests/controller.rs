@@ -171,6 +171,27 @@ fn controller_app(name: &str, with_token: bool) -> (Router, Asked) {
                 "node": arguments["node"],
                 "removed": {"fabric_index": arguments["fabric_index"]},
             })),
+            "thread_networks" => Ok(json!({"networks": [thread_network()], "default": "home"})),
+            "thread_network" if arguments["name"] == "home" => Ok(thread_network()),
+            "thread_network" | "thread_forget" | "thread_default"
+                if arguments.get("name") != Some(&json!("home")) =>
+            {
+                Err(failure("unknown_thread_network"))
+            }
+            "thread_import" if arguments.get("dataset").is_none() => {
+                Err(failure("invalid_request"))
+            }
+            "thread_import" if arguments["dataset"] == "zz" => Err(failure("invalid_dataset")),
+            "thread_import" if arguments.get("name") == Some(&json!("taken")) => {
+                Err(failure("thread_name_taken"))
+            }
+            "thread_import" => Ok(json!({"network": thread_network(), "replaced": false})),
+            "thread_forget" => Ok(json!({"forgotten": "home", "default": null})),
+            "thread_default" => Ok(json!({"default": "home"})),
+            "thread_routers" if arguments.get("window_s") == Some(&json!(99)) => {
+                Err(failure("thread_not_enabled"))
+            }
+            "thread_routers" => Ok(json!({"window_s": 3, "searched": true, "routers": []})),
             other => panic!("unknown operation {other}"),
         }
     });
@@ -180,6 +201,12 @@ fn controller_app(name: &str, with_token: bool) -> (Router, Asked) {
     };
     let token = with_token.then(|| Secret::new(String::from(TOKEN)));
     (router(Arc::new(source), token), asked)
+}
+
+/// A Thread network as the fake controller shows it.
+fn thread_network() -> Value {
+    json!({"name": "home", "default": true, "network_name": "OpenThread-1234",
+           "channel": 15, "extended_pan_id": "1111111122222222", "has_network_key": true})
 }
 
 fn last(asked: &Asked) -> (String, Value) {
@@ -1026,4 +1053,159 @@ async fn a_change_that_arrives_after_the_tag_was_compared_is_not_lost_either() {
     assert_eq!(kept.lock().unwrap().settings["bridged"], json!([1, 2]));
     let now = etag_header(&get(EXPOSURE).authorized().send(&app).await);
     assert_eq!(etag_header(&answer), now);
+}
+
+/// The Thread networks: what each route asks the controller for, and that the dataset of an
+/// import, which holds the key of the network, is in no answer and in no log line.
+#[cfg(feature = "thread")]
+#[tokio::test]
+async fn thread_networks_are_imported_listed_and_forgotten_without_their_dataset() {
+    // The dataset of the chip-tool guide of the Matter SDK; its key is public.
+    const DATASET: &str = "0e080000000000010000000300001335060004001fffe002084fe76e9a8b5edaf50708fde46f999f0698e20510d47f5027a414ffeebaefa92285cc84fa030f4f70656e5468726561642d653439630102e49c0410b92f8c7fbb4f9f3e08492ee3915fbd2f0c0402a0fff8";
+    const KEY: &str = "d47f5027a414ffeebaefa92285cc84fa";
+    capture_log();
+    let (app, asked) = controller_app("controller-thread", true);
+
+    let body = json!({"dataset": DATASET, "name": "home", "default": true});
+    let answer = call(Method::POST, "/api/v1/controller/thread/networks")
+        .authorized()
+        .body(body.to_string())
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::CREATED, "{}", answer.text);
+    assert_eq!(last(&asked), (String::from("thread_import"), body));
+    assert_eq!(answer.json()["network"]["name"], "home");
+    assert!(!answer.text.contains(KEY), "{}", answer.text);
+    assert!(!answer.text.contains(DATASET), "{}", answer.text);
+
+    let answer = get("/api/v1/controller/thread/networks")
+        .authorized()
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    assert_eq!(last(&asked), (String::from("thread_networks"), json!({})));
+    assert_eq!(answer.json()["default"], "home");
+
+    let answer = get("/api/v1/controller/thread/networks/home")
+        .authorized()
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    assert_eq!(
+        last(&asked),
+        (String::from("thread_network"), json!({"name": "home"}))
+    );
+    let answer = get("/api/v1/controller/thread/networks/attic")
+        .authorized()
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::NOT_FOUND, "{}", answer.text);
+    assert_eq!(answer.json()["error"], "unknown_thread_network");
+
+    let answer = call(Method::PUT, "/api/v1/controller/thread/default")
+        .authorized()
+        .body(r#"{"name": "home"}"#)
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    assert_eq!(
+        last(&asked),
+        (String::from("thread_default"), json!({"name": "home"}))
+    );
+
+    let answer = call(Method::POST, "/api/v1/controller/thread/border-routers")
+        .authorized()
+        .body(r#"{"window_s": 5}"#)
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    assert_eq!(
+        last(&asked),
+        (String::from("thread_routers"), json!({"window_s": 5}))
+    );
+    // Without a body the search takes its default.
+    let answer = call(Method::POST, "/api/v1/controller/thread/border-routers")
+        .authorized()
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    assert_eq!(last(&asked), (String::from("thread_routers"), json!({})));
+    let answer = call(Method::POST, "/api/v1/controller/thread/border-routers")
+        .authorized()
+        .body(r#"{"window_s": 99}"#)
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.text);
+    assert_eq!(answer.json()["error"], "thread_not_enabled");
+
+    let answer = call(Method::DELETE, "/api/v1/controller/thread/networks/home")
+        .authorized()
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    assert_eq!(
+        last(&asked),
+        (String::from("thread_forget"), json!({"name": "home"}))
+    );
+
+    // The refusals of an import keep the dataset to themselves as well.
+    for (body, status, code) in [
+        (
+            json!({"name": "home"}),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            json!({"dataset": "zz"}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_dataset",
+        ),
+        (
+            json!({"dataset": DATASET, "name": "taken"}),
+            StatusCode::CONFLICT,
+            "thread_name_taken",
+        ),
+    ] {
+        let answer = call(Method::POST, "/api/v1/controller/thread/networks")
+            .authorized()
+            .body(body.to_string())
+            .send(&app)
+            .await;
+        assert_eq!(answer.status, status, "{}", answer.text);
+        assert_eq!(answer.json()["error"], code);
+        assert!(!answer.text.contains(KEY), "{}", answer.text);
+    }
+
+    let records = log_records();
+    assert!(
+        records
+            .iter()
+            .any(|record| record.contains("import of a Thread network requested by")),
+        "{records:?}"
+    );
+    for record in records {
+        assert!(!record.contains(KEY), "{record}");
+        assert!(!record.contains(DATASET), "{record}");
+    }
+}
+
+/// A build without the feature has none of the routes.
+#[cfg(not(feature = "thread"))]
+#[tokio::test]
+async fn a_build_without_thread_has_none_of_its_routes() {
+    let (app, asked) = controller_app("controller-no-thread", true);
+    for (method, path) in [
+        (Method::GET, "/api/v1/controller/thread/networks"),
+        (Method::POST, "/api/v1/controller/thread/networks"),
+        (Method::PUT, "/api/v1/controller/thread/default"),
+        (Method::POST, "/api/v1/controller/thread/border-routers"),
+    ] {
+        let answer = call(method.clone(), path).authorized().send(&app).await;
+        assert_eq!(answer.status, StatusCode::NOT_FOUND, "{method} {path}");
+    }
+    assert_eq!(count(&asked), 0);
+    assert!(
+        routes().iter().all(|route| !route.path.contains("/thread")),
+        "no route of Thread networks"
+    );
 }

@@ -23,8 +23,8 @@ use tracing::{debug, info, warn};
 
 use super::outward::Outward;
 use super::{
-    COMMISSION_TIMEOUT, CancelReason, Commissioning, OWN_NODE, Op, Progress, RECENT_REMOVALS,
-    Shared, TokioTimer, unix_seconds, unknown_commissioning, view,
+    COMMISSION_TIMEOUT, CancelReason, Commissioning, Diagnosis, Found, OWN_NODE, Op, Progress,
+    RECENT_REMOVALS, Shared, TokioTimer, unix_seconds, unknown_commissioning, view,
 };
 use crate::control::protocol::{BridgedArg, ErrorCode, ExposureArgs, Failure};
 
@@ -308,6 +308,11 @@ struct Done {
     result: Result<CommissionedNode, EngineError>,
     /// Why it was cancelled, when it was.
     cancelled: Option<CancelReason>,
+    /// What looks into its failure, where the request brought something that can and
+    /// has not looked yet.
+    diagnosis: Option<Diagnosis>,
+    /// What was found out about its failure beyond what the engine says.
+    found: Option<Found>,
 }
 
 /// The commissioning that runs.
@@ -623,9 +628,11 @@ impl Actor {
                 label,
                 exposure,
                 options,
+                diagnosis,
                 reply,
             } => {
-                let _ = reply.send(self.begin(code, label, &exposure, options, registry));
+                let _ =
+                    reply.send(self.begin(code, label, &exposure, options, diagnosis, registry));
             }
             Op::Exposure(node, reply) => {
                 let _ = reply.send(
@@ -764,6 +771,7 @@ impl Actor {
         label: Option<String>,
         exposure: &ExposureArgs,
         options: CommissioningOptions,
+        diagnosis: Option<Diagnosis>,
         registry: &mut Nodes<'_>,
     ) -> Result<Arc<Commissioning>, Failure> {
         if let Some(current) = &self.current {
@@ -840,6 +848,8 @@ impl Actor {
                     id,
                     result,
                     cancelled,
+                    diagnosis,
+                    found: None,
                 })
                 .await;
         });
@@ -866,7 +876,28 @@ impl Actor {
     }
 
     /// Records the end of a commissioning; on success the device becomes a node.
-    fn finish(&mut self, done: Done, registry: &mut Nodes<'_>) {
+    fn finish(&mut self, mut done: Done, registry: &mut Nodes<'_>) {
+        // A failure of its own, not a cancellation, is looked into first where the request
+        // brought something that can. The steps are all here by now: the engine's events
+        // are served before the end of its commissioning. The commissioning stays the one
+        // that runs until the look is over, and ends with what it found.
+        if let (Err(error), None, Some(diagnosis)) =
+            (&done.result, done.cancelled, done.diagnosis.take())
+            && let Some(published) = self.published()
+            && published.id == done.id
+            && self
+                .current
+                .as_ref()
+                .is_some_and(|current| current.id == done.id)
+        {
+            let looking = diagnosis(error, &published.steps);
+            let again = self.done.clone();
+            tokio::spawn(async move {
+                done.found = looking.await;
+                let _ = again.send(done).await;
+            });
+            return;
+        }
         let Some(current) = self.current.take_if(|current| current.id == done.id) else {
             return;
         };
@@ -924,7 +955,17 @@ impl Actor {
                     format!("the commissioning was cancelled ({})", reason.name()),
                 )
                 .with("reason", json!(reason.name())),
-                _ => engine_failure(&error),
+                _ => {
+                    let mut failure = engine_failure(&error);
+                    if let Some(found) = done.found {
+                        failure.message = format!("{}. {}", failure.message, found.message);
+                        for (key, value) in found.details {
+                            failure = failure.with(key, value);
+                        }
+                        failure = failure.with("hint", json!(found.hint));
+                    }
+                    failure
+                }
             }),
         };
         match &progress {

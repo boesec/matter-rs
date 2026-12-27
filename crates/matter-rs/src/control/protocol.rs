@@ -21,7 +21,7 @@
 //! | `nodes` | – | the list of nodes |
 //! | `node` | `node` | one node with its structure and values |
 //! | `discover` | `window_s`, `discriminator`, `vendor_id`, `product_id`, `over` (all optional) | the commissionable devices found |
-//! | `commission` | `code`, `label` (optional), `exposure` (optional: the members of `expose`), `over` (optional), `wifi` (optional: `ssid`, `password`) | `event` lines while it runs, then its end |
+//! | `commission` | `code`, `label` (optional), `exposure` (optional: the members of `expose`), `over` (optional), `wifi` (optional: `ssid`, `password`), `thread` (optional: the name of a Thread network) | `event` lines while it runs, then its end |
 //! | `commissioning` | `id` | the state of a commissioning |
 //! | `cancel` | `id` (optional: the commissioning this connection started) | the state after the request |
 //! | `label` | `node`, `label` (string or null) | the node's new label |
@@ -33,6 +33,12 @@
 //! | `admins` | `node` | the administrators the device has, read from it now |
 //! | `admin_remove` | `node`, `fabric_index`, `vendor_id`, `fabric_id` | the administrator that was removed |
 //! | `exposure` | `node` | how the node is shown to the outside: settings, parts, endpoints that are none |
+//! | `thread_networks` | – | the Thread networks the controller knows, and which one is the default |
+//! | `thread_network` | `name` | one Thread network: what its dataset says that is no secret |
+//! | `thread_import` | `dataset` (hexadecimal text), `name` (optional), `default` (optional) | the network as it is known now |
+//! | `thread_forget` | `name` | that it is forgotten, and the default afterwards |
+//! | `thread_default` | `name` | the default afterwards |
+//! | `thread_routers` | `window_s` (optional, 1 to 30) | the border routers that answered a search |
 //! | `expose` | `node`, `topic`, `mirrored`, `set`, `bridged` (all optional: what to change), `expected` (optional: an object with the same members, the settings the change was made for) | the same after the change; refused when the settings are not the expected ones |
 //!
 //! An answer is `{"v":1,"ok":<value>}` or `{"v":1,"error":{"code":..,"message":..,..}}`; a
@@ -46,6 +52,11 @@
 //! `Debug` output of a request does not show it, and no answer carries it. The same holds for
 //! the Wi-Fi network a `commission` request names for a device found over Bluetooth: neither
 //! its name nor its password is shown or answered.
+//!
+//! The dataset of a `thread_import` request holds the key of its network and is a secret in
+//! the same way: it is kept in a [`Secret`], shown by no `Debug` output, repeated by no
+//! message and carried by no answer. Of a network that is known, answers say what every
+//! border router announces anyway, and of its keys only whether they are there.
 //!
 //! `over` says where devices are looked for: `"network"`, `"bluetooth"` or `"both"`. Without
 //! it the service looks over both where it has Bluetooth switched on, and on the network
@@ -124,6 +135,19 @@ pub const MAX_TOPIC_BYTES: usize = 64;
 
 /// The most endpoints a request names to bridge on.
 pub const MAX_BRIDGED_ENDPOINTS: usize = 256;
+
+/// The longest name of a Thread network, in bytes.
+pub const MAX_THREAD_NAME_LEN: usize = 32;
+
+/// The longest text of a Thread dataset, in bytes: 254 octets as hexadecimal digits, and
+/// room for white space.
+pub const MAX_THREAD_DATASET_TEXT_LEN: usize = 1016;
+
+/// The time a search for border routers listens when the request names none.
+pub const DEFAULT_ROUTERS_WINDOW: Duration = Duration::from_secs(3);
+
+/// The longest time a search for border routers listens.
+pub const MAX_ROUTERS_WINDOW: Duration = Duration::from_secs(30);
 
 /// Which parts of a node are bridged on, as a request says it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -412,6 +436,9 @@ pub enum Request {
         /// The Wi-Fi network the device is given when it is found over Bluetooth and joins
         /// one; the configured default without it. A secret.
         wifi: Option<WifiArgs>,
+        /// The Thread network the device is given when it is found over Bluetooth and joins
+        /// one, by the name it is known under; the default network without it.
+        thread: Option<String>,
     },
     /// The state of a commissioning.
     Commissioning(u64),
@@ -464,6 +491,28 @@ pub enum Request {
         vendor_id: Option<u16>,
         /// The fabric id of the entry, as the confirmation.
         fabric_id: Option<u64>,
+    },
+    /// The Thread networks the controller knows.
+    ThreadNetworks,
+    /// One Thread network, by its name.
+    ThreadNetwork(String),
+    /// Take the dataset of a Thread network in.
+    ThreadImport {
+        /// The name the network is known under; the network name of the dataset without it.
+        name: Option<String>,
+        /// The dataset as hexadecimal text. A secret: it holds the network key.
+        dataset: Secret<String>,
+        /// Whether the network becomes the default.
+        default: bool,
+    },
+    /// Forget a Thread network.
+    ThreadForget(String),
+    /// Make a Thread network the default.
+    ThreadDefault(String),
+    /// Look for the border routers that announce themselves on the local network.
+    ThreadRouters {
+        /// How long to listen.
+        window: Duration,
     },
     /// How a node is shown to the outside: its settings, its parts and the endpoints that
     /// are none.
@@ -554,13 +603,22 @@ pub enum ErrorCode {
     NetworkCredentialsMissing,
     /// The device did not take the network it was given, or did not join it.
     NetworkRefused,
+    /// Thread networks were asked for, and the service keeps none: the build or the
+    /// configuration has no part for it.
+    ThreadNotEnabled,
+    /// No Thread network is known under this name.
+    UnknownThreadNetwork,
+    /// Another Thread network is known under this name.
+    ThreadNameTaken,
+    /// What was given is no dataset of a Thread network.
+    InvalidDataset,
     /// Anything else; the message says what.
     Internal,
 }
 
 impl ErrorCode {
     /// Every code.
-    pub const ALL: [ErrorCode; 33] = [
+    pub const ALL: [ErrorCode; 37] = [
         Self::InvalidRequest,
         Self::UnsupportedVersion,
         Self::Forbidden,
@@ -593,6 +651,10 @@ impl ErrorCode {
         Self::DeviceNotFound,
         Self::NetworkCredentialsMissing,
         Self::NetworkRefused,
+        Self::ThreadNotEnabled,
+        Self::UnknownThreadNetwork,
+        Self::ThreadNameTaken,
+        Self::InvalidDataset,
         Self::Internal,
     ];
 
@@ -632,6 +694,10 @@ impl ErrorCode {
             Self::DeviceNotFound => "device_not_found",
             Self::NetworkCredentialsMissing => "network_credentials_missing",
             Self::NetworkRefused => "network_refused",
+            Self::ThreadNotEnabled => "thread_not_enabled",
+            Self::UnknownThreadNetwork => "unknown_thread_network",
+            Self::ThreadNameTaken => "thread_name_taken",
+            Self::InvalidDataset => "invalid_dataset",
             Self::Internal => "internal",
         }
     }
@@ -862,6 +928,74 @@ fn optional_fabric_id(object: &Map<String, Value>) -> Result<Option<u64>, Failur
     }
 }
 
+/// Checks the name of a Thread network as far as its form goes: 1 to
+/// [`MAX_THREAD_NAME_LEN`] bytes, no control character, no white space at its ends.
+///
+/// # Errors
+///
+/// The reason the text is no name.
+pub fn check_thread_name(name: &str) -> Result<(), Failure> {
+    if name.is_empty()
+        || name.len() > MAX_THREAD_NAME_LEN
+        || name.chars().any(char::is_control)
+        || name.trim() != name
+    {
+        return Err(invalid(format!(
+            "the name of a Thread network has 1 to {MAX_THREAD_NAME_LEN} bytes, no control \
+             characters and no space at its ends"
+        )));
+    }
+    Ok(())
+}
+
+/// Checks the text of a Thread dataset as far as its form goes without reading it: not
+/// empty and not longer than [`MAX_THREAD_DATASET_TEXT_LEN`]. Whether it is a dataset is
+/// the service's to say.
+///
+/// # Errors
+///
+/// The reason, which never repeats the text.
+pub fn check_thread_dataset(text: &str) -> Result<(), Failure> {
+    if text.trim().is_empty() {
+        return Err(Failure::new(
+            ErrorCode::InvalidDataset,
+            "the dataset is empty",
+        ));
+    }
+    if text.len() > MAX_THREAD_DATASET_TEXT_LEN {
+        return Err(Failure::new(
+            ErrorCode::InvalidDataset,
+            "the dataset is longer than a Thread dataset can be: it is at most 254 octets, \
+             written as hexadecimal digits",
+        ));
+    }
+    Ok(())
+}
+
+/// The `name` member of a request about a Thread network; `None` when it may be left out
+/// and is.
+fn thread_name(
+    object: &Map<String, Value>,
+    key: &str,
+    required: bool,
+) -> Result<Option<String>, Failure> {
+    match object.get(key) {
+        None | Some(Value::Null) if !required => Ok(None),
+        None | Some(Value::Null) => Err(invalid(format!(
+            "`{key}` is missing: the name of the Thread network"
+        ))),
+        Some(Value::String(name)) => check_thread_name(name).map(|()| Some(name.clone())),
+        Some(_) => Err(invalid(format!(
+            "`{key}` must be a string: the name of the Thread network"
+        ))),
+    }
+}
+
+/// The `name` member that a request must have.
+fn required_thread_name(object: &Map<String, Value>) -> Result<String, Failure> {
+    thread_name(object, "name", true).map(Option::unwrap_or_default)
+}
+
 /// Builds a request from an operation and the object that carries its arguments. The
 /// management API uses it for a request body, the socket for a line.
 ///
@@ -906,6 +1040,7 @@ pub fn request_from(op: &str, arguments: &Map<String, Value>) -> Result<Request,
                 exposure,
                 over: over(arguments)?,
                 wifi: wifi(arguments)?,
+                thread: thread_name(arguments, "thread", false)?,
             })
         }
         "commissioning" => number(arguments, "id", u64::MAX).map(Request::Commissioning),
@@ -965,6 +1100,40 @@ pub fn request_from(op: &str, arguments: &Map<String, Value>) -> Result<Request,
                 fabric_id: optional_fabric_id(arguments)?,
             })
         }
+        "thread_networks" => Ok(Request::ThreadNetworks),
+        "thread_network" => required_thread_name(arguments).map(Request::ThreadNetwork),
+        "thread_import" => {
+            let dataset = match arguments.get("dataset") {
+                Some(Value::String(dataset)) => dataset.trim(),
+                Some(_) => {
+                    return Err(invalid(
+                        "`dataset` must be a string: the dataset as hexadecimal digits",
+                    ));
+                }
+                None => return Err(invalid("`dataset` is missing")),
+            };
+            check_thread_dataset(dataset)?;
+            Ok(Request::ThreadImport {
+                name: thread_name(arguments, "name", false)?,
+                dataset: Secret::new(dataset.to_owned()),
+                default: match arguments.get("default") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(default)) => *default,
+                    Some(_) => return Err(invalid("`default` must be true or false")),
+                },
+            })
+        }
+        "thread_forget" => required_thread_name(arguments).map(Request::ThreadForget),
+        "thread_default" => required_thread_name(arguments).map(Request::ThreadDefault),
+        "thread_routers" => Ok(Request::ThreadRouters {
+            window: seconds(
+                arguments,
+                "window_s",
+                DEFAULT_ROUTERS_WINDOW,
+                1,
+                MAX_ROUTERS_WINDOW,
+            )?,
+        }),
         "exposure" => node(arguments).map(Request::Exposure),
         "expose" => Ok(Request::Expose {
             node: node(arguments)?,
@@ -1032,8 +1201,8 @@ fn check_version(object: &Map<String, Value>) -> Result<(), Failure> {
 }
 
 /// The line for a request, without its line feed. This is the one place the pairing code of
-/// a `commission` request and the Wi-Fi network it names are written out: into the line that
-/// goes to the socket.
+/// a `commission` request, the Wi-Fi network it names and the dataset of a `thread_import`
+/// request are written out: into the line that goes to the socket.
 #[must_use]
 pub fn request_line(request: &Request) -> String {
     let mut object = Map::new();
@@ -1068,6 +1237,7 @@ pub fn request_line(request: &Request) -> String {
             exposure,
             over,
             wifi,
+            thread,
         } => {
             put("op", json!("commission"));
             put("code", json!(code.expose()));
@@ -1082,6 +1252,36 @@ pub fn request_line(request: &Request) -> String {
                     json!({ "ssid": wifi.ssid.expose(), "password": wifi.password.expose() }),
                 );
             }
+            if let Some(thread) = thread {
+                put("thread", json!(thread));
+            }
+        }
+        Request::ThreadNetworks => put("op", json!("thread_networks")),
+        Request::ThreadNetwork(name) => {
+            put("op", json!("thread_network"));
+            put("name", json!(name));
+        }
+        Request::ThreadImport {
+            name,
+            dataset,
+            default,
+        } => {
+            put("op", json!("thread_import"));
+            put("name", json!(name));
+            put("dataset", json!(dataset.expose()));
+            put("default", json!(default));
+        }
+        Request::ThreadForget(name) => {
+            put("op", json!("thread_forget"));
+            put("name", json!(name));
+        }
+        Request::ThreadDefault(name) => {
+            put("op", json!("thread_default"));
+            put("name", json!(name));
+        }
+        Request::ThreadRouters { window } => {
+            put("op", json!("thread_routers"));
+            put("window_s", json!(window.as_secs()));
         }
         Request::Commissioning(id) => {
             put("op", json!("commissioning"));
@@ -1231,6 +1431,11 @@ pub fn fuzz_lines(data: &[u8]) {
         if let Request::Commission { code, .. } = &request {
             assert!(code.expose().len() < 4 || !format!("{request:?}").contains(code.expose()));
         }
+        // Nor the dataset of a Thread network.
+        if let Request::ThreadImport { dataset, .. } = &request {
+            let dataset = dataset.expose();
+            assert!(dataset.len() < 4 || !format!("{request:?}").contains(dataset.as_str()));
+        }
     }
     if let Ok(reply) = parse_reply(data) {
         // The kind is compared, not the value: a number with a fraction need not come back
@@ -1280,6 +1485,7 @@ mod tests {
                 label: Some(String::from("hall light")),
                 exposure: ExposureArgs::default(),
                 over: None,
+                thread: None,
                 wifi: None,
             },
             Request::Commission {
@@ -1287,6 +1493,7 @@ mod tests {
                 label: None,
                 exposure: ExposureArgs::default(),
                 over: None,
+                thread: None,
                 wifi: None,
             },
             Request::Commission {
@@ -1299,6 +1506,7 @@ mod tests {
                     bridged: Some(BridgedArg::All),
                 },
                 over: None,
+                thread: None,
                 wifi: None,
             },
             Request::Exposure(7),
@@ -1355,6 +1563,7 @@ mod tests {
                 label: None,
                 exposure: ExposureArgs::default(),
                 over: Some(Over::Both),
+                thread: None,
                 wifi: Some(WifiArgs {
                     ssid: Secret::new(String::from("a home \"quoted\"")),
                     password: Secret::new(String::from(" pass word ")),
@@ -1366,6 +1575,7 @@ mod tests {
                 exposure: ExposureArgs::default(),
                 over: Some(Over::Network),
                 // An open network.
+                thread: None,
                 wifi: Some(WifiArgs {
                     ssid: Secret::new(String::from("open")),
                     password: Secret::new(String::new()),
@@ -1434,6 +1644,7 @@ mod tests {
                 label: None,
                 exposure: ExposureArgs::default(),
                 over: None,
+                thread: None,
                 wifi: None,
             })
         );
@@ -1480,6 +1691,134 @@ mod tests {
             ),
             Ok(())
         );
+    }
+
+    #[test]
+    fn requests_about_thread_networks_survive_their_lines() {
+        // The dataset of the chip-tool guide of the Matter SDK; its key is public.
+        const DATASET: &str = "0e080000000000010000000300001335060004001fffe002084fe76e9a8b5edaf50708fde46f999f0698e20510d47f5027a414ffeebaefa92285cc84fa030f4f70656e5468726561642d653439630102e49c0410b92f8c7fbb4f9f3e08492ee3915fbd2f0c0402a0fff8";
+        let requests = [
+            Request::ThreadNetworks,
+            Request::ThreadNetwork(String::from("home")),
+            Request::ThreadImport {
+                name: None,
+                dataset: Secret::new(String::from(DATASET)),
+                default: false,
+            },
+            Request::ThreadImport {
+                name: Some(String::from("the house, upstairs")),
+                dataset: Secret::new(String::from(DATASET)),
+                default: true,
+            },
+            Request::ThreadForget(String::from("home")),
+            Request::ThreadDefault("n".repeat(MAX_THREAD_NAME_LEN)),
+            Request::ThreadRouters {
+                window: DEFAULT_ROUTERS_WINDOW,
+            },
+            Request::ThreadRouters {
+                window: MAX_ROUTERS_WINDOW,
+            },
+            Request::Commission {
+                code: Secret::new(String::from("34970112332")),
+                label: None,
+                exposure: ExposureArgs::default(),
+                over: Some(Over::Bluetooth),
+                thread: Some(String::from("home")),
+                wifi: None,
+            },
+        ];
+        for request in requests {
+            let line = request_line(&request);
+            assert!(!line.contains('\n'), "{line}");
+            assert_eq!(parse(&line), Ok(request), "{line}");
+        }
+        assert_eq!(
+            parse(r#"{"v":1,"op":"thread_routers"}"#),
+            Ok(Request::ThreadRouters {
+                window: DEFAULT_ROUTERS_WINDOW,
+            })
+        );
+        // The dataset is taken without the white space around it.
+        assert_eq!(
+            parse(&format!(
+                r#"{{"v":1,"op":"thread_import","dataset":" {DATASET}\n"}}"#
+            )),
+            Ok(Request::ThreadImport {
+                name: None,
+                dataset: Secret::new(String::from(DATASET)),
+                default: false,
+            })
+        );
+    }
+
+    #[test]
+    fn a_thread_dataset_is_never_shown_or_repeated() {
+        // The dataset of the chip-tool guide of the Matter SDK; its key is public.
+        const DATASET: &str = "0e080000000000010000000300001335060004001fffe002084fe76e9a8b5edaf50708fde46f999f0698e20510d47f5027a414ffeebaefa92285cc84fa030f4f70656e5468726561642d653439630102e49c0410b92f8c7fbb4f9f3e08492ee3915fbd2f0c0402a0fff8";
+        const KEY: &str = "d47f5027a414ffeebaefa92285cc84fa";
+        let request = parse(&format!(
+            r#"{{"v":1,"op":"thread_import","dataset":"{DATASET}","name":"home"}}"#
+        ))
+        .expect("a request");
+        let Request::ThreadImport { dataset, .. } = &request else {
+            panic!("an import: {request:?}");
+        };
+        assert_eq!(dataset.expose(), DATASET);
+        let shown = format!("{request:?}");
+        assert!(!shown.contains(KEY), "{shown}");
+        assert!(shown.contains("home"), "{shown}");
+
+        // What is refused is refused without repeating the dataset.
+        let long = format!("{DATASET}{}", "0".repeat(MAX_THREAD_DATASET_TEXT_LEN));
+        for line in [
+            format!(r#"{{"v":1,"op":"thread_import","dataset":"{long}"}}"#),
+            format!(r#"{{"v":1,"op":"thread_import","dataset":"{DATASET}","name":""}}"#),
+            format!(r#"{{"v":1,"op":"thread_import","dataset":"{DATASET}","name":7}}"#),
+            format!(r#"{{"v":1,"op":"thread_import","dataset":"{DATASET}","default":"yes"}}"#),
+            format!(r#"{{"v":1,"op":"thread_import","dataset":["{DATASET}"]}}"#),
+        ] {
+            let failure = parse(&line).expect_err("refused");
+            let said = format!("{failure:?}{}", failure.to_json());
+            assert!(!said.contains(KEY), "{said}");
+        }
+        assert_eq!(
+            check_thread_dataset(" \n").expect_err("empty").code,
+            ErrorCode::InvalidDataset
+        );
+        assert_eq!(
+            check_thread_dataset(&long).expect_err("too long").code,
+            ErrorCode::InvalidDataset
+        );
+        assert_eq!(
+            check_thread_dataset(&"0".repeat(MAX_THREAD_DATASET_TEXT_LEN)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn the_name_of_a_thread_network_has_a_form() {
+        for name in ["home", "the house, upstairs", "Zuhause-Süd", "n"] {
+            assert_eq!(check_thread_name(name), Ok(()), "{name}");
+        }
+        let long = "n".repeat(MAX_THREAD_NAME_LEN + 1);
+        for name in ["", " home", "home ", "ho\nme", "ho\u{1b}me", long.as_str()] {
+            let failure = check_thread_name(name).expect_err("no name");
+            assert_eq!(failure.code, ErrorCode::InvalidRequest, "{name:?}");
+        }
+        for line in [
+            r#"{"v":1,"op":"thread_network"}"#,
+            r#"{"v":1,"op":"thread_network","name":null}"#,
+            r#"{"v":1,"op":"thread_forget","name":7}"#,
+            r#"{"v":1,"op":"thread_default","name":""}"#,
+            r#"{"v":1,"op":"thread_import"}"#,
+            r#"{"v":1,"op":"thread_routers","window_s":0}"#,
+            r#"{"v":1,"op":"thread_routers","window_s":31}"#,
+            r#"{"v":1,"op":"commission","code":"34970112332","thread":7}"#,
+            r#"{"v":1,"op":"commission","code":"34970112332","thread":" x"}"#,
+        ] {
+            let failure = parse(line).expect_err("refused");
+            assert_eq!(failure.code, ErrorCode::InvalidRequest, "{line}");
+        }
     }
 
     #[test]

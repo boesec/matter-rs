@@ -65,6 +65,18 @@ pub(crate) enum Action {
         over: Option<Over>,
         /// The Wi-Fi network the device is given; its password is still to be read.
         wifi: Option<WifiSource>,
+        /// The Thread network the device is given, by its name.
+        thread: Option<String>,
+    },
+    /// The import of a Thread network; its dataset is still to be read.
+    #[cfg(feature = "thread")]
+    ThreadImport {
+        /// The file with the dataset; `-` is standard input.
+        file: Option<PathBuf>,
+        /// The name the network is known under.
+        name: Option<String>,
+        /// Whether it becomes the default network.
+        default: bool,
     },
     /// The removal of another administrator from a node; it is still to be confirmed.
     RemoveAdmin {
@@ -110,6 +122,7 @@ pub(crate) fn run(
                 exposure,
                 over,
                 wifi,
+                thread,
             } => {
                 // The code first: it is the one that may come from standard input unasked.
                 let code = pairing_code(code_file.as_deref()).await?;
@@ -123,8 +136,19 @@ pub(crate) fn run(
                     exposure,
                     over,
                     wifi,
+                    thread,
                 }
             }
+            #[cfg(feature = "thread")]
+            Action::ThreadImport {
+                file,
+                name,
+                default,
+            } => Request::ThreadImport {
+                name,
+                dataset: thread_dataset(file.as_deref()).await?,
+                default,
+            },
             Action::RemoveAdmin {
                 node,
                 fabric_index,
@@ -208,9 +232,29 @@ fn explain(failure: &Failure) -> String {
             "\n`matter-rs nodes status` shows the state of Bluetooth; devices that are on the \
              network are found with `--over network`",
         ),
+        ErrorCode::NetworkCredentialsMissing
+            if failure.details.get("kind") == Some(&serde_json::json!("thread")) =>
+        {
+            text.push_str(
+                "\nImport the dataset of the Thread network with `matter-rs thread import` (a \
+                 build with the Cargo feature `thread` and a `[thread]` section), or name a \
+                 known one with `--thread-network <name>`",
+            );
+        }
         ErrorCode::NetworkCredentialsMissing => text.push_str(
             "\nGive the network with `--wifi-ssid <name>` (the password is asked for), or \
              configure `[controller.wifi]`",
+        ),
+        ErrorCode::ThreadNotEnabled => text.push_str(
+            "\nThread networks need a build with the Cargo feature `thread` and a `[thread]` \
+             section in the configuration",
+        ),
+        ErrorCode::UnknownThreadNetwork => {
+            text.push_str("\n`matter-rs thread list` shows the Thread networks that are known");
+        }
+        ErrorCode::InvalidDataset => text.push_str(
+            "\nA dataset is the hexadecimal text a border router gives out for its network, \
+             for example with `ot-ctl dataset active -x`",
         ),
         ErrorCode::RadioNotEnabled => text.push_str(
             "\nA lent radio needs a build with the Cargo feature `ble-proxy`, \
@@ -390,6 +434,38 @@ async fn wifi_network(source: WifiSource) -> Result<WifiArgs, String> {
         ssid: Secret::new(source.ssid),
         password: Secret::new(String::from(password)),
     })
+}
+
+/// Reads the dataset of a Thread network: from the file, from standard input when that is
+/// no terminal, and from a prompt without echo otherwise. It is never an argument.
+#[cfg(feature = "thread")]
+async fn thread_dataset(file: Option<&Path>) -> Result<Secret<String>, String> {
+    use crate::control::protocol::{MAX_THREAD_DATASET_TEXT_LEN, check_thread_dataset};
+
+    // Twice what a dataset can be: a text that is too long is told apart from one that
+    // was cut.
+    let limited = |source: &mut dyn io::Read| {
+        let mut text = String::new();
+        source
+            .take(2 * MAX_THREAD_DATASET_TEXT_LEN as u64)
+            .read_to_string(&mut text)
+            .map(|_| text)
+    };
+    let text = match file {
+        Some(path) if path != Path::new("-") => limited(
+            &mut std::fs::File::open(path)
+                .map_err(|error| format!("cannot read {}: {error}", path.display()))?,
+        )
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?,
+        Some(_) => limited(&mut io::stdin().lock())
+            .map_err(|error| format!("cannot read standard input: {error}"))?,
+        None if !io::stdin().is_terminal() => limited(&mut io::stdin().lock())
+            .map_err(|error| format!("cannot read standard input: {error}"))?,
+        None => prompt("Thread dataset (hexadecimal, not shown): ").await?,
+    };
+    let text = text.trim();
+    check_thread_dataset(text).map_err(|failure| failure.message)?;
+    Ok(Secret::new(String::from(text)))
 }
 
 /// The password in what a prompt or a file gave: its first line without the line end. A
@@ -723,6 +799,40 @@ fn render(request: &Request, answer: &Value) -> String {
             answer["disconnected"]
         ),
         Request::Admins(_) => render_admins(answer),
+        Request::ThreadNetworks => render_thread_networks(answer),
+        Request::ThreadNetwork(_) => render_thread_network(answer),
+        Request::ThreadImport { .. } => format!(
+            "Thread network {} {}{}\n",
+            text(&answer["name"]),
+            if answer["replaced"] == true {
+                "updated with its new dataset"
+            } else {
+                "imported"
+            },
+            if answer["default"] == true {
+                "; it is the default network"
+            } else {
+                ""
+            },
+        ),
+        Request::ThreadForget(_) => match &answer["default"] {
+            Value::Null => format!(
+                "Thread network {} forgotten; no network is known any more\n",
+                text(&answer["name"])
+            ),
+            default => format!(
+                "Thread network {} forgotten; the default network is {}\n",
+                text(&answer["name"]),
+                text(default)
+            ),
+        },
+        Request::ThreadDefault(_) => {
+            format!(
+                "the default Thread network is {}\n",
+                text(&answer["default"])
+            )
+        }
+        Request::ThreadRouters { .. } => render_thread_routers(answer),
         Request::Exposure(_) | Request::Expose { .. } => render_exposure(answer),
         Request::AdminRemove { .. } => {
             let removed = &answer["removed"];
@@ -735,6 +845,126 @@ fn render(request: &Request, answer: &Value) -> String {
             )
         }
     }
+}
+
+/// Whether a key of a dataset is there. The key itself is in no answer.
+fn key_word(present: &Value) -> &'static str {
+    if present == true {
+        "present"
+    } else {
+        "missing"
+    }
+}
+
+/// The Thread networks the controller knows.
+fn render_thread_networks(answer: &Value) -> String {
+    let networks = answer["networks"].as_array().map_or(&[][..], Vec::as_slice);
+    if networks.is_empty() {
+        return String::from(
+            "no Thread network is known; `matter-rs thread import` takes the dataset of one\n",
+        );
+    }
+    let rows: Vec<Vec<String>> = networks
+        .iter()
+        .map(|network| {
+            vec![
+                text(&network["name"]),
+                String::from(if network["default"] == true {
+                    "yes"
+                } else {
+                    "-"
+                }),
+                text(&network["network_name"]),
+                text(&network["channel"]),
+                text(&network["pan_id"]),
+                text(&network["extended_pan_id"]),
+                String::from(key_word(&network["has_network_key"])),
+            ]
+        })
+        .collect();
+    table(
+        &[
+            "NAME",
+            "DEFAULT",
+            "NETWORK NAME",
+            "CHANNEL",
+            "PAN ID",
+            "EXTENDED PAN ID",
+            "NETWORK KEY",
+        ],
+        &rows,
+    )
+}
+
+/// One Thread network: what its dataset says that is no secret.
+fn render_thread_network(network: &Value) -> String {
+    let mut out = format!(
+        "Thread network {}{}\n",
+        text(&network["name"]),
+        if network["default"] == true {
+            " (the default network)"
+        } else {
+            ""
+        }
+    );
+    for (title, value) in [
+        ("network name", text(&network["network_name"])),
+        ("channel", text(&network["channel"])),
+        ("PAN id", text(&network["pan_id"])),
+        ("extended PAN id", text(&network["extended_pan_id"])),
+        ("mesh-local prefix", text(&network["mesh_local_prefix"])),
+        ("active timestamp", text(&network["active_timestamp"])),
+        (
+            "network key",
+            format!("{} (never shown)", key_word(&network["has_network_key"])),
+        ),
+        (
+            "PSKc",
+            format!("{} (never shown)", key_word(&network["has_pskc"])),
+        ),
+    ] {
+        out.push_str(&format!("  {title}: {value}\n"));
+    }
+    out
+}
+
+/// The border routers that answered a search.
+fn render_thread_routers(answer: &Value) -> String {
+    let routers = answer["border_routers"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    if routers.is_empty() {
+        return format!(
+            "no border router answered within {} seconds\n",
+            answer["window_s"]
+        );
+    }
+    let rows: Vec<Vec<String>> = routers
+        .iter()
+        .map(|router| {
+            vec![
+                text(&router["instance"]),
+                text(&router["vendor"]),
+                text(&router["model"]),
+                text(&router["network_name"]),
+                text(&router["extended_pan_id"]),
+                text(&router["known_as"]),
+                text(&router["omr_prefix"]),
+            ]
+        })
+        .collect();
+    table(
+        &[
+            "BORDER ROUTER",
+            "VENDOR",
+            "MODEL",
+            "NETWORK NAME",
+            "EXTENDED PAN ID",
+            "KNOWN AS",
+            "PREFIX",
+        ],
+        &rows,
+    )
 }
 
 /// What became of a part, in a word or two: bridged on, or why it is not. A part that is not
@@ -998,6 +1228,24 @@ fn render_state(state: &Value) -> String {
                 "wifi: no default network; a commissioning names its own (`--wifi-ssid`)\n"
             });
         }
+    }
+    // Only a build with Thread networks says anything about them.
+    let thread = &state["thread"];
+    if thread["enabled"] == true {
+        match (&thread["error"], thread["networks"].as_u64()) {
+            (Value::String(error), _) => {
+                out.push_str(&format!("thread: not available: {}\n", shown(error)));
+            }
+            (_, Some(0) | None) => out.push_str(
+                "thread: no network is known; `matter-rs thread import` takes the dataset of one\n",
+            ),
+            (_, Some(count)) => out.push_str(&format!(
+                "thread: {count} known, the default network is {}\n",
+                text(&thread["default"])
+            )),
+        }
+    } else if thread.is_object() {
+        out.push_str("thread: not switched on (`[thread]`)\n");
     }
     let commissioning = &state["commissioning"];
     if commissioning.is_object() {
@@ -1434,6 +1682,174 @@ mod tests {
         ] {
             let none = render_discovered(&json!({"window_s": 5, "over": over, "devices": []}));
             assert!(none.contains(words), "{none}");
+        }
+    }
+
+    #[test]
+    fn thread_networks_are_shown_without_their_keys() {
+        let home = json!({
+            "name": "home", "default": true, "network_name": "OpenThread-e49c",
+            "channel": 19, "channel_page": 0, "pan_id": "e49c",
+            "extended_pan_id": "4fe76e9a8b5edaf5",
+            "mesh_local_prefix": "fde4:6f99:9f06:98e2::/64", "active_timestamp": 1,
+            "has_network_key": true, "has_pskc": false,
+        });
+        let list = render(
+            &Request::ThreadNetworks,
+            &json!({"networks": [home], "default": "home"}),
+        );
+        let lines: Vec<&str> = list.lines().collect();
+        assert_eq!(lines.len(), 2, "{list}");
+        assert!(lines[0].starts_with("NAME"), "{list}");
+        for cell in [
+            "home",
+            "yes",
+            "OpenThread-e49c",
+            "19",
+            "e49c",
+            "4fe76e9a8b5edaf5",
+            "present",
+        ] {
+            assert!(lines[1].contains(cell), "{cell}: {list}");
+        }
+        assert_eq!(
+            render(
+                &Request::ThreadNetworks,
+                &json!({"networks": [], "default": null})
+            ),
+            "no Thread network is known; `matter-rs thread import` takes the dataset of one\n"
+        );
+
+        let shown = render(&Request::ThreadNetwork(String::from("home")), &home);
+        assert_eq!(
+            shown,
+            "Thread network home (the default network)\n  network name: OpenThread-e49c\n  \
+             channel: 19\n  PAN id: e49c\n  extended PAN id: 4fe76e9a8b5edaf5\n  mesh-local \
+             prefix: fde4:6f99:9f06:98e2::/64\n  active timestamp: 1\n  network key: present \
+             (never shown)\n  PSKc: missing (never shown)\n"
+        );
+
+        let import = Request::ThreadImport {
+            name: None,
+            dataset: matter_rs_engine::Secret::new(String::from("00")),
+            default: false,
+        };
+        assert_eq!(
+            render(
+                &import,
+                &json!({"name": "home", "default": true, "replaced": false})
+            ),
+            "Thread network home imported; it is the default network\n"
+        );
+        assert_eq!(
+            render(
+                &import,
+                &json!({"name": "home", "default": false, "replaced": true})
+            ),
+            "Thread network home updated with its new dataset\n"
+        );
+        let forget = Request::ThreadForget(String::from("home"));
+        assert_eq!(
+            render(
+                &forget,
+                &json!({"name": "home", "forgotten": true, "default": "garden"})
+            ),
+            "Thread network home forgotten; the default network is garden\n"
+        );
+        assert_eq!(
+            render(
+                &forget,
+                &json!({"name": "home", "forgotten": true, "default": null})
+            ),
+            "Thread network home forgotten; no network is known any more\n"
+        );
+        assert_eq!(
+            render(
+                &Request::ThreadDefault(String::from("home")),
+                &json!({"default": "home"})
+            ),
+            "the default Thread network is home\n"
+        );
+    }
+
+    #[test]
+    fn border_routers_are_shown_with_what_they_say_and_what_is_known() {
+        let search = Request::ThreadRouters {
+            window: Duration::from_secs(3),
+        };
+        assert_eq!(
+            render(&search, &json!({"window_s": 3, "border_routers": []})),
+            "no border router answered within 3 seconds\n"
+        );
+        let found = render(
+            &search,
+            &json!({"window_s": 3, "border_routers": [
+                {"instance": "ours", "vendor": "Example", "model": "Border Router",
+                 "network_name": "OpenThread-e49c", "extended_pan_id": "4fe76e9a8b5edaf5",
+                 "known_as": "home", "omr_prefix": "fd11:22::/64"},
+                // One that says nothing of itself, with a name that tries to clear the screen.
+                {"instance": "quiet\u{1b}[2J", "vendor": null, "model": null,
+                 "network_name": null, "extended_pan_id": null, "known_as": null,
+                 "omr_prefix": null},
+            ]}),
+        );
+        let lines: Vec<&str> = found.lines().collect();
+        assert_eq!(lines.len(), 3, "{found}");
+        assert!(lines[0].starts_with("BORDER ROUTER"), "{found}");
+        for cell in ["ours", "Example", "Border Router", "home", "fd11:22::/64"] {
+            assert!(lines[1].contains(cell), "{cell}: {found}");
+        }
+        assert!(!found.contains('\u{1b}'), "{found:?}");
+        assert!(lines[2].starts_with("quiet"), "{found}");
+    }
+
+    #[test]
+    fn the_state_and_the_failures_say_what_to_do_about_thread() {
+        let state = |thread: Value| {
+            let mut state = json!({
+                "mode": "controller", "state": "running", "reason": null,
+                "max_nodes": 8, "report_interval_s": 60,
+                "nodes": {"count": 0, "subscribed": 0, "by_state": {}},
+            });
+            state["thread"] = thread;
+            render(&Request::State, &state)
+        };
+        let known =
+            state(json!({"enabled": true, "networks": 2, "default": "home", "error": null}));
+        assert!(
+            known.contains("thread: 2 known, the default network is home\n"),
+            "{known}"
+        );
+        let none = state(json!({"enabled": true, "networks": 0, "default": null, "error": null}));
+        assert!(none.contains("thread: no network is known"), "{none}");
+        let broken = state(json!({"enabled": true, "networks": null, "default": null,
+                                  "error": "the record is damaged"}));
+        assert!(
+            broken.contains("thread: not available: the record is damaged\n"),
+            "{broken}"
+        );
+        let off = state(json!({"enabled": false, "networks": null, "default": null,
+                               "error": null}));
+        assert!(
+            off.contains("thread: not switched on (`[thread]`)\n"),
+            "{off}"
+        );
+        // A service without the feature says nothing, and nothing is shown.
+        assert!(!state(Value::Null).contains("thread"));
+
+        let missing = Failure::new(ErrorCode::NetworkCredentialsMissing, "needs a network")
+            .with("kind", json!("thread"));
+        assert!(explain(&missing).contains("matter-rs thread import"));
+        let wifi = Failure::new(ErrorCode::NetworkCredentialsMissing, "needs a network")
+            .with("kind", json!("wifi"));
+        assert!(explain(&wifi).contains("--wifi-ssid"));
+        assert!(!explain(&wifi).contains("thread"));
+        for (code, said) in [
+            (ErrorCode::ThreadNotEnabled, "`[thread]`"),
+            (ErrorCode::UnknownThreadNetwork, "matter-rs thread list"),
+            (ErrorCode::InvalidDataset, "ot-ctl dataset active -x"),
+        ] {
+            assert!(explain(&Failure::new(code, "no")).contains(said), "{said}");
         }
     }
 

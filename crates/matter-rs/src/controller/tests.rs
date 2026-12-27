@@ -74,6 +74,7 @@ fn settings(max_nodes: usize, policy: AttestationPolicy) -> Settings {
         wifi: None,
         #[cfg(feature = "ble-proxy")]
         lent: None,
+        threads: super::Threads::Disabled,
     }
 }
 
@@ -162,6 +163,7 @@ fn commission(device: &FakeDevice, label: Option<&str>) -> Request {
         label: label.map(String::from),
         exposure: ExposureArgs::default(),
         over: None,
+        thread: None,
         wifi: None,
     }
 }
@@ -354,6 +356,7 @@ async fn a_wrong_pairing_code_fails_by_name_and_leaves_the_device_commissionable
             label: None,
             exposure: ExposureArgs::default(),
             over: None,
+            thread: None,
             wifi: None,
         })
         .await
@@ -372,6 +375,7 @@ async fn a_wrong_pairing_code_fails_by_name_and_leaves_the_device_commissionable
             label: None,
             exposure: ExposureArgs::default(),
             over: None,
+            thread: None,
             wifi: None,
         })
         .await
@@ -506,6 +510,7 @@ async fn a_client_that_went_away_cancels_with_its_own_reason() {
             label: None,
             exposure: ExposureArgs::default(),
             over: None,
+            thread: None,
             wifi: None,
         })
         .await
@@ -928,6 +933,7 @@ async fn the_log_names_nodes_and_steps_and_never_a_code_or_a_value() {
             label: None,
             exposure: ExposureArgs::default(),
             over: None,
+            thread: None,
             wifi: None,
         })
         .await
@@ -1491,3 +1497,5 @@ async fn the_codes_of_a_window_are_in_its_answer_and_nowhere_else() {
 
 mod bluetooth;
 mod outward;
+#[cfg(feature = "thread")]
+mod thread;

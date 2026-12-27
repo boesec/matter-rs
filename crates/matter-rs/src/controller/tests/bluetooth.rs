@@ -62,6 +62,7 @@ fn commission(device: &FakeDevice, over: Option<Over>, wifi: Option<(&str, &str)
         label: None,
         exposure: ExposureArgs::default(),
         over,
+        thread: None,
         wifi: wifi.map(|(ssid, password)| WifiArgs {
             ssid: Secret::new(String::from(ssid)),
             password: Secret::new(String::from(password)),
@@ -348,6 +349,7 @@ async fn a_commissioning_names_its_own_network_or_fails_by_name() {
             label: None,
             exposure: ExposureArgs::default(),
             over: None,
+            thread: None,
             wifi: Some(WifiArgs {
                 ssid: Secret::new(String::new()),
                 password: Secret::new(String::from(PASSWORD)),

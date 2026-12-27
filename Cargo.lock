@@ -2368,6 +2368,7 @@ dependencies = [
  "clap",
  "env_logger",
  "getrandom 0.4.3",
+ "if-addrs",
  "log",
  "matter-rs-adapter-api",
  "matter-rs-adapter-mqtt",
