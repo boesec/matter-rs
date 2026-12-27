@@ -316,7 +316,7 @@ fn configured_capacity_is_reported() {
         // rs-matter's group table as the feature `groups` of this crate sizes it.
         groups: cfg!(feature = "groups").then_some(GroupLimits {
             groups_per_fabric: Some(32),
-            endpoints_per_group: Some(5),
+            endpoints_per_group: Some(128),
         }),
     };
     assert_eq!(Engine::capabilities(&engine), expected);

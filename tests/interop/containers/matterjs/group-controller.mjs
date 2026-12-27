@@ -41,9 +41,8 @@ const EPOCH_START = 946684800000000n + 2220000n;
 
 // matter.js sends every group message with the privacy flag: the message counter and the node
 // ids of the header are obfuscated with a key derived from the group key. `--privacy=off`
-// makes this controller send group messages without it, as chip-tool does, for a node that
-// does not read privacy-enhanced messages. It changes what goes on the wire, so a scenario
-// that uses it says so.
+// makes this controller send group messages with the header in the clear, which a controller
+// may do as well. It changes what goes on the wire, so a scenario that uses it says so.
 if (vars.string("privacy") === "off") {
     Object.defineProperty(GroupSession.prototype, "usePrivacy", { get: () => false });
     console.log("group-controller: group messages are sent without the privacy flag");

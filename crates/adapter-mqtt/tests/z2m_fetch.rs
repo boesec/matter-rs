@@ -22,7 +22,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use matter_rs_adapter_mqtt::z2m::{
     AvailabilitySetting, fetch_import_data, parse_bridge_info, parse_device_list,
@@ -30,7 +30,7 @@ use matter_rs_adapter_mqtt::z2m::{
 };
 use serde_json::{Value as Json, json};
 
-use support::{TestClient, config, start_broker_for_payloads};
+use support::{TestClient, WAIT, config, start_broker_for_payloads};
 
 const DEVICES: &str = include_str!("fixtures/z2m/devices.json");
 const COVERS: &str = include_str!("fixtures/z2m/covers.json");
@@ -209,6 +209,26 @@ fn the_synthetic_payloads_are_anonymous_by_construction() {
     }
 }
 
+/// Waits until the broker holds the message of `topic` as retained. A publish with quality of
+/// service 0 is not acknowledged: a subscription that reaches the broker before the message
+/// gets it live, without the retain flag, so each look is a new subscription.
+async fn until_retained(port: u16, topic: &str) {
+    static LOOKS: AtomicUsize = AtomicUsize::new(0);
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let look = LOOKS.fetch_add(1, Ordering::Relaxed);
+        let mut watcher = TestClient::connect(port, &format!("watcher-{look}")).await;
+        watcher.subscribe(topic).await;
+        if watcher.expect(topic).await.retain {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the broker does not retain {topic}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_sized_payloads_are_read_from_a_real_broker() {
     let installation = real_sized();
@@ -219,10 +239,8 @@ async fn real_sized_payloads_are_read_from_a_real_broker() {
         .await;
     zigbee.publish(INFO_TOPIC, &installation.info, true).await;
     // The broker retains both before the import connects.
-    for (number, topic) in [DEVICES_TOPIC, INFO_TOPIC].into_iter().enumerate() {
-        let mut watcher = TestClient::connect(port, &format!("watcher-{number}")).await;
-        watcher.subscribe(topic).await;
-        assert!(watcher.expect(topic).await.retain);
+    for topic in [DEVICES_TOPIC, INFO_TOPIC] {
+        until_retained(port, topic).await;
     }
 
     let fetched = fetch_import_data(&config(port, ""), "home", "zigbee", Duration::from_secs(10))

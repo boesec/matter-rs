@@ -46,7 +46,9 @@ use rs_matter::dm::devices::test::{TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
 use rs_matter::dm::endpoints::{EthSysHandlerBuilder, ROOT_ENDPOINT_ID};
 use rs_matter::dm::networks::SysNetifs;
 use rs_matter::error::Error;
-use rs_matter::fabric::{FabricPersist, GROUP_ENDPOINTS_PER_FABRIC, GroupKeyMapping};
+use rs_matter::fabric::{
+    FabricPersist, GROUP_ENDPOINTS_PER_FABRIC, GroupKeyMapping, MAX_GROUPS_PER_FABRIC,
+};
 use rs_matter::group_keys::{GroupEpochKeyEntry, GroupKeySet};
 use rs_matter::im::{CmdDataTag, CmdPath, ImClient as _, ImStatusCode};
 use rs_matter::im::{InteractionModel, InteractionModelState};
@@ -887,6 +889,62 @@ fn a_group_is_full_at_the_limit_the_engine_names() {
     );
 }
 
+/// The largest table a fabric can have, every group of it full and with a name of the full
+/// length, is kept over a restart: the fabric is stored as one record, which has to take
+/// all of it. After the restart the last member of the first and of the last group is still
+/// there, with the name, and a command for a group reaches all its members.
+#[test]
+fn every_group_full_is_kept_over_a_restart() {
+    const NAME: &str = "0123456789abcdef";
+    let limit = u16::try_from(GROUP_ENDPOINTS_PER_FABRIC).unwrap();
+    let groups: Vec<u16> = (0..u16::try_from(MAX_GROUPS_PER_FABRIC).unwrap())
+        .map(|n| GROUP + n)
+        .collect();
+    let last = *groups.last().unwrap();
+    let state = State::new();
+    let lights = || -> Vec<EndpointDescription> { (2..limit + 2).map(|n| light(id(n))).collect() };
+
+    life(
+        &test_only_crypto(),
+        &state,
+        lights(),
+        Product::Answers,
+        async |controller| {
+            controller.provision(&groups).await?;
+            for group in &groups {
+                for endpoint in 2..limit + 2 {
+                    assert_eq!(
+                        controller.add_group(id(endpoint), *group, NAME).await?,
+                        SUCCESS,
+                        "endpoint {endpoint} joins group {group:#06x}"
+                    );
+                }
+            }
+            Ok(())
+        },
+    );
+
+    life(
+        &test_only_crypto(),
+        &state,
+        lights(),
+        Product::Answers,
+        async |controller| {
+            for group in [GROUP, last] {
+                assert_eq!(
+                    controller.view_group(id(limit + 1), group).await?,
+                    (SUCCESS, String::from(NAME))
+                );
+            }
+            controller.send_to_group(GROUP, ON).await?;
+            let reached = controller.reached(usize::from(limit)).await;
+            let expected: Vec<Reached> = (2..limit + 2).map(|n| command(n, ON)).collect();
+            assert_eq!(reached, expected);
+            Ok(())
+        },
+    );
+}
+
 /// A command of the Groups cluster that arrives for a group is carried out on its members:
 /// a controller that may manage the group adds its members to a second group with one
 /// message. The product hears nothing of it.
@@ -938,6 +996,7 @@ fn a_group_command_for_the_groups_cluster_reaches_the_members() {
 #[test]
 fn a_full_group_is_switched_while_the_node_answers() {
     let limit = u16::try_from(GROUP_ENDPOINTS_PER_FABRIC).unwrap();
+    assert!(limit >= 100, "a group takes a hundred lamps of one bridge");
     let witness = limit + 2;
     let state = State::new();
     let lights: Vec<EndpointDescription> = (2..=witness).map(|n| light(id(n))).collect();
