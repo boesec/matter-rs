@@ -2,14 +2,18 @@
 //! controller of the engine thread with its tasks, driven on the test's thread, and devices
 //! that are futures on embassy's timers, as the exchanges with real devices are.
 //!
-//! The timer queue is one for the process. What these tests count therefore also shows
-//! whether the other tests of this binary, which run real nodes at the same time, leave the
-//! queue alone.
+//! The timer queue is one for the process, sized for one engine. The other tests of this
+//! binary run real nodes at the same time, whose timers stay in the queue until their time has
+//! come; once it is full, timers push each other out and wake their tasks over and over, as
+//! many times as the queue's other users make them. The tests that count polls therefore run
+//! [in a process of their own](runs_alone): what they count is then the doing of the controller
+//! alone.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::{Pin, pin};
+use std::process::Command;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
@@ -31,6 +35,36 @@ use crate::tasks::LocalTasks;
 /// How long a test waits for something that has to happen. Far more than it takes: only a
 /// defect makes a test wait this long.
 const PATIENCE: Duration = Duration::from_secs(120);
+
+/// How often the thread and the tasks may be polled until 200 subscriptions asked for at once
+/// are answered. Measured in a process of their own, debug and release, idle and on a busy
+/// machine: fewer than 400 polls of the thread and 588 of tasks. A thread that spins is polled
+/// hundreds of thousands of times.
+const BUSY_POLLS: u64 = 20_000;
+
+/// Names the test that a process was started for, which then runs it.
+const ALONE: &str = "MATTER_RS_TEST_ALONE";
+
+/// Whether the test `name` of this module is to run here, in a process that runs nothing else.
+/// Elsewhere this runs the test binary once more for that one test, fails when the test fails
+/// there, and says no.
+fn runs_alone(name: &str) -> bool {
+    if std::env::var_os(ALONE).is_some_and(|started_for| started_for == name) {
+        return true;
+    }
+    let module = module_path!();
+    let module = module.split_once("::").map_or(module, |(_, path)| path);
+    let output = Command::new(std::env::current_exe().expect("the test binary"))
+        .args([&format!("{module}::{name}"), "--exact", "--nocapture"])
+        .env(ALONE, name)
+        .output()
+        .expect("the test binary starts");
+    let said = String::from_utf8_lossy(&output.stdout);
+    print!("{said}{}", String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "{name} failed, see above");
+    assert!(said.contains("1 passed"), "{name} did not run");
+    false
+}
 
 /// How often the controller's jobs and tasks may be polled in a second in which nothing
 /// happens. One timer is due in such a second at most; a thread that spins is polled
@@ -200,6 +234,9 @@ fn held_subscriptions(controller: &Controller) -> usize {
 /// its jobs and tasks are not polled, in the first second or in the second one.
 #[test]
 fn established_subscriptions_are_not_polled_while_nothing_happens() {
+    if !runs_alone("established_subscriptions_are_not_polled_while_nothing_happens") {
+        return;
+    }
     let bench = Bench::holding(256, None);
     let tasks = LocalTasks::new();
     for number in 0..200 {
@@ -230,6 +267,9 @@ fn established_subscriptions_are_not_polled_while_nothing_happens() {
 /// the requests are served nor afterwards.
 #[test]
 fn subscriptions_started_at_once_take_turns_without_a_spin() {
+    if !runs_alone("subscriptions_started_at_once_take_turns_without_a_spin") {
+        return;
+    }
     const DEVICES: u64 = 200;
     let is_silent = |number: u64| number.is_multiple_of(4);
 
@@ -319,8 +359,8 @@ fn subscriptions_started_at_once_take_turns_without_a_spin() {
         (0, 0)
     );
     // A request is polled a handful of times; a spin shows as hundreds of thousands.
-    assert!(busy.0 <= 20_000, "{} polls of the thread", busy.0);
-    assert!(busy.1 <= 20_000, "{} polls of tasks", busy.1);
+    assert!(busy.0 <= BUSY_POLLS, "{} polls of the thread", busy.0);
+    assert!(busy.1 <= BUSY_POLLS, "{} polls of tasks", busy.1);
     assert!(idle <= IDLE_POLLS, "{idle} polls in the second after");
 }
 
