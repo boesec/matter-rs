@@ -11,7 +11,7 @@
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 
-use matter_rs_bridge::Layout;
+use matter_rs_bridge::{DeviceKind, Layout};
 
 use super::info::{AvailabilitySetting, bridge_info_topic};
 use super::map::{
@@ -19,7 +19,7 @@ use super::map::{
     bridge_state_topic, map_device, printable, quoted,
 };
 use super::parse::Device;
-use super::render::{availability_table, file_header, query_table, render_device};
+use super::render::{availability_table, file_header, query_table, relay_line, render_device};
 
 /// Why an import cannot work with the existing devices file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +95,10 @@ pub struct ImportReport {
     /// unchanged or differing, and is nothing that needs attention: it works as before, and
     /// only learns its state from the device's next report. The file is not changed.
     pub without_query: Vec<Entry>,
+    /// Room thermostats whose heating relay the import leaves out, among the added devices and
+    /// those whose table has a plug-in unit the import would no longer write; the detail is the
+    /// line that adds it by hand. A note, nothing that needs attention by itself.
+    pub relays_left_out: Vec<Entry>,
     /// The layout the run was asked for.
     pub layout: Layout,
     /// Devices that are in the file already with several parts in another layout than the run
@@ -225,6 +229,14 @@ pub fn plan_import(
                 report.other_layout.push(entry(detail));
             }
             let differences = differences(table, &imported);
+            if let Some(relay) = &imported.relay
+                && !differences.is_empty()
+                && kinds_of(table)
+                    .iter()
+                    .any(|kind| kind == DeviceKind::OnOffPlugInUnit.name())
+            {
+                report.relays_left_out.push(entry(relay_line(relay)));
+            }
             if differences.is_empty() {
                 report.unchanged.push(entry(String::new()));
             } else {
@@ -236,6 +248,9 @@ pub fn plan_import(
             new_tables.push('\n');
             new_tables.push_str(&render_device(&imported, options.adapter));
             report.added.push(entry(imported.summary()));
+            if let Some(relay) = &imported.relay {
+                report.relays_left_out.push(entry(relay_line(relay)));
+            }
         }
     }
     report.gone = tables
@@ -582,6 +597,18 @@ impl fmt::Display for ImportReport {
         if !self.added.is_empty() {
             writeln!(f, "\nAdded ({}):", self.added.len())?;
             for entry in &self.added {
+                writeln!(f, "  {}: {}", named(entry), entry.detail)?;
+            }
+        }
+        if !self.relays_left_out.is_empty() {
+            writeln!(
+                f,
+                "\nRoom thermostats whose relay (`switch`) is left out, because the thermostat \
+                 drives it itself ({}). To bridge it anyway, give the device a part of kind \
+                 `on-off-plug-in-unit` with this line in its block of the mapping's parts:",
+                self.relays_left_out.len()
+            )?;
+            for entry in &self.relays_left_out {
                 writeln!(f, "  {}: {}", named(entry), entry.detail)?;
             }
         }

@@ -600,3 +600,55 @@ fn import_fails_clearly_without_a_device_list_or_an_adapter() {
     assert!(!directory.join("devices.toml").exists());
     let _ = fs::remove_dir_all(&directory);
 }
+
+/// The relay of a room thermostat is left out, named in the output, and can be added by hand
+/// with the line the output gives; the service accepts both files.
+#[test]
+fn import_leaves_out_the_relay_of_a_thermostat_and_says_how_to_add_it() {
+    let directory = scratch("relays");
+    let port = start_broker();
+    let relays =
+        fs::read(workspace_root().join("crates/adapter-mqtt/tests/fixtures/z2m/relays.json"))
+            .expect("read the relays fixture");
+    retain(port, "zigbee2mqtt/bridge/devices", relays);
+    let path = config(&directory, port, "devices_file = \"devices.toml\"\n\n");
+    let devices = directory.join("devices.toml");
+
+    let output = import(&path).output().expect("run the import");
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let stdout = text(&output.stdout);
+    let written = fs::read_to_string(&devices).expect("the file is written");
+    assert!(stdout.contains("relay (`switch`) is left out"), "{stdout}");
+    let line = stdout
+        .lines()
+        .find_map(|line| line.split_once("\"Room thermostat\": items.on-off"))
+        .map(|(_, rest)| format!("items.on-off{rest}"))
+        .unwrap_or_else(|| panic!("no line to add: {stdout}"));
+    assert!(written.contains(&format!("#   {line}\n")), "{written}");
+    let validate = run(matter_rs().arg("validate").arg(&path));
+    assert_eq!(validate.status.code(), Some(0), "{}", describe(&validate));
+
+    // By hand, as the comment says: a part more, with a block of its own after the last block
+    // of the table.
+    let edited = written
+        .replacen(
+            "{ kind = \"humidity-sensor\" },\n",
+            "{ kind = \"humidity-sensor\" },\n    { kind = \"on-off-plug-in-unit\" },\n",
+            1,
+        )
+        .replacen(
+            "\n# Towel rail",
+            &format!("\n[[devices.z2m-0x0000000000000d01.mapping.parts]]\n{line}\n\n# Towel rail"),
+            1,
+        );
+    assert_eq!(edited.matches("on-off = {").count(), 2, "{edited}");
+    fs::write(&devices, &edited).expect("edit the devices file");
+    let validate = run(matter_rs().arg("validate").arg(&path));
+    assert_eq!(validate.status.code(), Some(0), "{}", describe(&validate));
+    assert!(
+        text(&validate.stdout).contains("valid, 0 warnings"),
+        "{}",
+        describe(&validate)
+    );
+    let _ = fs::remove_dir_all(&directory);
+}

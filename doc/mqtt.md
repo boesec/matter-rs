@@ -949,7 +949,7 @@ the access bits for state and set) is left out, and the comment above the table 
 | … and `brightness` | `dimmable-light` | `level` from `/brightness`; `scale` only when its range is not 0…254 |
 | … and `color_temp` | `color-temperature-light` | `color-temperature` from `/color_temp` (mireds), the range as the fixed minimum and maximum |
 | … and `color_xy`, `color_hs`, or both | `extended-color-light` | `color-x`, `color-y` from `/color/x`, `/color/y` (`factor = 65536`); `hue`, `saturation` from `/color/hue`, `/color/saturation` (`scale = [0, 360]`, `[0, 100]`) |
-| `switch` with `state` | `on-off-plug-in-unit` | `on-off` as for a light |
+| `switch` with `state` | `on-off-plug-in-unit` | `on-off` as for a light; not for the [relay of a room thermostat](#the-relay-of-a-room-thermostat) |
 | binary `contact` | `contact-sensor` | `state` from `/contact` (true is closed) |
 | binary `occupancy` or `presence` | `occupancy-sensor` | `occupancy` from the property |
 | numeric `temperature` in `°C` | `temperature-sensor` | `factor = 100` |
@@ -1121,6 +1121,29 @@ the table:
 
 A `climate` without a `local_temperature` or without a setpoint that can be mapped is not
 imported, with that reason in the report.
+
+##### The relay of a room thermostat
+
+A room thermostat exposes its heating relay as a `switch` beside its `climate` (the
+[Bosch BTH-RM230Z](https://www.zigbee2mqtt.io/devices/BTH-RM230Z.html), for example, unless its
+option `expose_relay` is off). The thermostat drives that relay itself, so a device that becomes
+a thermostat and exposes exactly one `switch` without an endpoint gets **no plug-in unit** for
+it. The import decides this by what is exposed, not by model: several switches and a `switch` of
+an endpoint (`l1`, `left`) are outputs of their own and are mapped as usual, as is the `switch`
+beside a `climate` that cannot be mapped.
+
+The relay is named as not mapped in the comment above the table and in the report, each with the
+line that adds it by hand: give the table a part of kind `on-off-plug-in-unit` in `parts` (a table
+with `kind` gets `parts` instead, and its items go into a `[[devices.<id>.mapping.parts]]`
+block) and put the line into a block of its own for that part:
+
+```toml
+[[devices.z2m-0x0000000000000d01.mapping.parts]]
+items.on-off = { status = "zigbee2mqtt/Room thermostat", set = "zigbee2mqtt/Room thermostat/set", path = "/state", map = { "OFF" = false, "ON" = true } }
+```
+
+A table that is in the file already is not changed, as always. One that still has the plug-in
+unit is reported as different, and one without it matches.
 
 Every table also gets the [availability topics](#availability-topics) of Zigbee2MQTT:
 

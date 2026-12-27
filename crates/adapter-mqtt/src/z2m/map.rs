@@ -12,7 +12,7 @@
 //! | ... and `brightness` | `dimmable-light` | `level`: `scale` over the exposed range unless that is 0 or 1 to 254 |
 //! | ... and `color_temp` | `color-temperature-light` | `color-temperature` in mireds; the physical bounds as fixed values from the exposed range |
 //! | ... and `color_xy` or `color_hs` | `extended-color-light` | `color-x`, `color-y`: `factor` 65536; `hue`: `scale` 0 to 360; `saturation`: `scale` 0 to 100 |
-//! | `switch` with `state` | `on-off-plug-in-unit` | `on-off` as for a light |
+//! | `switch` with `state` | `on-off-plug-in-unit` | `on-off` as for a light; not for the relay of a room thermostat, see below |
 //! | binary `contact` | `contact-sensor` | `state`, the boolean as it is (true is closed) |
 //! | binary `occupancy` or `presence` | `occupancy-sensor` | `occupancy` |
 //! | numeric `temperature` in °C | `temperature-sensor` | `temperature`: `factor` 100 |
@@ -25,6 +25,14 @@
 //! | ... and `tilt` | ... with a tilt position | `tilt`: as the position |
 //! | ... and an enum `motor_state` or `moving` beside it | ... that reports its movement | `moving`: `map` from the words for opening, closing and stopped |
 //! | `climate` with `local_temperature` and a setpoint | `thermostat` | `local-temperature` and the setpoints: `factor` 100; their limits as fixed values from the exposed ranges; `system-mode` and `running-state`: `map` from the values the exposes list |
+//!
+//! A room thermostat exposes its heating relay as a `switch` beside its `climate` (for example
+//! <https://www.zigbee2mqtt.io/devices/BTH-RM230Z.html>, unless `expose_relay` is off). The
+//! thermostat drives the relay itself, so a device with a thermostat and exactly one `switch`
+//! without an endpoint gets no plug-in unit for it ([`Walk::leave_out_relay`]); the comment and
+//! the report say so and how to add it by hand. Decided by what is exposed, not by model:
+//! several switches, a switch of an endpoint and a `switch` beside a `climate` that cannot be
+//! mapped are outputs of their own and stay.
 //!
 //! A `climate` heats when it exposes `occupied_heating_setpoint` (or `current_heating_setpoint`,
 //! as many radiator valves call it) and cools when it exposes `occupied_cooling_setpoint`
@@ -157,6 +165,9 @@ pub struct ImportedDevice {
     pub not_mapped: Vec<String>,
     /// What else the reader of the file should know, one sentence each.
     pub notes: Vec<String>,
+    /// The `on-off` item of the heating relay of a room thermostat, which the import leaves
+    /// out; `None` for every other device.
+    pub relay: Option<ItemMapping>,
 }
 
 impl ImportedDevice {
@@ -327,6 +338,7 @@ pub fn map_device(device: &Device, options: &ImportOptions<'_>) -> Mapped {
         walk.expose(expose);
     }
     walk.skip_unused_movements();
+    let relay = walk.leave_out_relay(&definition.exposes);
     if walk.parts.is_empty() {
         return refuse(walk.nothing_mapped());
     }
@@ -405,6 +417,7 @@ pub fn map_device(device: &Device, options: &ImportOptions<'_>) -> Mapped {
             .map(|(name, _)| name.clone())
             .collect(),
         notes: walk.notes,
+        relay,
     };
     // The mapping is built from the adapter's own rules; checking it against them keeps a
     // mistake of the import out of the file.
@@ -883,6 +896,35 @@ impl Walk {
             actions: Vec::new(),
         });
         Ok(())
+    }
+
+    /// Takes the plug-in unit of a room thermostat's heating relay out again and returns its
+    /// `on-off` item: the thermostat drives the relay itself. It is the relay only when the
+    /// device became a thermostat and exposes exactly one `switch`, one without an endpoint.
+    /// The order of the exposes is not fixed, so this runs after all of them are read.
+    fn leave_out_relay(&mut self, exposes: &[Expose]) -> Option<ItemMapping> {
+        let mut switches = exposes
+            .iter()
+            .filter(|expose| expose.kind.as_deref() == Some("switch") && expose.category.is_none());
+        let (Some(switch), None) = (switches.next(), switches.next()) else {
+            return None;
+        };
+        let of_an_endpoint = switch.endpoint.as_deref().is_some_and(|e| !e.is_empty());
+        if of_an_endpoint
+            || !self
+                .parts
+                .iter()
+                .any(|part| part.kind == DeviceKind::Thermostat)
+        {
+            return None;
+        }
+        let at = self
+            .parts
+            .iter()
+            .position(|part| part.kind == DeviceKind::OnOffPlugInUnit)?;
+        let relay = self.parts.remove(at).items.remove("on-off")?;
+        self.skip(expose_name(switch), None);
+        Some(relay)
     }
 
     fn contact(&mut self, expose: &Expose) -> Result<(), String> {
