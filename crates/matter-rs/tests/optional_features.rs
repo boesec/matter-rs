@@ -1,7 +1,8 @@
 //! The optional parts of the binary that a small build leaves out: JSON log output (feature
 //! `log-json`), the schema export (feature `schema`), TLS for the MQTT adapter (feature
 //! `mqtt-tls`), the `Zigbee2MQTT` import (feature `z2m-import`) and the management API (feature
-//! `mgmt-api`, off by default). A build without them refuses the function clearly, naming the feature, and never falls back silently; a build with them uses
+//! `mgmt-api`, off by default) and the process adapter (feature `adapter-process`, off by
+//! default). A build without them refuses the function clearly, naming the feature, and never falls back silently; a build with them uses
 //! it. Which half of each pair runs depends on the features the test build has, so the quality
 //! gate runs this file with the default features and with `role-bridge` alone.
 
@@ -163,6 +164,58 @@ fn features_list_the_optional_parts() {
     assert_eq!(listed.contains(&"mgmt-api"), cfg!(feature = "mgmt-api"));
     assert_eq!(listed.contains(&"ui"), cfg!(feature = "ui"));
     assert_eq!(listed.contains(&"mqtt-tls"), cfg!(feature = "mqtt-tls"));
+    assert_eq!(
+        listed.contains(&"adapter-process"),
+        cfg!(feature = "adapter-process")
+    );
+}
+
+/// A starter configuration with a process adapter.
+fn process_config(directory: &Path) -> PathBuf {
+    let path = directory.join("config.toml");
+    let output = run(matter_rs().arg("init").arg("--output").arg(&path));
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let mut text = fs::read_to_string(&path).expect("read the starter configuration");
+    text.push_str(
+        "
+[adapters.lamp]
+kind = \"process\"
+command = \"/opt/lamp/adapter\"
+",
+    );
+    fs::write(&path, text).expect("write the configuration");
+    path
+}
+
+/// A build without the process adapter cannot be told by its configuration to start a
+/// program: the table is refused, naming the feature, by `validate` and by `run`.
+#[cfg(not(feature = "adapter-process"))]
+#[test]
+fn a_program_needs_the_process_adapter_feature() {
+    let directory = scratch("process-refused");
+    let path = process_config(&directory);
+    let validate = run(matter_rs().arg("validate").arg(&path));
+    let start = run(matter_rs().arg("--config").arg(&path).arg("run"));
+    for output in [validate, start] {
+        assert_eq!(output.status.code(), Some(1), "{}", describe(&output));
+        let stderr = text(&output.stderr);
+        assert!(
+            stderr.contains("`process`") && stderr.contains("`adapter-process`"),
+            "{}",
+            describe(&output)
+        );
+    }
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[cfg(feature = "adapter-process")]
+#[test]
+fn a_program_is_accepted_with_the_process_adapter_feature() {
+    let directory = scratch("process-accepted");
+    let path = process_config(&directory);
+    let output = run(matter_rs().arg("validate").arg(&path));
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let _ = fs::remove_dir_all(&directory);
 }
 
 /// A starter configuration with an MQTT adapter on an `mqtts://` broker.

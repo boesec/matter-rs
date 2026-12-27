@@ -2335,6 +2335,7 @@ dependencies = [
  "log",
  "matter-rs-adapter-api",
  "matter-rs-adapter-mqtt",
+ "matter-rs-adapter-process",
  "matter-rs-bridge",
  "matter-rs-config",
  "matter-rs-controller",

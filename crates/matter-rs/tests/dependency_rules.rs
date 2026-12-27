@@ -65,10 +65,19 @@ const RULES: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "matter-rs-adapter-process",
+        &[
+            "matter-rs-adapter-api",
+            "matter-rs-engine",
+            "matter-rs-bridge",
+        ],
+    ),
+    (
         "matter-rs-config",
         &[
             "matter-rs-adapter-api",
             "matter-rs-adapter-mqtt",
+            "matter-rs-adapter-process",
             "matter-rs-engine",
             "matter-rs-bridge",
             "matter-rs-controller",
@@ -109,6 +118,7 @@ const RULES: &[(&str, &[&str])] = &[
             "matter-rs-config",
             "matter-rs-adapter-api",
             "matter-rs-adapter-mqtt",
+            "matter-rs-adapter-process",
             "matter-rs-engine",
             "matter-rs-engine-rsmatter",
             "matter-rs-bridge",
@@ -723,6 +733,47 @@ fn controlled_devices_only_with_the_controller_role() {
 
 /// The MQTT client and broker and the adapter built on them.
 const MQTT_STACK: [&str; 3] = ["matter-rs-adapter-mqtt", "rumqttc", "rumqttd"];
+
+/// The process adapter, which lets the configuration name a program for the service to start,
+/// is in a build only when it is asked for: not in the default build, not in any build of
+/// other features, and with it a bridge needs no MQTT.
+#[test]
+fn process_adapter_only_with_its_feature() {
+    const ADAPTER: &str = "matter-rs-adapter-process";
+    for arguments in [
+        &[][..],
+        &["--no-default-features", "--features", "role-bridge"],
+        &[
+            "--no-default-features",
+            "--features",
+            "role-bridge,adapter-mqtt",
+        ],
+        &["--no-default-features", "--features", "role-controller"],
+        &["--features", "role-controller,mgmt-api,ui"],
+    ] {
+        let packages = resolved_packages(arguments);
+        assert!(packages.contains("matter-rs-bridge"), "{arguments:?}");
+        assert!(
+            !packages.contains(ADAPTER),
+            "{arguments:?} resolves the process adapter"
+        );
+    }
+    let with = resolved_packages(&[
+        "--no-default-features",
+        "--features",
+        "role-bridge,adapter-process",
+    ]);
+    assert!(with.contains(ADAPTER), "{with:?}");
+    let mqtt: Vec<&str> = MQTT_STACK
+        .iter()
+        .copied()
+        .filter(|name| with.contains(*name))
+        .collect();
+    assert!(mqtt.is_empty(), "a bridge with programs resolves {mqtt:?}");
+    // The feature alone brings the bridge role with it.
+    let alone = resolved_packages(&["--no-default-features", "--features", "adapter-process"]);
+    assert!(alone.contains(ADAPTER) && alone.contains("matter-rs-bridge"));
+}
 
 /// The crates that talk D-Bus, and those that bring a Bluetooth host through it.
 const DBUS_STACK: [&str; 8] = [

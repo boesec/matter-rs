@@ -50,7 +50,10 @@ use crate::reload::{Reloader, Trigger};
 use crate::signals::{ReloadSignal, StopSignals, WindowSignals};
 use crate::{EXIT_FAILURE, error_chain};
 
-#[cfg(all(feature = "role-bridge", feature = "adapter-mqtt"))]
+#[cfg(all(
+    feature = "role-bridge",
+    any(feature = "adapter-mqtt", feature = "adapter-process")
+))]
 use matter_rs_adapter_api::AdapterFactory;
 #[cfg(feature = "role-bridge")]
 use matter_rs_adapter_api::{
@@ -58,6 +61,8 @@ use matter_rs_adapter_api::{
 };
 #[cfg(all(feature = "role-bridge", feature = "adapter-mqtt"))]
 use matter_rs_adapter_mqtt::{MqttAdapter, resolve_devices};
+#[cfg(feature = "adapter-process")]
+use matter_rs_adapter_process::ProcessAdapter;
 #[cfg(feature = "role-bridge")]
 use matter_rs_bridge::{Bridge, BridgeEvent, Options};
 #[cfg(feature = "role-bridge")]
@@ -306,6 +311,9 @@ pub(crate) type SharedFactory = Arc<
 pub(crate) struct Prepared {
     pub(crate) id: AdapterId,
     pub(crate) definitions: Vec<DeviceDefinition>,
+    /// Whether the devices of the instance come from a source of its own instead of from
+    /// the configuration: a node that starts waits for them all the same.
+    pub(crate) own_devices: bool,
     pub(crate) factory: SharedFactory,
 }
 
@@ -343,7 +351,25 @@ pub(crate) fn prepare(
             Ok(Prepared {
                 id: adapter_id,
                 definitions,
+                own_devices: false,
                 factory: Arc::new(move || MqttAdapter::build(factory_id.clone(), mqtt.clone())),
+            })
+        }
+        #[cfg(feature = "adapter-process")]
+        AdapterConfig::Process(process) => {
+            // The program is not started here: whether it exists is seen when it is, and
+            // then it is the health of the instance, which is tried again.
+            ProcessAdapter::build(adapter_id.clone(), process.clone()).map_err(|error| {
+                StartError::new(&format!("adapter `{id}` cannot start"), &error)
+            })?;
+            let (process, factory_id) = (process.clone(), adapter_id.clone());
+            Ok(Prepared {
+                id: adapter_id,
+                definitions: Vec::new(),
+                own_devices: true,
+                factory: Arc::new(move || {
+                    ProcessAdapter::build(factory_id.clone(), process.clone())
+                }),
             })
         }
         #[allow(unreachable_patterns)]
@@ -375,9 +401,12 @@ pub(crate) fn start_adapters(supervisor: &Supervisor, config: &Config) -> Result
         let prepared = prepare(id, instance, config, &|_| true)?;
         let device_count = prepared.definitions.len();
         let factory = prepared.factory;
-        supervisor
-            .add_with_devices(prepared.id, prepared.definitions, move || factory())
-            .map_err(|error| StartError::new(&format!("adapter `{id}` cannot be added"), &error))?;
+        if prepared.own_devices {
+            supervisor.add_with_own_devices(prepared.id, move || factory())
+        } else {
+            supervisor.add_with_devices(prepared.id, prepared.definitions, move || factory())
+        }
+        .map_err(|error| StartError::new(&format!("adapter `{id}` cannot be added"), &error))?;
         info!(
             adapter = id.as_str(),
             kind = instance.kind(),
@@ -416,7 +445,7 @@ impl matter_rs_engine::Engine for SharedEngine {
 
 /// What the log says, once, when a bridge starts that nothing can put a device on.
 #[cfg(feature = "role-bridge")]
-const NO_DEVICE_SOURCE: &str = if cfg!(feature = "adapter-mqtt") {
+const NO_DEVICE_SOURCE: &str = if cfg!(any(feature = "adapter-mqtt", feature = "adapter-process")) {
     "the bridge has no source of devices: no adapter is configured, so it has nothing to \
      bridge (configure one in an `[adapters.<id>]` section)"
 } else {
