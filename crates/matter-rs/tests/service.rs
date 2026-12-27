@@ -3687,7 +3687,7 @@ mod controller {
 
         let import = format!(r#"{{"dataset": "{HOME}", "name": "home"}}"#);
         let (status, answer) = call("POST", networks, Some(TOKEN), &import);
-        assert_eq!(status, 201, "{answer}");
+        assert_eq!(status, 200, "{answer}");
         let imported = body(&answer);
         assert_eq!(imported["name"], "home", "{imported}");
         assert_eq!(imported["default"], true, "{imported}");

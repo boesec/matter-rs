@@ -1072,7 +1072,7 @@ async fn thread_networks_are_imported_listed_and_forgotten_without_their_dataset
         .body(body.to_string())
         .send(&app)
         .await;
-    assert_eq!(answer.status, StatusCode::CREATED, "{}", answer.text);
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
     assert_eq!(last(&asked), (String::from("thread_import"), body));
     assert_eq!(answer.json()["network"]["name"], "home");
     assert!(!answer.text.contains(KEY), "{}", answer.text);

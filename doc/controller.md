@@ -95,7 +95,7 @@ The commands talk to the running service. Run them as the user of the service or
 |---|---|
 | `matter-rs nodes status` | The controller's state, its fabric, how many nodes it holds, the trust roots, and what went wrong |
 | `matter-rs nodes discover` | The commissionable devices that announce themselves within `--window` seconds (default 5, up to 60); `--discriminator`, `--vendor-id` and `--product-id` narrow the search; `--over network\|bluetooth\|both` says where to look ([Bluetooth](#bluetooth)) |
-| `matter-rs nodes commission` | Commissions a device with its pairing code; `--label` names the node; `--over` as for `discover`; `--wifi-ssid` and `--wifi-password-file` name the network a device reached over Bluetooth is to join; `--topic`, `--no-mirror`, `--read-only` and `--bridge-all` say how it is [shown to the outside](#showing-nodes-to-the-outside) from the start |
+| `matter-rs nodes commission` | Commissions a device with its pairing code; `--label` names the node; `--over` as for `discover`; `--wifi-ssid` and `--wifi-password-file` name the network a device reached over Bluetooth is to join, `--thread-network` the [Thread network](#thread-networks) (feature `thread`); `--topic`, `--no-mirror`, `--read-only` and `--bridge-all` say how it is [shown to the outside](#showing-nodes-to-the-outside) from the start |
 | `matter-rs nodes expose <node>` | Prints how the node is shown to the outside, or changes it: `--topic`, `--mirror on\|off`, `--set on\|off`, `--bridge all\|none\|<endpoints>` |
 | `matter-rs nodes list` | The nodes: id, label, state, and whether what is known of them is current |
 | `matter-rs nodes show <node>` | One node: endpoints, device types, clusters and the last value of every attribute |
@@ -464,6 +464,129 @@ With no machine connected at all, a search over Bluetooth alone is refused with
 the network. In a build that also has `ble`, the reason is the one of the machine's own
 radio when that cannot be used either.
 
+## Thread networks
+
+A Thread device is not on the IP network either: it announces itself over Bluetooth, and
+whoever commissions it hands it the *dataset* of the Thread network it is to join. Once it has
+joined, it is reached through a *border router* of that network, a device that sits on both
+the Thread network and the local network (many smart speakers, hubs and Wi-Fi routers are
+one). The controller does its part in a build with the feature `thread` (off by default):
+it keeps the datasets of the Thread networks you have and gives the right one to a device.
+
+**What it is not.** The service has no Thread radio, runs no Thread stack and forms no
+network. It uses Thread networks that exist, and it needs Bluetooth to reach the new device
+(`ble`, or a lent radio with `ble-proxy`) and a border router of the network on the same local
+network as the service.
+
+```sh
+cargo build --release --features role-controller,ble,thread
+```
+
+```toml
+mode = "controller"
+
+[bluetooth]
+[thread]                    # the section switches the Thread networks on
+```
+
+A build without the feature refuses the section, naming the feature, and knows the command
+`matter-rs thread` only to say which feature is missing. In bridge mode the section is
+accepted with a warning and does nothing.
+
+### The dataset of a network
+
+The dataset is what a border router gives out for its network: the *active operational
+dataset*, as hexadecimal text. Where to get it depends on the border router: OpenThread's own
+border router prints it with `ot-ctl dataset active -x`, Home Assistant shows it in its Thread
+panel, the apps of other ecosystems under the settings of the Thread network (some do not
+give it out at all; a device then has to be commissioned by that ecosystem first and shared
+with the controller afterwards, see [Sharing a device](#sharing-a-device-with-another-ecosystem)).
+
+**The dataset holds the key of the network**: whoever has it can join the network. So it is
+never an argument of a command, where every user of the machine could read it in the process
+list, and the service never gives it out again:
+
+| Command | What it does |
+|---|---|
+| `matter-rs thread import` | Takes a dataset in. It is asked for on the terminal without being shown; when standard input is no terminal it is read from there; `--file <path>` reads it from a file (`-` is standard input). `--name <name>` gives the network a name of your own (up to 32 bytes), otherwise it is known under the network name in its dataset; `--default` makes it the default |
+| `matter-rs thread list` | The networks that are known: name, whether it is the default, network name, channel, PAN id, extended PAN id, and whether the network key is there |
+| `matter-rs thread show <name>` | One network: the same, with the mesh-local prefix, the active timestamp and whether the PSKc is there. **No key is ever printed**, only `present` or `missing` |
+| `matter-rs thread default <name>` | Makes a network the default: the one a device is given when its commissioning names none |
+| `matter-rs thread forget <name>` | Forgets a network. Devices that joined it stay on it |
+| `matter-rs thread routers` | Looks for border routers on the local network, `--window` seconds long (3 by default, up to 30) |
+
+Like `matter-rs nodes`, the commands talk to the running service over its control socket,
+take `--state-dir` and `--json`, and exit with 0, 1 or 2 in the same way; the management API
+has the same operations under [`/controller/thread`](mgmt-api.md#thread-networks).
+
+- **A network is told from another by its extended PAN id.** Importing a dataset of a network
+  that is known replaces its dataset (a network whose channel or key was changed) and keeps
+  its name. Two networks cannot have the same name. Up to 16 networks are kept.
+- **The first network is the default**, until you choose another one. When the default is
+  forgotten, the first one that remains becomes the default.
+- **What is accepted.** Anything that reads as a dataset and says its extended PAN id; parts
+  the controller does not know are kept as they are and handed on to the device. A *pending*
+  dataset (one that says what a network will become) is refused. A dataset without the network
+  key is kept and shown with `NETWORK KEY missing`, and is given to no device, because none
+  could join with it: a commissioning that names it is refused (`invalid_dataset`), and as
+  the default it is not offered.
+- **Where it is kept.** In the state directory, in one file that only the user of the service
+  can read, like the keys of the fabric. It is part of the [backup](#backup-the-state-directory),
+  and that backup is as secret as the network.
+
+### Commissioning a Thread device
+
+```sh
+matter-rs nodes commission                           # the default network
+matter-rs nodes commission --thread-network garden   # a certain one
+```
+
+A device that asks for a Thread network is given the default one, or the one the command
+names; a device that asks for Wi-Fi is given the Wi-Fi network as before, and each device says
+itself which of the two it wants. A device that asks for a Thread network when none is known
+ends with `network_credentials_missing`, before anything of the fabric was given to it.
+Naming a Thread network says what the device joins: the default Wi-Fi network of the
+configuration (`[controller.wifi]`) is then not offered next to it. `--thread-network` is of
+no use together with `--over network` and is refused there.
+
+### Border routers
+
+`matter-rs thread routers` asks the local network for the border routers that announce
+themselves (the DNS-SD service `_meshcop._udp`), and prints for each one its name, vendor and
+model, the name and the extended PAN id of its Thread network, the name of the known network
+with that id (`KNOWN AS`), and the prefix its Thread network is reached through. What a border
+router does not say is shown as `-`, never guessed.
+
+The question is sent from a port of its own on every network interface of the host, so the
+answers come back to that port alone and the node's own DNS-SD responder is not involved.
+**A firewall on the host that drops those answers leaves every border router unseen**: an
+empty list says that nobody answered, not that there is no border router. Let UDP answers
+from port 5353 in.
+
+### A device that joined and is not reached
+
+After a Thread device has joined its network, the controller looks for it on the local
+network and completes the commissioning there. When that fails, the device is usually on the
+Thread network and the way from this host to it is missing. The controller then looks into it,
+for about three seconds, and where it finds the reason the failure names it (`hint` in JSON)
+and says in words what to do:
+
+| Hint | What was found | What to do |
+|---|---|---|
+| `no-border-router` | No border router of the device's network answered a search on the local network; the failure says how many of other networks did | Put a border router of that network on the local network of the service, or the service on its network; check the firewall of the host (see above); check with `matter-rs thread routers` that the network of the dataset is the one the border router is on |
+| `no-route` | A border router of the network answered and names the prefix of its network, and this host has no route to that prefix | A host learns that route from the router advertisements of the border router. Linux takes it only where the interface accepts route information: set `net.ipv6.conf.<interface>.accept_ra_rt_info_max_plen = 64`, and `accept_ra = 2` on a host that forwards IPv6 (a container host, a router) |
+
+**Nothing is said that was not found out.** There is no hint when the search could not be
+made, when a border router that answered does not say which network it is on or which prefix
+it has, when the routes of the host cannot be read (they are read on Linux only), or when
+there is a route: the reason is then another one, and the failure is the plain one. There is
+also none when it is not known that the device joined Thread: when a Wi-Fi network was offered
+next to the Thread network and the device confirmed joining, nothing tells which of the two
+it took. Name the network with `--thread-network` to have the failure looked into.
+
+The device keeps nothing of a commissioning that failed this way for long: its fail-safe
+timer runs out and it is commissionable again, as after any failed commissioning.
+
 ## Showing nodes to the outside
 
 A node of the controller is shown in two ways, and each node has its own settings for them.
@@ -782,7 +905,7 @@ its fabric in another ecosystem's app does not do that.
 ## What is logged
 
 The log names nodes, states, steps and counts. It never contains a pairing code, a passcode, a
-key, the name or password of a Wi-Fi network or a value a device reported, at any level of `log.level` (the MQTT adapter logs what it
+key, the name or password of a Wi-Fi network, the dataset of a Thread network or a value a device reported, at any level of `log.level` (the MQTT adapter logs what it
 publishes and receives at `debug`, as the [MQTT contract](mqtt.md#4-logging) says; nothing of
 a node's values above that). That holds for the pairing codes
 of a commissioning window the controller opened as well: the log says that a window was opened
@@ -802,13 +925,14 @@ state:
 | `engine/controller/ca/` | **The private keys** of the root and the intermediate certificate, and the identity protection key of the fabric |
 | `controller/nodes/` | The nodes: the list, and per node its label, structure, last values and how it is shown to the outside |
 | `controller/node-ids/next` | The next node id |
+| `controller/thread/networks` | **The datasets of the Thread networks**, with their network keys (feature `thread`) |
 | `paa-roots.cache/` | The cached root certificates of the ledger; can be fetched again |
 | `control.sock` | The control socket; not part of a backup |
 
 The directory and its files are readable by the user of the service only. Back up the whole
 directory, with the service stopped or right after a clean stop, and keep the copy as safe as
 the directory itself: **whoever has the keys of the fabric can control every device that was
-commissioned into it.** Without the keys the devices cannot be reached again; each one then has
+commissioned into it**, and whoever has the dataset of a Thread network can join it. Without the keys the devices cannot be reached again; each one then has
 to be reset to factory settings and commissioned anew. Restoring a copy that is older than the
 last commissioning loses the nodes commissioned since; those devices still hold the fabric
 until they are reset.

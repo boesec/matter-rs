@@ -1110,7 +1110,7 @@ mod tests {
                 29
             } else {
                 14
-            }
+            } + if cfg!(feature = "thread") { 6 } else { 0 }
         );
         for route in &routes {
             assert!(route.path.starts_with(API_PREFIX), "{route:?}");

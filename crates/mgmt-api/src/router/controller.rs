@@ -495,8 +495,8 @@ pub(super) async fn remove_admin(
 #[cfg(feature = "thread")]
 pub(super) mod thread {
     use super::{
-        Bytes, BytesRejection, ConnectInfo, Extension, IntoResponse, Json, Map, Path, Response,
-        SocketAddr, State, StatusCode, Value, answer, arguments, call, failure, json, peer_text,
+        Bytes, BytesRejection, ConnectInfo, Extension, Map, Path, Response, SocketAddr, State,
+        Value, answer, arguments, call, json, peer_text,
     };
     use crate::router::AppState;
 
@@ -517,7 +517,7 @@ pub(super) mod thread {
         answer(call(&state, "thread_network", named(name)).await)
     }
 
-    /// Takes the dataset of a network in: `201` with the network as it is known now.
+    /// Takes the dataset of a network in; the answer is the network as it is known now.
     pub(in crate::router) async fn import(
         State(state): State<AppState>,
         peer: Option<Extension<ConnectInfo<SocketAddr>>>,
@@ -529,10 +529,7 @@ pub(super) mod thread {
             peer_text(peer.map(|Extension(ConnectInfo(peer))| peer))
         );
         let result = async { call(&state, "thread_import", arguments(body)?).await };
-        match result.await {
-            Ok(network) => (StatusCode::CREATED, Json(network)).into_response(),
-            Err(refused) => failure(refused),
-        }
+        answer(result.await)
     }
 
     pub(in crate::router) async fn forget(
