@@ -94,19 +94,22 @@ pub struct ConfigFile {
     #[serde(default)]
     pub controller: Option<ControllerSection>,
     /// Bluetooth LE: the radio the controller finds and commissions devices with that are not
-    /// on a network yet. The section's presence switches Bluetooth on. It needs a build with
-    /// the Cargo feature `ble` and, on Linux, the Bluetooth service of the system (`bluetoothd`),
-    /// which the service talks to over D-Bus. The service starts and runs without a usable
-    /// radio: `matter-rs nodes status` and the management API say why Bluetooth is not
-    /// available, and an adapter that appears later is used without a restart. In bridge mode
-    /// the section has no effect and the validation says so. Changing it takes a restart.
-    #[cfg(feature = "ble")]
+    /// on a network yet. The section's presence switches Bluetooth on. The radio is the one of
+    /// the machine itself, one that another machine lends (`[bluetooth.proxy]`), or both. The
+    /// machine's own radio needs a build with the Cargo feature `ble` and, on Linux, the
+    /// Bluetooth service of the system (`bluetoothd`), which the service talks to over D-Bus;
+    /// a lent radio needs a build with the Cargo feature `ble-proxy`. The service starts and
+    /// runs without a usable radio: `matter-rs nodes status` and the management API say why
+    /// Bluetooth is not available, and a radio that appears later is used without a restart.
+    /// In bridge mode the section has no effect and the validation says so. Changing it takes
+    /// a restart.
+    #[cfg(feature = "bluetooth")]
     #[serde(default)]
     pub bluetooth: Option<BluetoothSection>,
 }
 
 /// Bluetooth LE.
-#[cfg(feature = "ble")]
+#[cfg(feature = "bluetooth")]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BluetoothSection {
@@ -115,10 +118,36 @@ pub struct BluetoothSection {
     pub enabled: bool,
     /// The Bluetooth adapter to use, by the name the system gives it, such as `"hci0"`
     /// (`bluetoothctl list` and `hciconfig` show the adapters). Without it the first adapter
-    /// the Bluetooth service has is used.
+    /// the Bluetooth service has is used. Needs a build with the Cargo feature `ble`.
     #[serde(default)]
     #[schemars(length(min = 1, max = 32))]
     pub adapter: Option<String>,
+    /// A radio that another machine lends: a laptop or a small board next to the new device
+    /// runs the program `matter-ble-proxy` and connects to the management API, and the
+    /// controller scans and commissions through that machine's Bluetooth. The table's
+    /// presence allows it; nobody can connect until the operator opens the way in for a
+    /// limited time (`matter-rs nodes radio open`). Needs a build with the Cargo feature
+    /// `ble-proxy` and a served management API (`[management]`).
+    #[serde(default)]
+    pub proxy: Option<BluetoothProxySection>,
+}
+
+/// A Bluetooth radio lent by another machine.
+#[cfg(feature = "bluetooth")]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BluetoothProxySection {
+    /// Whether lent radios are accepted. `false` keeps the table and accepts none.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// The address the lending machine reaches the management API at, as that machine sees
+    /// it: `ws://` or `wss://`, a host, and a port and a path prefix where a reverse proxy
+    /// adds them, such as `"wss://matter.example"`. It is used for one thing only: opening
+    /// the way in prints the whole address to give to `matter-ble-proxy`. Without it the path
+    /// is printed and the host is the operator's to add.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 200))]
+    pub url: Option<String>,
 }
 
 /// The Wi-Fi network a device is given when it is commissioned over Bluetooth and no other
@@ -127,7 +156,7 @@ pub struct BluetoothSection {
 /// A device that is not on a network yet needs one to be reached after its commissioning: the
 /// controller hands it the name and the password over the encrypted Bluetooth session. A
 /// device that is on the network already, or has a cable, is given nothing.
-#[cfg(feature = "ble")]
+#[cfg(feature = "bluetooth")]
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WifiSection {
@@ -175,7 +204,7 @@ pub struct ControllerSection {
     /// The Wi-Fi network devices are given that are commissioned over Bluetooth, unless a
     /// commissioning names its own. Needs a build with the Cargo feature `ble`. Changing it
     /// takes a restart.
-    #[cfg(feature = "ble")]
+    #[cfg(feature = "bluetooth")]
     #[serde(default)]
     pub wifi: Option<WifiSection>,
 }
@@ -188,7 +217,7 @@ impl Default for ControllerSection {
             report_interval: DEFAULT_REPORT_INTERVAL,
             fabric_label: default_fabric_label(),
             attestation: AttestationSection::default(),
-            #[cfg(feature = "ble")]
+            #[cfg(feature = "bluetooth")]
             wifi: None,
         }
     }

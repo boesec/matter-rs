@@ -67,8 +67,10 @@ pub use environment::{Environment, Platform, SystemEnvironment};
 pub use error::Error;
 #[cfg(feature = "role-controller")]
 pub use load::{AttestationConfig, ControllerConfig, DclConfig, MAX_DCL_REFRESH, MIN_DCL_REFRESH};
-#[cfg(feature = "ble")]
-pub use load::{BluetoothConfig, MAX_WIFI_PASSWORD_LEN, MAX_WIFI_SSID_LEN, WifiConfig};
+#[cfg(feature = "bluetooth")]
+pub use load::{
+    BluetoothConfig, BluetoothProxyConfig, MAX_WIFI_PASSWORD_LEN, MAX_WIFI_SSID_LEN, WifiConfig,
+};
 pub use load::{
     Config, ConfigSource, Loaded, ManagementConfig, NodeConfig, StateConfig, load_source,
 };
@@ -81,8 +83,8 @@ pub use model::{
     AttestationSection, ControllerSection, DEFAULT_DCL_REFRESH, DEFAULT_FABRIC_LABEL,
     DEFAULT_MAX_NODES, DEFAULT_REPORT_INTERVAL, DclSection, MAX_FABRIC_LABEL_LEN,
 };
-#[cfg(feature = "ble")]
-pub use model::{BluetoothSection, WifiSection};
+#[cfg(feature = "bluetooth")]
+pub use model::{BluetoothProxySection, BluetoothSection, WifiSection};
 pub use model::{
     BridgeSection, ConfigFile, DEFAULT_MANAGEMENT_LISTEN, DEFAULT_PORT, DEFAULT_PRODUCT_ID,
     DEFAULT_VENDOR_ID, DeviceLayout, DeviceSection, LogFormat, LogLevel, LogSection,

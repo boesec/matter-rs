@@ -51,6 +51,7 @@ pub const RESTART_ONLY_KEYS: &[&str] = &[
     "controller.wifi",
     "bluetooth.enabled",
     "bluetooth.adapter",
+    "bluetooth.proxy",
 ];
 
 /// The ids of one kind of table (`[adapters.<id>]` or `[devices.<id>]`), sorted by what a
@@ -167,21 +168,25 @@ fn restart_required(running: &Config, new: &Config) -> Vec<&'static str> {
     #[cfg(not(feature = "role-controller"))]
     let (max_nodes, report_interval, fabric_label, attestation) = (false, false, false, false);
     // Without Bluetooth the section and the table are refused, so there is nothing to compare.
-    #[cfg(feature = "ble")]
-    let (wifi, bluetooth_enabled, bluetooth_adapter) = {
+    #[cfg(feature = "bluetooth")]
+    let (wifi, bluetooth_enabled, bluetooth_adapter, bluetooth_proxy) = {
         let wifi = |config: &Config| config.controller.as_ref().and_then(|c| c.wifi.clone());
         let enabled = |config: &Config| config.bluetooth.as_ref().is_some_and(|b| b.enabled);
         let adapter = |config: &Config| config.bluetooth.as_ref().and_then(|b| b.adapter.clone());
+        let proxy = |config: &Config| config.bluetooth.as_ref().and_then(|b| b.proxy.clone());
         (
             wifi(running) != wifi(new),
             enabled(running) != enabled(new),
             // The adapter of a radio that is off is not in use.
             enabled(running) && enabled(new) && adapter(running) != adapter(new),
+            // Nor is what a radio that is off would accept.
+            enabled(running) && enabled(new) && proxy(running) != proxy(new),
         )
     };
-    #[cfg(not(feature = "ble"))]
-    let (wifi, bluetooth_enabled, bluetooth_adapter) = (false, false, false);
-    let differs: [(&'static str, bool); 29] = [
+    #[cfg(not(feature = "bluetooth"))]
+    let (wifi, bluetooth_enabled, bluetooth_adapter, bluetooth_proxy) =
+        (false, false, false, false);
+    let differs: [(&'static str, bool); 30] = [
         ("mode", running.mode != new.mode),
         ("node.vendor_id", a.vendor_id != b.vendor_id),
         ("node.product_id", a.product_id != b.product_id),
@@ -227,6 +232,7 @@ fn restart_required(running: &Config, new: &Config) -> Vec<&'static str> {
         ("controller.wifi", wifi),
         ("bluetooth.enabled", bluetooth_enabled),
         ("bluetooth.adapter", bluetooth_adapter),
+        ("bluetooth.proxy", bluetooth_proxy),
     ];
     debug_assert!(
         differs
@@ -313,7 +319,8 @@ mod tests {
             log_json: true,
             mgmt_api: true,
             role_controller: cfg!(feature = "role-controller"),
-            ble: cfg!(feature = "ble"),
+            ble: cfg!(feature = "bluetooth"),
+            ble_proxy: cfg!(feature = "bluetooth"),
         };
         let environment = FakeEnvironment::default().with_var("HOME", "/home/someone");
         match load_with_build(&source, &environment, &build) {
@@ -454,7 +461,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "ble")]
+    #[cfg(feature = "bluetooth")]
     #[test]
     fn switching_bluetooth_is_reported_and_its_idle_adapter_is_not() {
         let controller = format!("mode = \"controller\"\n{NODE}[bridge]\n");
@@ -466,6 +473,30 @@ mod tests {
             ["bluetooth.enabled"]
         );
         assert!(diff(&controller, &off).restart_required.is_empty());
+        // Lent radios: accepting them, and the address they are given, with the radio on.
+        let management = "[management]\nenabled = true\n";
+        let lent = |rest: &str| format!("{on}[bluetooth.proxy]\n{rest}{management}");
+        assert_eq!(
+            diff(&format!("{on}{management}"), &lent("")).restart_required,
+            ["bluetooth.proxy"]
+        );
+        assert_eq!(
+            diff(&lent(""), &lent("url = \"wss://matter.example\"\n")).restart_required,
+            ["bluetooth.proxy"]
+        );
+        assert!(
+            diff(&format!("{on}{management}"), &lent("enabled = false\n"))
+                .restart_required
+                .is_empty()
+        );
+        assert!(
+            diff(
+                &format!("{off}{management}"),
+                &format!("{off}[bluetooth.proxy]\n{management}")
+            )
+            .restart_required
+            .is_empty()
+        );
         // The password alone is a change of the default network.
         let network = |password: &str| {
             format!("{on}[controller.wifi]\nssid = \"home\"\npassword = \"{password}\"\n")
@@ -510,9 +541,9 @@ mod tests {
         };
         // Bluetooth and the default network exist in a build with Bluetooth only. The adapter
         // is compared between two radios that are on, so the running file has one too.
-        let (running, new) = if cfg!(feature = "ble") {
+        let (running, new) = if cfg!(feature = "bluetooth") {
             (
-                format!("{running}[bluetooth]\nadapter = \"hci0\"\n"),
+                format!("{running}[bluetooth]\nadapter = \"hci0\"\n[bluetooth.proxy]\n"),
                 format!(
                     "{new}[controller.wifi]\nssid = \"home\"\n\
                      [bluetooth]\nadapter = \"hci1\"\n"
@@ -533,7 +564,7 @@ mod tests {
             // is off is not compared.
             .filter(|key| {
                 *key != "bluetooth.enabled"
-                    && (cfg!(feature = "ble")
+                    && (cfg!(feature = "bluetooth")
                         || !(*key == "controller.wifi" || key.starts_with("bluetooth.")))
             })
             .collect();

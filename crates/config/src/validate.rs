@@ -74,8 +74,9 @@ impl KeyPath {
 
 /// What a build without Bluetooth says to `[controller.wifi]`, whose key its schema does not
 /// have.
-pub(crate) const WIFI_NEEDS_BLE: &str = "`[controller.wifi]` needs the Cargo feature `ble`, which \
-                                         is not compiled into this build";
+pub(crate) const WIFI_NEEDS_BLE: &str = "`[controller.wifi]` needs the Cargo feature `ble` or \
+                                         `ble-proxy`, neither of which is compiled into this \
+                                         build";
 
 /// Walks documents against one root schema.
 pub(crate) struct Validator<'s> {

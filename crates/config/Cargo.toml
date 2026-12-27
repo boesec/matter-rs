@@ -22,10 +22,18 @@ role-bridge = [
 # section.
 role-controller = ["dep:matter-rs-controller"]
 # Configuration of Bluetooth: the `[bluetooth]` section and `[controller.wifi]`, the network a
-# device commissioned over Bluetooth is given. Selected by the binary's `ble` feature. Without
-# it the validation refuses both, naming the feature. Bluetooth serves the controller, so the
-# feature brings the controller's section with it.
-ble = ["role-controller"]
+# device commissioned over Bluetooth is given. Not selected by itself: it comes with `ble` and
+# with `ble-proxy`, the two ways a build gets a radio. Without it the validation refuses both
+# parts, naming the features. Bluetooth serves the controller, so the feature brings the
+# controller's section with it.
+bluetooth = ["role-controller"]
+# The radio of the machine itself: `bluetooth.adapter`. Selected by the binary's `ble` feature.
+# Without it the validation refuses the key, naming the feature.
+ble = ["bluetooth"]
+# The radio another machine lends: `[bluetooth.proxy]`. Selected by the binary's `ble-proxy`
+# feature. Without it the validation refuses the table, naming the feature. The lent radio
+# comes in over the management API, so the feature brings that section with it.
+ble-proxy = ["bluetooth", "mgmt-api"]
 # Configuration of the MQTT adapter. Selected by the binary's `adapter-mqtt` feature.
 adapter-mqtt = ["dep:matter-rs-adapter-mqtt"]
 # Configuration of the process adapter. Selected by the binary's `adapter-process` feature.

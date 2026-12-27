@@ -24,7 +24,7 @@ use crate::secret::SecretValue;
 use crate::validate::{KeyPath, Validator};
 
 mod adapters;
-#[cfg(feature = "ble")]
+#[cfg(feature = "bluetooth")]
 mod bluetooth;
 #[cfg(feature = "role-controller")]
 mod controller;
@@ -34,13 +34,13 @@ mod devices;
 mod include;
 mod management;
 
-#[cfg(feature = "ble")]
-pub use bluetooth::BluetoothConfig;
+#[cfg(feature = "bluetooth")]
+pub use bluetooth::{BluetoothConfig, BluetoothProxyConfig};
 #[cfg(feature = "role-controller")]
 pub use controller::{
     AttestationConfig, ControllerConfig, DclConfig, MAX_DCL_REFRESH, MIN_DCL_REFRESH,
 };
-#[cfg(feature = "ble")]
+#[cfg(feature = "bluetooth")]
 pub use controller::{MAX_WIFI_PASSWORD_LEN, MAX_WIFI_SSID_LEN, WifiConfig};
 pub use management::ManagementConfig;
 
@@ -88,7 +88,7 @@ pub struct Config {
     pub controller: Option<ControllerConfig>,
     /// Bluetooth, if the `[bluetooth]` section is present. A build without the Cargo feature
     /// `ble` refuses the section and has no such field.
-    #[cfg(feature = "ble")]
+    #[cfg(feature = "bluetooth")]
     pub bluetooth: Option<BluetoothConfig>,
     /// Bridged devices by id, each with the mapping of its adapter's kind: those of the file
     /// and those of its devices file.
@@ -228,8 +228,10 @@ pub(crate) struct Build {
     pub(crate) mgmt_api: bool,
     /// Whether the binary has the controller role (feature `role-controller`).
     pub(crate) role_controller: bool,
-    /// Whether the binary has Bluetooth (feature `ble`).
+    /// Whether the binary can use the Bluetooth radio of its machine (feature `ble`).
     pub(crate) ble: bool,
+    /// Whether the binary can use a radio another machine lends it (feature `ble-proxy`).
+    pub(crate) ble_proxy: bool,
 }
 
 impl Build {
@@ -242,7 +244,13 @@ impl Build {
             mgmt_api: cfg!(feature = "mgmt-api"),
             role_controller: cfg!(feature = "role-controller"),
             ble: cfg!(feature = "ble"),
+            ble_proxy: cfg!(feature = "ble-proxy"),
         }
+    }
+
+    /// Whether the binary has Bluetooth at all, with whichever radio.
+    pub(crate) fn bluetooth(&self) -> bool {
+        self.ble || self.ble_proxy
     }
 }
 
@@ -375,7 +383,7 @@ pub(crate) fn load_with_build(
                 management: Some(management),
                 #[cfg(feature = "role-controller")]
                     controller: Some(controller),
-                #[cfg(feature = "ble")]
+                #[cfg(feature = "bluetooth")]
                     bluetooth: Some(bluetooth),
                 endpoints: Some(endpoints),
                 #[cfg(feature = "role-bridge")]
@@ -398,7 +406,7 @@ pub(crate) fn load_with_build(
             {
                 config.controller = controller;
             }
-            #[cfg(feature = "ble")]
+            #[cfg(feature = "bluetooth")]
             {
                 config.bluetooth = bluetooth;
             }
@@ -439,7 +447,7 @@ fn check_structure(
             Some("devices"),
             (!build.mgmt_api).then_some("management"),
             (!build.role_controller).then_some("controller"),
-            (!build.ble).then_some("bluetooth"),
+            (!build.bluetooth()).then_some("bluetooth"),
         ]
         .into_iter()
         .flatten()
@@ -490,10 +498,10 @@ fn check_structure(
                 "the `[controller]` section needs the Cargo feature `role-controller`, which is \
                  not compiled into this build",
             ),
-            "bluetooth" if !build.ble => out.error(
+            "bluetooth" if !build.bluetooth() => out.error(
                 &key.span(),
-                "the `[bluetooth]` section needs the Cargo feature `ble`, which is not compiled \
-                 into this build",
+                "the `[bluetooth]` section needs the Cargo feature `ble` or `ble-proxy`, neither \
+                 of which is compiled into this build",
             ),
             _ => {}
         }
@@ -618,7 +626,7 @@ struct Resolved {
     #[cfg(feature = "role-controller")]
     controller: Option<Option<ControllerConfig>>,
     /// Bluetooth; the inner `None` when the file has no `[bluetooth]` section.
-    #[cfg(feature = "ble")]
+    #[cfg(feature = "bluetooth")]
     bluetooth: Option<Option<BluetoothConfig>>,
     /// The endpoint capacity; `None` when the devices need more endpoints than the limit.
     endpoints: Option<EndpointCapacity>,
@@ -680,14 +688,16 @@ fn check_rules(
 
     // A build without Bluetooth does not know the key and refuses it by its name in the
     // structure check; this is the same refusal for a build that knows it.
-    if cfg!(feature = "ble") && !build.ble && value_at(document, &["controller", "wifi"]).is_some()
+    if cfg!(feature = "bluetooth")
+        && !build.bluetooth()
+        && value_at(document, &["controller", "wifi"]).is_some()
     {
         out.error(
             &span_of(&["controller", "wifi"]),
             crate::validate::WIFI_NEEDS_BLE,
         );
     }
-    if build.ble
+    if build.bluetooth()
         && value_at(document, &["controller", "wifi"]).is_some()
         && (value_at(document, &["bluetooth"]).is_none()
             || bool_at(document, &["bluetooth", "enabled"], true) == Some(false))
@@ -754,9 +764,9 @@ fn check_rules(
         } else {
             Some(None)
         },
-        #[cfg(feature = "ble")]
-        bluetooth: if build.ble {
-            bluetooth::resolve_bluetooth(file, document, out)
+        #[cfg(feature = "bluetooth")]
+        bluetooth: if build.bluetooth() {
+            bluetooth::resolve_bluetooth(file, document, build, out)
         } else {
             Some(None)
         },
@@ -975,7 +985,7 @@ fn build_config(
         // Set by the caller, like the devices file.
         #[cfg(feature = "role-controller")]
         controller: None,
-        #[cfg(feature = "ble")]
+        #[cfg(feature = "bluetooth")]
         bluetooth: None,
         #[cfg(feature = "role-bridge")]
         devices,
