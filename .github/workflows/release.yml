@@ -1,6 +1,7 @@
-# Release packages: builds the service binary for two static musl targets with cargo-zigbuild,
-# packs a tarball and a .deb per target, tests the amd64 .deb in a Debian container, and writes
-# SHA256SUMS over everything. The optional package matter-rs-otbr (Thread border router agent, see
+# Release packages: builds the service binary, with the controller and Bluetooth, for two static
+# musl targets with cargo-zigbuild, packs a tarball and a .deb per target, tests the amd64 .deb in
+# a Debian container, and writes SHA256SUMS over everything. No shipped binary may be larger than
+# 30,000,000 bytes (packaging/deb/check-size.sh). The optional package matter-rs-otbr (Thread border router agent, see
 # doc/otbr-package.md) is built from its pinned sources for the same two architectures, twice each to
 # show that the build is reproducible, and tested on both. A tag `v*` publishes the files as a GitHub Release (a pre-release
 # while the version is below 1.0) and fails when the tag is not `v` + the workspace version.
@@ -34,6 +35,9 @@ env:
   # Pinned tools of the cross builds, the same as in footprint.yml.
   ZIGLANG_VERSION: 0.15.2
   CARGO_ZIGBUILD_VERSION: 0.23.4
+  # What the packages contain on top of the default features. The same list as in
+  # packaging/container/Dockerfile.
+  FEATURES: role-controller,ble
 
 jobs:
   version:
@@ -130,7 +134,10 @@ jobs:
           key: ${{ steps.cargo-zigbuild-cache.outputs.cache-primary-key }}
 
       - name: Build the binary
-        run: cargo zigbuild --release --locked -p matter-rs --target "$TARGET"
+        run: cargo zigbuild --release --locked -p matter-rs --features "$FEATURES" --target "$TARGET"
+
+      - name: Check the size of the binary
+        run: packaging/deb/check-size.sh "target/$TARGET/release/matter-rs"
 
       - name: Pack the tarball
         run: |
@@ -160,6 +167,15 @@ jobs:
           for deb in dist/*.deb; do
             packaging/deb/check-package.sh "$deb" "$DEB_ARCH" "target/$TARGET/release/matter-rs"
           done
+
+      - name: A pre-release version builds a .deb that sorts before the release
+        run: |
+          out="$(mktemp -d)"
+          packaging/deb/build-deb.sh "target/$TARGET/release/matter-rs" "$DEB_ARCH" "${VERSION%%-*}-rc1" "$out"
+          built="$(dpkg-deb --field "$out"/*.deb Version)"
+          echo "version of the pre-release package: $built"
+          dpkg --compare-versions "$built" lt "${VERSION%%-*}"
+          rm -rf "$out"
 
       # Only the amd64 package runs on the runner; the arm64 one is checked statically above.
       - name: Install test in a Debian container
@@ -240,6 +256,9 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq file
           for deb in dist/*.deb; do packaging/otbr/check-package.sh "$deb" "$DEB_ARCH"; done
+
+      - name: Check the size of the binaries in the .deb
+        run: packaging/deb/check-size.sh dist/*.deb
 
       - name: Install, start with the simulated radio, remove and purge in a Debian container
         run: |

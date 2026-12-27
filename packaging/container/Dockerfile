@@ -1,4 +1,7 @@
-# Container image of the matter-rs service.
+# Container image of the matter-rs service, built with the controller and Bluetooth like the
+# release packages. It starts as a bridge until the configuration says `mode = "controller"`.
+# Bluetooth does not work inside a container (no adapter is visible there), see
+# doc/controller.md; devices on the network are commissioned as usual.
 #
 # Build from the repository root:
 #
@@ -40,11 +43,21 @@ COPY rust-toolchain.toml ./
 RUN rustup toolchain install && rustc --version
 
 COPY . .
-RUN cargo build --release --locked -p matter-rs \
+# The features are the same as in .github/workflows/release.yml. Without the symbol table, like the
+# binaries of the release packages: with it the binary is near the size limit for no gain.
+ENV CARGO_PROFILE_RELEASE_STRIP=symbols
+RUN cargo build --release --locked -p matter-rs --features role-controller,ble \
+    && packaging/deb/check-size.sh target/release/matter-rs \
     && install -D -m 0755 target/release/matter-rs /out/matter-rs
 
 # --- final stage -------------------------------------------------------------------------------
 FROM debian:bookworm-slim
+
+# The system's root certificates: the controller fetches the attestation roots over HTTPS, and
+# `mqtts://` without `tls_ca` trusts them.
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd --system --gid 10001 matter-rs \
     && useradd --system --uid 10001 --gid matter-rs --home-dir /var/lib/matter-rs \

@@ -126,6 +126,10 @@ Every release tag `v*` publishes a GitHub Release with a `.deb` and a static tar
 architecture (`x86_64` and `aarch64`, musl, no dependencies on the system's libc) and a
 `SHA256SUMS` file. Replace `VERSION` by the release version.
 
+The packages contain the bridge with the MQTT adapter, the controller and Bluetooth
+([release packages](doc/builds.md#release-packages)), not the management API or the web UI. They
+run as a bridge until the configuration says `mode = "controller"`.
+
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
 ```
@@ -154,7 +158,8 @@ agent for a Thread radio of your own. It is not needed for matter-rs, starts not
 installed, and is described in [`doc/otbr-package.md`](doc/otbr-package.md).
 
 **Tarball (any Linux).** It holds the binary, the systemd unit, the example drop-in
-`config-write.conf.example`, the licence and this README.
+`config-write.conf.example`, the D-Bus policy `matter-rs-bluetooth.conf` (needed for Bluetooth
+only), the licence and this README.
 Unpack it and follow the steps in the header of `matter-rs.service` to create the user and the
 configuration:
 
@@ -287,7 +292,7 @@ Both the unit and the image set `MALLOC_ARENA_MAX=2` to return the free memory t
 per thread (a few kB per bridged endpoint); musl builds are unaffected, as musl ignores the variable.
 
 **Container.** [`packaging/container/Dockerfile`](packaging/container/Dockerfile) builds the
-binary with the pinned toolchain and ships it on `debian:bookworm-slim`, running as an
+binary, with the features of the release packages, with the pinned toolchain and ships it on `debian:bookworm-slim`, running as an
 unprivileged user. The configuration is read from `/etc/matter-rs/config.toml`, the state lives
 in the volume `/var/lib/matter-rs`. The container needs the host network, because commissioning
 finds the node over multicast DNS, which does not cross Docker's bridge network:
@@ -299,6 +304,9 @@ docker run -d --name matter-rs --network host \
     -v matter-rs-state:/var/lib/matter-rs \
     matter-rs
 ```
+
+The image can run as a bridge or as a controller. Bluetooth does not work in a container, which
+sees no adapter; devices that are already on the network are commissioned as usual.
 
 `docker stop` sends SIGTERM and stops the node cleanly. The image is built and smoke-tested for
 `linux/amd64` and `linux/arm64` in CI; it is not published.

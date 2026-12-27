@@ -20,10 +20,34 @@ are part of no other build; add them to the feature list of any build that needs
 Bluetooth goes with either controller build (`--features role-controller,ble`): the controller
 then also finds new Wi-Fi devices over the Bluetooth service of Linux and gives them their
 network, see [Bluetooth](controller.md#bluetooth). It is the only part that brings D-Bus code,
-1.0 to 1.3 MB of binary depending on the target; the release packages are built without it. The
-process adapter is left out on purpose: with it, the configuration can name a program for the
+1.0 to 1.3 MB of binary depending on the target; the [release packages](#release-packages) have
+it. The process adapter is left out on purpose: with it, the configuration can name a program for the
 service to start. The sizes of the builds are kept within the budgets
 of [`footprint.toml`](../footprint.toml).
+
+## Release packages
+
+The `.deb`, the tarball and the [container image](../packaging/container/Dockerfile) are built
+with the default features and `role-controller,ble`:
+
+```sh
+cargo build --release --features role-controller,ble
+```
+
+So a package contains the full bridge, the controller and Bluetooth; it does not contain the
+management API, the web UI or the process adapter. An installation runs as a bridge until its
+configuration says `mode = "controller"`, and Bluetooth is used only with a `[bluetooth]`
+section. They are built with the Cargo profile `release`, which prefers speed to size, and the
+release workflow refuses a binary of more than 30,000,000 bytes.
+
+What the system has to provide:
+
+- **Root certificates** (`ca-certificates`): the controller fetches the attestation roots over
+  HTTPS. The `.deb` recommends the package and the container image contains it.
+- **Bluetooth**, only for commissioning over it: BlueZ (`apt install bluez`) and the D-Bus
+  policy that lets the service user talk to it, which the `.deb` installs and the tarball
+  carries. Inside a container Bluetooth does not work: no adapter is visible there, see
+  [Bluetooth](controller.md#bluetooth).
 
 ## Groups
 

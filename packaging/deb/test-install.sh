@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Installs the amd64 .deb in a Debian container and checks the install, upgrade, remove and purge
+# Installs the amd64 .deb in a Debian container and checks what the binary contains, that the
+# service starts as a bridge and as a controller, and the install, upgrade, remove and purge
 # behaviour. Runs the same way in CI and locally.
 #
 # Usage: packaging/deb/test-install.sh DEB [IMAGE]
@@ -38,6 +39,67 @@ enabled || fail "unit is not enabled"
 systemd-analyze verify /lib/systemd/system/matter-rs.service || fail "unit does not verify"
 if systemctl is-active --quiet matter-rs 2>/dev/null; then fail "unit must not be started"; fi
 dpkg-query -W -f='${Conffiles}' matter-rs | grep -q . && fail "package has conffiles"
+
+step "the package contains the controller and Bluetooth"
+features="$(matter-rs features)"
+echo "$features"
+for feature in role-bridge role-controller ble adapter-mqtt mqtt-tls; do
+    grep -qx "$feature" <<<"$features" || fail "the binary has no feature $feature"
+done
+
+# The service as its unit runs it, without systemd: the state directory is made by hand.
+install -d -m 0700 -o matter-rs -g matter-rs /var/lib/matter-rs
+as_service() {
+    setpriv --reuid=matter-rs --regid=matter-rs --clear-groups \
+        env XDG_STATE_HOME=/var/lib "$@"
+}
+running= # the process of the service
+start_service() { # CONFIG
+    : >/tmp/run.log
+    # Not through as_service: $! has to be the service itself, which setpriv and env become.
+    setpriv --reuid=matter-rs --regid=matter-rs --clear-groups \
+        env XDG_STATE_HOME=/var/lib matter-rs run --config "$1" >/tmp/run.log 2>&1 &
+    running=$!
+    for _ in $(seq 600); do
+        if grep -q "node is running" /tmp/run.log; then return 0; fi
+        kill -0 "$running" 2>/dev/null || break
+        sleep 0.1
+    done
+    cat /tmp/run.log >&2
+    fail "the service did not start with $1"
+}
+stop_service() {
+    kill -TERM "$running"
+    wait "$running" || { cat /tmp/run.log >&2; fail "the service did not stop cleanly"; }
+    running=
+}
+
+step "starts as a bridge with the configuration as installed"
+start_service "$cfg"
+[ ! -e /var/lib/matter-rs/control.sock ] || fail "a bridge has a control socket"
+if as_service matter-rs nodes --config "$cfg" status >/dev/null 2>&1; then
+    fail "a bridge answered as a controller"
+fi
+stop_service
+
+step "starts as a controller with mode = \"controller\", with Bluetooth configured and no radio"
+controller=/etc/matter-rs/controller-test.toml
+# No request to the ledger from a test.
+{
+    echo 'mode = "controller"'
+    cat "$cfg"
+    printf '\n[controller.attestation.dcl]\nenabled = false\n\n[bluetooth]\n'
+} >"$controller"
+chgrp matter-rs "$controller"
+chmod 0640 "$controller"
+matter-rs validate "$controller" || fail "the controller configuration does not validate"
+start_service "$controller"
+status="$(as_service matter-rs nodes --config "$controller" status)" ||
+    { cat /tmp/run.log >&2; fail "the controller does not answer"; }
+echo "$status"
+grep -q "service-unreachable" <<<"$status" || fail "Bluetooth is not reported as unreachable"
+stop_service
+rm -rf "$controller" /var/lib/matter-rs
 
 step "the service user may talk to the Bluetooth service on the system bus, and to nothing else there"
 # A system bus as a strict distribution has it: only root may own and call org.bluez. A stand-in
