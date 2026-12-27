@@ -1028,7 +1028,6 @@ where
 
             let bus = |_: zbus::Error| RsError::from(ErrorCode::BtpError);
             let connection = zbus::connection::Builder::address(side.bus.as_str())
-                .map_err(bus)?
                 .build()
                 .await
                 .map_err(bus)?;

@@ -47,7 +47,7 @@ groups = [
 ble-transport = ["controller"]
 # The radio of this machine behind the seam: BlueZ over D-Bus, with rs-matter's `zbus`
 # proxies. Linux only: elsewhere it adds no radio. Off by default, so that a build without it links no D-Bus code.
-ble = ["ble-transport", "rs-matter/zbus", "dep:futures-lite"]
+ble = ["ble-transport", "rs-matter/zbus", "dep:futures-lite", "dep:zruntime"]
 
 [dependencies]
 matter-rs-engine = { workspace = true, features = ["std"] }
@@ -69,8 +69,12 @@ domain = { version = "0.12", default-features = false, features = ["heapless"], 
 # initializers come from; named here only for its feature `std`, which adds `Box`.
 pinned-init = { version = "0.0.10", default-features = false, features = ["std"] }
 # Reads the stream of indications BlueZ delivers as D-Bus property changes. The same crate and
-# version zbus and rs-matter are built on, so nothing new is linked.
+# version rs-matter is built on, so nothing new is linked.
 futures-lite = { version = "2", default-features = false, features = ["std"], optional = true }
+# Runs what the Bluetooth radio does in the background (hearing the indications, letting go of a
+# device): the runtime zbus runs its connections on, which it does not lend itself. It has to be
+# the version zbus is built on, so nothing new is linked; look at it with every upgrade of zbus.
+zruntime = { version = "0.2.5", default-features = false, features = ["helper"], optional = true }
 
 [dev-dependencies]
 # The facade's `block_on` and fake engine for the tests and the example.

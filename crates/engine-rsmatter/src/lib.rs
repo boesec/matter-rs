@@ -70,8 +70,8 @@
 //! # The rs-matter pin and how to upgrade it
 //!
 //! The workspace manifest pins `rs-matter` and `rs-matter-macros` to one git revision of the
-//! fork <https://github.com/boesec/rs-matter>: `e5ded396d26ad82420067afa66d05a968d2d8c67`, the
-//! head of its branch `matter-rs`. That is `a6785099f09055d57bb6185b69c4f67f34b3daf3` of
+//! fork <https://github.com/boesec/rs-matter>: `d9b0b309e5090438ef070723adffd87faaeb7fba`, a
+//! commit of its branch `matter-rs`. That is `a6785099f09055d57bb6185b69c4f67f34b3daf3` of
 //! 2026-12-22 of <https://github.com/project-chip/rs-matter>, 0.5.1 plus the unreleased changes
 //! up to that commit, with the fork's own changes merged on top. "Why a fork" below lists
 //! them. Since the split of rs-matter into micro crates (`rs-matter-tlv`,
@@ -135,6 +135,7 @@
 //! | `fix/acl-event-of-add-noc` | The access control event of `AddNOC` names the administrator that sent it over CASE |
 //! | `fix/fail-safe-expiry-breadcrumb` | The end of a fail-safe reports `Breadcrumb` and moves the data version |
 //! | `fix/exchange-overflow-keeps-session` | A request that finds all exchanges of its session in use no longer closes the session: it is dropped, and served when the peer sends it again, also when more than 32 other messages came in between |
+//! | `fix/zbus-6` | The D-Bus client is zbus 6.9, which goes on reading after a message with an unknown header field (<https://rustsec.org/advisories/RUSTSEC-2026-0724>) |
 //! | `feat/log-refused-commissioning-commands` | A refused command of the commissioning clusters is logged at `info`, without its payload |
 //!
 //! The pin goes back to upstream with the first upgrade to a revision that has all of them.
@@ -490,6 +491,18 @@
 //! closed the session. No API this crate uses changed; the feature
 //! `max-exchanges-per-session-16`, which upstream has, is selected with it. "Many requests of
 //! one peer" below says what both mean here.
+//!
+//! **The fork's `e5ded39` to its `d9b0b30` (2026-12-27).** No upstream change; one more change
+//! of the fork: zbus 6.9 instead of 5, for builds with the feature `ble`. With zbus 5 a
+//! program on the same machine could end the D-Bus connection with one message. What it means
+//! here:
+//!
+//! - `zvariant` and `zbus_names` are part of zbus now; `Value` is called `Variant`.
+//! - A connection lends its executor no more. The background tasks of the Bluetooth radio run
+//!   on `zruntime`, the runtime zbus runs its connections on, which this crate names
+//!   for that: a thread zbus starts, as before, whatever runtime polls the radio.
+//! - The streams of a connection end when it closes, and with them a Bluetooth link. The radio
+//!   connects anew at its next use, so a restart of the bus needs none of the program.
 //!
 //! # Node bring-up
 //!
