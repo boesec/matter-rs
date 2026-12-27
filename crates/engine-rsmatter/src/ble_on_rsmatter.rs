@@ -373,6 +373,134 @@ fn both_ways_are_looked_at_and_told_apart() {
     stop(&*node);
 }
 
+/// A radio on another machine can go away at any moment. Whenever it does while a
+/// commissioning needs it, the commissioning fails at the step it was in and says that the
+/// radio went away; nothing of it stays behind in the controller or at the radio, which the
+/// next attempt of the same controller for the same node shows. From the moment the device
+/// is told to join its network the radio is not needed any more: the controller looks for
+/// the device on the network, whatever became of the radio.
+///
+/// Every attempt gets a lamp from the factory: what a device keeps of a commissioning that
+/// broke off is the device's business (its fail-safe), not the controller's.
+#[test]
+fn a_radio_that_goes_away_at_any_moment_is_named_and_leaves_nothing_behind() {
+    const NODE: NodeId = NodeId::new(0x71);
+    let fixture = Fixture::new();
+    let (node, controller) = started(&fixture, Arc::new(MemoryStorage::new()));
+    let mut context = Context::from_waker(Waker::noop());
+
+    let mut failed_at = Vec::new();
+    let mut after = 0_u32;
+    // Until the radio goes away so late that the commissioning has no more use for it.
+    loop {
+        let lamp = lamp(&fixture, LightNetwork::Wifi);
+        pending_events(&*controller);
+        fixture.air.lose_after(after);
+        let mut attempt = controller.commission_with(
+            lamp.pairing_target(),
+            NODE,
+            accepting(),
+            over_bluetooth(&fixture),
+        );
+        let began = Instant::now();
+        let mut joining = false;
+        let mut given_up = false;
+        let result = loop {
+            if let Poll::Ready(result) = attempt.as_mut().poll(&mut context) {
+                break result;
+            }
+            assert!(
+                began.elapsed() < COMMISSION_TIMEOUT,
+                "after {after}: the commissioning hangs"
+            );
+            joining |= steps(&pending_events(&*controller), NODE)
+                .contains(&CommissioningStep::JoiningNetwork);
+            // The radio went away after the device was told to join: the controller looks
+            // for it on the network, for as long as a device may take to get there. This
+            // lamp never heard of its network; the test does not wait for that to show.
+            if joining && fixture.air.is_gone() && !given_up {
+                given_up = true;
+                block_on_within(controller.cancel_commissioning(NODE), COMMISSION_TIMEOUT)
+                    .expect("a commissioning that runs is cancelled");
+            }
+            thread::sleep(Duration::from_millis(2));
+        };
+        drop(attempt);
+        fixture.air.come_back();
+        assert!(fixture.air.is_idle(), "after {after}: the radio is in use");
+        match result {
+            // It went away when nothing was asked of it any more.
+            Ok(_) => break,
+            Err(Error::CommissioningCancelled(cancelled)) if given_up => {
+                assert_eq!(cancelled, NODE);
+                break;
+            }
+            Err(Error::CommissioningFailed {
+                node: failed,
+                step,
+                reason,
+            }) => {
+                assert_eq!(failed, NODE);
+                assert!(
+                    reason.contains("the Bluetooth radio went away"),
+                    "after {after} at {step}: {reason}"
+                );
+                assert!(!joining, "after {after}: failed at {step} while joining");
+                if failed_at.last() != Some(&step) {
+                    failed_at.push(step);
+                }
+            }
+            // Gone before the commissioning began to use it: there is no radio.
+            Err(Error::BluetoothUnavailable(BluetoothFault::NoRemoteRadio)) => {
+                assert_eq!(
+                    after, 0,
+                    "only the first thing asked is whether it is there"
+                );
+            }
+            Err(other) => panic!("after {after}: {other}"),
+        }
+        assert!(!lamp.joined(), "after {after}: the lamp joined its network");
+        after += 1;
+        assert!(
+            after < 2_000,
+            "the commissioning never needs the radio less"
+        );
+    }
+
+    // The steps the radio went away in are in the order of a commissioning, and they are
+    // the ones that use it.
+    assert!(
+        failed_at.windows(2).all(|pair| pair[0] < pair[1]),
+        "{failed_at:?}"
+    );
+    for step in [
+        CommissioningStep::ConnectingBluetooth,
+        CommissioningStep::EstablishingPase,
+        CommissioningStep::ConfiguringNetwork,
+    ] {
+        assert!(failed_at.contains(&step), "{step} in {failed_at:?}");
+    }
+
+    // Nothing of all that is left: the same node id is commissioned as if for the first
+    // time.
+    let lamp = lamp(&fixture, LightNetwork::Wifi);
+    let commissioned = block_on_within(
+        controller.commission_with(
+            lamp.pairing_target(),
+            NODE,
+            accepting(),
+            over_bluetooth(&fixture),
+        ),
+        COMMISSION_TIMEOUT,
+    )
+    .expect("the lamp is commissioned with the radio back");
+    assert_eq!(commissioned.node, NODE);
+    assert!(lamp.joined(), "the lamp is on its network");
+    assert!(fixture.air.is_idle(), "the radio is idle again");
+    assert_eq!(on_off(&*controller, NODE), Value::Bool(false));
+    stop(&*node);
+}
+
 /// No log line, at any level, carries the name or the password of a Wi-Fi network, a Thread
 /// dataset, a passcode or a pairing code, and neither does an error: with a commissioning
 /// over Bluetooth for each kind of network, one whose network the device refuses and one
