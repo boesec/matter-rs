@@ -168,7 +168,10 @@
 //! `open_basic_comm_window`, `close_comm_window`, `bump_configuration_version`,
 //! `emit_shut_down`, `notify_endpoint_changed`, `notify_attr_changed`, the
 //! `AttrChangeNotifier`, `EventEmitter` and `HandlerContext` traits), `MatterBuffers`,
-//! `DefaultResponder`, the `AsyncHandler`,
+//! `DefaultResponder` for its handlers and `Responder` with the `ExchangeHandler` trait to run
+//! them behind a handler of our own, `BusySecureChannel`, `Exchange` (the received message,
+//! `send_with`), the Secure Channel's opcodes and status reports, `Fabrics::get_by_dest_id`,
+//! the `AsyncHandler`,
 //! `Metadata`, `Node`, `Endpoint` and `Cluster` types with the generated `FULL_CLUSTER`
 //! constants, the handler error `DmError` with `ImStatusErrorCode`, `EthSysHandlerBuilder` and
 //! `root_endpoint!`, `KvBlobStore` with its `PersistError`, the TLV reader and writer with
@@ -942,11 +945,72 @@
 //! first attempt behind them, and 3 seconds after it since. With 20 of the 50 stopped, the
 //! other 30 are subscribed again after 3 seconds as well.
 //!
-//! The node keeps its four responders for the exchanges devices open. Nothing measured here
-//! asks for more: what held the devices up after a restart was the wait above and not the
-//! number of handlers, and the report upstream that led to the larger session table has 50
-//! devices back in under six seconds with four responders and in under eight with 64
-//! (<https://github.com/project-chip/rs-matter/issues/721>).
+//! The number of responders was never what held devices up after a restart: that was the wait
+//! above, and the report upstream that led to the larger session table has 50 devices back in
+//! under six seconds with four responders and in under eight with 64
+//! (<https://github.com/project-chip/rs-matter/issues/721>). The node has eight for another
+//! reason, see "Session starts" below.
+//!
+//! # Session starts
+//!
+//! rs-matter answers every exchange a peer opens with one of a fixed number of handlers, and
+//! a handler stays with its exchange until the peer has acknowledged the last message or its
+//! retransmissions have run out (five and a half to seven seconds for a peer without a
+//! session). A request that finds no handler free is dropped for its sender to retransmit. A
+//! session start is the one request anybody on the network can make. With rs-matter's own
+//! composition and four handlers, senders that started a CASE session for a fabric the node is
+//! not on and never acknowledged the refusal kept the node from answering anybody: measured
+//! with 20 devices beside one controller that reads and commands ten times a second each, on
+//! a desktop in two network namespaces, three runs of 30 s for every rate (bad = failed or
+//! over one second):
+//!
+//! | Starts per second | Bad before | Longest before | Bad after | Longest after |
+//! |---|---|---|---|---|
+//! | none | 0 of 1800 | 62 ms | 0 of 1800 | 15 ms |
+//! | 0.5, never acknowledged | 9 of 1193 | 16.4 s | 0 of 1784 | 15 ms |
+//! | 1 | 29 of 662 | 11.8 s | 0 of 1782 | 17 ms |
+//! | 2 | 25 of 232 | 7.8 s | 0 of 1782 | 19 ms |
+//! | 5 | 15 of 66 | 18.9 s | 0 of 1784 | 25 ms |
+//! | 20 | 14 of 17 | 18.9 s | 0 of 1784 | 16 ms |
+//! | 50 | 12 of 12 | 13.1 s | 0 of 1784 | 18 ms |
+//! | 5, acknowledged | 0 of 1782 | 49 ms | 0 of 1782 | 15 ms |
+//! | 20, acknowledged | 0 of 1786 | 45 ms | 0 of 1782 | 15 ms |
+//! | 50, acknowledged | 15 of 1284 | 6.3 s | 0 of 1782 | 15 ms |
+//!
+//! "After" is the door in front of rs-matter's handlers (module `respond`):
+//!
+//! - A CASE start that names none of the node's fabrics is refused there, with the status
+//!   rs-matter would give (`NoSharedTrustRoots`), in one message that acknowledges the start
+//!   and asks for no acknowledgement. Nobody waits for it: when it is lost, the sender, whose
+//!   start is then not acknowledged either, repeats the start and is refused again. Every
+//!   other status report of a session start asks for an acknowledgement in rs-matter and in
+//!   the reference implementation; the receivers we know (connectedhomeip, matter.js,
+//!   rs-matter) take a status report as it comes. No session is reserved for such a start,
+//!   so it pushes no real session out of a full table either. A start that resumes a session
+//!   or cannot be read goes on to rs-matter unchanged.
+//! - Of the starts that go on to rs-matter (CASE for a fabric of the node, PASE), four are
+//!   under way at a time; one more is answered `Busy` with rs-matter's `BusySecureChannel`,
+//!   which asks the sender to come again after half a second. connectedhomeip answers the
+//!   same while it is at a session start, one at a time
+//!   (<https://github.com/project-chip/connectedhomeip/blob/master/src/protocols/secure_channel/CASEServer.cpp>).
+//!   Before, the fifth start at the same moment was dropped and retransmitted. The four other
+//!   responders of now eight never see a session start, so peers with a session are answered
+//!   whatever arrives from those without one. A start for a fabric of the node that is given
+//!   up after the node's answer holds its place for the retransmissions of that answer, and
+//!   for more than half a minute when the answer was acknowledged and nothing followed.
+//! - A commissioning start holds one place at most, as before: rs-matter goes on with one
+//!   PASE session at a time and answers the others `Busy` itself.
+//!
+//! Eight responders cost 12 KB more of the engine thread's stack than four (2.9 KB each) and
+//! eight more buffers of the Interaction Model's pool; the resident memory of the example
+//! node at rest grew from 6.3 MB to 6.4 MB.
+//!
+//! Not covered: a peer **with** a session that disappears while requests of it are under way
+//! holds one responder for each of them until the retransmissions of the answer have run
+//! out. The controller of this engine has one request per device under way, so it holds
+//! one; a controller with eight parallel requests could hold all eight. That needs the
+//! transport: rs-matter builds a retransmission anew from the handler, so the handler cannot
+//! leave before the acknowledgement.
 //!
 //! # Limits of this implementation
 //!
@@ -1128,6 +1192,8 @@ mod flood_on_rsmatter;
 #[cfg(all(test, feature = "groups"))]
 mod groups_on_rsmatter;
 mod handler;
+#[cfg(all(test, feature = "controller"))]
+mod handshakes_on_rsmatter;
 mod hold;
 mod matter;
 #[cfg(feature = "groups")]
@@ -1138,6 +1204,7 @@ mod pairing;
 mod receive;
 #[cfg(all(test, feature = "controller"))]
 mod reconnect_on_rsmatter;
+mod respond;
 #[cfg(all(test, feature = "controller"))]
 mod restart_on_rsmatter;
 mod sorted;
@@ -1162,3 +1229,5 @@ pub use error::{Error, RsMatterError};
 #[doc(hidden)]
 pub use node::fuzz_stored_subscriptions;
 pub use pairing::pairing_info_for;
+#[doc(hidden)]
+pub use respond::fuzz_session_start;
