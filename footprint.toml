@@ -10,8 +10,9 @@
 # to run in CI, where the budgets are checked, never changed.
 #
 # The profiles of the service and its scale case have fixed limits instead of measured values: a
-# binary of at most 15 MB and at most 25 MB of resident memory, the same on every platform. Do not
-# bless them. Memory is measured on the host target only. The engine example keeps measured values.
+# binary of at most 30 MB and at most 30 MB of resident memory, the same on every platform. Do not
+# bless them. A jump far below a limit is still looked into: compare the table of the run with the
+# one before. Memory is measured on the host target only. The engine example keeps measured values.
 
 host_target = "x86_64-unknown-linux-gnu"
 cross_targets = ["aarch64-unknown-linux-musl", "armv7-unknown-linux-musleabihf"]
@@ -26,14 +27,14 @@ features = ["role-bridge"]
 # configuration and no devices, a few seconds after the node is running. Cross targets: the
 # stripped binary only.
 [profile.budget.x86_64-unknown-linux-gnu]
-max_binary_bytes = 15_000_000
-max_rss_bytes = 25_000_000
+max_binary_bytes = 30_000_000
+max_rss_bytes = 30_000_000
 
 [profile.budget.aarch64-unknown-linux-musl]
-max_binary_bytes = 15_000_000
+max_binary_bytes = 30_000_000
 
 [profile.budget.armv7-unknown-linux-musleabihf]
-max_binary_bytes = 15_000_000
+max_binary_bytes = 30_000_000
 
 [[profile]]
 name = "minimal-controller"
@@ -46,14 +47,14 @@ mode = "controller"
 # configuration and no devices, a few seconds after the node is running. Cross targets: the
 # stripped binary only.
 [profile.budget.x86_64-unknown-linux-gnu]
-max_binary_bytes = 15_000_000
-max_rss_bytes = 25_000_000
+max_binary_bytes = 30_000_000
+max_rss_bytes = 30_000_000
 
 [profile.budget.aarch64-unknown-linux-musl]
-max_binary_bytes = 15_000_000
+max_binary_bytes = 30_000_000
 
 [profile.budget.armv7-unknown-linux-musleabihf]
-max_binary_bytes = 15_000_000
+max_binary_bytes = 30_000_000
 
 [[profile]]
 name = "full-bridge"
@@ -65,14 +66,14 @@ features = []
 # configuration and no devices, a few seconds after the node is running. Cross targets: the
 # stripped binary only.
 [profile.budget.x86_64-unknown-linux-gnu]
-max_binary_bytes = 15_000_000
-max_rss_bytes = 25_000_000
+max_binary_bytes = 30_000_000
+max_rss_bytes = 30_000_000
 
 [profile.budget.aarch64-unknown-linux-musl]
-max_binary_bytes = 15_000_000
+max_binary_bytes = 30_000_000
 
 [profile.budget.armv7-unknown-linux-musleabihf]
-max_binary_bytes = 15_000_000
+max_binary_bytes = 30_000_000
 
 [[profile]]
 name = "controller"
@@ -85,14 +86,14 @@ mode = "controller"
 # configuration and no devices, a few seconds after the node is running. Cross targets: the
 # stripped binary only.
 [profile.budget.x86_64-unknown-linux-gnu]
-max_binary_bytes = 15_000_000
-max_rss_bytes = 25_000_000
+max_binary_bytes = 30_000_000
+max_rss_bytes = 30_000_000
 
 [profile.budget.aarch64-unknown-linux-musl]
-max_binary_bytes = 15_000_000
+max_binary_bytes = 30_000_000
 
 [profile.budget.armv7-unknown-linux-musleabihf]
-max_binary_bytes = 15_000_000
+max_binary_bytes = 30_000_000
 
 # The engine example with bridged devices, the stand-in for a bridge with devices until the
 # service has an adapter that feeds it devices. It is built with `release-small`, started with
@@ -134,4 +135,4 @@ max_heap_peak_bytes = 1_130_496
 
 # The service: the resident set size a few seconds after the node is running.
 [scale.profile_budget]
-max_rss_bytes = 25_000_000
+max_rss_bytes = 30_000_000

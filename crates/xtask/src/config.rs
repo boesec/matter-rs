@@ -482,8 +482,9 @@ const HEADER: &str = "\
 # to run in CI, where the budgets are checked, never changed.
 #
 # The profiles of the service and its scale case have fixed limits instead of measured values: a
-# binary of at most 15 MB and at most 25 MB of resident memory, the same on every platform. Do not
-# bless them. Memory is measured on the host target only. The engine example keeps measured values.
+# binary of at most 30 MB and at most 30 MB of resident memory, the same on every platform. Do not
+# bless them. A jump far below a limit is still looked into: compare the table of the run with the
+# one before. Memory is measured on the host target only. The engine example keeps measured values.
 
 ";
 

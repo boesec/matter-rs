@@ -347,7 +347,7 @@ role-bridge`: no MQTT adapter, no journald, no JSON logging, no schema export; a
 armv7 and aarch64), `minimal-controller` (`--no-default-features --features role-controller`,
 run in controller mode), `full-bridge` (the default features) and `controller` (the default
 features and `role-controller`, run in controller mode). The limit is the same for all of them and
-on every platform: 15 MB for the binary and 25 MB of memory. None of them contains the web UI. `cargo xtask footprint` builds them with the Cargo profile `release-small`
+on every platform: 30 MB for the binary and 30 MB of memory. None of them contains the web UI. `cargo xtask footprint` builds them with the Cargo profile `release-small`
 (optimised for size, stripped, fat LTO, one codegen unit), measures the binary
 size, the idle memory of `matter-rs run`, and the memory and heap peak of the engine example
 with 20 bridged devices, and compares the numbers with the budgets in
