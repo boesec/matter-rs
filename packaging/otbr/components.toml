@@ -1,0 +1,124 @@
+# Every part that is linked into the packaged otbr-agent, with its licence. licenses.py checks the
+# build against this list and writes the package's licence texts from it.
+#
+# A file the agent is compiled from that belongs to no part listed here, a licence tag that `allowed`
+# does not permit, or a licence text that is not the one with the recorded hash stops the build.
+# Such a finding is a decision for the project owner, not something to be silenced here.
+
+# SPDX identifiers that may be linked in. Where a part offers a choice ("OR"), one permitted
+# licence is enough, and that is the one the part is used under.
+allowed = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "MIT",
+    # libdbus. The Academic Free License is permissive (no copyleft); the alternative is the GPL.
+    "AFL-2.0",
+    "AFL-2.1",
+    # Two files of libdbus: a hash table from Tcl and a SHA-1 without conditions.
+    "TCL",
+    "LicenseRef-pycrypto-orig",
+]
+
+# Permitted for headers only, in parts with `headers_only`: the kernel's description of its system
+# call interface. The note says that a program using it is not a derived work of the kernel.
+allowed_headers = ["GPL-2.0 WITH Linux-syscall-note", "GPL-2.0+ WITH Linux-syscall-note"]
+
+[[component]]
+name = "ot-br-posix"
+source = "https://github.com/openthread/ot-br-posix"
+license = "BSD-3-Clause"
+paths = ["ot-br-posix", "otbr-build"]
+[component.texts]
+"ot-br-posix/LICENSE" = "f25d92c6f0fa902074701bdea30b80165f86bbe9f6bf618fe50b1d54798d66b1"
+"ot-br-posix/NOTICE" = "1b37f4fbb95506a0529a15c007aa53053e0e2bf03b1547fb244fdebacf49374f"
+
+[[component]]
+name = "openthread"
+source = "https://github.com/openthread/openthread"
+license = "BSD-3-Clause"
+paths = ["ot-br-posix/third_party/openthread/repo"]
+[component.texts]
+"ot-br-posix/third_party/openthread/repo/LICENSE" = "e164182fc3e6378533ba706800087469a14dcd5913ee55e2e8ae3fb14f3cdbbb"
+"ot-br-posix/third_party/openthread/repo/NOTICE" = "1b37f4fbb95506a0529a15c007aa53053e0e2bf03b1547fb244fdebacf49374f"
+
+[[component]]
+name = "mbedtls"
+source = "https://github.com/Mbed-TLS/mbedtls"
+license = "Apache-2.0 OR GPL-2.0-or-later"
+paths = ["ot-br-posix/third_party/openthread/repo/third_party/mbedtls/repo"]
+[component.texts]
+"ot-br-posix/third_party/openthread/repo/third_party/mbedtls/repo/LICENSE" = "9b405ef4c89342f5eae1dd828882f931747f71001cfba7d114801039b52ad09b"
+
+[[component]]
+name = "libdbus"
+source = "https://dbus.freedesktop.org/releases/dbus/"
+license = "(AFL-2.1 OR GPL-2.0-or-later) AND AFL-2.0 AND MIT AND TCL AND LicenseRef-pycrypto-orig"
+paths = ["dbus", "dbus-build", "sysroot/include/dbus-1.0"]
+[component.texts]
+"dbus/COPYING" = "150e5d08e1cb5e62b65967d7931acad2c42d98ec1bbb584bebb01921cbc853c2"
+"dbus/LICENSES/AFL-2.1.txt" = "93bb4f7417aa775bab9026cc3d0af28aeb64451fc5a8ec651876785edd8eaf9b"
+"dbus/LICENSES/AFL-2.0.txt" = "7ecc7db84298adb05d2cf10339c63a5315a1c5c270a68d97d7d40a53b508ccde"
+"dbus/LICENSES/MIT.txt" = "b85dcd3e453d05982552c52b5fc9e0bdd6d23c6f8e844b984a88af32570b0cc0"
+"dbus/LICENSES/TCL.txt" = "36fc2d8a56a2a014ded51e298a7e63635eb4ec62e8bedb99c82b892542ac5e7d"
+"dbus/LICENSES/LicenseRef-pycrypto-orig.txt" = "2cb8f4f410f0ffc5dcfbadd188e20c859fdbb161e616cf2f3d34dfbf8c740547"
+
+[[component]]
+name = "protobuf"
+source = "https://github.com/protocolbuffers/protobuf"
+license = "BSD-3-Clause"
+paths = ["protobuf"]
+[component.texts]
+"protobuf/LICENSE" = "6e5e117324afd944dcf67f36cf329843bc1a92229a8cd9bb573d7a83130fea7d"
+
+# The parts below come with the compiler. It compiles their sources itself, so the build's list of
+# files shows only their headers.
+
+[[component]]
+name = "musl"
+source = "https://musl.libc.org/"
+license = "MIT"
+paths = ["zig/lib/libc/musl", "zig/lib/libc/include/generic-musl", "zig/lib/libc/include/x86_64-linux-musl", "zig/lib/libc/include/aarch64-linux-musl"]
+[component.texts]
+"zig/lib/libc/musl/COPYRIGHT" = "f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af"
+
+[[component]]
+name = "llvm-libcxx"
+source = "https://libcxx.llvm.org/"
+license = "Apache-2.0 WITH LLVM-exception"
+paths = ["zig/lib/libcxx", "zig/lib/include"]
+[component.texts]
+"zig/lib/libcxx/LICENSE.TXT" = "539dd7aed86e8a4f12cbdd0e6c50c189c7d74847e4fecc64ce2c6ee3a01da38b"
+
+[[component]]
+name = "llvm-libcxxabi"
+source = "https://libcxxabi.llvm.org/"
+license = "Apache-2.0 WITH LLVM-exception"
+paths = ["zig/lib/libcxxabi"]
+[component.texts]
+"zig/lib/libcxxabi/LICENSE.TXT" = "e2b35be49f7284a45b7baca8fc7b3ab7440e7902392b2528a457816b5bb2a15c"
+
+[[component]]
+name = "llvm-libunwind"
+source = "https://github.com/llvm/llvm-project/tree/main/libunwind"
+license = "Apache-2.0 WITH LLVM-exception"
+paths = ["zig/lib/libunwind"]
+[component.texts]
+"zig/lib/libunwind/LICENSE.TXT" = "b5efebcaca80879234098e52d1725e6d9eb8fb96a19fce625d39184b705f7b6d"
+
+[[component]]
+name = "zig-compiler-rt"
+source = "https://ziglang.org/"
+license = "MIT"
+paths = ["zig/lib/compiler_rt"]
+[component.texts]
+"zig/LICENSE" = "5c537d6853e005298a285d508cff9ac7192cea23576c840d485b2b586a7ff177"
+
+[[component]]
+name = "linux-headers"
+source = "https://www.kernel.org/"
+license = "GPL-2.0 WITH Linux-syscall-note"
+headers_only = true
+paths = ["zig/lib/libc/include/any-linux-any", "zig/lib/libc/include/x86-linux-any", "zig/lib/libc/include/aarch64-linux-any"]
+# No text: nothing of these headers is linked in, and the package contains none of them.
+[component.texts]
