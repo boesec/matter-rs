@@ -102,10 +102,15 @@ jobs:
         run: cargo check -p matter-rs
       # The controller is a feature the default build leaves out. Controller mode is the bridge
       # and more: the scenarios of the service run a second time in it.
-      - name: cargo clippy (controller role only)
-        run: cargo clippy -p matter-rs --no-default-features --features role-controller --all-targets -- -D warnings
       - name: cargo test (service scenarios in controller mode)
         run: cargo test -p matter-rs --all-features --test service
+        env:
+          MATTER_RS_TEST_MODE: controller
+      # The minimal controller: the controller without any adapter or other optional part.
+      - name: cargo clippy (minimal controller)
+        run: cargo clippy -p matter-rs -p matter-rs-config --no-default-features --features role-controller --all-targets -- -D warnings
+      - name: cargo test (minimal controller)
+        run: cargo test -p matter-rs -p matter-rs-config --no-default-features --features role-controller
         env:
           MATTER_RS_TEST_MODE: controller
 

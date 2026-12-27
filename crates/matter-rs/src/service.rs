@@ -414,6 +414,28 @@ impl matter_rs_engine::Engine for SharedEngine {
     }
 }
 
+/// What the log says, once, when a bridge starts that nothing can put a device on.
+#[cfg(feature = "role-bridge")]
+const NO_DEVICE_SOURCE: &str = if cfg!(feature = "adapter-mqtt") {
+    "the bridge has no source of devices: no adapter is configured, so it has nothing to \
+     bridge (configure one in an `[adapters.<id>]` section)"
+} else {
+    "the bridge has no source of devices: this build contains no adapter, so it has nothing \
+     to bridge (build it with an adapter feature such as `adapter-mqtt`)"
+};
+
+/// Whether the node is a bridge that no device can ever appear on: no adapter is configured
+/// (a build without any adapter cannot have one) and it is not in controller mode, where the
+/// devices of the controller are a source of their own.
+#[cfg(feature = "role-bridge")]
+fn has_no_device_source(config: &Config) -> bool {
+    #[cfg(feature = "role-controller")]
+    if config.mode == matter_rs_config::Mode::Controller {
+        return false;
+    }
+    config.adapters.is_empty()
+}
+
 /// Starts the node and runs it until a stop signal. `path` is the configuration file the
 /// configuration was loaded from; the management API shows and writes it.
 #[cfg_attr(not(feature = "mgmt-api"), allow(unused_variables))]
@@ -461,6 +483,7 @@ async fn serve_bridge(
     #[cfg(feature = "mgmt-api")]
     let management = crate::management::bind(&config).await?;
 
+    let no_device_source = has_no_device_source(&config);
     let state_dir = config.state.dir.clone();
     let storage: Arc<dyn Storage> =
         Arc::new(DirectoryStorage::open(&state_dir).map_err(|error| {
@@ -637,6 +660,10 @@ async fn serve_bridge(
         )
     });
 
+    // Said before the ready line, once: the node runs, but nothing will appear on it.
+    if no_device_source {
+        warn!("{NO_DEVICE_SOURCE}");
+    }
     match adapters.supervisor.bridge().commissioning_state().await {
         Ok(state) => {
             info!(
