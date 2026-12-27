@@ -514,6 +514,33 @@ class ControllerService:
             file.write(f"$ nodes {shown}\n{result.stdout}{result.stderr}exit {result.code}\n")
         return result
 
+    def thread(self, *arguments: str, stdin: str | None = None, timeout: float = COMMAND_TIMEOUT) -> CommandResult:
+        """Run ``matter-rs thread --json`` with ``arguments``; ``stdin`` is what it reads
+        there, the dataset of an import for example.
+
+        No answer of these commands may hold a secret of the test, a dataset or a key of
+        one: raises :class:`HarnessError` when one does, before anything is redacted."""
+        self._commands += 1
+        command = [str(self.binary), "thread", "--state-dir", str(self.state_dir), "--json", *arguments]
+        shown = self._redactor.redact(" ".join(arguments))
+        self._logger.info("%s: thread %s", self.name, shown)
+        completed = subprocess.run(
+            command,
+            input=(stdin or "").encode(),
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+        raw = completed.stdout.decode("utf-8", errors="replace")
+        errors = completed.stderr.decode("utf-8", errors="replace")
+        result = CommandResult(completed.returncode, self._redactor.redact(raw), self._redactor.redact(errors), None)
+        log = self._logs_dir / f"{self.name}-thread.log"
+        with log.open("a", encoding="utf-8") as file:
+            file.write(f"$ thread {shown}\n{result.stdout}{result.stderr}exit {result.code}\n")
+        if any(secret in raw or secret in errors for secret in self._redactor.secrets):
+            raise HarnessError(f"{self.name}: `matter-rs thread {shown}` printed a secret; see {log}")
+        return result
+
     def start_nodes(self, *arguments: str) -> subprocess.Popen[bytes]:
         """Start ``matter-rs nodes --json`` and leave it running, with pipes for all three
         streams; for a command that is followed, interrupted or abandoned."""
