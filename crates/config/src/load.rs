@@ -373,7 +373,6 @@ pub(crate) fn load_with_build(
     let mut all_sections = sections(&document);
     #[cfg(not(feature = "role-bridge"))]
     let all_sections = sections(&document);
-    #[allow(unused_mut)]
     // The section has one key, which the structure check has read; what is left to say is
     // that it does nothing in bridge mode.
     #[cfg(feature = "thread")]
@@ -389,6 +388,7 @@ pub(crate) fn load_with_build(
              the controller (`mode = \"controller\"`)",
         );
     }
+    #[allow(unused_mut)]
     let mut report = out.into_report();
     #[cfg(feature = "role-bridge")]
     if let Some(included) = included {
