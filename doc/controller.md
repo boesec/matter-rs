@@ -460,7 +460,8 @@ a device keeps of a commissioning that broke off is the device's own business: m
 new one at once, some only after their fail-safe timer has run out, a minute or so later.
 With no machine connected at all, a search over Bluetooth alone is refused with
 `bluetooth_unavailable` and the reason `no-remote-radio`; a search over both goes on over
-the network.
+the network. In a build that also has `ble`, the reason is the one of the machine's own
+radio when that cannot be used either.
 
 ## Showing nodes to the outside
 

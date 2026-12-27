@@ -2,7 +2,7 @@
 //!
 //! A controller without a radio of its own borrows the one of a machine that stands next to
 //! the new device and runs a client of the BLE proxy protocol. Three parts of the service
-//! meet here and share one [`Hub`](matter_rs_ble_proxy::Hub):
+//! meet here and share one [`Hub`]:
 //!
 //! - the management API hands the hub every connection of such a machine,
 //! - the engine uses the hub as a radio, through [`LentRadios::radio`],

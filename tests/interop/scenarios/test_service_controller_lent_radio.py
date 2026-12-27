@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import logging
 import shutil
+import subprocess
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
@@ -179,6 +180,14 @@ def lent(service: ControllerService, way: str = "cli") -> dict[str, Any]:
     return operator.state()["bluetooth"]
 
 
+def reason_without_a_radio(service: ControllerService) -> str:
+    """Why Bluetooth cannot be used while no machine lends a radio: that, in a build with
+    lent radios only; a build that also has a radio of its own (the one CI builds) names what
+    is wrong with that one, here the system bus that does not exist."""
+    listed = subprocess.run([str(service.binary), "features"], capture_output=True, text=True, check=True)
+    return "service-unreachable" if "ble" in listed.stdout.split() else "no-remote-radio"
+
+
 def open_way_in(service: ControllerService, redactor: Redactor, way: str) -> str:
     """Open the way in and return the path with its secret, which is a secret of the
     redactor from the moment it is known. The answer is read without the redaction: it is
@@ -222,7 +231,8 @@ def test_the_service_commissions_a_lamp_over_a_lent_radio(
 
             # Nobody lends a radio yet: Bluetooth is on, cannot be used, and the state says why.
             state = lent(service, way)
-            assert (state["enabled"], state["available"], state["reason"]) == (True, False, "no-remote-radio"), state
+            expected = (True, False, reason_without_a_radio(service))
+            assert (state["enabled"], state["available"], state["reason"]) == expected, state
             assert state["lent"]["open"] is False and state["lent"]["radios"] == 0, state
 
             path = open_way_in(service, redactor, way)
@@ -344,7 +354,7 @@ def test_a_lending_machine_that_vanishes_ends_its_commissioning_by_name(
             assert api.nodes() == []
             wait_for("the radio is gone", lambda: lent(service)["lent"]["radios"] == 0, STATE_TIMEOUT)
             state = lent(service)
-            assert (state["available"], state["reason"]) == (False, "no-remote-radio"), state
+            assert (state["available"], state["reason"]) == (False, reason_without_a_radio(service)), state
             assert state["lent"]["links"] == 0, state
             # The service goes on: it searches the network and stops cleanly.
             assert isinstance(api.discover(window=1), list)

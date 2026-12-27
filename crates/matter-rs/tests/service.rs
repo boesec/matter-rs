@@ -3344,7 +3344,11 @@ mod controller {
             ),
         );
         let state = directory.join("state");
-        let service = Service::start(&config);
+        // Never the Bluetooth of this machine, in a build that also has a radio of its own:
+        // the system bus is an address nothing listens on.
+        let bus = format!("unix:path={}", directory.join("no-such-bus").display());
+        let environment = [("DBUS_SYSTEM_BUS_ADDRESS", bus.as_str())];
+        let service = Service::start_with_env(&config, &environment);
         let address = listening(&service);
         service.wait_for(STARTED, START_TIMEOUT);
 
@@ -3353,7 +3357,13 @@ mod controller {
         assert_eq!(code, Some(0), "{status}");
         assert_eq!(status["bluetooth"]["enabled"], true, "{status}");
         assert_eq!(status["bluetooth"]["available"], false, "{status}");
-        assert_eq!(status["bluetooth"]["reason"], "no-remote-radio", "{status}");
+        // With a radio of its own as well, the reason is that radio's.
+        let reason = if cfg!(feature = "ble") {
+            "service-unreachable"
+        } else {
+            "no-remote-radio"
+        };
+        assert_eq!(status["bluetooth"]["reason"], reason, "{status}");
         assert_eq!(status["bluetooth"]["lent"]["open"], false, "{status}");
         let unknown = dial(address, "/api/v1/no-such-path", "localhost").0;
         assert!(unknown.contains("401"), "{unknown}");
@@ -3407,7 +3417,7 @@ mod controller {
         let mut log = output.join("\n");
 
         // After a restart the address of before opens nothing, and nothing is open.
-        let service = Service::start(&config);
+        let service = Service::start_with_env(&config, &environment);
         let address = listening(&service);
         service.wait_for(STARTED, START_TIMEOUT);
         let unknown = dial(address, "/api/v1/no-such-path", "localhost").0;
