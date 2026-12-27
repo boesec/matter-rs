@@ -632,10 +632,12 @@ impl ControlledPart {
             Attribute::OnOff => DeviceCommand::SetOnOff {
                 on: bool::try_from(value.clone()).map_err(|_| invalid("expected a boolean"))?,
             },
+            // With on/off: a light ignores a plain level while it is off, and whoever sets a
+            // level wants to see it.
             Attribute::CurrentLevel => DeviceCommand::SetLevel {
                 level: byte()?,
                 transition: None,
-                on_off: None,
+                on_off: Some(true),
             },
             Attribute::ColorTemperatureMireds => DeviceCommand::SetColorTemperature {
                 mireds: word()?,

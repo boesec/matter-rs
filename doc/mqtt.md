@@ -1246,6 +1246,15 @@ names the topic and not the payload; a `set` message must not be retained (secti
 `command` of a window covering takes `open`, `close` and `stop` as in
 [section 2.8](#28-window-coverings).
 
+**A `level` set and on/off.** A `set` of `level` is sent to the device as Matter's
+`MoveToLevelWithOnOff`: a light that is off switches on with that level, and one that is on only
+changes its level. The same command has the device switch off at its minimum level (`1` for a
+light, or the higher minimum the device itself has): setting `level` to that leaves the light
+off, or switches it off. A `set` of `color_temperature`, `hue`, `saturation`, `color_x` or `color_y` does
+not switch a light on; a light that is off ignores it unless its own options say otherwise.
+This is about `set` messages only: a command that another ecosystem sends to a part that is
+bridged on reaches the device as it was sent.
+
 **Clean-up.** The retained items of a node are deleted (an empty retained message) when the node
 is removed, when its topic name changes and when it is no longer mirrored. What an earlier run
 left is deleted too: at every connect, once the controller has loaded its nodes, the instance

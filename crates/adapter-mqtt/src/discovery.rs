@@ -176,7 +176,7 @@ impl Builder<'_> {
             light["brightness_value_template"] = json!(self.scaled("v"));
             light["brightness_command_topic"] = json!(self.set(part, "level"));
             light["brightness_scale"] = json!(254);
-            // The level alone does not switch a light on.
+            // Home Assistant switches the light on before it sends a brightness.
             light["on_command_type"] = json!("first");
         }
         if nodes::item_of(part, "color_temperature").is_some() {
