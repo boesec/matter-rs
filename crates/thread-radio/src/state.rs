@@ -210,7 +210,9 @@ impl Reason {
             }
             Self::AgentFailed => {
                 "the border router agent ended with an error and is started again \
-                 (`journalctl -u matter-rs-otbr` says why)"
+                 (`journalctl -u matter-rs-otbr` says why). When it ends a few seconds after \
+                 every start, the radio usually does not answer: check `thread.radio.baudrate` \
+                 and `thread.radio.flow_control` against the firmware of the stick"
             }
             Self::BusUnreachable => "the system bus (D-Bus) cannot be reached",
             Self::AccessDenied => {

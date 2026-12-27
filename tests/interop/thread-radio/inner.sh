@@ -88,7 +88,8 @@ node() {
     echo "$*" >&9
     wait_for 20 "the node to answer" grep -qE "^(Done|Error)" "$node_out"
     if grep -q "^Error" "$node_out"; then fail "the node says: $(tr '\n' ' ' <"$node_out")"; fi
-    grep -v "^Done" "$node_out" | tr -d '\r' || true
+    # Without the command as the node repeats it, its prompt and its "Done".
+    tr -d '\r' <"$node_out" | grep -vxF -e "$*" -e "> $*" | grep -vE "^(Done$|> ?$)" || true
 }
 node_state_in() {
     local seen
@@ -104,11 +105,11 @@ step "the local network: a second machine behind a cable"
 ip netns add lan
 ip link add infra0 type veth peer name lan0 netns lan
 ip link set infra0 up
-ip -n lan link set lo up
-ip -n lan link set lan0 up
+nsenter --net=/run/netns/lan ip link set lo up
+nsenter --net=/run/netns/lan ip link set lan0 up
 # A machine of the local network learns the route into the Thread network from the border
 # router's announcements, as a current Linux, Windows or macOS does.
-ip netns exec lan sysctl -qw net.ipv6.conf.lan0.accept_ra_rt_info_max_plen=64
+nsenter --net=/run/netns/lan sysctl -qw net.ipv6.conf.lan0.accept_ra_rt_info_max_plen=64
 
 step "install matter-rs: controller mode, a radio configured, the agent not installed"
 /src/packaging/deb/build-deb.sh /in/matter-rs "$(dpkg --print-architecture)" 0.0.0 /tmp/deb >/dev/null
@@ -128,6 +129,9 @@ sed -i 's/^level = "info".*/level = "debug"/' "$config"
     echo 'backbone = "infra0"'
 } >>"$config"
 matter-rs validate "$config" >/dev/null || fail "the configuration is refused"
+# The file as it is after the service saved it: its own, and no other user's to read. The unit of
+# the agent must read it all the same.
+chown matter-rs:matter-rs "$config"
 forwarding_before="$(cat /proc/sys/net/ipv6/conf/all/forwarding)"
 systemctl start "$service_unit"
 wait_for 60 "the controller" controller_answers
@@ -168,7 +172,10 @@ systemd-run --quiet --unit=silent-radio socat pty,raw,echo=0,link=/dev/ttySILENT
 wait_for 10 "the silent serial device" test -e /dev/ttySILENT
 sed -i 's|^device = .*|device = "/dev/ttySILENT"|' "$config"
 systemctl restart "$agent_unit"
-wait_for 120 "the radio to be named as silent" reason_is radio-silent
+# The agent of the pinned version ends with its general error when nothing answers while it
+# starts, so the state names a failed agent and the text says what to check.
+wait_for 120 "the failing agent to be named" reason_is agent-failed
+radio .message | grep -q "thread.radio.baudrate" || fail "the state does not name the speed: $(radio .message)"
 controller_answers || fail "the controller does not answer"
 sed -i 's|^device = .*|device = "/dev/ttyRCP0"|' "$config"
 systemctl stop silent-radio
@@ -205,14 +212,16 @@ step "nothing is formed without a confirmation"
 if thread form </dev/null >/dev/null; then fail "formed without a confirmation"; fi
 tail -n 5 "$said" | grep -q "needs a confirmation" || fail "the refusal does not ask for a confirmation"
 # On a terminal the command shows what is around and asks; the answer is no.
-shown="$(echo n | script -qec "matter-rs thread --state-dir $state form --channel 15" /dev/null)"
+# (The command ends with an error then, which is what a no is.)
+shown="$(echo n | script -qec "matter-rs thread --state-dir $state form --channel 15" /dev/null || true)"
 echo "$shown" >>"$said"
 grep -q "the radio hears no IEEE 802.15.4 network" <<<"$shown" || fail "the networks around are not shown: $shown"
 grep -q "border router" <<<"$shown" || fail "the border routers around are not shown: $shown"
 grep -q "Form a new Thread network" <<<"$shown" || fail "no question: $shown"
 grep -q "no network was formed" <<<"$shown" || fail "a no is not a no: $shown"
 radio_is .role disabled || fail "role after a refused forming: $(radio .role)"
-[ "$(dataset)" = "ay 0" ] || fail "the agent has a dataset"
+# The agent answers the question for a dataset it does not have with an error.
+if dataset >/dev/null 2>&1; then fail "the agent has a dataset"; fi
 [ "$(thread --json list | jq '.networks | length')" = 0 ] || fail "a network is known"
 
 step "a network is formed on request, kept and made the default"
@@ -260,11 +269,11 @@ node_address() {
     node ipaddr | grep -i "^$prefix:" | head -n 1
 }
 has_address() { [ -n "$(node_address)" ]; }
-lan_reaches_node() { ip netns exec lan ping -6 -c 1 -W 2 "$(node_address)"; }
+lan_reaches_node() { nsenter --net=/run/netns/lan ping -6 -c 1 -W 2 "$(node_address)"; }
 wait_for 120 "the node to take an address of that prefix" has_address
 address="$(node_address)"
 wait_for 60 "an answer of the node to this machine" ping -6 -c 1 -W 2 "$address"
-wait_for 120 "an answer of the node to the local network" ip netns exec lan ping -6 -c 1 -W 2 "$address"
+wait_for 120 "an answer of the node to the local network" nsenter --net=/run/netns/lan ping -6 -c 1 -W 2 "$address"
 
 step "after a restart of both services the radio is on the same network"
 systemctl restart "$agent_unit" "$service_unit"
@@ -289,7 +298,7 @@ if thread leave </dev/null >/dev/null; then fail "left without a confirmation"; 
 thread leave --yes >/dev/null || fail "the radio did not leave"
 on_no_network() { radio_is .state running && radio_is .role disabled; }
 wait_for 120 "the radio to be on no network" on_no_network
-[ "$(dataset)" = "ay 0" ] || fail "the agent still has a dataset"
+if dataset >/dev/null 2>&1; then fail "the agent still has a dataset"; fi
 [ "$(thread --json list | jq -r .default)" = house ] || fail "the controller forgot the network"
 thread join house >/dev/null || fail "the radio did not join"
 wait_for 240 "the radio to be attached" role_in leader router child
@@ -325,5 +334,8 @@ for secret in "$key" "$pskc"; do
     if grep -qF "$(decimal "$secret")" /tmp/log; then fail "a key is in a log as numbers"; fi
     if grep -qF "$(decimal "$secret" | sed 's/ /, /g')" /tmp/log; then fail "a key is in a log as a list"; fi
 done
+
+step "for the record: the memory of the service with the radio in use"
+grep -E "^(VmRSS|VmHWM)" "/proc/$(main_pid "$service_unit")/status"
 
 echo "OK: the Thread radio scenario passed"

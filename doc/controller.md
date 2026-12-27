@@ -683,9 +683,9 @@ the log (one line whenever the state changes) name the reason:
 | `agent-stopped` | The unit is there and not started | `systemctl enable --now matter-rs-otbr` |
 | `agent-not-configured` | The unit found no usable `[thread.radio]` table in the configuration file, or a `matter-rs` without the feature | `journalctl -u matter-rs-otbr` says which |
 | `radio-missing` | The serial device of the table is not there. The unit tries again every few seconds | Plug the stick in; check `device` (a name below `/dev/serial/by-id/` stays the same across restarts) |
-| `radio-silent` | The agent got no answer on the serial line | A wrong `baudrate` or `flow_control`, or a stick whose firmware is not a radio co-processor firmware (see below) |
+| `radio-silent` | The agent says it got no answer on the serial line | A wrong `baudrate` or `flow_control`, or a stick whose firmware is not a radio co-processor firmware (see below) |
 | `radio-incompatible` | The firmware of the stick speaks another version of the protocol than the agent | Flash a firmware that fits the agent's OpenThread state |
-| `agent-failed` | The agent ended in another way, or crashed. The unit starts it again | `journalctl -u matter-rs-otbr` |
+| `agent-failed` | The agent ended in another way, or crashed. The unit starts it again. A radio that does not answer while the agent starts shows like this too: the agent then ends with its general error a few seconds after every start | `journalctl -u matter-rs-otbr`; when it ends at every start, what `radio-silent` says |
 | `agent-starting` | The unit runs and the agent is not on the bus yet | Wait a moment |
 | `access-denied` | The system bus does not let the user of the service talk to the agent | See [the access of the service](#the-access-of-the-service-to-the-agent) |
 | `agent-not-answering` | The agent is on the bus and does not answer in time | `journalctl -u matter-rs-otbr` |
@@ -702,14 +702,15 @@ The agent drives a radio with a **radio co-processor (RCP) firmware**: the stick
 IEEE 802.15.4 radio and speaks OpenThread's Spinel protocol over its serial line, the Thread
 stack runs in the agent. That is a firmware of its own. A stick as it is sold for Zigbee
 (a Zigbee coordinator firmware) or with a network co-processor (NCP) firmware does not work
-and usually shows as `radio-silent`.
+and usually shows as `agent-failed` at every start, or as `radio-silent`.
 
 Sticks for which an OpenThread RCP firmware exists include those with a Nordic nRF52840 (the
 nRF52840 Dongle; OpenThread publishes the firmware sources), with a Silicon Labs EFR32MG21
 or MG24 (Home Assistant Connect ZBT-1 and ZBT-2, Sonoff ZBDongle-E) and with a Texas
 Instruments CC2652 (Sonoff ZBDongle-P). Take the firmware from the maker of the stick or the
 chip, and take `baudrate` and `flow_control` from its documentation: they are properties of
-the firmware build, not of the chip, and a wrong value shows as `radio-silent`. 460800 baud is
+the firmware build, not of the chip, and a wrong value shows as `agent-failed` at every start or as
+`radio-silent`. 460800 baud is
 common for the Silicon Labs builds, some of them with hardware flow control; a stick whose
 chip speaks USB itself ignores the speed. The firmware should be of an OpenThread state near
 the agent's ([the package](otbr-package.md) says which); a firmware whose version of the

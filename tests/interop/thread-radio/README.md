@@ -36,7 +36,8 @@ In this order; every wait is for the condition the step asserts.
 2. With the package installed and nothing started: `agent-stopped`.
 3. Started without the stick: `radio-missing`, with the exit status of the unit's command. A
    request to form a network is refused with that reason. The controller answers throughout.
-4. A serial device nothing answers on, as with a wrong speed: `radio-silent`.
+4. A serial device nothing answers on, as with a wrong speed: `agent-failed`, with the speed named as
+   what to check.
 5. With the stick: the agent runs with exactly the arguments `[thread.radio]` stands for, with the
    three capabilities of its unit and no others, and listens on no TCP port (no web, no REST).
    The command of the unit switched IPv6 forwarding on.

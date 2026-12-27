@@ -3069,9 +3069,10 @@ components:
           type: [string, "null"]
           description: |
             Why the radio cannot be used: `agent-not-installed`, `agent-stopped`,
-            `agent-starting`, `radio-missing`, `radio-silent` (no answer on the serial line,
-            as with a wrong speed), `radio-incompatible` (firmware the agent cannot work
-            with), `agent-not-configured`, `agent-failed`, `bus-unreachable`,
+            `agent-starting`, `radio-missing`, `radio-silent` (the agent names no answer
+            on the serial line), `radio-incompatible` (firmware the agent cannot work
+            with), `agent-not-configured`, `agent-failed` (also a radio that does not
+            answer while the agent starts, as with a wrong speed), `bus-unreachable`,
             `access-denied`, `agent-not-answering`, `not-supported`, `not-known`.
         message:
           type: [string, "null"]
