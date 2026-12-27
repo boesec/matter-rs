@@ -56,6 +56,11 @@ The program runs **with the rights of the service, on the same machine**: as the
 with the same access to files and network. There is no sandbox. Configure only programs you
 would run as that user yourself.
 
+Whoever may change the configuration decides which programs run. That includes everybody who
+has the token of the management API: with this feature in the build the token is as powerful as
+a login as the user of the service. Keep the API on the loopback address or behind TLS, and
+leave the feature out where nobody needs it. It is off by default.
+
 It is not handed the secrets of the service:
 
 - Its environment holds the variables of `env` alone. Nothing of the environment of the
