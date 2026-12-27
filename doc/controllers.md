@@ -68,8 +68,17 @@ features or versions.
 - What is known: a test that goes the same way with the controller of the Matter SDK enters a
   second and a third fabric over the connection of the first. It found faults of the bridge on
   that way, which are fixed: among others, the bridge refused a root certificate with a domain
-  component in its name, and one made by a clock ahead of its own. Whether the certificate of
-  Apple Home has either is not known, and Apple Home has not been tried again since.
+  component in its name, and one made by a clock ahead of its own.
+- With these fixed, Apple Home came one step further later in December 2026. The bridge took the
+  root certificate of the second fabric and then refused the certificate for itself (`AddNOC`,
+  status `InvalidNOC`), without saying why. One difference to the Matter SDK is a likely cause,
+  but not a proven one: the bridge refused certificates that are not valid yet by its own clock,
+  which it has from an ecosystem and not from the host. It takes them now, and also a chain whose
+  root and intermediate certificate have the same key. When a connection is set up the validity
+  still counts. Apple Home has not been tried again since.
 - A refusal of the bridge did not show in its log then. Now every command that the bridge refuses
   while it is being added has a line `Command … of cluster … refused` at the level `info`, so the
   log of an attempt says whether the bridge or the app ended it.
+- When the bridge refuses such a certificate, a line `NOC chain refused` at the level `info` names
+  the certificate and the check it does not pass. When it takes one that is outside its validity
+  period, a line says which one and by how many seconds.
