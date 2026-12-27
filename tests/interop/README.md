@@ -563,7 +563,7 @@ its retained messages behind a proxy that cuts the connection.
 controlled plug to another fabric: a service of its own in controller mode (ports 5580 and
 5581, discriminator `0x999`, two nodes at most, no MQTT adapter), a factory-new matter.js plug that measures
 (`measuring-plug.mjs`, port 5582, discriminator `0x777`: one endpoint that is an On/Off Plug-in
-Unit and an Electrical Sensor, whose power grows by one milliwatt and whose energy by one watt
+Unit and an Electrical Sensor with a power topology that is the set of this one endpoint, as plugs are sold, whose power grows by one milliwatt and whose energy by one watt
 hour every two seconds, both above 32 bits, with a current that is null), and a matter.js shell
 with a fabric of its own that commissions the node of the service. It needs the matter.js image
 only, so it also runs on an amd64 machine. The scenarios run in file order and hand the node on
@@ -572,8 +572,8 @@ to each other.
 | Test | What it proves |
 |---|---|
 | `test_measuring_plug_is_commissioned_with_its_readings` | the command line commissions the plug with all parts bridged on; the controller holds the device's power and voltage as the numbers they are, and the log says that the part is bridged on with its electrical sensor |
-| `test_shell_finds_the_plug_with_its_electrical_sensor` | the shell commissions the node of the service and finds exactly one bridged device: the plug, the Electrical Sensor and the Bridged Node on one endpoint without parts of its own, with the three clusters of the sensor, the features of the device's measuring clusters, and the power topology of a sensor that measures its own endpoint where the device said its node |
-| `test_shell_reads_the_readings_of_the_device` | the shell reads the voltage, the current as a null, the power between two values the controller held of the device before and after, the cumulative energy as a structure with a 64-bit energy, and the accuracies with their ranges as the device has them |
+| `test_shell_finds_the_plug_with_its_electrical_sensor` | the shell commissions the node of the service and finds exactly one bridged device: the plug, the Electrical Sensor and the Bridged Node on one endpoint without parts of its own, with the three clusters of the sensor, the features of the device's measuring clusters, and the power topology of a sensor that measures its own endpoint where the device listed a set of endpoints that holds its plug alone |
+| `test_shell_reads_the_readings_of_the_device` | the shell reads the voltage, the current as a null, the power between two values the controller held of the device before and after, the cumulative energy as a structure with a 64-bit energy, the exported energy as zero and the periodic energies as nulls, and the accuracies with their ranges as the device has them |
 | `test_shell_is_reported_what_changes_and_nothing_else` | a subscription of the shell is reported the new power and energy readings in ascending order and the `CumulativeEnergyMeasured` event with its measurement; the voltage, the current and the accuracies, which never change, are not reported again |
 | `test_bridged_plug_keeps_its_endpoint_and_its_sensor_over_a_restart` | after a restart of the service the plug has the same endpoint with the same device types, and its power goes on growing for the shell |
 | `test_service_logged_no_secret` | no line of the service at `debug` carries a secret |

@@ -9,7 +9,8 @@ matter.js shell, in this order:
 - the plug is commissioned with all parts bridged on; the controller holds its readings;
 - the shell commissions the node of the service and finds one bridged device: a plug and an
   Electrical Sensor on one endpoint, with the three clusters, the features of the device and
-  the power topology said for this node;
+  the power topology said for this node (the device lists a set of endpoints that is its
+  plug alone, the bridged device says that it measures its own endpoint);
 - the shell reads the readings: the values are the device's, above 32 bits without loss, the
   current that is not measured as a null, the accuracies with their ranges;
 - the shell subscribes: a reading that changes on the device is reported with the event of
@@ -259,9 +260,15 @@ def test_shell_finds_the_plug_with_its_electrical_sensor(
     power = shell.read_attribute("electricalpowermeasurement", "featuremap", SHELL_NODE_ID, bridged)
     assert [name for name, on in power.items() if on] == ["alternatingCurrent"], power
     energy = shell.read_attribute("electricalenergymeasurement", "featuremap", SHELL_NODE_ID, bridged)
-    assert sorted(name for name, on in energy.items() if on) == ["cumulativeEnergy", "importedEnergy"], energy
-    # The device measures its node. On this node the plug is one endpoint among others, so
-    # the sensor says that it measures its own endpoint, which is what the plug's node is here.
+    assert sorted(name for name, on in energy.items() if on) == [
+        "cumulativeEnergy",
+        "exportedEnergy",
+        "importedEnergy",
+        "periodicEnergy",
+    ], energy
+    # The device measures a set of its endpoints, which is its plug alone. Its endpoint
+    # numbers mean nothing on this node, so the sensor says the same in the one way that
+    # needs none: it measures its own endpoint.
     topology = shell.read_attribute("powertopology", "featuremap", SHELL_NODE_ID, bridged)
     assert [name for name, on in topology.items() if on] == ["treeTopology"], topology
     shared.bridged = bridged
@@ -294,6 +301,11 @@ def test_shell_reads_the_readings_of_the_device(service: ControllerService, shar
     assert isinstance(energy, dict) and set(energy) == {"energy"}, energy
     imported = int(energy["energy"])
     assert imported > FIRST_ENERGY_MWH and (imported - FIRST_ENERGY_MWH) % 1000 == 0, imported
+    # The other energies of the device: nothing given out, and no period measured yet.
+    exported = read("electricalenergymeasurement", "cumulativeenergyexported")
+    assert isinstance(exported, dict) and set(exported) == {"energy"} and int(exported["energy"]) == 0, exported
+    assert read("electricalenergymeasurement", "periodicenergyimported") is None
+    assert read("electricalenergymeasurement", "periodicenergyexported") is None
 
     accuracy = read("electricalpowermeasurement", "accuracy")
     assert isinstance(accuracy, list)
