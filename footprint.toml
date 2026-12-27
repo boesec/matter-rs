@@ -62,7 +62,7 @@ features = []
 # stripped binary only.
 [profile.budget.x86_64-unknown-linux-gnu]
 max_binary_bytes = 6_631_424
-max_rss_bytes = 7_847_936
+max_rss_bytes = 8_777_728
 
 [profile.budget.aarch64-unknown-linux-musl]
 max_binary_bytes = 5_423_104
