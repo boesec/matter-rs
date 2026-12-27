@@ -29,8 +29,11 @@ controller = [
 # group table per fabric, and commands that arrive for a group by IPv6 multicast. Off by
 # default: a build without it serves no Groups cluster, keeps rs-matter's one group key set
 # per fabric and joins no multicast group besides DNS-SD. The numbers are the largest the
-# pinned rs-matter has: 32 groups and 5 key sets per fabric, 5 endpoints in a group.
+# pinned rs-matter has: 32 groups and 5 key sets per fabric, 5 endpoints in a group. The tables
+# of every fabric make the node's `Matter` object more than half as large again, so it is
+# built in place on the heap as with the controller (`pinned-init`).
 groups = [
+    "dep:pinned-init",
     "rs-matter/groups",
     "rs-matter/max-groups-per-fabric-32",
     "rs-matter/max-group-keys-per-fabric-5",

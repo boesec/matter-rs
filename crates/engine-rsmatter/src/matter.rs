@@ -53,15 +53,16 @@ const _: () = assert!(
 );
 
 /// The node's `Matter` object as its owner holds it: on the heap, because the controller's
-/// session table makes it about twice as large as a bridge's.
-#[cfg(feature = "controller")]
+/// session table makes it about twice as large as a bridge's, and the group tables of
+/// every fabric more than half as large again.
+#[cfg(any(feature = "controller", feature = "groups"))]
 pub(crate) type OwnedMatter<'a> = Box<Matter<'a>>;
 /// The node's `Matter` object as its owner holds it.
-#[cfg(not(feature = "controller"))]
+#[cfg(not(any(feature = "controller", feature = "groups")))]
 pub(crate) type OwnedMatter<'a> = Matter<'a>;
 
 /// Creates the node's `Matter` object, in place on the heap: it never exists on the stack.
-#[cfg(feature = "controller")]
+#[cfg(any(feature = "controller", feature = "groups"))]
 pub(crate) fn new_matter<'a>(
     info: &'a BasicInfoConfig<'a>,
     commissioning: DevCommData<'a>,
@@ -75,7 +76,7 @@ pub(crate) fn new_matter<'a>(
 }
 
 /// Creates the node's `Matter` object.
-#[cfg(not(feature = "controller"))]
+#[cfg(not(any(feature = "controller", feature = "groups")))]
 #[inline(always)]
 pub(crate) fn new_matter<'a>(
     info: &'a BasicInfoConfig<'a>,
