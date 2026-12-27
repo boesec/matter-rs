@@ -123,6 +123,9 @@ struct Shape {
     features: Vec<PartFeature>,
     name: String,
     sensor: Option<Sensor>,
+    /// Why the part has no sensor although its endpoint is one; `None` with a sensor and
+    /// for an endpoint that is none.
+    left_out: Option<&'static str>,
 }
 
 impl Shape {
@@ -176,6 +179,16 @@ impl Drop for Bridging {
     }
 }
 
+/// Says why a part that is bridged on has no Electrical Sensor although its endpoint is one.
+fn without_sensor(node: NodeId, endpoint: EndpointId, reason: &str) {
+    info!(
+        node = node.raw(),
+        endpoint = endpoint.raw(),
+        reason,
+        "the part is bridged on without its electrical sensor"
+    );
+}
+
 fn shape_of(state: &ControlledState, part: &ControlledPart) -> Shape {
     let name = match part.label.as_deref() {
         Some(label) => part_name(&state.device.name, label),
@@ -183,18 +196,28 @@ fn shape_of(state: &ControlledState, part: &ControlledPart) -> Shape {
     };
     // What of the sensor can be served with the values that are there. Nothing waits for
     // the rest: it comes with the report that brings it.
-    let sensor = part.electrical.sensor().and_then(|sensor| {
-        let known = |attribute| state.values.contains_key(&(part.endpoint, attribute));
-        Some(Sensor {
-            device_type: sensor.device_type,
-            clusters: sensor.served(known)?,
-        })
-    });
+    let (sensor, left_out) = match &part.electrical {
+        Electrical::None => (None, None),
+        Electrical::LeftOut(why) => (None, Some(*why)),
+        Electrical::Sensor(sensor) => {
+            match sensor.served(|attribute| state.values.get(&(part.endpoint, attribute))) {
+                Ok(clusters) => (
+                    Some(Sensor {
+                        device_type: sensor.device_type,
+                        clusters,
+                    }),
+                    None,
+                ),
+                Err(why) => (None, Some(why)),
+            }
+        }
+    };
     Shape {
         kind: part.kind,
         features: part.features.clone(),
         name,
         sensor,
+        left_out,
     }
 }
 
@@ -308,13 +331,8 @@ impl Bridging {
                     electrical_sensor = shape.sensor.is_some(),
                     "part bridged on"
                 );
-                if let Electrical::LeftOut(reason) = &part.electrical {
-                    info!(
-                        node = node.raw(),
-                        endpoint = endpoint.raw(),
-                        reason,
-                        "the part is bridged on without its electrical sensor"
-                    );
+                if let Some(reason) = shape.left_out {
+                    without_sensor(node, endpoint, reason);
                 }
                 self.added.insert((node, endpoint), Added { shape, handle });
                 self.outcomes.set(node, endpoint, Outcome::Bridged);
@@ -446,7 +464,17 @@ impl Bridging {
                 Some(added)
                     if added.shape.kind == shape.kind && added.shape.features == shape.features =>
                 {
-                    if added.shape.name != shape.name {
+                    // Still without its sensor, for another reason: said once.
+                    let (left_out, renamed) = (shape.left_out, added.shape.name != shape.name);
+                    if left_out != added.shape.left_out {
+                        if let Some(reason) = left_out {
+                            without_sensor(node, part.endpoint, reason);
+                        }
+                        if let Some(added) = self.added.get_mut(&(node, part.endpoint)) {
+                            added.shape.left_out = left_out;
+                        }
+                    }
+                    if renamed {
                         self.rename(node, part.endpoint, shape.name).await;
                     }
                     self.values_of(state, part.endpoint).await;

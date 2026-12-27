@@ -2276,7 +2276,7 @@ async fn a_plug_without_a_sensor_that_can_be_served_is_bridged_on_as_a_plug_alon
     assert_eq!(bridge.device_types(endpoint), PLAIN_DEVICE_TYPES);
     assert_eq!(bridge.clusters(endpoint), PLAIN_CLUSTERS);
 
-    // A sensor that measures a set of the device's endpoints, which are none of this node.
+    // A sensor that measures a set of the device's endpoints and never says which.
     let set = world.fake.add_device(sensor_plug(3, SET_TOPOLOGY));
     let node = commission_with(&service, &set, Some("Set"), all_bridged()).await;
     let endpoint = bridge.bridged(node, 1).await;
@@ -2289,6 +2289,247 @@ async fn a_plug_without_a_sensor_that_can_be_served_is_bridged_on_as_a_plug_alon
     assert_eq!(
         bridge.described(endpoint).clusters,
         bridge.described(plain_endpoint).clusters
+    );
+    host.stop().await;
+    bridge.stop().await;
+}
+
+/// A plug as one is sold: the sensor before the plug in the device types, clusters of
+/// revision 1, a `SetTopology` whose list is the plug's own endpoint, the power measurement
+/// with the RMS readings, and all four energies as structures without their optional
+/// times.
+fn real_plug(discriminator: u16) -> FakeDeviceConfig {
+    let revision = || (CLUSTER_REVISION, Value::U16(1));
+    let mut energy_measurement = measuring(
+        ENERGY_MEASUREMENT,
+        vec![
+            (ENERGY_ACCURACY, accuracy(14)),
+            (ENERGY_IMPORTED, energy(18_250_000)),
+            (ENERGY_EXPORTED, energy(0)),
+            (PERIODIC_IMPORTED, energy(1_250)),
+            (PERIODIC_EXPORTED, Value::Null),
+            // Imported and exported, cumulative and periodic.
+            (FEATURE_MAP, Value::U32(0b1111)),
+            revision(),
+        ],
+    );
+    energy_measurement.events = vec![ENERGY_MEASURED, PERIODIC_MEASURED];
+    plug(
+        discriminator,
+        &[ELECTRICAL_SENSOR, PLUG],
+        vec![
+            measuring(
+                POWER_TOPOLOGY,
+                vec![
+                    (AVAILABLE_ENDPOINTS, Value::List(vec![Value::U16(1)])),
+                    (FEATURE_MAP, Value::U32(SET_TOPOLOGY)),
+                    revision(),
+                ],
+            ),
+            measuring(
+                POWER_MEASUREMENT,
+                vec![
+                    (AttributeId::new(0x0000), Value::U8(2)),
+                    (AttributeId::new(0x0001), Value::U8(3)),
+                    (
+                        POWER_ACCURACY,
+                        Value::List(vec![accuracy(5), accuracy(11), accuracy(12)]),
+                    ),
+                    (ACTIVE_POWER, Value::I64(61_250)),
+                    (RMS_VOLTAGE, Value::I64(231_400)),
+                    (RMS_CURRENT, Value::I64(265)),
+                    (FEATURE_MAP, Value::U32(0b10)),
+                    revision(),
+                ],
+            ),
+            energy_measurement,
+        ],
+    )
+}
+
+const AVAILABLE_ENDPOINTS: AttributeId = AttributeId::new(0x0000);
+const RMS_VOLTAGE: AttributeId = AttributeId::new(0x000B);
+const RMS_CURRENT: AttributeId = AttributeId::new(0x000C);
+const PERIODIC_IMPORTED: AttributeId = AttributeId::new(0x0003);
+const PERIODIC_EXPORTED: AttributeId = AttributeId::new(0x0004);
+const PERIODIC_MEASURED: EventId = EventId::new(0x01);
+
+/// A plug whose Power Topology is the set of its own endpoint is bridged on with its
+/// sensor, which says that it measures its endpoint. The list is a value: the sensor goes
+/// when the device reports another one and is back with the endpoint alone, in place.
+#[tokio::test(start_paused = true)]
+async fn a_set_of_the_plugs_own_endpoint_is_bridged_on_as_its_sensor() {
+    let mut world = World::new();
+    let bridge_storage = Arc::new(MemoryStorage::new());
+    let host = world.start().await;
+    let service = host.service();
+    let bridge = BridgeSide::start(Arc::clone(&bridge_storage), &world.hub).await;
+    let device = world.fake.add_device(real_plug(1));
+    let node = commission_with(&service, &device, Some("Desk Plug"), all_bridged()).await;
+    let endpoint = bridge.bridged(node, 1).await;
+
+    // The plug's kind is found behind the sensor, and both are on the one endpoint.
+    let with_sensor = [(PLUG, 4), (ELECTRICAL_SENSOR, 1), (0x0013, 3)];
+    assert_eq!(bridge.device_types(endpoint), with_sensor);
+    assert_eq!(
+        bridge.clusters(endpoint),
+        [0x0003, 0x0006, 0x009C, 0x0090, 0x0091, 0x0039]
+    );
+    let described = bridge.described(endpoint);
+    let cluster = |id: ClusterId| described.cluster(id).expect("the cluster").clone();
+    // A set of one endpoint is that endpoint: a tree with nothing below it, which has no
+    // list to serve.
+    let topology = cluster(POWER_TOPOLOGY);
+    assert_eq!(
+        (topology.revision, topology.feature_map),
+        (1, TREE_TOPOLOGY)
+    );
+    assert!(topology.attributes.is_empty());
+    assert_eq!(
+        bridge
+            .fake
+            .read(endpoint, POWER_TOPOLOGY, AVAILABLE_ENDPOINTS),
+        None
+    );
+    // The measurement clusters are the device's, at its revision.
+    let power = cluster(POWER_MEASUREMENT);
+    assert_eq!((power.revision, power.feature_map), (1, 0b10));
+    assert_eq!(
+        power.attributes,
+        [0x0000, 0x0001, 0x0002, 0x0008, 0x000B, 0x000C].map(AttributeId::new)
+    );
+    assert!(power.events.is_empty());
+    let energy_measurement = cluster(ENERGY_MEASUREMENT);
+    assert_eq!(
+        (energy_measurement.revision, energy_measurement.feature_map),
+        (1, 0b1111)
+    );
+    assert_eq!(
+        energy_measurement.attributes,
+        [0x0000, 0x0001, 0x0002, 0x0003, 0x0004].map(AttributeId::new)
+    );
+    assert_eq!(
+        energy_measurement.events,
+        [ENERGY_MEASURED, PERIODIC_MEASURED]
+    );
+    // The values are the device's: an energy has the fields the device gave it, no more.
+    let read = |cluster, attribute| bridge.fake.read(endpoint, cluster, attribute);
+    assert_eq!(
+        read(ENERGY_MEASUREMENT, ENERGY_IMPORTED),
+        Some(Value::Struct(vec![
+            (0, Value::I64(18_250_000)),
+            (3, Value::U64(0)),
+            (4, Value::U64(60_000)),
+        ]))
+    );
+    assert_eq!(read(ENERGY_MEASUREMENT, ENERGY_EXPORTED), Some(energy(0)));
+    assert_eq!(
+        read(ENERGY_MEASUREMENT, PERIODIC_IMPORTED),
+        Some(energy(1_250))
+    );
+    assert_eq!(
+        read(ENERGY_MEASUREMENT, PERIODIC_EXPORTED),
+        Some(Value::Null)
+    );
+    assert_eq!(
+        read(POWER_MEASUREMENT, ACTIVE_POWER),
+        Some(Value::I64(61_250))
+    );
+    assert_eq!(
+        read(POWER_MEASUREMENT, RMS_VOLTAGE),
+        Some(Value::I64(231_400))
+    );
+    assert_eq!(read(POWER_MEASUREMENT, RMS_CURRENT), Some(Value::I64(265)));
+    assert_eq!(
+        read(POWER_MEASUREMENT, POWER_ACCURACY),
+        Some(Value::List(vec![accuracy(5), accuracy(11), accuracy(12)]))
+    );
+
+    // Readings and both energy events go on as for any sensor.
+    let path = |cluster, attribute| ConcreteAttributePath::new(EP1, cluster, attribute);
+    let report = |cluster, attribute, value| {
+        device
+            .set_attribute(path(cluster, attribute), value)
+            .expect("the device has the attribute");
+    };
+    report(POWER_MEASUREMENT, RMS_CURRENT, Value::I64(270));
+    bridge
+        .until("the current", |bridge| {
+            bridge.fake.read(endpoint, POWER_MEASUREMENT, RMS_CURRENT) == Some(Value::I64(270))
+        })
+        .await;
+    for (event, field) in [(ENERGY_MEASURED, 0), (PERIODIC_MEASURED, 0)] {
+        let measured = Value::Struct(vec![(field, energy(18_251_250))]);
+        device
+            .emit_event(
+                ConcreteEventPath {
+                    endpoint: EP1,
+                    cluster: ENERGY_MEASUREMENT,
+                    event,
+                },
+                EventPriority::Info,
+                measured.clone(),
+            )
+            .expect("the device has the event");
+        bridge
+            .until("the event", |bridge| {
+                bridge.fake.event_log().iter().any(|emitted| {
+                    (emitted.endpoint, emitted.cluster, emitted.event)
+                        == (endpoint, ENERGY_MEASUREMENT, event)
+                        && emitted.payload == measured
+                })
+            })
+            .await;
+    }
+
+    // The device reports another set: endpoints that are none of this node. The sensor
+    // goes, the plug stays where it is; an empty set changes nothing of that.
+    let endpoints = |ids: &[u16]| Value::List(ids.iter().map(|id| Value::U16(*id)).collect());
+    for other in [endpoints(&[1, 2]), endpoints(&[]), endpoints(&[2])] {
+        report(POWER_TOPOLOGY, AVAILABLE_ENDPOINTS, other);
+        bridge
+            .until("the sensor is left out", |bridge| {
+                bridge.device_types(endpoint) == PLAIN_DEVICE_TYPES
+            })
+            .await;
+        assert_eq!(bridge.clusters(endpoint), PLAIN_CLUSTERS);
+        // The readings are still the adapters'.
+        let state = shown(&world.devices(), node, |state| state.reachable).await;
+        assert_eq!(measured(&state, EP1, Reading::Power), Some(Some(61_250)));
+    }
+    // A reading that arrives meanwhile brings nothing back.
+    report(POWER_MEASUREMENT, ACTIVE_POWER, Value::I64(1_500));
+    shown(&world.devices(), node, |state| {
+        measured(state, EP1, Reading::Power) == Some(Some(1_500))
+    })
+    .await;
+    assert_eq!(bridge.device_types(endpoint), PLAIN_DEVICE_TYPES);
+
+    // The set is the endpoint alone again: the sensor is back, with the values of now.
+    report(POWER_TOPOLOGY, AVAILABLE_ENDPOINTS, endpoints(&[1]));
+    bridge
+        .until("the sensor is back", |bridge| {
+            bridge.device_types(endpoint) == with_sensor
+                && bridge.fake.read(endpoint, POWER_MEASUREMENT, ACTIVE_POWER)
+                    == Some(Value::I64(1_500))
+        })
+        .await;
+    assert_eq!(bridge.bridged(node, 1).await, endpoint);
+
+    // A restart with the device away: the same endpoint with the sensor, from what was
+    // stored of the device, its list included.
+    let engine = bridge.fake.clone();
+    host.stop().await;
+    bridge.stop().await;
+    device.go_offline();
+    world.hub = ControlledHub::new();
+    let bridge = BridgeSide::start_on(engine, Arc::clone(&bridge_storage), &world.hub).await;
+    let host = world.start_on_hub().await;
+    assert_eq!(bridge.bridged(node, 1).await, endpoint);
+    assert_eq!(bridge.device_types(endpoint), with_sensor);
+    assert_eq!(
+        bridge.fake.read(endpoint, POWER_MEASUREMENT, ACTIVE_POWER),
+        Some(Value::I64(1_500))
     );
     host.stop().await;
     bridge.stop().await;

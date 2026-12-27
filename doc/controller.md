@@ -542,12 +542,22 @@ own, and a plug that does not measure looks as it always did. Nothing of it is m
   has reported it. A value in a shape its attribute does not have (a text where a number
   belongs) is no value: it is not passed on and counts as not reported. With neither measuring cluster left there is no sensor, and the part is
   bridged on as its kind alone.
-- The Power Topology says what the sensor measures. A device that measures its own endpoint
-  says the same here. A device that measures its whole node is said to measure its endpoint
-  when the part is the device's only part, which is the same thing. In every other case (a
-  set of endpoints, a meter for several parts) the sensor is left out, because the endpoint
-  numbers of the device mean nothing on this node; the log says so at `info` with the reason,
-  and the readings stay available [on MQTT](mqtt.md#61-power-and-energy).
+- The Power Topology says what the sensor measures, in the endpoint numbers of the device,
+  which mean nothing on this node. So the bridged device says the one thing that can be said
+  here, that the sensor measures its own endpoint (`TreeTopology`), and only where that is what
+  the device says:
+
+  | The device says | Bridged on with the sensor |
+  |---|---|
+  | `TreeTopology`: its endpoint and those below it | when the endpoint has none below it |
+  | `NodeTopology`: its whole node | when the part is the device's only part |
+  | `SetTopology`: the endpoints it lists in `AvailableEndpoints` | when the list holds the endpoint itself and nothing else, and the endpoint has none below it |
+  | `SetTopology` with another list, an empty one or none reported; `DynamicPowerFlow`; anything else | never |
+
+  The list of a `SetTopology` is a value the device reports: the sensor appears when the list
+  arrives and goes when the device reports another one, in place like every other change of
+  the sensor. Where the sensor is left out, the log says so at `info` with the reason, once
+  per reason, and the readings stay available [on MQTT](mqtt.md#61-power-and-energy).
 - The clusters are read-only here: a write or a command on them is refused.
 - A sensor that comes or goes later (a firmware update of the device, a required value that
   arrives) changes the bridged device in place: it keeps its endpoint number, and the
