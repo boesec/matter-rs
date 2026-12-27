@@ -2,7 +2,9 @@
 # measures the stripped binary sizes (on x86_64 and, cross-built with cargo-zigbuild, on two musl
 # targets for small boards), the idle memory of the service and the memory and heap peak of the
 # engine example with 20 bridged devices, and compares them with the budgets. A measurement above
-# its budget turns the job red. The table goes into the step summary, the report is an artefact.
+# its budget turns the job red; one more than 10 % above its reference value is a warning
+# annotation and leaves the job green. The table goes into the step summary, the report is an
+# artefact.
 name: Footprint
 
 on:

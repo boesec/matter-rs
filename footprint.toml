@@ -5,14 +5,20 @@
 # below; a measurement above its budget fails the run and the footprint workflow. A budget key
 # that is commented out means "measure only" (TOML has no null).
 #
-# `cargo xtask footprint --bless` writes the measured values plus a margin (15 % by default)
-# into this file. It rewrites the whole file in this layout, so edit the values only. It refuses
-# to run in CI, where the budgets are checked, never changed.
+# The `reference_*` keys are the values of an earlier run. A measurement more than 10 % above
+# its reference is a jump: it is marked in the table and as a warning of the workflow, and does
+# not fail the run. A measurement without such a key is shown as having no reference.
+#
+# `cargo xtask footprint --bless-references` writes the measured values as the references;
+# with `--from-report <report.json>` they come from the report of a workflow run, where the
+# check runs. `cargo xtask footprint --bless` writes the budgets of the engine example, the
+# measured values plus a margin (15 % by default). Both rewrite the whole file in this layout,
+# so edit the values only, and both refuse to run in CI, which checks and never changes.
 #
 # The profiles of the service and its scale case have fixed limits instead of measured values: a
-# binary of at most 30 MB and at most 30 MB of resident memory, the same on every platform. Do not
-# bless them. A jump far below a limit is still looked into: compare the table of the run with the
-# one before. Memory is measured on the host target only. The engine example keeps measured values.
+# binary of at most 30 MB and at most 30 MB of resident memory, the same on every platform.
+# `--bless` does not write them. A jump far below a limit is still looked into. Memory is
+# measured on the host target only.
 
 host_target = "x86_64-unknown-linux-gnu"
 cross_targets = ["aarch64-unknown-linux-musl", "armv7-unknown-linux-musleabihf"]
@@ -29,12 +35,16 @@ features = ["role-bridge"]
 [profile.budget.x86_64-unknown-linux-gnu]
 max_binary_bytes = 30_000_000
 max_rss_bytes = 30_000_000
+reference_binary_bytes = 3_993_184
+reference_rss_bytes = 6_459_392
 
 [profile.budget.aarch64-unknown-linux-musl]
 max_binary_bytes = 30_000_000
+reference_binary_bytes = 3_327_688
 
 [profile.budget.armv7-unknown-linux-musleabihf]
 max_binary_bytes = 30_000_000
+reference_binary_bytes = 3_316_576
 
 [[profile]]
 name = "minimal-controller"
@@ -49,12 +59,16 @@ mode = "controller"
 [profile.budget.x86_64-unknown-linux-gnu]
 max_binary_bytes = 30_000_000
 max_rss_bytes = 30_000_000
+reference_binary_bytes = 7_649_176
+reference_rss_bytes = 9_244_672
 
 [profile.budget.aarch64-unknown-linux-musl]
 max_binary_bytes = 30_000_000
+reference_binary_bytes = 6_253_768
 
 [profile.budget.armv7-unknown-linux-musleabihf]
 max_binary_bytes = 30_000_000
+reference_binary_bytes = 6_119_912
 
 [[profile]]
 name = "full-bridge"
@@ -68,12 +82,16 @@ features = []
 [profile.budget.x86_64-unknown-linux-gnu]
 max_binary_bytes = 30_000_000
 max_rss_bytes = 30_000_000
+reference_binary_bytes = 6_180_120
+reference_rss_bytes = 7_786_496
 
 [profile.budget.aarch64-unknown-linux-musl]
 max_binary_bytes = 30_000_000
+reference_binary_bytes = 5_050_568
 
 [profile.budget.armv7-unknown-linux-musleabihf]
 max_binary_bytes = 30_000_000
+reference_binary_bytes = 4_877_816
 
 [[profile]]
 name = "controller"
@@ -88,12 +106,16 @@ mode = "controller"
 [profile.budget.x86_64-unknown-linux-gnu]
 max_binary_bytes = 30_000_000
 max_rss_bytes = 30_000_000
+reference_binary_bytes = 8_852_136
+reference_rss_bytes = 10_137_600
 
 [profile.budget.aarch64-unknown-linux-musl]
 max_binary_bytes = 30_000_000
+reference_binary_bytes = 7_204_424
 
 [profile.budget.armv7-unknown-linux-musleabihf]
 max_binary_bytes = 30_000_000
+reference_binary_bytes = 7_097_944
 
 # The engine example with bridged devices, the stand-in for a bridge with devices until the
 # service has an adapter that feeds it devices. It is built with `release-small`, started with
@@ -112,6 +134,9 @@ device_kind = "dimmable-light"
 max_binary_bytes = 3_224_576
 max_rss_bytes = 5_487_616
 max_heap_peak_bytes = 161_792
+reference_binary_bytes = 2_832_104
+reference_rss_bytes = 4_513_792
+reference_heap_peak_bytes = 134_418
 
 # The scale case: a bridge with many devices, in the device mix of the interop scale scenario.
 # Every `composed_every`-th device is composed of a parent and two parts; the others take the
@@ -132,7 +157,10 @@ profile = "full-bridge"
 [scale.example_budget]
 max_rss_bytes = 6_389_760
 max_heap_peak_bytes = 1_130_496
+reference_rss_bytes = 5_218_304
+reference_heap_peak_bytes = 806_930
 
 # The service: the resident set size a few seconds after the node is running.
 [scale.profile_budget]
 max_rss_bytes = 30_000_000
+reference_rss_bytes = 11_407_360

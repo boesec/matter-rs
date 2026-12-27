@@ -22,10 +22,15 @@
 //! The numbers are compared with the budgets in `footprint.toml` and printed as a Markdown table
 //! (also written to `--markdown <path>`, with the raw numbers in `--json <path>`). `--from-report
 //! <report.json>` compares the numbers of an earlier run instead of measuring, on any host.
-//! `--bless` writes the measured values plus a margin (`--margin`, 15 % by default) into
-//! `footprint.toml`; it refuses to run when the `CI` environment variable is set.
+//! A value more than 10 % above its reference in `footprint.toml` is a jump: marked in the
+//! table and printed as a warning (in GitHub Actions an annotation), without failing the run.
 //!
-//! Exit codes: 0 when every measurement is within its budget (or after `--bless`), 1 when a
+//! `--bless-references` writes the measured values as the references. `--bless` writes the
+//! measured values plus a margin (`--margin`, 15 % by default) as the budgets of the engine
+//! example; the limits of the service are never written. Both refuse to run when the `CI`
+//! environment variable is set.
+//!
+//! Exit codes: 0 when every measurement is within its budget, 1 when a
 //! budget is exceeded or the measurement failed, 2 on wrong usage.
 //!
 //! # `cargo xtask ui`
@@ -58,7 +63,7 @@ use clap::{Args, Parser, Subcommand};
 
 use crate::config::Footprint;
 use crate::measure::{CARGO_PROFILE, Workspace, measure_all};
-use crate::report::{Metric, Report, any_exceeded, compare, render_markdown};
+use crate::report::{Metric, Report, any_exceeded, compare, jump_warnings, render_markdown};
 
 /// Development tasks of the matter-rs workspace.
 #[derive(Debug, Parser)]
@@ -91,9 +96,13 @@ struct FootprintArgs {
     /// Also build the profiles for the cross targets (needs cargo-zigbuild and zig).
     #[arg(long)]
     cross: bool,
-    /// Write the measured values plus the margin into the budget file. Refused in CI.
+    /// Write the measured values plus the margin as the budgets of the engine example into the
+    /// budget file; the limits of the service are not touched. Refused in CI.
     #[arg(long)]
     bless: bool,
+    /// Write the measured values as the references jumps are measured against. Refused in CI.
+    #[arg(long)]
+    bless_references: bool,
     /// The margin `--bless` adds, in percent.
     #[arg(long, default_value_t = 15, requires = "bless", value_name = "PERCENT")]
     margin: u32,
@@ -149,12 +158,14 @@ fn workspace_root() -> PathBuf {
     root.canonicalize().unwrap_or(root)
 }
 
-/// `--bless` is a person's decision: it refuses to run when `CI` is set to anything.
-fn refuse_in_ci(ci: Option<&OsStr>) -> Result<(), String> {
+/// Writing the budget file is a person's decision: `option` refuses to run when `CI` is set to
+/// anything.
+fn refuse_in_ci(option: &str, ci: Option<&OsStr>) -> Result<(), String> {
     match ci {
-        Some(value) if !value.is_empty() => Err(String::from(
-            "--bless refuses to run in CI (the CI environment variable is set): budgets are set \
-             by a person from a measurement, never by the pipeline that checks them",
+        Some(value) if !value.is_empty() => Err(format!(
+            "{option} refuses to run in CI (the CI environment variable is set): budgets and \
+             references are set by a person from a measurement, never by the pipeline that \
+             checks them"
         )),
         _ => Ok(()),
     }
@@ -244,8 +255,13 @@ fn check_plan(footprint: &Footprint, report: &Report, cross: bool) -> Result<(),
 }
 
 fn footprint(args: &FootprintArgs) -> Result<Outcome, String> {
-    if args.bless {
-        refuse_in_ci(std::env::var_os("CI").as_deref())?;
+    for (option, chosen) in [
+        ("--bless", args.bless),
+        ("--bless-references", args.bless_references),
+    ] {
+        if chosen {
+            refuse_in_ci(option, std::env::var_os("CI").as_deref())?;
+        }
     }
     let root = workspace_root();
     let config_path = args
@@ -297,30 +313,39 @@ fn footprint(args: &FootprintArgs) -> Result<Outcome, String> {
         write(path, &text)?;
     }
 
-    if args.bless {
-        footprint.bless(&rows, args.margin);
-        write(&config_path, &footprint.render())?;
-        eprintln!(
-            "footprint: wrote the measured values plus {} % into {}",
-            args.margin,
-            config_path.display()
-        );
-        return Ok(Outcome::Passed);
+    let annotations = std::env::var_os("GITHUB_ACTIONS").is_some_and(|value| value == "true");
+    for warning in jump_warnings(&rows, annotations) {
+        println!("{warning}");
     }
-    Ok(if any_exceeded(&rows) {
-        Outcome::Exceeded
-    } else {
-        Outcome::Passed
-    })
+
+    if args.bless || args.bless_references {
+        if args.bless {
+            footprint.bless(&rows, args.margin);
+        }
+        if args.bless_references {
+            footprint.bless_references(&rows);
+        }
+        write(&config_path, &footprint.render())?;
+        eprintln!("footprint: wrote {}", config_path.display());
+    }
+    // A blessed file is compared again: a limit that stays exceeded still fails the run.
+    Ok(
+        if any_exceeded(&compare(&footprint, &report.measurements)) {
+            Outcome::Exceeded
+        } else {
+            Outcome::Passed
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
+    use std::fs;
 
     use clap::CommandFactory as _;
 
-    use super::{Cli, plan, refuse_in_ci, workspace_root};
+    use super::{Cli, FootprintArgs, Outcome, footprint, plan, refuse_in_ci, workspace_root};
     use crate::config::{COMMITTED, Footprint};
     use crate::report::Metric;
 
@@ -331,11 +356,64 @@ mod tests {
 
     #[test]
     fn bless_refuses_to_run_in_ci() {
-        let error = refuse_in_ci(Some(OsStr::new("true"))).expect_err("CI is set");
-        assert!(error.contains("refuses to run in CI"), "{error}");
-        assert!(refuse_in_ci(Some(OsStr::new("1"))).is_err());
-        assert_eq!(refuse_in_ci(None), Ok(()));
-        assert_eq!(refuse_in_ci(Some(OsStr::new(""))), Ok(()));
+        for option in ["--bless", "--bless-references"] {
+            let error = refuse_in_ci(option, Some(OsStr::new("true"))).expect_err("CI is set");
+            assert!(
+                error.starts_with(&format!("{option} refuses to run in CI")),
+                "{error}"
+            );
+            assert!(refuse_in_ci(option, Some(OsStr::new("1"))).is_err());
+            assert_eq!(refuse_in_ci(option, None), Ok(()));
+            assert_eq!(refuse_in_ci(option, Some(OsStr::new(""))), Ok(()));
+        }
+    }
+
+    /// A whole run over a stored report: a jump leaves it successful, a value above its limit
+    /// fails it.
+    #[test]
+    fn a_jump_passes_and_an_exceeded_limit_fails() {
+        let directory =
+            std::env::temp_dir().join(format!("matter-rs-xtask-jump-{}", std::process::id()));
+        fs::create_dir_all(&directory).expect("a temporary directory");
+        let run = |value: u64| {
+            let config = directory.join("footprint.toml");
+            let text = include_str!("../fixtures/footprint.toml").replacen(
+                "max_binary_bytes = 4_000_000",
+                "max_binary_bytes = 4_000_000\nreference_binary_bytes = 1_000_000",
+                1,
+            );
+            fs::write(&config, text).expect("the budget file");
+            let report = directory.join("report.json");
+            fs::write(
+                &report,
+                format!(
+                    r#"{{"measurements":[{{"subject":"minimal-bridge",
+                        "target":"x86_64-unknown-linux-gnu","metric":"binary_size",
+                        "value":{value}}}]}}"#
+                ),
+            )
+            .expect("the report");
+            let markdown = directory.join("report.md");
+            let outcome = footprint(&FootprintArgs {
+                cross: false,
+                bless: false,
+                bless_references: false,
+                margin: 15,
+                config: Some(config),
+                markdown: Some(markdown.clone()),
+                json: None,
+                from_report: Some(report),
+            });
+            (outcome, fs::read_to_string(markdown).expect("the table"))
+        };
+
+        let (outcome, table) = run(2_000_000);
+        assert_eq!(outcome, Ok(Outcome::Passed));
+        assert!(table.contains("**jump** +100.0 %"), "{table}");
+        let (outcome, table) = run(4_000_001);
+        assert_eq!(outcome, Ok(Outcome::Exceeded));
+        assert!(table.contains("**exceeded**"), "{table}");
+        fs::remove_dir_all(&directory).expect("removes the temporary directory");
     }
 
     /// The committed budget file lists the profiles that were decided, with the feature sets

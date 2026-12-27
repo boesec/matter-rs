@@ -366,9 +366,14 @@ endpoints): the memory and heap peak of the engine example with them, and the me
 `aarch64-unknown-linux-musl` and `armv7-unknown-linux-musleabihf`, cross-built with
 [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild). The measurement runs on Linux
 (memory from `/proc`); the footprint workflow runs it on every push and fails when a budget is
-exceeded, with the table in its summary. `cargo xtask footprint --bless` writes the measured
-values plus 15 % into `footprint.toml` and is refused in CI; it is for the engine example, not for
-the fixed limits of the service.
+exceeded, with the table in its summary.
+
+`footprint.toml` also keeps a reference value per measurement. A measurement more than 10 % above
+its reference is marked in the table and as a warning of the workflow, and does not fail the run;
+one without a reference is shown as such. `cargo xtask footprint --bless-references` writes the
+measured values as the new references (with `--from-report <report.json>`, the values of a
+workflow run), and `cargo xtask footprint --bless` writes the measured values plus 15 % as the
+budgets of the engine example, never the fixed limits of the service. Both are refused in CI.
 
 ## Licence
 
