@@ -9,7 +9,7 @@ themselves are described in [ARCHITECTURE.md](../ARCHITECTURE.md#9-cargo-feature
 
 | Build | `cargo build --release` with | Contains | For |
 |---|---|---|---|
-| Full bridge | nothing (the default features) | The bridge with Matter groups, the MQTT adapter with TLS, the Zigbee2MQTT import, journal and JSON logging, schema export | Bringing the devices of an MQTT broker into Matter ecosystems |
+| Full bridge | nothing (the default features) | The bridge, the MQTT adapter with TLS, the Zigbee2MQTT import, journal and JSON logging, schema export | Bringing the devices of an MQTT broker into Matter ecosystems |
 | Minimal bridge | `--no-default-features --features role-bridge` | The bridge alone: no adapter | A base for small systems. As it stands it has no source of devices, see [below](#a-bridge-without-a-source-of-devices) |
 | Bridge with programs | `--no-default-features --features role-bridge,adapter-process` | The bridge and the process adapter: no MQTT | Devices that a program of your own brings, in any language; see [process-adapter.md](process-adapter.md) |
 | Controller | `--features role-controller` | The full bridge and the controller | A controller whose devices are also shown on MQTT |
@@ -23,13 +23,19 @@ of [`footprint.toml`](../footprint.toml).
 
 ## Groups
 
-The default build has the feature `groups`: the lights and plugs of the bridge serve the Groups
-cluster, which the Matter device library makes mandatory for them, and a controller can put
-them into a group and switch the group with one message. The two minimal builds leave it out;
-add `--features groups` to have it there, or build the defaults without it by listing the
-other default features. `matter-rs features` says whether a binary has it.
+With the feature `groups` (`cargo build --release --features groups`) the lights and plugs of
+the bridge serve the Groups cluster, which the Matter device library makes mandatory for them:
+a controller can put them into a group, and a command for the group switches every member.
+`matter-rs features` says whether a binary has it.
 
-What to know before relying on it:
+**It is off by default, and not ready for daily use.** The controllers of today (chip-tool and
+everything built on the connectedhomeip SDK, and matter.js) send every group message with
+header privacy, and the Matter engine does not read such messages yet. A bridge with the
+feature takes groups from these controllers, keeps them over restarts and lists them, but a
+command for a group does not reach it. A group message without header privacy switches the
+group. The default will change when the engine reads both.
+
+What else to know:
 
 - **Port 5540.** A controller sends a message for a group to a multicast address and always to
   UDP port 5540, because it does not know the members and so not their ports. A node on another
@@ -39,10 +45,6 @@ What to know before relying on it:
   of the node in one group, 32 groups and 5 group key sets for each fabric. A controller that
   adds a sixth device to a group gets `ResourceExhausted` for it. A larger group has to be split
   on the controller's side until the engine's table grows.
-- **Messages with header privacy are not read.** The engine reads group messages as the
-  connectedhomeip controllers send them. A controller that sends group messages with the
-  privacy flag of the message header set, as matter.js does, forms groups on the bridge but
-  cannot switch them yet.
 - **An update announces the cluster.** A bridge that is updated from a build without groups
   comes back with the Groups cluster on its lights and plugs and a higher
   `ConfigurationVersion`; its fabrics, and everything stored for them, stay as they are.
