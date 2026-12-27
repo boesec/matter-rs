@@ -386,7 +386,7 @@ unusual fields, each expected to be taken or refused as the reference device doe
 | Test | What it proves |
 |---|---|
 | `test_second_fabric_over_the_first_ones_session` | both fabrics are added, and no check fails that no known defect explains: signature and form of the attestation answers, the certificate signing request, form, time and number of the answers, the lists of fabrics and certificates filtered and not, `Breadcrumb`, a read of the whole node while the fail-safe is armed, the subscription, access of the other administrator |
-| `test_second_fabric_known_defect` | one strict expected failure per entry of `KNOWN_DEFECTS`, whose reason says what is wrong; it turns red when the defect is gone, and then the entry is removed |
+| `test_second_fabric_known_defect` | one strict expected failure per entry of `KNOWN_DEFECTS`, whose reason says what is wrong; it turns red when the defect is gone, and then the entry is removed; skipped while there is no entry |
 | `test_python_tc_opcreds_3_2` | the certification test `TC_OPCREDS_3_2` passes against the service |
 
 `INTEROP_CHIP_PYTHON` names an interpreter that has the controller installed (the wheel
