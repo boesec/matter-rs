@@ -19,7 +19,7 @@ use matter_rs_engine::contract::controller::{
     ControllerFixture, ControllerUnderTest, DeviceUnderControl, NodeUnderController, OtherAdmin,
 };
 use matter_rs_engine::contract::{block_on_within, clean_up_within, drop_within};
-use matter_rs_engine::testing::block_on;
+use matter_rs_engine::testing::{block_on, block_on_unbounded};
 use matter_rs_engine::{
     Attestation, AttestationFindingKind, AttestationPolicy, AttributeId, ClusterDescription,
     ClusterId, CommandId, CommandPath, CommissionableFilter, CommissioningState, CommissioningStep,
@@ -210,7 +210,7 @@ impl LightState {
     /// stops.
     fn serve(&self, node: &dyn Running) {
         loop {
-            match block_on(node.next_event()) {
+            match block_on_unbounded(node.next_event()) {
                 Ok(Event::CommandInvoked {
                     correlation,
                     endpoint,

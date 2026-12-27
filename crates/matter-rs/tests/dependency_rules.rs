@@ -11,7 +11,8 @@
 //! the controller contract of the facade comes with that role only
 //! (`controller_contract_only_with_the_controller_role`); the web UI is part of a build only
 //! with the feature `ui`, and then as one crate that embeds the built browser application
-//! (`ui_only_with_its_feature`).
+//! (`ui_only_with_its_feature`); the D-Bus client that reaches the Bluetooth service of the
+//! system is part of a build only with the feature `ble` (`dbus_only_with_bluetooth`).
 //!
 //! The checker is pure (packages in, violations out) so that it can be tested with fabricated
 //! violations: a test that only ever sees the real, correct workspace would not prove that it
@@ -809,4 +810,77 @@ fn minimal_controller_has_no_mqtt_and_no_dbus() {
         found.is_empty(),
         "the minimal controller resolves {found:?}"
     );
+}
+
+/// Every feature of the binary but Bluetooth.
+const ALL_BUT_BLUETOOTH: &str = "role-bridge,role-controller,groups,adapter-mqtt,adapter-process,\
+                                 mqtt-tls,z2m-import,journald,log-json,schema,mgmt-api,ui";
+
+/// Bluetooth is optional and means absent when it is not chosen: no build without the feature
+/// `ble` resolves a D-Bus client, whatever else it has, and none has the engine's radio. With
+/// the feature the build has both.
+#[test]
+fn dbus_only_with_bluetooth() {
+    const ENGINE: &str = "matter-rs-engine-rsmatter";
+    // The list above is every feature but the one: a feature that is added later and brings
+    // D-Bus with it must not escape this test.
+    let manifest = std::fs::read_to_string(workspace_root().join("crates/matter-rs/Cargo.toml"))
+        .expect("read the manifest of the binary");
+    let manifest: toml::Table = toml::from_str(&manifest).unwrap_or_else(|error| {
+        panic!("the manifest of the binary is no TOML: {}", error.message())
+    });
+    let mut declared: Vec<&str> = manifest["features"]
+        .as_table()
+        .expect("a features table")
+        .keys()
+        .map(String::as_str)
+        .filter(|name| *name != "default" && *name != "ble")
+        .collect();
+    declared.sort_unstable();
+    let mut listed: Vec<&str> = ALL_BUT_BLUETOOTH.split(',').collect();
+    listed.sort_unstable();
+    assert_eq!(
+        listed, declared,
+        "ALL_BUT_BLUETOOTH names every other feature"
+    );
+
+    for arguments in [
+        &[][..],
+        &["--no-default-features", "--features", "role-bridge"],
+        &["--no-default-features", "--features", "role-controller"],
+        &["--no-default-features", "--features", ALL_BUT_BLUETOOTH],
+    ] {
+        let packages = resolved_packages(arguments);
+        let found: Vec<&str> = DBUS_STACK
+            .iter()
+            .copied()
+            .filter(|name| packages.contains(*name))
+            .collect();
+        assert!(found.is_empty(), "{arguments:?} resolves {found:?}");
+        let engine = features_of(ENGINE, arguments);
+        for feature in ["ble", "ble-transport"] {
+            assert!(
+                !engine.contains(feature),
+                "{arguments:?} turns on the engine's `{feature}`: {engine:?}"
+            );
+        }
+    }
+
+    // Guard against a vacuous pass: with the feature the build has what the others lack,
+    // under the names cargo lists.
+    let arguments = ["--no-default-features", "--features", "ble"];
+    let packages = resolved_packages(&arguments);
+    assert!(packages.contains("matter-rs-controller"), "{packages:?}");
+    if cfg!(target_os = "linux") {
+        for name in ["zbus", "zvariant", "zbus_names"] {
+            assert!(
+                packages.contains(name),
+                "`ble` resolves no {name}: {packages:?}"
+            );
+        }
+    }
+    let engine = features_of(ENGINE, &arguments);
+    assert!(engine.contains("ble"), "{engine:?}");
+    let config = features_of("matter-rs-config", &arguments);
+    assert!(config.contains("ble"), "{config:?}");
 }

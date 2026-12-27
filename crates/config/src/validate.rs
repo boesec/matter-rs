@@ -72,6 +72,11 @@ impl KeyPath {
     }
 }
 
+/// What a build without Bluetooth says to `[controller.wifi]`, whose key its schema does not
+/// have.
+pub(crate) const WIFI_NEEDS_BLE: &str = "`[controller.wifi]` needs the Cargo feature `ble`, which \
+                                         is not compiled into this build";
+
 /// Walks documents against one root schema.
 pub(crate) struct Validator<'s> {
     root: &'s Value,
@@ -222,6 +227,11 @@ impl<'s> Validator<'s> {
             }
             if let Some(property) = properties.get(name) {
                 self.validate(property, value, &path.child(name), out);
+                continue;
+            }
+            if path.dotted() == "controller" && name == "wifi" {
+                // The key of a part this build does not have: named, like a section of one.
+                out.error(&key.span(), WIFI_NEEDS_BLE);
                 continue;
             }
             match schema.get("additionalProperties") {

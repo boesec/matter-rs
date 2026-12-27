@@ -39,6 +39,84 @@ systemd-analyze verify /lib/systemd/system/matter-rs.service || fail "unit does 
 if systemctl is-active --quiet matter-rs 2>/dev/null; then fail "unit must not be started"; fi
 dpkg-query -W -f='${Conffiles}' matter-rs | grep -q . && fail "package has conffiles"
 
+step "the service user may talk to the Bluetooth service on the system bus, and to nothing else there"
+# A system bus as a strict distribution has it: only root may own and call org.bluez. A stand-in
+# owns the name, so that the bus has somebody to deliver to; what is tested is the policy of the
+# package, which the bus applies before anything arrives.
+apt-get install -y -qq --no-install-recommends dbus python3-dbus python3-gi >/dev/null
+[ -f /usr/share/dbus-1/system.d/matter-rs-bluetooth.conf ] || fail "the bus policy is not installed"
+cat >/etc/dbus-1/system.d/test-strict-bluez.conf <<'POLICY'
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <policy user="root">
+    <allow own="org.bluez"/>
+    <allow send_destination="org.bluez"/>
+  </policy>
+  <policy context="default">
+    <deny send_destination="org.bluez"/>
+  </policy>
+</busconfig>
+POLICY
+mkdir -p /run/dbus
+dbus-daemon --system --fork
+python3 - <<'STANDIN' &
+import dbus
+import dbus.mainloop.glib
+import dbus.service
+from gi.repository import GLib
+
+dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+bus = dbus.SystemBus()
+name = dbus.service.BusName("org.bluez", bus)
+
+
+class Root(dbus.service.Object):
+    @dbus.service.method("org.freedesktop.DBus.ObjectManager", out_signature="a{oa{sa{sv}}}")
+    def GetManagedObjects(self):
+        return {}
+
+    @dbus.service.method("org.bluez.AgentManager1", in_signature="os")
+    def RegisterAgent(self, agent, capability):
+        pass
+
+
+Root(bus, "/")
+GLib.MainLoop().run()
+STANDIN
+standin=$!
+owned() {
+    dbus-send --system --print-reply --dest=org.freedesktop.DBus / \
+        org.freedesktop.DBus.NameHasOwner string:org.bluez 2>/dev/null | grep -q "boolean true"
+}
+for _ in $(seq 100); do
+    if owned; then break; fi
+    kill -0 "$standin" 2>/dev/null || fail "the stand-in for the Bluetooth service ended"
+    sleep 0.1
+done
+owned || fail "the stand-in for the Bluetooth service did not appear on the bus"
+ask() { # USER INTERFACE.METHOD [ARGUMENT...]
+    local user="$1" method="$2"
+    shift 2
+    runuser -u "$user" -- dbus-send --system --print-reply --dest=org.bluez / "$method" "$@" 2>&1
+}
+ask matter-rs org.freedesktop.DBus.ObjectManager.GetManagedObjects >/dev/null ||
+    fail "the service user may not ask the Bluetooth service: $(ask matter-rs org.freedesktop.DBus.ObjectManager.GetManagedObjects)"
+# Root may, so the stand-in has the method; the service user may not.
+ask root org.bluez.AgentManager1.RegisterAgent objpath:/agent string: >/dev/null ||
+    fail "the stand-in does not answer root"
+refused="$(ask matter-rs org.bluez.AgentManager1.RegisterAgent objpath:/agent string: || true)"
+grep -q "AccessDenied" <<<"$refused" || fail "the service user may register an agent: $refused"
+refused="$(ask nobody org.freedesktop.DBus.ObjectManager.GetManagedObjects || true)"
+grep -q "AccessDenied" <<<"$refused" || fail "the test's bus lets every user in: $refused"
+refused="$(runuser -u matter-rs -- dbus-send --system --print-reply --dest=org.freedesktop.DBus / \
+    org.freedesktop.DBus.RequestName string:org.bluez.other uint32:0 2>&1 || true)"
+grep -q "AccessDenied" <<<"$refused" || fail "the service user may own a name: $refused"
+kill "$standin"
+wait "$standin" 2>/dev/null || true
+kill "$(cat /run/dbus/pid)"
+rm -f /etc/dbus-1/system.d/test-strict-bluez.conf /run/dbus/pid
+
 step "upgrade (second install of the same package) keeps the configuration"
 before="$(sha256sum "$cfg")"
 dpkg -i /pkg/matter-rs.deb >/dev/null

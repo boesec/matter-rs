@@ -73,7 +73,13 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// What went wrong on the bus, as the seam names it.
 fn bus_error(error: &zbus::Error) -> RadioError {
     let text = error.to_string();
-    if text.contains("ServiceUnknown") || text.contains("NameHasNoOwner") {
+    // A bus that starts services on demand answers for a `BlueZ` that is stopped and cannot
+    // be started with the error of that attempt: one of systemd (the unit is disabled or
+    // masked) or of the bus's own launcher.
+    let not_started = text.contains("org.freedesktop.systemd1.")
+        || text.contains("org.freedesktop.DBus.Error.Spawn.")
+        || text.contains("dbus-org.bluez.service");
+    if text.contains("ServiceUnknown") || text.contains("NameHasNoOwner") || not_started {
         RadioError::Unavailable(BluetoothFault::ServiceUnreachable)
     } else if text.contains("AccessDenied") || text.contains("NotAuthorized") {
         RadioError::Unavailable(BluetoothFault::AccessDenied)
@@ -678,6 +684,21 @@ mod tests {
             )),
             RadioError::Unavailable(BluetoothFault::ServiceUnreachable)
         );
+        // What a system bus answered for a `BlueZ` that was stopped and disabled, stopped
+        // and masked, and what a bus without systemd answers for a service it cannot start.
+        for not_started in [
+            "org.freedesktop.systemd1.NoSuchUnit: Unit dbus-org.bluez.service not found.",
+            "org.freedesktop.DBus.Error.FileExists: Unit dbus-org.bluez.service failed to load \
+             properly, please adjust/correct and reload service manager: File exists",
+            "org.freedesktop.DBus.Error.Spawn.ChildExited: Launch helper exited with unknown \
+             return code 1",
+        ] {
+            assert_eq!(
+                bus_error(&named(not_started)),
+                RadioError::Unavailable(BluetoothFault::ServiceUnreachable),
+                "{not_started}"
+            );
+        }
         assert_eq!(
             bus_error(&named("org.freedesktop.DBus.Error.AccessDenied: rejected")),
             RadioError::Unavailable(BluetoothFault::AccessDenied)

@@ -125,12 +125,12 @@ Every error has the same shape; `error` is a stable code, `message` is for peopl
 | `409` | `no_free_fabric` (no place for a further fabric), `reload_refused` (the reloaded file needs more endpoints than the node runs with), `not_controller_mode`, `commissioning_in_progress`, `too_many_nodes`, `window_already_open`, `no_window_open`, `own_fabric`, `admin_changed`, `topic_taken` (another node has the topic name) |
 | `412` | `config_changed`, `devices_file_changed`, `exposure_changed` (the answer carries the current `ETag`) |
 | `413` | `body_too_large` |
-| `422` | `invalid_config`, `invalid_devices_file` (with `diagnostics`), `invalid_pairing_code` |
+| `422` | `invalid_config`, `invalid_devices_file` (with `diagnostics`), `invalid_pairing_code`, `network_credentials_missing` (a device needs a network and none was given) |
 | `428` | `if_match_required` |
 | `500` | `config_unreadable`, `config_not_shown`, `config_not_written`, `devices_file_unreadable`, `devices_file_not_shown`, `devices_file_not_written`, `internal`, `storage` (the controller could not write its state) |
-| `502` | `device_refused` (a device of the controller answered and refused) |
-| `503` | `pairing_code_unavailable`, `window_unavailable`, `reload_unavailable`, `controller_unavailable`, `stopping`, `busy` |
-| `504` | `timeout` (the controller did not answer in time), `node_unreachable` (a device of the controller did not answer) |
+| `502` | `device_refused` (a device of the controller answered and refused), `network_refused` (a device could not join the network it was given) |
+| `503` | `pairing_code_unavailable`, `window_unavailable`, `reload_unavailable`, `controller_unavailable`, `stopping`, `busy`, `bluetooth_unavailable` (with `reason`: Bluetooth was asked for alone and cannot be used) |
+| `504` | `timeout` (the controller did not answer in time), `node_unreachable` (a device of the controller did not answer), `device_not_found` (no device with the pairing code's discriminator answered) |
 
 Error messages and diagnostics never contain a secret.
 
@@ -378,7 +378,7 @@ build without the feature has no such routes (`404`).
 
 | Method and path | Answer |
 |---|---|
-| `GET /controller` | The controller's `state` (`running`, `failed` with a `reason`, `stopping`, `stopped`), its `fabric`, `max_nodes`, the `nodes` by state, the `commissioning` that runs or ended last, the `attestation` policy and trust roots, what went wrong with its `storage`, and the `removals` that ended |
+| `GET /controller` | The controller's `state` (`running`, `failed` with a `reason`, `stopping`, `stopped`), its `fabric`, `max_nodes`, the `nodes` by state, the `commissioning` that runs or ended last, `bluetooth` (whether devices can be reached over Bluetooth right now, and the `reason` when not), the `attestation` policy and trust roots, what went wrong with its `storage`, and the `removals` that ended |
 | `GET /controller/nodes` | The nodes: `node` (the id), `label`, `state`, `freshness` (`current` or `last-known`), and how many `endpoints` and `attributes` the controller knows. Nothing a device reported |
 | `GET /controller/nodes/{node}` | One node with its endpoints, device types, clusters and the last value of every attribute, and its `exposure` (as the route below answers it). Always needs the token |
 | `PUT /controller/nodes/{node}/label` | Body: `{"label": <text or null>}`. Sets or clears the controller's own name for the node. Always needs the token |
@@ -389,8 +389,8 @@ build without the feature has no such routes (`404`).
 | `DELETE /controller/nodes/{node}/window` | Closes the window that is open on the device. Always needs the token |
 | `GET /controller/nodes/{node}/admins` | The administrators the device has now: `fabric_index`, `vendor_id`, `fabric_id`, `node_id`, `label`, `root_public_key`, and `ours` for the controller's own entry. Always needs the token |
 | `DELETE /controller/nodes/{node}/admins/{fabric_index}?vendor_id=..&fabric_id=..` | Removes another administrator from the device; the query repeats the entry's vendor id and fabric id as the confirmation. Always needs the token |
-| `POST /controller/discover` | Body (optional): `{"window_s": 5, "discriminator": ..., "vendor_id": ..., "product_id": ...}`. The commissionable devices that announced themselves within the window. A window under 1.5 s asks the network only once and can miss a device that is there (see [Searching](controller.md#searching)). Always needs the token |
-| `POST /controller/commissioning` | Body: `{"code": <pairing code>, "label": <text, optional>, "exposure": <the body of the `PATCH` above, optional>}`. Starts a commissioning: `202` with the commissioning and a `Location` header. Always needs the token |
+| `POST /controller/discover` | Body (optional): `{"window_s": 5, "over": "network" \| "bluetooth" \| "both", "discriminator": ..., "vendor_id": ..., "product_id": ...}`. The commissionable devices that announced themselves within the window, each with its `medium` (`network` or `bluetooth`). A window under 1.5 s asks the network only once and can miss a device that is there (see [Searching](controller.md#searching)). Always needs the token |
+| `POST /controller/commissioning` | Body: `{"code": <pairing code>, "label": <text, optional>, "exposure": <the body of the `PATCH` above, optional>, "over": <as for `discover`, optional>, "wifi": {"ssid": ..., "password": ...} (optional)}`. Starts a commissioning: `202` with the commissioning and a `Location` header. Always needs the token |
 | `GET /controller/commissioning/{id}` | The commissioning: `state` (`running`, `succeeded`, `failed`, `cancelled`), the `steps` so far, the attestation `findings`, and at the end the `error` or the device's ids. Always needs the token |
 | `DELETE /controller/commissioning/{id}` | Cancels it: `202` while it runs, `200` with its end when it had ended. Always needs the token |
 
@@ -426,6 +426,20 @@ build without the feature has no such routes (`404`).
   device is left commissionable.
 - **The pairing code** is a secret like the bridge's own: it is taken from the request body,
   handed to the engine, never logged and never part of an answer.
+- **Bluetooth.** In a build with the feature `ble` and a `[bluetooth]` section the controller
+  looks for devices over Bluetooth as well as on the network; `over` narrows that to one of
+  the two. A device that is reached over Bluetooth has to be told its network: `wifi` in the
+  request, or else the default of the configuration (`[controller.wifi]`). Name and password
+  of the network are secrets like the pairing code: never logged, never part of an answer; the
+  state only says whether a default is configured (`default_wifi`). When Bluetooth cannot be
+  used, `bluetooth` in `GET /controller` says why: `reason` is `not-built`, `disabled`,
+  `no-adapter`, `service-unreachable`, `access-denied`, `not-supported` or `failed`, and
+  `message` says what to do. The state is asked from the system for every answer, so an
+  adapter that is plugged in later is used without a restart. A request that leaves `over`
+  out, or says `both`, goes on over the network alone; `over: bluetooth` is refused with
+  `503 bluetooth_unavailable` and the same `reason`. A commissioning over Bluetooth can also
+  end with `device_not_found`, `network_credentials_missing` or `network_refused` (the last
+  two with the `kind` of network). See [Bluetooth](controller.md#bluetooth).
 - **Removing** always removes the node from the controller. `fabric` says what happened on the
   device: `removed`, or `may-remain` with the `reason` when the device could not be told. In the
   second case the device still holds the controller's fabric until it is reset.

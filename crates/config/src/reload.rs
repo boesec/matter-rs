@@ -19,7 +19,8 @@ use crate::load::Config;
 /// The keys of the configuration file a running service cannot apply: a reload names those
 /// whose value differs and keeps the value the service started with. `management.token` stands
 /// for `management.token_file` as well, `bridge.enabled` for the presence of the section, and
-/// `controller.attestation` for every key of that table and its `dcl` table.
+/// `controller.attestation` for every key of that table and its `dcl` table, `controller.wifi`
+/// for both keys of that table, and `bluetooth.enabled` for the presence of the section.
 pub const RESTART_ONLY_KEYS: &[&str] = &[
     "mode",
     "node.vendor_id",
@@ -47,6 +48,9 @@ pub const RESTART_ONLY_KEYS: &[&str] = &[
     "controller.report_interval",
     "controller.fabric_label",
     "controller.attestation",
+    "controller.wifi",
+    "bluetooth.enabled",
+    "bluetooth.adapter",
 ];
 
 /// The ids of one kind of table (`[adapters.<id>]` or `[devices.<id>]`), sorted by what a
@@ -162,7 +166,22 @@ fn restart_required(running: &Config, new: &Config) -> Vec<&'static str> {
     // Without the controller role the section is refused, so there is nothing to compare.
     #[cfg(not(feature = "role-controller"))]
     let (max_nodes, report_interval, fabric_label, attestation) = (false, false, false, false);
-    let differs: [(&'static str, bool); 26] = [
+    // Without Bluetooth the section and the table are refused, so there is nothing to compare.
+    #[cfg(feature = "ble")]
+    let (wifi, bluetooth_enabled, bluetooth_adapter) = {
+        let wifi = |config: &Config| config.controller.as_ref().and_then(|c| c.wifi.clone());
+        let enabled = |config: &Config| config.bluetooth.as_ref().is_some_and(|b| b.enabled);
+        let adapter = |config: &Config| config.bluetooth.as_ref().and_then(|b| b.adapter.clone());
+        (
+            wifi(running) != wifi(new),
+            enabled(running) != enabled(new),
+            // The adapter of a radio that is off is not in use.
+            enabled(running) && enabled(new) && adapter(running) != adapter(new),
+        )
+    };
+    #[cfg(not(feature = "ble"))]
+    let (wifi, bluetooth_enabled, bluetooth_adapter) = (false, false, false);
+    let differs: [(&'static str, bool); 29] = [
         ("mode", running.mode != new.mode),
         ("node.vendor_id", a.vendor_id != b.vendor_id),
         ("node.product_id", a.product_id != b.product_id),
@@ -205,6 +224,9 @@ fn restart_required(running: &Config, new: &Config) -> Vec<&'static str> {
         ("controller.report_interval", report_interval),
         ("controller.fabric_label", fabric_label),
         ("controller.attestation", attestation),
+        ("controller.wifi", wifi),
+        ("bluetooth.enabled", bluetooth_enabled),
+        ("bluetooth.adapter", bluetooth_adapter),
     ];
     debug_assert!(
         differs
@@ -291,6 +313,7 @@ mod tests {
             log_json: true,
             mgmt_api: true,
             role_controller: cfg!(feature = "role-controller"),
+            ble: cfg!(feature = "ble"),
         };
         let environment = FakeEnvironment::default().with_var("HOME", "/home/someone");
         match load_with_build(&source, &environment, &build) {
@@ -431,6 +454,28 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ble")]
+    #[test]
+    fn switching_bluetooth_is_reported_and_its_idle_adapter_is_not() {
+        let controller = format!("mode = \"controller\"\n{NODE}[bridge]\n");
+        let on = format!("{controller}[bluetooth]\nadapter = \"hci0\"\n");
+        let off = format!("{controller}[bluetooth]\nenabled = false\nadapter = \"hci1\"\n");
+        assert_eq!(diff(&on, &off).restart_required, ["bluetooth.enabled"]);
+        assert_eq!(
+            diff(&controller, &on).restart_required,
+            ["bluetooth.enabled"]
+        );
+        assert!(diff(&controller, &off).restart_required.is_empty());
+        // The password alone is a change of the default network.
+        let network = |password: &str| {
+            format!("{on}[controller.wifi]\nssid = \"home\"\npassword = \"{password}\"\n")
+        };
+        assert_eq!(
+            diff(&network("one-password"), &network("another-password")).restart_required,
+            ["controller.wifi"]
+        );
+    }
+
     #[test]
     fn every_restart_only_key_is_reported_by_its_name() {
         // The mode and the controller's section exist in a build with that role only.
@@ -463,6 +508,19 @@ mod tests {
         } else {
             String::from(new)
         };
+        // Bluetooth and the default network exist in a build with Bluetooth only. The adapter
+        // is compared between two radios that are on, so the running file has one too.
+        let (running, new) = if cfg!(feature = "ble") {
+            (
+                format!("{running}[bluetooth]\nadapter = \"hci0\"\n"),
+                format!(
+                    "{new}[controller.wifi]\nssid = \"home\"\n\
+                     [bluetooth]\nadapter = \"hci1\"\n"
+                ),
+            )
+        } else {
+            (running, new)
+        };
         let diff = diff(&running, &new);
         let expected: Vec<&str> = RESTART_ONLY_KEYS
             .iter()
@@ -470,6 +528,13 @@ mod tests {
             .filter(|key| {
                 cfg!(feature = "role-controller")
                     || !(*key == "mode" || key.starts_with("controller."))
+            })
+            // Switching the radio off or on is tested on its own: the adapter of a radio that
+            // is off is not compared.
+            .filter(|key| {
+                *key != "bluetooth.enabled"
+                    && (cfg!(feature = "ble")
+                        || !(*key == "controller.wifi" || key.starts_with("bluetooth.")))
             })
             .collect();
         assert_eq!(diff.restart_required, expected);

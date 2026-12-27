@@ -41,7 +41,7 @@ use super::lines::{Line, Lines};
 use super::protocol::{
     ErrorCode, Failure, MAX_REQUEST_LINE, Reply, Request, parse_request, reply_line,
 };
-use crate::controller::{CancelReason, ControllerService};
+use crate::controller::{CancelReason, ControllerService, Order};
 
 /// The name of the socket in the state directory.
 pub(crate) const SOCKET_NAME: &str = "control.sock";
@@ -270,9 +270,17 @@ async fn serve(
                 code,
                 label,
                 exposure,
+                over,
+                wifi,
             }) => {
-                let asked = (code, label, exposure);
-                if !commission(&service, asked, &mut lines, &mut writer).await? {
+                let order = Order {
+                    code,
+                    label,
+                    exposure,
+                    over,
+                    wifi,
+                };
+                if !commission(&service, order, &mut lines, &mut writer).await? {
                     return Ok(());
                 }
             }
@@ -285,17 +293,13 @@ async fn serve(
 /// `false` when the client went away, which cancels the commissioning.
 async fn commission(
     service: &ControllerService,
-    (code, label, exposure): (
-        matter_rs_engine::Secret<String>,
-        Option<String>,
-        super::protocol::ExposureArgs,
-    ),
+    order: Order,
     lines: &mut Lines<OwnedReadHalf>,
     writer: &mut OwnedWriteHalf,
 ) -> io::Result<bool> {
     // Following begins before the commissioning does, so that no change is missed.
     let mut follow = service.follow();
-    let started = match service.commission(code, label, exposure).await {
+    let started = match service.commission(order).await {
         Ok(started) => started,
         Err(failure) => {
             send(writer, &Reply::Error(failure)).await?;
@@ -418,6 +422,8 @@ mod tests {
                     report_interval: Duration::from_secs(60),
                     fabric_label: String::from("matter-rs"),
                     policy: AttestationPolicy::strict(),
+                    radio: crate::controller::Radio::Disabled,
+                    wifi: None,
                 },
                 None,
             );

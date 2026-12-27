@@ -20,8 +20,8 @@
 //! | `state` | – | the controller's state and capacity |
 //! | `nodes` | – | the list of nodes |
 //! | `node` | `node` | one node with its structure and values |
-//! | `discover` | `window_s`, `discriminator`, `vendor_id`, `product_id` (all optional) | the commissionable devices found |
-//! | `commission` | `code`, `label` (optional), `exposure` (optional: the members of `expose`) | `event` lines while it runs, then its end |
+//! | `discover` | `window_s`, `discriminator`, `vendor_id`, `product_id`, `over` (all optional) | the commissionable devices found |
+//! | `commission` | `code`, `label` (optional), `exposure` (optional: the members of `expose`), `over` (optional), `wifi` (optional: `ssid`, `password`) | `event` lines while it runs, then its end |
 //! | `commissioning` | `id` | the state of a commissioning |
 //! | `cancel` | `id` (optional: the commissioning this connection started) | the state after the request |
 //! | `label` | `node`, `label` (string or null) | the node's new label |
@@ -41,7 +41,13 @@
 //! depends on nothing of the service, so that the fuzz crate can include it as it is.
 //!
 //! The pairing code of a `commission` request is a secret: it is kept in a [`Secret`], the
-//! `Debug` output of a request does not show it, and no answer carries it.
+//! `Debug` output of a request does not show it, and no answer carries it. The same holds for
+//! the Wi-Fi network a `commission` request names for a device found over Bluetooth: neither
+//! its name nor its password is shown or answered.
+//!
+//! `over` says where devices are looked for: `"network"`, `"bluetooth"` or `"both"`. Without
+//! it the service looks over both where it has Bluetooth switched on, and on the network
+//! otherwise.
 //!
 //! The answer to `window_open` is the one answer that carries a secret: the pairing codes of
 //! the window the controller opened on a device, which exist for that window alone. They go
@@ -236,6 +242,124 @@ fn exposure_args(object: &Map<String, Value>) -> Result<ExposureArgs, Failure> {
 /// The largest discriminator.
 const MAX_DISCRIMINATOR: u64 = 0x0FFF;
 
+/// The longest name of a Wi-Fi network, in bytes.
+pub const MAX_WIFI_SSID_LEN: usize = 32;
+
+/// The longest password of a Wi-Fi network, in bytes: a key of 64 hexadecimal digits.
+pub const MAX_WIFI_PASSWORD_LEN: usize = 64;
+
+/// Where commissionable devices are looked for, as a request says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Over {
+    /// On the IP network: devices that are on the network already.
+    Network,
+    /// Over Bluetooth: devices that are not on a network yet.
+    Bluetooth,
+    /// Both at once.
+    Both,
+}
+
+impl Over {
+    /// Every choice.
+    pub const ALL: [Over; 3] = [Self::Network, Self::Bluetooth, Self::Both];
+
+    /// The choice as requests spell it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Network => "network",
+            Self::Bluetooth => "bluetooth",
+            Self::Both => "both",
+        }
+    }
+
+    /// The choice with this [`name`](Self::name).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|over| over.name() == name)
+    }
+}
+
+impl fmt::Display for Over {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// The Wi-Fi network a device is given when it is found over Bluetooth and joins one. The
+/// password is a secret, and the name says where somebody lives: the `Debug` output shows
+/// neither.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WifiArgs {
+    /// The name of the network, 1 to [`MAX_WIFI_SSID_LEN`] bytes.
+    pub ssid: Secret<String>,
+    /// The password, at most [`MAX_WIFI_PASSWORD_LEN`] bytes; empty for an open network.
+    pub password: Secret<String>,
+}
+
+/// Checks a Wi-Fi network as far as its form goes.
+///
+/// # Errors
+///
+/// The reason, which repeats neither the name nor the password.
+pub fn check_wifi(ssid: &str, password: &str) -> Result<(), Failure> {
+    if ssid.is_empty() || ssid.len() > MAX_WIFI_SSID_LEN {
+        return Err(invalid(format!(
+            "the name of a Wi-Fi network has 1 to {MAX_WIFI_SSID_LEN} bytes"
+        )));
+    }
+    if password.len() > MAX_WIFI_PASSWORD_LEN {
+        return Err(invalid(format!(
+            "the password of a Wi-Fi network has at most {MAX_WIFI_PASSWORD_LEN} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// The `over` member: where to look; `Ok(None)` when it is absent or null.
+fn over(object: &Map<String, Value>) -> Result<Option<Over>, Failure> {
+    match object.get("over") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_str()
+            .and_then(Over::from_name)
+            .map(Some)
+            .ok_or_else(|| invalid("`over` must be \"network\", \"bluetooth\" or \"both\"")),
+    }
+}
+
+/// The `wifi` member: an object with `ssid` and, for a network with one, `password`;
+/// `Ok(None)` when it is absent or null.
+fn wifi(object: &Map<String, Value>) -> Result<Option<WifiArgs>, Failure> {
+    let wifi = match object.get("wifi") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Object(wifi)) => wifi,
+        Some(_) => {
+            return Err(invalid(
+                "`wifi` must be an object with `ssid` and `password`",
+            ));
+        }
+    };
+    let Some(Value::String(ssid)) = wifi.get("ssid") else {
+        return Err(invalid(
+            "`wifi.ssid` must be a string: the name of the network",
+        ));
+    };
+    let password = match wifi.get("password") {
+        None | Some(Value::Null) => "",
+        Some(Value::String(password)) => password,
+        Some(_) => return Err(invalid("`wifi.password` must be a string")),
+    };
+    if wifi.keys().any(|key| key != "ssid" && key != "password") {
+        return Err(invalid("`wifi` has the members `ssid` and `password`"));
+    }
+    check_wifi(ssid, password)?;
+    Ok(Some(WifiArgs {
+        ssid: Secret::new(ssid.clone()),
+        password: Secret::new(password.to_owned()),
+    }))
+}
+
 /// What an operator asks of the running controller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
@@ -255,6 +379,8 @@ pub enum Request {
         vendor_id: Option<u16>,
         /// Only devices with this product id.
         product_id: Option<u16>,
+        /// Where to look; the service's default without it.
+        over: Option<Over>,
     },
     /// Commission the device with this pairing code.
     Commission {
@@ -264,6 +390,11 @@ pub enum Request {
         label: Option<String>,
         /// How the node is shown to the outside, where that is not the default.
         exposure: ExposureArgs,
+        /// Where the device is looked for; the service's default without it.
+        over: Option<Over>,
+        /// The Wi-Fi network the device is given when it is found over Bluetooth and joins
+        /// one; the configured default without it. A secret.
+        wifi: Option<WifiArgs>,
     },
     /// The state of a commissioning.
     Commissioning(u64),
@@ -385,13 +516,22 @@ pub enum ErrorCode {
     TopicTaken,
     /// The settings of the node are not the ones the change was made for.
     ExposureChanged,
+    /// Bluetooth was asked for and cannot be used; `reason` and the message say why.
+    BluetoothUnavailable,
+    /// Bluetooth was looked at and no device with the discriminator of the pairing code was
+    /// seen there.
+    DeviceNotFound,
+    /// The device needs a network to join and none of its kind was given or configured.
+    NetworkCredentialsMissing,
+    /// The device did not take the network it was given, or did not join it.
+    NetworkRefused,
     /// Anything else; the message says what.
     Internal,
 }
 
 impl ErrorCode {
     /// Every code.
-    pub const ALL: [ErrorCode; 28] = [
+    pub const ALL: [ErrorCode; 32] = [
         Self::InvalidRequest,
         Self::UnsupportedVersion,
         Self::Forbidden,
@@ -419,6 +559,10 @@ impl ErrorCode {
         Self::AdminChanged,
         Self::TopicTaken,
         Self::ExposureChanged,
+        Self::BluetoothUnavailable,
+        Self::DeviceNotFound,
+        Self::NetworkCredentialsMissing,
+        Self::NetworkRefused,
         Self::Internal,
     ];
 
@@ -453,6 +597,10 @@ impl ErrorCode {
             Self::AdminChanged => "admin_changed",
             Self::TopicTaken => "topic_taken",
             Self::ExposureChanged => "exposure_changed",
+            Self::BluetoothUnavailable => "bluetooth_unavailable",
+            Self::DeviceNotFound => "device_not_found",
+            Self::NetworkCredentialsMissing => "network_credentials_missing",
+            Self::NetworkRefused => "network_refused",
             Self::Internal => "internal",
         }
     }
@@ -707,6 +855,7 @@ pub fn request_from(op: &str, arguments: &Map<String, Value>) -> Result<Request,
             discriminator: optional_u16(arguments, "discriminator", MAX_DISCRIMINATOR)?,
             vendor_id: optional_u16(arguments, "vendor_id", u64::from(u16::MAX))?,
             product_id: optional_u16(arguments, "product_id", u64::from(u16::MAX))?,
+            over: over(arguments)?,
         }),
         "commission" => {
             let code = match arguments.get("code") {
@@ -724,6 +873,8 @@ pub fn request_from(op: &str, arguments: &Map<String, Value>) -> Result<Request,
                 code: Secret::new(code.to_owned()),
                 label: label(arguments)?,
                 exposure,
+                over: over(arguments)?,
+                wifi: wifi(arguments)?,
             })
         }
         "commissioning" => number(arguments, "id", u64::MAX).map(Request::Commissioning),
@@ -835,7 +986,8 @@ fn check_version(object: &Map<String, Value>) -> Result<(), Failure> {
 }
 
 /// The line for a request, without its line feed. This is the one place the pairing code of
-/// a `commission` request is written out: into the line that goes to the socket.
+/// a `commission` request and the Wi-Fi network it names are written out: into the line that
+/// goes to the socket.
 #[must_use]
 pub fn request_line(request: &Request) -> String {
     let mut object = Map::new();
@@ -855,23 +1007,34 @@ pub fn request_line(request: &Request) -> String {
             discriminator,
             vendor_id,
             product_id,
+            over,
         } => {
             put("op", json!("discover"));
             put("window_s", json!(window.as_secs()));
             put("discriminator", json!(discriminator));
             put("vendor_id", json!(vendor_id));
             put("product_id", json!(product_id));
+            put("over", json!(over.map(Over::name)));
         }
         Request::Commission {
             code,
             label,
             exposure,
+            over,
+            wifi,
         } => {
             put("op", json!("commission"));
             put("code", json!(code.expose()));
             put("label", json!(label));
             if !exposure.is_empty() {
                 put("exposure", Value::Object(exposure.to_json()));
+            }
+            put("over", json!(over.map(Over::name)));
+            if let Some(wifi) = wifi {
+                put(
+                    "wifi",
+                    json!({ "ssid": wifi.ssid.expose(), "password": wifi.password.expose() }),
+                );
             }
         }
         Request::Commissioning(id) => {
@@ -1052,22 +1215,28 @@ mod tests {
                 discriminator: None,
                 vendor_id: None,
                 product_id: None,
+                over: None,
             },
             Request::Discover {
                 window: Duration::from_secs(60),
                 discriminator: Some(3840),
                 vendor_id: Some(0xFFF1),
                 product_id: Some(0x8001),
+                over: None,
             },
             Request::Commission {
                 code: Secret::new(String::from("34970112332")),
                 label: Some(String::from("hall light")),
                 exposure: ExposureArgs::default(),
+                over: None,
+                wifi: None,
             },
             Request::Commission {
                 code: Secret::new(String::from("MT:Y.K9042C00KA0648G00")),
                 label: None,
                 exposure: ExposureArgs::default(),
+                over: None,
+                wifi: None,
             },
             Request::Commission {
                 code: Secret::new(String::from("34970112332")),
@@ -1078,6 +1247,8 @@ mod tests {
                     set: Some(false),
                     bridged: Some(BridgedArg::All),
                 },
+                over: None,
+                wifi: None,
             },
             Request::Exposure(7),
             Request::Expose {
@@ -1121,6 +1292,34 @@ mod tests {
                 node: u64::MAX,
                 wait: Duration::from_secs(240),
             },
+            Request::Discover {
+                window: Duration::from_secs(5),
+                discriminator: None,
+                vendor_id: None,
+                product_id: None,
+                over: Some(Over::Bluetooth),
+            },
+            Request::Commission {
+                code: Secret::new(String::from("34970112332")),
+                label: None,
+                exposure: ExposureArgs::default(),
+                over: Some(Over::Both),
+                wifi: Some(WifiArgs {
+                    ssid: Secret::new(String::from("a home \"quoted\"")),
+                    password: Secret::new(String::from(" pass word ")),
+                }),
+            },
+            Request::Commission {
+                code: Secret::new(String::from("34970112332")),
+                label: None,
+                exposure: ExposureArgs::default(),
+                over: Some(Over::Network),
+                // An open network.
+                wifi: Some(WifiArgs {
+                    ssid: Secret::new(String::from("open")),
+                    password: Secret::new(String::new()),
+                }),
+            },
             Request::WindowOpen {
                 node: 17,
                 minutes: 3,
@@ -1156,6 +1355,7 @@ mod tests {
                 discriminator: None,
                 vendor_id: None,
                 product_id: None,
+                over: None,
             })
         );
         assert_eq!(
@@ -1179,8 +1379,63 @@ mod tests {
                 code: Secret::new(String::from("34970112332")),
                 label: None,
                 exposure: ExposureArgs::default(),
+                over: None,
+                wifi: None,
             })
         );
+    }
+
+    #[test]
+    fn a_wifi_network_is_never_shown_or_repeated() {
+        const SSID: &str = "the-name-of-a-home";
+        const PASSWORD: &str = "the-password-of-a-home";
+        let line = format!(
+            r#"{{"v":1,"op":"commission","code":"34970112332","over":"bluetooth","wifi":{{"ssid":"{SSID}","password":"{PASSWORD}"}}}}"#
+        );
+        let request = parse(&line).expect("a request");
+        let Request::Commission { over, wifi, .. } = &request else {
+            panic!("a commissioning: {request:?}");
+        };
+        assert_eq!(*over, Some(Over::Bluetooth));
+        let wifi = wifi.as_ref().expect("a network");
+        assert_eq!(wifi.ssid.expose(), SSID);
+        assert_eq!(wifi.password.expose(), PASSWORD);
+        let shown = format!("{request:?}");
+        assert!(!shown.contains(SSID), "{shown}");
+        assert!(!shown.contains(PASSWORD), "{shown}");
+
+        // What is refused is refused without repeating it.
+        let long = "p".repeat(MAX_WIFI_PASSWORD_LEN + 1);
+        for (ssid, password) in [(SSID, long.as_str()), ("", PASSWORD)] {
+            let failure = check_wifi(ssid, password).expect_err("no network");
+            assert_eq!(failure.code, ErrorCode::InvalidRequest);
+            assert!(!failure.message.contains(PASSWORD), "{failure}");
+            assert!(!failure.message.contains(&long), "{failure}");
+        }
+        let line = format!(
+            r#"{{"v":1,"op":"commission","code":"34970112332","wifi":{{"ssid":"{SSID}","password":"{long}"}}}}"#
+        );
+        let failure = parse(&line).expect_err("too long");
+        assert!(!failure.to_json().to_string().contains(SSID), "{failure}");
+        assert!(!failure.to_json().to_string().contains(&long), "{failure}");
+        // The longest of both is taken.
+        assert_eq!(
+            check_wifi(
+                &"n".repeat(MAX_WIFI_SSID_LEN),
+                &"p".repeat(MAX_WIFI_PASSWORD_LEN)
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn where_to_look_has_three_names() {
+        for over in Over::ALL {
+            assert_eq!(Over::from_name(over.name()), Some(over));
+            assert_eq!(over.to_string(), over.name());
+        }
+        assert_eq!(Over::ALL.map(Over::name), ["network", "bluetooth", "both"]);
+        assert_eq!(Over::from_name("ble"), None);
     }
 
     #[test]
@@ -1213,6 +1468,18 @@ mod tests {
             r#"{"v":1,"op":"commission","code":"34970112332","label":7}"#,
             r#"{"v":1,"op":"commission","code":"34970112332","label":""}"#,
             r#"{"v":1,"op":"commission","code":"34970112332","label":"a\nb"}"#,
+            r#"{"v":1,"op":"discover","over":"radio"}"#,
+            r#"{"v":1,"op":"discover","over":7}"#,
+            r#"{"v":1,"op":"discover","over":"Bluetooth"}"#,
+            r#"{"v":1,"op":"commission","code":"34970112332","over":["both"]}"#,
+            r#"{"v":1,"op":"commission","code":"34970112332","wifi":"home"}"#,
+            r#"{"v":1,"op":"commission","code":"34970112332","wifi":{}}"#,
+            r#"{"v":1,"op":"commission","code":"34970112332","wifi":{"password":"x"}}"#,
+            r#"{"v":1,"op":"commission","code":"34970112332","wifi":{"ssid":""}}"#,
+            r#"{"v":1,"op":"commission","code":"34970112332","wifi":{"ssid":7}}"#,
+            r#"{"v":1,"op":"commission","code":"34970112332","wifi":{"ssid":"home","password":7}}"#,
+            r#"{"v":1,"op":"commission","code":"34970112332","wifi":{"ssid":"home","psk":"x"}}"#,
+            r#"{"v":1,"op":"commission","code":"34970112332","wifi":{"ssid":"a-name-of-thirty-three-bytes-long!"}}"#,
             r#"{"v":1,"op":"commissioning"}"#,
             r#"{"v":1,"op":"cancel","id":"x"}"#,
             r#"{"v":1,"op":"label","label":"x"}"#,
