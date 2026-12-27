@@ -50,7 +50,14 @@ from harness.mqtt import (
 )
 from harness.process import HarnessError
 from harness.redact import Redactor
-from harness.servicedut import SERVICE_MODES, ServiceBuild, build_service_binary, mode_missing, mode_suffix
+from harness.servicedut import (
+    CONTROLLER_MODE,
+    SERVICE_MODES,
+    ServiceBuild,
+    build_service_binary,
+    mode_missing,
+    mode_suffix,
+)
 
 # The build of the binary runs inside the first scenario's setup.
 pytestmark = [pytest.mark.docker, pytest.mark.timeout(1800)]
@@ -243,7 +250,11 @@ def test_mqtt_bridge_publishes_its_state(mqtt_service_dut: MqttServiceDut, mqtt_
     assert stats["rss"] > 0, stats
     assert stats["endpoints"] >= 2 and stats["endpoints_max"] >= stats["endpoints"], stats
     assert stats["adapters"] == stats["adapters_healthy"] == 1, stats
-    assert "nodes" not in stats, stats
+    # Only a controller has nodes, and this one has none; until it has loaded them there is no count.
+    if mqtt_service_dut.mode == CONTROLLER_MODE:
+        assert stats.get("nodes", 0) == stats.get("nodes_reachable", 0) == 0, stats
+    else:
+        assert "nodes" not in stats and "nodes_reachable" not in stats, stats
     # Nothing under the instance carries a pairing code or an onboarding payload.
     for topic, payload in mqtt_broker.collect(f"{INSTANCE}/#", 2):
         assert "MT:" not in payload, f"{topic}: {payload}"

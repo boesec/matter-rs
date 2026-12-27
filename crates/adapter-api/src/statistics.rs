@@ -7,8 +7,11 @@
 
 use core::time::Duration;
 
-/// What the service counts about itself at one moment; see the [module](self) and
+/// What the service counts about itself at one moment; see
 /// [`AdapterContext::statistics`](crate::AdapterContext::statistics).
+///
+/// Counts only: no id, no address, no name and no reason of a failure is in it. A count the
+/// service does not know is `None`, never zero.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ServiceStatistics {
