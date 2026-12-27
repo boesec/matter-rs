@@ -32,6 +32,20 @@ impl<'a> Flooding<'a> {
     fn met(&self) -> bool {
         self.0.iter().all(|flood| flood.taken() > 0)
     }
+
+    /// Calls `work` until the node has met the flood of every socket, for `LIMIT` at most.
+    ///
+    /// When the node meets a flood is not fixed: a flood fills a socket only while no real
+    /// datagram is waiting, and other nodes of the test binary send such datagrams. A node
+    /// that has nothing to do also waits for its sockets, not for the flood, and `work` makes
+    /// it look.
+    fn until_met(&self, mut work: impl FnMut()) {
+        let deadline = Instant::now() + LIMIT;
+        while !self.met() {
+            assert!(Instant::now() < deadline, "the node does not see the flood");
+            work();
+        }
+    }
 }
 
 impl Drop for Flooding<'_> {
@@ -71,23 +85,18 @@ fn the_product_is_answered_while_the_sockets_never_run_empty() {
         vec![&floods.matter, &floods.mdns],
     ] {
         let flooding = Flooding::new(flooded);
-        // A node that has nothing to do waits for its sockets, not for the flood; a request
-        // makes it look, though not always the very first one.
-        let deadline = Instant::now() + LIMIT;
-        while !flooding.met() {
-            assert!(Instant::now() < deadline, "the node does not see the flood");
-            ask();
-        }
+        flooding.until_met(ask);
         for _ in 0..10 {
             ask();
         }
     }
+    // The node is stopped while both floods are on their way into it.
     let flooding = Flooding::new([&floods.matter, &floods.mdns]);
+    flooding.until_met(ask);
     match block_on_within(node.stop(), LIMIT) {
         Ok(()) | Err(Error::NotRunning) => {}
         Err(error) => panic!("the node does not stop: {error}"),
     }
-    assert!(flooding.met());
 }
 
 /// A controller reads from a device and commands it while more packets arrive at the device
@@ -116,7 +125,9 @@ fn a_controller_is_answered_while_the_sockets_never_run_empty() {
     .expect("the light is commissioned");
 
     let flooding = Flooding::new([&floods.matter, &floods.mdns]);
-    for on in [true, false, true] {
+    let mut on = false;
+    let mut command_and_read = || {
+        on = !on;
         block_on_within(
             light
                 .node()
@@ -129,6 +140,9 @@ fn a_controller_is_answered_while_the_sockets_never_run_empty() {
             .expect("the light answers");
         let values: Vec<_> = reports.iter().map(|report| report.value()).collect();
         assert_eq!(values, [Some(&Value::Bool(on))]);
+    };
+    for _ in 0..3 {
+        command_and_read();
     }
-    assert!(flooding.met());
+    flooding.until_met(command_and_read);
 }
