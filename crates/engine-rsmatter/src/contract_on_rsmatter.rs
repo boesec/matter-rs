@@ -954,6 +954,18 @@ impl log::Log for Capture {
     fn flush(&self) {}
 }
 
+/// The first of `lines` that holds one of `secrets`.
+///
+/// The secrets are built by the caller, once: rendering them again for every line takes minutes
+/// on a long log.
+#[cfg_attr(not(feature = "controller"), allow(dead_code))]
+pub(crate) fn line_with_a_secret<'a>(lines: &'a [Arc<str>], secrets: &[String]) -> Option<&'a str> {
+    lines
+        .iter()
+        .find(|line| secrets.iter().any(|secret| line.contains(secret.as_str())))
+        .map(|line| &**line)
+}
+
 pub(crate) fn capture() -> &'static Capture {
     static CAPTURE: OnceLock<&'static Capture> = OnceLock::new();
     CAPTURE.get_or_init(|| {
