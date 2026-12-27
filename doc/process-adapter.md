@@ -45,7 +45,8 @@ program, not from the configuration: a `[devices.<id>]` table cannot name a proc
   they come back, on the same endpoints, when the next run announces them.
 - **It ends it** when the service stops or the adapter is taken out of the configuration: the
   program gets a `stop` message, its standard input is closed, and after three seconds it is
-  killed together with every process it started.
+  killed together with every process it started (on Windows: the program itself; what it
+  started is its own to end).
 - **Nothing a program does harms the service or another adapter.** Every input has a bound
   (section 6); what is beyond a bound is not read, or read slowly, never collected.
 
