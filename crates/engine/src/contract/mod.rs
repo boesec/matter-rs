@@ -10,7 +10,8 @@
 //! the endpoint rules, attribute and event paths, commissioning windows, factory reset, the
 //! storage namespace and the handling of secrets. Where a rule is about what the engine serves
 //! itself (the Descriptor's semantic tags, the Groups cluster), the case looks at it through
-//! [`EngineUnderTest::read_attribute`], an in-process view each implementation provides.
+//! [`EngineUnderTest::read_attribute`], an in-process view each implementation provides; whether
+//! a value is reported shows in [`EngineUnderTest::data_version`].
 //! Everything else a client sees (reads over the wire, subscription reports, the status of a
 //! command or a write) belongs to the client-driven scenarios of the interop harness and is not
 //! here.
@@ -22,8 +23,9 @@
 //!    discriminator `3840`, an ephemeral port on every interface, test attestation, a fresh
 //!    in-memory storage, aggregator endpoint 1, a ten-second timeout for events) that an
 //!    implementation overrides where it must, for example to name the network interface.
-//!    [`EngineUnderTest::read_attribute`] has no useful default: the cases that look at served
-//!    values fail until the implementation provides it.
+//!    [`EngineUnderTest::read_attribute`] and [`EngineUnderTest::data_version`] have no useful
+//!    default: the cases that look at served values and at what is reported fail until the
+//!    implementation provides them.
 //! 2. Expand [`contract_tests!`](crate::contract_tests) with an expression that builds the implementation. The macro
 //!    expands to one `#[test]` per case, named like the case, so that a failing run names the
 //!    rule that was broken.
@@ -83,7 +85,8 @@ pub use cases::{
     remove_cascades_to_composed_parts, respond_unknown_correlation_rejected,
     second_start_is_already_running, set_attribute_on_unknown_path_rejected,
     set_attributes_is_atomic, set_reachable_on_bridged_endpoint, start_stop_restart,
-    stop_ends_event_stream, tags_are_served_on_the_descriptor, unknown_parent_rejected,
+    stop_ends_event_stream, tags_are_served_on_the_descriptor, unchanged_value_is_not_reported,
+    unchanged_values_of_a_batch_are_not_reported, unknown_parent_rejected,
 };
 
 use crate::engine::{Engine, Event, Running};
@@ -202,6 +205,25 @@ pub trait EngineUnderTest: Sync {
             "this engine under test offers no in-process read of endpoint {endpoint}, cluster              {cluster}, attribute {attribute}; implement EngineUnderTest::read_attribute"
         )
     }
+
+    /// The data version of a cluster of the node of the engine
+    /// [`engine`](EngineUnderTest::engine) returned last, or `None` when the endpoint or the
+    /// cluster does not exist.
+    ///
+    /// This is the in-process view of whether subscribers are told of a value: a report and a
+    /// new data version go together. The cases compare two versions of the same cluster and
+    /// expect nothing of the number itself. The default panics, as that of
+    /// [`read_attribute`](EngineUnderTest::read_attribute) does.
+    ///
+    /// # Panics
+    ///
+    /// The default always panics.
+    fn data_version(&self, endpoint: EndpointId, cluster: ClusterId) -> Option<u32> {
+        panic!(
+            "this engine under test offers no in-process view of the data version of endpoint \
+             {endpoint}, cluster {cluster}; implement EngineUnderTest::data_version"
+        )
+    }
 }
 
 /// One case of the suite: a function that panics when the engine breaks the rule it pins.
@@ -240,6 +262,14 @@ pub const CASES: &[(&str, Case)] = &[
         set_attribute_on_unknown_path_rejected,
     ),
     ("set_attributes_is_atomic", set_attributes_is_atomic),
+    (
+        "unchanged_value_is_not_reported",
+        unchanged_value_is_not_reported,
+    ),
+    (
+        "unchanged_values_of_a_batch_are_not_reported",
+        unchanged_values_of_a_batch_are_not_reported,
+    ),
     (
         "capacity_matches_capabilities",
         capacity_matches_capabilities,
@@ -315,6 +345,8 @@ macro_rules! contract_tests {
             remove_cascades_to_composed_parts,
             set_attribute_on_unknown_path_rejected,
             set_attributes_is_atomic,
+            unchanged_value_is_not_reported,
+            unchanged_values_of_a_batch_are_not_reported,
             capacity_matches_capabilities,
             commissioning_state_readable,
             basic_window_open_close_are_events,
@@ -664,7 +696,7 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), CASES.len(), "every case is listed once");
-        assert_eq!(CASES.len(), 26);
+        assert_eq!(CASES.len(), 28);
     }
 
     #[test]

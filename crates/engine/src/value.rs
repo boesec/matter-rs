@@ -84,6 +84,40 @@ impl Value {
         matches!(self, Self::Null)
     }
 
+    /// Whether a Matter client that reads one value and then the other finds no difference.
+    ///
+    /// Unlike `==`, this ignores the width of an integer, which is not part of the value (see
+    /// the module documentation), and takes every NaN for the same. Zero and negative zero
+    /// differ, and so do the two float types and the two kinds of integers. Lists and
+    /// structures are the same when their entries are, in the same order.
+    #[must_use]
+    pub fn is_same_as(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::F32(a), Self::F32(b)) => {
+                a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
+            }
+            (Self::F64(a), Self::F64(b)) => {
+                a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
+            }
+            (Self::List(a), Self::List(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.is_same_as(b))
+            }
+            (Self::Struct(a), Self::Struct(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b)
+                        .all(|((a_tag, a), (b_tag, b))| a_tag == b_tag && a.is_same_as(b))
+            }
+            _ => match (self.as_unsigned(), other.as_unsigned()) {
+                (Some(a), Some(b)) => a == b,
+                _ => match (self.as_signed(), other.as_signed()) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => self == other,
+                },
+            },
+        }
+    }
+
     /// The value as an unsigned integer, whatever its width; `None` for other kinds.
     const fn as_unsigned(&self) -> Option<u64> {
         match self {
@@ -463,6 +497,60 @@ mod tests {
         fn wide_value_that_fits_narrows(v in any::<u8>(), s in any::<i8>()) {
             prop_assert_eq!(u8::try_from(Value::U64(u64::from(v))).unwrap(), v);
             prop_assert_eq!(i8::try_from(Value::I32(i32::from(s))).unwrap(), s);
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn a_value_is_the_same_as_itself(value in value()) {
+            prop_assert!(value.is_same_as(&value.clone()));
+        }
+
+        /// Whatever the widths: the same exactly when the numbers are.
+        #[test]
+        fn integers_are_the_same_when_their_numbers_are(a in 0_u16..600, b in 0_u16..600) {
+            prop_assert_eq!(Value::U16(a).is_same_as(&Value::U64(u64::from(b))), a == b);
+            let (a, b) = (i32::from(a) - 300, i32::from(b) - 300);
+            prop_assert_eq!(Value::I32(a).is_same_as(&Value::I64(i64::from(b))), a == b);
+        }
+    }
+
+    #[test]
+    fn values_that_read_the_same_are_the_same() {
+        let nested = |number: Value, float: f32| {
+            Value::List(vec![Value::Struct(vec![
+                (0, number),
+                (9, Value::F32(float)),
+            ])])
+        };
+        for (a, b) in [
+            (Value::F32(f32::NAN), Value::F32(-f32::NAN)),
+            (Value::F64(f64::NAN), Value::F64(-f64::NAN)),
+            (
+                nested(Value::U8(1), f32::NAN),
+                nested(Value::U32(1), f32::NAN),
+            ),
+        ] {
+            assert!(a.is_same_as(&b) && b.is_same_as(&a), "{a:?} and {b:?}");
+        }
+        let field = |tag| Value::Struct(vec![(tag, Value::Null)]);
+        for (a, b) in [
+            (Value::Null, Value::U8(0)),
+            (Value::Null, Value::Bool(false)),
+            (Value::Bool(false), Value::U8(0)),
+            (Value::U8(1), Value::I8(1)),
+            (Value::U8(1), Value::U16(0x101)),
+            (Value::F32(0.0), Value::F32(-0.0)),
+            (Value::F32(f32::NAN), Value::F32(0.0)),
+            (Value::F32(1.5), Value::F64(1.5)),
+            (Value::from(""), Value::Octets(vec![])),
+            (Value::List(vec![]), Value::Struct(vec![])),
+            (Value::List(vec![]), Value::List(vec![Value::Null])),
+            (field(0), field(1)),
+            (field(0), Value::Struct(vec![])),
+            (nested(Value::U8(1), 1.0), nested(Value::U8(1), 2.0)),
+        ] {
+            assert!(!a.is_same_as(&b) && !b.is_same_as(&a), "{a:?} and {b:?}");
         }
     }
 

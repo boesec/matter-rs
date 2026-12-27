@@ -41,6 +41,15 @@ impl EngineUnderTest for FakeUnderTest {
             .expect("an engine was handed out")
             .read(endpoint, cluster, attribute)
     }
+
+    fn data_version(&self, endpoint: EndpointId, cluster: ClusterId) -> Option<u32> {
+        self.last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .expect("an engine was handed out")
+            .data_version(endpoint, cluster)
+    }
 }
 
 matter_rs_engine::contract_tests!(FakeUnderTest::default());
@@ -66,6 +75,10 @@ impl EngineUnderTest for FakeWithoutGroups {
         attribute: AttributeId,
     ) -> Option<Value> {
         self.0.read_attribute(endpoint, cluster, attribute)
+    }
+
+    fn data_version(&self, endpoint: EndpointId, cluster: ClusterId) -> Option<u32> {
+        self.0.data_version(endpoint, cluster)
     }
 }
 
@@ -96,6 +109,8 @@ fn every_case_is_in_the_table() {
         "remove_cascades_to_composed_parts",
         "set_attribute_on_unknown_path_rejected",
         "set_attributes_is_atomic",
+        "unchanged_value_is_not_reported",
+        "unchanged_values_of_a_batch_are_not_reported",
         "capacity_matches_capabilities",
         "commissioning_state_readable",
         "basic_window_open_close_are_events",

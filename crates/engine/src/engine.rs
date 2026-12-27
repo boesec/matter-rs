@@ -15,9 +15,16 @@
 //!   reports from the values the product set through [`EndpointDescription::initial_values`],
 //!   [`Running::set_attribute`], [`Running::set_attributes`] and accepted writes. There is no
 //!   read callback and no default the product did not provide.
-//! - **Every `set_attribute` is a report.** A changed value bumps the data version of its
-//!   cluster and reaches every subscriber; [`Running::set_attributes`] does so once for the whole
-//!   batch.
+//! - **Every change is a report, and only a change.** A changed value bumps the data version of
+//!   its cluster and reaches every subscriber; [`Running::set_attributes`] does so once for the
+//!   whole batch. A value the attribute has already is no change: it causes no report and leaves
+//!   the data version alone, so an adapter may set what it hears as often as it hears it. The
+//!   engine compares with the value it serves, whoever put it there: the product, the
+//!   description or a client's write. Two values are the same when a client reads the same
+//!   ([`Value::is_same_as`]); null is a value like any other. When a value changes and changes
+//!   back in two calls, both are changes, and a subscriber ends with the value the node serves;
+//!   within one batch only the value after it counts. The rule has no exception by attribute: a
+//!   product that wants to tell of something that happened again emits an event.
 //! - **Events are delivered in order.** [`Running::next_event`] yields events in the order the
 //!   engine produced them. Two requests to the same endpoint are delivered in the order the engine
 //!   received them. The queue has one consumer: the product runs one task that pulls events and
@@ -33,8 +40,9 @@
 //!   `UnsupportedCommand` without an event; the product only sees what it described. A write to a
 //!   global attribute is answered `UnsupportedWrite`.
 //! - **An accepted write is stored.** When the product answers a [`Event::WriteRequested`] with
-//!   [`Status::Success`], the engine stores the written value and reports it like a
-//!   `set_attribute`; any other status leaves the value unchanged.
+//!   [`Status::Success`], the engine stores the written value and reports it; any other
+//!   status leaves the value unchanged. An engine may report an accepted write of the value the
+//!   attribute has already.
 //! - **Endpoints are not persisted.** After every [`Engine::start`] the node has only the
 //!   endpoints the engine creates itself; the product adds its endpoints again. Fabrics and the
 //!   rest of the engine's state are persisted through the [`Storage`] the node was started with.
@@ -201,7 +209,10 @@ pub trait Running: Send + Sync {
     /// [`Error::NotRunning`] after `stop`.
     fn endpoints_ready(&self) -> BoxFuture<'_, Result<(), Error>>;
 
-    /// Sets the value of one attribute; subscribers are told.
+    /// Sets the value of one attribute; subscribers are told when it changes.
+    ///
+    /// A value that is the [same](Value::is_same_as) as the one the node serves is accepted and
+    /// not reported.
     ///
     /// # Errors
     ///
@@ -216,7 +227,8 @@ pub trait Running: Send + Sync {
         value: Value,
     ) -> BoxFuture<'_, Result<(), Error>>;
 
-    /// Sets several attributes at once; subscribers get one report for the batch.
+    /// Sets several attributes at once; subscribers get one report for the values of the batch
+    /// that change, and none when no value does.
     ///
     /// The batch is applied completely or not at all.
     ///
@@ -244,8 +256,8 @@ pub trait Running: Send + Sync {
     ///
     /// A convenience over the `Reachable` attribute and the `ReachableChanged` event of the
     /// Bridged Device Basic Information cluster (see [`bridged_device`]): it sets the attribute
-    /// and emits the event in one request. The endpoint must list that cluster with that
-    /// attribute.
+    /// and emits the event in one request. The event is emitted on every call, the attribute is
+    /// reported when it changes. The endpoint must list that cluster with that attribute.
     ///
     /// # Errors
     ///

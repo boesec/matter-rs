@@ -666,7 +666,16 @@
 //! `Failure`.
 //!
 //! [`Running::set_attribute`] and [`Running::set_attributes`] update the value map and tell the
-//! interaction model, which bumps the cluster's data version and reports to subscribers;
+//! interaction model of the attributes whose value changed, for which it bumps the cluster's data
+//! version and reports to subscribers. rs-matter takes every such call for a change and compares
+//! nothing, so the comparison is made here, against the value map the reads are answered from.
+//! After a write that the product accepts, rs-matter makes the call itself: a client that writes
+//! the value an attribute has already is reported to the subscribers, unlike in the C++ SDK. No
+//! attribute is known that must be reported without a change: the quality "quieter reporting" of
+//! the specification only leaves reports out, and the C++ SDK, whose attribute store can force a
+//! report, forces none for a value that stays the same
+//! (`src/app/cluster-building-blocks/QuieterReporting.h` and `src/app/util/attribute-table.cpp`
+//! in <https://github.com/project-chip/connectedhomeip>);
 //! [`Running::emit_event`] goes to rs-matter's event queue with `Info` priority;
 //! [`Running::set_reachable`] does both for the Bridged Device Basic Information cluster.
 //! Adding or removing an endpoint tells the interaction model that the added or removed
@@ -1286,6 +1295,8 @@ mod table;
 #[cfg(feature = "controller")]
 mod tasks;
 mod tlv;
+#[cfg(all(test, feature = "controller"))]
+mod unchanged_on_rsmatter;
 
 pub use attestation::check_attestation;
 #[cfg(feature = "controller")]

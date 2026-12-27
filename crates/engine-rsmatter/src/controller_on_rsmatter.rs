@@ -210,8 +210,8 @@ struct LightState {
 }
 
 impl LightState {
-    /// The product loop of the light: answers commands and refuses writes until the node
-    /// stops.
+    /// The product loop of the light: answers commands until the node stops, refuses writes to
+    /// the light and accepts those to an endpoint a test added.
     fn serve(&self, node: &dyn Running) {
         loop {
             match block_on_unbounded(node.next_event()) {
@@ -245,10 +245,17 @@ impl LightState {
                     };
                     let _ = block_on(node.respond(correlation, response));
                 }
-                Ok(Event::WriteRequested { correlation, .. }) => {
-                    let _ = block_on(
-                        node.respond(correlation, Response::status(Status::UnsupportedWrite)),
-                    );
+                Ok(Event::WriteRequested {
+                    correlation,
+                    endpoint,
+                    ..
+                }) => {
+                    let status = if endpoint == LIGHT {
+                        Status::UnsupportedWrite
+                    } else {
+                        Status::Success
+                    };
+                    let _ = block_on(node.respond(correlation, Response::status(status)));
                 }
                 Ok(Event::Stopped(_)) | Err(_) => return,
                 Ok(_) => {}
