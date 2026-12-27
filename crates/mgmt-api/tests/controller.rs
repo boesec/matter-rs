@@ -104,6 +104,13 @@ fn controller_app(name: &str, with_token: bool) -> (Router, Asked) {
             "nodes" => Ok(json!({"nodes": [{"node": 2, "label": "lamp"}], "max_nodes": 128})),
             "node" if arguments["node"] == 2 => Ok(json!({"node": 2, "endpoints": []})),
             "node" => Err(failure("unknown_node")),
+            "discover" | "commission" if arguments.get("over") == Some(&json!("bluetooth")) => {
+                let mut failure = failure("bluetooth_unavailable");
+                failure
+                    .details
+                    .insert(String::from("reason"), json!("no-adapter"));
+                Err(failure)
+            }
             "discover" => Ok(json!({"window_s": 5, "devices": []})),
             "commission" if arguments.get("code").is_none() => Err(failure("invalid_request")),
             "commission" if arguments["code"] == "busy" => {
@@ -481,6 +488,75 @@ async fn a_commissioning_is_accepted_followed_and_cancelled() {
         .await;
     assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
     assert_eq!(last(&asked), (String::from("discover"), json!({})));
+}
+
+/// Where to look and the Wi-Fi network of a device go to the controller as they are; the
+/// network appears in no answer and no log line, and a radio that is not there is a `503`
+/// that says why.
+#[tokio::test]
+async fn bluetooth_and_the_network_of_a_device_are_passed_on() {
+    const WIFI_PASSWORD: &str = "wifi-password-of-the-api-test";
+    const WIFI_NAME: &str = "network-of-the-api-test";
+    capture_log();
+    let (app, asked) = controller_app("controller-bluetooth", true);
+    let body = json!({
+        "code": PAIRING_CODE,
+        "over": "both",
+        "wifi": {"ssid": WIFI_NAME, "password": WIFI_PASSWORD},
+    });
+    let answer = call(Method::POST, "/api/v1/controller/commissioning")
+        .authorized()
+        .body(body.to_string())
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::ACCEPTED, "{}", answer.text);
+    assert_eq!(last(&asked), (String::from("commission"), body));
+    assert!(!answer.text.contains(WIFI_PASSWORD), "{}", answer.text);
+    assert!(!answer.text.contains(WIFI_NAME), "{}", answer.text);
+
+    let answer = call(Method::POST, "/api/v1/controller/discover")
+        .authorized()
+        .body(r#"{"over": "network"}"#)
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    assert_eq!(
+        last(&asked),
+        (String::from("discover"), json!({"over": "network"}))
+    );
+
+    for (path, body) in [
+        ("/api/v1/controller/discover", json!({"over": "bluetooth"})),
+        (
+            "/api/v1/controller/commissioning",
+            json!({
+                "code": PAIRING_CODE,
+                "over": "bluetooth",
+                "wifi": {"ssid": WIFI_NAME, "password": WIFI_PASSWORD},
+            }),
+        ),
+    ] {
+        let answer = call(Method::POST, path)
+            .authorized()
+            .body(body.to_string())
+            .send(&app)
+            .await;
+        assert_eq!(
+            answer.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}",
+            answer.text
+        );
+        assert_eq!(answer.json()["error"], "bluetooth_unavailable");
+        assert_eq!(answer.json()["reason"], "no-adapter");
+        assert!(!answer.text.contains(WIFI_PASSWORD), "{}", answer.text);
+        assert!(!answer.text.contains(WIFI_NAME), "{}", answer.text);
+    }
+    for record in log_records() {
+        assert!(!record.contains(WIFI_PASSWORD), "{record}");
+        assert!(!record.contains(WIFI_NAME), "{record}");
+        assert!(!record.contains(PAIRING_CODE), "{record}");
+    }
 }
 
 #[tokio::test]

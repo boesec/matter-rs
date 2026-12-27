@@ -7,7 +7,8 @@
 //!
 //! The pairing code is never a command-line argument, where every user of the machine could
 //! read it in the process list: it is read from a prompt without echo, from standard input
-//! or from a file.
+//! or from a file. The same holds for the password of the Wi-Fi network a device found over
+//! Bluetooth is given (`--wifi-ssid`): it is asked for without echo or read from a file.
 //!
 //! The pairing codes of a commissioning window the controller opened on a device are the
 //! answer to `nodes window open` and are printed once, on standard output, for whoever ran
@@ -25,8 +26,9 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 use super::lines::{Line, Lines};
 use super::protocol::{
-    ErrorCode, ExposureArgs, Failure, MAX_CODE_LEN, MAX_LINE, Reply, Request, check_code,
-    fabric_id_text, parse_fabric_id, parse_reply, request_line,
+    ErrorCode, ExposureArgs, Failure, MAX_CODE_LEN, MAX_LINE, MAX_WIFI_PASSWORD_LEN, Over, Reply,
+    Request, WifiArgs, check_code, check_wifi, fabric_id_text, parse_fabric_id, parse_reply,
+    request_line,
 };
 use super::socket::{SOCKET_NAME, path_in};
 use crate::commissioning::cli::configured_state_dir;
@@ -34,6 +36,17 @@ use crate::{EXIT_FAILURE, fail};
 
 /// The exit code after Ctrl-C at the prompt, as shells report an interrupted command.
 const EXIT_INTERRUPTED: u8 = 130;
+
+/// A Wi-Fi network as the command line names it: the name is an argument, the password
+/// never is.
+#[derive(Debug)]
+pub(crate) struct WifiSource {
+    /// The name of the network.
+    pub(crate) ssid: String,
+    /// The file with the password; `-` is standard input. Without it the password is asked
+    /// for.
+    pub(crate) password_file: Option<PathBuf>,
+}
 
 /// What the command line asks for.
 #[derive(Debug)]
@@ -48,6 +61,10 @@ pub(crate) enum Action {
         label: Option<String>,
         /// How the node is shown to the outside, where that is not the default.
         exposure: ExposureArgs,
+        /// Where the device is looked for; the service's default without it.
+        over: Option<Over>,
+        /// The Wi-Fi network the device is given; its password is still to be read.
+        wifi: Option<WifiSource>,
     },
     /// The removal of another administrator from a node; it is still to be confirmed.
     RemoveAdmin {
@@ -91,11 +108,23 @@ pub(crate) fn run(
                 code_file,
                 label,
                 exposure,
-            } => Request::Commission {
-                code: pairing_code(code_file.as_deref()).await?,
-                label,
-                exposure,
-            },
+                over,
+                wifi,
+            } => {
+                // The code first: it is the one that may come from standard input unasked.
+                let code = pairing_code(code_file.as_deref()).await?;
+                let wifi = match wifi {
+                    Some(source) => Some(wifi_network(source).await?),
+                    None => None,
+                };
+                Request::Commission {
+                    code,
+                    label,
+                    exposure,
+                    over,
+                    wifi,
+                }
+            }
             Action::RemoveAdmin {
                 node,
                 fabric_index,
@@ -175,6 +204,14 @@ fn explain(failure: &Failure) -> String {
         ErrorCode::CommissioningFailed | ErrorCode::Cancelled => {
             text.push_str("\nThe device was not commissioned and is still commissionable");
         }
+        ErrorCode::BluetoothUnavailable => text.push_str(
+            "\n`matter-rs nodes status` shows the state of Bluetooth; devices that are on the \
+             network are found with `--over network`",
+        ),
+        ErrorCode::NetworkCredentialsMissing => text.push_str(
+            "\nGive the network with `--wifi-ssid <name>` (the password is asked for), or \
+             configure `[controller.wifi]`",
+        ),
         ErrorCode::WindowAlreadyOpen => text.push_str(
             "\n`matter-rs nodes window close` closes a window that is open; a window that \
              another administrator opened has pairing codes only that one knows",
@@ -310,7 +347,7 @@ async fn pairing_code(file: Option<&Path>) -> Result<Secret<String>, String> {
             .map_err(|error| format!("cannot read standard input: {error}"))?,
         None if !io::stdin().is_terminal() => read_limited(io::stdin().lock())
             .map_err(|error| format!("cannot read standard input: {error}"))?,
-        None => prompt().await?,
+        None => prompt("Pairing code (manual code or QR text, not shown): ").await?,
     };
     // The first line: a file written with an editor ends with a line feed.
     let code = text.lines().next().unwrap_or("").trim();
@@ -321,18 +358,54 @@ async fn pairing_code(file: Option<&Path>) -> Result<Secret<String>, String> {
     Ok(Secret::new(String::from(code)))
 }
 
+/// Reads the password of the Wi-Fi network: from the file, or from a prompt without echo.
+/// Standard input that is no terminal is read only when it is asked for with `-`: it may
+/// hold the pairing code.
+async fn wifi_network(source: WifiSource) -> Result<WifiArgs, String> {
+    let text = match source.password_file.as_deref() {
+        Some(path) if path != Path::new("-") => read_limited(
+            std::fs::File::open(path)
+                .map_err(|error| format!("cannot read {}: {error}", path.display()))?,
+        )
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?,
+        Some(_) => read_limited(io::stdin().lock())
+            .map_err(|error| format!("cannot read standard input: {error}"))?,
+        None if io::stdin().is_terminal() => {
+            prompt("Wi-Fi password (not shown; empty for an open network): ").await?
+        }
+        None => {
+            return Err(String::from(
+                "the Wi-Fi password cannot be asked for without a terminal: give \
+                 `--wifi-password-file <path>` (it is never an argument)",
+            ));
+        }
+    };
+    let password = password_line(&text);
+    check_wifi(&source.ssid, password).map_err(|failure| failure.message)?;
+    Ok(WifiArgs {
+        ssid: Secret::new(source.ssid),
+        password: Secret::new(String::from(password)),
+    })
+}
+
+/// The password in what a prompt or a file gave: its first line without the line end. A
+/// password may begin or end with a space, so nothing else is cut off.
+fn password_line(text: &str) -> &str {
+    text.split(['\n', '\r']).next().unwrap_or("")
+}
+
 /// Reads a source that holds a pairing code and little else.
 fn read_limited(source: impl io::Read) -> io::Result<String> {
     let mut text = String::new();
     source
-        .take(4 * MAX_CODE_LEN as u64)
+        .take(4 * MAX_CODE_LEN.max(MAX_WIFI_PASSWORD_LEN) as u64)
         .read_to_string(&mut text)?;
     Ok(text)
 }
 
-/// Asks for the pairing code on the terminal with the echo switched off, and switches it
-/// back on however the prompt ends.
-async fn prompt() -> Result<String, String> {
+/// Asks for a secret on the terminal with the echo switched off, and switches it back on
+/// however the prompt ends.
+async fn prompt(question: &str) -> Result<String, String> {
     use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
 
     let stdin = io::stdin();
@@ -342,7 +415,7 @@ async fn prompt() -> Result<String, String> {
     silent.local_modes.insert(LocalModes::ECHONL);
     tcsetattr(&stdin, OptionalActions::Flush, &silent)
         .map_err(|error| format!("cannot switch the terminal's echo off: {error}"))?;
-    eprint!("Pairing code (manual code or QR text, not shown): ");
+    eprint!("{question}");
     let _ = io::stderr().flush();
     let read = tokio::task::spawn_blocking(|| {
         let mut line = String::new();
@@ -858,6 +931,29 @@ fn render_state(state: &Value) -> String {
     } else {
         out.push_str(&format!("nodes: at most {}\n", state["max_nodes"]));
     }
+    let bluetooth = &state["bluetooth"];
+    if bluetooth.is_object() {
+        let adapter = match bluetooth["adapter"].as_str() {
+            Some(adapter) => format!(" (adapter {})", shown(adapter)),
+            None => String::new(),
+        };
+        if bluetooth["available"] == true {
+            out.push_str(&format!("bluetooth: ready{adapter}\n"));
+        } else {
+            out.push_str(&format!(
+                "bluetooth: not available{adapter}: {} ({})\n",
+                text(&bluetooth["message"]),
+                text(&bluetooth["reason"])
+            ));
+        }
+        if bluetooth["enabled"] == true {
+            out.push_str(if bluetooth["default_wifi"] == true {
+                "wifi: a default network is configured\n"
+            } else {
+                "wifi: no default network; a commissioning names its own (`--wifi-ssid`)\n"
+            });
+        }
+    }
     let commissioning = &state["commissioning"];
     if commissioning.is_object() {
         out.push_str(&format!(
@@ -957,8 +1053,14 @@ fn render_nodes(answer: &Value) -> String {
 fn render_discovered(answer: &Value) -> String {
     let devices = answer["devices"].as_array().map_or(&[][..], Vec::as_slice);
     if devices.is_empty() {
+        let over = match answer["over"].as_str() {
+            Some("bluetooth") => " over Bluetooth",
+            Some("both") => " on the network or over Bluetooth",
+            Some("network") => " on the network",
+            _ => "",
+        };
         return format!(
-            "no commissionable device answered within {} seconds\n",
+            "no commissionable device answered{over} within {} seconds\n",
             answer["window_s"]
         );
     }
@@ -975,6 +1077,7 @@ fn render_discovered(answer: &Value) -> String {
                 text(&device["discriminator"]),
                 text(&device["vendor_id"]),
                 text(&device["product_id"]),
+                text(&device["medium"]),
                 text(&device["window"]),
                 text(&device["device_name"]),
                 addresses.join(","),
@@ -986,6 +1089,7 @@ fn render_discovered(answer: &Value) -> String {
             "DISCRIMINATOR",
             "VENDOR",
             "PRODUCT",
+            "OVER",
             "WINDOW",
             "NAME",
             "ADDRESSES",
@@ -1076,11 +1180,12 @@ fn render_node(node: &Value) -> String {
 mod tests {
     use std::time::Duration;
 
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::{
-        explain, is_unsafe_to_show, is_yes, json_line, lines, read_limited, removal, render,
-        render_admins, render_discovered, render_node, render_nodes, render_state, shown, table,
+        explain, is_unsafe_to_show, is_yes, json_line, lines, password_line, read_limited, removal,
+        render, render_admins, render_discovered, render_node, render_nodes, render_state, shown,
+        table,
     };
     use crate::control::protocol::{ErrorCode, Failure, Request};
 
@@ -1208,6 +1313,103 @@ mod tests {
             text.contains("ledger: last fetch failed: ledger mainnet: no route\n"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn the_state_says_whether_bluetooth_can_be_used_and_why_not() {
+        let state = |bluetooth: Value| {
+            render(
+                &Request::State,
+                &json!({
+                    "state": "running", "reason": null, "fabric": null, "max_nodes": 128,
+                    "nodes": null, "commissioning": null, "bluetooth": bluetooth,
+                    "attestation": {"accept": [], "trust": null},
+                    "storage": {"last_error": null, "unreadable_records": []},
+                    "removals": [],
+                }),
+            )
+        };
+        let ready = state(json!({
+            "enabled": true, "adapter": "hci0", "available": true, "reason": null,
+            "message": null, "default_wifi": true,
+        }));
+        assert!(
+            ready.contains("bluetooth: ready (adapter hci0)\n"),
+            "{ready}"
+        );
+        assert!(
+            ready.contains("wifi: a default network is configured\n"),
+            "{ready}"
+        );
+        let missing = state(json!({
+            "enabled": true, "adapter": null, "available": false, "reason": "no-adapter",
+            "message": "the Bluetooth service has no adapter", "default_wifi": false,
+        }));
+        assert!(
+            missing.contains(
+                "bluetooth: not available: the Bluetooth service has no adapter (no-adapter)\n"
+            ),
+            "{missing}"
+        );
+        assert!(missing.contains("wifi: no default network"), "{missing}");
+        let off = state(json!({
+            "enabled": false, "adapter": null, "available": false, "reason": "disabled",
+            "message": "Bluetooth is not switched on", "default_wifi": false,
+        }));
+        assert!(
+            off.contains("bluetooth: not available: Bluetooth is not switched on (disabled)\n"),
+            "{off}"
+        );
+        assert!(!off.contains("wifi:"), "{off}");
+    }
+
+    #[test]
+    fn a_discovery_says_how_each_device_was_seen() {
+        let found = json!({"window_s": 5, "over": "both", "devices": [
+            {"discriminator": 3840, "vendor_id": 65521, "product_id": 32768, "medium": "bluetooth",
+             "window": "basic", "device_name": null, "addresses": []},
+            {"discriminator": 1, "vendor_id": 1, "product_id": 1, "medium": "network",
+             "window": "basic", "device_name": "lamp", "addresses": ["fe80::1"]},
+        ]});
+        let out = render_discovered(&found);
+        let rows: Vec<Vec<&str>> = out
+            .lines()
+            .map(|line| line.split_whitespace().collect())
+            .collect();
+        assert_eq!(rows[0][3], "OVER", "{out}");
+        assert_eq!(rows[1][3], "bluetooth", "{out}");
+        assert_eq!(rows[2][3], "network", "{out}");
+        for (over, words) in [
+            ("bluetooth", "answered over Bluetooth within 5 seconds"),
+            (
+                "both",
+                "answered on the network or over Bluetooth within 5 seconds",
+            ),
+            ("network", "answered on the network within 5 seconds"),
+        ] {
+            let none = render_discovered(&json!({"window_s": 5, "over": over, "devices": []}));
+            assert!(none.contains(words), "{none}");
+        }
+    }
+
+    #[test]
+    fn a_password_is_the_first_line_as_it_stands() {
+        assert_eq!(password_line("secret\n"), "secret");
+        assert_eq!(password_line(" two words \r\nmore\n"), " two words ");
+        // An open network.
+        assert_eq!(password_line(""), "");
+        assert_eq!(password_line("\n"), "");
+    }
+
+    #[test]
+    fn a_failure_of_bluetooth_says_what_to_do() {
+        let unavailable = Failure::new(
+            ErrorCode::BluetoothUnavailable,
+            "Bluetooth is not available",
+        );
+        assert!(explain(&unavailable).contains("--over network"));
+        let missing = Failure::new(ErrorCode::NetworkCredentialsMissing, "no network");
+        assert!(explain(&missing).contains("--wifi-ssid"));
     }
 
     #[test]

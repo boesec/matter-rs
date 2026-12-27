@@ -136,6 +136,11 @@ run minimal-controller-clippy clippy -p matter-rs -p matter-rs-config --no-defau
     --features role-controller --all-targets -- -D warnings
 MATTER_RS_TEST_MODE=controller run_tests minimal-controller-test test -p matter-rs \
     -p matter-rs-config --no-default-features --features role-controller
+# The controller with Bluetooth and nothing else optional is a build of its own: it is linted
+# here, tests included. Its tests run with every feature in the workspace test run above; the
+# builds before this one are the ones without Bluetooth.
+run controller-bluetooth-clippy clippy -p matter-rs -p matter-rs-config --no-default-features \
+    --features role-controller,ble --all-targets -- -D warnings
 run deny deny check
 # The committed bundle of the web UI must be what the sources of the browser application
 # build. Rebuilding it needs the `wasm-bindgen` command, which nothing else here needs: without

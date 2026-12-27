@@ -1125,11 +1125,14 @@ paths:
   /api/v1/controller/discover:
     post:
       operationId: discoverCommissionable
-      summary: Looks for commissionable devices on the network.
+      summary: Looks for commissionable devices on the network and over Bluetooth.
       description: |
         Listens for `window_s` seconds and answers with the devices that announced themselves
-        as commissionable. At most two discoveries run at a time (`busy`). Always needs the
-        token.
+        as commissionable. `over` says where: without it the controller looks on the network,
+        and over Bluetooth as well where Bluetooth is switched on (`[bluetooth]` in a build
+        with the feature `ble`). A radio that cannot be used right now does not fail a search
+        that also looks on the network; asked for alone it is `503 bluetooth_unavailable`.
+        At most two discoveries run at a time (`busy`). Always needs the token.
       requestBody:
         required: false
         content:
@@ -1155,6 +1158,8 @@ paths:
                   type: integer
                   minimum: 0
                   maximum: 65535
+                over:
+                  $ref: "#/components/schemas/SearchOver"
       responses:
         "200":
           description: The devices found.
@@ -1162,10 +1167,13 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [window_s, devices]
+                required: [window_s, over, devices]
                 properties:
                   window_s:
                     type: integer
+                  over:
+                    description: Where the controller looked.
+                    $ref: "#/components/schemas/SearchOver"
                   devices:
                     type: array
                     items:
@@ -1181,7 +1189,7 @@ paths:
         "413":
           $ref: "#/components/responses/BodyTooLarge"
         "503":
-          $ref: "#/components/responses/ControllerUnavailable"
+          $ref: "#/components/responses/ControllerOrBluetoothUnavailable"
         "504":
           description: The discovery did not finish in time (`timeout`).
           content:
@@ -1197,7 +1205,8 @@ paths:
         where its progress and its end are read. The commissioning goes on when the client goes
         away. The controller commissions one device at a time, and refuses a device beyond
         `controller.max_nodes` before anything is sent to it. The pairing code is a secret: it
-        is never logged and no answer carries it. Always needs the token.
+        is never logged and no answer carries it. The same holds for `wifi`, the network a
+        device that is reached over Bluetooth is told to join. Always needs the token.
       requestBody:
         required: true
         content:
@@ -1221,6 +1230,27 @@ paths:
                     on). A topic name that another node has is refused with `409 topic_taken`
                     before the device is contacted.
                   $ref: "#/components/schemas/ControllerNodeExposureChange"
+                over:
+                  description: |
+                    Where the device is looked for. Without it: on the network, and over
+                    Bluetooth as well where Bluetooth is switched on.
+                  $ref: "#/components/schemas/SearchOver"
+                wifi:
+                  type: object
+                  description: |
+                    The Wi-Fi network a device that is reached over Bluetooth is told to join.
+                    Without it the default of the configuration (`[controller.wifi]`) is
+                    used. Not accepted together with `over: network`. Never logged, never
+                    part of an answer.
+                  required: [ssid]
+                  additionalProperties: false
+                  properties:
+                    ssid:
+                      type: string
+                      description: The name of the network, 1 to 32 bytes.
+                    password:
+                      type: string
+                      description: Its password, at most 64 bytes; left out for an open network.
       responses:
         "202":
           description: The commissioning has begun.
@@ -1264,7 +1294,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "503":
-          $ref: "#/components/responses/ControllerUnavailable"
+          $ref: "#/components/responses/ControllerOrBluetoothUnavailable"
   /api/v1/controller/commissioning/{id}:
     get:
       operationId: getCommissioning
@@ -1459,6 +1489,20 @@ components:
         `node_unreachable` (with `node`): the device did not answer; it is off the network or
         no longer knows the controller. `timeout`: the controller did not get to the device in
         time.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    ControllerOrBluetoothUnavailable:
+      description: |
+        `controller_unavailable`, `stopping` or `busy` as elsewhere, or
+        `bluetooth_unavailable` (with `reason`): the request asked for Bluetooth alone and it
+        cannot be used. `reason` is `not-built` (the build has no feature `ble`), `disabled`
+        (no `[bluetooth]` section, or it is switched off), `no-adapter`,
+        `service-unreachable` (BlueZ or the system's D-Bus does not answer, as in a
+        container), `access-denied` (the service's user may not talk to BlueZ),
+        `not-supported` or `failed`. The first two need a change and a restart; the others
+        end without one as soon as the cause is gone.
       content:
         application/json:
           schema:
@@ -1924,6 +1968,7 @@ components:
         - report_interval_s
         - nodes
         - commissioning
+        - bluetooth
         - attestation
         - storage
         - removals
@@ -1988,6 +2033,8 @@ components:
           oneOf:
             - $ref: "#/components/schemas/Commissioning"
             - type: "null"
+        bluetooth:
+          $ref: "#/components/schemas/ControllerBluetooth"
         attestation:
           type: object
           required: [accept, trust]
@@ -2295,9 +2342,42 @@ components:
             number that is not finite as text.
         data_version:
           type: [integer, "null"]
+    SearchOver:
+      type: string
+      enum: [network, bluetooth, both]
+      description: Where commissionable devices are looked for.
+    ControllerBluetooth:
+      type: object
+      description: |
+        Whether the controller can reach devices over Bluetooth right now, asked from the
+        system for every answer: an adapter that is plugged in later, or a Bluetooth service
+        that is started later, shows here and is used without a restart.
+      required: [enabled, adapter, available, reason, message, default_wifi]
+      properties:
+        enabled:
+          type: boolean
+          description: Whether the build has Bluetooth and the configuration switches it on.
+        adapter:
+          type: [string, "null"]
+          description: The adapter the configuration names (`bluetooth.adapter`); null for the first one.
+        available:
+          type: boolean
+        reason:
+          type: [string, "null"]
+          description: |
+            Why Bluetooth cannot be used; null when it can. `not-built`, `disabled`,
+            `no-adapter`, `service-unreachable`, `access-denied`, `not-supported` or `failed`.
+        message:
+          type: [string, "null"]
+          description: The reason in words, with what to do about it.
+        default_wifi:
+          type: boolean
+          description: |
+            Whether the configuration has a default Wi-Fi network (`[controller.wifi]`).
+            Which one is never said.
     Commissionable:
       type: object
-      required: [instance_name, addresses, discriminator, window]
+      required: [instance_name, addresses, discriminator, medium, window]
       properties:
         instance_name:
           type: string
@@ -2305,6 +2385,10 @@ components:
           type: array
           items:
             type: string
+        medium:
+          type: string
+          enum: [network, bluetooth]
+          description: How the device announced itself.
         discriminator:
           type: integer
         vendor_id:
@@ -2372,7 +2456,11 @@ components:
             `code` is `invalid_pairing_code`, `commissioning_failed` (with `step`),
             `attestation_rejected` (with `findings`, the names of those not accepted),
             `cancelled` (with `reason`: `requested`, `client-gone` or `stopping`), `timeout`
-            or `storage`. The device is commissionable as before.
+            or `storage`; with Bluetooth also `bluetooth_unavailable` (with `reason`),
+            `device_not_found` (no device with the code's discriminator answered),
+            `network_credentials_missing` (with `kind`: the device needs a network and none
+            was given) or `network_refused` (with `kind`: the device could not join the
+            network it was given). The device is commissionable as before.
           type: object
           required: [code, message]
           properties:

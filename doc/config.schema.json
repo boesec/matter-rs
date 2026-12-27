@@ -63,6 +63,10 @@
     "controller": {
       "description": "The controller: how many devices it holds and how devices that are commissioned to this\nnode are checked. The section is used with `mode = \"controller\"`; in bridge mode it has\nno effect and the validation says so. It needs a build with the Cargo feature\n`role-controller`; a build without it does not contain the section's types, so that it\nis not larger for them.",
       "$ref": "#/$defs/ControllerSection"
+    },
+    "bluetooth": {
+      "description": "Bluetooth LE: the radio the controller finds and commissions devices with that are not\non a network yet. The section's presence switches Bluetooth on. It needs a build with\nthe Cargo feature `ble` and, on Linux, the Bluetooth service of the system (`bluetoothd`),\nwhich the service talks to over D-Bus. The service starts and runs without a usable\nradio: `matter-rs nodes status` and the management API say why Bluetooth is not\navailable, and an adapter that appears later is used without a restart. In bridge mode\nthe section has no effect and the validation says so. Changing it takes a restart.",
+      "$ref": "#/$defs/BluetoothSection"
     }
   },
   "required": [
@@ -712,6 +716,10 @@
         "attestation": {
           "$ref": "#/$defs/AttestationSection",
           "description": "Device attestation: which devices the controller commissions."
+        },
+        "wifi": {
+          "description": "The Wi-Fi network devices are given that are commissioned over Bluetooth, unless a\ncommissioning names its own. Needs a build with the Cargo feature `ble`. Changing it\ntakes a restart.",
+          "$ref": "#/$defs/WifiSection"
         }
       },
       "description": "The controller role."
@@ -760,6 +768,44 @@
         }
       },
       "description": "The Distributed Compliance Ledger (DCL) of the Connectivity Standards Alliance.\n\nThe approved root certificates are fetched over HTTPS when the service starts and then once\nper `refresh`, and kept in the state directory. Without a network the roots of the last\nsuccessful fetch are used. Each certificate is checked to be a self-signed attestation\nauthority before it is trusted."
+    },
+    "WifiSection": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ssid": {
+          "type": "string",
+          "description": "The name of the network (SSID), 1 to 32 bytes.",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "password": {
+          "description": "The password of the network, at most 64 bytes. Leave it out for an open network. What a\nfile or an environment variable holds is used without its surrounding whitespace.",
+          "$ref": "#/$defs/SecretValue3"
+        }
+      },
+      "required": [
+        "ssid"
+      ],
+      "description": "The Wi-Fi network a device is given when it is commissioned over Bluetooth and no other\nnetwork is named for that commissioning.\n\nA device that is not on a network yet needs one to be reached after its commissioning: the\ncontroller hands it the name and the password over the encrypted Bluetooth session. A\ndevice that is on the network already, or has a cable, is given nothing."
+    },
+    "BluetoothSection": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Whether Bluetooth is used. `false` keeps the section and switches Bluetooth off.",
+          "default": true
+        },
+        "adapter": {
+          "type": "string",
+          "description": "The Bluetooth adapter to use, by the name the system gives it, such as `\"hci0\"`\n(`bluetoothctl list` and `hciconfig` show the adapters). Without it the first adapter\nthe Bluetooth service has is used.",
+          "minLength": 1,
+          "maxLength": 32
+        }
+      },
+      "description": "Bluetooth LE."
     }
   }
 }

@@ -36,6 +36,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 use std::time::Duration;
 
+use crate::contract::block_on_within;
 use crate::description::EndpointDescription;
 use crate::engine::{
     AttributeValue, BoxFuture, Capabilities, CommissioningState, Correlation, Engine, Event,
@@ -76,11 +77,32 @@ pub struct EmittedEvent {
     pub payload: Value,
 }
 
-/// Runs a future to completion on the current thread.
+/// How long [`block_on`] waits for its future: far more than any answer of an engine takes,
+/// also on a busy machine, so that only a hang reaches it.
+#[cfg(not(test))]
+const BLOCK_ON_LIMIT: Duration = Duration::from_secs(120);
+/// In the unit tests of this crate, short enough to see it pass.
+#[cfg(test)]
+const BLOCK_ON_LIMIT: Duration = Duration::from_secs(2);
+
+/// Runs a future to completion on the current thread, failing when it is not ready within two
+/// minutes, so that a test of an engine that hangs ends with a message.
 ///
 /// A minimal executor for tests: the thread parks until the future's waker is called. It drives
-/// one future at a time; concurrency between the product and the test comes from threads.
+/// one future at a time; concurrency between the product and the test comes from threads. A
+/// thread that waits for whatever happens next, for as long as that takes, uses
+/// [`block_on_unbounded`].
+///
+/// # Panics
+///
+/// When the future is not ready within two minutes.
 pub fn block_on<F: Future>(future: F) -> F::Output {
+    block_on_within(future, BLOCK_ON_LIMIT)
+}
+
+/// Like [`block_on`], without a limit: for the event loop of a product, which waits for
+/// [`Running::next_event`] for as long as nothing happens.
+pub fn block_on_unbounded<F: Future>(future: F) -> F::Output {
     struct ThreadWaker(Thread);
 
     impl Wake for ThreadWaker {
@@ -1231,5 +1253,48 @@ impl Running for FakeRunning {
 
     fn stop(&self) -> BoxFuture<'_, Result<(), Error>> {
         Box::pin(async move { self.shared.lock().stop() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::{Future, poll_fn};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::task::{Poll, Waker};
+    use std::thread;
+
+    use super::{block_on, block_on_unbounded};
+
+    /// A future that is ready once another thread has woken it.
+    fn woken_by_another_thread() -> impl Future<Output = u8> {
+        let done = Arc::new(AtomicBool::new(false));
+        let (wakers, waker) = mpsc::channel::<Waker>();
+        let other = Arc::clone(&done);
+        thread::spawn(move || {
+            if let Ok(waker) = waker.recv() {
+                other.store(true, Ordering::SeqCst);
+                waker.wake();
+            }
+        });
+        poll_fn(move |context| {
+            if done.load(Ordering::SeqCst) {
+                return Poll::Ready(7);
+            }
+            let _ = wakers.send(context.waker().clone());
+            Poll::Pending
+        })
+    }
+
+    #[test]
+    fn block_on_gives_the_output_once_the_future_is_woken() {
+        assert_eq!(block_on(woken_by_another_thread()), 7);
+        assert_eq!(block_on_unbounded(woken_by_another_thread()), 7);
+    }
+
+    #[test]
+    #[should_panic(expected = "did not answer within")]
+    fn block_on_ends_a_future_that_hangs_with_a_message() {
+        block_on(core::future::pending::<()>());
     }
 }

@@ -11,6 +11,7 @@ use toml::de::{DeTable, DeValue};
 
 use super::{span_at, str_at, value_at};
 use crate::diagnostic::Collector;
+use crate::environment::Environment;
 use crate::load::ConfigSource;
 use crate::model::{
     ConfigFile, DEFAULT_DCL_REFRESH, DEFAULT_FABRIC_LABEL, DEFAULT_MAX_NODES,
@@ -35,7 +36,40 @@ pub struct ControllerConfig {
     pub fabric_label: String,
     /// Device attestation.
     pub attestation: AttestationConfig,
+    /// The Wi-Fi network devices commissioned over Bluetooth are given by default.
+    #[cfg(feature = "ble")]
+    pub wifi: Option<WifiConfig>,
 }
+
+/// A Wi-Fi network as configured, with its password resolved.
+///
+/// Its [`Debug`](core::fmt::Debug) output shows neither the name nor the password: the
+/// password is a secret, and the name says where somebody lives.
+#[cfg(feature = "ble")]
+#[derive(Clone, PartialEq, Eq)]
+pub struct WifiConfig {
+    /// The name of the network (SSID).
+    pub ssid: String,
+    /// The password; empty for an open network.
+    pub password: matter_rs_engine::Secret<String>,
+}
+
+#[cfg(feature = "ble")]
+impl core::fmt::Debug for WifiConfig {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WifiConfig")
+            .field("ssid", &matter_rs_engine::Secret::new(()))
+            .field("password", &self.password)
+            .finish()
+    }
+}
+
+/// The longest name of a Wi-Fi network, in bytes.
+#[cfg(feature = "ble")]
+pub const MAX_WIFI_SSID_LEN: usize = 32;
+/// The longest password of a Wi-Fi network, in bytes: a key of 64 hexadecimal digits.
+#[cfg(feature = "ble")]
+pub const MAX_WIFI_PASSWORD_LEN: usize = 64;
 
 impl Default for ControllerConfig {
     fn default() -> Self {
@@ -44,6 +78,8 @@ impl Default for ControllerConfig {
             report_interval: Duration::from_secs(u64::from(DEFAULT_REPORT_INTERVAL)),
             fabric_label: String::from(DEFAULT_FABRIC_LABEL),
             attestation: AttestationConfig::default(),
+            #[cfg(feature = "ble")]
+            wifi: None,
         }
     }
 }
@@ -116,6 +152,14 @@ pub(super) fn resolve_controller(
     file: Option<&ConfigFile>,
     document: &Spanned<DeTable<'_>>,
     source: &ConfigSource<'_>,
+    #[cfg_attr(
+        not(feature = "ble"),
+        allow(
+            unused_variables,
+            reason = "resolves the Wi-Fi password, which needs `ble`"
+        )
+    )]
+    environment: &dyn Environment,
     out: &mut Collector<'_>,
 ) -> Option<Option<ControllerConfig>> {
     if value_at(document, &["controller"]).is_none() {
@@ -212,6 +256,8 @@ pub(super) fn resolve_controller(
             );
         }
     }
+    #[cfg(feature = "ble")]
+    let wifi = resolve_wifi(controller.wifi.as_ref(), document, source, environment, out);
     if !usable {
         return None;
     }
@@ -236,6 +282,81 @@ pub(super) fn resolve_controller(
                 refresh: refresh?,
             },
         },
+        #[cfg(feature = "ble")]
+        wifi: wifi?,
+    }))
+}
+
+/// Checks `[controller.wifi]` and resolves its password. The outer `None` means the table is
+/// not usable (everything is reported); no message repeats the name or the password.
+#[cfg(feature = "ble")]
+fn resolve_wifi(
+    section: Option<&crate::model::WifiSection>,
+    document: &Spanned<DeTable<'_>>,
+    source: &ConfigSource<'_>,
+    environment: &dyn Environment,
+    out: &mut Collector<'_>,
+) -> Option<Option<WifiConfig>> {
+    const SSID: [&str; 3] = ["controller", "wifi", "ssid"];
+    const PASSWORD: [&str; 3] = ["controller", "wifi", "password"];
+    let Some(section) = section else {
+        return Some(None);
+    };
+    let mut usable = true;
+    // The structure check counts characters; a network name is counted in bytes.
+    if section.ssid.is_empty() || section.ssid.len() > MAX_WIFI_SSID_LEN {
+        usable = false;
+        out.error(
+            &span_at(document, &SSID),
+            format!(
+                "`controller.wifi.ssid` must be the name of a Wi-Fi network: 1 to \
+                 {MAX_WIFI_SSID_LEN} bytes"
+            ),
+        );
+    }
+    let password = match &section.password {
+        None => Some(matter_rs_engine::Secret::new(String::new())),
+        Some(password) => {
+            let span = span_at(document, &PASSWORD);
+            if password.is_plain()
+                && let Some(mode) = source.mode
+                && mode & 0o004 != 0
+            {
+                out.warning(
+                    &span,
+                    format!(
+                        "`controller.wifi.password` is written into a file that other users can \
+                         read (mode {:o}); restrict the file (chmod 600) or read the password \
+                         with `{{ env = \"NAME\" }}` or `{{ file = \"PATH\" }}`",
+                        mode & 0o777
+                    ),
+                );
+            }
+            match password.resolve(environment, source.directory) {
+                Ok(secret) if secret.expose().len() > MAX_WIFI_PASSWORD_LEN => {
+                    out.error(
+                        &span,
+                        format!(
+                            "`controller.wifi.password` is longer than a Wi-Fi password can \
+                             be: at most {MAX_WIFI_PASSWORD_LEN} bytes"
+                        ),
+                    );
+                    None
+                }
+                Ok(secret) => Some(secret),
+                Err(error) => {
+                    out.error(&span, format!("`controller.wifi.password`: {error}"));
+                    None
+                }
+            }
+        }
+    };
+    if !usable {
+        return None;
+    }
+    Some(Some(WifiConfig {
+        ssid: section.ssid.clone(),
+        password: password?,
     }))
 }
 

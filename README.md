@@ -48,7 +48,7 @@ described in [ARCHITECTURE.md](ARCHITECTURE.md).
 | Bridge | A commissionable Matter bridge with bridged devices over IP, fed through the MQTT adapter, configured by file, running as a systemd service or container on Linux and in the foreground on Linux and Windows. |
 | UI | An optional web UI for configuration that writes the same config file. |
 | Controller | Commission and control Matter devices and expose them through adapters such as MQTT. |
-| Later | BLE commissioning, a microcontroller port, OTA updates, more device types and adapters. |
+| Later | Pairing the bridge itself over Bluetooth (the controller commissions devices over Bluetooth in a build with the feature `ble`), a microcontroller port, OTA updates, more device types and adapters. |
 
 ### Not a goal
 

@@ -198,8 +198,13 @@ enum NodesCommand {
     /// Print the controller's state: whether it runs, its fabric, how many nodes it holds,
     /// the trust roots and what went wrong.
     Status,
-    /// Look for commissionable devices on the network.
+    /// Look for commissionable devices on the network and, where the service has Bluetooth,
+    /// over Bluetooth.
     Discover {
+        /// Where to look: on the network, over Bluetooth or both. Without it: both where
+        /// the service has Bluetooth switched on, the network otherwise.
+        #[arg(long, value_name = "WHERE", value_parser = parse_over)]
+        over: Option<control::protocol::Over>,
         /// How many seconds to listen, up to 60.
         #[arg(long, value_name = "SECONDS", default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..=60))]
         window: u64,
@@ -219,6 +224,19 @@ enum NodesCommand {
         /// Read the pairing code from this file; `-` is standard input.
         #[arg(long, value_name = "PATH")]
         code_file: Option<PathBuf>,
+        /// Where to look for the device: on the network, over Bluetooth or both. Without
+        /// it: both where the service has Bluetooth switched on, the network otherwise.
+        #[arg(long, value_name = "WHERE", value_parser = parse_over)]
+        over: Option<control::protocol::Over>,
+        /// The Wi-Fi network a device found over Bluetooth is given, by its name (SSID),
+        /// instead of the one in `[controller.wifi]`. Its password is asked for, or read
+        /// with `--wifi-password-file`; it is never an argument.
+        #[arg(long, value_name = "NAME")]
+        wifi_ssid: Option<String>,
+        /// Read the password of the `--wifi-ssid` network from this file; `-` is standard
+        /// input. An empty file is an open network.
+        #[arg(long, value_name = "PATH", requires = "wifi_ssid")]
+        wifi_password_file: Option<PathBuf>,
         /// The label the node gets, up to 64 characters.
         #[arg(long, value_name = "TEXT")]
         label: Option<String>,
@@ -546,6 +564,13 @@ fn main() -> ExitCode {
     }
 }
 
+/// Reads where to look for devices: `network`, `bluetooth` or `both`.
+#[cfg(feature = "role-controller")]
+fn parse_over(text: &str) -> Result<control::protocol::Over, String> {
+    control::protocol::Over::from_name(text)
+        .ok_or_else(|| String::from("give `network`, `bluetooth` or `both`"))
+}
+
 /// Asks the controller of the running service.
 #[cfg(all(feature = "role-controller", unix))]
 fn nodes(
@@ -579,9 +604,53 @@ fn nodes(
         }
         topic
     };
+    let usage = |message: &str| -> ! {
+        Cli::command()
+            .error(ErrorKind::ValueValidation, message)
+            .exit()
+    };
+    // What the command line can say about a Wi-Fi network before anything is read: its
+    // name is one, it is of use, and standard input holds one secret at most.
+    let checked_wifi = |over: Option<control::protocol::Over>,
+                        ssid: Option<String>,
+                        password_file: Option<PathBuf>,
+                        code_from_stdin: bool| {
+        let ssid = ssid?;
+        if let Err(failure) = control::protocol::check_wifi(&ssid, "") {
+            usage(&failure.message);
+        }
+        if over == Some(control::protocol::Over::Network) {
+            usage(
+                "`--wifi-ssid` names the network of a device found over Bluetooth; with \
+                 `--over network` no device is given one",
+            );
+        }
+        let password_from_stdin = password_file.as_deref() == Some(std::path::Path::new("-"));
+        if password_from_stdin && code_from_stdin {
+            usage(
+                "the pairing code and the Wi-Fi password cannot both come from standard input: \
+                 read one of them from a file",
+            );
+        }
+        Some(control::client::WifiSource {
+            ssid,
+            password_file,
+        })
+    };
+    let code_file_is_stdin = match &command {
+        NodesCommand::Commission { code_file, .. } => {
+            use std::io::IsTerminal as _;
+            match code_file.as_deref() {
+                Some(path) => path == std::path::Path::new("-"),
+                None => !std::io::stdin().is_terminal(),
+            }
+        }
+        _ => false,
+    };
     let action = match command {
         NodesCommand::Status => Action::Ask(Request::State),
         NodesCommand::Discover {
+            over,
             window,
             discriminator,
             vendor_id,
@@ -591,9 +660,13 @@ fn nodes(
             discriminator,
             vendor_id,
             product_id,
+            over,
         }),
         NodesCommand::Commission {
             code_file,
+            over,
+            wifi_ssid,
+            wifi_password_file,
             label,
             topic,
             no_mirror,
@@ -601,6 +674,8 @@ fn nodes(
             bridge_all,
         } => Action::Commission {
             code_file,
+            over,
+            wifi: checked_wifi(over, wifi_ssid, wifi_password_file, code_file_is_stdin),
             label: checked(label),
             exposure: control::protocol::ExposureArgs {
                 topic: checked_topic(topic),
@@ -793,6 +868,9 @@ fn enabled_features() -> Vec<&'static str> {
     }
     if cfg!(feature = "groups") {
         features.push("groups");
+    }
+    if cfg!(feature = "ble") {
+        features.push("ble");
     }
     features
 }
@@ -1015,6 +1093,7 @@ mod tests {
             cfg!(feature = "z2m-import")
         );
         assert_eq!(features.contains(&"groups"), cfg!(feature = "groups"));
+        assert_eq!(features.contains(&"ble"), cfg!(feature = "ble"));
     }
 
     #[test]

@@ -93,11 +93,56 @@ pub struct ConfigFile {
     #[cfg(feature = "role-controller")]
     #[serde(default)]
     pub controller: Option<ControllerSection>,
+    /// Bluetooth LE: the radio the controller finds and commissions devices with that are not
+    /// on a network yet. The section's presence switches Bluetooth on. It needs a build with
+    /// the Cargo feature `ble` and, on Linux, the Bluetooth service of the system (`bluetoothd`),
+    /// which the service talks to over D-Bus. The service starts and runs without a usable
+    /// radio: `matter-rs nodes status` and the management API say why Bluetooth is not
+    /// available, and an adapter that appears later is used without a restart. In bridge mode
+    /// the section has no effect and the validation says so. Changing it takes a restart.
+    #[cfg(feature = "ble")]
+    #[serde(default)]
+    pub bluetooth: Option<BluetoothSection>,
+}
+
+/// Bluetooth LE.
+#[cfg(feature = "ble")]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BluetoothSection {
+    /// Whether Bluetooth is used. `false` keeps the section and switches Bluetooth off.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// The Bluetooth adapter to use, by the name the system gives it, such as `"hci0"`
+    /// (`bluetoothctl list` and `hciconfig` show the adapters). Without it the first adapter
+    /// the Bluetooth service has is used.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 32))]
+    pub adapter: Option<String>,
+}
+
+/// The Wi-Fi network a device is given when it is commissioned over Bluetooth and no other
+/// network is named for that commissioning.
+///
+/// A device that is not on a network yet needs one to be reached after its commissioning: the
+/// controller hands it the name and the password over the encrypted Bluetooth session. A
+/// device that is on the network already, or has a cable, is given nothing.
+#[cfg(feature = "ble")]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WifiSection {
+    /// The name of the network (SSID), 1 to 32 bytes.
+    #[schemars(length(min = 1, max = 32))]
+    pub ssid: String,
+    /// The password of the network, at most 64 bytes. Leave it out for an open network. What a
+    /// file or an environment variable holds is used without its surrounding whitespace.
+    #[serde(default)]
+    pub password: Option<SecretValue<String>>,
 }
 
 /// The controller role.
 #[cfg(feature = "role-controller")]
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ControllerSection {
     /// The most devices the controller holds. A commissioning beyond it is refused before the
@@ -127,6 +172,12 @@ pub struct ControllerSection {
     /// Device attestation: which devices the controller commissions.
     #[serde(default)]
     pub attestation: AttestationSection,
+    /// The Wi-Fi network devices are given that are commissioned over Bluetooth, unless a
+    /// commissioning names its own. Needs a build with the Cargo feature `ble`. Changing it
+    /// takes a restart.
+    #[cfg(feature = "ble")]
+    #[serde(default)]
+    pub wifi: Option<WifiSection>,
 }
 
 #[cfg(feature = "role-controller")]
@@ -137,6 +188,8 @@ impl Default for ControllerSection {
             report_interval: DEFAULT_REPORT_INTERVAL,
             fabric_label: default_fabric_label(),
             attestation: AttestationSection::default(),
+            #[cfg(feature = "ble")]
+            wifi: None,
         }
     }
 }

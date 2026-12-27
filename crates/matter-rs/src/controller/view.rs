@@ -203,6 +203,7 @@ pub(crate) fn commissionable(device: &Commissionable) -> Json {
         "product_id": device.product_id.map(|id| id.raw()),
         "device_type": device.device_type.map(|id| id.raw()),
         "device_name": device.device_name,
+        "medium": device.medium.name(),
         "window": match device.window {
             Window::Basic => "basic",
             Window::Enhanced => "enhanced",

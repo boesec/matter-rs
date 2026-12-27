@@ -95,12 +95,13 @@ class ControllerFailure(Exception):
         return cls(str(error.get("code")), str(error.get("message")), details)
 
 
-def build_controller_binary(logger: logging.Logger, env: dict[str, str] | None = None) -> ServiceBuild:
+def build_controller_binary(
+    logger: logging.Logger, env: dict[str, str] | None = None, features: tuple[str, ...] = FEATURES
+) -> ServiceBuild:
     """The service binary with the controller and the management API.
 
-    ``INTEROP_SERVICE_DUT`` names it when it is a file; it must have been built with the
-    features :data:`FEATURES`. Otherwise it is built here. Raises :class:`HarnessError` when
-    neither works.
+    ``INTEROP_SERVICE_DUT`` names it when it is a file; it must have been built with
+    ``features``. Otherwise it is built here. Raises :class:`HarnessError` when neither works.
     """
     env = dict(os.environ if env is None else env)
     given = env.get("INTEROP_SERVICE_DUT")
@@ -113,7 +114,7 @@ def build_controller_binary(logger: logging.Logger, env: dict[str, str] | None =
         cargo = shutil.which("cargo")
         if cargo is None:
             raise HarnessError("cargo is not on PATH; build matter-rs and name it with INTEROP_SERVICE_DUT")
-        command = [cargo, "build", "--release", "-p", "matter-rs", "--features", ",".join(FEATURES)]
+        command = [cargo, "build", "--release", "-p", "matter-rs", "--features", ",".join(features)]
         logger.info("controller service: building with %s", " ".join(command))
         started = time.monotonic()
         result = subprocess.run(
@@ -129,11 +130,11 @@ def build_controller_binary(logger: logging.Logger, env: dict[str, str] | None =
             output = result.stdout.decode("utf-8", errors="replace")
             raise HarnessError(f"cargo build of matter-rs failed after {seconds:.0f} s:\n{output[-4000:]}")
         build = ServiceBuild(cargo_target_dir(env) / "release" / "matter-rs", seconds, built=True)
-    missing = [feature for feature in FEATURES if feature not in binary_features(build.binary)]
+    missing = [feature for feature in features if feature not in binary_features(build.binary)]
     if missing:
         raise HarnessError(
             f"{build.binary} was built without {', '.join(missing)}; the controller scenarios need "
-            f"`cargo build --release -p matter-rs --features {','.join(FEATURES)}`"
+            f"`cargo build --release -p matter-rs --features {','.join(features)}`"
         )
     return build
 
@@ -202,6 +203,10 @@ class ControllerSettings:
     trust_dir: Path | None = None
     accept: tuple[str, ...] = ()
     log_level: str = "debug"
+    # Further tables of the configuration, appended as they are (``[bluetooth]``).
+    extra: str = ""
+    # The Wi-Fi network of ``[controller.wifi]``: its name and the file its password is in.
+    wifi: tuple[str, Path] | None = None
 
 
 def controller_config_text(config: HarnessConfig, state_dir: Path, settings: ControllerSettings, token: str) -> str:
@@ -257,6 +262,11 @@ def controller_config_text(config: HarnessConfig, state_dir: Path, settings: Con
         "enabled = false",
         "",
     ]
+    if settings.wifi is not None:
+        ssid, password_file = settings.wifi
+        lines += ["[controller.wifi]", f'ssid = "{ssid}"', f"password = {{ file = '{password_file}' }}", ""]
+    if settings.extra:
+        lines += [settings.extra, ""]
     return "\n".join(lines)
 
 
@@ -303,9 +313,12 @@ class ControllerService:
         settings: ControllerSettings,
         *,
         name: str = "controller-service",
+        environment: dict[str, str] | None = None,
     ) -> None:
         self.binary = binary
         self.name = name
+        # Further variables in the environment of the service, not of its commands.
+        self._environment = dict(environment or {})
         self.settings = settings
         self.mode = CONTROLLER_MODE
         self.state_dir = work_dir / "state"
@@ -333,7 +346,7 @@ class ControllerService:
         self._starts += 1
         process = ServiceProcess(
             self.name,
-            (str(self.binary), "run", "--config", str(self.config_path)),
+            (*self._environment_prefix(), str(self.binary), "run", "--config", str(self.config_path)),
             self._logs_dir / f"{self.name}-{self._starts}.log",
             self._watch,  # type: ignore[arg-type]
             self._logger,
@@ -347,6 +360,13 @@ class ControllerService:
             raise
         self.process = process
         return self
+
+    def _environment_prefix(self) -> tuple[str, ...]:
+        """``env`` with the further variables. It becomes the service: the process id and the
+        signals are the service's own."""
+        if not self._environment:
+            return ()
+        return ("env", *(f"{key}={value}" for key, value in self._environment.items()))
 
     @property
     def secret_lines(self) -> list[int]:

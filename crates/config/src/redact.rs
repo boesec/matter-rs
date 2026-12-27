@@ -49,6 +49,7 @@ fn secret_kind(path: &[&str]) -> Option<SecretKind> {
     match path {
         ["node", "passcode"]
         | ["management", "token"]
+        | ["controller", "wifi", "password"]
         | ["adapters", _, "password"]
         // The environment of a program a process adapter starts.
         | ["adapters", _, "env", _] => Some(SecretKind::Value),
