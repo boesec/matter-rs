@@ -29,15 +29,18 @@ controller = [
 # group table per fabric, and commands that arrive for a group by IPv6 multicast. Off by
 # default: a build without it serves no Groups cluster, keeps rs-matter's one group key set
 # per fabric and joins no multicast group besides DNS-SD. The numbers are the largest the
-# pinned rs-matter has: 32 groups and 5 key sets per fabric, 5 endpoints in a group. The tables
-# of every fabric make the node's `Matter` object more than half as large again, so it is
-# built in place on the heap as with the controller (`pinned-init`).
+# pinned rs-matter has: 32 groups and 5 key sets per fabric, 128 endpoints in a group. The
+# tables of every fabric (12 KB each) make the node's `Matter` object several times as large,
+# so it is built in place on the heap as with the controller (`pinned-init`). A fabric is
+# stored as one record, of up to 16 KB when all its groups are full: `kv-blob-store-32768` is
+# the buffer that takes it, where the default of 4 KB would lose it.
 groups = [
     "dep:pinned-init",
     "rs-matter/groups",
     "rs-matter/max-groups-per-fabric-32",
     "rs-matter/max-group-keys-per-fabric-5",
-    "rs-matter/max-group-endpoints-per-fabric-5",
+    "rs-matter/max-group-endpoints-per-fabric-128",
+    "rs-matter/kv-blob-store-32768",
 ]
 # Bluetooth LE as a second transport of the node, for commissioning devices that are not on
 # the network yet: rs-matter's BTP beside UDP, the commissioning flow that hands a device its

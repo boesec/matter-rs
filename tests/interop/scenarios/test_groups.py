@@ -84,16 +84,9 @@ MATTERJS_GROUP = 0x0102
 MATTERJS_GROUP_NAME = "Morning"
 MATTERJS_KEY_SET = 0x01A2
 MATTERJS_MEMBERS = (PORCH, HEATER)
-# Why a group message of chip-tool, of the certification framework or of matter.js does not reach
-# the members: all three send every group message privacy-enhanced (the P flag of the message
-# header, with the message counter and the node ids obfuscated), and the Matter engine neither
-# sends nor reads such messages.
-NO_MESSAGE_PRIVACY = (
-    "rs-matter does not read privacy-enhanced messages, and the controllers send every group message with the "
-    "privacy flag: the node drops the message before it knows the group"
-)
-# Where `TC_SC_5_2` stops for that reason: the group it added with a group message is not there.
-SC_5_2_STOPS_AT = "ViewGroup 0x0201 failed"
+# chip-tool, the certification framework and matter.js send every group message
+# privacy-enhanced: the P flag of the message header, with the message counter and the node ids
+# obfuscated. The scenarios send them as the controllers do; one sends a message without it.
 
 PICS_FILE = INTEROP_ROOT / "pics" / "service-bridge-groups.pics"
 
@@ -211,7 +204,7 @@ def publish_states(broker: MosquittoBroker) -> None:
 @pytest.fixture(scope="module")
 def world(config: HarnessConfig, redactor: Redactor, harness_logger: logging.Logger, docker: bool) -> Iterator[World]:
     try:
-        # `groups` is off by default: the binary of the other scenarios does not have it.
+        # The default build has `groups`; a run with another service binary gets one with it.
         build: ServiceBuild = build_service_binary(harness_logger)
         if "groups" not in binary_features(build.binary):
             build = build_service_binary(harness_logger, features=("groups",))
@@ -345,9 +338,8 @@ def test_groups_chiptool_forms_a_group(world: World) -> None:
     table.expect_pattern(rf"GroupName: \"?{GROUP_NAME}\b")
 
 
-@pytest.mark.xfail(strict=True, raises=HarnessTimeout, reason=NO_MESSAGE_PRIVACY)
 def test_groups_chiptool_switches_its_group(world: World) -> None:
-    """chip-tool switches its group with one message, as it sends it."""
+    """chip-tool switches its group with one message, as it sends it: privacy-enhanced."""
     watcher = world.broker.subscribe(f"{SOURCE}/set/#", "group-on")
     try:
         since = watcher.mark()
@@ -358,10 +350,11 @@ def test_groups_chiptool_switches_its_group(world: World) -> None:
 
 
 def matterjs_switched(
-    world: World, label: str, members: tuple[str, ...] = MATTERJS_MEMBERS, *, privacy: bool = False
+    world: World, label: str, members: tuple[str, ...] = MATTERJS_MEMBERS, *, privacy: bool = True
 ) -> None:
-    """The matter.js controller sends `on` to its group: `members` get it, nobody else. Without
-    `privacy` the message goes out without the privacy flag, which the node can read."""
+    """The matter.js controller sends `on` to its group: `members` get it, nobody else. With
+    `privacy` the message goes out as matter.js sends it, privacy-enhanced; without, the
+    header is in the clear."""
     for device in LIGHTS_AND_PLUGS:
         world.broker.publish(f"{SOURCE}/status/{device}/on_off", "false", retain=True)
     watcher = world.broker.subscribe(f"{SOURCE}/set/#", label)
@@ -401,17 +394,16 @@ def test_groups_matterjs_forms_a_group(world: World) -> None:
     assert group_table_endpoints(table.lines) == {world.endpoint(device) for device in MEMBERS}, table.tail()
 
 
-@pytest.mark.xfail(strict=True, raises=HarnessTimeout, reason=NO_MESSAGE_PRIVACY)
 def test_groups_matterjs_switches_its_group(world: World) -> None:
-    """matter.js switches its group with one message, as it sends it."""
-    matterjs_switched(world, "matterjs-group-on", privacy=True)
+    """matter.js switches its group with one message, as it sends it: privacy-enhanced. The
+    members of its group get the command through the adapter and nobody else does."""
+    matterjs_switched(world, "matterjs-group-on")
 
 
 def test_groups_a_message_without_privacy_switches_the_group(world: World) -> None:
-    """The same message without the privacy flag switches the members of the matter.js group
-    and nobody else: everything but the privacy of the message header works between a
-    controller and the node, through the adapter to the devices."""
-    matterjs_switched(world, "matterjs-group-on-plain")
+    """The same message with its header in the clear, which a controller may send as well,
+    switches the same members."""
+    matterjs_switched(world, "matterjs-group-on-plain", privacy=False)
 
 
 def test_groups_a_restart_keeps_the_groups(world: World) -> None:
@@ -449,10 +441,9 @@ def test_groups_a_removed_member_is_left_alone(world: World) -> None:
 def test_groups_certification_scripts(world: World) -> None:
     """The connectedhomeip scripts for the Groups cluster pass against the bridge: `TC_G_2_2`
     (the commands of the cluster on one light) and `TC_SC_5_1` (adding a member, once for
-    every endpoint with the cluster). `TC_SC_5_2` (receiving group messages) stops where its
-    first group message should have taken effect, because the engine does not read
-    privacy-enhanced messages; the day it passes, this test fails and the exception goes.
-    The framework commissions the node as a fabric of its own."""
+    every endpoint with the cluster) and `TC_SC_5_2` (receiving group messages: the script adds
+    members and whole groups with group messages and reads back what took effect). The
+    framework commissions the node as a fabric of its own."""
     assert PICS_FILE.is_file(), f"PICS file missing: {PICS_FILE}"
     # The scripts compare what a subscription without a fabric filter holds with what they
     # read as their own fabric, so the other fabrics leave their groups first.
@@ -468,28 +459,19 @@ def test_groups_certification_scripts(world: World) -> None:
         component="groups-python-tc",
     )
     scripts = (
-        ("TC_G_2_2.py", "test_TC_G_2_2", ("--endpoint", str(world.endpoint(HALL))), None),
-        ("TC_SC_5_1.py", "test_TC_SC_5_1", (), None),
-        ("TC_SC_5_2.py", "test_TC_SC_5_2", (), SC_5_2_STOPS_AT),
+        ("TC_G_2_2.py", "test_TC_G_2_2", ("--endpoint", str(world.endpoint(HALL)))),
+        ("TC_SC_5_1.py", "test_TC_SC_5_1", ()),
+        ("TC_SC_5_2.py", "test_TC_SC_5_2", ()),
     )
     problems: list[str] = []
     try:
-        for index, (script, case, extra_args, stops_at) in enumerate(scripts):
+        for index, (script, case, extra_args) in enumerate(scripts):
             process, result = runner.run(
                 script, code if index == 0 else None, PICS_FILE, extra_args=extra_args, timeout=900.0
             )
             for record in result.records:
                 if record.result == "SKIP":
                     world.logger.info("framework skip: %s: %s skipped: %s", script, record.name, record.details)
-            if stops_at is not None:
-                record = result.record(case)
-                if record.result == "PASS":
-                    problems.append(f"{script}: passed, although {NO_MESSAGE_PRIVACY}: remove the exception")
-                elif stops_at not in (record.details or ""):
-                    problems.append(f"{script}: stopped elsewhere than at `{stops_at}`: {result.describe()}")
-                else:
-                    world.logger.info("%s stops as expected: %s", script, record.details)
-                continue
             if result.failed or result.errors:
                 problems.append(f"{script}: {result.describe()}\nexit code {process.returncode}\n{process.tail()}")
                 continue
