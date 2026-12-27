@@ -95,6 +95,9 @@ jobs:
         run: cargo clippy -p matter-rs -p matter-rs-config --no-default-features --features role-bridge --all-targets -- -D warnings
       - name: cargo test (minimal build)
         run: cargo test -p matter-rs -p matter-rs-config --no-default-features --features role-bridge
+      # The bridge whose devices come from the process adapter and not from MQTT.
+      - name: cargo clippy (bridge with programs)
+        run: cargo clippy -p matter-rs -p matter-rs-config --no-default-features --features role-bridge,adapter-process --all-targets -- -D warnings
       # The workspace test run builds the engine with its controller; a bridge build has none.
       - name: cargo test (engine without the controller)
         run: cargo test -p matter-rs-engine-rsmatter
