@@ -41,6 +41,7 @@ mod commissioning;
 mod control;
 #[cfg(feature = "role-controller")]
 mod controller;
+mod identity;
 #[cfg(feature = "z2m-import")]
 mod import;
 #[cfg(feature = "ble-proxy")]
@@ -53,12 +54,10 @@ mod reload;
 mod service;
 mod signals;
 
+use crate::identity::{ServiceEnvironment, node_identity};
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser, Subcommand};
-use matter_rs_config::{
-    CONFIG_ENV, Error, Loaded, SystemEnvironment, load, new_starter_config, resolve_config_path,
-};
-use matter_rs_engine::{NodeIdentity, ProductId, VendorId};
+use matter_rs_config::{CONFIG_ENV, Error, Loaded, load, new_starter_config, resolve_config_path};
 use matter_rs_engine_rsmatter::pairing_info_for;
 
 /// Exit code of a command that failed.
@@ -910,7 +909,7 @@ fn enabled_features() -> Vec<&'static str> {
 
 /// The configuration file to use, or a message why there is none.
 fn config_path(given: Option<PathBuf>) -> Result<PathBuf, String> {
-    resolve_config_path(given, &SystemEnvironment)
+    resolve_config_path(given, &ServiceEnvironment)
         .map(|(path, _)| path)
         .ok_or_else(|| {
             format!(
@@ -974,7 +973,7 @@ fn validate(given: Option<PathBuf>) -> ExitCode {
         Ok(path) => path,
         Err(message) => return fail(&message),
     };
-    match load(&path, &SystemEnvironment) {
+    match load(&path, &ServiceEnvironment) {
         Ok(loaded) => {
             print_valid(&path, &loaded);
             ExitCode::SUCCESS
@@ -995,6 +994,11 @@ fn validate(given: Option<PathBuf>) -> ExitCode {
     }
 }
 
+/// Why there is no pairing code to show for a node that has only a passcode verifier.
+const NO_PAIRING_CODE: &str = "the configuration has the verifier of the setup passcode \
+     (`[node.passcode_verifier]`) and not the passcode itself, so the pairing codes are not known \
+     here; they are where the passcode was made, for example on the label of the device";
+
 /// Prints the pairing information of the configured node. This is the one place the pairing
 /// code and the QR text are shown; `validate` and the logs never print them.
 fn pairing_info(given: Option<PathBuf>) -> ExitCode {
@@ -1002,7 +1006,7 @@ fn pairing_info(given: Option<PathBuf>) -> ExitCode {
         Ok(path) => path,
         Err(message) => return fail(&message),
     };
-    let loaded = match load(&path, &SystemEnvironment) {
+    let loaded = match load(&path, &ServiceEnvironment) {
         Ok(loaded) => loaded,
         Err(Error::Invalid(report)) => {
             eprint!("{report}");
@@ -1011,23 +1015,11 @@ fn pairing_info(given: Option<PathBuf>) -> ExitCode {
         Err(error) => return fail(&error_chain(&error)),
     };
     let node = &loaded.config.node;
-    // Only the vendor and product ids, the serial number, the passcode and the discriminator
-    // enter the codes; the remaining fields of the identity do not and are filled from the
-    // binary.
-    let identity = NodeIdentity {
-        vendor_id: VendorId::new(node.vendor_id),
-        product_id: ProductId::new(node.product_id),
-        vendor_name: node.vendor_name.clone(),
-        product_name: node.product_name.clone(),
-        node_label: node.node_label.clone(),
-        serial_number: node.serial_number.clone(),
-        product: Default::default(),
-        software_version: 0,
-        software_version_string: String::from(env!("CARGO_PKG_VERSION")),
-        unique_id: String::new(),
-        setup: node.passcode.clone().into(),
-        discriminator: node.discriminator,
-    };
+    if node.setup.passcode().is_none() {
+        return fail(NO_PAIRING_CODE);
+    }
+    // The unique id, which comes from the state directory, does not enter the codes.
+    let identity = node_identity(node, String::new());
     match pairing_info_for(&identity) {
         Ok(info) => {
             println!("configuration: {}", path.display());

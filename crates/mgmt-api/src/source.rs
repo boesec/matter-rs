@@ -8,7 +8,7 @@ use matter_rs_adapter_api::{AdapterId, Health, NodeState, WindowDuration};
 use matter_rs_config::{
     ConfigSource, Diagnostic, Environment, Loaded, Platform, SystemEnvironment, load_source,
 };
-use matter_rs_engine::{BoxFuture, Secret, Window};
+use matter_rs_engine::{Attestation, BoxFuture, Secret, SetupCredentials, Window};
 
 /// The state of the service: its version, the node and the adapters.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,6 +155,9 @@ pub struct Pairing {
     pub window_seconds_left: Option<u64>,
     /// How many fabrics the node has places for; `None` when that is not limited or not known.
     pub max_fabrics: Option<u32>,
+    /// Whether the service has the setup passcode and with it the pairing codes. A node that
+    /// was given only the verifier of its passcode cannot show them.
+    pub code_known: bool,
 }
 
 /// Why a commissioning window was not opened. Nothing in it may hold a secret.
@@ -209,28 +212,54 @@ impl fmt::Display for Unavailable {
     }
 }
 
-/// The real system, except that the devices file reads as the text a client sent.
-struct WithDevices<'a>(&'a str);
+/// The environment of the service, except that the devices file reads as the text a client
+/// sent.
+struct WithDevices<'a> {
+    devices: &'a str,
+    environment: &'a dyn Environment,
+}
 
 impl Environment for WithDevices<'_> {
     fn var(&self, name: &str) -> Option<String> {
-        SystemEnvironment.var(name)
+        self.environment.var(name)
     }
 
     fn read_file(&self, path: &Path) -> std::io::Result<String> {
-        SystemEnvironment.read_file(path)
+        self.environment.read_file(path)
     }
 
     fn read_devices_file(&self, _path: &Path) -> std::io::Result<String> {
-        Ok(self.0.to_owned())
+        Ok(self.devices.to_owned())
+    }
+
+    fn read_credential_file(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        self.environment.read_credential_file(path)
+    }
+
+    fn file_mode(&self, path: &Path) -> Option<u32> {
+        self.environment.file_mode(path)
+    }
+
+    fn check_setup(&self, setup: &SetupCredentials) -> Result<(), String> {
+        self.environment.check_setup(setup)
+    }
+
+    fn check_attestation(
+        &self,
+        vendor_id: u16,
+        product_id: u16,
+        attestation: &Attestation,
+    ) -> Result<(), String> {
+        self.environment
+            .check_attestation(vendor_id, product_id, attestation)
     }
 
     fn platform(&self) -> Platform {
-        SystemEnvironment.platform()
+        self.environment.platform()
     }
 
     fn is_privileged(&self) -> bool {
-        SystemEnvironment.is_privileged()
+        self.environment.is_privileged()
     }
 }
 
@@ -377,20 +406,26 @@ pub trait ManagementSource: Send + Sync + 'static {
         None
     }
 
-    /// Loads a configuration from its text, as the service would at its next start. The
-    /// default uses the real environment (variables, secret files) of the process.
+    /// What a configuration is loaded with: the variables and files it refers to, and the
+    /// checks of the engine. The default is the real environment of the process without an
+    /// engine; the service adds the checks of the one it runs on.
+    fn environment(&self) -> &dyn Environment {
+        &SystemEnvironment
+    }
+
+    /// Loads a configuration from its text, as the service would at its next start: with
+    /// [`environment`](Self::environment).
     ///
     /// # Errors
     ///
     /// The errors of [`matter_rs_config::load_source`].
     fn load_config(&self, source: &ConfigSource<'_>) -> Result<Loaded, matter_rs_config::Error> {
-        load_source(source, &SystemEnvironment)
+        load_source(source, self.environment())
     }
 
     /// Loads a configuration from its text like [`load_config`](Self::load_config), with
     /// `devices` as the content of the devices file it names instead of what is on disk: how a
-    /// devices file is checked before it is written. The default uses the real environment
-    /// for everything else.
+    /// devices file is checked before it is written.
     ///
     /// # Errors
     ///
@@ -400,7 +435,13 @@ pub trait ManagementSource: Send + Sync + 'static {
         source: &ConfigSource<'_>,
         devices: &str,
     ) -> Result<Loaded, matter_rs_config::Error> {
-        load_source(source, &WithDevices(devices))
+        load_source(
+            source,
+            &WithDevices {
+                devices,
+                environment: self.environment(),
+            },
+        )
     }
 }
 
@@ -444,6 +485,7 @@ mod tests {
                     window: None,
                     window_seconds_left: None,
                     max_fabrics: None,
+                    code_known: true,
                 }
             })
         }

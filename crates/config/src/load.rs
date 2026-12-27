@@ -5,8 +5,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use matter_rs_engine::Secret;
-use serde::Deserialize;
+use matter_rs_engine::{Attestation, ProductDetails, SetupCredentials};
 use serde_json::Value;
 use toml::Spanned;
 use toml::de::{DeTable, DeValue};
@@ -17,10 +16,8 @@ use crate::diagnostic::{Collector, Report};
 use crate::environment::Environment;
 use crate::error::Error;
 use crate::model::{BridgeSection, ConfigFile, LogSection, Mode, NetworkSection};
-use crate::passcode::{TEST_PASSCODE, check_passcode};
 use crate::paths::default_state_dir;
 use crate::schema::config_schema;
-use crate::secret::SecretValue;
 use crate::validate::{KeyPath, Validator};
 
 mod adapters;
@@ -33,6 +30,7 @@ mod devices;
 #[cfg(feature = "role-bridge")]
 mod include;
 mod management;
+mod node;
 
 #[cfg(feature = "bluetooth")]
 pub use bluetooth::{BluetoothConfig, BluetoothProxyConfig};
@@ -43,6 +41,7 @@ pub use controller::{
 #[cfg(feature = "bluetooth")]
 pub use controller::{MAX_WIFI_PASSWORD_LEN, MAX_WIFI_SSID_LEN, WifiConfig};
 pub use management::ManagementConfig;
+use node::ResolvedNode;
 
 /// A configuration file to load: its text and what is known about where it came from.
 #[derive(Debug, Clone, Copy)]
@@ -169,7 +168,7 @@ impl Config {
     }
 }
 
-/// Identity and commissioning data of the node, with the passcode resolved.
+/// Identity and commissioning data of the node, with its secrets and files resolved.
 #[derive(Debug, Clone)]
 pub struct NodeConfig {
     /// Vendor id.
@@ -184,8 +183,13 @@ pub struct NodeConfig {
     pub node_label: String,
     /// Serial number, if configured.
     pub serial_number: Option<String>,
-    /// Setup passcode.
-    pub passcode: Secret<u32>,
+    /// What else the product says about itself; every part is absent unless configured.
+    pub product: ProductDetails,
+    /// The setup passcode, or the verifier of a passcode this node does not know.
+    pub setup: SetupCredentials,
+    /// The credentials the node attests with: the test credentials, or those of the files
+    /// `[node.attestation]` names.
+    pub attestation: Attestation,
     /// Discriminator.
     pub discriminator: u16,
     /// The endpoints the configured devices need and the limit the node runs with:
@@ -377,7 +381,7 @@ pub(crate) fn load_with_build(
         (
             Some(file),
             Resolved {
-                passcode: Some(passcode),
+                node: Some(node),
                 state: Some(state),
                 adapters: Some(adapters),
                 management: Some(management),
@@ -394,7 +398,7 @@ pub(crate) fn load_with_build(
             devices.extend(included_devices.unwrap_or_default());
             let mut config = build_config(
                 file,
-                passcode,
+                node,
                 endpoints,
                 state,
                 adapters,
@@ -614,10 +618,11 @@ fn is_valid_id(id: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
 }
 
-/// What the rules resolved: the passcode, the state directory, the adapters with their secrets
-/// and the typed devices, each `None` when it failed or could not be read.
+/// What the rules resolved: what the node is beyond its plain keys, the state directory, the
+/// adapters with their secrets and the typed devices, each `None` when it failed or could not be
+/// read.
 struct Resolved {
-    passcode: Option<Secret<u32>>,
+    node: Option<ResolvedNode>,
     state: Option<StateConfig>,
     adapters: Option<BTreeMap<String, AdapterConfig>>,
     /// The management API; the inner `None` when the file has no `[management]` section.
@@ -749,7 +754,7 @@ fn check_rules(
     }
 
     Resolved {
-        passcode: check_passcode_rules(file, document, source, environment, out),
+        node: node::resolve_node(file, document, source, environment, out),
         state: resolve_state_dir(document, source, environment, out),
         adapters: file
             .and_then(|file| adapters::resolve_adapters(file, document, source, environment, out)),
@@ -851,67 +856,6 @@ fn check_endpoint_capacity(
     }
 }
 
-/// Resolves the passcode, checks it against the rules of the specification and warns about the
-/// test passcode and about a plain passcode in a file others can read.
-fn check_passcode_rules(
-    file: Option<&ConfigFile>,
-    document: &Spanned<DeTable<'_>>,
-    source: &ConfigSource<'_>,
-    environment: &dyn Environment,
-    out: &mut Collector<'_>,
-) -> Option<Secret<u32>> {
-    let span = span_at(document, &["node", "passcode"]);
-    let secret: SecretValue<u32> = match file {
-        Some(file) => file.node.passcode.clone(),
-        // Without a valid file, read the value on its own: it is an inline value whose span
-        // covers exactly its text.
-        None => {
-            let value = value_at(document, &["node", "passcode"])?;
-            let text = source.text.get(value.span())?;
-            let deserializer = toml::de::ValueDeserializer::parse(text).ok()?;
-            SecretValue::deserialize(deserializer).ok()?
-        }
-    };
-
-    if secret.is_plain()
-        && let Some(mode) = source.mode
-        && mode & 0o004 != 0
-    {
-        out.warning(
-            &span,
-            format!(
-                "`node.passcode` is written into a file that other users can read (mode {:o}); \
-                 restrict the file (chmod 600) or read the passcode with `{{ env = \"NAME\" }}` \
-                 or `{{ file = \"PATH\" }}`",
-                mode & 0o777
-            ),
-        );
-    }
-
-    match secret.resolve(environment, source.directory) {
-        Ok(passcode) => {
-            let value = *passcode.expose();
-            match check_passcode(value) {
-                Ok(()) if value == TEST_PASSCODE => out.warning(
-                    &span,
-                    "`node.passcode` is the well-known test passcode; anybody who knows it can \
-                     commission this node",
-                ),
-                Ok(()) => {}
-                Err(error) => {
-                    out.error(&span, format!("`node.passcode`: {error}"));
-                    return None;
-                }
-            }
-            Some(passcode)
-        }
-        Err(error) => {
-            out.error(&span, format!("`node.passcode`: {error}"));
-            None
-        }
-    }
-}
-
 /// The configured state directory, relative to the configuration file, or the platform default.
 fn resolve_state_dir(
     document: &Spanned<DeTable<'_>>,
@@ -951,7 +895,7 @@ fn resolve_state_dir(
 /// The configuration from a valid file and the values the rules resolved.
 fn build_config(
     file: ConfigFile,
-    passcode: Secret<u32>,
+    resolved: ResolvedNode,
     endpoints: EndpointCapacity,
     state: StateConfig,
     adapters: BTreeMap<String, AdapterConfig>,
@@ -972,7 +916,9 @@ fn build_config(
             product_name: node.product_name,
             node_label: node.node_label,
             serial_number: node.serial_number,
-            passcode,
+            product: resolved.product,
+            setup: resolved.setup,
+            attestation: resolved.attestation,
             discriminator: node.discriminator,
             endpoints,
         },
@@ -1069,6 +1015,8 @@ fn sections(document: &Spanned<DeTable<'_>>) -> Vec<String> {
     sections
 }
 
+#[cfg(test)]
+mod node_tests;
 #[cfg(test)]
 mod tests;
 

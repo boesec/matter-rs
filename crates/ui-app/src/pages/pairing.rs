@@ -85,6 +85,7 @@ pub(crate) fn PairingPage() -> impl IntoView {
                 .map(|(text, tone)| (String::from(text), tone))
         })
     });
+    let no_code = Memo::new(move |_| board.with(Board::no_code));
 
     view! {
         <h2>"Pairing"</h2>
@@ -100,9 +101,12 @@ pub(crate) fn PairingPage() -> impl IntoView {
                  node while its commissioning window is open. The service hands them out with \
                  the management token only and logs every time they are read."
             </p>
+            {move || no_code.get().map(|text| note((text.to_owned(), Tone::Neutral)))}
             {move || meaning.get().map(note)}
             <div class="actions">
                 {move || match code.get() {
+                    // There is nothing to ask for.
+                    None if no_code.get().is_some() => ().into_any(),
                     None => view! {
                         <button type="button" on:click=show>"Show the pairing code"</button>
                     }

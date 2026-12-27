@@ -31,11 +31,12 @@ use matter_rs_adapter_api::{AdapterId, DeviceChange, DeviceDefinition, DeviceUpd
 use matter_rs_bridge::DeviceKey;
 use matter_rs_config::{
     AdapterConfig, Changes, Config, ConfigDiff, Diagnostic, Error as ConfigError, LogLevel,
-    ReloadCapacityError, SystemEnvironment, endpoints_needed, load,
+    ReloadCapacityError, endpoints_needed, load,
 };
 use tracing::{debug, error, info, warn};
 
 use crate::error_chain;
+use crate::identity::ServiceEnvironment;
 use crate::logging::LogHandle;
 use crate::service::{Prepared, prepare};
 
@@ -252,7 +253,7 @@ impl Inner {
     async fn reload_with(&self, supervisor: &Supervisor, trigger: Trigger) -> Report {
         let path = self.path.clone();
         let name = path.display().to_string();
-        let loaded = tokio::task::spawn_blocking(move || load(&path, &SystemEnvironment)).await;
+        let loaded = tokio::task::spawn_blocking(move || load(&path, &ServiceEnvironment)).await;
         let loaded = match loaded {
             Ok(Ok(loaded)) => loaded,
             Ok(Err(ConfigError::Invalid(report))) => {
@@ -824,7 +825,7 @@ mod tests {
     use matter_rs_bridge::{Bridge, DeviceHandle, DeviceKey, Options};
     use matter_rs_config::{SystemEnvironment, load};
     use matter_rs_engine::testing::FakeEngine;
-    use matter_rs_engine::{Attestation, EndpointId, MemoryStorage};
+    use matter_rs_engine::{Attestation, EndpointId, MemoryStorage, Secret};
     use tokio::task::JoinHandle;
 
     use super::{Outcome, Reloader, Report, Trigger};
@@ -1292,7 +1293,7 @@ mod tests {
         // The running values stay, so the next reload still says what waits for a restart.
         let running = node.reloader.config();
         assert_eq!(running.network.port, matter_rs_config::DEFAULT_PORT);
-        assert_eq!(*running.node.passcode.expose(), PASSCODE);
+        assert_eq!(running.node.setup, Secret::new(PASSCODE).into());
         let again = node.reloader.reload(Trigger::Signal).await.unwrap();
         assert_eq!(again.restart_required, report.restart_required);
         assert!(again.devices_added.is_empty() && again.adapters_restarted.is_empty());

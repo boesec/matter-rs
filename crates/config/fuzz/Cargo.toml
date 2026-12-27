@@ -38,3 +38,10 @@ path = "fuzz_targets/config_attestation.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "config_node"
+path = "fuzz_targets/config_node.rs"
+test = false
+doc = false
+bench = false

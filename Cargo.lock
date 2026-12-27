@@ -2479,6 +2479,7 @@ dependencies = [
 name = "matter-rs-config"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
  "getrandom 0.4.3",
  "matter-rs-adapter-api",
  "matter-rs-adapter-mqtt",

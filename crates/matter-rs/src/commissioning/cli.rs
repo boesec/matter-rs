@@ -13,11 +13,12 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use matter_rs_config::{Error, SystemEnvironment, load};
+use matter_rs_config::{Error, load};
 use rustix::process::Signal;
 
 use super::files::{self, NotRunning, Token};
 use super::{Action, Outcome};
+use crate::identity::ServiceEnvironment;
 use crate::{config_path, error_chain, fail};
 
 /// How long the command waits for the service's answer.
@@ -38,7 +39,7 @@ pub(crate) fn run(config: Option<PathBuf>, state_dir: Option<PathBuf>, action: A
             if matches!(outcome, Outcome::Opened { .. }) {
                 println!(
                     "a controller joins with the setup code of the bridge; `matter-rs \
-                     pairing-info` prints it"
+                     pairing-info` prints it, unless the bridge has only a passcode verifier"
                 );
             }
             ExitCode::SUCCESS
@@ -50,7 +51,7 @@ pub(crate) fn run(config: Option<PathBuf>, state_dir: Option<PathBuf>, action: A
 /// The state directory of the configuration file.
 pub(crate) fn configured_state_dir(config: Option<PathBuf>) -> Result<PathBuf, String> {
     let path = config_path(config)?;
-    match load(&path, &SystemEnvironment) {
+    match load(&path, &ServiceEnvironment) {
         Ok(loaded) => Ok(loaded.config.state.dir),
         Err(Error::Invalid(report)) => {
             eprint!("{report}");

@@ -460,10 +460,45 @@ pub struct NodeSection {
     #[serde(default)]
     #[schemars(length(min = 1, max = 32))]
     pub serial_number: Option<String>,
+    /// Version number of the hardware. Matter requires a node to have one; without this key it
+    /// is reported as 0.
+    #[serde(default)]
+    pub hardware_version: Option<u16>,
+    /// Version of the hardware as text, up to 64 bytes. Matter requires a node to have one;
+    /// without this key it is reported empty.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 64))]
+    pub hardware_version_string: Option<String>,
+    /// Date of manufacture as `YYYYMMDD`; up to 8 characters of the vendor's own may follow.
+    /// Not reported when absent.
+    #[serde(default)]
+    #[schemars(length(min = 8, max = 16))]
+    pub manufacturing_date: Option<String>,
+    /// Part number of the product, up to 32 bytes. Not reported when absent.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 32))]
+    pub part_number: Option<String>,
+    /// Address of a page about the product, starting with `https://`. Not reported when absent.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 256))]
+    pub product_url: Option<String>,
+    /// A more detailed name of the product, up to 64 bytes. Not reported when absent.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 64))]
+    pub product_label: Option<String>,
     /// Setup passcode for commissioning: 1 to 99999998, without the trivial values the Matter
     /// specification forbids. A secret: write it here, or read it with `{ env = "NAME" }` or
-    /// `{ file = "PATH" }`.
-    pub passcode: SecretValue<u32>,
+    /// `{ file = "PATH" }`. Required, unless `[node.passcode_verifier]` stands in its place;
+    /// both at once are refused.
+    #[serde(default)]
+    pub passcode: Option<SecretValue<u32>>,
+    /// The verifier of a passcode the node is not to know, in place of `passcode`.
+    #[serde(default)]
+    pub passcode_verifier: Option<PasscodeVerifierSection>,
+    /// The attestation credentials of a product of your own. When absent the node attests with
+    /// the test credentials of vendor `0xFFF1`.
+    #[serde(default)]
+    pub attestation: Option<NodeAttestationSection>,
     /// Discriminator that commissioners use to find the node, 0 to 4095.
     #[schemars(range(max = 4095))]
     pub discriminator: u16,
@@ -479,6 +514,42 @@ pub struct NodeSection {
     #[serde(default)]
     #[schemars(range(min = 2, max = 65535))]
     pub max_endpoints: Option<u32>,
+}
+
+/// What a node needs to be commissioned with a passcode it does not know: the SPAKE2+ verifier
+/// computed from the passcode, with the salt and the iteration count it was computed with. The
+/// tool `spake2p` of the Matter SDK writes all three (`spake2p gen-verifier`). The node cannot
+/// show a pairing code then: the code is where the passcode is, for example on a label.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PasscodeVerifierSection {
+    /// The verifier, 97 bytes as base64. A secret: write it here, or read it with
+    /// `{ env = "NAME" }` or `{ file = "PATH" }`.
+    pub verifier: SecretValue<String>,
+    /// The salt, 16 to 32 bytes as base64.
+    pub salt: String,
+    /// The iteration count, 1000 to 100000.
+    #[schemars(range(min = 1000, max = 100_000))]
+    pub iterations: u32,
+}
+
+/// The device attestation credentials of a product of your own, each in a file in DER form. The
+/// section needs all four keys; every path is absolute. The files are read and checked when the
+/// configuration is loaded: they must belong together and be issued for `vendor_id` and
+/// `product_id`. A changed file takes effect with the next start.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NodeAttestationSection {
+    /// The certification declaration (CD).
+    pub certification_declaration: PathBuf,
+    /// The certificate of the product attestation intermediate (PAI).
+    pub pai: PathBuf,
+    /// The device attestation certificate (DAC).
+    pub dac: PathBuf,
+    /// The private key of the DAC: a DER `ECPrivateKey`, also inside PKCS#8, or the 32 bytes of
+    /// the key itself. Keep the file readable for the service only; a file every user can read
+    /// is warned about. The key is never logged or shown.
+    pub dac_key: PathBuf,
 }
 
 /// How the node is reached on the network.

@@ -131,6 +131,8 @@ pub struct FakeSource {
     pub node: Mutex<Option<NodeState>>,
     pub window: Mutex<FakeWindow>,
     pub code: Result<PairingCode, Unavailable>,
+    /// Whether the node has its passcode, and not only the verifier.
+    pub code_known: bool,
     /// What a reload answers; `None` leaves the trait's default, a source that cannot reload.
     pub reload: Option<Result<ReloadReport, Unavailable>>,
     /// The last report a reload returned, as the status shows it.
@@ -154,6 +156,7 @@ impl FakeSource {
                 max_fabrics: Some(7),
                 ..FakeWindow::default()
             }),
+            code_known: true,
             code: Ok(PairingCode {
                 qr_payload: Secret::new(String::from(QR_PAYLOAD)),
                 manual_code: Secret::new(String::from(MANUAL_CODE)),
@@ -279,6 +282,7 @@ impl ManagementSource for FakeSource {
                 window: window.kind,
                 window_seconds_left: window.seconds_left,
                 max_fabrics: window.max_fabrics,
+                code_known: self.code_known,
             }
         })
     }

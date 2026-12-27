@@ -139,7 +139,7 @@ fn minimal_file_loads_with_defaults() {
     assert_eq!(config.node.vendor_id, 0xFFF1);
     assert_eq!(config.node.product_id, 0x8001);
     assert_eq!(config.node.discriminator, 3840);
-    assert_eq!(*config.node.passcode.expose(), 13_572_468);
+    assert_eq!(config.node.setup, Secret::new(13_572_468).into());
     assert_eq!(
         config.node.endpoints,
         crate::capacity::EndpointCapacity::empty()
@@ -295,7 +295,8 @@ fn missing_required_keys_are_reported_at_their_table() {
         messages,
         [
             "config.toml:1:1: error: missing required key `discriminator` in `[node]`",
-            "config.toml:1:1: error: missing required key `passcode` in `[node]`",
+            "config.toml:1:1: error: missing required key `passcode` in `[node]` (or \
+             `[node.passcode_verifier]`, for a node that is not to know its passcode)",
         ]
     );
     let error = single_error("[log]\n");
@@ -1566,11 +1567,11 @@ fn secret_sources_resolve() {
     )
     .unwrap();
 
-    let expected = Secret::new(13_572_468_u32);
-    assert_eq!(plain.config.node.passcode, expected);
-    assert_eq!(from_env.config.node.passcode, expected);
-    assert_eq!(from_file.config.node.passcode, expected);
-    assert_eq!(from_relative.config.node.passcode, expected);
+    let expected = matter_rs_engine::SetupCredentials::from(Secret::new(13_572_468_u32));
+    assert_eq!(plain.config.node.setup, expected);
+    assert_eq!(from_env.config.node.setup, expected);
+    assert_eq!(from_file.config.node.setup, expected);
+    assert_eq!(from_relative.config.node.setup, expected);
 }
 
 #[test]

@@ -18,9 +18,11 @@ use crate::load::Config;
 
 /// The keys of the configuration file a running service cannot apply: a reload names those
 /// whose value differs and keeps the value the service started with. `management.token` stands
-/// for `management.token_file` as well, `bridge.enabled` for the presence of the section, and
-/// `controller.attestation` for every key of that table and its `dcl` table, `controller.wifi`
-/// for both keys of that table, and `bluetooth.enabled` for the presence of the section.
+/// for `management.token_file` as well, `node.passcode_verifier` for every key of that table,
+/// `node.attestation` for every key of that table and the content of the files it names,
+/// `bridge.enabled` for the presence of the section, `controller.attestation` for every key of
+/// that table and its `dcl` table, `controller.wifi` for both keys of that table, and
+/// `bluetooth.enabled` for the presence of the section.
 pub const RESTART_ONLY_KEYS: &[&str] = &[
     "mode",
     "node.vendor_id",
@@ -29,7 +31,15 @@ pub const RESTART_ONLY_KEYS: &[&str] = &[
     "node.product_name",
     "node.node_label",
     "node.serial_number",
+    "node.hardware_version",
+    "node.hardware_version_string",
+    "node.manufacturing_date",
+    "node.part_number",
+    "node.product_url",
+    "node.product_label",
     "node.passcode",
+    "node.passcode_verifier",
+    "node.attestation",
     "node.discriminator",
     "node.max_endpoints",
     "network.interface",
@@ -186,7 +196,7 @@ fn restart_required(running: &Config, new: &Config) -> Vec<&'static str> {
     #[cfg(not(feature = "bluetooth"))]
     let (wifi, bluetooth_enabled, bluetooth_adapter, bluetooth_proxy) =
         (false, false, false, false);
-    let differs: [(&'static str, bool); 30] = [
+    let differs: [(&'static str, bool); 38] = [
         ("mode", running.mode != new.mode),
         ("node.vendor_id", a.vendor_id != b.vendor_id),
         ("node.product_id", a.product_id != b.product_id),
@@ -194,7 +204,36 @@ fn restart_required(running: &Config, new: &Config) -> Vec<&'static str> {
         ("node.product_name", a.product_name != b.product_name),
         ("node.node_label", a.node_label != b.node_label),
         ("node.serial_number", a.serial_number != b.serial_number),
-        ("node.passcode", a.passcode != b.passcode),
+        (
+            "node.hardware_version",
+            a.product.hardware_version != b.product.hardware_version,
+        ),
+        (
+            "node.hardware_version_string",
+            a.product.hardware_version_string != b.product.hardware_version_string,
+        ),
+        (
+            "node.manufacturing_date",
+            a.product.manufacturing_date != b.product.manufacturing_date,
+        ),
+        (
+            "node.part_number",
+            a.product.part_number != b.product.part_number,
+        ),
+        (
+            "node.product_url",
+            a.product.product_url != b.product.product_url,
+        ),
+        (
+            "node.product_label",
+            a.product.product_label != b.product.product_label,
+        ),
+        ("node.passcode", a.setup.passcode() != b.setup.passcode()),
+        (
+            "node.passcode_verifier",
+            a.setup.verifier() != b.setup.verifier(),
+        ),
+        ("node.attestation", a.attestation != b.attestation),
         ("node.discriminator", a.discriminator != b.discriminator),
         (
             "node.max_endpoints",
@@ -322,7 +361,9 @@ mod tests {
             ble: cfg!(feature = "bluetooth"),
             ble_proxy: cfg!(feature = "bluetooth"),
         };
-        let environment = FakeEnvironment::default().with_var("HOME", "/home/someone");
+        let environment = FakeEnvironment::default()
+            .with_var("HOME", "/home/someone")
+            .with_credential("/keys/credential", &[1], 0o600);
         match load_with_build(&source, &environment, &build) {
             Ok(loaded) => loaded.config,
             Err(Error::Invalid(report)) => panic!("unexpected errors:\n{report}"),
@@ -520,16 +561,29 @@ mod tests {
              [management]\nenabled = true\nlisten = \"127.0.0.1:8080\"\n\
              token = \"a-token-of-sixteen-chars\"\n"
         );
-        let new = "[node]\npasscode = 24681357\ndiscriminator = 3841\nvendor_id = 65522\n\
+        // The verifier takes the place of the passcode, so both keys differ.
+        let verifier = format!("{}E{}==", "A".repeat(43), "A".repeat(86));
+        let new = format!(
+            "[node]\ndiscriminator = 3841\nvendor_id = 65522\n\
                    product_id = 32770\nvendor_name = \"v\"\nproduct_name = \"p\"\n\
                    node_label = \"l\"\nserial_number = \"s\"\nmax_endpoints = 100\n\
+                   hardware_version = 1\nhardware_version_string = \"1\"\n\
+                   manufacturing_date = \"20261224\"\npart_number = \"1\"\n\
+                   product_url = \"https://example.org\"\nproduct_label = \"l\"\n\
+                   [node.passcode_verifier]\nverifier = \"{verifier}\"\n\
+                   salt = \"AAAAAAAAAAAAAAAAAAAAAA==\"\niterations = 1000\n\
+                   [node.attestation]\n\
+                   certification_declaration = \"/keys/credential\"\n\
+                   pai = \"/keys/credential\"\ndac = \"/keys/credential\"\n\
+                   dac_key = \"/keys/credential\"\n\
                    [network]\ninterface = \"eth0\"\nipv4 = false\nipv6 = true\nport = 5541\n\
                    [state]\ndir = \"/var/lib/elsewhere\"\n\
                    [log]\nlevel = \"debug\"\nengine_level = \"warn\"\nformat = \"json\"\n\
                    journald = true\n\
                    [bridge]\nenabled = false\n\
                    [management]\nenabled = false\nlisten = \"127.0.0.1:8081\"\n\
-                   token = \"another-token-of-some-length\"\n";
+                   token = \"another-token-of-some-length\"\n"
+        );
         let new = if cfg!(feature = "role-controller") {
             format!(
                 "{new}[controller]\nmax_nodes = 5\nreport_interval = 60\n\
@@ -537,7 +591,7 @@ mod tests {
                  [controller.attestation]\naccept = [\"unknown-root\"]\n"
             )
         } else {
-            String::from(new)
+            new
         };
         // Bluetooth and the default network exist in a build with Bluetooth only. The adapter
         // is compared between two radios that are on, so the running file has one too.

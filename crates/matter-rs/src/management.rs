@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use matter_rs_adapter_api::{NodeState, Supervisor, WindowDuration};
 use matter_rs_bridge::{Bridge, DeviceKey, DeviceSpec, PartSpec};
-use matter_rs_config::{Config, DeviceConfig};
+use matter_rs_config::{Config, DeviceConfig, Environment};
 use matter_rs_engine::BoxFuture;
 use matter_rs_mgmt_api::{
     AdapterStatus, Device, DevicePart, ManagementSource, Pairing, PairingCode, ReloadFailure,
@@ -27,6 +27,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::commissioning::{Action, Host, Outcome as WindowOutcome, Route, WindowEnd, max_fabrics};
 use crate::error_chain;
+use crate::identity::ServiceEnvironment;
 use crate::reload::{Outcome, Reloader, Report, Trigger};
 use crate::service::StartError;
 
@@ -322,6 +323,7 @@ impl ManagementSource for ServiceSource {
                 window: look.and_then(|look| look.window),
                 window_seconds_left: look.and_then(|look| look.seconds_left),
                 max_fabrics: max_fabrics(bridge),
+                code_known: config.node.setup.passcode().is_some(),
             }
         })
     }
@@ -346,6 +348,11 @@ impl ManagementSource for ServiceSource {
 
     fn close_window(&self) -> BoxFuture<'_, Result<bool, Unavailable>> {
         Box::pin(self.window.close())
+    }
+
+    /// A configuration is checked with the engine the service runs on, as at a start.
+    fn environment(&self) -> &dyn Environment {
+        &ServiceEnvironment
     }
 
     fn config_path(&self) -> &Path {

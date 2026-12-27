@@ -36,14 +36,14 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use matter_rs_config::{Config, Error as ConfigError, SystemEnvironment, load};
+use matter_rs_config::{Config, Error as ConfigError, load};
 use matter_rs_engine::{
-    Attestation, DirectoryStorage, NetworkConfig, NodeIdentity, ProductId, StopReason, Storage,
-    VendorId,
+    Attestation, DirectoryStorage, NetworkConfig, NodeIdentity, StopReason, Storage,
 };
 use matter_rs_engine_rsmatter::RsMatterEngine;
 use tracing::{debug, error, info, warn};
 
+use crate::identity::{ServiceEnvironment, node_identity};
 use crate::logging::{self, LogHandle, Output};
 #[cfg(feature = "role-bridge")]
 use crate::reload::{Reloader, Trigger};
@@ -104,7 +104,7 @@ impl fmt::Display for StartError {
 /// Runs the service with the configuration at `path` until a stop signal; the exit code is 0
 /// after a clean stop and 1 when the service could not start or stop cleanly.
 pub(crate) fn run(path: &Path) -> ExitCode {
-    let loaded = match load(path, &SystemEnvironment) {
+    let loaded = match load(path, &ServiceEnvironment) {
         Ok(loaded) => loaded,
         Err(ConfigError::Invalid(report)) => {
             eprint!("{report}");
@@ -180,23 +180,7 @@ fn fail(output: Output, error: &StartError) -> ExitCode {
 
 /// The node identity of the configuration. The unique id comes from the state directory.
 pub(crate) fn identity(config: &Config, unique_id: String) -> NodeIdentity {
-    let node = &config.node;
-    NodeIdentity {
-        vendor_id: VendorId::new(node.vendor_id),
-        product_id: ProductId::new(node.product_id),
-        vendor_name: node.vendor_name.clone(),
-        product_name: node.product_name.clone(),
-        node_label: node.node_label.clone(),
-        serial_number: node.serial_number.clone(),
-        // The numeric software version is not derived from the crate version yet; the text
-        // carries it.
-        product: Default::default(),
-        software_version: 0,
-        software_version_string: String::from(env!("CARGO_PKG_VERSION")),
-        unique_id,
-        setup: node.passcode.clone().into(),
-        discriminator: node.discriminator,
-    }
+    node_identity(&config.node, unique_id)
 }
 
 /// The network settings of the configuration.
@@ -592,7 +576,7 @@ async fn serve_bridge(
         Box::new(SharedEngine(Arc::clone(&engine))),
         identity,
         network,
-        Attestation::Test,
+        config.node.attestation.clone(),
         Arc::clone(&storage),
         Options {
             timer: Some(Arc::new(TokioTimer)),
@@ -733,6 +717,7 @@ async fn serve_bridge(
         }
     });
     drop(storage);
+    let knows_code = config.node.setup.passcode().is_some();
     let reloader = Reloader::new(adapters.supervisor.clone(), config, path, Some(log));
     #[cfg(feature = "mgmt-api")]
     let management = management.map(|server| {
@@ -766,10 +751,17 @@ async fn serve_bridge(
                 "node is running"
             );
             if !state.commissioned {
-                info!(
-                    "the node is not commissioned yet; `matter-rs pairing-info` prints the pairing \
-                     codes"
-                );
+                if knows_code {
+                    info!(
+                        "the node is not commissioned yet; `matter-rs pairing-info` prints the \
+                         pairing codes"
+                    );
+                } else {
+                    info!(
+                        "the node is not commissioned yet; it has the verifier of its passcode \
+                         and cannot show the pairing codes, which are where the passcode was made"
+                    );
+                }
             }
         }
         Err(error) => warn!(error = %error_chain(&error), "commissioning state unknown"),

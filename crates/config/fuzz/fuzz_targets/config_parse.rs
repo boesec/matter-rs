@@ -31,6 +31,17 @@ impl Environment for FuzzEnvironment {
         ))
     }
 
+    fn read_credential_file(&self, _path: &Path) -> io::Result<Vec<u8>> {
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no files while fuzzing",
+        ))
+    }
+
+    fn file_mode(&self, _path: &Path) -> Option<u32> {
+        None
+    }
+
     fn platform(&self) -> Platform {
         Platform::Unix
     }
