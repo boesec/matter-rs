@@ -1,0 +1,23 @@
+Package: matter-rs-otbr
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: matter-rs authors <noreply@users.noreply.github.com>
+Installed-Size: @SIZE@
+Depends: default-dbus-system-bus | dbus-system-bus
+Suggests: matter-rs, ipset, iptables
+Section: net
+Priority: optional
+Homepage: https://github.com/boesec/matter-rs
+Description: Thread border router agent for matter-rs
+ OpenThread's border router agent (otbr-agent), which drives a Thread radio
+ stick (RCP firmware) and routes between the Thread network and the LAN. It is
+ the optional companion of matter-rs for a Thread network of its own, without
+ another vendor's border router. The binary is statically linked. It has a name,
+ a unit and a state directory of its own and can be installed beside
+ OpenThread's own package.
+ .
+ The web interface and the REST interface of the agent are not built in; it is
+ controlled over D-Bus, by root.
+ .
+ Installing the package starts nothing and enables nothing, and the agent never
+ forms or joins a Thread network by itself.

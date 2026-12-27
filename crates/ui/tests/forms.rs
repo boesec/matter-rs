@@ -364,6 +364,14 @@ async fn the_forms_show_exactly_the_keys_of_the_schemas_the_service_hands_out() 
         .property("adapters")
         .and_then(|adapters| adapters.property("any"))
         .expect("the schema of an adapter");
+    // A build with several adapter kinds has one alternative for each; `home` is of kind `mqtt`.
+    let adapter_schema = match adapter_schema.shape() {
+        Shape::Choice { variants } => variants
+            .into_iter()
+            .find(|variant| variant.property("url").is_some())
+            .expect("the alternative of the `mqtt` kind"),
+        _ => adapter_schema,
+    };
     let mut expected = Vec::new();
     schema_keys(adapter_schema, "", &mut expected, 0);
     assert!(

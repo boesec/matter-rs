@@ -69,6 +69,13 @@ cargo build --workspace
 The binary comes in several builds, with and without the MQTT adapter and the controller:
 [`doc/builds.md`](doc/builds.md) says what each one contains and is for.
 
+Devices can also come from a program of your own, in any language: with the feature
+`adapter-process` (off by default) the service starts the program and talks to it over its
+standard input and output, one JSON object per line.
+[`doc/process-adapter.md`](doc/process-adapter.md) is the contract;
+[`examples/process-adapter/lamp.py`](examples/process-adapter/lamp.py) is a complete adapter in
+Python without dependencies.
+
 The engine facade, the adapter contract and the bridge role also build without the standard
 library. That `no_std` tier is checked against a bare-metal target, which rustup installs with the
 pinned toolchain:
@@ -141,6 +148,10 @@ the unit and removes the service user and group, and a later install enables it 
 belonged to a user or group that no longer exists to `matter-rs`. If the old group number has been
 given to another group in the meantime, the package changes nothing there;
 `sudo chgrp -R matter-rs /etc/matter-rs` gives the configuration back to the service.
+
+**Thread border router agent (`.deb`, optional).** `matter-rs-otbr` brings OpenThread's border router
+agent for a Thread radio of your own. It is not needed for matter-rs, starts nothing when it is
+installed, and is described in [`doc/otbr-package.md`](doc/otbr-package.md).
 
 **Tarball (any Linux).** It holds the binary, the systemd unit, the example drop-in
 `config-write.conf.example`, the licence and this README.
@@ -297,13 +308,14 @@ docker run -d --name matter-rs --network host \
 
 The same checks run locally and in CI: format check, clippy with warnings as errors, tests, a type
 check of the fuzz crates, the `no_std` check above, a build of the binary with its default features, with only the bridge
-role and as the minimal controller, and a dependency check with [cargo-deny](https://github.com/EmbarkStudios/cargo-deny)
+role, as the bridge with programs and as the minimal controller, and a dependency check with [cargo-deny](https://github.com/EmbarkStudios/cargo-deny)
 (licences, advisories, duplicate crates, sources).
 The parsers we write have fuzz targets that run in a separate workflow, briefly on every push and
 for longer every night; see [crates/config/fuzz](crates/config/fuzz/README.md). The lines of the
 controller's control socket are fuzzed from `crates/matter-rs/fuzz` (target `control_lines`), the
 structures of its devices and the `set` messages for them from `crates/adapter-mqtt/fuzz`
-(target `mqtt_nodes`).
+(target `mqtt_nodes`), the lines of a program of the process adapter from
+`crates/adapter-process/fuzz` (target `process_line`).
 
 ```sh
 cargo install --locked cargo-deny   # once

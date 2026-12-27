@@ -1,0 +1,48 @@
+# systemd unit of the Thread border router agent. The package installs it disabled and stopped, and
+# it does nothing before it is configured: without /etc/matter-rs-otbr/agent.env the start is
+# skipped. That file holds the agent's arguments, for example:
+#
+#   OTBR_AGENT_OPTS=-I wpan0 -B eth0 spinel+hdlc+uart:///dev/ttyACM0?uart-baudrate=460800
+#
+# Arguments are visible to every user of the machine: never put a network key there. The agent
+# takes a network only over D-Bus, and keeps it in its state directory.
+
+[Unit]
+Description=Thread border router agent of matter-rs (OpenThread otbr-agent)
+Documentation=https://github.com/boesec/matter-rs/blob/master/doc/otbr-package.md
+ConditionPathExists=/etc/matter-rs-otbr/agent.env
+Requires=dbus.socket
+After=dbus.socket network.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/matter-rs-otbr/agent.env
+ExecStart=/usr/sbin/matter-rs-otbr-agent $OTBR_AGENT_OPTS
+KillMode=mixed
+Restart=on-failure
+RestartSec=5
+
+# The network with its keys. The path is compiled into the agent.
+StateDirectory=matter-rs-otbr
+StateDirectoryMode=0700
+UMask=0077
+
+# The agent creates the Thread interface, sets addresses and routes and uses raw sockets, so it runs
+# as root, but only with the capabilities for that. The radio and /dev/net/tun are devices, hence no
+# PrivateDevices.
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

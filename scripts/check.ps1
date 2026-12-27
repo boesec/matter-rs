@@ -41,6 +41,7 @@ $steps = @(
     # on the pinned toolchain: an API change that breaks a fuzz target fails here, not only in
     # CI's fuzz workflow.
     @{ Name = 'fuzz-adapter-mqtt'; Args = @('check', '--manifest-path', 'crates/adapter-mqtt/fuzz/Cargo.toml', '--bins') },
+    @{ Name = 'fuzz-adapter-process'; Args = @('check', '--manifest-path', 'crates/adapter-process/fuzz/Cargo.toml', '--bins') },
     @{ Name = 'fuzz-config';       Args = @('check', '--manifest-path', 'crates/config/fuzz/Cargo.toml', '--bins') },
     @{ Name = 'fuzz-ui-core';      Args = @('check', '--manifest-path', 'crates/ui-core/fuzz/Cargo.toml', '--bins') },
     @{ Name = 'fuzz-paa';          Args = @('check', '--manifest-path', 'crates/paa/fuzz/Cargo.toml', '--bins') },
@@ -60,6 +61,10 @@ $steps = @(
     # schema export), which must be refused clearly. Tests that need an optional feature are gated on it.
     @{ Name = 'role-bridge-clippy'; Args = @('clippy', '-p', 'matter-rs', '-p', 'matter-rs-config', '--no-default-features', '--features', 'role-bridge', '--all-targets', '--', '-D', 'warnings') },
     @{ Name = 'role-bridge-test';   Args = @('test', '-p', 'matter-rs', '-p', 'matter-rs-config', '--no-default-features', '--features', 'role-bridge') },
+    # The bridge with programs, the bridge whose devices come from the process adapter and not
+    # from MQTT, is a build of its own: it is linted here, tests included. Its tests run with
+    # every feature in the workspace test run above.
+    @{ Name = 'bridge-with-programs-clippy'; Args = @('clippy', '-p', 'matter-rs', '-p', 'matter-rs-config', '--no-default-features', '--features', 'role-bridge,adapter-process', '--all-targets', '--', '-D', 'warnings') },
     # The workspace test run builds the engine with its controller, because it turns every
     # feature on. A bridge build has none: fewer sessions, a smaller timer queue and no
     # controller code. The engine's tests run in that build here.

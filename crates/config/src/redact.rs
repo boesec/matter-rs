@@ -47,9 +47,11 @@ enum SecretKind {
 /// Whether the value at `path` is a secret.
 fn secret_kind(path: &[&str]) -> Option<SecretKind> {
     match path {
-        ["node", "passcode"] | ["management", "token"] | ["adapters", _, "password"] => {
-            Some(SecretKind::Value)
-        }
+        ["node", "passcode"]
+        | ["management", "token"]
+        | ["adapters", _, "password"]
+        // The environment of a program a process adapter starts.
+        | ["adapters", _, "env", _] => Some(SecretKind::Value),
         ["adapters", _, "url"] => Some(SecretKind::UrlWithCredentials),
         _ => None,
     }
@@ -668,6 +670,13 @@ list = [1, \"two\", { three = 3 }]
             paths
                 .iter()
                 .any(|path| path == &["adapters", "*", "password"]),
+            "{paths:?}"
+        );
+        #[cfg(feature = "adapter-process")]
+        assert!(
+            paths
+                .iter()
+                .any(|path| path == &["adapters", "*", "env", "*"]),
             "{paths:?}"
         );
         for path in &paths {

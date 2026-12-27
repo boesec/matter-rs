@@ -92,6 +92,7 @@ run_tests test test --workspace --all-features
 # the pinned toolchain: an API change that breaks a fuzz target fails here, not only in CI's
 # fuzz workflow.
 run fuzz-adapter-mqtt check --manifest-path crates/adapter-mqtt/fuzz/Cargo.toml --bins
+run fuzz-adapter-process check --manifest-path crates/adapter-process/fuzz/Cargo.toml --bins
 run fuzz-config check --manifest-path crates/config/fuzz/Cargo.toml --bins
 run fuzz-ui-core check --manifest-path crates/ui-core/fuzz/Cargo.toml --bins
 run fuzz-paa check --manifest-path crates/paa/fuzz/Cargo.toml --bins
@@ -114,6 +115,11 @@ run role-bridge-clippy clippy -p matter-rs -p matter-rs-config --no-default-feat
     --features role-bridge --all-targets -- -D warnings
 run_tests role-bridge-test test -p matter-rs -p matter-rs-config --no-default-features \
     --features role-bridge
+# The bridge with programs, the bridge whose devices come from the process adapter and not
+# from MQTT, is a build of its own: it is linted here, tests included. Its tests run with
+# every feature in the workspace test run above.
+run bridge-with-programs-clippy clippy -p matter-rs -p matter-rs-config --no-default-features \
+    --features role-bridge,adapter-process --all-targets -- -D warnings
 # The workspace test run builds the engine with its controller, because it turns every
 # feature on. A bridge build has none: fewer sessions, a smaller timer queue and no
 # controller code. The engine's tests run in that build here.

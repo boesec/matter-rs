@@ -370,6 +370,9 @@ fn features_matches_cfg() {
     if cfg!(feature = "mqtt-tls") {
         expected.push("mqtt-tls");
     }
+    if cfg!(feature = "adapter-process") {
+        expected.push("adapter-process");
+    }
     if cfg!(feature = "journald") {
         expected.push("journald");
     }
@@ -400,6 +403,7 @@ fn features_matches_cfg() {
         feature = "role-bridge",
         feature = "role-controller",
         feature = "adapter-mqtt",
+        feature = "adapter-process",
         feature = "schema"
     )),
     ignore = "the committed documents describe a build with every role and adapter"

@@ -438,7 +438,7 @@ fn a_bridge_without_a_source_of_devices_starts_and_says_so_once() {
         .collect();
     assert_eq!(said.len(), 1, "{}", output.join("\n"));
     assert!(said[0].contains("WARN"), "{}", said[0]);
-    let reason = if cfg!(feature = "adapter-mqtt") {
+    let reason = if cfg!(any(feature = "adapter-mqtt", feature = "adapter-process")) {
         "no adapter is configured"
     } else {
         "this build contains no adapter"
@@ -4019,5 +4019,252 @@ mod controller {
             assert!(words::failure(failure).contains("bridge mode"));
             drop(service.kill());
         }
+    }
+}
+
+/// The process adapter in the running service: a program of the user's as the source of the
+/// bridge's devices. The tests start Python programs and read `/proc`, so they run on Linux.
+#[cfg(all(target_os = "linux", feature = "adapter-process"))]
+mod process_adapter {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::{
+        NO_SOURCE, PASSCODE, READY, START_TIMEOUT, STOP_TIMEOUT, Service, controller_mode, scratch,
+        write_config, write_private,
+    };
+
+    /// What the adapter logs when its program has announced its devices.
+    const PROGRAM_READY: &str = "process/lamp: the program is ready with 1 devices";
+
+    fn python() -> PathBuf {
+        let path = std::env::var_os("PATH").expect("PATH is set");
+        std::env::split_paths(&path)
+            .map(|directory| directory.join("python3"))
+            .find(|candidate| candidate.is_file())
+            .expect("these tests need `python3` on the PATH")
+    }
+
+    /// The reference adapter of the repository.
+    fn lamp() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/process-adapter/lamp.py")
+    }
+
+    /// The processes that have `needle` among their arguments.
+    fn processes_with(needle: &Path) -> Vec<u32> {
+        let needle = needle.to_str().expect("a path in UTF-8").as_bytes();
+        fs::read_dir("/proc")
+            .expect("read /proc")
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+            .filter(|pid| *pid != std::process::id())
+            .filter(|pid| {
+                fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|arguments| {
+                    arguments
+                        .windows(needle.len())
+                        .any(|window| window == needle)
+                })
+            })
+            .collect()
+    }
+
+    /// Waits until no process has `needle` among its arguments.
+    fn wait_until_gone(needle: &Path) {
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        while !processes_with(needle).is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "a program is left behind: {:?}",
+                processes_with(needle)
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A program that writes down what it was started with (its open files and the names of
+    /// its environment variables), says a line on its standard error, and then is the
+    /// reference adapter.
+    const PROBE: &str = r#"
+import json, os, runpy, sys
+out, lamp = sys.argv[1], sys.argv[2]
+files = []
+for name in os.listdir("/proc/self/fd"):
+    try:
+        os.readlink("/proc/self/fd/" + name)
+    except OSError:
+        continue  # the descriptor the listing itself used
+    files.append(int(name))
+seen = {"files": sorted(files), "environment": sorted(os.environ), "token": os.environ.get("TOKEN")}
+with open(out + ".tmp", "w") as file:
+    json.dump(seen, file)
+os.replace(out + ".tmp", out)
+print("probe \x1b[31mdone", file=sys.stderr, flush=True)
+sys.argv = [lamp]
+runpy.run_path(lamp, run_name="__main__")
+"#;
+
+    fn seen(path: &Path) -> serde_json::Value {
+        let deadline = Instant::now() + START_TIMEOUT;
+        loop {
+            if let Ok(text) = fs::read_to_string(path) {
+                return serde_json::from_str(&text).expect("what the probe wrote is JSON");
+            }
+            assert!(Instant::now() < deadline, "the probe wrote nothing");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A bridge whose only source of devices is a program: the reference adapter's lamp comes
+    /// onto the node, nothing is said about a missing source, the program is given the
+    /// environment of its table and its three standard streams and nothing else of the
+    /// service, what it writes to its standard error is in the log, escaped, and it ends
+    /// with the service.
+    #[test]
+    fn a_program_feeds_the_bridge_and_gets_nothing_of_the_service() {
+        const TOKEN: &str = "token-SECRET-4711";
+        let directory = scratch("process");
+        let probe = directory.join("probe.py");
+        fs::write(&probe, PROBE).unwrap();
+        let python = python();
+
+        // What a program that this test starts itself finds open: its standard streams, and
+        // whatever the test runner handed down to this test.
+        let baseline_file = directory.join("baseline.json");
+        let status = Command::new(&python)
+            .arg(&probe)
+            .arg(&baseline_file)
+            .arg(lamp())
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("run the probe");
+        assert!(status.success(), "{status}");
+        let baseline = seen(&baseline_file);
+
+        let seen_file = directory.join("seen.json");
+        let config = write_config(&directory, "text", "info");
+        let base = fs::read_to_string(&config).unwrap();
+        write_private(
+            &config,
+            &format!(
+                "{base}\n[adapters.lamp]\nkind = \"process\"\ncommand = {python:?}\n\
+                 args = [{probe:?}, {seen_file:?}, {:?}]\n\n\
+                 [adapters.lamp.env]\nLANG = \"C.UTF-8\"\nTOKEN = {{ env = \"LAMP_TOKEN\" }}\n",
+                lamp()
+            ),
+        );
+        let service = Service::start_with_env(
+            &config,
+            &[
+                ("LAMP_TOKEN", TOKEN),
+                ("OTHER_SECRET_OF_THE_SERVICE", "other-SECRET-0815"),
+            ],
+        );
+        service.wait_for(READY, START_TIMEOUT);
+        service.wait_for(PROGRAM_READY, START_TIMEOUT);
+        let said = service.wait_for("process/lamp: program: probe", START_TIMEOUT);
+        assert!(said.contains(r"probe \u{1b}[31mdone"), "{said}");
+
+        let seen = seen(&seen_file);
+        assert_eq!(seen["environment"], serde_json::json!(["LANG", "TOKEN"]));
+        assert_eq!(seen["token"], TOKEN);
+        // Nothing the service has open (its state, its sockets, its log, the pipes of other
+        // programs) reached the program.
+        assert_eq!(seen["files"], baseline["files"], "{seen} / {baseline}");
+        let files = seen["files"].as_array().unwrap();
+        for stream in 0..3 {
+            assert!(files.contains(&serde_json::json!(stream)), "{seen}");
+        }
+        assert_eq!(processes_with(&seen_file).len(), 1);
+
+        service.signal("TERM");
+        let (status, lines, _) = service.wait_exit(STOP_TIMEOUT);
+        let output = lines.join("\n");
+        assert_eq!(status.code(), Some(0), "{output}");
+        assert!(
+            output.contains("process/lamp: the program stopped"),
+            "{output}"
+        );
+        assert!(!output.contains(NO_SOURCE), "{output}");
+        // The service warns about descriptors it was handed itself, and only about those.
+        assert_eq!(
+            output.contains("inherits"),
+            baseline["files"] != serde_json::json!([0, 1, 2]),
+            "{output}"
+        );
+        for secret in [TOKEN, "other-SECRET-0815", &PASSCODE.to_string()] {
+            assert!(!output.contains(secret), "{output}");
+        }
+        wait_until_gone(&seen_file);
+    }
+
+    /// A reload starts a program that was added to the configuration and ends one that was
+    /// taken out, with its devices.
+    #[test]
+    fn a_reload_starts_and_ends_programs() {
+        let directory = scratch("process-reload");
+        let state = directory.join("lamp-state");
+        let config = write_config(&directory, "text", "info");
+        let base = fs::read_to_string(&config).unwrap();
+        let with_lamp = format!(
+            "{base}\n[adapters.lamp]\nkind = \"process\"\ncommand = {:?}\nargs = [{:?}, {state:?}]\n",
+            python(),
+            lamp()
+        );
+
+        let service = Service::start(&config);
+        service.wait_for(READY, START_TIMEOUT);
+        assert!(processes_with(&state).is_empty());
+
+        write_private(&config, &with_lamp);
+        service.signal("HUP");
+        service.wait_for(PROGRAM_READY, START_TIMEOUT);
+        assert_eq!(processes_with(&state).len(), 1);
+
+        write_private(&config, &base);
+        service.signal("HUP");
+        service.wait_for("adapter process/lamp removed", START_TIMEOUT);
+        wait_until_gone(&state);
+
+        // And once more: the program is started afresh, and ends with the service.
+        write_private(&config, &with_lamp);
+        service.signal("HUP");
+        service.wait_for_lines(&[PROGRAM_READY], 2, START_TIMEOUT);
+        service.signal("TERM");
+        let (status, lines, _) = service.wait_exit(STOP_TIMEOUT);
+        let output = lines.join("\n");
+        assert_eq!(status.code(), Some(0), "{output}");
+        // Without an adapter the bridge said that it has no source; a controller has one.
+        assert_eq!(
+            output.matches(NO_SOURCE).count(),
+            usize::from(!controller_mode()),
+            "{output}"
+        );
+        wait_until_gone(&state);
+    }
+
+    /// A table the adapter cannot use is a start-up error that names the key and nothing
+    /// that was started.
+    #[test]
+    fn a_program_without_an_absolute_path_is_a_start_up_error() {
+        let directory = scratch("process-relative");
+        let config = write_config(&directory, "text", "info");
+        let base = fs::read_to_string(&config).unwrap();
+        write_private(
+            &config,
+            &format!("{base}\n[adapters.lamp]\nkind = \"process\"\ncommand = \"lamp.py\"\n"),
+        );
+        let (code, text) =
+            super::run_once(super::matter_rs().arg("run").arg("--config").arg(&config));
+        assert_eq!(code, Some(1), "{text}");
+        assert!(
+            text.contains("`adapters.lamp.command` must be an absolute path"),
+            "{text}"
+        );
     }
 }

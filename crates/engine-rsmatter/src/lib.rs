@@ -70,7 +70,7 @@
 //! # The rs-matter pin and how to upgrade it
 //!
 //! The workspace manifest pins `rs-matter` and `rs-matter-macros` to one git revision of the
-//! fork <https://github.com/boesec/rs-matter>: `f59ccdd24a60413a5d3a6d641e24404d2080468a`, the
+//! fork <https://github.com/boesec/rs-matter>: `cb26a9d83d3f49201f50ccc030340d9f37567f02`, the
 //! head of its branch `matter-rs`. That is `a6785099f09055d57bb6185b69c4f67f34b3daf3` of
 //! 2026-12-22 of <https://github.com/project-chip/rs-matter>, 0.5.1 plus the unreleased changes
 //! up to that commit, with the fork's own changes merged on top. "Why a fork" below lists
@@ -83,7 +83,8 @@
 //! enabled and nothing else: in particular not `send-sync`, which upstream marks as work in
 //! progress, and not `groups`, `case-resumption` or a `large-buffers-*` feature. The workspace
 //! adds `persistent-subscriptions`; "Restarts" below says what it does and why the other one
-//! stays off. It also adds `max-changed-attrs-256`, see the upgrade to `399761c` below.
+//! stays off. It also adds `max-changed-attrs-256`, see the upgrade to `399761c` below, and
+//! `max-fabrics-16` with `max-sessions-64`, see "Fabrics" below.
 //! The feature `controller` of this crate adds `max-sessions-256` and
 //! `max-mdns-resolves-16`; the feature `groups` adds rs-matter's `groups` with its largest
 //! tables, see "Groups" below. `cargo deny` allows the fork as the only git source.
@@ -96,7 +97,7 @@
 //! <https://github.com/project-chip/rs-matter/issues/721>). The branch
 //! `feat/max-sessions-256` adds the
 //! Cargo features `max-sessions-128` and `max-sessions-256` and changes nothing for a build
-//! that does not select them. A build with `controller` has 256 sessions, one without keeps 16;
+//! that does not select them. A build with `controller` has 256 sessions, one without 64;
 //! the module `matter` asserts both at compile time. The branch `feat/parallel-mdns-resolve`
 //! does the same for the DNS-SD lookups of operational nodes, of which upstream has one in
 //! progress at a time: a build with `controller` has 16, one without keeps one, asserted at
@@ -124,6 +125,7 @@
 //! | `fix/persist-fabric-label` | The label that `UpdateFabricLabel` sets is stored; a label that is too long no longer empties the one before it |
 //! | `fix/persist-during-report` | The stored record of a subscription stays when another subscription comes or goes while a report to its subscriber is under way |
 //! | `feat/case-fallback-address` | An address of a peer that stays silent holds up the next one for about a second, not for all retransmissions: those go to the next address as well |
+//! | `fix/mdns-frees-receive-buffer` | An mDNS query during an announcement no longer holds up the receiving of Matter messages until the announcement is over |
 //!
 //! The pin goes back to upstream with the first upgrade to a revision that has all of them.
 //!
@@ -443,6 +445,18 @@
 //!   a time answers other controllers with "busy" for those seconds.
 //! - Only for CASE over UDP, and for two addresses at a time: the one whose turn it is and
 //!   the next. The address an answer came from (see `e421c4d`) is the last of them.
+//!
+//! **The fork's `f59ccdd` to its `cb26a9d` (2026-12-27).** No upstream change; one more change
+//! of the fork, in the built-in mDNS responder. It kept the only receive buffer while it waited
+//! to answer a query, and an announcement kept it waiting from its first packet to its last,
+//! random delays included. Every fabric is one more service to announce, so with five of them
+//! Matter messages waited up to 1.5 seconds after a start, when all controllers come back, and
+//! up to a second whenever the services changed. Now the socket is locked for one packet at a
+//! time and no buffer is held during a delay: the same messages wait for up to 0.25 seconds
+//! after a start (measured on a desktop machine), which are taken to be the handshakes of all
+//! controllers on one thread. A query that asks for the types of all services along with
+//! something else is answered without the random delay. No API this crate uses changed; the
+//! log lines that moved name services and addresses only, at `trace`.
 //! - `Matter` is larger by 80 bytes, and every open exchange by 32. No API this crate uses
 //!   changed. Two log lines were added, both with addresses only.
 //!
@@ -922,13 +936,35 @@
 //!   once (see the upgrade to `399761c`).
 //! - With the feature `groups`, a group has at most 5 endpoints of this node and a fabric at
 //!   most 32 groups and 5 group key sets: rs-matter's largest tables (see "Groups").
-//! - 5 fabrics and 15 subscriptions are compile-time limits of rs-matter's defaults, and so are
-//!   16 sessions and one DNS-SD lookup of an operational node at a time, or 256 and 16 with
-//!   the feature `controller`. The
-//!   endpoint capacity is a run-time number ([`RsMatterEngine::with_endpoint_capacity`],
+//! - 16 fabrics and 48 subscriptions are compile-time limits, and so are 64 sessions and one
+//!   DNS-SD lookup of an operational node at a time, or 256 and 16 with the feature
+//!   `controller` (see "Fabrics" below). The endpoint capacity is a run-time number ([`RsMatterEngine::with_endpoint_capacity`],
 //!   [`DEFAULT_ENDPOINT_CAPACITY`] when it is not set): it bounds what the product may add and
 //!   reserves no memory, an endpoint costs memory only once it exists. An add beyond it fails
 //!   with [`matter_rs_engine::Error::CapacityExceeded`] and leaves the node as it was.
+//!
+//! # Fabrics
+//!
+//! A node takes 16 fabrics. rs-matter's default is five, the least the specification allows,
+//! and that is soon used up: every ecosystem takes a place, the controller's own fabric takes
+//! one, and an iPhone was seen to begin a second fabric over the operational session of its
+//! first. What follows from the number:
+//!
+//! - **Subscriptions.** rs-matter makes room for three on each fabric, 48. A fabric may have
+//!   more while there is room; when the table is full, one with more than its share gives way.
+//! - **Sessions.** Matter grants each fabric three. A build without the controller has 64,
+//!   four for each; rs-matter's default of 16 would be one. With the controller it is 16 of
+//!   256 for each. Until the table is full a fabric may have any number.
+//! - **A full table** takes `AddTrustedRootCertificate` and answers `AddNOC` with the status
+//!   `TableFull`, as the specification has it. `CommissionedFabrics` equal to
+//!   `SupportedFabrics` tells a commissioner before.
+//! - **Stored state.** No key depends on the number: fabrics are stored under their index (1
+//!   to 254), subscriptions from a fixed key on, one key each, in a range for 2048 of them. The
+//!   state of a build with five fabrics is a state of this one
+//!   (`tests/vectors/state-five-fabrics.txt` is one).
+//! - **Back to a build with five.** Such a build loads the five fabrics with the lowest indices
+//!   and leaves the records of the others alone, so they are there again after the next update.
+//!   Until then their ecosystems do not reach the node, and it takes no new fabric.
 //!
 //! # Nodes with many endpoints
 //!
@@ -970,7 +1006,7 @@
 //! # Secrets
 //!
 //! No log line of this crate contains the passcode, the pairing code or key material. rs-matter's
-//! log statements are audited at every pinned revision (last at `f59ccdd`): the only ones that
+//! log statements are audited at every pinned revision (last at `cb26a9d`): the only ones that
 //! print the pairing code or the QR text are `Matter::print_standard_qr_text`,
 //! `print_standard_qr_code` and `print_standard_nfc_ndef`, which this crate never calls; the
 //! commissioning data's `Debug` output is rs-matter's redacting `CryptoSensitive` wrapper.
@@ -1051,6 +1087,8 @@ mod controller_on_rsmatter;
 mod engine;
 mod error;
 mod events;
+#[cfg(test)]
+mod fabrics_on_rsmatter;
 #[cfg(test)]
 mod flood;
 #[cfg(test)]

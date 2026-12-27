@@ -1,0 +1,54 @@
+[package]
+name = "matter-rs-adapter-process"
+description = "Process adapter of matter-rs: a program the service starts and supervises feeds the bridge over JSON lines on standard input and output."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[features]
+default = []
+# Feeds a bridge: the protocol and the adapter itself. Selected by the binary's `role-bridge`
+# feature. Without it the crate holds the configuration types only.
+role-bridge = [
+    "dep:matter-rs-bridge",
+    "matter-rs-adapter-api/role-bridge",
+    "dep:log",
+    "dep:serde_json",
+    "dep:tokio",
+    "dep:rustix",
+]
+
+[dependencies]
+matter-rs-engine = { workspace = true, features = ["std"] }
+matter-rs-bridge = { workspace = true, features = ["std"], optional = true }
+matter-rs-adapter-api = { workspace = true, features = ["std"] }
+log = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true, optional = true }
+schemars = { workspace = true }
+# The adapter runs on tokio: the child process and its pipes, the timers of the protocol, the
+# task that writes to the program.
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros", "process", "io-util"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+# Ends the program together with everything it started: a signal to its process group, without
+# unsafe code. Already in the dependency graph through async-io.
+rustix = { workspace = true, optional = true }
+
+[dev-dependencies]
+matter-rs-engine = { workspace = true, features = ["std", "testing"] }
+matter-rs-adapter-api = { workspace = true, features = ["std", "role-bridge", "testing"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "macros", "process", "io-util", "test-util"] }
+serde_json = { workspace = true }
+toml = { workspace = true }
+proptest = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+# The tests ask whether a process still exists.
+rustix = { workspace = true }
+
+[lints]
+workspace = true

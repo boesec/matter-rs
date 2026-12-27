@@ -1,0 +1,17 @@
+#!/bin/sh
+# Installs without side effects: the unit is neither enabled nor started. An upgrade restarts the
+# agent only if it is running.
+set -e
+
+case "$1" in
+    configure)
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+            if [ -n "$2" ]; then
+                systemctl try-restart matter-rs-otbr.service || true
+            fi
+        fi
+        ;;
+esac
+
+exit 0

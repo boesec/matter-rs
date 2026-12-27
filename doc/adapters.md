@@ -17,6 +17,10 @@ An adapter crate is named `matter-rs-adapter-<name>`, lives in `crates/adapter-<
 on the three crates above and on nothing above them, and is compiled into the service by the
 Cargo feature `adapter-<name>`. Adapters are never loaded at run time.
 
+This guide is about adapters written in Rust. An adapter in another language is a program that
+the process adapter starts and talks to over JSON lines; its contract is
+[process-adapter.md](process-adapter.md).
+
 ## 1. The model
 
 - **Instances.** One adapter kind can run several times, each with its own configuration: every

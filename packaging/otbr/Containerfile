@@ -1,0 +1,9 @@
+# Tools for building the package matter-rs-otbr. The compiler and everything that ends up in the
+# package are not from here: fetch.sh gets them by hash (pin.env). What Debian provides are the
+# tools around them (CMake, Ninja, Meson, dpkg-deb).
+ARG BASE=docker.io/library/debian:trixie@sha256:a6a49c76a9f57125e5351d1fabd20e68b6ee5a0d4a2346dc95e793f240f081c9
+FROM ${BASE}
+RUN apt-get update -qq \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+        ca-certificates cmake curl file git meson ninja-build pkg-config python3 unzip xz-utils \
+    && rm -rf /var/lib/apt/lists/*

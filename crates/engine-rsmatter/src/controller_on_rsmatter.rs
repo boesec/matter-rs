@@ -932,7 +932,7 @@ fn the_node_view_ignores_the_controller_fabric() {
         block_on(node.commissioning_state()).unwrap(),
         UNCOMMISSIONED
     );
-    assert_eq!(node.capabilities().max_fabrics, Some(4));
+    assert_eq!(node.capabilities().max_fabrics, Some(15));
 
     let controller = block_on(
         ControllerFixture::engine(&fixture).start_controller(fixture.identity(), fixture.trust()),

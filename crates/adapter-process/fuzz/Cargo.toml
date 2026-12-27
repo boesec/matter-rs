@@ -1,0 +1,30 @@
+[package]
+name = "matter-rs-adapter-process-fuzz"
+description = "Fuzz target of the process adapter's parser: the lines a program writes to the service, run with cargo-fuzz."
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+matter-rs-adapter-process = { path = "..", features = ["role-bridge"] }
+matter-rs-bridge = { path = "../../bridge", features = ["std"] }
+matter-rs-engine = { path = "../../engine", features = ["std", "testing"] }
+serde_json = "1.0"
+tokio = { version = "1", features = ["rt"] }
+
+# A workspace of its own: the fuzz crate needs a nightly toolchain and libFuzzer, so it stays
+# out of the main workspace (which also lists it under `exclude`).
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "process_line"
+path = "fuzz_targets/process_line.rs"
+test = false
+doc = false
+bench = false
