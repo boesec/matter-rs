@@ -46,5 +46,9 @@ serde_json = { workspace = true }
 toml = { workspace = true }
 proptest = { workspace = true }
 
+[target.'cfg(unix)'.dev-dependencies]
+# The tests ask whether a process still exists.
+rustix = { workspace = true }
+
 [lints]
 workspace = true

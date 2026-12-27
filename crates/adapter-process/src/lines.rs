@@ -11,6 +11,8 @@ pub(crate) enum TooLong {
     /// Reading ends with [`LineError::TooLong`].
     Fail,
     /// The start of the line, as long as the bound, is the line; the rest of it is dropped.
+    /// Every piece of the rest that is read comes as an empty line, so that the reader never
+    /// reads more than one piece without returning.
     Cut,
 }
 
@@ -85,8 +87,14 @@ impl<R: AsyncRead + Unpin> LineReader<R> {
             }
             self.searched = self.buffer.len();
             if self.dropping {
+                // One piece of the rest was read and is dropped. The caller hears of it, so
+                // that it is the caller who decides how fast a line without end is read.
+                let dropped = !self.buffer.is_empty();
                 self.buffer.clear();
                 self.searched = 0;
+                if dropped {
+                    return Ok(Some(Vec::new()));
+                }
             } else if self.buffer.len() > self.max {
                 match self.too_long {
                     TooLong::Fail => return Err(LineError::TooLong),
@@ -163,6 +171,14 @@ mod tests {
         input.extend_from_slice(&[b'y'; 9]);
         let (found, failed) = lines(&input, 8, TooLong::Cut).await;
         assert!(!failed);
+        // The rest of the first line comes as empty lines, a few thousand bytes each.
+        let pieces = found.iter().filter(|line| line.is_empty()).count();
+        assert!((1..=20_000 / 8).contains(&pieces), "{pieces}");
+        let found: Vec<&[u8]> = found
+            .iter()
+            .map(Vec::as_slice)
+            .filter(|line| !line.is_empty())
+            .collect();
         assert_eq!(found, [&b"xxxxxxxx"[..], b"next", b"yyyyyyyy"]);
     }
 
@@ -181,8 +197,13 @@ mod tests {
         let mut reader = LineReader::new(reader, 64, TooLong::Cut);
         assert_eq!(reader.next().await.unwrap().unwrap().len(), 64);
         // Four megabytes later nothing has piled up.
-        assert!(reader.next().await.unwrap().is_none());
-        assert!(reader.buffer.capacity() <= 64 + 2 * super::CHUNK_BYTES);
+        let mut pieces = 0;
+        while let Some(piece) = reader.next().await.unwrap() {
+            assert!(piece.is_empty());
+            assert!(reader.buffer.capacity() <= 64 + 2 * super::CHUNK_BYTES);
+            pieces += 1;
+        }
+        assert!(pieces >= 4096 * 1024 / super::CHUNK_BYTES - 1, "{pieces}");
         writing.await.unwrap();
     }
 

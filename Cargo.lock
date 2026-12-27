@@ -2397,6 +2397,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "matter-rs-adapter-process"
+version = "0.0.0"
+dependencies = [
+ "log",
+ "matter-rs-adapter-api",
+ "matter-rs-bridge",
+ "matter-rs-engine",
+ "proptest",
+ "rustix",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml 1.1.8+spec-1.1.0",
+]
+
+[[package]]
 name = "matter-rs-bridge"
 version = "0.0.0"
 dependencies = [

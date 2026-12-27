@@ -472,6 +472,14 @@ impl Session {
                             return End::Failed(error);
                         }
                         read_at = rate.next();
+                        // The time the service makes the program wait is not the program's:
+                        // its answer to a ping stands in the line behind what it wrote before.
+                        let now = Instant::now();
+                        if let Some((_, deadline)) = &mut self.awaited_pong
+                            && read_at > now
+                        {
+                            *deadline += read_at - now;
+                        }
                     }
                     Ok(None) => return End::OutputClosed,
                     Err(LineError::TooLong) => {
@@ -671,6 +679,27 @@ impl Session {
             reachable,
         } = announcement;
         let key = spec.key.clone();
+        // The same device as before, as after a restart of the program: it stays on the node
+        // as it is and takes the values of the announcement. Controllers see values change,
+        // not a device leave and come back.
+        if let Some(handle) = self.ctx.devices().get(&key)
+            && handle.confirms_commands() == confirm
+            && handle.spec().is_ok_and(|kept| *kept == spec)
+            && initial
+                .iter()
+                .all(|(part, attribute, _)| !initial.is_unknown(part, attribute))
+        {
+            for (part, attribute, value) in initial.iter() {
+                if let Err(error) = handle.set(part, attribute, value.clone()).await {
+                    self.refuse_operation("a value", &key, &error.into());
+                }
+            }
+            log::debug!("{}: device `{key}` announced again, unchanged", self.id);
+            self.announced.insert(key.clone());
+            self.reachable.insert(key, reachable);
+            self.settle_reachability(&handle).await;
+            return;
+        }
         let options = DeviceOptions::new().with_confirm_commands(confirm);
         match self.ctx.devices().add_with(spec, initial, options).await {
             Ok(handle) => {
