@@ -14,16 +14,17 @@ the [configuration reference](config.md); this document says what they mean on t
 
 Every MQTT adapter instance presents the bridge on its broker as one mqtt-smarthome instance with
 the name `<name>` (`name` of the adapter table, default `matter`). It implements sections 3, 4, 5
-and 6 of the specification and states `spec` `2.0` in its `info`.
+and 6 of the specification, publishes the statistics of section 7, and states `spec` `2.0` in its `info`.
 
 | Topic | Retained | Payload | Meaning |
 |---|---|---|---|
 | `<name>/connected` | yes | plain `0`, `1` or `2` | `0`: not connected to the broker (set by the Last Will and published on a clean stop); `1`: connected, the Matter node is not running; `2`: connected and the node runs (section 3.1) |
-| `<name>/info` | yes | JSON object | `name` `matter-rs`, `version` (the matter-rs version), `spec` `2.0`, `host`, `pid`, `started` (ISO 8601, UTC), `maintenance` `false`, `matter` `{ "vendor_id", "product_id" }` (section 6; `host` is left out when the host name is unknown) |
+| `<name>/info` | yes | JSON object | `name` `matter-rs`, `version` (the matter-rs version), `spec` `2.0`, `host`, `pid`, `started` (ISO 8601, UTC), `maintenance` (`true` while the instance publishes its [statistics](#12-the-statistics-of-the-service)), `matter` `{ "vendor_id", "product_id" }` (section 6; `host` is left out when the host name is unknown) |
 | `<name>/status/commissioning/commissioned` | yes | status object with a boolean | Whether the node is part of at least one fabric |
 | `<name>/status/commissioning/window_open` | yes | status object with a boolean | Whether a commissioning window is open |
 | `<name>/status/commissioning/fabric_count` | yes | status object with an integer | How many fabrics the node is part of |
 | `<name>/status/devices/<id>/reachable` | yes | status object with a boolean | Whether the bridged device `<id>` (the `[devices.<id>]` table) is reachable, as the bridge reports it to controllers |
+| `<name>/maintenance/stats` | yes | JSON object | The [statistics of the service](#12-the-statistics-of-the-service), every 60 seconds |
 
 In controller mode the instance has more items, one set per commissioned device; see
 [The devices of the controller](#6-the-devices-of-the-controller).
@@ -34,7 +35,7 @@ unchanged. With `json_payloads = false` the same items carry plain values. `conn
 plain.
 
 Everything is published with QoS 0 (section 4). On every broker connect the instance publishes
-`connected`, `info`, the commissioning items and every device's `reachable`, so that the broker's
+`connected`, `info`, the commissioning items, every device's `reachable` and the statistics, so that the broker's
 retained state is complete after a reconnect (section 3.2). On a clean stop it publishes
 `connected` `0` before it disconnects; the Last Will publishes the same `0` when the connection
 is lost.
@@ -83,6 +84,56 @@ adapter table the instance takes requests for that from the broker:
   (section 3.3).
 
 The instance has no other `set` item.
+
+### 1.2 The statistics of the service
+
+`<name>/maintenance/stats` carries what a dashboard wants to know about the service, as one
+retained JSON object (section 7 of the specification). It is a plain object also with
+`json_payloads = true`, and stays one with `false`:
+
+```json
+{
+  "rss": 9216000,
+  "cpu": 0.4,
+  "uptime": 86412,
+  "ts": 1798355400000,
+  "fabrics": 2,
+  "endpoints": 14,
+  "endpoints_max": 32,
+  "nodes": 3,
+  "nodes_reachable": 2,
+  "adapters": 2,
+  "adapters_healthy": 2
+}
+```
+
+| Field | Meaning | Absent |
+|---|---|---|
+| `rss` | Resident memory of the process in bytes | when the system does not tell, as on everything but Linux |
+| `cpu` | Processor time the process used since the message before, in percent of one core with one decimal; more than 100 when several cores were busy | as `rss`; also when less than a second has passed to compute it over, usually in the first message after a start |
+| `uptime` | Seconds since the service started its node | |
+| `ts` | When the object was made, in milliseconds since the epoch | |
+| `fabrics` | How many fabrics the node is part of, the same number as `status/commissioning/fabric_count` | while the state of the node is not known |
+| `endpoints` | How many endpoints the bridged devices take on the node; a composed device takes one for each part and one for itself | |
+| `endpoints_max` | How many they can take at most. The key `node.max_endpoints` counts the two endpoints of the bridge itself as well, so this is two less | |
+| `nodes` | In controller mode: how many devices the controller has, those that are not shown on the broker included | in bridge mode, and until the controller has loaded its devices |
+| `nodes_reachable` | How many of them answer | with `nodes` |
+| `adapters` | How many adapter instances the configuration has (`[adapters.<id>]` tables) | |
+| `adapters_healthy` | How many of them are healthy. The log and the management API say which one is not, and why | |
+
+- **The interval** is `stats_interval` in the adapter table, in seconds, 60 by default. The first
+  message comes with every broker connect, the next one a whole interval later. Nothing is
+  sent while the broker is away, and what was due meanwhile is not made up for.
+- **`stats_interval = 0`** switches the statistics off: nothing is published, the retained
+  message of an earlier run is deleted at the first connect, and `info.maintenance` is `false`.
+- **A value that is not known is left out**, never sent as zero. A reader takes every field as
+  optional and ignores fields it does not know: more may follow.
+- **Numbers only.** No node id, no fabric id, no address, no name and no reason of a failure is
+  in the object.
+- After a clean stop the last object stays on the broker; `<name>/connected` says that the
+  service is gone, and `ts` how old the numbers are.
+- The sessions and subscriptions of the controllers of the node are not in it: the Matter engine
+  does not count them for the service.
 
 ## 2. Devices read from the broker
 
@@ -1390,7 +1441,8 @@ stay.
 
 | Specification | matter-rs | Reason |
 |---|---|---|
-| Section 7, maintenance topics (`maintenance/set/loglevel`, `maintenance/set/restart`, `maintenance/stats`) | not provided; `info.maintenance` is `false` | They let anyone on the broker restart the service or change its log level; the service is managed by systemd or a container and its log level by the configuration. A later improvement may add them behind an option that is off by default. |
+| Section 7, the maintenance commands (`maintenance/set/loglevel`, `maintenance/set/restart`) | not provided: the instance does not subscribe to them, so it does not log an unknown one either. `info.maintenance` says whether `maintenance/stats` is published | They let anyone on the broker restart the service or change its log level; the service is managed by systemd or a container and its log level by the configuration. |
+| Section 7, the fields of `maintenance/stats` | `heapUsed`, `heapTotal` and `eventLoopLag` are absent; `fabrics`, `endpoints`, `nodes`, `adapters` and their companions are added; a value that is not known is left out ([section 1.2](#12-the-statistics-of-the-service)) | The service has no managed heap and no event loop, for which the specification leaves the fields out. The added ones are what is worth watching in a Matter bridge. |
 | Section 8, the interface description (Home Assistant MQTT discovery) for the instance's own items | not published | The bridge's items (commissioning state, device reachability) are operational state of the bridge, not devices to control; a Home Assistant user controls the bridged devices through Matter itself. A later improvement may announce the instance. |
 | Section 3.3, `set` topics on the instance | one, `<name>/set/commissioning/window_open`, and only with `commissioning_set = true` in the adapter table; the status items have no `set` otherwise | Opening the commissioning window over MQTT is a security surface on a bus that may not be authenticated, so it is the operator's decision per broker. The other items are state of the node that nothing can set. |
 | Sections 3.3 and 5.3, a `set` carries a value of the item's type, and a number out of range is clamped | `<name>/set/commissioning/window_open` is a boolean item that also takes a number of seconds (180 to 900) as "open for this long"; a number outside that range (other than `0` and `1`) is refused, not clamped | The duration is a parameter of the request, and a parameter level below the item would make `window_open/duration` look like an item with a status of its own. Clamping would open a window for longer than asked for, or turn a typing mistake into an open window. |

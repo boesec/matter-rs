@@ -73,6 +73,7 @@ use crate::error::Error;
 use crate::health::Health;
 use crate::id::AdapterId;
 use crate::node::{NodeCell, NodeIdentity, NodeInfo, NodeState};
+use crate::statistics::{AdapterCounts, NodeCounts, ServiceStatistics};
 
 /// How long a commissioned node that starts may stay silent, by default, because its configured
 /// devices are not all added yet.
@@ -150,8 +151,10 @@ pub struct Supervisor {
     inner: Arc<Inner>,
 }
 
-struct Inner {
+pub(crate) struct Inner {
     bridge: Arc<Bridge>,
+    /// When the supervisor was made, which the host does once its node runs.
+    started: std::time::Instant,
     options: SupervisorOptions,
     ownership: Arc<Ownership>,
     /// Which adapters are through with adding their configured devices.
@@ -178,11 +181,23 @@ struct Inner {
     node_changed: Notify,
 }
 
+/// Where the devices of an adapter instance come from, and whether the operator knows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// An instance of the configuration; its definitions name its devices.
+    Configured,
+    /// An instance of the configuration that has devices from before a restart which no
+    /// definition names.
+    OwnDevices,
+    /// A part of the service itself, with devices of its own like
+    /// [`OwnDevices`](Self::OwnDevices).
+    BuiltIn,
+}
+
 struct Slot {
     index: usize,
     id: AdapterId,
-    /// Whether the adapter has devices from before a restart that no definition names.
-    own_devices: bool,
+    origin: Origin,
     setup: Mutex<Setup>,
     state: Mutex<SlotState>,
     /// Asks the supervising task of this slot to stop its adapter and end.
@@ -264,6 +279,7 @@ impl Supervisor {
         Self {
             inner: Arc::new(Inner {
                 bridge: Arc::new(bridge),
+                started: std::time::Instant::now(),
                 options,
                 ownership: Ownership::new(),
                 first_pass: FirstPass::new(),
@@ -329,7 +345,7 @@ impl Supervisor {
             )));
         }
         self.inner
-            .add_slot(id, definitions, false, Arc::new(factory))
+            .add_slot(id, definitions, Origin::Configured, Arc::new(factory))
             .map(|_| ())
     }
 
@@ -346,13 +362,37 @@ impl Supervisor {
     where
         F: Fn() -> Result<Box<dyn Adapter>, Error> + Send + Sync + 'static,
     {
+        self.add_undefined(id, Origin::OwnDevices, Arc::new(factory))
+    }
+
+    /// Adds a part of the service itself that is an adapter to the supervisor, but none the
+    /// operator set up: as [`add_with_own_devices`](Self::add_with_own_devices), and not
+    /// counted among the adapters of [`statistics`](Self::statistics).
+    ///
+    /// # Errors
+    ///
+    /// As [`add_with_devices`](Self::add_with_devices).
+    pub fn add_built_in<F>(&self, id: AdapterId, factory: F) -> Result<(), Error>
+    where
+        F: Fn() -> Result<Box<dyn Adapter>, Error> + Send + Sync + 'static,
+    {
+        self.add_undefined(id, Origin::BuiltIn, Arc::new(factory))
+    }
+
+    /// Adds an instance that has no definitions and devices of its own.
+    fn add_undefined(
+        &self,
+        id: AdapterId,
+        origin: Origin,
+        factory: Arc<dyn Fn() -> Result<Box<dyn Adapter>, Error> + Send + Sync>,
+    ) -> Result<(), Error> {
         if self.inner.running.load(Ordering::SeqCst) {
             return Err(Error::Internal(String::from(
                 "adapters are added before the supervisor runs",
             )));
         }
         self.inner
-            .add_slot(id, Vec::new(), true, Arc::new(factory))
+            .add_slot(id, Vec::new(), origin, factory)
             .map(|_| ())
     }
 
@@ -374,7 +414,7 @@ impl Supervisor {
     {
         let inner = &self.inner;
         let _changing = inner.changing.lock().await;
-        let slot = inner.add_slot(id, definitions, false, Arc::new(factory))?;
+        let slot = inner.add_slot(id, definitions, Origin::Configured, Arc::new(factory))?;
         if !inner.running.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -549,6 +589,13 @@ impl Supervisor {
             .collect()
     }
 
+    /// What the service counts about itself right now; the adapters get the same through
+    /// [`AdapterContext::statistics`](crate::AdapterContext::statistics).
+    #[must_use]
+    pub fn statistics(&self) -> ServiceStatistics {
+        self.inner.statistics()
+    }
+
     /// Asks the supervisor to stop: [`run`](Self::run) then shuts the adapters down, aborts
     /// those that do not return within the stop timeout, and stops the bridge.
     pub fn shutdown(&self) {
@@ -625,12 +672,51 @@ impl Supervisor {
 }
 
 impl Inner {
+    /// Counts what [`Supervisor::statistics`] reports.
+    pub(crate) fn statistics(&self) -> ServiceStatistics {
+        let endpoints = self
+            .bridge
+            .devices()
+            .iter()
+            .filter_map(|key| self.bridge.device(key))
+            // A device that was removed meanwhile takes no endpoint.
+            .filter_map(|device| device.endpoints().ok())
+            .map(|endpoints| endpoints.len())
+            .sum();
+        #[cfg(feature = "role-controller")]
+        let nodes: Option<NodeCounts> = self
+            .controlled
+            .get()
+            .and_then(|controlled| controlled.counts());
+        #[cfg(not(feature = "role-controller"))]
+        let nodes: Option<NodeCounts> = None;
+        let mut adapters = AdapterCounts {
+            total: 0,
+            healthy: 0,
+        };
+        for slot in lock(&self.slots)
+            .iter()
+            .filter(|slot| slot.origin != Origin::BuiltIn)
+        {
+            adapters.total += 1;
+            adapters.healthy += usize::from(slot.health() == Health::Healthy);
+        }
+        ServiceStatistics {
+            uptime: self.started.elapsed(),
+            fabrics: self.node.state().map(|state| state.fabric_count),
+            endpoints,
+            max_endpoints: self.bridge.capabilities().max_endpoints,
+            nodes,
+            adapters,
+        }
+    }
+
     /// Adds a slot for an adapter instance.
     fn add_slot(
         &self,
         id: AdapterId,
         definitions: Vec<DeviceDefinition>,
-        own_devices: bool,
+        origin: Origin,
         factory: Arc<dyn Fn() -> Result<Box<dyn Adapter>, Error> + Send + Sync>,
     ) -> Result<Arc<Slot>, Error> {
         let mut slots = lock(&self.slots);
@@ -643,7 +729,7 @@ impl Inner {
         let slot = Arc::new(Slot {
             index: self.next_slot.fetch_add(1, Ordering::SeqCst),
             id,
-            own_devices,
+            origin,
             setup: Mutex::new(Setup {
                 factory,
                 definitions: Arc::from(definitions),
@@ -677,7 +763,7 @@ impl Inner {
             .iter()
             .filter(|slot| {
                 !self.first_pass.has_ended(slot.index)
-                    && (slot.own_devices || !slot.setup().definitions.is_empty())
+                    && (slot.origin != Origin::Configured || !slot.setup().definitions.is_empty())
             })
             .cloned()
             .collect()
@@ -1071,6 +1157,7 @@ async fn supervise(inner: Arc<Inner>, slot: Arc<Slot>) {
                 commissioning: Arc::clone(&inner.commissioning),
                 #[cfg(feature = "role-controller")]
                 controlled: Arc::clone(&inner.controlled),
+                supervisor: Arc::downgrade(&inner),
                 devices: Devices {
                     bridge: Arc::clone(&inner.bridge),
                     ownership: Arc::clone(&inner.ownership),

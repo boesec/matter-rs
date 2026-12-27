@@ -416,7 +416,7 @@ unusual fields, each expected to be taken or refused as the reference device doe
 | Test | What it proves |
 |---|---|
 | `test_second_fabric_over_the_first_ones_session` | both fabrics are added, and no check fails that no known defect explains: signature and form of the attestation answers, the certificate signing request, form, time and number of the answers, the lists of fabrics and certificates filtered and not, `Breadcrumb`, a read of the whole node while the fail-safe is armed, the subscription, access of the other administrator |
-| `test_second_fabric_known_defect` | one strict expected failure per entry of `KNOWN_DEFECTS`, whose reason says what is wrong; it turns red when the defect is gone, and then the entry is removed |
+| `test_second_fabric_known_defect` | one strict expected failure per entry of `KNOWN_DEFECTS`, whose reason says what is wrong; it turns red when the defect is gone, and then the entry is removed; skipped while there is no entry |
 | `test_python_tc_opcreds_3_2` | the certification test `TC_OPCREDS_3_2` passes against the service |
 
 `INTEROP_CHIP_PYTHON` names an interpreter that has the controller installed (the wheel
@@ -554,7 +554,7 @@ and finds a part of a composed device (a button of the remote) by the label of i
 
 | Test | What it proves |
 |---|---|
-| `test_mqtt_bridge_publishes_its_state` | the bridge is an mqtt-smarthome instance: retained `matter/connected` `2`, `matter/info` with `name`, `spec` `2.0`, `maintenance` `false` and the vendor id, the commissioning items (`commissioned` false, `window_open` true for the basic window of an uncommissioned node, `fabric_count` 0 before pairing), both devices' `reachable` true; nothing under `matter/#` carries a pairing code or an onboarding payload |
+| `test_mqtt_bridge_publishes_its_state` | the bridge is an mqtt-smarthome instance: retained `matter/connected` `2`, `matter/info` with `name`, `spec` `2.0`, `maintenance` `true` and the vendor id, the commissioning items (`commissioned` false, `window_open` true for the basic window of an uncommissioned node, `fabric_count` 0 before pairing), both devices' `reachable` true, `matter/maintenance/stats` with numbers only (memory, endpoints and their limit, one healthy adapter, a count of nodes in controller mode only); nothing under `matter/#` carries a pairing code or an onboarding payload |
 | `test_mqtt_status_reaches_the_controller` | after chip-tool commissioned the node (`commissioned` true, `window_open` false, `fabric_count` 1 on the broker), `CurrentLevel` shows the retained 50 % as 128 and a published 75 % as 191, `MeasuredValue` shows 21.5 degrees as 2150, `Reachable` is true |
 | `test_mqtt_command_becomes_a_set` | chip-tool's `on` is published as `source/set/lamp/on_off true`, plain; no `source/status/...` message follows from the adapter (no echo); the bridge serves `OnOff` true meanwhile |
 | `test_mqtt_reachability_follows_the_source` | `source/connected` `0` makes `Reachable` false and `matter/status/devices/lamp/reachable` false; `2` brings both devices back |

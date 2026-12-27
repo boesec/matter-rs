@@ -65,3 +65,11 @@ features or versions.
   removed before the next attempt.
 - This happened with a full table and with one free place, so the number of fabrics is not the
   only reason. The cause is not known.
+- What is known: a test that goes the same way with the controller of the Matter SDK enters a
+  second and a third fabric over the connection of the first. It found faults of the bridge on
+  that way, which are fixed: among others, the bridge refused a root certificate with a domain
+  component in its name, and one made by a clock ahead of its own. Whether the certificate of
+  Apple Home has either is not known, and Apple Home has not been tried again since.
+- A refusal of the bridge did not show in its log then. Now every command that the bridge refuses
+  while it is being added has a line `Command … of cluster … refused` at the level `info`, so the
+  log of an attempt says whether the bridge or the app ended it.

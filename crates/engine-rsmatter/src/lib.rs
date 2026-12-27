@@ -70,7 +70,7 @@
 //! # The rs-matter pin and how to upgrade it
 //!
 //! The workspace manifest pins `rs-matter` and `rs-matter-macros` to one git revision of the
-//! fork <https://github.com/boesec/rs-matter>: `606ddcd68286dc3afc321430c5027e64967e4b36`, the
+//! fork <https://github.com/boesec/rs-matter>: `32f59a714c3b45b435b10a2436e996174da9e28b`, the
 //! head of its branch `matter-rs`. That is `a6785099f09055d57bb6185b69c4f67f34b3daf3` of
 //! 2026-12-22 of <https://github.com/project-chip/rs-matter>, 0.5.1 plus the unreleased changes
 //! up to that commit, with the fork's own changes merged on top. "Why a fork" below lists
@@ -128,6 +128,12 @@
 //! | `fix/mdns-frees-receive-buffer` | An mDNS query during an announcement no longer holds up the receiving of Matter messages until the announcement is over |
 //! | `feat/group-message-privacy` | Group messages with header privacy (the P flag) are read: the Matter SDK and matter.js send every group message that way |
 //! | `feat/group-table-100-endpoints` | A command or a write for a group reaches every member, however many there are; the Cargo features `max-group-endpoints-per-fabric-8` to `-128` |
+//! | `fix/fail-safe-of-another-fabric` | Only the fabric that armed the fail-safe ends it, the commands that need it answer `FAILSAFE_REQUIRED` to the others, and `CSRRequest` can be repeated until a certificate is added |
+//! | `fix/certificate-domain-component` | A certificate with a domain component in a name verifies |
+//! | `fix/root-certificate-validity` | A new root certificate is taken outside its validity period; `AddNOC`, `UpdateNOC` and CASE check the period |
+//! | `fix/acl-event-of-add-noc` | The access control event of `AddNOC` names the administrator that sent it over CASE |
+//! | `fix/fail-safe-expiry-breadcrumb` | The end of a fail-safe reports `Breadcrumb` and moves the data version |
+//! | `feat/log-refused-commissioning-commands` | A refused command of the commissioning clusters is logged at `info`, without its payload |
 //!
 //! The pin goes back to upstream with the first upgrade to a revision that has all of them.
 //!
@@ -464,6 +470,18 @@
 //! log lines that moved name services and addresses only, at `trace`.
 //! - `Matter` is larger by 80 bytes, and every open exchange by 32. No API this crate uses
 //!   changed. Two log lines were added, both with addresses only.
+//!
+//! **The fork's `606ddcd` to its `32f59a7` (2026-12-27).** No upstream change; six more changes
+//! of the fork, all on the way of an administrator that adds a further fabric over the session it
+//! already has. What they mean here:
+//!
+//! - One ecosystem can no longer end the pairing that another has under way.
+//! - A root certificate is no longer refused for a domain component in its name, or because the
+//!   clock of the one that made it is ahead of ours. The certificates of `AddNOC` still are when
+//!   they are not valid yet and the node has a reliable time.
+//! - The log says at its default level what a commissioner was refused: cluster, command and
+//!   status, never the payload.
+//! - `FailSafe::add_trusted_root_cert` lost its time argument. This crate does not call it.
 //!
 //! # Node bring-up
 //!

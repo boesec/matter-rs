@@ -31,7 +31,8 @@ pub(crate) fn discovery_id(instance: &str, node: u64) -> String {
 }
 
 /// Builds the retained `<name>/info` document (specification section 6); the node's Matter
-/// identity, when the host gives it, goes under `matter`.
+/// identity, when the host gives it, goes under `matter`. `maintenance` says whether the
+/// instance has maintenance topics (section 7): whether it publishes its statistics.
 #[cfg(feature = "role-bridge")]
 #[must_use]
 pub fn info_document(
@@ -40,6 +41,7 @@ pub fn info_document(
     pid: u32,
     started: SystemTime,
     identity: Option<NodeIdentity>,
+    maintenance: bool,
 ) -> String {
     let mut info = Map::new();
     info.insert(String::from("name"), json!(ADAPTER_NAME));
@@ -50,7 +52,7 @@ pub fn info_document(
     }
     info.insert(String::from("pid"), json!(pid));
     info.insert(String::from("started"), json!(iso8601(started)));
-    info.insert(String::from("maintenance"), json!(false));
+    info.insert(String::from("maintenance"), json!(maintenance));
     if let Some(identity) = identity {
         info.insert(
             String::from("matter"),
@@ -158,6 +160,7 @@ mod tests {
                 vendor_id: 0xFFF1,
                 product_id: 0x8001,
             }),
+            true,
         );
         let info: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(info["name"], "matter-rs");
@@ -166,12 +169,14 @@ mod tests {
         assert_eq!(info["host"], "bridge-host");
         assert_eq!(info["pid"], 4242);
         assert_eq!(info["started"], "1970-01-02T00:00:00Z");
-        assert_eq!(info["maintenance"], false);
+        assert_eq!(info["maintenance"], true);
         assert_eq!(info["matter"]["vendor_id"], 0xFFF1);
         assert_eq!(info["matter"]["product_id"], 0x8001);
 
         let bare: Value =
-            serde_json::from_str(&info_document("0.1.0", None, 1, UNIX_EPOCH, None)).unwrap();
+            serde_json::from_str(&info_document("0.1.0", None, 1, UNIX_EPOCH, None, false))
+                .unwrap();
+        assert_eq!(bare["maintenance"], false);
         assert!(bare.get("host").is_none());
         assert!(bare.get("matter").is_none());
     }

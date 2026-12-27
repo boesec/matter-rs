@@ -55,6 +55,7 @@ use rs_matter::crypto::{CanonPkcSecretKey, Crypto};
 use rs_matter::im::{ImStatusErrorCode, ReportContext, ReportDataHandler, ReportDataResp};
 use rs_matter::persist::KvBlobStoreAccess;
 use rs_matter::transport::network::MatterLocalService;
+use rs_matter::transport::session::SessionMode;
 use rs_matter::utils::futures::{Either, select};
 
 use super::admin;
@@ -859,7 +860,12 @@ impl Controller {
     }
 
     /// Drops what the controller holds for `node`: its subscriptions, silently, and the
-    /// session with it.
+    /// sessions with it.
+    ///
+    /// The sessions are expired, not removed. A removal of the controller's fabric ends here
+    /// with the acknowledgement of the device's answer still to be sent, and maybe with
+    /// reports of the device still being handled: an expired session sends and finishes
+    /// what is under way, takes nothing new and is never used for a request again.
     fn forget(&self, matter: &Matter<'_>, node: NodeId) {
         for id in self.subscriptions_of(node) {
             self.end_subscription(id, None);
@@ -867,9 +873,12 @@ impl Controller {
         self.note_present(node);
         if let Some(index) = self.fabric.get() {
             matter.with_state(|state| {
-                state.sessions.remove_case_for_peer(index, node.raw());
+                state.sessions.expire_where(|session| {
+                    session.get_local_fabric_idx() == index.get()
+                        && session.get_peer_node_id() == Some(node.raw())
+                        && matches!(session.get_session_mode(), SessionMode::Case { .. })
+                });
             });
-            matter.transport().notify_session_removed();
         }
     }
 

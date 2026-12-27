@@ -474,7 +474,9 @@ class ControllerService:
         whose answer is a pairing code; what is logged is redacted all the same."""
         self._commands += 1
         command = self.nodes_command(*arguments)
-        self._logger.info("%s: nodes %s", self.name, " ".join(arguments))
+        # An argument may be a secret of the test, the name of a Wi-Fi network for example.
+        shown = self._redactor.redact(" ".join(arguments))
+        self._logger.info("%s: nodes %s", self.name, shown)
         completed = subprocess.run(
             command,
             input=(stdin or "").encode(),
@@ -493,13 +495,14 @@ class ControllerService:
         )
         log = self._logs_dir / f"{self.name}-nodes.log"
         with log.open("a", encoding="utf-8") as file:
-            file.write(f"$ nodes {' '.join(arguments)}\n{result.stdout}{result.stderr}exit {result.code}\n")
+            file.write(f"$ nodes {shown}\n{result.stdout}{result.stderr}exit {result.code}\n")
         return result
 
     def start_nodes(self, *arguments: str) -> subprocess.Popen[bytes]:
         """Start ``matter-rs nodes --json`` and leave it running, with pipes for all three
         streams; for a command that is followed, interrupted or abandoned."""
-        self._logger.info("%s: nodes %s (left running)", self.name, " ".join(arguments))
+        shown = self._redactor.redact(" ".join(arguments))
+        self._logger.info("%s: nodes %s (left running)", self.name, shown)
         return subprocess.Popen(
             self.nodes_command(*arguments),
             stdin=subprocess.PIPE,

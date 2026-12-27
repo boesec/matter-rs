@@ -58,6 +58,7 @@ use crate::events;
 use crate::instance;
 use crate::mapping::{self, DeviceDefinition, Mapping, ResolvedDevice};
 use crate::payload;
+use crate::stats::{self, Statistics};
 
 /// The kind the configuration selects this adapter with.
 pub const KIND: &str = "mqtt";
@@ -625,6 +626,11 @@ struct Runner {
     /// The devices the controller commissioned, as topics of the instance; `None` in a
     /// bridge.
     mirror: Option<Mirror>,
+    /// The statistics of the service; `None` when the configuration switches them off.
+    statistics: Option<Statistics>,
+    /// Whether the statistics an earlier run may have left on the broker are deleted, which
+    /// an instance without statistics does once.
+    statistics_deleted: bool,
 }
 
 impl Runner {
@@ -658,6 +664,7 @@ impl Runner {
         let client_id = config.client_id(&instance);
         let reconnect = config.reconnect.clone();
         let mirror = Mirror::start(&ctx, &config);
+        let statistics = Statistics::start(config.stats_interval);
         let mut runner = Self {
             ctx,
             config,
@@ -688,6 +695,8 @@ impl Runner {
             started: SystemTime::now(),
             confirming: Vec::new(),
             mirror,
+            statistics,
+            statistics_deleted: false,
         };
         if runner.config.commissioning_set {
             // The one `set` item of the instance itself; subscribed only when it is asked for.
@@ -1174,6 +1183,12 @@ impl Runner {
         loop {
             let echo_deadline = self.confirming.iter().map(|waiting| waiting.deadline).min();
             let mirror_deadline = self.mirror.as_ref().and_then(Mirror::deadline);
+            // Nothing is due without a connection: the next connect publishes at once.
+            let statistics_due = self
+                .statistics
+                .as_ref()
+                .filter(|_| self.connected)
+                .map(Statistics::next);
             tokio::select! {
                 () = &mut shutdown => {
                     self.stop().await;
@@ -1221,6 +1236,11 @@ impl Runner {
                     if mirror_deadline.is_some() =>
                 {
                     self.pump_mirror();
+                }
+                () = sleep_until(statistics_due.unwrap_or(self.query_at)),
+                    if statistics_due.is_some() =>
+                {
+                    self.publish_statistics();
                 }
             }
         }
@@ -1303,8 +1323,22 @@ impl Runner {
             std::process::id(),
             self.started,
             self.identity,
+            self.statistics.is_some(),
         );
         self.publish(&self.topic("info"), info, true);
+    }
+
+    /// Publishes the statistics of the service, retained, and with that puts the next ones off
+    /// by a whole interval. An instance without statistics deletes the ones an earlier run
+    /// left on the broker instead.
+    fn publish_statistics(&mut self) {
+        let topic = self.topic(stats::TOPIC_SUFFIX);
+        if let Some(statistics) = &mut self.statistics {
+            let object = statistics.take(self.ctx.statistics().as_ref());
+            self.publish(&topic, object, true);
+        } else if !self.statistics_deleted {
+            self.statistics_deleted = self.publish(&topic, String::new(), true);
+        }
     }
 
     fn publish_node_state(&mut self) {
@@ -1359,6 +1393,7 @@ impl Runner {
         for device in self.devices.indices() {
             self.publish_reachable(device);
         }
+        self.publish_statistics();
         // A clean session: the broker knows no subscription of the instance, and every
         // retained message it sends now is for every route of its topic.
         self.replay.clear();

@@ -58,46 +58,7 @@ class KnownDefect:
         return any(fnmatchcase(check, pattern) for pattern in self.checks)
 
 
-KNOWN_DEFECTS = (
-    KnownDefect(
-        "access-event-names-nobody",
-        ("*/new-fabric/access-event",),
-        "AccessControlEntryChanged after AddNOC over an operational session names passcode 0 instead of the "
-        "administrator's node",
-    ),
-    KnownDefect(
-        "wrong-status-for-another-admin",
-        ("*/other-admin/csr-refused", "*/other-admin/root-refused"),
-        "a command that needs the fail-safe of another fabric is refused with FAILURE instead of FAILSAFE_REQUIRED",
-    ),
-    KnownDefect(
-        "csr-only-once",
-        ("rules/csr-again",),
-        "a second CSRRequest in one fail-safe is refused although no NOC was added yet",
-    ),
-    KnownDefect(
-        "any-admin-ends-the-fail-safe",
-        ("rules/other-admin-cannot-end-it", "rules/fail-safe-survives-other-admin"),
-        "ArmFailSafe with 0 seconds from another fabric ends the fail-safe instead of being refused as busy",
-    ),
-    KnownDefect(
-        "domain-component",
-        ("roots/with-domain-component",),
-        "a root certificate with a domain component in its name is refused: the attribute is encoded as UTF8String "
-        "instead of IA5String, so the signature does not match",
-    ),
-    KnownDefect(
-        "root-validity-period",
-        ("roots/begins-in-a-minute", "roots/ended-yesterday"),
-        "AddTrustedRootCertificate judges the validity period of the root, so a certificate made by a clock that is "
-        "ahead of the device's is refused",
-    ),
-    KnownDefect(
-        "expiry-is-not-reported",
-        ("abandoned/breadcrumb-has-a-new-version", "subscription/abandoned/breadcrumb"),
-        "the end of a fail-safe resets Breadcrumb without a report to subscribers or a new data version",
-    ),
-)
+KNOWN_DEFECTS: tuple[KnownDefect, ...] = ()
 
 
 @dataclass(frozen=True)
