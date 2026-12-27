@@ -516,3 +516,41 @@ fn what_became_of_a_part_is_read_and_is_no_change_of_the_settings() {
     assert_eq!(parts[0].outcome, Some(Outcome::Unknown));
     assert_eq!((parts[1].outcome, parts[2].outcome), (None, None));
 }
+
+#[test]
+fn a_part_without_room_is_named_with_the_number_of_endpoints_only_when_the_service_says_it() {
+    let said = |outcomes: [&str; 3], needed: Option<Value>| {
+        let mut answer = exposure("hall", true, true, &json!("all"));
+        for (index, outcome) in outcomes.into_iter().enumerate() {
+            answer["parts"][index]["outcome"] = json!(outcome);
+        }
+        if let Some(needed) = needed {
+            answer["max_endpoints_needed"] = needed;
+        }
+        words::without_room(&read(&answer))
+    };
+    let one = ["bridged", "no-room", "bridged"];
+    assert_eq!(
+        said(one, Some(json!(40))).unwrap(),
+        "Endpoint 2 is switched on and not bridged on: this service has no room for more \
+         devices. Set `node.max_endpoints` to at least 40 in the configuration and restart \
+         the service."
+    );
+    assert_eq!(
+        said(["no-room", "bridged", "no-room"], Some(json!(41))).unwrap(),
+        "Endpoints 1, 3 are switched on and not bridged on: this service has no room for more \
+         devices. Set `node.max_endpoints` to at least 41 in the configuration and restart \
+         the service."
+    );
+    // An older service does not say it, and what is no number is not taken for one.
+    for needed in [None, Some(json!(null)), Some(json!("40")), Some(json!(-1))] {
+        assert_eq!(
+            said(one, needed.clone()).unwrap(),
+            "Endpoint 2 is switched on and not bridged on: this service has no room for more \
+             devices. Raise `node.max_endpoints` in the configuration and restart the service.",
+            "{needed:?}"
+        );
+    }
+    assert_eq!(said(["bridged"; 3], None), None);
+    assert_eq!(said(["bridged"; 3], Some(json!(40))), None);
+}

@@ -78,6 +78,9 @@ pub struct Exposure {
     pub bridged: Option<Bridged>,
     /// Whether the device is the service's own node, whose parts are never bridged on.
     pub own_node: Option<bool>,
+    /// The least `node.max_endpoints` that has room for the parts that found none. Absent when
+    /// no part is without room, and from a service that does not say it.
+    pub max_endpoints_needed: Option<u64>,
     /// Its parts; absent from an answer that does not list them.
     pub parts: Option<Vec<ExposedPart>>,
     /// The endpoints that are no part.
@@ -94,6 +97,7 @@ impl Read for Exposure {
             set: member(json, "set"),
             bridged: member(json, "bridged"),
             own_node: member(json, "own_node"),
+            max_endpoints_needed: member(json, "max_endpoints_needed"),
             parts: member(json, "parts"),
             not_exposed: list(json, "not_exposed"),
             etag: member(json, "etag"),

@@ -134,7 +134,7 @@ fuzz_target!(|data: &[u8]| {
         );
         let _ = words::without_part(&current.without_part());
         let without_room = current.without_room();
-        assert_eq!(words::without_room(&without_room).is_some(), !without_room.is_empty());
+        assert_eq!(words::without_room(current).is_some(), !without_room.is_empty());
         for part in current.parts.iter().flatten() {
             // Bridged on is said only when the service said that it is.
             let (text, _) = words::part_state(part, part.bridged);

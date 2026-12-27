@@ -233,10 +233,11 @@ entered and whenever a page is opened.
     node has, an endpoint that is no part any more.
   - A part that is switched on is called bridged on only when the service says that it is. One
     that found no room on the node is shown as "not bridged on: no room", with what to do about
-    it above the parts; one the bridge refused for another reason as "not bridged on: refused",
-    which the [log](controller.md#showing-nodes-to-the-outside) of the service explains. "Not
-    known yet" is what the page says until the service knows, for example while the device has
-    not reported its values.
+    it above the parts, including the least `node.max_endpoints` that has room when the service
+    says it; one the bridge refused for another reason as "not bridged on: refused", which the
+    [log](controller.md#showing-nodes-to-the-outside) of the service explains. "Not known yet"
+    is what the page says until the service knows, for example while the device has not
+    reported its values.
 - **Share with another ecosystem:** "Open a window" opens a commissioning window on the device
   for 15 minutes, or for 3 to 15 as chosen, and shows its code as digits and as a QR code with
   the time left. The code is made for this window and the service gives it out once, so the

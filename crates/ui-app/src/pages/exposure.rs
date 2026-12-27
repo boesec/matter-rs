@@ -294,8 +294,7 @@ fn PartsView(form: RwSignal<Outside>, busy: RwSignal<bool>) -> impl IntoView {
             words::without_part(&current.without_part())
         })
     });
-    let without_room =
-        Memo::new(move |_| form.with(|form| words::without_room(&form.current()?.without_room())));
+    let without_room = Memo::new(move |_| form.with(|form| words::without_room(form.current()?)));
     let choice = Memo::new(move |_| form.with(Outside::choice));
     let choices = [
         (Choice::Nothing, "No part"),

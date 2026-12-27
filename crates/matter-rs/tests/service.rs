@@ -4190,8 +4190,13 @@ mod controller {
                 words::part_state(&parts[2], Some(true)).0,
                 "not bridged on: no room"
             );
-            let hint = words::without_room(&exposure.without_room()).expect("a hint");
+            let needed = exposure
+                .max_endpoints_needed
+                .expect("the limit that has room");
+            let hint = words::without_room(&exposure).expect("a hint");
             assert!(hint.starts_with("Endpoint 3 is"), "{hint}");
+            let change = format!("`node.max_endpoints` to at least {needed} in");
+            assert!(hint.contains(&change), "{hint}");
 
             let output = nodes(&state)
                 .args(["expose", &id])
