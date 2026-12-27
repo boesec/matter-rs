@@ -213,14 +213,14 @@ fn absent_devices_do_not_hold_up_the_subscriptions_of_those_that_are_there() {
 }
 
 /// How many commands go to the one light at the same moment: more than the controller has
-/// slots for interactions, and five times what a session carries.
+/// slots for interactions, and more than a session carries.
 const BURST: usize = 24;
 
 /// A scene on a bridge: many commands to one node at the same moment, while the node holds a
 /// subscription of the controller. Every command is carried out, and the subscription is
 /// still there afterwards.
 ///
-/// A session carries five exchanges. Without turns for a node, five of such commands were
+/// When a session carried five exchanges and a node had no turns, five of such commands were
 /// carried out and every further one failed with `NoSpaceExchanges`; and with five of the
 /// controller's exchanges open, the light's report found no room for its own, which closed
 /// the session and lost the subscription.

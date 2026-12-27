@@ -8,6 +8,11 @@
 //! device it subscribes to, and for a moment two when both sides open one, so the feature
 //! `controller` selects the largest table the pinned rs-matter has, 256.
 //!
+//! A session carries 16 exchanges at the same time (the feature
+//! `max-exchanges-per-session-16` of the workspace manifest), both directions together. The
+//! specification asks for five, which is rs-matter's default, and Apple Home opens more at
+//! once. A request beyond them waits for its retransmission.
+//!
 //! The same object holds the DNS-SD lookups of operational nodes that are in progress: one in
 //! a bridge, which looks only for the subscribers it comes back to after a restart, and 16
 //! with the feature `controller`, as many as the controller's interactions with devices that
@@ -21,7 +26,7 @@ use rs_matter::dm::clusters::dev_att::DeviceAttestation;
 use rs_matter::fabric::MAX_FABRICS;
 use rs_matter::pairing::DevCommData;
 use rs_matter::transport::network::mdns::MAX_MDNS_RESOLVES;
-use rs_matter::transport::session::MAX_SESSIONS;
+use rs_matter::transport::session::{MAX_EXCHANGES, MAX_SESSIONS};
 
 /// How many sessions a node of this build holds at once.
 const SESSION_CAPACITY: usize = if cfg!(feature = "controller") {
@@ -43,6 +48,12 @@ const _: () = assert!(
     "rs-matter's session table has not the size this build needs"
 );
 
+// As above.
+const _: () = assert!(
+    MAX_EXCHANGES == 16,
+    "rs-matter has not the number of exchanges for a session this build needs"
+);
+
 /// How many DNS-SD lookups of operational nodes a node of this build has in progress at once.
 pub(crate) const LOOKUP_CAPACITY: usize = if cfg!(feature = "controller") { 16 } else { 1 };
 
@@ -52,17 +63,12 @@ const _: () = assert!(
     "rs-matter has not the number of DNS-SD lookups at the same time this build needs"
 );
 
-/// The node's `Matter` object as its owner holds it: on the heap, because the controller's
-/// session table makes it about twice as large as a bridge's, and the group tables of
-/// every fabric more than half as large again.
-#[cfg(any(feature = "controller", feature = "groups"))]
+/// The node's `Matter` object as its owner holds it: on the heap, because its session table
+/// alone takes most of a hundred kilobytes in a bridge and three times that with the
+/// controller, and the group tables of every fabric come on top.
 pub(crate) type OwnedMatter<'a> = Box<Matter<'a>>;
-/// The node's `Matter` object as its owner holds it.
-#[cfg(not(any(feature = "controller", feature = "groups")))]
-pub(crate) type OwnedMatter<'a> = Matter<'a>;
 
 /// Creates the node's `Matter` object, in place on the heap: it never exists on the stack.
-#[cfg(any(feature = "controller", feature = "groups"))]
 pub(crate) fn new_matter<'a>(
     info: &'a BasicInfoConfig<'a>,
     commissioning: DevCommData<'a>,
@@ -75,21 +81,8 @@ pub(crate) fn new_matter<'a>(
     matter
 }
 
-/// Creates the node's `Matter` object.
-#[cfg(not(any(feature = "controller", feature = "groups")))]
-#[inline(always)]
-pub(crate) fn new_matter<'a>(
-    info: &'a BasicInfoConfig<'a>,
-    commissioning: DevCommData<'a>,
-    attestation: &'a dyn DeviceAttestation,
-    port: u16,
-) -> OwnedMatter<'a> {
-    Matter::new(info, commissioning, attestation, port)
-}
-
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "controller")]
     use std::thread;
 
     use rs_matter::Matter;
@@ -144,11 +137,10 @@ mod tests {
     }
 
     /// The object is built and its table filled on a stack that is smaller than the object
-    /// itself, in every build of the controller, debug builds included.
-    #[cfg(feature = "controller")]
+    /// itself, in every build, debug builds included.
     #[test]
     fn the_session_table_is_never_on_the_stack() {
-        const STACK: usize = 128 * 1024;
+        const STACK: usize = 112 * 1024;
         const { assert!(size_of::<Matter<'static>>() > STACK) };
         let filled = thread::Builder::new()
             .stack_size(STACK)
