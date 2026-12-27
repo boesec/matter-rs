@@ -294,7 +294,8 @@ The program is not ours. The service speaks the server side of the
 of matterjs-server, version 1, so the client that exists for it works unchanged:
 [`matter-ble-proxy`](https://pypi.org/project/matter-ble-proxy/) from PyPI.
 
-**Build and configuration.** The feature is `ble-proxy`, off by default. It needs the
+**Build and configuration.** The feature is `ble-proxy`, off by default; the
+[release packages](builds.md#release-packages) have it. It needs the
 management API, where the lending machine connects, and brings it along. It does not need
 `ble`: a build without `ble` links no D-Bus code and has lent radios as its only ones. With
 both features the controller uses the radio of its own machine and the lent ones together.

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Installs the amd64 .deb in a Debian container and checks what the binary contains, that the
-# service starts as a bridge and as a controller, and the install, upgrade, remove and purge
-# behaviour. Runs the same way in CI and locally.
+# service starts as a bridge and as a controller, that the installed configuration opens no TCP
+# port while a configured management API and lent radios work, and the install, upgrade, remove
+# and purge behaviour. Runs the same way in CI and locally.
 #
 # Usage: packaging/deb/test-install.sh DEB [IMAGE]
 #   IMAGE defaults to debian:stable. The container engine is podman, or docker when there is no
@@ -40,10 +41,10 @@ systemd-analyze verify /lib/systemd/system/matter-rs.service || fail "unit does 
 if systemctl is-active --quiet matter-rs 2>/dev/null; then fail "unit must not be started"; fi
 dpkg-query -W -f='${Conffiles}' matter-rs | grep -q . && fail "package has conffiles"
 
-step "the package contains the controller and Bluetooth"
+step "the package contains the controller, Bluetooth and lent radios"
 features="$(matter-rs features)"
 echo "$features"
-for feature in role-bridge role-controller ble adapter-mqtt mqtt-tls; do
+for feature in role-bridge role-controller ble ble-proxy mgmt-api adapter-mqtt mqtt-tls; do
     grep -qx "$feature" <<<"$features" || fail "the binary has no feature $feature"
 done
 
@@ -74,8 +75,18 @@ stop_service() {
     running=
 }
 
+# The local addresses of the TCP sockets that listen in this container, as /proc/net prints
+# them. The service's Matter and multicast DNS sockets are UDP.
+tcp_listeners() { cat /proc/net/tcp /proc/net/tcp6 | awk '$4 == "0A" { print $2 }'; }
+assert_no_tcp_listener() { # WHAT
+    local listening
+    listening="$(tcp_listeners)"
+    [ -z "$listening" ] || fail "$1: something listens on TCP: $listening"
+}
+
 step "starts as a bridge with the configuration as installed"
 start_service "$cfg"
+assert_no_tcp_listener "a bridge with the configuration as installed"
 [ ! -e /var/lib/matter-rs/control.sock ] || fail "a bridge has a control socket"
 if as_service matter-rs nodes --config "$cfg" status >/dev/null 2>&1; then
     fail "a bridge answered as a controller"
@@ -98,6 +109,21 @@ status="$(as_service matter-rs nodes --config "$controller" status)" ||
     { cat /tmp/run.log >&2; fail "the controller does not answer"; }
 echo "$status"
 grep -q "service-unreachable" <<<"$status" || fail "Bluetooth is not reported as unreachable"
+assert_no_tcp_listener "a controller without [management]"
+stop_service
+
+step "accepts lent radios when [management] and [bluetooth.proxy] are configured"
+printf '\n[bluetooth.proxy]\n\n[management]\nenabled = true\nlisten = "127.0.0.1:8080"\n' >>"$controller"
+matter-rs validate "$controller" || fail "the configuration with lent radios does not validate"
+start_service "$controller"
+# 127.0.0.1:8080: the check above can see a listener.
+listening="$(tcp_listeners)"
+[ "$listening" = "0100007F:1F90" ] || fail "the management API does not listen as configured: $listening"
+# The answer holds the secret of the way in, so it is not printed.
+way_in="$(as_service matter-rs nodes --config "$controller" radio open)" ||
+    { cat /tmp/run.log >&2; fail "radio open failed"; }
+grep -q "matter-ble-proxy --server ws://" <<<"$way_in" ||
+    fail "radio open did not print how to start the lending machine"
 stop_service
 rm -rf "$controller" /var/lib/matter-rs
 

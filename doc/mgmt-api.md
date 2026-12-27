@@ -14,7 +14,8 @@ a test keeps its paths and methods equal to the routes the service serves.
 
 ## Switching it on
 
-Build with the feature, then add the section to the configuration file:
+Build with the feature (the [release packages](builds.md#release-packages) have it), then add
+the section to the configuration file:
 
 ```sh
 cargo build --release --features mgmt-api
