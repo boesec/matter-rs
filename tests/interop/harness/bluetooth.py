@@ -174,6 +174,7 @@ class MockBluetooth:
         self._bus: ManagedProcess | None = None
         self._bluezoo: ManagedProcess | None = None
         self._mocks = 0
+        self._buses = 0
         self.address = ""
 
     def start(self) -> MockBluetooth:
@@ -194,17 +195,26 @@ class MockBluetooth:
         # A directory of its own under the system's temporary directory: the path of a Unix
         # socket is short, and the logs directory may be deep.
         self._directory = tempfile.mkdtemp(prefix="mrs-bt-")
+        self.address = f"unix:path={Path(self._directory) / 'bus'}"
+        self._open_bus()
+        return self
+
+    def _open_bus(self) -> None:
+        """Start the bus in the directory and wait for its socket."""
+        assert self._directory is not None
         socket = Path(self._directory) / "bus"
-        self.address = f"unix:path={socket}"
         config_file = None
         if self._refusing:
             config_file = Path(self._directory) / "bus.conf"
             config_file.write_text(refusing_bus_config(socket), encoding="utf-8")
+        self._buses += 1
+        # The first bus of a mock keeps the plain name of its log.
+        number = f"-{self._buses}" if self._buses > 1 else ""
         try:
             self._bus = ManagedProcess(
                 "bluetooth-bus",
                 bus_command(socket, config_file),
-                self._logs_dir / f"bluetooth-bus{self._suffix}.log",
+                self._logs_dir / f"bluetooth-bus{self._suffix}{number}.log",
                 self._redactor,
                 self._logger,
             ).start()
@@ -216,7 +226,19 @@ class MockBluetooth:
         except BaseException:
             self.stop()
             raise
-        return self
+
+    def stop_bus(self) -> None:
+        """The bus goes away, and the Bluetooth service with it: every connection ends."""
+        self.stop_mock()
+        if self._bus is not None:
+            self._bus.stop()
+            self._bus = None
+        if self._directory is not None:
+            (Path(self._directory) / "bus").unlink(missing_ok=True)
+
+    def restart_bus(self) -> None:
+        """A bus that was stopped is there again, at the same address and without the mock."""
+        self._open_bus()
 
     def start_mock(self, adapters: tuple[str, ...] = ADAPTERS) -> None:
         """The mock on the running bus, with ``adapters``; none is a Bluetooth service that
