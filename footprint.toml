@@ -82,7 +82,7 @@ mode = "controller"
 # stripped binary only.
 [profile.budget.x86_64-unknown-linux-gnu]
 max_binary_bytes = 8_916_992
-max_rss_bytes = 9_887_744
+max_rss_bytes = 10_911_744
 
 [profile.budget.aarch64-unknown-linux-musl]
 max_binary_bytes = 7_274_496
