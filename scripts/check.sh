@@ -101,6 +101,7 @@ run fuzz-engine-rsmatter check --manifest-path crates/engine-rsmatter/fuzz/Cargo
 run fuzz-controller check --manifest-path crates/controller/fuzz/Cargo.toml --bins
 run fuzz-matter-rs check --manifest-path crates/matter-rs/fuzz/Cargo.toml --bins
 run fuzz-ble-proxy check --manifest-path crates/ble-proxy/fuzz/Cargo.toml --bins
+run fuzz-thread-radio check --manifest-path crates/thread-radio/fuzz/Cargo.toml --bins
 # The no_std tier must build without the standard library; the target comes from
 # rust-toolchain.toml and needs no linker for `cargo check`. Warnings fail these two steps
 # through cargo's `build.warnings`, which unlike RUSTFLAGS rebuilds nothing when it changes.
@@ -160,6 +161,12 @@ MATTER_RS_TEST_MODE=controller run_tests controller-thread-test test -p matter-r
     -p matter-rs-config --no-default-features --features role-controller,thread
 run no_std-thread check --config "build.warnings='deny'" -p matter-rs-controller \
     --no-default-features --features thread --target thumbv7em-none-eabihf
+# The controller with a Thread radio of the machine and nothing else optional: the build before
+# this one is the one without the radio, and some of its tests are about what it lacks.
+run controller-thread-radio-clippy clippy -p matter-rs -p matter-rs-config \
+    --no-default-features --features role-controller,thread-radio --all-targets -- -D warnings
+MATTER_RS_TEST_MODE=controller run_tests controller-thread-radio-test test -p matter-rs \
+    -p matter-rs-config --no-default-features --features role-controller,thread-radio
 # Somebody who takes a single crate builds it without the features the binary turns on. The
 # configuration with the MQTT adapter and no role, the MQTT adapter with its configuration types
 # only and the adapter contract with its default features are linted, tests included. The

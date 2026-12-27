@@ -50,6 +50,7 @@ $steps = @(
     @{ Name = 'fuzz-controller';   Args = @('check', '--manifest-path', 'crates/controller/fuzz/Cargo.toml', '--bins') },
     @{ Name = 'fuzz-matter-rs';    Args = @('check', '--manifest-path', 'crates/matter-rs/fuzz/Cargo.toml', '--bins') },
     @{ Name = 'fuzz-ble-proxy';    Args = @('check', '--manifest-path', 'crates/ble-proxy/fuzz/Cargo.toml', '--bins') },
+    @{ Name = 'fuzz-thread-radio'; Args = @('check', '--manifest-path', 'crates/thread-radio/fuzz/Cargo.toml', '--bins') },
     # The no_std tier must build without the standard library; the target comes from
     # rust-toolchain.toml and needs no linker for `cargo check`. Warnings fail these two steps
     # through cargo's `build.warnings`, which unlike RUSTFLAGS rebuilds nothing when it changes.
@@ -95,6 +96,10 @@ $steps = @(
     @{ Name = 'controller-thread-clippy'; Args = @('clippy', '-p', 'matter-rs', '-p', 'matter-rs-config', '--no-default-features', '--features', 'role-controller,thread', '--all-targets', '--', '-D', 'warnings') },
     @{ Name = 'controller-thread-test';   Args = @('test', '-p', 'matter-rs', '-p', 'matter-rs-config', '--no-default-features', '--features', 'role-controller,thread'); TestMode = 'controller' },
     @{ Name = 'no_std-thread'; Args = @('check', '--config', "build.warnings='deny'", '-p', 'matter-rs-controller', '--no-default-features', '--features', 'thread', '--target', 'thumbv7em-none-eabihf') },
+    # The controller with a Thread radio of the machine and nothing else optional: the build
+    # before this one is the one without the radio.
+    @{ Name = 'controller-thread-radio-clippy'; Args = @('clippy', '-p', 'matter-rs', '-p', 'matter-rs-config', '--no-default-features', '--features', 'role-controller,thread-radio', '--all-targets', '--', '-D', 'warnings') },
+    @{ Name = 'controller-thread-radio-test';   Args = @('test', '-p', 'matter-rs', '-p', 'matter-rs-config', '--no-default-features', '--features', 'role-controller,thread-radio'); TestMode = 'controller' },
     # Somebody who takes a single crate builds it without the features the binary turns on. The
     # configuration with the MQTT adapter and no role, the MQTT adapter with its configuration
     # types only and the adapter contract with its default features are linted, tests included.
