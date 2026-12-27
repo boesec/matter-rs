@@ -125,6 +125,10 @@ impl NodeUnderController for FakeNode {
     fn stop(&self) {
         self.0.stop_node().expect("the node was running");
     }
+
+    fn lose_controller_fabric(&self) {
+        self.0.remove_controller_fabric();
+    }
 }
 
 struct FakeFixture {

@@ -26,7 +26,7 @@ use crate::controller::{
     CommissioningStep, ConcreteAttributePath, ControllerEvent, ControllerIdentity,
     ControllerRunning, Discriminator, InvokeResult, MAX_FABRIC_LABEL_LEN, MAX_WINDOW_TIMEOUT,
     MIN_WINDOW_TIMEOUT, Medium, NetworkCredentials, NetworkKind, NodeFabric, OpenedWindow,
-    PairingTarget, SearchOver, SubscribeRequest,
+    PairingTarget, SearchOver, SubscribeRequest, SubscriptionLossCause,
 };
 use crate::engine::Window;
 use crate::error::Error;
@@ -1762,6 +1762,84 @@ pub fn fabric_label_is_set_and_a_conflict_is_refused(eut: &dyn ControllerUnderTe
     // A fixture may start the device anew here: what it reports then comes from its storage.
     world.light.reconnect();
     assert_eq!(label_of_ours(&world).as_deref(), Some("contract-home"));
+    stop_and_drain(eut, &world.controller);
+}
+
+/// Rule "the controller's fabric comes back": an administrator of another fabric of the node
+/// removes the controller's fabric from it. The controller says so without being asked
+/// anything: the subscription is lost, the loss of the fabric is reported and then its
+/// return. The fabric is the one from before, the device answers again and takes a new
+/// subscription, and the old one stays unknown.
+pub fn removed_controller_fabric_comes_back(eut: &dyn ControllerUnderTest) {
+    let world = world(eut);
+    let fabric = run(eut, world.controller.fabric()).expect("the controller has a fabric");
+    let subscription = subscribe_on_off(eut, &world, Duration::from_secs(60));
+    wait_for_event(eut, &*world.fixture, &*world.controller, |event| {
+        matches!(event, ControllerEvent::SubscriptionEstablished { subscription: id, .. }
+            if *id == subscription)
+    });
+
+    world.controller.node().lose_controller_fabric();
+
+    let (before, _) = wait_for_event(eut, &*world.fixture, &*world.controller, |event| {
+        matches!(event, ControllerEvent::FabricLost)
+    });
+    let losses: Vec<&ControllerEvent> = before
+        .iter()
+        .filter(|event| matches!(event, ControllerEvent::SubscriptionLost { .. }))
+        .collect();
+    assert!(
+        matches!(
+            losses.as_slice(),
+            [ControllerEvent::SubscriptionLost {
+                subscription: id,
+                node,
+                cause: SubscriptionLossCause::SessionLost,
+            }] if *id == subscription && *node == NODE
+        ),
+        "the subscription is lost once, before the loss of the fabric is reported: {before:?}"
+    );
+    let (between, _) = wait_for_event(eut, &*world.fixture, &*world.controller, |event| {
+        matches!(event, ControllerEvent::FabricRestored)
+    });
+    assert!(
+        !between.iter().any(|event| concerns(event, subscription)),
+        "a subscription that ended with the fabric reports nothing more: {between:?}"
+    );
+    assert!(
+        !between
+            .iter()
+            .any(|event| matches!(event, ControllerEvent::FabricRestoreFailed { .. })),
+        "a fabric table with room takes the fabric again at once: {between:?}"
+    );
+
+    let restored = run(eut, world.controller.fabric()).expect("the controller has its fabric");
+    assert_eq!(
+        restored, fabric,
+        "the fabric that came back is the one that was removed"
+    );
+    assert_refused(
+        &run(eut, world.controller.unsubscribe(subscription)),
+        "ending a subscription that ended with the fabric",
+        |error| matches!(error, Error::UnknownSubscription(id) if *id == subscription),
+    );
+    let path = on_off_path(&*world.light);
+    let reports = run_passing_time(
+        eut,
+        &*world.fixture,
+        world.controller.read(NODE, vec![path.into()]),
+    )
+    .expect("the device answers the controller again");
+    assert_eq!(
+        report_for(&reports, path).value(),
+        Some(&Value::Bool(false))
+    );
+    let again = subscribe_on_off(eut, &world, Duration::from_secs(60));
+    assert_ne!(again, subscription);
+    wait_for_event(eut, &*world.fixture, &*world.controller, |event| {
+        matches!(event, ControllerEvent::SubscriptionEstablished { subscription: id, .. }
+            if *id == again)
+    });
     stop_and_drain(eut, &world.controller);
 }
 

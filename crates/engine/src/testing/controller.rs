@@ -467,6 +467,12 @@ struct State {
     bluetooth: BluetoothState,
     /// The networks of this world: what a device can join.
     networks: Vec<NetworkCredentials>,
+    /// Whether the controller's fabric is gone from the fabric table of its node.
+    fabric_missing: bool,
+    /// Whether the fabric table of the node has no room for the controller's fabric.
+    fabric_table_full: bool,
+    /// Whether the failure to install the fabric again was reported.
+    restore_failure_reported: bool,
 }
 
 /// A fabric a device is on.
@@ -643,6 +649,9 @@ impl FakeControllerEngine {
                     windows_opened: 0,
                     bluetooth: BluetoothState::Ready,
                     networks: Vec::new(),
+                    fabric_missing: false,
+                    fabric_table_full: false,
+                    restore_failure_reported: false,
                 }),
             }),
         }
@@ -687,6 +696,30 @@ impl FakeControllerEngine {
     #[must_use]
     pub fn node_is_running(&self) -> bool {
         self.shared.lock().node.is_some()
+    }
+
+    /// An administrator of another fabric of the node removes the controller's fabric from
+    /// it. The running controller loses its subscriptions and its commissionings in progress,
+    /// reports [`ControllerEvent::FabricLost`] and installs the fabric again at once, unless
+    /// the fabric table is full ([`set_fabric_table_full`](Self::set_fabric_table_full)).
+    /// Nothing happens without a running controller or while the fabric is missing already.
+    pub fn remove_controller_fabric(&self) {
+        self.shared.change(State::lose_fabric);
+    }
+
+    /// Fills the fabric table of the node, so that the controller's fabric cannot be
+    /// installed again, or makes room in it: a fabric that is missing is installed then.
+    pub fn set_fabric_table_full(&self, full: bool) {
+        self.shared.change(|state| {
+            state.fabric_table_full = full;
+            state.restore_fabric();
+        });
+    }
+
+    /// Whether the controller's fabric is missing on its node right now.
+    #[must_use]
+    pub fn fabric_is_missing(&self) -> bool {
+        self.shared.lock().fabric_missing
     }
 
     /// Gives the controller a radio or takes it away; it has one at first.
@@ -1508,8 +1541,60 @@ impl State {
             .map(|fabric| fabric.node)
     }
 
+    /// The controller's fabric leaves the fabric table of the node.
+    fn lose_fabric(&mut self) {
+        if !self.running || self.fabric_missing {
+            return;
+        }
+        for (id, subscription) in core::mem::take(&mut self.subscriptions) {
+            self.push(ControllerEvent::SubscriptionLost {
+                subscription: id,
+                node: subscription.node,
+                cause: SubscriptionLossCause::SessionLost,
+            });
+        }
+        let interrupted: Vec<NodeId> = self
+            .jobs
+            .iter()
+            .filter(|(_, job)| job.outcome.is_none())
+            .map(|(node, _)| *node)
+            .collect();
+        for node in interrupted {
+            if let Some(job) = self.jobs.get_mut(&node) {
+                job.outcome = Some(Err(Error::FabricMissing));
+            }
+            self.roll_back(node);
+        }
+        self.fabric_missing = true;
+        self.restore_failure_reported = false;
+        self.push(ControllerEvent::FabricLost);
+        self.restore_fabric();
+    }
+
+    /// Installs a missing fabric again when the fabric table has room, and says so once
+    /// when it has none.
+    fn restore_fabric(&mut self) {
+        if !self.running || !self.fabric_missing {
+            return;
+        }
+        if self.fabric_table_full {
+            if !core::mem::replace(&mut self.restore_failure_reported, true) {
+                self.push(ControllerEvent::FabricRestoreFailed {
+                    error: Error::CapacityExceeded { what: "fabrics" },
+                });
+            }
+        } else {
+            self.fabric_missing = false;
+            self.restore_failure_reported = false;
+            self.push(ControllerEvent::FabricRestored);
+        }
+    }
+
     /// The device `node` names, when it is on the network.
     fn reachable(&self, node: NodeId) -> Result<usize, Error> {
+        if self.fabric_missing {
+            return Err(Error::FabricMissing);
+        }
         self.device_of(node)
             .filter(|device| self.devices[*device].on_network())
             .ok_or(Error::NodeUnreachable(node))
@@ -1578,6 +1663,9 @@ impl State {
             }
         };
         self.fabric = Some(fabric);
+        // A start installs the fabric when the table does not hold it.
+        self.fabric_missing = false;
+        self.restore_failure_reported = false;
         self.running = true;
         self.generation += 1;
         self.events.clear();
@@ -1970,6 +2058,9 @@ impl State {
             && !is_pairing_code(code.expose())
         {
             return Err(Error::InvalidPairingCode);
+        }
+        if self.fabric_missing {
+            return Err(Error::FabricMissing);
         }
         if self.jobs.contains_key(&node) {
             return Err(Error::CommissioningInProgress(node));

@@ -67,6 +67,17 @@
 //!   and reports its end as exactly one [`ControllerEvent::SubscriptionLost`], after which the
 //!   id is unknown. [`ControllerRunning::unsubscribe`] ends it without that event.
 //!   Resubscribing is the product's decision.
+//! - **The controller's fabric comes back.** The node shares its fabric table with the
+//!   controller, so an administrator of another fabric of the node can remove the
+//!   controller's fabric from it. The engine notices that by itself: it ends every
+//!   subscription ([`ControllerEvent::SubscriptionLost`] for each established one), reports
+//!   [`ControllerEvent::FabricLost`] and installs the same fabric again, after which it
+//!   reports [`ControllerEvent::FabricRestored`]. While the fabric is missing, every request
+//!   that needs it fails with [`Error::FabricMissing`] and changes nothing. An attempt that
+//!   fails, for example because the fabric table is full, is reported once per reason as
+//!   [`ControllerEvent::FabricRestoreFailed`] and repeated with a growing delay and whenever
+//!   the table gets room; a fabric that is removed again right after it came back is
+//!   installed again with a growing delay as well. Only a stop of the controller ends that.
 //! - **Events are delivered in order** to one consumer; the last event of a controller is
 //!   [`ControllerEvent::Stopped`], after which every method fails with [`Error::NotRunning`].
 //! - **One node never blocks another.** While a device is unreachable or being commissioned,
@@ -1670,6 +1681,21 @@ pub enum ControllerEvent {
         /// The node.
         node: NodeId,
     },
+    /// The controller's fabric is gone from the fabric table of its node: an administrator of
+    /// another fabric of the node removed it. Every subscription has ended, each established
+    /// one with a [`ControllerEvent::SubscriptionLost`] before this event, and a commissioning
+    /// in progress fails with [`Error::FabricMissing`]. The engine installs the fabric again by
+    /// itself; until [`ControllerEvent::FabricRestored`] no node is reached.
+    FabricLost,
+    /// Installing the controller's fabric again failed; the engine goes on trying. Sent once
+    /// for every reason, not for every attempt.
+    FabricRestoreFailed {
+        /// Why: [`Error::CapacityExceeded`] while the node's fabric table is full.
+        error: Error,
+    },
+    /// The controller's fabric is in the fabric table of its node again, the same fabric as
+    /// before: its nodes are reached again. Subscribing again is the product's part.
+    FabricRestored,
     /// The controller stopped; no further event follows.
     Stopped(StopReason),
 }

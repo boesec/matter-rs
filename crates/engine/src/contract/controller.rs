@@ -95,11 +95,12 @@ pub use super::controller_cases::{
     invoke_changes_the_device_and_reports_statuses, malformed_requests_are_refused,
     missing_network_credentials_are_refused_before_the_fabric,
     read_reports_values_and_statuses_per_path, refused_network_is_named_and_rolled_back,
-    restarted_device_is_announced, second_controller_start_is_already_running,
-    subscription_primes_then_follows_changes, timed_invoke_is_honoured,
-    unreachable_node_does_not_block_others, unsubscribe_ends_reports_without_a_loss,
-    vanished_device_loses_the_subscription_once, wildcard_read_reports_only_what_exists,
-    window_opens_with_fresh_codes_and_closes, write_reports_a_status_per_path,
+    removed_controller_fabric_comes_back, restarted_device_is_announced,
+    second_controller_start_is_already_running, subscription_primes_then_follows_changes,
+    timed_invoke_is_honoured, unreachable_node_does_not_block_others,
+    unsubscribe_ends_reports_without_a_loss, vanished_device_loses_the_subscription_once,
+    wildcard_read_reports_only_what_exists, window_opens_with_fresh_codes_and_closes,
+    write_reports_a_status_per_path,
 };
 use crate::controller::{
     AttestationFindingKind, AttestationPolicy, AttestationTrust, CommissionedNode,
@@ -276,6 +277,10 @@ pub trait NodeUnderController {
     /// Stops the node and returns once it has stopped. A controller that still runs on it
     /// stops with it.
     fn stop(&self);
+
+    /// Has an administrator of another fabric of the node remove the controller's fabric
+    /// from the node, as that administrator may, and returns once the node has done it.
+    fn lose_controller_fabric(&self);
 }
 
 /// A controller the suite started, with the node it lives on.
@@ -491,6 +496,10 @@ pub const CONTROLLER_CASES: &[(&str, ControllerCase)] = &[
         device_of_another_administrator_is_joined_through_its_window,
     ),
     (
+        "removed_controller_fabric_comes_back",
+        removed_controller_fabric_comes_back,
+    ),
+    (
         "fabric_label_is_set_and_a_conflict_is_refused",
         fabric_label_is_set_and_a_conflict_is_refused,
     ),
@@ -563,6 +572,7 @@ macro_rules! controller_contract_tests {
             window_opens_with_fresh_codes_and_closes,
             another_administrator_joins_through_the_window_and_is_removed,
             device_of_another_administrator_is_joined_through_its_window,
+            removed_controller_fabric_comes_back,
             fabric_label_is_set_and_a_conflict_is_refused,
             bluetooth_commissioning_gives_the_device_its_network,
             bluetooth_that_is_not_available_is_named_and_the_network_goes_on,
@@ -762,7 +772,7 @@ mod tests {
             CONTROLLER_CASES.len(),
             "every case is listed once"
         );
-        assert_eq!(CONTROLLER_CASES.len(), 37);
+        assert_eq!(CONTROLLER_CASES.len(), 38);
     }
 
     #[test]

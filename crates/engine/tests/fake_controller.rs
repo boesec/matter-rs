@@ -871,6 +871,126 @@ fn dropped_sessions_and_ended_subscriptions_are_lost_at_once_with_their_cause() 
     );
 }
 
+/// Another administrator removes the controller's fabric while the fabric table has room:
+/// the subscription is lost, the loss and the return are reported, and the device answers.
+#[test]
+fn removed_fabric_is_reported_and_installed_again_at_once() {
+    let (fake, controller, _device) = world();
+    let subscription = subscribe(&*controller, 60);
+    drain(&*controller);
+
+    fake.remove_controller_fabric();
+
+    assert!(!fake.fabric_is_missing());
+    assert_eq!(
+        drain(&*controller),
+        [
+            ControllerEvent::SubscriptionLost {
+                subscription,
+                node: NODE,
+                cause: SubscriptionLossCause::SessionLost,
+            },
+            ControllerEvent::FabricLost,
+            ControllerEvent::FabricRestored,
+        ]
+    );
+    block_on(controller.read(NODE, vec![ON_OFF.into()])).expect("the device answers");
+}
+
+/// With a full fabric table the fabric stays missing: that is said once, every request to a
+/// node and every commissioning fails with the reason, and the fabric comes back as soon as
+/// the table has room. A fabric that is missing cannot be removed again.
+#[test]
+fn full_fabric_table_keeps_the_fabric_missing_until_there_is_room() {
+    let (fake, controller, _device) = world();
+    let subscription = subscribe(&*controller, 60);
+    drain(&*controller);
+    fake.set_fabric_table_full(true);
+    assert_eq!(drain(&*controller), [], "nothing is missing yet");
+
+    fake.remove_controller_fabric();
+    fake.remove_controller_fabric();
+
+    assert!(fake.fabric_is_missing());
+    assert_eq!(
+        drain(&*controller),
+        [
+            ControllerEvent::SubscriptionLost {
+                subscription,
+                node: NODE,
+                cause: SubscriptionLossCause::SessionLost,
+            },
+            ControllerEvent::FabricLost,
+            ControllerEvent::FabricRestoreFailed {
+                error: Error::CapacityExceeded { what: "fabrics" },
+            },
+        ]
+    );
+    assert_eq!(
+        block_on(controller.read(NODE, vec![ON_OFF.into()])),
+        Err(Error::FabricMissing)
+    );
+    assert_eq!(
+        block_on(controller.subscribe(NODE, request(vec![ON_OFF.into()], Vec::new(), 60))),
+        Err(Error::FabricMissing)
+    );
+    let other = fake.add_device(FakeDeviceConfig::light(3841));
+    assert_eq!(
+        block_on(controller.commission(
+            PairingTarget::Code(other.manual_code()),
+            NodeId::new(0x12),
+            AttestationPolicy::strict(),
+        )),
+        Err(Error::FabricMissing)
+    );
+    assert!(other.is_commissionable());
+    // Still full: nothing more is said.
+    fake.set_fabric_table_full(true);
+    assert_eq!(drain(&*controller), []);
+
+    fake.set_fabric_table_full(false);
+
+    assert!(!fake.fabric_is_missing());
+    assert_eq!(drain(&*controller), [ControllerEvent::FabricRestored]);
+    subscribe(&*controller, 60);
+}
+
+/// A commissioning in progress ends with the fabric and leaves its device commissionable.
+#[test]
+fn removed_fabric_ends_a_commissioning_in_progress() {
+    let fake = FakeControllerEngine::new();
+    let controller = start(&fake);
+    let device = fake.add_device(FakeDeviceConfig::light(3840));
+    device.set_step_delay(Duration::from_secs(1));
+    let mut commissioning = pin!(controller.commission(
+        PairingTarget::Code(device.manual_code()),
+        NODE,
+        AttestationPolicy::strict(),
+    ));
+    assert!(poll_once(&mut commissioning).is_none());
+
+    fake.remove_controller_fabric();
+
+    assert_eq!(
+        poll_once(&mut commissioning),
+        Some(Err(Error::FabricMissing))
+    );
+    assert!(device.is_commissionable());
+    assert_eq!(device.node_ids(), Vec::<NodeId>::new());
+    let events = drain(&*controller);
+    assert!(
+        events.ends_with(&[ControllerEvent::FabricLost, ControllerEvent::FabricRestored]),
+        "{events:?}"
+    );
+    device.set_step_delay(Duration::ZERO);
+    block_on(controller.commission(
+        PairingTarget::Code(device.manual_code()),
+        NODE,
+        AttestationPolicy::strict(),
+    ))
+    .expect("the device is commissioned once the fabric is back");
+}
+
 #[test]
 fn endpoints_come_and_go_without_a_report_of_their_own() {
     let (_fake, controller, device) = world();

@@ -144,6 +144,11 @@ pub enum Error {
     #[cfg(feature = "controller")]
     #[error("node {0} cannot be reached")]
     NodeUnreachable(NodeId),
+    /// The controller's fabric is not in the fabric table of its node at the moment: another
+    /// administrator of the node removed it, and the engine has not installed it again yet.
+    #[cfg(feature = "controller")]
+    #[error("the controller's fabric is missing on its node")]
+    FabricMissing,
     /// The node refused the interaction as a whole.
     #[cfg(feature = "controller")]
     #[error("node {node} refused the interaction: {status}")]
@@ -364,6 +369,10 @@ mod tests {
             }
             .to_string(),
             "node 0x0000000000000011 refused the interaction: Busy (0x9C)"
+        );
+        assert_eq!(
+            Error::FabricMissing.to_string(),
+            "the controller's fabric is missing on its node"
         );
         assert_eq!(
             Error::UnknownSubscription(SubscriptionId::new(4)).to_string(),
