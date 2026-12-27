@@ -647,12 +647,12 @@ fn mdns_query() -> Vec<u8> {
     mdns_query_for(["_matterc", "_udp"])
 }
 
-/// A DNS query for a service type.
-pub(crate) fn mdns_query_for(service: [&str; 2]) -> Vec<u8> {
+/// A DNS query for a service type, or for a subtype of one.
+pub(crate) fn mdns_query_for<const N: usize>(service: [&str; N]) -> Vec<u8> {
     let mut packet = vec![
         0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     ];
-    for label in [service[0], service[1], "local"] {
+    for label in service.into_iter().chain(["local"]) {
         packet.push(u8::try_from(label.len()).unwrap());
         packet.extend_from_slice(label.as_bytes());
     }
@@ -694,9 +694,16 @@ pub(crate) fn mdns_listener(ipv4: Ipv4Addr) -> UdpSocket {
     listener
 }
 
-/// Starts a node with `discriminator` and returns its answer to a query for the
-/// commissionable service type, as received over multicast or by a legacy unicast querier.
-fn commissionable_answer(discriminator: u16, unique_id: &str) -> Option<Vec<u8>> {
+/// Starts a node with `discriminator` and returns its answer to `query`, for the commissionable
+/// service type or a subtype of it, as received over multicast or by a legacy unicast querier.
+/// Only an answer with `label` in it counts: the node also announces itself and answers others,
+/// and which of the packets comes first is not defined.
+fn commissionable_answer(
+    discriminator: u16,
+    unique_id: &str,
+    query: &[u8],
+    label: &[u8],
+) -> Option<Vec<u8>> {
     let config = network();
     let interface = Interfaces::default().select(&config).expect("an interface");
     let Some(ipv4) = interface.ipv4 else {
@@ -724,7 +731,10 @@ fn commissionable_answer(discriminator: u16, unique_id: &str) -> Option<Vec<u8>>
     // of the same node need not.
     let key = format!("D={discriminator}");
     let is_answer = |packet: &[u8]| {
-        contains(packet, b"_matterc") && contains(packet, key.as_bytes()) && packet[7] > 0
+        contains(packet, b"_matterc")
+            && contains(packet, key.as_bytes())
+            && contains(packet, label)
+            && packet[7] > 0
     };
     // Other tests of this process run their own nodes, which answer the same queries; every
     // packet that is waiting is read, not just the first one, so that their announcements
@@ -733,8 +743,8 @@ fn commissionable_answer(discriminator: u16, unique_id: &str) -> Option<Vec<u8>>
     let mut seen = None;
     let mut buffer = [0_u8; 2048];
     while Instant::now() < deadline && seen.is_none() {
-        listener.send_to(&mdns_query(), group).unwrap();
-        querier.send_to(&mdns_query(), direct).unwrap();
+        listener.send_to(query, group).unwrap();
+        querier.send_to(query, direct).unwrap();
         for socket in [&listener, &querier] {
             while seen.is_none()
                 && let Ok((len, _)) = socket.recv_from(&mut buffer)
@@ -752,7 +762,7 @@ fn commissionable_answer(discriminator: u16, unique_id: &str) -> Option<Vec<u8>>
 #[test]
 fn node_announces_on_mdns() {
     assert!(
-        commissionable_answer(2345, "mdns-test").is_some(),
+        commissionable_answer(2345, "mdns-test", &mdns_query(), b"_matterc").is_some(),
         "no _matterc._udp answer with D=2345 was received"
     );
 }
@@ -762,7 +772,7 @@ fn node_announces_on_mdns() {
 /// type, and the link-local IPv6 address next to the routable ones.
 #[test]
 fn commissionable_record_is_complete() {
-    let answer = commissionable_answer(2346, "mdns-record-test")
+    let answer = commissionable_answer(2346, "mdns-record-test", &mdns_query(), b"_matterc")
         .expect("a _matterc._udp answer with D=2346");
     // TXT strings are length-prefixed, so a key is matched with the length byte in front.
     let txt = |entry: &str| {
@@ -772,7 +782,12 @@ fn commissionable_record_is_complete() {
     };
     assert!(txt("PH=33"), "pairing hint: power cycle and device manual");
     assert!(txt("DT=14"), "device type: aggregator");
-    assert!(contains(&answer, b"\x04_T14"), "device type subtype");
+    // A commissioner that looks for a kind of device asks for the subtype.
+    let subtype = mdns_query_for(["_T14", "_sub", "_matterc", "_udp"]);
+    assert!(
+        commissionable_answer(2347, "mdns-subtype-test", &subtype, b"\x04_T14").is_some(),
+        "device type subtype"
+    );
 
     let interface = Interfaces::default()
         .select(&network())
