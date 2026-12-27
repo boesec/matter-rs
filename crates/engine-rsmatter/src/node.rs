@@ -41,7 +41,7 @@ use rs_matter::im::subscriptions::DEFAULT_MAX_SUBSCRIPTIONS;
 use rs_matter::im::{InteractionModel, InteractionModelState};
 use rs_matter::pairing::DevCommData;
 use rs_matter::persist::KvBlobStoreAccess;
-use rs_matter::respond::DefaultResponder;
+use rs_matter::respond::{DefaultResponder, Responder};
 use rs_matter::sc::pase::{
     CommWindowState, MAX_COMM_WINDOW_TIMEOUT_SECS, MIN_COMM_WINDOW_TIMEOUT_SECS,
 };
@@ -80,6 +80,7 @@ use crate::multicast::GroupAddresses;
 use crate::network;
 use crate::pairing;
 use crate::receive::SocketReceive;
+use crate::respond::{Door, RESPONDERS};
 use crate::store::{FacadeKvStore, KeyIndex};
 use crate::table::{Changed, DESCRIPTOR, PARTS_LIST, Table};
 #[cfg(feature = "controller")]
@@ -101,8 +102,10 @@ pub(crate) const THREAD_STACK_SIZE: usize = 16 * 1024 * 1024;
 /// The longest node label Basic Information stores, in bytes.
 const MAX_NODE_LABEL_LEN: usize = 32;
 
-/// How many requests the node answers at the same time.
-const RESPONDERS: usize = 4;
+/// How many requests that found no free responder for half a second are answered "busy" at
+/// the same time. Over UDP such a request is dropped long before for its sender to
+/// retransmit, so these answer only what arrives over Bluetooth.
+const BUSY_RESPONDERS: usize = 4;
 
 /// How many subscribers the node reports to at the same time.
 ///
@@ -320,7 +323,15 @@ fn run_node(
     #[cfg(not(feature = "controller"))]
     let im = InteractionModel::new(matter, &crypto, &buffers, data_model, &kv, &im_state);
     block_on(im.startup()).map_err(|e| facade_error(&e))?;
-    let responder = DefaultResponder::new(&im);
+    // rs-matter's handlers of the Interaction Model and the Secure Channel, behind the door
+    // that keeps session starts from taking every responder.
+    let handlers = DefaultResponder::new(&im);
+    let responder = Responder::new(
+        "Responder",
+        Door::new(matter, &crypto, handlers.responder().handler()),
+        matter,
+        0,
+    );
 
     let matter_socket: Async<UdpSocket> = network::register(matter_socket)
         .map_err(|e| io_error("registering the Matter socket", &e))?;
@@ -439,7 +450,13 @@ fn run_node(
         }
     };
     let mut mdns_job = pin!(mdns_job);
-    let mut respond = pin!(responder.run::<RESPONDERS, RESPONDERS>());
+    let mut respond = pin!(
+        select(
+            responder.run::<RESPONDERS>(),
+            handlers.busy_responder().run::<BUSY_RESPONDERS>(),
+        )
+        .coalesce()
+    );
     let mut im_job = pin!(im.run_with_reporters::<REPORTERS>());
     let keep = KeepCommissionable::new(matter, side.hidden_fabric());
     let changes = ChangeWatch::new(shared, || {

@@ -8,6 +8,7 @@ the fuzz crates are run, locally and in CI, is described in
 |---|---|
 | `attestation_response` | Arbitrary bytes as the answers of a device that is being commissioned: the device attestation certificate, the intermediate certificate, the attestation elements with the Certification Declaration, and the signature. The check must name findings and never panic. |
 | `fabrics_list` | Arbitrary bytes as the list of fabrics a device answers with when the controller asks which administrators it has. The reader must return usable entries or none and never panic. |
+| `session_start` | Arbitrary bytes as a message that opens an exchange with the node: protocol, opcode and payload. The reader must tell a session start from other messages, find the destination of a CASE start or leave it to the engine, and never panic. |
 | `stored_subscriptions` | Arbitrary bytes as the records a node keeps of its subscriptions in its state. The node must start with every input, skip what it cannot read, and never panic. |
 
 ```sh
