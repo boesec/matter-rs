@@ -251,3 +251,23 @@ fn openapi_documents_the_layout_and_the_part_names_of_a_device() {
     // A part's name is absent unless the device is split.
     assert!(schema.contains("required: [kind, label]\n"), "{schema}");
 }
+
+#[test]
+fn openapi_documents_the_room_a_node_exposure_asks_for() {
+    let document = document();
+    let schema = document
+        .split_once("\n    ControllerNodeExposure:\n")
+        .expect("the schema of an exposure")
+        .1;
+    assert!(
+        schema.contains("\n        max_endpoints_needed:\n"),
+        "{schema}"
+    );
+    // It is absent unless a part has no room.
+    assert!(
+        schema.contains(
+            "required: [node, name, topic, mirrored, set, bridged, parts, not_exposed, etag]\n"
+        ),
+        "{schema}"
+    );
+}

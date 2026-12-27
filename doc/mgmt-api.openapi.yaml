@@ -2172,6 +2172,13 @@ components:
             Present and true when the device is this node itself, commissioned to its own
             controller: its parts are never bridged on.
           type: boolean
+        max_endpoints_needed:
+          description: |
+            Present when a part of this node has the outcome `no-room`: the least
+            `node.max_endpoints` that has room, which is the limit the service runs with plus
+            the parts of all nodes that are without room. A minimum: a part whose device has
+            not reported its values yet is not counted.
+          type: integer
         parts:
           description: The endpoints of the device that are a device kind of the bridge.
           type: array

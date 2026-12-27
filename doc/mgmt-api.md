@@ -314,9 +314,10 @@ do the same, one reload at a time:
    changes nothing: the node keeps running with what it has, the error is logged, and the
    answer is `422 invalid_config` with the loader's diagnostics.
 2. **It has to fit.** The node is sized for its endpoint limit when it starts (`[node]
-   max_endpoints`, or what the devices needed then plus the headroom). A file whose devices need
-   more than that limit is refused as a whole with `409 reload_refused`; the message names what
-   is needed and the limit.
+   max_endpoints`, or what the devices needed then plus the headroom, in `controller` mode plus
+   32 endpoints for the parts that are bridged on). A file whose devices need more than that
+   limit is refused as a whole with `409 reload_refused`; the message names what is needed and
+   the limit.
 3. **Adapters and devices are applied.** An adapter that was added is started, one that was
    removed is stopped and its devices leave the node, one whose table changed is restarted.
    Devices are added, removed and replaced. An adapter whose table and devices are the same is
@@ -382,7 +383,7 @@ build without the feature has no such routes (`404`).
 | `GET /controller/nodes` | The nodes: `node` (the id), `label`, `state`, `freshness` (`current` or `last-known`), and how many `endpoints` and `attributes` the controller knows. Nothing a device reported |
 | `GET /controller/nodes/{node}` | One node with its endpoints, device types, clusters and the last value of every attribute, and its `exposure` (as the route below answers it). Always needs the token |
 | `PUT /controller/nodes/{node}/label` | Body: `{"label": <text or null>}`. Sets or clears the controller's own name for the node. Always needs the token |
-| `GET /controller/nodes/{node}/exposure` | How the node is shown to the outside: `topic` (its name in MQTT topics), `mirrored`, `set`, `bridged` (`"all"`, `"none"` or endpoint numbers), its `parts` (`endpoint`, `kind`, `features`, `label`, `bridged` as the setting says, and the `outcome`), the endpoints that are `not_exposed` with their `device_types` and the `reason`, and the entity tag of the settings (`etag`, also the `ETag` header). Always needs the token |
+| `GET /controller/nodes/{node}/exposure` | How the node is shown to the outside: `topic` (its name in MQTT topics), `mirrored`, `set`, `bridged` (`"all"`, `"none"` or endpoint numbers), its `parts` (`endpoint`, `kind`, `features`, `label`, `bridged` as the setting says, and the `outcome`), the endpoints that are `not_exposed` with their `device_types` and the `reason`, `max_endpoints_needed` when a part of the node found no room (see below), and the entity tag of the settings (`etag`, also the `ETag` header). Always needs the token |
 | `PATCH /controller/nodes/{node}/exposure` | Body: any of `{"topic": <name>, "mirrored": <bool>, "set": <bool>, "bridged": "all" \| "none" \| [<endpoints>]}`; what is absent stays. Header `If-Match` (optional) with the entity tag of the settings the change is made for. Answers the exposure after the change. See [Controlled devices on MQTT and on the bridge](controller.md#showing-nodes-to-the-outside). Always needs the token |
 | `DELETE /controller/nodes/{node}` | Removes the node; the query `wait_s` (default 30, 0 to 300) says how many seconds the answer may wait; `0` only starts the removal. `200` when it is gone, `202` while the device is still being told. Always needs the token |
 | `POST /controller/nodes/{node}/window` | Body (optional): `{"minutes": 15}` (3 to 15). Opens a commissioning window on the device and answers its pairing codes, `manual_code` and `qr_text`, this once. Always needs the token |
@@ -404,6 +405,14 @@ build without the feature has no such routes (`404`).
   reason, which the log names; `unknown` while the service does not know, which includes the
   moment after a change and a device that has not reported its values; `null` for a part that is
   not switched on. Later versions may add values: do not take one you do not know for `bridged`.
+- **Room for bridged-on parts.** When a part of the node has the outcome `no-room`, the exposure
+  carries `max_endpoints_needed`: the least
+  [`node.max_endpoints`](config.md#node) that has room, which is the limit the service runs
+  with plus the parts of all nodes that are without room. It is a minimum: a part whose device
+  has not reported its values yet is not counted. The field is absent when no part of the node
+  is without room. A new limit takes effect with a restart of the service. Without
+  `node.max_endpoints` the limit follows the configured devices, and in `controller` mode has
+  32 endpoints more for the parts that are bridged on.
 - **No lost changes of the exposure.** `PATCH .../exposure` replaces the list in `bridged` as a
   whole, so a client that adds one part to a list it read may undo what somebody else did
   meanwhile. Send the `etag` you read in `If-Match`: if a setting was changed since, by another
