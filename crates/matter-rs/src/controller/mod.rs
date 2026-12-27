@@ -657,6 +657,11 @@ impl ControllerService {
                 | Request::ThreadForget(_)
                 | Request::ThreadDefault(_)
                 | Request::ThreadRouters { .. }
+                | Request::ThreadRadio
+                | Request::ThreadSurvey { .. }
+                | Request::ThreadForm { .. }
+                | Request::ThreadJoin { .. }
+                | Request::ThreadLeave { .. }
         ) {
             return self.thread_request(request).await;
         }
@@ -749,7 +754,12 @@ impl ControllerService {
             | Request::ThreadImport { .. }
             | Request::ThreadForget(_)
             | Request::ThreadDefault(_)
-            | Request::ThreadRouters { .. } => Err(self.shared.settings.threads.refusal()),
+            | Request::ThreadRouters { .. }
+            | Request::ThreadRadio
+            | Request::ThreadSurvey { .. }
+            | Request::ThreadForm { .. }
+            | Request::ThreadJoin { .. }
+            | Request::ThreadLeave { .. } => Err(self.shared.settings.threads.refusal()),
             Request::AdminRemove {
                 node,
                 fabric_index,
@@ -947,6 +957,33 @@ impl ControllerService {
             Request::ThreadForget(name) => part.forget(&name),
             Request::ThreadDefault(name) => part.set_default(&name),
             Request::ThreadRouters { window } => part.routers(window).await,
+            #[cfg(feature = "thread-radio")]
+            Request::ThreadRadio => part.radio_state().await,
+            #[cfg(feature = "thread-radio")]
+            Request::ThreadSurvey { window } => part.survey(window).await,
+            #[cfg(feature = "thread-radio")]
+            Request::ThreadForm {
+                name,
+                network_name,
+                channel,
+                confirm,
+            } => {
+                part.form(name.as_deref(), network_name.as_deref(), channel, confirm)
+                    .await
+            }
+            #[cfg(feature = "thread-radio")]
+            Request::ThreadJoin { name } => part.join(name.as_deref()).await,
+            #[cfg(feature = "thread-radio")]
+            Request::ThreadLeave { confirm } => part.leave(confirm).await,
+            #[cfg(not(feature = "thread-radio"))]
+            Request::ThreadRadio
+            | Request::ThreadSurvey { .. }
+            | Request::ThreadForm { .. }
+            | Request::ThreadJoin { .. }
+            | Request::ThreadLeave { .. } => Err(Failure::new(
+                ErrorCode::ThreadRadioNotEnabled,
+                "this build drives no Thread radio (Cargo feature `thread-radio`)",
+            )),
             _ => Err(Failure::new(
                 ErrorCode::InvalidRequest,
                 "the request is none about Thread networks",
@@ -1240,6 +1277,12 @@ impl ControllerService {
         // The counts come from the actor; without it there are none.
         let nodes = self.ask(Op::Counts).await.ok();
         let bluetooth = self.bluetooth().await;
+        // The border router agent is asked before the state of the controller is looked at.
+        #[cfg(feature = "thread-radio")]
+        let thread_radio = match &self.shared.settings.threads {
+            Threads::Enabled(part) => part.radio_status().await,
+            _ => json!({ "configured": false }),
+        };
         let commissioning = self
             .commissioning
             .borrow()
@@ -1290,6 +1333,11 @@ impl ControllerService {
                 Threads::Enabled(part) => part.status(),
                 _ => json!({ "enabled": false, "networks": null, "default": null, "error": null }),
             };
+            // A build without the radio says nothing of it, as before.
+            #[cfg(feature = "thread-radio")]
+            {
+                state["thread"]["radio"] = thread_radio;
+            }
         }
         state
     }
@@ -1593,10 +1641,18 @@ pub(crate) async fn start(
         lent,
         #[cfg(feature = "thread")]
         threads: if config.thread {
-            Threads::Enabled(Arc::new(thread::Part::load(
-                Arc::clone(&storage),
-                Arc::new(thread::MdnsLan::new()),
-            )))
+            let part = thread::Part::load(Arc::clone(&storage), Arc::new(thread::MdnsLan::new()));
+            #[cfg(feature = "thread-radio")]
+            let part = match &config.thread_radio {
+                Some(radio) => {
+                    part.with_radio(thread::radio::Radio::of_this_machine(radio.clone()))
+                }
+                None => part,
+            };
+            let part = Arc::new(part);
+            #[cfg(feature = "thread-radio")]
+            part.watch_radio();
+            Threads::Enabled(part)
         } else {
             Threads::Disabled
         },

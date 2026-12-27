@@ -192,6 +192,22 @@ fn controller_app(name: &str, with_token: bool) -> (Router, Asked) {
                 Err(failure("thread_not_enabled"))
             }
             "thread_routers" => Ok(json!({"window_s": 3, "searched": true, "routers": []})),
+            "thread_radio" => Ok(thread_radio()),
+            "thread_survey" => Ok(json!({"radio": thread_radio(), "heard": [],
+                                         "border_routers": null, "window_s": 3})),
+            "thread_form" | "thread_leave" if arguments.get("confirm") != Some(&json!(true)) => {
+                Err(failure("confirmation_missing"))
+            }
+            "thread_form" if arguments.get("name") == Some(&json!("taken")) => {
+                Err(failure("thread_radio_in_use"))
+            }
+            "thread_form" => Ok(json!({"name": "house", "default": true, "formed": true,
+                                       "has_network_key": true, "radio": thread_radio()})),
+            "thread_join" if arguments.get("name") == Some(&json!("down")) => {
+                Err(failure("thread_radio_unavailable"))
+            }
+            "thread_join" => Ok(json!({"name": "home", "joined": true, "radio": thread_radio()})),
+            "thread_leave" => Err(failure("thread_radio_idle")),
             other => panic!("unknown operation {other}"),
         }
     });
@@ -207,6 +223,12 @@ fn controller_app(name: &str, with_token: bool) -> (Router, Asked) {
 fn thread_network() -> Value {
     json!({"name": "home", "default": true, "network_name": "OpenThread-1234",
            "channel": 15, "extended_pan_id": "1111111122222222", "has_network_key": true})
+}
+
+/// The Thread radio as the fake controller shows it.
+fn thread_radio() -> Value {
+    json!({"configured": true, "state": "running", "role": "leader",
+           "settings": {"device": "/dev/ttyACM0", "interface": "wpan0"}})
 }
 
 fn last(asked: &Asked) -> (String, Value) {
@@ -1207,5 +1229,144 @@ async fn a_build_without_thread_has_none_of_its_routes() {
     assert!(
         routes().iter().all(|route| !route.path.contains("/thread")),
         "no route of Thread networks"
+    );
+}
+
+/// The radio of this machine: every route asks the controller for its operation, the two
+/// that change a network pass the confirmation on as it was given, and the failures have
+/// their status.
+#[cfg(feature = "thread-radio")]
+#[tokio::test]
+async fn the_thread_radio_is_shown_and_changed_only_with_a_confirmation() {
+    capture_log();
+    let (app, asked) = controller_app("controller-thread-radio", true);
+
+    let answer = get("/api/v1/controller/thread/radio")
+        .authorized()
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    assert_eq!(last(&asked), (String::from("thread_radio"), json!({})));
+    assert_eq!(answer.json()["role"], "leader");
+
+    let answer = call(Method::POST, "/api/v1/controller/thread/radio/survey")
+        .authorized()
+        .body(r#"{"window_s": 5}"#)
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    assert_eq!(
+        last(&asked),
+        (String::from("thread_survey"), json!({"window_s": 5}))
+    );
+
+    // Without a confirmation the controller refuses, and the route adds none of its own.
+    for body in ["", r#"{"confirm": false}"#, r#"{"name": "house"}"#] {
+        let answer = call(Method::POST, "/api/v1/controller/thread/radio/form")
+            .authorized()
+            .body(body)
+            .send(&app)
+            .await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(answer.json()["error"], "confirmation_missing");
+        assert_ne!(last(&asked).1.get("confirm"), Some(&json!(true)));
+    }
+    let body = json!({"confirm": true, "name": "house", "network_name": "home", "channel": 15});
+    let answer = call(Method::POST, "/api/v1/controller/thread/radio/form")
+        .authorized()
+        .body(body.to_string())
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    assert_eq!(last(&asked), (String::from("thread_form"), body));
+    assert_eq!(answer.json()["formed"], true);
+    let answer = call(Method::POST, "/api/v1/controller/thread/radio/form")
+        .authorized()
+        .body(r#"{"confirm": true, "name": "taken"}"#)
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.text);
+    assert_eq!(answer.json()["error"], "thread_radio_in_use");
+
+    let answer = call(Method::POST, "/api/v1/controller/thread/radio/join")
+        .authorized()
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    assert_eq!(last(&asked), (String::from("thread_join"), json!({})));
+    let answer = call(Method::POST, "/api/v1/controller/thread/radio/join")
+        .authorized()
+        .body(r#"{"name": "down"}"#)
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(answer.json()["error"], "thread_radio_unavailable");
+
+    let answer = call(Method::POST, "/api/v1/controller/thread/radio/leave")
+        .authorized()
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{}", answer.text);
+    assert_eq!(answer.json()["error"], "confirmation_missing");
+    let answer = call(Method::POST, "/api/v1/controller/thread/radio/leave")
+        .authorized()
+        .body(r#"{"confirm": true}"#)
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.text);
+    assert_eq!(answer.json()["error"], "thread_radio_idle");
+    assert_eq!(
+        last(&asked),
+        (String::from("thread_leave"), json!({"confirm": true}))
+    );
+
+    // Who asked for a change is in the log.
+    let records = log_records();
+    for line in [
+        "a new Thread network requested by",
+        "leaving the Thread network requested by",
+    ] {
+        assert!(
+            records.iter().any(|record| record.contains(line)),
+            "{records:?}"
+        );
+    }
+
+    // None of it without the token.
+    for (method, path) in [
+        (Method::GET, "/api/v1/controller/thread/radio"),
+        (Method::POST, "/api/v1/controller/thread/radio/survey"),
+        (Method::POST, "/api/v1/controller/thread/radio/form"),
+        (Method::POST, "/api/v1/controller/thread/radio/join"),
+        (Method::POST, "/api/v1/controller/thread/radio/leave"),
+    ] {
+        let before = count(&asked);
+        let answer = call(method.clone(), path).send(&app).await;
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{method} {path}");
+        assert_eq!(count(&asked), before);
+    }
+}
+
+/// A build without the feature has none of the routes of the radio.
+#[cfg(not(feature = "thread-radio"))]
+#[tokio::test]
+async fn a_build_without_the_thread_radio_has_none_of_its_routes() {
+    let (app, asked) = controller_app("controller-no-thread-radio", true);
+    for (method, path) in [
+        (Method::GET, "/api/v1/controller/thread/radio"),
+        (Method::POST, "/api/v1/controller/thread/radio/survey"),
+        (Method::POST, "/api/v1/controller/thread/radio/form"),
+        (Method::POST, "/api/v1/controller/thread/radio/join"),
+        (Method::POST, "/api/v1/controller/thread/radio/leave"),
+    ] {
+        let answer = call(method.clone(), path).authorized().send(&app).await;
+        assert_eq!(answer.status, StatusCode::NOT_FOUND, "{method} {path}");
+    }
+    assert_eq!(count(&asked), 0);
+    assert!(
+        routes()
+            .iter()
+            .all(|route| !route.path.contains("/thread/radio")),
+        "no route of the Thread radio"
     );
 }

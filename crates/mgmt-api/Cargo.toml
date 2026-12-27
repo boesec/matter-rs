@@ -19,6 +19,10 @@ controller = []
 # The routes of the controller's Thread networks under `/controller/thread`. Selected by the
 # binary's `thread` feature; without it none of them is compiled and the paths answer 404.
 thread = ["controller"]
+# The routes of the Thread radio of the machine under `/controller/thread/radio`. Selected by
+# the binary's `thread-radio` feature; without it none of them is compiled and the paths answer
+# 404.
+thread-radio = ["thread"]
 # A Bluetooth radio lent by another machine: the WebSocket route such a machine connects to
 # and the two routes that open and close the way in. Selected by the binary's `ble-proxy`
 # feature; without it nothing of it is compiled, the WebSocket code of the HTTP stack

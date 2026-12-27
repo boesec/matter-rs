@@ -4,7 +4,9 @@
 //! hands the right one to a device that is commissioned over Bluetooth and joins a Thread
 //! network: the one the request names, or the default. It has no Thread radio and forms no
 //! network; a device on a Thread network is reached through a border router of that
-//! network.
+//! network. With the Cargo feature `thread-radio` and a `[thread.radio]` table the machine
+//! has a radio of its own, driven by a border router agent beside the service: the `radio`
+//! module asks that agent and lets it form, join or leave a network on request.
 //!
 //! - [`Part`] is the service's side: the store of `matter-rs-controller` behind the
 //!   requests of [`ControllerService`](super::ControllerService), and what the local
@@ -55,6 +57,9 @@ use tracing::{info, warn};
 
 use super::Diagnosis;
 use crate::control::protocol::{ErrorCode, Failure};
+
+#[cfg(feature = "thread-radio")]
+pub(crate) mod radio;
 
 /// How long the search after a commissioning that failed listens.
 const DIAGNOSIS_WINDOW: Duration = Duration::from_secs(3);
@@ -235,6 +240,9 @@ pub(crate) struct Part {
     /// The store, or why it could not be read.
     networks: Mutex<Result<ThreadNetworks, String>>,
     lan: Arc<dyn Lan>,
+    /// The Thread radio of this machine, where the configuration names one.
+    #[cfg(feature = "thread-radio")]
+    radio: Option<radio::Radio>,
 }
 
 impl std::fmt::Debug for Part {
@@ -322,7 +330,16 @@ impl Part {
         Self {
             networks: Mutex::new(networks),
             lan,
+            #[cfg(feature = "thread-radio")]
+            radio: None,
         }
+    }
+
+    /// The same part with the Thread radio of this machine.
+    #[cfg(feature = "thread-radio")]
+    pub(crate) fn with_radio(mut self, radio: radio::Radio) -> Self {
+        self.radio = Some(radio);
+        self
     }
 
     /// Runs `f` on the store.

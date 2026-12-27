@@ -551,3 +551,35 @@ feature has none of these routes (`404`). All of them always need the token.
 - **`GET /controller`** has a `thread` member in a build with the feature: `enabled`,
   `networks` (how many), `default` and `error` (why they are not available, when their record
   in the state directory cannot be read; the controller runs all the same).
+
+### Thread radio
+
+A build with the Cargo feature `thread-radio` and a `[thread.radio]` table in the
+configuration drives a radio stick of this machine through the border router agent, a
+service of its own; the [controller guide](controller.md#a-thread-radio-of-this-machine)
+says how that is set up. A build without the feature has none of these routes (`404`). All
+of them always need the token.
+
+| Method and path | Answer |
+|---|---|
+| `GET /controller/thread/radio` | The radio: `configured`, `settings` (`device`, `interface`), `state` (`running` or `down`), `reason`, `message` and `exit_status` when it is down, `role`, `network` (`network_name`, `channel`, `pan_id`, `extended_pan_id`, `known_as`), `neighbours`, `radio_version`, `agent_version` |
+| `POST /controller/thread/radio/survey` | Body (optional): `{"window_s": 3}`. Looks around and changes nothing: `radio`, `heard` (the IEEE 802.15.4 networks the radio hears, Thread or Zigbee, each with `channel`, `pan_id`, `rssi`, `lqi`, `extended_address`), `border_routers` as the search above (`null` when the local network could not be searched) |
+| `POST /controller/thread/radio/form` | Body: `{"confirm": true, "name": "house", "network_name": "matter-rs", "channel": 15}`; only `confirm` is required. Forms a new network, keeps it and makes it the default; answers the network as `GET /controller/thread/networks/{name}` does, with `formed` and `radio` |
+| `POST /controller/thread/radio/join` | Body (optional): `{"name": "garden"}`; the default network without it. Answers `name`, `joined` (false when the radio was on it already) and `radio` |
+| `POST /controller/thread/radio/leave` | Body: `{"confirm": true}`. The radio leaves and forgets its network; the controller keeps the network it knows. Answers `left` and `name` |
+
+- **Nothing is formed or left without `"confirm": true`** (`400 confirmation_missing`), and
+  nothing is formed or joined by a radio that is on a network (`409 thread_radio_in_use`).
+  In both cases nothing changed. Look at the survey first: the command line does the same
+  before it asks.
+- **A radio that cannot be asked** is an answer of the `GET` (`state` is `down`, `reason`
+  names why: `agent-not-installed`, `agent-stopped`, `radio-missing`, `radio-silent`,
+  `agent-failed` and others) and a `503 thread_radio_unavailable` with the same `reason` for
+  the requests that need it. The rest of the controller is not concerned.
+- **No dataset and no key** is in a body or an answer here: the radio is given a network by
+  its name, and the dataset of a network it formed goes to the store without passing a
+  request.
+- **`409 thread_radio_not_enabled`** (no `[thread.radio]` table), **`409 thread_radio_idle`**
+  (nothing to leave).
+- **`GET /controller`** has `thread.radio` in a build with the feature: the radio as above,
+  or `{"configured": false}`.

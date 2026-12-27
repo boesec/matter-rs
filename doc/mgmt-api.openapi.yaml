@@ -1752,6 +1752,351 @@ paths:
                 $ref: "#/components/schemas/Error"
         "503":
           $ref: "#/components/responses/ControllerUnavailable"
+  /api/v1/controller/thread/radio:
+    get:
+      operationId: getThreadRadio
+      summary: The state of the Thread radio of this machine.
+      description: |
+        A build with the Cargo feature `thread-radio` and a `[thread.radio]` table drives a
+        radio stick through the border router agent, a service of its own beside this one.
+        The answer says whether the agent runs, and when it does the role of the radio, the
+        network it is on and its neighbours. An agent that cannot be asked is an answer, not
+        a failure: `state` is `down` and `reason` names why. Always needs the token.
+      responses:
+        "200":
+          description: The radio.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ThreadRadio"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: |
+            `thread_radio_not_enabled`: the configuration has no `[thread.radio]` table. Or
+            `thread_not_enabled`, `not_controller_mode`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: |
+            `thread_radio_unavailable`: the border router agent cannot be asked or refused;
+            `reason` names why, with the names of `reason` in the state of the radio, or
+            `agent-refused` with `agent_error`. Or the controller is not available.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/controller/thread/radio/survey:
+    post:
+      operationId: surveyThreadRadio
+      summary: What is around the radio, to look at before a network is formed.
+      description: |
+        Lets the radio scan all channels for IEEE 802.15.4 networks, which Thread and Zigbee
+        networks both are, and looks for Thread border routers on the local network as
+        `POST /api/v1/controller/thread/border-routers` does. It changes nothing. Always
+        needs the token.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                window_s:
+                  type: integer
+                  description: How long to listen for border routers.
+                  minimum: 1
+                  maximum: 30
+                  default: 3
+      responses:
+        "200":
+          description: What was heard and who answered.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [radio, heard, border_routers, window_s]
+                properties:
+                  radio:
+                    $ref: "#/components/schemas/ThreadRadio"
+                  heard:
+                    type: array
+                    description: The networks the radio heard a beacon of.
+                    items:
+                      type: object
+                      required: [pan_id, channel, rssi, lqi, extended_address]
+                      properties:
+                        pan_id:
+                          type: string
+                          description: Four hexadecimal digits.
+                        channel:
+                          type: integer
+                        rssi:
+                          type: integer
+                          description: The signal strength in dBm.
+                        lqi:
+                          type: integer
+                        extended_address:
+                          type: string
+                          description: The address of the sender, sixteen hexadecimal digits.
+                  border_routers:
+                    type: [array, "null"]
+                    description: |
+                      The border routers that answered; null when the local network could not
+                      be searched, which is not the same as nobody answering.
+                    items:
+                      $ref: "#/components/schemas/BorderRouter"
+                  window_s:
+                    type: integer
+        "400":
+          $ref: "#/components/responses/ControllerInvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: |
+            `thread_radio_not_enabled`: the configuration has no `[thread.radio]` table. Or
+            `thread_not_enabled`, `not_controller_mode`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/BodyTooLarge"
+        "503":
+          description: |
+            `thread_radio_unavailable`: the border router agent cannot be asked or refused;
+            `reason` names why, with the names of `reason` in the state of the radio, or
+            `agent-refused` with `agent_error`. Or the controller is not available.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/controller/thread/radio/form:
+    post:
+      operationId: formThreadNetwork
+      summary: Forms a new Thread network with the radio of this machine.
+      description: |
+        The border router agent makes a network with a new key. Its dataset goes to the
+        Thread networks of the controller and becomes the default network, so the next
+        Thread device is given it. Nothing is formed without `"confirm": true`, by a radio
+        that is on a network already, or under a name that is taken: nothing changed then.
+        When the new network cannot be kept, the radio leaves it again. No answer carries
+        the dataset or a key. Always needs the token.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [confirm]
+              properties:
+                confirm:
+                  type: boolean
+                  description: |
+                    Must be true. Look at `POST /api/v1/controller/thread/radio/survey` first:
+                    a second network next to one that is there already is seldom what is
+                    wanted.
+                name:
+                  type: [string, "null"]
+                  description: The name the network is known under; its network name without it.
+                  maxLength: 32
+                network_name:
+                  type: [string, "null"]
+                  description: The network name the Thread network announces; `matter-rs` without it.
+                  maxLength: 16
+                channel:
+                  type: [integer, "null"]
+                  description: The channel; the radio chooses without it.
+                  minimum: 11
+                  maximum: 26
+      responses:
+        "200":
+          description: The network as it is known now.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ThreadNetwork"
+                  - type: object
+                    required: [formed, radio]
+                    properties:
+                      formed:
+                        type: boolean
+                      radio:
+                        $ref: "#/components/schemas/ThreadRadio"
+        "400":
+          $ref: "#/components/responses/ControllerInvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: |
+            `thread_radio_in_use`: the radio is on a network already. `thread_name_taken`:
+            a network has the name. `thread_radio_not_enabled`, `thread_not_enabled`,
+            `not_controller_mode`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/BodyTooLarge"
+        "500":
+          description: |
+            `storage`: the new network could not be kept; the message says whether the radio
+            left it again.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: |
+            `thread_radio_unavailable`: the border router agent cannot be asked or refused;
+            `reason` names why, with the names of `reason` in the state of the radio, or
+            `agent-refused` with `agent_error`. Or the controller is not available.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/controller/thread/radio/join:
+    post:
+      operationId: joinThreadNetwork
+      summary: Lets the radio of this machine join a Thread network the controller knows.
+      description: |
+        The radio is given the dataset of the named network, or of the default network, and
+        becomes a router of it: this machine is then a border router of that network. A
+        radio that is on that network already is left as it is (`joined` is false); one that
+        is on another network joins none until it left. Always needs the token.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: [string, "null"]
+                  description: The name of the network; the default network without it.
+                  maxLength: 32
+      responses:
+        "200":
+          description: The network the radio is on.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [name, joined, radio]
+                properties:
+                  name:
+                    type: string
+                  joined:
+                    type: boolean
+                    description: False when the radio was on the network already.
+                  radio:
+                    $ref: "#/components/schemas/ThreadRadio"
+        "404":
+          description: |
+            `unknown_thread_network`: no network has the name, or none is known.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "422":
+          description: |
+            `invalid_dataset`: the dataset of the network has no network key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "400":
+          $ref: "#/components/responses/ControllerInvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: |
+            `thread_radio_in_use`: the radio is on another network.
+            `thread_radio_not_enabled`, `thread_not_enabled`, `not_controller_mode`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/BodyTooLarge"
+        "503":
+          description: |
+            `thread_radio_unavailable`: the border router agent cannot be asked or refused;
+            `reason` names why, with the names of `reason` in the state of the radio, or
+            `agent-refused` with `agent_error`. Or the controller is not available.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/controller/thread/radio/leave:
+    post:
+      operationId: leaveThreadNetwork
+      summary: Lets the radio of this machine leave its Thread network.
+      description: |
+        The radio forgets its network, and the devices of that network are not reached
+        through this machine afterwards. The controller keeps the network it knows, with
+        its dataset. Nothing is left without `"confirm": true`. Always needs the token.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [confirm]
+              properties:
+                confirm:
+                  type: boolean
+                  description: Must be true.
+      responses:
+        "200":
+          description: The radio left its network.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [left, name]
+                properties:
+                  left:
+                    type: boolean
+                  name:
+                    type: [string, "null"]
+                    description: The name the controller knows the network under, if it does.
+        "400":
+          $ref: "#/components/responses/ControllerInvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: |
+            `thread_radio_idle`: the radio is on no network. `thread_radio_not_enabled`,
+            `thread_not_enabled`, `not_controller_mode`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/BodyTooLarge"
+        "503":
+          description: |
+            `thread_radio_unavailable`: the border router agent cannot be asked or refused;
+            `reason` names why, with the names of `reason` in the state of the radio, or
+            `agent-refused` with `agent_error`. Or the controller is not available.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
   /api/v1/controller/bluetooth/proxy:
     post:
       operationId: openLentRadios
@@ -2673,6 +3018,124 @@ components:
             error:
               type: [string, "null"]
               description: Why the networks are not available, when their record cannot be read.
+            radio:
+              description: |
+                The Thread radio of this machine; present in a build with the Cargo feature
+                `thread-radio` only. `{"configured": false}` without a `[thread.radio]`
+                table.
+              oneOf:
+                - $ref: "#/components/schemas/ThreadRadio"
+                - type: object
+                  required: [configured]
+                  properties:
+                    configured:
+                      type: boolean
+                      const: false
+    ThreadRadio:
+      type: object
+      description: |
+        The Thread radio of this machine as its border router agent shows it. What is not
+        known is null, never a default: of a radio that cannot be asked nothing is said but
+        why.
+      required:
+        - configured
+        - settings
+        - state
+        - reason
+        - message
+        - exit_status
+        - role
+        - network
+        - neighbours
+        - radio_version
+        - agent_version
+      properties:
+        configured:
+          type: boolean
+        settings:
+          type: object
+          required: [device, interface]
+          properties:
+            device:
+              type: string
+              description: The serial device of the radio.
+            interface:
+              type: string
+              description: The Thread network interface.
+        state:
+          type: string
+          enum: [running, down]
+        reason:
+          type: [string, "null"]
+          description: |
+            Why the radio cannot be used: `agent-not-installed`, `agent-stopped`,
+            `agent-starting`, `radio-missing`, `radio-silent` (no answer on the serial line,
+            as with a wrong speed), `radio-incompatible` (firmware the agent cannot work
+            with), `agent-not-configured`, `agent-failed`, `bus-unreachable`,
+            `access-denied`, `agent-not-answering`, `not-supported`, `not-known`.
+        message:
+          type: [string, "null"]
+          description: The reason as a sentence.
+        exit_status:
+          type: [integer, "null"]
+          description: The exit status of the last run of the agent, when it ended by itself.
+        role:
+          type: [string, "null"]
+          enum: [disabled, detached, child, router, leader, null]
+        network:
+          type: [object, "null"]
+          description: The network the radio is on; null when it is on none.
+          required: [network_name, channel, pan_id, extended_pan_id, known_as]
+          properties:
+            network_name:
+              type: [string, "null"]
+            channel:
+              type: [integer, "null"]
+            pan_id:
+              type: [string, "null"]
+            extended_pan_id:
+              type: [string, "null"]
+            known_as:
+              type: [string, "null"]
+              description: The name the controller knows this network under, if it does.
+        neighbours:
+          type: [array, "null"]
+          items:
+            type: object
+            required:
+              - extended_address
+              - rloc16
+              - age_s
+              - average_rssi
+              - last_rssi
+              - link_quality_in
+              - child
+              - full_thread_device
+              - rx_on_when_idle
+            properties:
+              extended_address:
+                type: string
+              rloc16:
+                type: string
+              age_s:
+                type: integer
+              average_rssi:
+                type: integer
+              last_rssi:
+                type: integer
+              link_quality_in:
+                type: integer
+              child:
+                type: boolean
+              full_thread_device:
+                type: boolean
+              rx_on_when_idle:
+                type: boolean
+        radio_version:
+          type: [string, "null"]
+          description: The firmware of the radio.
+        agent_version:
+          type: [string, "null"]
     TimedMessage:
       type: object
       required: [time, message]
