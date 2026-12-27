@@ -81,12 +81,18 @@ def permitted(expression, allowed):
 
 
 def owner(path, components):
-    """The component with the longest matching path, or None."""
+    """The component with the longest matching path, or None.
+
+    A directory for third-party code inside a component is somebody else's: it has to be listed
+    itself and is not covered by the component around it.
+    """
     best, length = None, -1
     for component in components:
         for prefix in component["paths"]:
             if (path == prefix or path.startswith(prefix + "/")) and len(prefix) > length:
                 best, length = component, len(prefix)
+    if best and {"third_party", "3rdparty"} & set(path[length:].split("/")):
+        return None
     return best
 
 

@@ -91,7 +91,7 @@ The agent is linked statically, so the package carries the licence of every part
 holds the build against it: it takes the list of all files the agent was compiled from, as the build
 system recorded them, and stops the build when
 
-- a file belongs to no listed part,
+- a file belongs to no listed part (third-party code inside a part has to be listed itself),
 - a file's SPDX tag asks for a licence that is not permitted, or a file without a tag mentions the
   GPL or an advertising clause,
 - a licence text is not the recorded one any more.

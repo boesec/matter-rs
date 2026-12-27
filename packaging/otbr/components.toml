@@ -1,5 +1,6 @@
 # Every part that is linked into the packaged otbr-agent, with its licence. licenses.py checks the
-# build against this list and writes the package's licence texts from it.
+# build against this list and writes the package's licence texts from it. A directory `third_party` or
+# `3rdparty` inside a part counts as unknown unless it is listed itself.
 #
 # A file the agent is compiled from that belongs to no part listed here, a licence tag that `allowed`
 # does not permit, or a licence text that is not the one with the recorded hash stops the build.
@@ -28,7 +29,8 @@ allowed_headers = ["GPL-2.0 WITH Linux-syscall-note", "GPL-2.0+ WITH Linux-sysca
 name = "ot-br-posix"
 source = "https://github.com/openthread/ot-br-posix"
 license = "BSD-3-Clause"
-paths = ["ot-br-posix", "otbr-build"]
+# The second path holds only the project's own configuration of OpenThread and Mbed TLS.
+paths = ["ot-br-posix", "ot-br-posix/third_party/openthread", "otbr-build"]
 [component.texts]
 "ot-br-posix/LICENSE" = "f25d92c6f0fa902074701bdea30b80165f86bbe9f6bf618fe50b1d54798d66b1"
 "ot-br-posix/NOTICE" = "1b37f4fbb95506a0529a15c007aa53053e0e2bf03b1547fb244fdebacf49374f"
@@ -37,7 +39,8 @@ paths = ["ot-br-posix", "otbr-build"]
 name = "openthread"
 source = "https://github.com/openthread/openthread"
 license = "BSD-3-Clause"
-paths = ["ot-br-posix/third_party/openthread/repo"]
+# The second path holds only OpenThread's own configuration of Mbed TLS.
+paths = ["ot-br-posix/third_party/openthread/repo", "ot-br-posix/third_party/openthread/repo/third_party/mbedtls"]
 [component.texts]
 "ot-br-posix/third_party/openthread/repo/LICENSE" = "e164182fc3e6378533ba706800087469a14dcd5913ee55e2e8ae3fb14f3cdbbb"
 "ot-br-posix/third_party/openthread/repo/NOTICE" = "1b37f4fbb95506a0529a15c007aa53053e0e2bf03b1547fb244fdebacf49374f"
@@ -46,7 +49,12 @@ paths = ["ot-br-posix/third_party/openthread/repo"]
 name = "mbedtls"
 source = "https://github.com/Mbed-TLS/mbedtls"
 license = "Apache-2.0 OR GPL-2.0-or-later"
-paths = ["ot-br-posix/third_party/openthread/repo/third_party/mbedtls/repo"]
+# Everest and p256-m are elliptic curve code that Mbed TLS ships, under Apache-2.0.
+paths = [
+    "ot-br-posix/third_party/openthread/repo/third_party/mbedtls/repo",
+    "ot-br-posix/third_party/openthread/repo/third_party/mbedtls/repo/3rdparty/everest",
+    "ot-br-posix/third_party/openthread/repo/third_party/mbedtls/repo/3rdparty/p256-m",
+]
 [component.texts]
 "ot-br-posix/third_party/openthread/repo/third_party/mbedtls/repo/LICENSE" = "9b405ef4c89342f5eae1dd828882f931747f71001cfba7d114801039b52ad09b"
 

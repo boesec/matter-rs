@@ -108,6 +108,14 @@ class Check(unittest.TestCase):
         self.file("particle/b.c", "int b;\n")
         self.assertEqual(len(self.problems("particle/b.c")), 1)
 
+    def test_third_party_code_inside_a_part_has_to_be_listed(self):
+        for name in ("part/third_party/x/b.c", "part/lib/3rdparty/b.c"):
+            self.file(name, "int b;\n")
+            self.assertEqual(self.problems(name), [f"{name}: belongs to no known component"])
+        self.config["component"][0]["paths"].append("part/third_party/x")
+        self.assertEqual(self.problems("part/third_party/x/b.c"), [])
+        self.assertEqual(len(self.problems("part/third_party/x/third_party/y/b.c")), 1)
+
     def test_a_licence_that_is_not_permitted_is_a_problem(self):
         self.file("part/b.c", "// SPDX-License-Identifier: LGPL-2.1-or-later\n")
         self.assertEqual(self.problems("part/b.c"),
