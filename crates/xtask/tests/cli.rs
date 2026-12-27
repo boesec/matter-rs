@@ -265,3 +265,141 @@ fn measuring_off_linux_says_it_measures_on_linux() {
     assert!(stderr.contains("measures on Linux only"), "{stderr}");
     assert!(stderr.contains("--from-report"), "{stderr}");
 }
+
+/// A second checkout, as far as the xtask looks: the marker of this project, a workspace and a
+/// budget file of its own, in which the full bridge's `x86_64` binary limit holds.
+fn second_checkout(name: &str) -> PathBuf {
+    let dir = scratch(name);
+    let xtask = dir.join("crates/xtask");
+    fs::create_dir_all(xtask.join("src")).expect("directories");
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/xtask\"]\n",
+    )
+    .expect("the workspace manifest");
+    fs::write(
+        xtask.join("Cargo.toml"),
+        "[package]\nname = \"matter-rs-xtask\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+    )
+    .expect("the manifest");
+    fs::write(xtask.join("src/main.rs"), "fn main() {}\n").expect("a source file");
+    let budgets = fs::read_to_string(FIXTURE_BUDGETS).expect("the fixture");
+    fs::write(
+        dir.join("footprint.toml"),
+        budgets.replacen(
+            "max_binary_bytes = 5_000_000",
+            "max_binary_bytes = 5_200_000",
+            1,
+        ),
+    )
+    .expect("the budget file");
+    dir
+}
+
+/// This xtask, compiled in this checkout, run in `directory` without naming a budget file.
+fn xtask_in(directory: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_xtask"));
+    command.args(args).current_dir(directory);
+    command.env_remove("CI").env_remove("CARGO_TARGET_DIR");
+    command
+}
+
+#[test]
+fn the_budgets_are_those_of_the_checkout_it_runs_in() {
+    let other = second_checkout("other-budgets");
+    let (code, stdout, stderr) = run(xtask_in(
+        &other.join("crates/xtask/src"),
+        &["footprint", "--from-report", FIXTURE_REPORT],
+    ));
+    assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+    assert!(stdout.contains("Passed: 12 within budget"), "{stdout}");
+    let _ = fs::remove_dir_all(&other);
+}
+
+#[test]
+fn a_measurement_from_a_subdirectory_measures_that_checkout() {
+    let other = second_checkout("other-measured");
+    // The other checkout has no service to build, so the run ends at its first build: what it
+    // said before and what cargo said are about that tree.
+    let (code, stdout, stderr) = run(xtask_in(&other.join("crates"), &["footprint"]));
+    assert_eq!(code, Some(1), "{stdout}\n{stderr}");
+    if cfg!(target_os = "linux") {
+        // The path as the process sees it: the temporary directory may be a link.
+        let root = other.canonicalize().expect("the checkout");
+        assert!(
+            stderr.contains(&format!(
+                "footprint: measuring `{}`, commit unknown",
+                root.display()
+            )),
+            "{stderr}"
+        );
+        assert!(stderr.contains("building"), "{stderr}");
+    } else {
+        assert!(stderr.contains("measures on Linux only"), "{stderr}");
+    }
+    let _ = fs::remove_dir_all(&other);
+}
+
+#[test]
+fn outside_a_checkout_every_task_refuses() {
+    let dir = scratch("outside");
+    for args in [
+        &["footprint"][..],
+        &["footprint", "--from-report", FIXTURE_REPORT],
+        &["ui", "--check"],
+    ] {
+        let (code, stdout, stderr) = run(xtask_in(&dir, args));
+        assert_eq!(code, Some(1), "{args:?}: {stdout}\n{stderr}");
+        assert!(
+            stderr.contains("is not inside a checkout of this project"),
+            "{args:?}: {stderr}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_report_names_the_tree_it_was_made_of() {
+    let dir = scratch("source");
+    let stored = dir.join("stored.json");
+    let mut report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(FIXTURE_REPORT).expect("the fixture"))
+            .expect("JSON");
+    report["source"] = serde_json::json!({
+        "path": "/somewhere/matter-rs",
+        "commit": "0123456789abcdef",
+        "uncommitted_changes": true,
+    });
+    fs::write(&stored, report.to_string()).expect("write");
+    let json = dir.join("report.json");
+    let (_, stdout, stderr) = run(xtask(
+        &[
+            "--from-report",
+            stored.to_str().expect("utf-8 path"),
+            "--json",
+            json.to_str().expect("utf-8 path"),
+        ],
+        Path::new(FIXTURE_BUDGETS),
+    ));
+    assert!(
+        stdout.contains(
+            "Measured tree: `/somewhere/matter-rs`, commit `0123456789abcdef` with uncommitted \
+             changes."
+        ),
+        "{stdout}\n{stderr}"
+    );
+    let written: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&json).expect("json report")).expect("JSON");
+    assert_eq!(written["source"], report["source"]);
+
+    // A report that names no tree is not given one.
+    let (_, stdout, _) = run(xtask(
+        &["--from-report", FIXTURE_REPORT],
+        Path::new(FIXTURE_BUDGETS),
+    ));
+    assert!(
+        stdout.contains("Measured tree: not named in the report."),
+        "{stdout}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

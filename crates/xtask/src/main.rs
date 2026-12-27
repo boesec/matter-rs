@@ -1,6 +1,8 @@
 //! matter-rs-xtask: development tasks of the workspace (layer "tooling").
 //!
-//! Run as `cargo xtask <task>` through the alias in `.cargo/config.toml`. The crate depends on
+//! Run as `cargo xtask <task>` through the alias in `.cargo/config.toml`. A task works on the
+//! checkout the current directory is in (a subdirectory is fine) and refuses outside of one;
+//! where the program was compiled does not matter. The crate depends on
 //! no workspace crate: it builds and runs the workspace's binaries as processes, so that it
 //! measures exactly what a user builds.
 //!
@@ -20,7 +22,9 @@
 //!   size, subject `<profile>-scale`). The configuration is generated for the run.
 //!
 //! The numbers are compared with the budgets in `footprint.toml` and printed as a Markdown table
-//! (also written to `--markdown <path>`, with the raw numbers in `--json <path>`). `--from-report
+//! (also written to `--markdown <path>`, with the raw numbers in `--json <path>`). Both name the
+//! tree that was measured: its path, its commit ("unknown" without git or a repository) and
+//! whether it had uncommitted changes. `--from-report
 //! <report.json>` compares the numbers of an earlier run instead of measuring, on any host.
 //! A value more than 10 % above its reference in `footprint.toml` is a jump: marked in the
 //! table and printed as a warning (in GitHub Actions an annotation), without failing the run.
@@ -46,6 +50,7 @@
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 
+mod checkout;
 mod config;
 mod console;
 mod measure;
@@ -61,9 +66,12 @@ use std::time::Instant;
 
 use clap::{Args, Parser, Subcommand};
 
+use crate::checkout::{Source, current_root};
 use crate::config::Footprint;
 use crate::measure::{CARGO_PROFILE, Workspace, measure_all};
-use crate::report::{Metric, Report, any_exceeded, compare, jump_warnings, render_markdown};
+use crate::report::{
+    Measurement, Metric, Report, any_exceeded, compare, jump_warnings, render_markdown,
+};
 
 /// Development tasks of the matter-rs workspace.
 #[derive(Debug, Parser)]
@@ -134,7 +142,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Task::Ui(args) => match ui::run(&workspace_root(), args.check) {
+        Task::Ui(args) => match current_root().and_then(|root| ui::run(&root, args.check)) {
             Ok(true) => ExitCode::SUCCESS,
             Ok(false) => ExitCode::FAILURE,
             Err(message) => {
@@ -152,12 +160,6 @@ enum Outcome {
     Exceeded,
 }
 
-/// The workspace root: this crate lives in `crates/xtask`.
-fn workspace_root() -> PathBuf {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    root.canonicalize().unwrap_or(root)
-}
-
 /// Writing the budget file is a person's decision: `option` refuses to run when `CI` is set to
 /// anything.
 fn refuse_in_ci(option: &str, ci: Option<&OsStr>) -> Result<(), String> {
@@ -169,6 +171,13 @@ fn refuse_in_ci(option: &str, ci: Option<&OsStr>) -> Result<(), String> {
         )),
         _ => Ok(()),
     }
+}
+
+/// The checkout the tests were compiled in, which is the one they test.
+#[cfg(test)]
+pub(crate) fn test_root() -> PathBuf {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    root.canonicalize().unwrap_or(root)
 }
 
 fn read(path: &Path) -> Result<String, String> {
@@ -254,6 +263,27 @@ fn check_plan(footprint: &Footprint, report: &Report, cross: bool) -> Result<(),
     }
 }
 
+/// Measures the tree at `root` with `measure` and reports it as that tree. The tree is
+/// described before the build starts, so that the report names what was there to be built.
+fn measured_report(
+    root: &Path,
+    footprint: &Footprint,
+    cross: bool,
+    measure: impl FnOnce(&Source) -> Result<Vec<Measurement>, String>,
+) -> Result<Report, String> {
+    let started = Instant::now();
+    let source = Source::of(root);
+    let measurements = measure(&source)?;
+    let report = Report {
+        source: Some(source),
+        measurements,
+        duration_seconds: started.elapsed().as_secs(),
+        rows: Vec::new(),
+    };
+    check_plan(footprint, &report, cross)?;
+    Ok(report)
+}
+
 fn footprint(args: &FootprintArgs) -> Result<Outcome, String> {
     for (option, chosen) in [
         ("--bless", args.bless),
@@ -263,11 +293,11 @@ fn footprint(args: &FootprintArgs) -> Result<Outcome, String> {
             refuse_in_ci(option, std::env::var_os("CI").as_deref())?;
         }
     }
-    let root = workspace_root();
-    let config_path = args
-        .config
-        .clone()
-        .unwrap_or_else(|| root.join("footprint.toml"));
+    // The tree of the current directory, needed to measure it and for its budget file.
+    let config_path = match &args.config {
+        Some(path) => path.clone(),
+        None => current_root()?.join("footprint.toml"),
+    };
     let mut footprint = Footprint::parse(&read(&config_path)?)
         .map_err(|error| format!("{}: {error}", config_path.display()))?;
 
@@ -275,20 +305,16 @@ fn footprint(args: &FootprintArgs) -> Result<Outcome, String> {
         Some(path) => serde_json::from_str::<Report>(&read(path)?)
             .map_err(|error| format!("{}: {error}", path.display()))?,
         None => {
-            let started = Instant::now();
-            let workspace = Workspace::locate(&root)?;
-            eprintln!(
-                "footprint: measuring with the Cargo profile {CARGO_PROFILE} in {}",
-                workspace.target_dir.display()
-            );
-            let measurements = measure_all(&workspace, &footprint, args.cross)?;
-            let report = Report {
-                measurements,
-                duration_seconds: started.elapsed().as_secs(),
-                rows: Vec::new(),
-            };
-            check_plan(&footprint, &report, args.cross)?;
-            report
+            let root = current_root()?;
+            measured_report(&root, &footprint, args.cross, |source| {
+                let workspace = Workspace::locate(&root)?;
+                eprintln!(
+                    "footprint: measuring {} with the Cargo profile {CARGO_PROFILE} in {}",
+                    source.describe(),
+                    workspace.target_dir.display()
+                );
+                measure_all(&workspace, &footprint, args.cross)
+            })?
         }
     };
 
@@ -299,6 +325,10 @@ fn footprint(args: &FootprintArgs) -> Result<Outcome, String> {
             "\nMeasured in {} s with the Cargo profile `{CARGO_PROFILE}`.\n",
             report.duration_seconds
         ));
+    }
+    match &report.source {
+        Some(source) => markdown.push_str(&format!("\nMeasured tree: {}.\n", source.describe())),
+        None => markdown.push_str("\nMeasured tree: not named in the report.\n"),
     }
     print!("{markdown}");
     if let Some(path) = &args.markdown {
@@ -345,9 +375,34 @@ mod tests {
 
     use clap::CommandFactory as _;
 
-    use super::{Cli, FootprintArgs, Outcome, footprint, plan, refuse_in_ci, workspace_root};
+    use super::{Cli, FootprintArgs, Outcome, footprint, measured_report, plan, refuse_in_ci};
     use crate::config::{COMMITTED, Footprint};
-    use crate::report::Metric;
+    use crate::report::{Measurement, Metric};
+    use crate::test_root;
+
+    #[test]
+    fn a_measured_report_names_the_tree_that_was_measured() {
+        let footprint = Footprint::parse(COMMITTED).expect("footprint.toml is valid");
+        let root = test_root();
+        let report = measured_report(&root, &footprint, false, |source| {
+            assert_eq!(source.path, root.display().to_string());
+            Ok(plan(&footprint, false)
+                .into_iter()
+                .map(|(subject, target, metric)| Measurement {
+                    subject,
+                    target,
+                    metric,
+                    value: 1,
+                })
+                .collect())
+        })
+        .expect("measured");
+        let source = report.source.clone().expect("the tree is named");
+        assert_eq!(source.path, root.display().to_string());
+        let json = serde_json::to_string(&report).expect("JSON");
+        let read: crate::report::Report = serde_json::from_str(&json).expect("read back");
+        assert_eq!(read.source, Some(source));
+    }
 
     #[test]
     fn command_line_definition_is_consistent() {
@@ -446,7 +501,7 @@ mod tests {
 
         // The features exist on the service binary.
         let manifest: toml::Table =
-            std::fs::read_to_string(workspace_root().join("crates/matter-rs/Cargo.toml"))
+            std::fs::read_to_string(test_root().join("crates/matter-rs/Cargo.toml"))
                 .expect("the binary's manifest")
                 .parse()
                 .expect("valid TOML");
@@ -463,7 +518,7 @@ mod tests {
 
         // The cross targets are installed with the pinned toolchain.
         let toolchain: toml::Table =
-            std::fs::read_to_string(workspace_root().join("rust-toolchain.toml"))
+            std::fs::read_to_string(test_root().join("rust-toolchain.toml"))
                 .expect("rust-toolchain.toml")
                 .parse()
                 .expect("valid TOML");
