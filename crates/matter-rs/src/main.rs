@@ -788,6 +788,9 @@ fn enabled_features() -> Vec<&'static str> {
     if cfg!(feature = "z2m-import") {
         features.push("z2m-import");
     }
+    if cfg!(feature = "groups") {
+        features.push("groups");
+    }
     features
 }
 
@@ -1004,6 +1007,7 @@ mod tests {
             features.contains(&"z2m-import"),
             cfg!(feature = "z2m-import")
         );
+        assert_eq!(features.contains(&"groups"), cfg!(feature = "groups"));
     }
 
     #[test]

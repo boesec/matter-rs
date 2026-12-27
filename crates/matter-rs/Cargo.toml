@@ -28,6 +28,7 @@ default = [
     "journald",
     "log-json",
     "schema",
+    "groups",
 ]
 # Roles: `role-<name>`. Each one pulls in its role crate and the role-specific parts of the
 # crates above it.
@@ -59,6 +60,12 @@ role-controller = [
     "tokio/io-util",
     "rustix/termios",
 ]
+# Matter groups: the lights and plugs of the bridge serve the Groups cluster, the node keeps
+# the group keys its administrators write and switches every member of a group when a command
+# for the group arrives by multicast. On by default, because the device library makes the
+# cluster mandatory for lights and plugs; without it the bridge leaves the cluster out, as it
+# did before, and nothing of group messaging is built.
+groups = ["role-bridge", "matter-rs-engine-rsmatter/groups"]
 # Adapters: `adapter-<name>`. Each one pulls in its adapter crate and its config section.
 adapter-mqtt = ["dep:matter-rs-adapter-mqtt", "matter-rs-config/adapter-mqtt"]
 # TLS for the MQTT adapter (`mqtts://`, `tls_ca`), through rustls with the ring provider.

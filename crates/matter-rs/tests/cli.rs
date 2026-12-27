@@ -388,6 +388,9 @@ fn features_matches_cfg() {
     if cfg!(feature = "z2m-import") {
         expected.push("z2m-import");
     }
+    if cfg!(feature = "groups") {
+        expected.push("groups");
+    }
     assert_eq!(listed, expected);
 }
 
