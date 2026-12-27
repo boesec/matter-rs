@@ -61,7 +61,24 @@
 //!   endpoint has tags. Tags are refused on the root endpoint, which the product never
 //!   describes.
 //!
+//! - **Groups are the engine's.** On an endpoint described with
+//!   [`EndpointDescription::groups`] the engine serves the Groups cluster itself, with group
+//!   names: controllers add the endpoint to groups, look them up and remove them without an
+//!   event for the product. The group table and the group keys belong to a fabric; they are
+//!   persisted with it and removed with it. Membership belongs to the endpoint id: it stays
+//!   while the endpoint is absent and is there again when the product adds the endpoint after
+//!   a restart. An engine whose [`Capabilities::groups`] is `None` refuses such an endpoint
+//!   with [`Error::Unsupported`]; every engine refuses a description that lists the Groups
+//!   cluster among its own.
+//! - **A command for a group is one command for every member.** A command a controller
+//!   sends to a group reaches the product as one [`Event::CommandInvoked`] for every endpoint
+//!   of the group that accepts it, in the order of the endpoint ids. Nobody waits for the
+//!   answer to a group command, so the engine does not either: the events of all members are
+//!   queued at once, and a member whose answer is late holds up nothing. The product answers
+//!   each of them like any other command; the engine takes the answer and drops it.
+//!
 //! [`EndpointDescription::initial_values`]: crate::EndpointDescription::initial_values
+//! [`EndpointDescription::groups`]: crate::EndpointDescription::groups
 //! [`EndpointDescription::tags`]: crate::EndpointDescription::tags
 //! [`Storage`]: crate::Storage
 
@@ -537,10 +554,33 @@ pub struct Capabilities {
     pub max_subscriptions: Option<usize>,
     /// Whether [`Running::open_commissioning_window`] supports [`Window::Enhanced`].
     pub enhanced_window: bool,
+    /// The limits of the engine's groups; `None` when the engine serves no groups and refuses
+    /// an endpoint described with [`EndpointDescription::groups`].
+    pub groups: Option<GroupLimits>,
+}
+
+/// The limits of an engine's groups. `None` means no limit beyond memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupLimits {
+    /// How many groups one fabric may have on the node.
+    pub groups_per_fabric: Option<usize>,
+    /// How many endpoints of the node one group of a fabric may have as members.
+    pub endpoints_per_group: Option<usize>,
+}
+
+impl GroupLimits {
+    /// No limits.
+    #[must_use]
+    pub const fn unbounded() -> Self {
+        Self {
+            groups_per_fabric: None,
+            endpoints_per_group: None,
+        }
+    }
 }
 
 impl Capabilities {
-    /// No limits, enhanced window supported.
+    /// No limits, enhanced window and groups supported.
     #[must_use]
     pub const fn unbounded() -> Self {
         Self {
@@ -548,6 +588,7 @@ impl Capabilities {
             max_fabrics: None,
             max_subscriptions: None,
             enhanced_window: true,
+            groups: Some(GroupLimits::unbounded()),
         }
     }
 }
@@ -571,6 +612,46 @@ pub mod bridged_device {
     pub const REACHABLE_CHANGED: EventId = EventId::new(0x0003);
     /// The tag of the `ReachableNewValue` field of `ReachableChanged`.
     pub const REACHABLE_NEW_VALUE_TAG: u64 = 0;
+}
+
+/// The ids of the Groups cluster, which an engine serves itself on the endpoints described
+/// with [`EndpointDescription::groups`].
+///
+/// The engine serves the cluster with the `GroupNames` feature: `NameSupport` has its
+/// `GroupNames` bit set and a group keeps the name a controller gave it. Ids from the Groups
+/// cluster of the Matter 1.6 data model (`data_model/1.6/clusters/Groups.xml` in
+/// <https://github.com/project-chip/connectedhomeip>).
+pub mod groups {
+    use crate::id::{AttributeId, ClusterId, CommandId};
+
+    /// The Groups cluster.
+    pub const CLUSTER: ClusterId = ClusterId::new(0x0004);
+    /// The revision of the cluster definition the engine serves.
+    pub const REVISION: u16 = 4;
+    /// The `NameSupport` attribute.
+    pub const NAME_SUPPORT: AttributeId = AttributeId::new(0x0000);
+    /// The `GroupNames` bit of `NameSupport`.
+    pub const NAME_SUPPORT_GROUP_NAMES: u8 = 0x80;
+    /// The `GroupNames` feature: bit 0 of the cluster's `FeatureMap`.
+    pub const FEATURE_GROUP_NAMES: u32 = 0x0001;
+    /// The commands the cluster accepts: `AddGroup`, `ViewGroup`, `GetGroupMembership`,
+    /// `RemoveGroup`, `RemoveAllGroups`, `AddGroupIfIdentifying`.
+    pub const ACCEPTED_COMMANDS: [CommandId; 6] = [
+        CommandId::new(0x00),
+        CommandId::new(0x01),
+        CommandId::new(0x02),
+        CommandId::new(0x03),
+        CommandId::new(0x04),
+        CommandId::new(0x05),
+    ];
+    /// The responses the cluster generates: to `AddGroup`, `ViewGroup`, `GetGroupMembership`
+    /// and `RemoveGroup`.
+    pub const GENERATED_COMMANDS: [CommandId; 4] = [
+        CommandId::new(0x00),
+        CommandId::new(0x01),
+        CommandId::new(0x02),
+        CommandId::new(0x03),
+    ];
 }
 
 /// The ids of the Descriptor cluster an engine needs to serve the semantic tags of

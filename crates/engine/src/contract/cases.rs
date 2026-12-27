@@ -20,7 +20,7 @@ use super::{EngineUnderTest, RecordingStorage, assert_error, next_event, run, st
 use crate::description::{ClusterDescription, DeviceType, EndpointDescription, SemanticTag};
 use crate::engine::{
     AttributeValue, CommissioningState, Correlation, Event, Response, Window, bridged_device,
-    descriptor,
+    descriptor, groups,
 };
 use crate::error::Error;
 use crate::id::{
@@ -105,6 +105,7 @@ fn light(id: EndpointId) -> EndpointDescription {
             (LEVEL, CURRENT_LEVEL, Value::U8(0)),
         ],
         tags: vec![],
+        groups: false,
     }
 }
 
@@ -1097,5 +1098,85 @@ pub fn tags_are_served_on_the_descriptor(eut: &dyn EngineUnderTest) {
     run(eut, node.remove_endpoint(LIGHT)).unwrap();
     assert_eq!(read(first, descriptor::TAG_LIST), None);
     assert_eq!(read(second, descriptor::TAG_LIST), None);
+    stop(eut, &*node);
+}
+
+/// **Groups are the engine's.** An engine that names group limits in its capabilities serves
+/// the Groups cluster on an endpoint described with `groups`, with the `GroupNames` feature
+/// and its bit in `NameSupport`, and on no other endpoint; a removed endpoint reports nothing
+/// of it. An engine without groups refuses such an endpoint with [`Error::Unsupported`] and
+/// adds nothing: the same endpoint without groups is taken afterwards.
+pub fn groups_are_served_where_asked_or_refused(eut: &dyn EngineUnderTest) {
+    let engine = eut.engine();
+    let node = start_on(eut, &*engine, eut.storage());
+    let read = |endpoint, attribute| eut.read_attribute(endpoint, groups::CLUSTER, attribute);
+    let grouped = EndpointDescription {
+        groups: true,
+        ..light(LIGHT)
+    };
+    let plain = EndpointId::new(3);
+    run(eut, node.add_endpoint(light(plain))).unwrap();
+
+    if engine.capabilities().groups.is_some() {
+        assert_eq!(node.capabilities().groups, engine.capabilities().groups);
+        run(eut, node.add_endpoint(grouped)).unwrap();
+        assert_eq!(
+            read(LIGHT, groups::NAME_SUPPORT),
+            Some(Value::U8(groups::NAME_SUPPORT_GROUP_NAMES))
+        );
+        assert_eq!(
+            read(LIGHT, FEATURE_MAP),
+            Some(Value::U32(groups::FEATURE_GROUP_NAMES))
+        );
+        assert_eq!(read(plain, groups::NAME_SUPPORT), None);
+        assert_eq!(read(plain, FEATURE_MAP), None);
+        run(eut, node.remove_endpoint(LIGHT)).unwrap();
+        assert_eq!(read(LIGHT, groups::NAME_SUPPORT), None);
+    } else {
+        assert_eq!(
+            run(eut, node.add_endpoint(grouped)),
+            Err(Error::Unsupported {
+                operation: "groups"
+            })
+        );
+        run(eut, node.add_endpoint(light(LIGHT))).unwrap();
+        assert_eq!(read(LIGHT, groups::NAME_SUPPORT), None);
+    }
+    stop(eut, &*node);
+}
+
+/// **Groups are the engine's.** A description that lists the Groups cluster among the
+/// product's clusters is [`Error::InvalidDescription`], with and without `groups`, on every
+/// engine; nothing is added.
+pub fn groups_cluster_in_list_rejected(eut: &dyn EngineUnderTest) {
+    let engine = eut.engine();
+    let node = start_on(eut, &*engine, eut.storage());
+    for asked in [false, true] {
+        let mut description = light(LIGHT);
+        description.groups = asked;
+        description.clusters.push(ClusterDescription {
+            id: groups::CLUSTER,
+            revision: groups::REVISION,
+            feature_map: groups::FEATURE_GROUP_NAMES,
+            attributes: vec![groups::NAME_SUPPORT],
+            accepted_commands: groups::ACCEPTED_COMMANDS.to_vec(),
+            generated_commands: groups::GENERATED_COMMANDS.to_vec(),
+            events: vec![],
+            manage_writes: vec![],
+        });
+        description.initial_values.push((
+            groups::CLUSTER,
+            groups::NAME_SUPPORT,
+            Value::U8(groups::NAME_SUPPORT_GROUP_NAMES),
+        ));
+        assert!(
+            matches!(
+                run(eut, node.add_endpoint(description)),
+                Err(Error::InvalidDescription { endpoint, .. }) if endpoint == LIGHT
+            ),
+            "a listed Groups cluster, groups asked for: {asked}"
+        );
+    }
+    run(eut, node.add_endpoint(light(LIGHT))).unwrap();
     stop(eut, &*node);
 }

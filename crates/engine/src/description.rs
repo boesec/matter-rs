@@ -8,7 +8,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::engine::descriptor;
+use crate::engine::{descriptor, groups};
 use crate::id::{AttributeId, ClusterId, CommandId, DeviceTypeId, EndpointId, EventId, VendorId};
 use crate::value::Value;
 
@@ -221,6 +221,10 @@ impl SemanticTag {
 /// tags, the Descriptor lists `TagList` and sets the `TagList` feature (bit 0 of its
 /// `FeatureMap`); without tags it does neither. At most [`SemanticTag::MAX_TAGS`] tags are
 /// allowed.
+///
+/// `groups` asks the engine to serve the Groups cluster on the endpoint, so that controllers
+/// can make it a member of groups and address it through them; see the [`groups`] module. The
+/// cluster is the engine's, like the Descriptor: the product does not list it in `clusters`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EndpointDescription {
     /// The endpoint id, chosen by the product.
@@ -235,6 +239,9 @@ pub struct EndpointDescription {
     pub initial_values: Vec<(ClusterId, AttributeId, Value)>,
     /// The semantic tags of the Descriptor `TagList`; empty when the endpoint has none.
     pub tags: Vec<SemanticTag>,
+    /// Whether the engine serves the Groups cluster on this endpoint. An engine without
+    /// groups ([`Capabilities::groups`](crate::Capabilities) is `None`) refuses the endpoint.
+    pub groups: bool,
 }
 
 impl EndpointDescription {
@@ -265,6 +272,19 @@ impl EndpointDescription {
             ));
         }
         self.tags.iter().find_map(SemanticTag::problem)
+    }
+
+    /// Why the Groups cluster of this description cannot be served, or `None` when it can: the
+    /// cluster is the engine's and is asked for with `groups`, never listed in `clusters`.
+    /// Engines refuse such a description with [`Error::InvalidDescription`](crate::Error).
+    #[must_use]
+    pub fn groups_problem(&self) -> Option<String> {
+        self.cluster(groups::CLUSTER).map(|_| {
+            alloc::format!(
+                "cluster {} (Groups) is served by the engine and must not be listed; ask for it with `groups`",
+                groups::CLUSTER
+            )
+        })
     }
 
     /// The description of `cluster` on this endpoint, if listed.
@@ -363,6 +383,7 @@ mod tests {
             parent: None,
             initial_values: vec![],
             tags: vec![],
+            groups: false,
         };
         assert_eq!(endpoint.cluster(ClusterId::new(0x0006)), Some(&on_off()));
         assert_eq!(endpoint.cluster(ClusterId::new(0x0008)), None);
@@ -376,6 +397,7 @@ mod tests {
             parent: None,
             initial_values: vec![],
             tags: vec![],
+            groups: false,
         }
     }
 

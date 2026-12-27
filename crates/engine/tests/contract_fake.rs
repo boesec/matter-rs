@@ -45,6 +45,40 @@ impl EngineUnderTest for FakeUnderTest {
 
 matter_rs_engine::contract_tests!(FakeUnderTest::default());
 
+/// A fake engine that serves no groups, as an engine built without them.
+#[derive(Default)]
+struct FakeWithoutGroups(FakeUnderTest);
+
+impl EngineUnderTest for FakeWithoutGroups {
+    fn engine(&self) -> Box<dyn Engine> {
+        let fake = FakeEngine::with_capabilities(Capabilities {
+            groups: None,
+            ..Capabilities::unbounded()
+        });
+        *self.0.last.lock().unwrap_or_else(PoisonError::into_inner) = Some(fake.clone());
+        Box::new(fake)
+    }
+
+    fn read_attribute(
+        &self,
+        endpoint: EndpointId,
+        cluster: ClusterId,
+        attribute: AttributeId,
+    ) -> Option<Value> {
+        self.0.read_attribute(endpoint, cluster, attribute)
+    }
+}
+
+/// The two cases about groups hold for an engine without groups as well: it refuses an
+/// endpoint that asks for them and still refuses a listed Groups cluster.
+#[test]
+fn an_engine_without_groups_keeps_the_group_rules() {
+    matter_rs_engine::contract::groups_are_served_where_asked_or_refused(
+        &FakeWithoutGroups::default(),
+    );
+    matter_rs_engine::contract::groups_cluster_in_list_rejected(&FakeWithoutGroups::default());
+}
+
 /// The suite names every case once, and the table and the macro agree on the names.
 #[test]
 fn every_case_is_in_the_table() {
@@ -73,6 +107,8 @@ fn every_case_is_in_the_table() {
         "set_reachable_on_bridged_endpoint",
         "errors_never_contain_the_passcode",
         "tags_are_served_on_the_descriptor",
+        "groups_are_served_where_asked_or_refused",
+        "groups_cluster_in_list_rejected",
     ] {
         assert!(names.contains(&expected), "case {expected} is missing");
     }

@@ -111,6 +111,7 @@ fn light(id: EndpointId) -> EndpointDescription {
             (LEVEL, CURRENT_LEVEL, Value::U8(0)),
         ],
         tags: vec![],
+        groups: false,
     }
 }
 
@@ -1099,4 +1100,135 @@ fn requests_to_one_endpoint_arrive_in_order() {
         })
         .collect();
     assert_eq!(kinds, vec!["on", "write", "toggle", "stopped"]);
+}
+
+fn grouped_light(id: EndpointId) -> EndpointDescription {
+    EndpointDescription {
+        groups: true,
+        ..light(id)
+    }
+}
+
+/// A command for a group is one command event for every member that accepts it, in the order
+/// of the endpoint ids, all queued before any is answered; the answers are taken once and
+/// dropped, and nothing waits for a member that never answers.
+#[test]
+fn a_group_command_reaches_every_member_without_waiting() {
+    let fake = FakeEngine::new();
+    let node = start(&fake);
+    let (first, second, sensor) = (EndpointId::new(3), LIGHT, EndpointId::new(4));
+    block_on(node.add_endpoint(grouped_light(first))).unwrap();
+    block_on(node.add_endpoint(grouped_light(second))).unwrap();
+    // A member without the cluster the command is for.
+    block_on(node.add_endpoint(EndpointDescription {
+        clusters: vec![level_cluster()],
+        initial_values: vec![(LEVEL, CURRENT_LEVEL, Value::U8(0))],
+        ..grouped_light(sensor)
+    }))
+    .unwrap();
+    for endpoint in [first, second, sensor] {
+        fake.join_group(7, endpoint).unwrap();
+    }
+    assert_eq!(fake.group_members(7), vec![second, first, sensor]);
+
+    let reached = fake.invoke_group(7, ON_OFF, ON, &Value::Null).unwrap();
+    assert_eq!(reached, vec![second, first]);
+    let mut correlations = Vec::new();
+    for expected in [second, first] {
+        match block_on(node.next_event()).unwrap() {
+            Event::CommandInvoked {
+                correlation,
+                endpoint,
+                cluster,
+                command,
+                ..
+            } => {
+                assert_eq!((endpoint, cluster, command), (expected, ON_OFF, ON));
+                correlations.push(correlation);
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+    // The second member answers, the first never does: both are fine.
+    respond(&*node, correlations[1], Response::success());
+    assert_eq!(
+        block_on(node.respond(correlations[1], Response::success())),
+        Err(Error::UnknownCorrelation(correlations[1]))
+    );
+    // A group nobody is in reaches nobody.
+    assert_eq!(fake.invoke_group(8, ON_OFF, ON, &Value::Null).unwrap(), []);
+    block_on(node.stop()).unwrap();
+}
+
+/// Membership belongs to the endpoint id: it stays while the endpoint is absent, a command
+/// passes the absent member by, and the member is reached again once it is back.
+#[test]
+fn group_membership_outlives_the_endpoint() {
+    let fake = FakeEngine::new();
+    let node = start(&fake);
+    block_on(node.add_endpoint(grouped_light(LIGHT))).unwrap();
+    fake.join_group(7, LIGHT).unwrap();
+    block_on(node.remove_endpoint(LIGHT)).unwrap();
+    assert_eq!(fake.group_members(7), vec![LIGHT]);
+    assert_eq!(fake.invoke_group(7, ON_OFF, ON, &Value::Null).unwrap(), []);
+    block_on(node.add_endpoint(grouped_light(LIGHT))).unwrap();
+    assert_eq!(
+        fake.invoke_group(7, ON_OFF, ON, &Value::Null).unwrap(),
+        vec![LIGHT]
+    );
+    fake.leave_group(7, LIGHT);
+    assert_eq!(fake.group_members(7), []);
+    block_on(node.stop()).unwrap();
+}
+
+/// Only an endpoint described with groups can join one, and the limits of the capabilities
+/// hold: so many groups, so many members each.
+#[test]
+fn joining_a_group_follows_description_and_limits() {
+    let fake = FakeEngine::with_capabilities(Capabilities {
+        groups: Some(matter_rs_engine::GroupLimits {
+            groups_per_fabric: Some(1),
+            endpoints_per_group: Some(1),
+        }),
+        ..Capabilities::unbounded()
+    });
+    let node = start(&fake);
+    let (plain, other) = (EndpointId::new(3), EndpointId::new(4));
+    block_on(node.add_endpoint(grouped_light(LIGHT))).unwrap();
+    block_on(node.add_endpoint(light(plain))).unwrap();
+    block_on(node.add_endpoint(grouped_light(other))).unwrap();
+    assert!(matches!(
+        fake.join_group(7, plain),
+        Err(Error::Unsupported { .. })
+    ));
+    assert_eq!(
+        fake.join_group(7, EndpointId::new(9)),
+        Err(Error::UnknownEndpoint(EndpointId::new(9)))
+    );
+    fake.join_group(7, LIGHT).unwrap();
+    fake.join_group(7, LIGHT).unwrap();
+    assert_eq!(
+        fake.join_group(7, other),
+        Err(Error::CapacityExceeded {
+            what: "endpoints of a group"
+        })
+    );
+    assert_eq!(
+        fake.join_group(8, other),
+        Err(Error::CapacityExceeded { what: "groups" })
+    );
+    block_on(node.stop()).unwrap();
+}
+
+/// The groups go with the fabrics: a factory reset leaves none.
+#[test]
+fn a_factory_reset_forgets_the_groups() {
+    let fake = FakeEngine::new();
+    let node = start(&fake);
+    block_on(node.add_endpoint(grouped_light(LIGHT))).unwrap();
+    fake.add_fabric(fabric(1)).unwrap();
+    fake.join_group(7, LIGHT).unwrap();
+    block_on(node.factory_reset()).unwrap();
+    assert_eq!(fake.group_members(7), []);
+    block_on(node.stop()).unwrap();
 }
