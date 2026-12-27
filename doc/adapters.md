@@ -191,6 +191,15 @@ Answer them through the `ResponseHandle` (`succeed()`, `fail(status)`, `respond(
 an unanswered one is answered `Failure` by the bridge after its response timeout. The enum is
 `#[non_exhaustive]`: always keep a `_ => {}` arm.
 
+#### Commands for a group
+
+A controller can put lights and plugs into a Matter group and switch the group with one
+message (builds with the feature `groups`). Your adapter does nothing for it and cannot tell
+the difference: the node keeps the membership, and a command for a group arrives as one
+ordinary `CommandEvent` for each member device, all of them at once. Nobody waits for an answer
+to a group message, so a device that is slow, or in confirm mode and never confirms, holds up
+no other member; its own state changes when it confirms, as always.
+
 #### Confirm mode: answering only what the device took
 
 Answering first is fast, but a controller then hears `Success` for a command that never reached
