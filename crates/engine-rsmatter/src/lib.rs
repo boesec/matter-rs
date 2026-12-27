@@ -1181,6 +1181,8 @@ mod contract_on_rsmatter;
 mod controller;
 #[cfg(all(test, feature = "controller"))]
 mod controller_on_rsmatter;
+#[cfg(all(test, feature = "controller"))]
+mod electrical_on_rsmatter;
 mod engine;
 mod error;
 mod events;
