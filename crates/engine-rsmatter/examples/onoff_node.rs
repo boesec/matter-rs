@@ -91,7 +91,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
-use matter_rs_engine::testing::block_on;
+// The loops of this program wait for events for as long as nothing happens.
+use matter_rs_engine::testing::block_on_unbounded as block_on;
 use matter_rs_engine::{
     Attestation, AttributeId, ClusterDescription, ClusterId, CommandId, DeviceType, DeviceTypeId,
     DirectoryStorage, EndpointDescription, EndpointId, Engine, Event, EventId, Kind, NetworkConfig,

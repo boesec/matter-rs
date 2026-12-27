@@ -2896,6 +2896,132 @@ mod controller {
         );
     }
 
+    /// Bluetooth is switched on and the Bluetooth service of the system cannot be reached
+    /// (the bus the service is pointed at does not exist, as in a container): the service
+    /// starts, says why in its state, goes on over the network, and the Wi-Fi network of a
+    /// commissioning is in no log line, no answer and no process list.
+    #[cfg(all(feature = "ble", target_os = "linux"))]
+    #[test]
+    fn bluetooth_that_cannot_be_reached_never_stops_the_service() {
+        const DEFAULT_PASSWORD: &str = "default-wifi-password-1618";
+        const OWN_PASSWORD: &str = "own-wifi-password-2718";
+        const DEFAULT_NAME: &str = "default-network-of-the-test";
+        const OWN_NAME: &str = "own-network-of-the-test";
+        let directory = scratch("controller-bluetooth-unreachable");
+        let config = controller_config(
+            &directory,
+            &format!(
+                "\n[controller.wifi]\nssid = \"{DEFAULT_NAME}\"\n\
+                 password = \"{DEFAULT_PASSWORD}\"\n\n[bluetooth]\n"
+            ),
+        );
+        let state = directory.join("state");
+        // Never the bus of this machine: an address nothing listens on.
+        let bus = format!("unix:path={}", directory.join("no-such-bus").display());
+        let service = Service::start_with_env(&config, &[("DBUS_SYSTEM_BUS_ADDRESS", &bus)]);
+        service.wait_for(READY, START_TIMEOUT);
+        service.wait_for(STARTED, START_TIMEOUT);
+        service.wait_for("Bluetooth is not available", START_TIMEOUT);
+
+        let (code, status) = json_of(nodes(&state).args(["--json", "status"]));
+        assert_eq!(code, Some(0), "{status}");
+        assert_eq!(status["state"], "running");
+        assert_eq!(status["bluetooth"]["enabled"], true);
+        assert_eq!(status["bluetooth"]["available"], false);
+        assert_eq!(status["bluetooth"]["reason"], "service-unreachable");
+        assert_eq!(status["bluetooth"]["default_wifi"], true);
+        let (code, text) = run_once(nodes(&state).arg("status"));
+        assert_eq!(code, Some(0), "{text}");
+        assert!(text.contains("service-unreachable"), "{text}");
+
+        // The network is searched as before; Bluetooth alone is refused with the reason.
+        let (code, found) = json_of(nodes(&state).args(["--json", "discover", "--window", "1"]));
+        assert_eq!(code, Some(0), "{found}");
+        assert!(found["devices"].is_array(), "{found}");
+        let (code, refused) = json_of(nodes(&state).args([
+            "--json",
+            "discover",
+            "--window",
+            "1",
+            "--over",
+            "bluetooth",
+        ]));
+        assert_eq!(code, Some(1), "{refused}");
+        assert_eq!(refused["error"]["code"], "bluetooth_unavailable");
+        assert_eq!(refused["error"]["reason"], "service-unreachable");
+
+        // A commissioning with a network of its own goes on over the network: the password
+        // comes from a file, so the command line names the file.
+        let code_file = directory.join("code");
+        write_private(&code_file, &format!("{DEVICE_CODE}\n"));
+        let password_file = directory.join("wifi-password");
+        write_private(&password_file, &format!("{OWN_PASSWORD}\n"));
+        let mut child = nodes(&state)
+            .arg("commission")
+            .arg("--code-file")
+            .arg(&code_file)
+            .args(["--wifi-ssid", OWN_NAME])
+            .arg("--wifi-password-file")
+            .arg(&password_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start the command");
+        let mut progress = BufReader::new(child.stderr.take().expect("standard error"));
+        let mut shown = String::new();
+        while !shown.contains("discovering") {
+            let mut line = String::new();
+            let read = progress.read_line(&mut line).expect("a line");
+            assert!(read > 0, "the command ended early: {shown}");
+            shown.push_str(&line);
+        }
+        for process in [child.id(), service.child.id()] {
+            let seen = command_line(process);
+            assert!(!seen.contains(OWN_PASSWORD), "{seen}");
+            assert!(!seen.contains(DEFAULT_PASSWORD), "{seen}");
+            assert!(!seen.contains(DEVICE_CODE), "{seen}");
+        }
+        let (code, running) = json_of(nodes(&state).args(["--json", "status"]));
+        assert_eq!(code, Some(0));
+        assert_eq!(running["commissioning"]["state"], "running", "{running}");
+        let status = Command::new("kill")
+            .arg("-INT")
+            .arg(child.id().to_string())
+            .status()
+            .expect("run kill");
+        assert!(status.success());
+        let mut rest = String::new();
+        progress.read_to_string(&mut rest).expect("the rest");
+        assert_eq!(child.wait().expect("the command ends").code(), Some(1));
+
+        let (code, ended) = json_of(nodes(&state).args(["--json", "status"]));
+        assert_eq!(code, Some(0));
+        service.signal("TERM");
+        let (exit, output, _) = service.wait_exit(STOP_TIMEOUT);
+        assert!(exit.success());
+        let log = output.join("\n");
+        assert!(log.contains("commissioning started"), "{log}");
+        let said = [
+            log,
+            shown,
+            rest,
+            running.to_string(),
+            ended.to_string(),
+            refused.to_string(),
+        ]
+        .join("\n");
+        for secret in [
+            OWN_PASSWORD,
+            DEFAULT_PASSWORD,
+            OWN_NAME,
+            DEFAULT_NAME,
+            DEVICE_CODE,
+        ] {
+            assert!(!said.contains(secret), "something names {secret}");
+        }
+    }
+
     #[test]
     fn a_registry_that_cannot_be_read_leaves_the_bridge_running() {
         let directory = scratch("controller-corrupt");

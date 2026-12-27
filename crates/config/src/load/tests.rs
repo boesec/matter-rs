@@ -31,6 +31,7 @@ fn build() -> Build {
         log_json: true,
         mgmt_api: true,
         role_controller: cfg!(feature = "role-controller"),
+        ble: cfg!(feature = "ble"),
     }
 }
 
@@ -2660,7 +2661,9 @@ mod controller {
                         max_nodes: 128,
                         report_interval: Duration::from_secs(300),
                         fabric_label: String::from("matter-rs"),
-                        attestation: expected.clone()
+                        attestation: expected.clone(),
+                        #[cfg(feature = "ble")]
+                        wifi: None,
                     }),
                     "{text}"
                 );
@@ -3054,5 +3057,249 @@ mod process {
             "{}",
             errors[0]
         );
+    }
+}
+
+mod bluetooth {
+    use super::*;
+
+    /// A build without Bluetooth, whatever the features of this test build are.
+    fn without_ble() -> Build {
+        Build {
+            ble: false,
+            ..build()
+        }
+    }
+
+    #[test]
+    fn section_without_the_feature_is_refused_by_its_name() {
+        for section in [
+            "[bluetooth]\n",
+            "[bluetooth]\nenabled = false\n",
+            "[bluetooth]\nadapter = 7\nx = 1\n",
+        ] {
+            let errors = errors_with(
+                &format!("{MINIMAL}{section}"),
+                &environment(),
+                &without_ble(),
+            );
+            assert_eq!(errors.len(), 1, "{errors:#?}");
+            assert_eq!(errors[0].location, at(4, 2));
+            assert_eq!(
+                errors[0].message,
+                "the `[bluetooth]` section needs the Cargo feature `ble`, which is not compiled \
+                 into this build"
+            );
+        }
+        load_with_build(&source(MINIMAL), &environment(), &without_ble()).unwrap();
+    }
+
+    #[cfg(feature = "role-controller")]
+    #[test]
+    fn default_network_without_the_feature_is_refused_by_its_name() {
+        let text = format!(
+            "mode = \"controller\"\n{MINIMAL}[bridge]\n[controller.wifi]\nssid = \"home\"\n\
+             password = \"a-password-of-the-test\"\n"
+        );
+        let errors = errors_with(&text, &environment(), &without_ble());
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        assert_eq!(
+            errors[0].message,
+            "`[controller.wifi]` needs the Cargo feature `ble`, which is not compiled into this \
+             build"
+        );
+        assert!(!errors[0].to_string().contains("a-password-of-the-test"));
+    }
+
+    #[cfg(feature = "ble")]
+    mod with_the_feature {
+        use super::*;
+        use crate::{BluetoothConfig, WifiConfig};
+
+        const CONTROLLER: &str = "mode = \"controller\"\n[node]\npasscode = 13572468\n\
+                                  discriminator = 3840\n[bridge]\n";
+
+        #[test]
+        fn no_section_is_no_bluetooth() {
+            let loaded = loaded(CONTROLLER);
+            assert_eq!(loaded.config.bluetooth, None);
+            assert!(!loaded.sections.contains(&String::from("bluetooth")));
+        }
+
+        #[test]
+        fn the_section_switches_bluetooth_on_with_the_first_adapter() {
+            let loaded = loaded(&format!("{CONTROLLER}[bluetooth]\n"));
+            assert_eq!(
+                loaded.config.bluetooth,
+                Some(BluetoothConfig {
+                    enabled: true,
+                    adapter: None
+                })
+            );
+            assert!(warnings(&loaded).is_empty(), "{:?}", warnings(&loaded));
+            assert!(loaded.sections.contains(&String::from("bluetooth")));
+        }
+
+        #[test]
+        fn the_whole_section_is_read() {
+            let loaded = loaded(&format!(
+                "{CONTROLLER}[bluetooth]\nenabled = false\nadapter = \"hci1\"\n"
+            ));
+            assert_eq!(
+                loaded.config.bluetooth,
+                Some(BluetoothConfig {
+                    enabled: false,
+                    adapter: Some(String::from("hci1"))
+                })
+            );
+        }
+
+        #[test]
+        fn an_adapter_name_is_a_name() {
+            for bad in [
+                "\"\"",
+                "\"hci 0\"",
+                "\"/org/bluez/hci0\"",
+                "\"hci0\\n\"",
+                "0",
+            ] {
+                let errors = errors(&format!("{CONTROLLER}[bluetooth]\nadapter = {bad}\n"));
+                assert_eq!(errors.len(), 1, "{bad}: {errors:#?}");
+                assert!(
+                    errors[0].message.contains("bluetooth.adapter"),
+                    "{bad}: {}",
+                    errors[0]
+                );
+            }
+            let errors = errors(&format!("{CONTROLLER}[bluetooth]\nadaptor = \"hci0\"\n"));
+            assert_eq!(errors.len(), 1, "{errors:#?}");
+            assert!(errors[0].message.contains("unknown key `adaptor`"));
+        }
+
+        #[test]
+        fn bluetooth_in_bridge_mode_is_a_warning() {
+            let loaded = loaded(&format!("{MINIMAL}[bluetooth]\n"));
+            let warnings = warnings(&loaded);
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(
+                warnings[0].contains("has no effect in bridge mode"),
+                "{warnings:?}"
+            );
+            // Switched off, it says nothing.
+            let loaded = super::loaded(&format!("{MINIMAL}[bluetooth]\nenabled = false\n"));
+            assert!(super::warnings(&loaded).is_empty());
+        }
+
+        fn wifi(text: &str, environment: &FakeEnvironment) -> Option<WifiConfig> {
+            let text = format!("{CONTROLLER}[bluetooth]\n{text}");
+            match load_with_build(&source(&text), environment, &build()) {
+                Ok(loaded) => {
+                    assert!(warnings(&loaded).is_empty(), "{:?}", warnings(&loaded));
+                    loaded.config.controller.and_then(|c| c.wifi)
+                }
+                Err(error) => panic!("unexpected error: {error}"),
+            }
+        }
+
+        #[test]
+        fn the_default_network_is_read_with_its_password_from_all_three_sources() {
+            let environment = environment()
+                .with_var("WIFI_PASSWORD", " from-the-environment \n")
+                .with_file("/run/secrets/wifi", "from-a-file\n");
+            assert_eq!(wifi("", &environment), None);
+            for (password, expected) in [
+                ("\"written in place \"", "written in place "),
+                ("{ env = \"WIFI_PASSWORD\" }", "from-the-environment"),
+                ("{ file = \"/run/secrets/wifi\" }", "from-a-file"),
+            ] {
+                let network = wifi(
+                    &format!("[controller.wifi]\nssid = \"home net\"\npassword = {password}\n"),
+                    &environment,
+                )
+                .expect("the table is present");
+                assert_eq!(network.ssid, "home net");
+                assert_eq!(network.password.expose(), expected, "{password}");
+            }
+            // An open network has no password.
+            let open = wifi("[controller.wifi]\nssid = \"open\"\n", &environment).unwrap();
+            assert_eq!(open.password.expose(), "");
+        }
+
+        #[test]
+        fn a_network_no_device_could_take_is_refused_without_naming_it() {
+            let long_name = "n".repeat(33);
+            // 32 characters, which the structure check lets pass, and more than 32 bytes.
+            let wide_name = "ä".repeat(17);
+            let long_password = "p".repeat(65);
+            for (table, key) in [
+                (String::from("ssid = \"\"\n"), "ssid"),
+                (format!("ssid = \"{long_name}\"\n"), "ssid"),
+                (format!("ssid = \"{wide_name}\"\n"), "ssid"),
+                (
+                    format!("ssid = \"home\"\npassword = \"{long_password}\"\n"),
+                    "password",
+                ),
+                (String::from("password = \"x\"\n"), "ssid"),
+                (
+                    String::from("ssid = \"home\"\npassword = { env = \"NOT_SET\" }\n"),
+                    "NOT_SET",
+                ),
+            ] {
+                let errors = errors(&format!(
+                    "{CONTROLLER}[bluetooth]\n[controller.wifi]\n{table}"
+                ));
+                assert_eq!(errors.len(), 1, "{table}: {errors:#?}");
+                let message = errors[0].to_string();
+                assert!(message.contains(key), "{table}: {message}");
+                for secret in [&long_name, &wide_name, &long_password] {
+                    assert!(!message.contains(secret.as_str()), "{message}");
+                }
+            }
+        }
+
+        #[test]
+        fn a_password_in_a_file_others_can_read_is_a_warning() {
+            let text = format!(
+                "{CONTROLLER}[bluetooth]\n[controller.wifi]\nssid = \"home\"\n\
+                 password = \"the-password-in-place\"\n"
+            );
+            let source = ConfigSource {
+                mode: Some(0o644),
+                ..source(&text)
+            };
+            let loaded = load_with_build(&source, &environment(), &build()).unwrap();
+            let warnings: Vec<String> = warnings(&loaded)
+                .into_iter()
+                .filter(|warning| warning.contains("controller.wifi.password"))
+                .collect();
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(!warnings[0].contains("the-password-in-place"));
+        }
+
+        #[test]
+        fn a_default_network_without_bluetooth_is_a_warning() {
+            for bluetooth in ["", "[bluetooth]\nenabled = false\n"] {
+                let loaded = loaded(&format!(
+                    "{CONTROLLER}{bluetooth}[controller.wifi]\nssid = \"home\"\n"
+                ));
+                let warnings = warnings(&loaded);
+                assert_eq!(warnings.len(), 1, "{warnings:?}");
+                assert!(
+                    warnings[0].contains("Bluetooth is not switched on"),
+                    "{warnings:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn debug_output_shows_neither_the_name_nor_the_password() {
+            let loaded = loaded(&format!(
+                "{CONTROLLER}[bluetooth]\n[controller.wifi]\nssid = \"the-name-of-home\"\n\
+                 password = \"the-password-of-home\"\n"
+            ));
+            let output = format!("{:?}", loaded.config);
+            assert!(!output.contains("the-name-of-home"), "{output}");
+            assert!(!output.contains("the-password-of-home"), "{output}");
+        }
     }
 }

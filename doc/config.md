@@ -43,7 +43,8 @@ them changed says that a restart is required and names it:
 `node.max_endpoints`, `network.interface`, `network.ipv4`, `network.ipv6`, `network.port`,
 `state.dir`, `log.engine_level`, `log.format`, `log.journald`, `bridge.enabled`,
 `management.enabled`, `management.listen`, `management.token`, `controller.max_nodes`,
-`controller.report_interval`, `controller.fabric_label`, `controller.attestation`.
+`controller.report_interval`, `controller.fabric_label`, `controller.attestation`,
+`controller.wifi`, `bluetooth.enabled`, `bluetooth.adapter`.
 
 ## Top-level keys
 
@@ -375,6 +376,7 @@ This section is optional.
 | `report_interval` | integer, 5 to 300 | `300` | The longest time without a report the controller asks its devices for, in seconds. A device that falls silent is noticed after this time plus the engine's allowance, and its values then count as last known. A shorter time notices a dead device sooner and costs battery-powered devices more reports; a device may settle on a longer time. Changing it takes a restart. |
 | `fabric_label` | string, at most 32 characters | `"matter-rs"` | The name the controller gives its fabric on the devices it commissioned, which their other administrators (Home Assistant, Apple Home, Google Home) show. At most 32 bytes of UTF-8 without control characters; give each controller of a household a name of its own, because a device takes a label once. `""` leaves the devices' labels alone. A device gets the label with its next subscription. Changing it takes a restart. |
 | `attestation` | a table | – | Device attestation: which devices the controller commissions. |
+| `wifi` | a table with `ssid` | – | The Wi-Fi network devices are given that are commissioned over Bluetooth, unless a commissioning names its own. Needs a build with the Cargo feature `ble`. Changing it takes a restart. |
 
 #### `controller.attestation`
 
@@ -386,6 +388,15 @@ Device attestation. Before a device is commissioned it proves its origin: a cert
 | `accept` | array | `[]` | Kinds of findings that are accepted, for development devices: a device whose findings are all of these kinds is commissioned and each finding is logged as a warning. Only findings about whom the controller trusts can be accepted: `unknown-root` (the chain ends in a root that is not trusted), `certificate-expired` (a certificate of the chain is not valid now), `test-declaration-signer` (the Certification Declaration is signed with the published test key) and `unknown-declaration-signer` (it is signed with a key the controller does not know). A finding that says the proof itself is broken is never accepted, and naming one here is an error. |
 | `dcl` | a table | – | The Distributed Compliance Ledger as the source of trusted root certificates. |
 
+#### `controller.wifi`
+
+The Wi-Fi network a device is given when it is commissioned over Bluetooth and no other network is named for that commissioning. A device that is not on a network yet needs one to be reached after its commissioning: the controller hands it the name and the password over the encrypted Bluetooth session. A device that is on the network already, or has a cable, is given nothing.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `ssid` | string, 1 to 32 characters | required | The name of the network (SSID), 1 to 32 bytes. |
+| `password` | string, or a table with `env`, or a table with `file` | – | The password of the network, at most 64 bytes. Leave it out for an open network. What a file or an environment variable holds is used without its surrounding whitespace. |
+
 #### `controller.attestation.dcl`
 
 The Distributed Compliance Ledger (DCL) of the Connectivity Standards Alliance. The approved root certificates are fetched over HTTPS when the service starts and then once per `refresh`, and kept in the state directory. Without a network the roots of the last successful fetch are used. Each certificate is checked to be a self-signed attestation authority before it is trusted.
@@ -395,3 +406,14 @@ The Distributed Compliance Ledger (DCL) of the Connectivity Standards Alliance. 
 | `enabled` | boolean | `true` | Fetch the approved root certificates of the production ledger (`MainNet`). With `false` the service makes no request to the ledger and trusts the roots of `trust_dir` only. |
 | `testnet` | boolean | `false` | Also trust the approved root certificates of the test ledger (`TestNet`), where vendors register development devices. For development only. |
 | `refresh` | string | `"24h"` | How often the root certificates are fetched again: a whole number with a unit, `m` (minutes), `h` (hours) or `d` (days), such as `"12h"`; from `"1h"` to `"30d"`. |
+
+## `[bluetooth]`
+
+Bluetooth LE: the radio the controller finds and commissions devices with that are not on a network yet. The section's presence switches Bluetooth on. It needs a build with the Cargo feature `ble` and, on Linux, the Bluetooth service of the system (`bluetoothd`), which the service talks to over D-Bus. The service starts and runs without a usable radio: `matter-rs nodes status` and the management API say why Bluetooth is not available, and an adapter that appears later is used without a restart. In bridge mode the section has no effect and the validation says so. Changing it takes a restart.
+
+This section is optional.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | boolean | `true` | Whether Bluetooth is used. `false` keeps the section and switches Bluetooth off. |
+| `adapter` | string, 1 to 32 characters | – | The Bluetooth adapter to use, by the name the system gives it, such as `"hci0"` (`bluetoothctl list` and `hciconfig` show the adapters). Without it the first adapter the Bluetooth service has is used. |

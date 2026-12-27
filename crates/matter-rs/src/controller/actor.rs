@@ -14,8 +14,8 @@ use matter_rs_controller::{
     Bridged, ExposureChange, FabricRemoval, Registry, RegistryConfig, RegistryEvent,
 };
 use matter_rs_engine::{
-    AttestationPolicy, CommissionedNode, ControllerEvent, ControllerRunning, EndpointId,
-    Error as EngineError, NodeId, PairingTarget, Secret, Storage,
+    AttestationPolicy, CommissionedNode, CommissioningOptions, ControllerEvent, ControllerRunning,
+    EndpointId, Error as EngineError, NodeId, PairingTarget, Secret, Storage,
 };
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -148,6 +148,32 @@ pub(super) fn engine_failure(error: &EngineError) -> Failure {
             ),
         )
         .with("fabric_index", json!(index.raw())),
+        EngineError::BluetoothUnavailable(fault) => super::bluetooth_fault(*fault),
+        EngineError::DeviceNotFound(node) => Failure::new(
+            ErrorCode::DeviceNotFound,
+            "no device with the discriminator of the pairing code was seen: over Bluetooth a \
+             device must be in pairing mode and within some metres of the adapter",
+        )
+        .with("node", json!(node.raw())),
+        EngineError::NetworkCredentialsMissing { node, kind } => Failure::new(
+            ErrorCode::NetworkCredentialsMissing,
+            format!(
+                "the device joins a {kind} network and none was given: name the network for \
+                 this commissioning or configure a default; nothing was installed on the device"
+            ),
+        )
+        .with("node", json!(node.raw()))
+        .with("kind", json!(kind.name())),
+        // What the device said comes from the engine without the network or its password.
+        EngineError::NetworkRefused { node, kind, reason } => Failure::new(
+            ErrorCode::NetworkRefused,
+            format!(
+                "the device did not join the {kind} network: {reason}; check the name and the \
+                 password of the network. The device is commissionable as before"
+            ),
+        )
+        .with("node", json!(node.raw()))
+        .with("kind", json!(kind.name())),
         EngineError::OwnFabric(node) => Failure::new(
             ErrorCode::OwnFabric,
             format!(
@@ -274,9 +300,10 @@ async fn commission(
     node: NodeId,
     code: Secret<String>,
     policy: AttestationPolicy,
+    options: CommissioningOptions,
     cancel: oneshot::Receiver<CancelReason>,
 ) -> (Result<CommissionedNode, EngineError>, Option<CancelReason>) {
-    let mut call = controller.commission(PairingTarget::Code(code), node, policy);
+    let mut call = controller.commission_with(PairingTarget::Code(code), node, policy, options);
     let reason = tokio::select! {
         result = &mut call => return (result, None),
         () = tokio::time::sleep(COMMISSION_TIMEOUT) => CancelReason::Timeout,
@@ -544,9 +571,10 @@ impl Actor {
                 code,
                 label,
                 exposure,
+                options,
                 reply,
             } => {
-                let _ = reply.send(self.begin(code, label, &exposure, registry));
+                let _ = reply.send(self.begin(code, label, &exposure, options, registry));
             }
             Op::Exposure(node, reply) => {
                 let _ = reply.send(
@@ -684,6 +712,7 @@ impl Actor {
         code: Secret<String>,
         label: Option<String>,
         exposure: &ExposureArgs,
+        options: CommissioningOptions,
         registry: &mut Nodes<'_>,
     ) -> Result<Arc<Commissioning>, Failure> {
         if let Some(current) = &self.current {
@@ -746,13 +775,15 @@ impl Actor {
         info!(
             commissioning = id,
             node = node.raw(),
+            over = options.search.name(),
             "commissioning started"
         );
         let controller = Arc::clone(&self.controller);
         let policy = self.shared.settings.policy.clone();
         let done = self.done.clone();
         tokio::spawn(async move {
-            let (result, cancelled) = commission(controller, node, code, policy, cancelled).await;
+            let (result, cancelled) =
+                commission(controller, node, code, policy, options, cancelled).await;
             let _ = done
                 .send(Done {
                     id,

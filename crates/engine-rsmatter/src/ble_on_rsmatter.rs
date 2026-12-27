@@ -545,3 +545,60 @@ fn a_lamp_is_commissioned_through_the_bluetooth_service_of_linux() {
     assert_eq!(on_off(&*controller, NODE), Value::Bool(false));
     stop(&*node);
 }
+
+/// The directory the lamp below leaves its pairing code in and is told to stop through.
+#[cfg(all(feature = "ble", target_os = "linux"))]
+const LAMP_DIRECTORY: &str = "MATTER_RS_TEST_LAMP_DIR";
+
+/// The lamp of the test above on its own, for a controller in another process: the service
+/// binary, which the interoperability harness operates through its command line and its
+/// management API. The lamp advertises on the adapter `hci0` of the `bluezoo` on the bus of
+/// the environment, writes the text of its QR code into the file `code` of the directory the
+/// environment names, and stays until a file `stop` appears there. It passes when it was
+/// commissioned by then: it is on its network and holds a fabric.
+#[cfg(all(feature = "ble", target_os = "linux"))]
+#[test]
+#[ignore = "needs bluezoo on a private bus (MATTER_RS_TEST_BLUEZ_BUS), a directory (MATTER_RS_TEST_LAMP_DIR) and a controller"]
+fn a_lamp_waits_on_the_bluetooth_service_of_linux_for_a_controller() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::{fs, io::Write as _, path::PathBuf};
+
+    use crate::ble_fake::{Air, OnBluez};
+
+    const PATIENCE: Duration = Duration::from_secs(1200);
+    let bus = std::env::var(BLUEZ_BUS)
+        .unwrap_or_else(|_| panic!("{BLUEZ_BUS} names no bus; the system bus is never used"));
+    let directory = PathBuf::from(
+        std::env::var(LAMP_DIRECTORY).unwrap_or_else(|_| panic!("{LAMP_DIRECTORY} is not set")),
+    );
+    let lamp = BluetoothLamp::on_bluez(
+        &Air::new(),
+        LampKind {
+            network: LightNetwork::Wifi,
+            drops_link: false,
+            slow: false,
+        },
+        OnBluez {
+            bus,
+            adapter: String::from("hci0"),
+        },
+    );
+    // Written under another name and renamed, so that whoever finds the file finds all of it.
+    let unfinished = directory.join("code.new");
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&unfinished)
+        .and_then(|mut file| file.write_all(lamp.qr_text().as_bytes()))
+        .expect("the code is written");
+    fs::rename(&unfinished, directory.join("code")).expect("the code is in place");
+
+    let started = Instant::now();
+    while !directory.join("stop").exists() {
+        assert!(started.elapsed() < PATIENCE, "nobody stopped the lamp");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(lamp.joined(), "the lamp is not on its network");
+    assert!(lamp.holds_fabric_material(), "the lamp has no fabric");
+}

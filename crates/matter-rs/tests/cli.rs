@@ -394,6 +394,9 @@ fn features_matches_cfg() {
     if cfg!(feature = "groups") {
         expected.push("groups");
     }
+    if cfg!(feature = "ble") {
+        expected.push("ble");
+    }
     assert_eq!(listed, expected);
 }
 
