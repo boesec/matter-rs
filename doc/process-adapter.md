@@ -38,7 +38,7 @@ program, not from the configuration: a `[devices.<id>]` table cannot name a proc
 
 - **It starts it** when the service starts, and again whenever the program has ended or was
   ended, after a pause that grows: one second, then twice as long each time, up to five
-  minutes. A run that announced its devices resets the pause.
+  minutes. After a run that lasted ten minutes the pause starts at one second again.
 - **It supervises it.** A program that ends, cannot be started, does not greet in time, does
   not answer a `ping`, does not read its input or writes a line that is too long is ended and
   started again. While it is away its devices stay on the node and are shown as unreachable;
@@ -94,8 +94,9 @@ It is not handed the secrets of the service:
 4. On `stop`, or when its standard input ends, the program ends.
 
 Anything but a greeting as the first message ends the run. A greeting with a version the
-service does not speak ends the adapter for good, with the reason as its health, until the
-configuration changes: a program does not become another one by being started again.
+service does not speak ends the adapter for good, with the reason as its health, until its
+configuration changes or the service is started again: a program does not become another one
+by being started again.
 
 ## 4. Messages of the program
 
