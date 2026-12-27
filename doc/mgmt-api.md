@@ -51,6 +51,7 @@ behind a reverse proxy that adds TLS. The token travels in clear text.
 | Where it may listen | loopback addresses only; another address is refused when the file is loaded | any address |
 | `GET /status`, `/devices`, `/pairing`, `/config`, `/config/schema`, `/config/devices-file`, `POST /config/validate`, `/config/devices-file/validate` | open to clients on the same machine | token |
 | `GET /pairing/code` | `403 token_required` | token |
+| `POST /pairing/window`, `DELETE /pairing/window` | `403 token_required` | token |
 | `PUT /config`, `PUT /config/devices-file` | `403 token_required` | token |
 | `POST /config/reload` | `403 token_required` | token |
 | `GET /controller`, `/controller/nodes` | open to clients on the same machine | token |
@@ -84,8 +85,10 @@ body may be at most 256 KiB (`413 body_too_large`).
 |---|---|
 | `GET /status` | `version`, the `node` state (`running`, `commissioned`, `window_open`, `fabric_count`; the last three are `null` while the node is not running), the health of every adapter, and `reload`: the last reload of the configuration since the start, `null` when there was none |
 | `GET /devices` | The configured devices: key, name, parts with kind and label, `layout` (`composed` or `split`), adapter, and `reachable` (`null` until the adapter has added the device). The parts of a split device (several parts and `layout = "split"`) also have `name`, what controllers show for each of them (the configured name, not a later rename by a controller); they share the device's `reachable` |
-| `GET /pairing` | `discriminator`, `vendor_id`, `product_id`, `commissioned`, `window_open`. Never the passcode or a pairing code |
+| `GET /pairing` | `discriminator`, `vendor_id`, `product_id`, `commissioned`, `fabric_count` and `max_fabrics` (how many fabrics the node is part of and has places for), and the commissioning window: `window_open`, `window_kind`, `window_seconds_left` ([below](#the-commissioning-window)). Never the passcode or a pairing code |
 | `GET /pairing/code` | `qr_payload` and `manual_code`. Always needs the token |
+| `POST /pairing/window` | Body (optional): `{"minutes": 15}` (3 to 15). Opens the commissioning window of the node; `minutes` and `replaced`, never a code. Always needs the token |
+| `DELETE /pairing/window` | Closes it; `closed` says whether one was open. Always needs the token |
 | `GET /config` | The configuration file as `toml` text and as `config` JSON, with every secret replaced by `"<redacted>"`, and its entity tag (`etag`, also the `ETag` header) |
 | `POST /config/validate` | Body: the TOML text. `valid` and the `diagnostics` (file, severity, line, column, message) the loader reports; nothing is written |
 | `PUT /config` | Body: the TOML text; header `If-Match` with the entity tag. Validates, then replaces the file |
@@ -115,21 +118,53 @@ Every error has the same shape; `error` is a stable code, `message` is for peopl
 
 | Status | Codes |
 |---|---|
-| `400` | `bad_request` (the body is not UTF-8 text or cannot be read), `invalid_request` (controller: an id in the path, the body or a member of it is unusable), `confirmation_missing` (the removal of an administrator without its vendor id and fabric id) |
+| `400` | `bad_request` (the body is not UTF-8 text or cannot be read), `invalid_request` (an id in the path, the body or a member of it is unusable), `confirmation_missing` (the removal of an administrator without its vendor id and fabric id) |
 | `401` | `unauthorized` |
 | `403` | `token_required`, `not_local`, `host_not_allowed` |
 | `404`, `405` | `not_found`, `no_devices_file` (the configuration names none), `method_not_allowed`, `unknown_node`, `unknown_commissioning`, `unknown_admin` |
-| `409` | `reload_refused` (the reloaded file needs more endpoints than the node runs with), `not_controller_mode`, `commissioning_in_progress`, `too_many_nodes`, `window_already_open`, `no_window_open`, `own_fabric`, `admin_changed`, `topic_taken` (another node has the topic name) |
+| `409` | `no_free_fabric` (no place for a further fabric), `reload_refused` (the reloaded file needs more endpoints than the node runs with), `not_controller_mode`, `commissioning_in_progress`, `too_many_nodes`, `window_already_open`, `no_window_open`, `own_fabric`, `admin_changed`, `topic_taken` (another node has the topic name) |
 | `412` | `config_changed`, `devices_file_changed`, `exposure_changed` (the answer carries the current `ETag`) |
 | `413` | `body_too_large` |
 | `422` | `invalid_config`, `invalid_devices_file` (with `diagnostics`), `invalid_pairing_code` |
 | `428` | `if_match_required` |
 | `500` | `config_unreadable`, `config_not_shown`, `config_not_written`, `devices_file_unreadable`, `devices_file_not_shown`, `devices_file_not_written`, `internal`, `storage` (the controller could not write its state) |
 | `502` | `device_refused` (a device of the controller answered and refused) |
-| `503` | `pairing_code_unavailable`, `reload_unavailable`, `controller_unavailable`, `stopping`, `busy` |
+| `503` | `pairing_code_unavailable`, `window_unavailable`, `reload_unavailable`, `controller_unavailable`, `stopping`, `busy` |
 | `504` | `timeout` (the controller did not answer in time), `node_unreachable` (a device of the controller did not answer) |
 
 Error messages and diagnostics never contain a secret.
+
+## The commissioning window
+
+A commissioned node accepts its pairing code only while a commissioning window is open. The
+window of the node itself is opened and closed here with the rules of
+`matter-rs commissioning open` and `close`:
+
+```sh
+curl -s -H "$auth" -X POST -d '{"minutes": 5}' $api/pairing/window   # {"minutes":5,"replaced":false}
+curl -s -H "$auth" $api/pairing                                      # the state of the window
+curl -s -H "$auth" -X DELETE $api/pairing/window                     # {"closed":true}
+```
+
+- **3 to 15 minutes**, the range Matter allows; 15 without a body. Anything else is
+  `400 invalid_request`.
+- **The node's own code.** The window is a basic one: no new code comes into being, and neither
+  the answers nor the log hold one. `GET /pairing/code` has it.
+- **An open window is replaced**, whoever opened it, so that the time counts from the request.
+- **No free place.** When the node is part of as many fabrics as it has places for
+  (`fabric_count` and `max_fabrics` of `GET /pairing`), opening is refused with
+  `409 no_free_fabric`: nobody could join. Remove the node from an ecosystem first.
+- **The state is the node's.** `GET /pairing` says what is open now, whoever opened or closed
+  it: this API, the command line, MQTT, a controller, a commissioning that succeeded, or the
+  time that is up.
+
+| Member of `GET /pairing` | Meaning |
+|---|---|
+| `window_open` | Whether a window is open; `null` while the node is not running |
+| `window_kind` | `basic`: the node's own code is accepted. `enhanced`: a controller opened the window with a code of its own, and the node's code is not accepted. `null` without a window |
+| `window_seconds_left` | How long the window stays open. Known for the windows the service opened (API, command line, signal, MQTT); `null` without a window, for the window a node without a fabric opens by itself when it starts, and for one a controller opened |
+
+`$api` and `$auth` are those of the next section.
 
 ## Reading and writing the configuration
 

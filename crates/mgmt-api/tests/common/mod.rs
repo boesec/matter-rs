@@ -10,18 +10,18 @@
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use axum::Router;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::header::{AUTHORIZATION, HOST, IF_MATCH};
 use axum::http::{HeaderMap, Method, Request, StatusCode};
-use matter_rs_adapter_api::{AdapterId, Health, NodeState};
-use matter_rs_engine::{BoxFuture, Secret};
+use matter_rs_adapter_api::{AdapterId, Health, NodeState, WindowDuration};
+use matter_rs_engine::{BoxFuture, Secret, Window};
 use matter_rs_mgmt_api::{
     AdapterStatus, Device, DevicePart, ManagementSource, Pairing, PairingCode, ReloadReport,
-    Status, Unavailable, router,
+    Status, Unavailable, WindowRefusal, router,
 };
 use serde_json::Value;
 use tower::ServiceExt as _;
@@ -113,10 +113,23 @@ pub fn write_private(path: &Path, text: &str) {
     }
 }
 
-/// A source with fixed data.
+/// The commissioning window of the fake node, next to its [`NodeState`].
+#[derive(Debug, Clone, Default)]
+pub struct FakeWindow {
+    pub kind: Option<Window>,
+    pub seconds_left: Option<u64>,
+    pub max_fabrics: Option<u32>,
+    /// Why the node changes nothing; `None` for one that does what it is asked.
+    pub unavailable: Option<String>,
+    /// What the source was asked for, in order.
+    pub asked: Vec<String>,
+}
+
+/// A source with fixed data and a window that opens and closes.
 pub struct FakeSource {
     pub path: PathBuf,
-    pub node: Option<NodeState>,
+    pub node: Mutex<Option<NodeState>>,
+    pub window: Mutex<FakeWindow>,
     pub code: Result<PairingCode, Unavailable>,
     /// What a reload answers; `None` leaves the trait's default, a source that cannot reload.
     pub reload: Option<Result<ReloadReport, Unavailable>>,
@@ -131,10 +144,15 @@ impl FakeSource {
         write_private(&path, &config_text());
         Self {
             path,
-            node: Some(NodeState {
+            node: Mutex::new(Some(NodeState {
                 commissioned: false,
                 window_open: true,
                 fabric_count: 0,
+            })),
+            window: Mutex::new(FakeWindow {
+                kind: Some(Window::Basic),
+                max_fabrics: Some(7),
+                ..FakeWindow::default()
             }),
             code: Ok(PairingCode {
                 qr_payload: Secret::new(String::from(QR_PAYLOAD)),
@@ -144,6 +162,28 @@ impl FakeSource {
             last_reload: Mutex::new(None),
         }
     }
+
+    pub fn node_state(&self) -> Option<NodeState> {
+        *self.node.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Puts the node into a state that somebody else brought about: a controller, the command
+    /// line, the end of a commissioning. `None` is a node that does not run.
+    pub fn set_node(&self, fabrics: Option<u32>, kind: Option<Window>, seconds_left: Option<u64>) {
+        *self.node.lock().unwrap_or_else(PoisonError::into_inner) =
+            fabrics.map(|fabric_count| NodeState {
+                commissioned: fabric_count > 0,
+                window_open: kind.is_some(),
+                fabric_count,
+            });
+        let mut window = self.fake_window();
+        window.kind = kind;
+        window.seconds_left = seconds_left;
+    }
+
+    pub fn fake_window(&self) -> MutexGuard<'_, FakeWindow> {
+        self.window.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl ManagementSource for FakeSource {
@@ -151,7 +191,7 @@ impl ManagementSource for FakeSource {
         Box::pin(async move {
             Status {
                 version: String::from("1.2.3"),
-                node: self.node,
+                node: self.node_state(),
                 adapters: vec![
                     AdapterStatus {
                         id: AdapterId::new("mqtt", "home"),
@@ -230,12 +270,58 @@ impl ManagementSource for FakeSource {
 
     fn pairing(&self) -> BoxFuture<'_, Pairing> {
         Box::pin(async move {
+            let window = self.fake_window().clone();
             Pairing {
                 discriminator: 2049,
                 vendor_id: 0xFFF1,
                 product_id: 0x8001,
-                state: self.node,
+                state: self.node_state(),
+                window: window.kind,
+                window_seconds_left: window.seconds_left,
+                max_fabrics: window.max_fabrics,
             }
+        })
+    }
+
+    fn open_window(&self, duration: WindowDuration) -> BoxFuture<'_, Result<bool, WindowRefusal>> {
+        Box::pin(async move {
+            let (unavailable, max_fabrics) = {
+                let mut window = self.fake_window();
+                window.asked.push(format!("open {}", duration.seconds()));
+                (window.unavailable.clone(), window.max_fabrics)
+            };
+            if let Some(reason) = unavailable {
+                return Err(WindowRefusal::Unavailable(reason));
+            }
+            let state = self.node_state().expect("a running node");
+            if let Some(max_fabrics) = max_fabrics.filter(|max| state.fabric_count >= *max) {
+                return Err(WindowRefusal::NoFreePlace {
+                    fabrics: state.fabric_count,
+                    max_fabrics,
+                });
+            }
+            self.set_node(
+                Some(state.fabric_count),
+                Some(Window::Basic),
+                Some(u64::from(duration.seconds())),
+            );
+            Ok(state.window_open)
+        })
+    }
+
+    fn close_window(&self) -> BoxFuture<'_, Result<bool, Unavailable>> {
+        Box::pin(async move {
+            let unavailable = {
+                let mut window = self.fake_window();
+                window.asked.push(String::from("close"));
+                window.unavailable.clone()
+            };
+            if let Some(reason) = unavailable {
+                return Err(Unavailable(reason));
+            }
+            let state = self.node_state().expect("a running node");
+            self.set_node(Some(state.fabric_count), None, None);
+            Ok(state.window_open)
         })
     }
 
@@ -273,8 +359,13 @@ pub fn app(name: &str, with_token: bool) -> (Router, PathBuf) {
 
 /// The router over `source`.
 pub fn app_over(source: FakeSource, with_token: bool) -> Router {
+    app_shared(&Arc::new(source), with_token)
+}
+
+/// The router over a `source` the test keeps and changes.
+pub fn app_shared(source: &Arc<FakeSource>, with_token: bool) -> Router {
     let token = with_token.then(|| Secret::new(String::from(TOKEN)));
-    router(Arc::new(source), token)
+    router(Arc::<FakeSource>::clone(source), token)
 }
 
 /// An answer of the router.

@@ -37,6 +37,7 @@ use crate::source::{ManagementSource, ReloadReport, ReloadResult};
 #[cfg(feature = "controller")]
 mod controller;
 mod devices_file;
+mod window;
 
 /// The path prefix of every route.
 pub const API_PREFIX: &str = "/api/v1";
@@ -96,6 +97,18 @@ fn table() -> Vec<Entry> {
             Method::GET,
             Access::Token,
             get(pairing_code),
+        ),
+        entry(
+            "/pairing/window",
+            Method::POST,
+            Access::Token,
+            post(window::open),
+        ),
+        entry(
+            "/pairing/window",
+            Method::DELETE,
+            Access::Token,
+            axum::routing::delete(window::close),
         ),
         entry("/config", Method::GET, Access::Read, get(get_config)),
         entry("/config", Method::PUT, Access::Token, put(put_config)),
@@ -658,6 +671,10 @@ async fn pairing(State(state): State<AppState>) -> Json<Value> {
         "product_id": pairing.product_id,
         "commissioned": pairing.state.map(|state| state.commissioned),
         "window_open": pairing.state.map(|state| state.window_open),
+        "window_kind": pairing.window.and_then(window::kind),
+        "window_seconds_left": pairing.window_seconds_left,
+        "fabric_count": pairing.state.map(|state| state.fabric_count),
+        "max_fabrics": pairing.max_fabrics,
     }))
 }
 
@@ -983,7 +1000,7 @@ mod tests {
         let routes = routes();
         assert_eq!(
             routes.len(),
-            if cfg!(feature = "controller") { 27 } else { 12 }
+            if cfg!(feature = "controller") { 29 } else { 14 }
         );
         for route in &routes {
             assert!(route.path.starts_with(API_PREFIX), "{route:?}");
@@ -1008,6 +1025,8 @@ mod tests {
             needs_token,
             [
                 "GET /api/v1/pairing/code",
+                "POST /api/v1/pairing/window",
+                "DELETE /api/v1/pairing/window",
                 "PUT /api/v1/config",
                 "POST /api/v1/config/reload",
                 "PUT /api/v1/config/devices-file"

@@ -13,6 +13,8 @@
 //!   what the service said about it.
 //! - [`schema`], [`document`] and [`form`] are the forms for adapters, devices and mappings:
 //!   generated from the schema the service hands out, they change the TOML file in place.
+//! - [`pairing`] is the commissioning window of the node itself: its state, whoever changed
+//!   it, and the words for it.
 //! - [`qr`] turns the pairing payload into the modules of a QR code.
 //! - [`route`] names the pages and their addresses.
 //! - [`text`] words states and times for people.
@@ -29,6 +31,7 @@ pub mod controller;
 pub mod document;
 pub mod editor;
 pub mod form;
+pub mod pairing;
 pub mod qr;
 pub mod route;
 pub mod schema;

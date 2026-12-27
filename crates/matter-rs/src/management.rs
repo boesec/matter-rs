@@ -13,18 +13,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use matter_rs_adapter_api::Supervisor;
-use matter_rs_bridge::{DeviceKey, DeviceSpec, PartSpec};
+use matter_rs_adapter_api::{NodeState, Supervisor, WindowDuration};
+use matter_rs_bridge::{Bridge, DeviceKey, DeviceSpec, PartSpec};
 use matter_rs_config::{Config, DeviceConfig};
 use matter_rs_engine::BoxFuture;
 use matter_rs_mgmt_api::{
     AdapterStatus, Device, DevicePart, ManagementSource, Pairing, PairingCode, ReloadFailure,
-    ReloadReport, ReloadResult, Server, Status, Unavailable,
+    ReloadReport, ReloadResult, Server, Status, Unavailable, WindowRefusal,
 };
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
+use crate::commissioning::{Action, Host, Outcome as WindowOutcome, Route, WindowEnd, max_fabrics};
 use crate::error_chain;
 use crate::reload::{Outcome, Reloader, Report, Trigger};
 use crate::service::StartError;
@@ -90,12 +91,55 @@ pub(crate) struct Running {
     task: JoinHandle<()>,
 }
 
+/// The commissioning window of the node: how it is asked for, and until when it is open.
+pub(crate) struct NodeWindow {
+    pub(crate) host: Arc<Host>,
+    pub(crate) end: WindowEnd,
+}
+
+impl NodeWindow {
+    /// Opens the window of the node behind `bridge`; whether it replaced one. The request is
+    /// the one of the adapters and goes the same way. A node without a free place for a
+    /// fabric is not asked: nobody could join through its window.
+    async fn open(&self, bridge: &Bridge, duration: WindowDuration) -> Result<bool, WindowRefusal> {
+        if let (Some(look), Some(max_fabrics)) = (self.end.look(bridge).await, max_fabrics(bridge))
+            && look.fabrics >= max_fabrics
+        {
+            info!(
+                route = "api",
+                fabrics = look.fabrics,
+                max_fabrics,
+                "the commissioning window was not opened: no place for a further fabric"
+            );
+            return Err(WindowRefusal::NoFreePlace {
+                fabrics: look.fabrics,
+                max_fabrics,
+            });
+        }
+        self.host
+            .request(Route::Api, Action::Open(duration))
+            .await
+            .map(|outcome| matches!(outcome, WindowOutcome::Opened { replaced: true, .. }))
+            .map_err(WindowRefusal::Unavailable)
+    }
+
+    /// Closes the window; whether one was open.
+    async fn close(&self) -> Result<bool, Unavailable> {
+        self.host
+            .request(Route::Api, Action::Close)
+            .await
+            .map(|outcome| outcome == WindowOutcome::Closed)
+            .map_err(Unavailable)
+    }
+}
+
 /// Serves the management API over the running node.
 pub(crate) fn start(
     server: Server,
     supervisor: Supervisor,
     reloader: Reloader,
     path: &Path,
+    window: NodeWindow,
     #[cfg(feature = "role-controller")] controller: Option<crate::controller::ControllerService>,
 ) -> Running {
     info!(
@@ -110,14 +154,15 @@ pub(crate) fn start(
     );
     if !server.has_token() {
         info!(
-            "the management API has no token: local clients can read; the pairing codes, writing \
-             the configuration and reloading it are closed"
+            "the management API has no token: local clients can read; the pairing codes, the \
+             commissioning window, writing the configuration and reloading it are closed"
         );
     }
     let source = Arc::new(ServiceSource {
         supervisor,
         reloader,
         path: path.to_owned(),
+        window,
         #[cfg(feature = "role-controller")]
         controller,
     });
@@ -155,6 +200,7 @@ struct ServiceSource {
     supervisor: Supervisor,
     reloader: Reloader,
     path: PathBuf,
+    window: NodeWindow,
     /// The controller; `None` in bridge mode.
     #[cfg(feature = "role-controller")]
     controller: Option<crate::controller::ControllerService>,
@@ -254,11 +300,22 @@ impl ManagementSource for ServiceSource {
         Box::pin(async move {
             // The node's identity is fixed at start: a reload never changes it.
             let config = self.reloader.config();
+            let bridge = self.supervisor.bridge();
+            // Read from the node itself, so that an answer that follows a request for the
+            // window shows what the request did.
+            let look = self.window.end.look(bridge).await;
             Pairing {
                 discriminator: config.node.discriminator,
                 vendor_id: config.node.vendor_id,
                 product_id: config.node.product_id,
-                state: self.supervisor.node().state().current(),
+                state: look.map(|look| NodeState {
+                    commissioned: look.commissioned,
+                    window_open: look.window.is_some(),
+                    fabric_count: look.fabrics,
+                }),
+                window: look.and_then(|look| look.window),
+                window_seconds_left: look.and_then(|look| look.seconds_left),
+                max_fabrics: max_fabrics(bridge),
             }
         })
     }
@@ -275,6 +332,14 @@ impl ManagementSource for ServiceSource {
                 })
                 .map_err(|error| Unavailable(error_chain(&error)))
         })
+    }
+
+    fn open_window(&self, duration: WindowDuration) -> BoxFuture<'_, Result<bool, WindowRefusal>> {
+        Box::pin(self.window.open(self.supervisor.bridge(), duration))
+    }
+
+    fn close_window(&self) -> BoxFuture<'_, Result<bool, Unavailable>> {
+        Box::pin(self.window.close())
     }
 
     fn config_path(&self) -> &Path {
@@ -329,5 +394,89 @@ impl ManagementSource for ServiceSource {
                 .map(reload_report)
                 .ok_or_else(|| Unavailable(String::from("the service is stopping")))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use matter_rs_adapter_api::WindowDuration;
+    use matter_rs_engine::testing::FakeEngine;
+    use matter_rs_engine::{
+        Capabilities, CommissioningState, FabricIndex, FabricInfo, VendorId, Window,
+    };
+    use matter_rs_mgmt_api::{Unavailable, WindowRefusal};
+
+    use super::NodeWindow;
+    use crate::commissioning::tests::bridge;
+    use crate::commissioning::{WindowEnd, channel};
+
+    fn fabric(index: u8) -> FabricInfo {
+        FabricInfo {
+            index: FabricIndex::new(index),
+            vendor_id: VendorId::new(0xFFF1),
+            fabric_id: u64::from(index),
+            node_id: 1,
+            label: String::from("Home"),
+        }
+    }
+
+    /// The API opens and closes the window through the loop of the service, up to the last
+    /// place the engine has, and is refused with that reason after it. A window that is open
+    /// then stays as it is.
+    #[tokio::test]
+    async fn the_window_opens_while_the_node_has_a_free_place() {
+        let fake = FakeEngine::with_capabilities(Capabilities {
+            max_fabrics: Some(2),
+            ..Capabilities::unbounded()
+        });
+        let bridge = bridge(&fake).await;
+        let (host, mut requests) = channel();
+        let end = WindowEnd::default();
+        let window = NodeWindow {
+            host,
+            end: end.clone(),
+        };
+        let asked = async {
+            assert_eq!(window.close().await, Ok(true));
+            fake.add_fabric(fabric(1)).unwrap();
+            assert_eq!(window.close().await, Ok(false));
+            let duration = WindowDuration::from_seconds(300).unwrap();
+            assert_eq!(window.open(&bridge, duration).await, Ok(false));
+            assert_eq!(window.open(&bridge, duration).await, Ok(true));
+
+            // The commissioning closed the window, and a controller opened one again.
+            fake.add_fabric(fabric(2)).unwrap();
+            fake.set_commissioning_state(CommissioningState {
+                commissioned: true,
+                window: Some(Window::Enhanced),
+            })
+            .unwrap();
+            assert_eq!(
+                window.open(&bridge, duration).await,
+                Err(WindowRefusal::NoFreePlace {
+                    fabrics: 2,
+                    max_fabrics: 2
+                })
+            );
+            let look = end.look(&bridge).await.expect("the node runs");
+            assert_eq!(look.window, Some(Window::Enhanced));
+            assert_eq!(window.close().await, Ok(true));
+        };
+        tokio::select! {
+            () = asked => {}
+            () = async {
+                while let Some(request) = requests.recv().await {
+                    request.serve(&bridge, &end).await;
+                }
+            } => unreachable!("the host keeps the channel open"),
+        }
+
+        // The service left its loop.
+        drop(requests);
+        assert_eq!(
+            window.close().await,
+            Err(Unavailable(String::from("the service is stopping")))
+        );
+        bridge.stop().await.unwrap();
     }
 }

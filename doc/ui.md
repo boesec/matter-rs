@@ -74,7 +74,7 @@ The UI follows the rules of the management API (see
 | Where the service may listen | loopback addresses only | any address |
 | Loading the page | browsers on the same machine, addressed as `localhost` or by a loopback address | anyone who reaches the address; the page holds no secret |
 | Status, devices, pairing data, the state of the controller and the list of its nodes, reading and validating the configuration and the devices file, the forms | open in that browser | after entering the token |
-| Pairing QR code and manual code, saving the configuration or the devices file, reloading the service; on the controller page looking at a node, finding, commissioning, labelling, sharing and removing devices, and how they are shown to the outside | closed (`403 token_required`); the UI says so | after entering the token |
+| Pairing QR code and manual code, opening and closing the commissioning window, saving the configuration or the devices file, reloading the service; on the controller page looking at a node, finding, commissioning, labelling, sharing and removing devices, and how they are shown to the outside | closed (`403 token_required`); the UI says so | after entering the token |
 
 - While the token is missing or wrong, every page says so where its content would be, and
   what to do about it; the page then stops asking until a token is entered.
@@ -98,10 +98,33 @@ The UI follows the rules of the management API (see
 | Status | The node (running, commissioned, commissioning window, fabrics), every adapter with its health, and the last reload of the configuration with what it changed. Refreshed every five seconds. |
 | Devices | The bridged devices of the running configuration: id, name, kind, adapter, and whether each is reachable, one entry per configured device. A split device (`layout = "split"` and several parts) is marked as split and lists below it the devices its parts are, with their names. Refreshed every five seconds. |
 | Controller | Only in controller mode: the state of the controller, its nodes, and [what can be done with them](#the-controller-page). |
-| Pairing | Discriminator, vendor and product id, commissioning state. "Show the pairing code" fetches the codes with the token and draws the QR code in the browser from the payload; they are gone when the page is left or "Hide" is pressed. The service logs every time they are read. |
+| Pairing | Discriminator, vendor and product id, commissioning state, and [the commissioning window](#the-commissioning-window) with its buttons. "Show the pairing code" fetches the codes with the token and draws the QR code in the browser from the payload; they are gone when the page is left or "Hide" is pressed. The service logs every time they are read. |
 | Adapters | A form per adapter instance (`[adapters.<id>]`): add, change and remove adapters. |
 | Device setup | A form per bridged device (`[devices.<id>]`) with its mapping: add, change and remove devices, their parts and the keys of their mappings. |
 | Configuration | The configuration file as text, with every secret shown as `"<redacted>"`. |
+
+### The commissioning window
+
+A bridge that is in an ecosystem already accepts its pairing code only while its commissioning
+window is open. The pairing page says whether the code is accepted now, and opens and closes the
+window beside the button for the code:
+
+- **Open commissioning window** opens it for 3 to 15 minutes, 15 unless another time is chosen.
+  It is what `matter-rs commissioning open` does, and it needs the management token. While the
+  window is open the page shows the time left and "Close commissioning window".
+- **The page follows the bridge.** It asks every five seconds, so a window that was opened or
+  closed elsewhere (command line, MQTT, an ecosystem) or that a finished commissioning closed
+  shows as it is. The time left is shown for the windows the service opened; for any other it is
+  "unknown".
+- **A bridge in no ecosystem** opens its window by itself when it starts; the page says so. When
+  that time is up the window is closed like any other and can be opened here.
+- **A window with another code.** An ecosystem that shares the bridge opens a window with a code
+  of its own. The page then says that the bridge's code is not accepted; opening the window here
+  replaces the other one.
+- **No free place.** When the bridge is in as many ecosystems as it has places for, the button is
+  off and the page says why.
+- While the service does not answer or the node is not running, the state is "unknown" and
+  nothing can be opened.
 
 The configuration editor:
 

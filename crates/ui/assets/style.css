@@ -439,10 +439,15 @@ form.actions {
   align-items: center;
 }
 
-/* Controls of a form that are shown and hidden together. */
-form.actions .actions {
+/* Controls of a form that are shown and hidden together, and a form in a row of buttons. */
+form.actions .actions,
+.actions > form.actions {
   align-items: center;
   margin: 0;
+}
+
+.actions:has(> form.actions) {
+  align-items: center;
 }
 
 form.actions .actions[hidden] {
