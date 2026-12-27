@@ -36,14 +36,17 @@ Not built in are the web interface, the REST interface (both are without authent
 and the in-process nftables firewall (both would bring in the GPL). `ot-ctl` is not part of the
 package.
 
-**The unit.** `ExecStart` is `matter-rs --config <the unit's credential> thread agent`: systemd
-hands the configuration file `/etc/matter-rs/config.toml` to the unit as a credential
-(`LoadCredential`), so the command can read it whoever owns it, and the agent needs no capability to
-read other users' files. The command reads only the `[thread]` section, checks that the serial
+**The unit.** `ExecStart` is `matter-rs --config /etc/matter-rs/config.toml thread agent`. The unit
+runs it as a member of the group `matter-rs` (`SupplementaryGroups`), which the configuration file
+belongs to whether root wrote it or the service saved it: so the command can read the file, and the
+agent needs no capability to read other users' files. Without that group, on a machine where
+matter-rs was not installed from its package, the start fails with status 216. The command reads
+only the `[thread]` section, checks that the serial
 device and the agent are there, switches IPv6 forwarding on (unless `forwarding = false`) and
 becomes the agent. Its exit status says why the agent did not start: 66 the radio is not there (the
 unit tries again every five seconds), 69 the agent is not installed, 78 no radio is configured and 2
-a `matter-rs` without the feature `thread-radio` (the unit does not try again after these two).
+a `matter-rs` without the feature `thread-radio` (the unit does not try again after these two, nor
+after 216).
 matter-rs shows them as the state of the radio. A configuration file in another place is named in a
 drop-in:
 
@@ -54,8 +57,8 @@ ConditionPathExists=
 ConditionPathExists=/usr/bin/matter-rs
 ConditionPathExists=/srv/matter-rs/config.toml
 [Service]
-LoadCredential=
-LoadCredential=config:/srv/matter-rs/config.toml
+ExecStart=
+ExecStart=/usr/bin/matter-rs --config /srv/matter-rs/config.toml thread agent
 ```
 
 The unit runs as root with `CAP_NET_ADMIN`, `CAP_NET_RAW` and `CAP_NET_BIND_SERVICE` only, which
@@ -133,7 +136,7 @@ offer. A drop-in replaces the command of the unit and the conditions that go wit
 [Unit]
 ConditionPathExists=
 [Service]
-LoadCredential=
+SupplementaryGroups=
 ExecStart=
 ExecStart=/usr/sbin/matter-rs-otbr-agent -I wpan0 -B eth0 spinel+hdlc+uart:///dev/ttyACM0?uart-baudrate=460800
 ```

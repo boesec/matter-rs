@@ -6,12 +6,12 @@
 # - Without matter-rs or without its configuration file the start is skipped.
 # - A configuration without a `[thread.radio]` table ends the start with exit status 78, and the
 #   unit does not try again. A radio that is not plugged in (66) is tried again every few seconds.
-# - The configuration file is handed to the command as a credential of the unit, so the command
-#   reads it whoever owns the file, and the agent needs no capability to read other users' files.
-#   A configuration file somewhere else is named in a drop-in:
-#       [Service]
-#       LoadCredential=
-#       LoadCredential=config:/somewhere/else.toml
+# - The command reads the configuration file as a member of the group matter-rs, which the
+#   file belongs to whether root wrote it or the service saved it: the agent has no capability to
+#   read other users' files, and gets none for this. Without that group (a matter-rs that was not
+#   installed from its package) the start fails with status 216; create the group, or take the
+#   line out in a drop-in when root owns the file.
+#   A configuration file somewhere else is named in a drop-in that replaces ExecStart.
 #
 # Arguments are visible to every user of the machine. They name the serial device, its speed and two
 # network interfaces, never a network key: the agent takes a network only over D-Bus, and keeps it in
@@ -27,14 +27,14 @@ After=dbus.socket network.target
 
 [Service]
 Type=simple
-LoadCredential=config:/etc/matter-rs/config.toml
-ExecStart=/usr/bin/matter-rs --config %d/config thread agent
+SupplementaryGroups=matter-rs
+ExecStart=/usr/bin/matter-rs --config /etc/matter-rs/config.toml thread agent
 KillMode=mixed
 Restart=on-failure
 RestartSec=5
-# Wrong usage (a matter-rs without the feature `thread-radio`) and no radio configured: trying again
-# changes nothing.
-RestartPreventExitStatus=2 78
+# Wrong usage (a matter-rs without the feature `thread-radio`), no radio configured and no group
+# matter-rs: trying again changes nothing.
+RestartPreventExitStatus=2 78 216
 
 # The network with its keys. The path is compiled into the agent.
 StateDirectory=matter-rs-otbr
