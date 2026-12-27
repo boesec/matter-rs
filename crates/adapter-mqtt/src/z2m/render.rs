@@ -98,6 +98,18 @@ pub fn render_device(device: &ImportedDevice, adapter: &str) -> String {
     for note in &device.notes {
         comment(&mut out, note);
     }
+    if let Some(relay) = &device.relay {
+        comment(
+            &mut out,
+            "The `switch` is left out: it is the relay of the room thermostat, which drives it \
+             itself. To bridge it anyway, add `{ kind = \"on-off-plug-in-unit\" }` to `parts` (a \
+             table with `kind` gets `parts` instead, and its items go into a \
+             `[[devices.<id>.mapping.parts]]` block) and give the new part a block of its own \
+             with this line:",
+        );
+        // Not wrapped: the line is meant to be copied. Its strings are escaped.
+        let _ = writeln!(out, "#   {}", relay_line(relay));
+    }
 
     let _ = writeln!(out, "[devices.{id}]");
     if let [part] = device.parts.as_slice() {
@@ -220,6 +232,28 @@ fn items(out: &mut String, header: &str, items: &BTreeMap<String, ItemMapping>) 
             let _ = writeln!(out, "value = {}", scalar(value));
         }
     }
+}
+
+/// The `on-off` item of a relay that is left out, as the line of a part's block that adds it.
+pub(super) fn relay_line(item: &ItemMapping) -> String {
+    let mut fields = Vec::new();
+    for (name, value) in [
+        ("status", &item.status),
+        ("set", &item.set),
+        ("path", &item.path),
+    ] {
+        if let Some(value) = value {
+            fields.push(format!("{name} = {}", string(value)));
+        }
+    }
+    if let Some(map) = &item.map {
+        let entries: Vec<String> = map
+            .iter()
+            .map(|(text, value)| format!("{} = {}", string(text), scalar(value)))
+            .collect();
+        fields.push(format!("map = {{ {} }}", entries.join(", ")));
+    }
+    format!("items.on-off = {{ {} }}", fields.join(", "))
 }
 
 /// An availability topic as an inline table, on one line.
