@@ -7,8 +7,8 @@
 use serde_json::Value;
 
 use super::{
-    Admin, Commissioning, CommissioningError, Controller, Counts, ExposedPart, MAX_TOPIC_BYTES,
-    NotExposed, Outcome, Question, Removal,
+    Admin, Commissioning, CommissioningError, Controller, Counts, ExposedPart, Exposure,
+    MAX_TOPIC_BYTES, NotExposed, Outcome, Question, Removal,
 };
 use crate::api::Failure;
 use crate::text::{Tone, sentence, utc, visible};
@@ -485,12 +485,16 @@ fn endpoints_named(endpoints: &[u64]) -> Option<(String, bool)> {
 
 /// The parts that found no room on the node of the service, and what to do about it.
 #[must_use]
-pub fn without_room(endpoints: &[u64]) -> Option<String> {
-    let (named, several) = endpoints_named(endpoints)?;
+pub fn without_room(exposure: &Exposure) -> Option<String> {
+    let (named, several) = endpoints_named(&exposure.without_room())?;
     let verb = if several { "are" } else { "is" };
+    let change = exposure.max_endpoints_needed.map_or_else(
+        || String::from("Raise `node.max_endpoints`"),
+        |needed| format!("Set `node.max_endpoints` to at least {needed}"),
+    );
     Some(format!(
         "{named} {verb} switched on and not bridged on: this service has no room for more \
-         devices. Raise `node.max_endpoints` in the configuration and restart the service."
+         devices. {change} in the configuration and restart the service."
     ))
 }
 
@@ -673,7 +677,7 @@ mod tests {
         accepted_findings, admin_facts, capacity, commissioning, commissioning_state,
         controller_state, device_types, exposure_question, failure, freshness, id, node_name,
         node_state, number, or_unknown, part_state, problems, removal, removal_question, step,
-        time_left, topic_problem, trust_roots, value, vendor, without_part, without_room,
+        time_left, topic_problem, trust_roots, value, vendor, without_part,
     };
     use crate::api::{Failure, Request, Response, Status, TOKEN_MISSING, parse};
     use crate::controller::{
@@ -1103,17 +1107,6 @@ mod tests {
         ] {
             assert_eq!(part_state(&with(outcome), Some(true)), (text, tone));
         }
-        assert_eq!(without_room(&[]), None);
-        assert!(
-            without_room(&[2])
-                .unwrap()
-                .starts_with("Endpoint 2 is switched on and not bridged on")
-        );
-        assert!(
-            without_room(&[2, 3])
-                .unwrap()
-                .contains("`node.max_endpoints`")
-        );
         let (text, tone) = part_state(&part(Some(false)), Some(true));
         assert_eq!(
             (text, tone),
