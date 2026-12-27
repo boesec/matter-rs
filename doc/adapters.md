@@ -242,6 +242,13 @@ the node checks the privilege before a write reaches the bridge or your adapter.
 declares Manage for the clusters it serves. For an extra cluster, list the attributes whose
 writes need Manage in its `manage_writes`; the others are written with Operate.
 
+A part may also carry further device types beside the one of its kind
+(`PartSpec::with_device_type`), for a device that is two things on one endpoint, such as a plug
+that is an Electrical Sensor too. The bridge lists them in the endpoint's Descriptor after the
+kind's own; the clusters such a device type requires are extra clusters of the part, with
+`Attribute::Raw` values and `DeviceEvent::Raw` events that you provide. The kind's own device
+type and Bridged Node cannot be listed, nor one device type twice.
+
 ## 4. The factory and the configuration
 
 Every adapter crate implements `AdapterFactory` once. The configuration crate composes one enum
@@ -803,6 +810,15 @@ that maps to one of the bridge's device kinds: `endpoint`, `kind`, `features`, a
 the attributes of the kind the device serves there. The values are in the bridge's terms
 (`Attribute`, `Value`), the same as for the devices an adapter adds, so one table of items
 serves both directions. Endpoints that are no part are listed in `not_exposed` with the reason.
+
+A part also says whether its endpoint is an Electrical Sensor (`electrical`): `None`, a
+`Sensor` with the three clusters of the device type as the device lists them and the values
+each of them needs to be served, or `LeftOut` with the reason the sensor cannot be said for
+another node. The values of the sensor's clusters are among the device's values under
+`Attribute::Raw(cluster, attribute)`, unchanged, and its events arrive as `Event` changes with
+a `DeviceEvent::Raw`. A consumer that only knows the kinds' attributes skips the raw ones.
+`ElectricalSensor::served` gives the clusters that can be served completely with the values
+known at the moment.
 
 Rules for a consumer:
 

@@ -63,6 +63,8 @@ REGISTRY_WINDOW_DISCRIMINATOR = 0x333
 CONTROLLED_MATTERJS_PORT = 5550
 CONTROLLED_MATTERJS_DISCRIMINATOR = 0x555
 CONTROLLED_MATTERJS_PRODUCT_ID = 0x8002
+CONTROLLED_PLUG_DISCRIMINATOR = 0x777
+CONTROLLED_PLUG_PRODUCT_ID = 0x8003
 CONTROLLED_ALL_CLUSTERS_PORT = 5551
 CONTROLLED_ALL_CLUSTERS_DISCRIMINATOR = 0xAAA
 # A second all-clusters app, which the controller shares with chip-tool as a further
@@ -220,8 +222,18 @@ class HarnessConfig:
     def volume_name(self, component: str) -> str:
         return f"interop-{self.run_id}-{component}"
 
-    def _matterjs_device(self, component: str, name: str, *, port: int, discriminator: int, product_id: int) -> DutSpec:
-        """The matter.js on/off light in its container, with its state in a named volume."""
+    def _matterjs_device(
+        self,
+        component: str,
+        name: str,
+        *,
+        port: int,
+        discriminator: int,
+        product_id: int,
+        script: str = "device.mjs",
+    ) -> DutSpec:
+        """A matter.js device in its container, with its state in a named volume: the on/off
+        light, or what ``script`` of the image is."""
         container = self.container_name(component)
         volume = self.volume_name(component)
         command = (
@@ -236,7 +248,7 @@ class HarnessConfig:
             f"{volume}:/state",
             self.matterjs_image,
             "node",
-            "device.mjs",
+            script,
             f"--passcode={self.passcode}",
             f"--discriminator={discriminator}",
             f"--port={port}",
@@ -283,6 +295,26 @@ class HarnessConfig:
             discriminator=CONTROLLED_MATTERJS_DISCRIMINATOR,
             vendor_id=self.vendor_id,
             product_id=CONTROLLED_MATTERJS_PRODUCT_ID,
+        )
+
+    def controlled_measuring_plug(self, port: int) -> ControlledDevice:
+        """The matter.js plug that measures (``measuring-plug.mjs``), for the controller under
+        test: one endpoint that is a plug and an Electrical Sensor, with readings that change
+        every two seconds."""
+        spec = self._matterjs_device(
+            "controlled-plug",
+            "controlled-matterjs-plug",
+            port=port,
+            discriminator=CONTROLLED_PLUG_DISCRIMINATOR,
+            product_id=CONTROLLED_PLUG_PRODUCT_ID,
+            script="measuring-plug.mjs",
+        )
+        return ControlledDevice(
+            spec=spec,
+            passcode=self.passcode,
+            discriminator=CONTROLLED_PLUG_DISCRIMINATOR,
+            vendor_id=self.vendor_id,
+            product_id=CONTROLLED_PLUG_PRODUCT_ID,
         )
 
     def shared_all_clusters(self) -> ControlledDevice:

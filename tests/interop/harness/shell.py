@@ -6,9 +6,11 @@ The shell prints ``Done.`` after every command it executed, so a command is "sen
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from pathlib import Path
+from typing import Any
 
 from harness.config import HarnessConfig
 from harness.docker import run_command
@@ -99,6 +101,17 @@ class MatterShell:
             timeout,
         )
         return match.group(1) == "true"
+
+    def read_attribute(self, cluster: str, attribute: str, node_id: int, endpoint: int, timeout: float = 60.0) -> Any:
+        """Read one attribute from the device (the shell's cluster and attribute names) and
+        return what the shell printed for it, parsed: a number above 32 bits is a string of
+        digits, a feature map an object of its features."""
+        match = self.command(
+            f"attributes {cluster} read {attribute} {node_id} {endpoint} --remote",
+            rf"Attribute value for \S+ {node_id}/{endpoint}/\d+/\d+: (.*)$",
+            timeout,
+        )
+        return json.loads(match.group(1))
 
     def mark(self) -> int:
         """The current line count of the output; pass it to :meth:`wait_for` as ``since``."""

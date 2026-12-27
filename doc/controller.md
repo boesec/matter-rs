@@ -333,6 +333,40 @@ appears, whether or not its device reports anything: at once when another part o
 endpoints that configured devices have given up. Parts that wait are tried in the order of their
 node id and endpoint, and come before a part that is switched on at that moment.
 
+**Power and energy.** A part whose endpoint is also an Electrical Sensor, as a plug that
+measures is, is bridged on with the sensor: the bridged device has the Electrical Sensor device
+type beside its own and the sensor's clusters (Electrical Power Measurement, Electrical Energy
+Measurement, Power Topology) on the same endpoint, so the readings take no endpoint of their
+own, and a plug that does not measure looks as it always did. Nothing of it is made up here:
+
+- The features, the revisions, the attributes and the events of the two measuring clusters are
+  the ones the device lists, and the values, accuracies and ranges are the ones it reports, as
+  64-bit numbers and structures unchanged; a reading the device reports as null is null. The
+  ecosystems are told a reading when the device reports a new value, at the device's own rate;
+  a value that did not change is not reported again, and no reading is written to the state
+  directory.
+- The events of the energy measurement (`CumulativeEnergyMeasured`, `PeriodicEnergyMeasured`)
+  and of the power measurement are passed on as the device sends them. The times inside them
+  are the device's.
+- A measuring cluster is served only complete. When the device does not list something the
+  specification requires of it, or has not reported a required value (yet), that cluster is
+  left out; an optional reading without a value is left out alone. It appears once the device
+  has reported it. A value in a shape its attribute does not have (a text where a number
+  belongs) is no value: it is not passed on and counts as not reported. With neither measuring cluster left there is no sensor, and the part is
+  bridged on as its kind alone.
+- The Power Topology says what the sensor measures. A device that measures its own endpoint
+  says the same here. A device that measures its whole node is said to measure its endpoint
+  when the part is the device's only part, which is the same thing. In every other case (a
+  set of endpoints, a meter for several parts) the sensor is left out, because the endpoint
+  numbers of the device mean nothing on this node; the log says so at `info` with the reason,
+  and the readings stay available [on MQTT](mqtt.md#61-power-and-energy).
+- The clusters are read-only here: a write or a command on them is refused.
+- A sensor that comes or goes later (a firmware update of the device, a required value that
+  arrives) changes the bridged device in place: it keeps its endpoint number, and the
+  ecosystems see its device types and clusters change.
+
+An endpoint that is an Electrical Sensor and nothing else is no part and is not bridged on.
+
 Whether a part that is switched on really is bridged on is said by `matter-rs nodes expose
 <node>` in the column `BRIDGED`, by the management API as the part's `outcome` and by the web UI:
 
