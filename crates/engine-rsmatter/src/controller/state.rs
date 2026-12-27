@@ -67,7 +67,7 @@ use rs_matter::utils::futures::{Either, select};
 
 use super::admin;
 use super::attestation::TrustRoots;
-use super::commission::{self, Pairing};
+use super::commission::{self, BusyRetry, Pairing};
 use super::discovery::Discovery;
 use super::fabric::{self, Authority, is_operational_node_id};
 use super::gate::{Gate, NodeGate};
@@ -206,6 +206,8 @@ pub(crate) struct Controller {
     /// How long the lookup of a node may take a subscription outside the queue of the
     /// absent.
     patience: Duration,
+    /// How a commissioning comes back to a device that is busy.
+    busy_retry: BusyRetry,
     /// Given when the fabric is to be installed again: it was removed, or the node's
     /// fabric table got room after an attempt that found it full.
     restore: Notice,
@@ -260,9 +262,20 @@ impl Controller {
             deadlines: Notice::new(),
             allowance: LIVENESS_ALLOWANCE,
             patience: LOOKUP_PATIENCE,
+            busy_retry: BusyRetry::default(),
             restore: Notice::new(),
             recovery: RefCell::new(Recovery::default()),
         }
+    }
+
+    /// Sets how a commissioning comes back to a device that is busy.
+    pub(crate) fn with_busy_retry(mut self, retry: BusyRetry) -> Self {
+        self.busy_retry = retry;
+        self
+    }
+
+    pub(crate) fn busy_retry(&self) -> BusyRetry {
+        self.busy_retry
     }
 
     /// Notes that the node's mDNS responder listens on another interface now.

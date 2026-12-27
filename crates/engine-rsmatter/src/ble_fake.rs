@@ -59,8 +59,9 @@ use rs_matter::error::{Error as RsError, ErrorCode};
 use rs_matter::im::{InteractionModel, InteractionModelState};
 use rs_matter::persist::KvBlobStoreAccess;
 use rs_matter::respond::DefaultResponder;
-use rs_matter::sc::pase::MAX_COMM_WINDOW_TIMEOUT_SECS;
+use rs_matter::sc::pase::{MAX_COMM_WINDOW_TIMEOUT_SECS, SessionEstTimeout};
 use rs_matter::transport::MatterBuffers;
+use rs_matter::transport::exchange::ExchangeId;
 use rs_matter::transport::network::btp::Btp;
 use rs_matter::transport::network::mdns::builtin::{BuiltinMdns, Host};
 use rs_matter::transport::network::{Address, BtAddr, ChainedNetwork};
@@ -567,6 +568,10 @@ struct LampShared {
     fabrics: AtomicUsize,
     /// Whether the lamp is on its network.
     joined: AtomicBool,
+    /// Whether the lamp is to be busy with another controller.
+    busy: AtomicBool,
+    /// Whether it is.
+    is_busy: AtomicBool,
     kind: LampKind,
     /// Where the lamp's Bluetooth is when it is not the fake radio.
     #[cfg(all(feature = "ble", target_os = "linux"))]
@@ -649,6 +654,8 @@ impl BluetoothLamp {
             fabrics: AtomicUsize::new(0),
             // A cable is plugged in from the start.
             joined: AtomicBool::new(kind.network == LightNetwork::Cable),
+            busy: AtomicBool::new(false),
+            is_busy: AtomicBool::new(false),
             kind,
             #[cfg(all(feature = "ble", target_os = "linux"))]
             bluez,
@@ -677,6 +684,19 @@ impl BluetoothLamp {
             identity,
             shared,
             thread: Some(thread),
+        }
+    }
+
+    /// Has the lamp be busy with another controller, or free again; it is when this returns.
+    pub(crate) fn set_busy(&self, busy: bool) {
+        self.shared.busy.store(busy, Ordering::SeqCst);
+        let asked = std::time::Instant::now();
+        while self.shared.is_busy.load(Ordering::SeqCst) != busy {
+            assert!(
+                asked.elapsed() < std::time::Duration::from_secs(20),
+                "the Bluetooth lamp does not run"
+            );
+            thread::sleep(std::time::Duration::from_millis(5));
         }
     }
 
@@ -1018,7 +1038,9 @@ where
                         serving.set(current);
                         btp.reset();
                         matter.with_state(|state| {
-                            state.pase.session_timeout = None;
+                            if !shared.is_busy.load(Ordering::SeqCst) {
+                                state.pase.session_timeout = None;
+                            }
                             state.sessions.expire_where(|session| {
                                 session.get_peer_addr() == Address::Btp(CENTRAL)
                                     && !session.is_expired()
@@ -1060,6 +1082,15 @@ where
         loop {
             let fabrics = matter.with_state(|state| state.fabrics.iter().count());
             shared.fabrics.store(fabrics, Ordering::SeqCst);
+            let busy = shared.busy.load(Ordering::SeqCst);
+            if busy || shared.is_busy.load(Ordering::SeqCst) {
+                // A handshake in an exchange nobody has, so that every other one is refused.
+                let elsewhere = ExchangeId::new(0x0FFF_FFFF, 0);
+                matter.with_state(|state| {
+                    state.pase.session_timeout = busy.then(|| SessionEstTimeout::new(elsewhere));
+                });
+                shared.is_busy.store(busy, Ordering::SeqCst);
+            }
             antenna.advertising.store(
                 fabrics == 0 && !shared.stop.load(Ordering::SeqCst),
                 Ordering::SeqCst,

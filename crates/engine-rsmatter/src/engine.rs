@@ -69,6 +69,8 @@ pub struct RsMatterEngine {
     floods: Option<crate::flood::Floods>,
     #[cfg(feature = "controller")]
     controller_subscriptions: usize,
+    #[cfg(feature = "controller")]
+    busy_retry: crate::controller::commission::BusyRetry,
     #[cfg(feature = "ble-transport")]
     radio: Option<Arc<dyn crate::ble::Radio>>,
     #[cfg(feature = "ble-transport")]
@@ -101,6 +103,8 @@ impl RsMatterEngine {
             floods: None,
             #[cfg(feature = "controller")]
             controller_subscriptions: crate::controller::DEFAULT_CONTROLLER_SUBSCRIPTIONS,
+            #[cfg(feature = "controller")]
+            busy_retry: crate::controller::commission::BusyRetry::default(),
             #[cfg(feature = "ble-transport")]
             radio: None,
             #[cfg(feature = "ble-transport")]
@@ -151,6 +155,17 @@ impl RsMatterEngine {
     #[cfg(all(test, feature = "ble-transport"))]
     pub(crate) fn with_bluetooth_scan_time(mut self, time: Duration) -> Self {
         self.bluetooth_scan_time = Some(time);
+        self
+    }
+
+    /// Sets how often and for how long a commissioning comes back to a device that is busy.
+    /// For in-process tests, where a device that stays busy should not take a minute.
+    #[cfg(all(test, feature = "controller"))]
+    pub(crate) fn with_busy_retry(
+        mut self,
+        retry: crate::controller::commission::BusyRetry,
+    ) -> Self {
+        self.busy_retry = retry;
         self
     }
 
@@ -291,6 +306,8 @@ impl Engine for RsMatterEngine {
                     interfaces: self.interfaces.clone(),
                     #[cfg(test)]
                     floods: self.floods.clone(),
+                    #[cfg(feature = "controller")]
+                    busy_retry: self.busy_retry,
                     #[cfg(feature = "ble-transport")]
                     radio: self.radio.clone(),
                     #[cfg(feature = "ble-transport")]

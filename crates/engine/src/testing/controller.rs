@@ -1800,9 +1800,10 @@ impl State {
             }
             let step = CommissioningStep::ALL[job.step];
             // The steps of Bluetooth are taken for a device found there, and those that give
-            // a device its network for one that needs a network.
+            // a device its network for one that needs a network. No device here is ever busy.
             let over_bluetooth = job.medium == Some(Medium::Bluetooth);
-            if (step.is_bluetooth_only() && !over_bluetooth)
+            if step == CommissioningStep::WaitingForDevice
+                || (step.is_bluetooth_only() && !over_bluetooth)
                 || (step.is_network_setup() && job.network.is_none())
             {
                 if let Some(job) = self.jobs.get_mut(&node) {

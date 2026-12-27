@@ -134,6 +134,36 @@ fn vendor_product(value: &str) -> (Option<VendorId>, Option<ProductId>) {
     )
 }
 
+/// A device to ask for a passcode session, with the addresses it was not asked at before.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Device {
+    /// The name it announces itself with; none for one that was given by its address.
+    pub(crate) instance: Option<String>,
+    pub(crate) addresses: Vec<SocketAddr>,
+}
+
+/// What a search has given out so far, and must not give out again.
+#[derive(Default)]
+struct Given {
+    /// The addresses that were tried.
+    tried: Vec<SocketAddr>,
+    /// The devices that need not be asked at any address: their names, and the addresses they
+    /// were seen at, by which one is known that announces itself with a new name.
+    refused: Vec<String>,
+    refused_at: Vec<SocketAddr>,
+}
+
+impl Given {
+    /// Whether `device` is one that need not be asked any more.
+    fn refused(&self, device: &Commissionable) -> bool {
+        self.refused.contains(&device.instance_name)
+            || device
+                .addresses
+                .iter()
+                .any(|address| self.refused_at.contains(address))
+    }
+}
+
 /// The devices one discovery has seen so far.
 struct Collector {
     filter: CommissionableFilter,
@@ -180,19 +210,28 @@ impl Collector {
         self.found.borrow().values().cloned().collect()
     }
 
-    /// The addresses of the devices seen so far, device by device, without those in `tried`.
-    fn untried(&self, tried: &[SocketAddr]) -> Vec<SocketAddr> {
+    /// The devices seen so far with the addresses not `given` out yet; none without such an
+    /// address.
+    fn untried(&self, given: &Given) -> Vec<Device> {
         self.devices()
             .into_iter()
-            .flat_map(|device| device.addresses)
-            .filter(|address| !tried.contains(address))
+            .filter(|device| !given.refused(device))
+            .map(|device| Device {
+                addresses: device
+                    .addresses
+                    .into_iter()
+                    .filter(|address| !given.tried.contains(address))
+                    .collect(),
+                instance: Some(device.instance_name),
+            })
+            .filter(|device| !device.addresses.is_empty())
             .collect()
     }
 
-    /// Resolves when a device was seen at an address that is not in `tried`.
-    fn wait_untried(&self, tried: &[SocketAddr]) -> impl Future<Output = ()> {
+    /// Resolves when a device was seen at an address that was not `given` out yet.
+    fn wait_untried(&self, given: &Given) -> impl Future<Output = ()> {
         poll_fn(move |cx| {
-            if self.untried(tried).is_empty() {
+            if self.untried(given).is_empty() {
                 *self.waiting.borrow_mut() = Some(cx.waker().clone());
                 Poll::Pending
             } else {
@@ -538,7 +577,7 @@ impl<'a, C: Crypto> Link<'a, C> {
             collecting: self.controller.discovery.collect(filter),
             filter,
             end: Instant::now() + timer_duration(DISCOVERY_TIMEOUT),
-            tried: Vec::new(),
+            given: Given::default(),
         }
     }
 }
@@ -551,39 +590,53 @@ pub(crate) struct Search<'a, C> {
     collecting: Collecting<'a>,
     filter: CommissionableFilter,
     end: Instant,
-    /// The addresses given out so far.
-    tried: Vec<SocketAddr>,
+    given: Given,
 }
 
 impl<C: Crypto> Search<'_, C> {
-    /// The next addresses to try, device by device: those of the devices that answered since
-    /// the last call, or of the next ones to answer. None when the time is over. Somebody
-    /// waits for the device, so the questions follow one another at the shortest interval.
-    pub(crate) async fn next(&mut self) -> Vec<SocketAddr> {
+    /// The next devices to try: those that answered since the last call, or the next ones to
+    /// answer. A device that is seen at a further address later is given out again with that
+    /// one. None when the time is over. Somebody waits for the device, so the questions follow
+    /// one another at the shortest interval.
+    pub(crate) async fn next(&mut self) -> Vec<Device> {
         let collector = &self.collecting.collector;
-        let tried = &self.tried;
-        if collector.untried(tried).is_empty() && Instant::now() < self.end {
+        let given = &self.given;
+        if collector.untried(given).is_empty() && Instant::now() < self.end {
             let query = browse_query(&self.filter);
             let found = async {
                 // A full discriminator nearly always names one device, so the first answer
                 // is tried at once. A short one may well fit several: a while is waited out
                 // to see them all.
                 if matches!(self.filter.discriminator, Some(Discriminator::Long(_))) {
-                    collector.wait_untried(tried).await;
+                    collector.wait_untried(given).await;
                     return;
                 }
                 loop {
                     Timer::after(timer_duration(DISCOVERY_LOOK)).await;
-                    if !collector.untried(tried).is_empty() {
+                    if !collector.untried(given).is_empty() {
                         return;
                     }
                 }
             };
             select(self.link.ask(&query, self.end, 1), found).await;
         }
-        let next = collector.untried(tried);
-        self.tried.extend(&next);
+        let next = collector.untried(given);
+        self.given
+            .tried
+            .extend(next.iter().flat_map(|device| &device.addresses));
         next
+    }
+
+    /// Notes that `device` refused the passcode: it is not given out again, at whatever
+    /// address and under whatever name it shows up.
+    pub(crate) fn refused(&mut self, device: &Device) {
+        self.given.refused_at.extend(&device.addresses);
+        for seen in self.collecting.collector.devices() {
+            if device.instance.as_ref() == Some(&seen.instance_name) {
+                self.given.refused_at.extend(seen.addresses);
+            }
+        }
+        self.given.refused.extend(device.instance.clone());
     }
 }
 

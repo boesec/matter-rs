@@ -944,6 +944,9 @@ pub enum CommissioningStep {
     ConnectingBluetooth,
     /// Establishing the passcode-authenticated session.
     EstablishingPase,
+    /// Waiting for a device that is busy with another controller, to ask it again. Only for a
+    /// device that said so.
+    WaitingForDevice,
     /// Reading what the device says about itself and its commissioning state.
     ReadingDeviceInfo,
     /// Arming the fail-safe timer that undoes a commissioning that does not finish.
@@ -972,10 +975,11 @@ pub enum CommissioningStep {
 
 impl CommissioningStep {
     /// Every step in order.
-    pub const ALL: [CommissioningStep; 14] = [
+    pub const ALL: [CommissioningStep; 15] = [
         Self::Discovering,
         Self::ConnectingBluetooth,
         Self::EstablishingPase,
+        Self::WaitingForDevice,
         Self::ReadingDeviceInfo,
         Self::ArmingFailSafe,
         Self::RequestingAttestation,
@@ -1012,6 +1016,7 @@ impl CommissioningStep {
             Self::Discovering => "discovering",
             Self::ConnectingBluetooth => "connecting-bluetooth",
             Self::EstablishingPase => "establishing-pase",
+            Self::WaitingForDevice => "waiting-for-busy-device",
             Self::ReadingDeviceInfo => "reading-device-info",
             Self::ArmingFailSafe => "arming-fail-safe",
             Self::RequestingAttestation => "requesting-attestation",
@@ -1856,6 +1861,15 @@ mod tests {
             CommissioningStep::VerifyingAttestation.to_string(),
             "verifying-attestation"
         );
+    }
+
+    #[test]
+    fn waiting_for_a_busy_device_comes_between_asking_it_and_reading_it() {
+        use CommissioningStep::{EstablishingPase, ReadingDeviceInfo, WaitingForDevice};
+
+        assert!(EstablishingPase < WaitingForDevice && WaitingForDevice < ReadingDeviceInfo);
+        assert!(!WaitingForDevice.is_bluetooth_only() && !WaitingForDevice.is_network_setup());
+        assert_eq!(WaitingForDevice.to_string(), "waiting-for-busy-device");
     }
 
     #[test]

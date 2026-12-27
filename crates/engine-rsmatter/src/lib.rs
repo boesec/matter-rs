@@ -70,7 +70,7 @@
 //! # The rs-matter pin and how to upgrade it
 //!
 //! The workspace manifest pins `rs-matter` and `rs-matter-macros` to one git revision of the
-//! fork <https://github.com/boesec/rs-matter>: `984d3b62ef43ab67bd11cbadc644d25cb0a2f87b`, the
+//! fork <https://github.com/boesec/rs-matter>: `55615b12303364d5ce39c7a2cf1af3d1ba5cd8be`, the
 //! head of its branch `matter-rs`. That is `a6785099f09055d57bb6185b69c4f67f34b3daf3` of
 //! 2026-12-22 of <https://github.com/project-chip/rs-matter>, 0.5.1 plus the unreleased changes
 //! up to that commit, with the fork's own changes merged on top. "Why a fork" below lists
@@ -136,6 +136,7 @@
 //! | `fix/acl-event-of-add-noc` | The access control event of `AddNOC` names the administrator that sent it over CASE |
 //! | `fix/fail-safe-expiry-breadcrumb` | The end of a fail-safe reports `Breadcrumb` and moves the data version |
 //! | `fix/exchange-overflow-keeps-session` | A request that finds all exchanges of its session in use no longer closes the session: it is dropped, and served when the peer sends it again, also when more than 32 other messages came in between |
+//! | `fix/pase-busy-status` | A device that is busy and one that refuses the passcode are told apart when a passcode session is established |
 //! | `fix/zbus-6` | The D-Bus client is zbus 6.9, which goes on reading after a message with an unknown header field (<https://rustsec.org/advisories/RUSTSEC-2026-0724>) |
 //! | `feat/log-refused-commissioning-commands` | A refused command of the commissioning clusters is logged at `info`, without its payload |
 //!
@@ -504,6 +505,12 @@
 //!   for that: a thread zbus starts, as before, whatever runtime polls the radio.
 //! - The streams of a connection end when it closes, and with them a Bluetooth link. The radio
 //!   connects anew at its next use, so a restart of the bus needs none of the program.
+//!
+//! **The fork's `984d3b6` to its `55615b1` (2026-12-27).** No upstream change; one more change of
+//! the fork. Establishing a passcode session fails with `Busy` for a device that is busy with
+//! another commissioner and with the new `PasscodeMismatch` for one with another passcode,
+//! where both were `Invalid`. The controller comes back to the first and spares the second,
+//! see `controller/commission.rs`.
 //!
 //! # Node bring-up
 //!
@@ -1229,6 +1236,8 @@ pub mod ble;
 mod ble_fake;
 #[cfg(all(test, feature = "ble-transport"))]
 mod ble_on_rsmatter;
+#[cfg(all(test, feature = "controller"))]
+mod busy_on_rsmatter;
 mod certificate;
 mod changes;
 mod channel;

@@ -196,7 +196,13 @@ impl<C: Crypto> Search for Link<'_, C> {
         Box::pin(async move {
             let mut steps = Vec::new();
             for _ in 0..count {
-                steps.push(search.next().await);
+                let devices = search.next().await;
+                steps.push(
+                    devices
+                        .into_iter()
+                        .flat_map(|device| device.addresses)
+                        .collect(),
+                );
             }
             steps
         })

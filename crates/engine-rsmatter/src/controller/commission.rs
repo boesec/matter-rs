@@ -6,7 +6,8 @@
 //! 1. the device is found by the discriminator of its pairing code (unless its address is
 //!    given),
 //! 2. a passcode session is established with it; when it refuses the passcode, the search
-//!    goes on, because several devices may have the same discriminator,
+//!    goes on, because several devices may have the same discriminator, and when it is busy,
+//!    it is asked again,
 //! 3. its vendor and product ids are read,
 //! 4. the fail-safe is armed, the device is asked for its attestation, and the attestation
 //!    is checked ([`attestation`]),
@@ -22,6 +23,14 @@
 //! is handed to rs-matter's commissioner, which is then told to go on: its switch means no
 //! more than that the attestation was decided before. A device the policy refuses gets
 //! nothing of the fabric.
+//!
+//! **A device's attempts.** A device closes its commissioning window after 20 failed attempts
+//! at its passcode, whoever makes them. One that refuses the passcode is therefore not asked at
+//! its other addresses, neither those known already nor those that show up later; only an
+//! address that does not answer is followed by the next one. A device that says it is busy, as
+//! while another controller establishes a session with it, counts no attempt, so it is asked
+//! again and again for a while ([`BusyRetry`]). Meanwhile other devices with the discriminator
+//! are looked for and tried.
 //!
 //! **Rolling back.** A commissioning that is cancelled, refused or fails before the device is
 //! looked for under its new identity disarms the device's fail-safe, so the device is
@@ -42,11 +51,12 @@
 //! handshake: no log line and no error names them.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::rc::Rc;
 
-use embassy_time::{Duration, Timer};
+use embassy_time::{Duration, Instant, Timer};
 
 use matter_rs_engine::{
     AttestationFinding, AttestationFindingKind, AttestationPolicy, AttributeId, AttributePath,
@@ -70,7 +80,7 @@ use rs_matter::utils::futures::{Either, select};
 use super::attestation::{self, DeviceIds, TrustRoots};
 #[cfg(feature = "ble-transport")]
 use super::bluetooth::Hunt;
-use super::discovery::Search;
+use super::discovery::{Device, Search};
 use super::interact::Link;
 #[cfg(feature = "ble-transport")]
 use super::network_setup::{self, DeviceNetworks, FailSafePlan, Handover, Joined};
@@ -84,6 +94,24 @@ pub(crate) const FAIL_SAFE_SECS: u16 = 60;
 /// How long a cancel waits for the exchanges on the passcode session to end before it
 /// abandons them, and with them the session.
 pub(crate) const CANCEL_GRACE: Duration = Duration::from_secs(5);
+
+/// How a commissioning comes back to a device that is busy with another controller.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BusyRetry {
+    /// How long after a device said that it is busy it is asked again.
+    pub(crate) interval: Duration,
+    /// How long after the first such answer the last attempt is made.
+    pub(crate) limit: Duration,
+}
+
+impl Default for BusyRetry {
+    fn default() -> Self {
+        Self {
+            interval: Duration::from_secs(5),
+            limit: Duration::from_secs(60),
+        }
+    }
+}
 
 /// The scratch space for one certificate.
 const CERT_BUFFER_LEN: usize = 1024;
@@ -162,6 +190,8 @@ struct Progress<'a> {
     over_pase: Cell<bool>,
     last: Cell<Option<CommissioningStep>>,
     findings: RefCell<Vec<AttestationFinding>>,
+    /// Until when a busy device is asked again, once one was met.
+    busy_until: Cell<Option<Instant>>,
 }
 
 impl Progress<'_> {
@@ -187,11 +217,30 @@ impl Progress<'_> {
     }
 
     fn failed(&self, reason: impl Into<String>) -> Error {
+        self.failed_at(self.step(), reason)
+    }
+
+    fn failed_at(&self, step: CommissioningStep, reason: impl Into<String>) -> Error {
         Error::CommissioningFailed {
             node: self.node,
-            step: self.step(),
+            step,
             reason: reason.into(),
         }
+    }
+
+    /// When a device that has just said that it is busy is asked again; `None` when the time
+    /// for that is over.
+    fn next_try(&self) -> Option<Instant> {
+        let retry = self.controller.busy_retry();
+        let now = Instant::now();
+        let until = self.busy_until.get().unwrap_or(now + retry.limit);
+        self.busy_until.set(Some(until));
+        let next = now + retry.interval;
+        if next > until {
+            return None;
+        }
+        self.reach(CommissioningStep::WaitingForDevice);
+        Some(next)
     }
 
     /// The facade's error for a radio that failed this commissioning.
@@ -377,8 +426,8 @@ fn on_network<'a>() -> Radioed<'a> {
 
 /// A device to try.
 enum Candidate {
-    /// On the network, at these addresses.
-    Network(Vec<SocketAddr>),
+    /// On the network.
+    Network(Vec<Device>),
     /// Over Bluetooth, under this name of the radio.
     #[cfg(feature = "ble-transport")]
     Bluetooth(String),
@@ -470,8 +519,8 @@ impl<'a, C: Crypto> Sources<'a, C> {
                 (Some(search), Some(hunt)) => select(search.next(), hunt.next()).await,
             };
             match found {
-                Either::First(addresses) if addresses.is_empty() => self.search = None,
-                Either::First(addresses) => return Ok(Candidate::Network(addresses)),
+                Either::First(devices) if devices.is_empty() => self.search = None,
+                Either::First(devices) => return Ok(Candidate::Network(devices)),
                 Either::Second(Ok(Some(peripheral))) => {
                     return Ok(Candidate::Bluetooth(peripheral));
                 }
@@ -502,6 +551,13 @@ impl<'a, C: Crypto> Sources<'a, C> {
             Ok(Candidate::Nothing)
         } else {
             Ok(Candidate::Network(found))
+        }
+    }
+
+    /// Notes that `device` refused the passcode and need not be found again.
+    fn refused(&mut self, device: &Device) {
+        if let Some(search) = self.search.as_mut() {
+            search.refused(device);
         }
     }
 
@@ -553,6 +609,7 @@ pub(crate) async fn commission<C: Crypto>(
         over_pase: Cell::new(false),
         last: Cell::new(None),
         findings: RefCell::new(Vec::new()),
+        busy_until: Cell::new(None),
     };
 
     let mut sources = Sources::open(link, &pairing, options.search, &progress).await?;
@@ -560,6 +617,118 @@ pub(crate) async fn commission<C: Crypto>(
     // However the commissioning ended, no scan is left behind.
     sources.close().await;
     result
+}
+
+/// What a device made of the request for a passcode session.
+enum Answer {
+    /// The session is there.
+    Session(u32),
+    /// The device is busy with another controller. That costs it no attempt.
+    Busy,
+    /// It has another passcode. That cost it one of its attempts.
+    Refused,
+    /// There is no session for another reason, mostly because nobody answered.
+    Failed(Error),
+}
+
+/// Asks the device at `address` for a passcode session.
+async fn ask<C: Crypto>(
+    link: Link<'_, C>,
+    pairing: &Pairing,
+    address: Address,
+    progress: &Progress<'_>,
+) -> Result<Answer, Error> {
+    let established = progress
+        .unless_cancelled(Exchange::establish_pase(
+            link.matter,
+            link.crypto,
+            address,
+            *pairing.passcode.expose(),
+        ))
+        .await?;
+    let error = match established {
+        Ok(session) => return Ok(Answer::Session(session)),
+        Err(error) => error,
+    };
+    log::debug!(
+        "node {}: no passcode session with the device at {address}: {:?}",
+        progress.node,
+        error.code()
+    );
+    Ok(match error.code() {
+        ErrorCode::Busy => Answer::Busy,
+        ErrorCode::PasscodeMismatch => Answer::Refused,
+        _ => {
+            Answer::Failed(progress.failed_at(CommissioningStep::EstablishingPase, reason(&error)))
+        }
+    })
+}
+
+/// Asks `device` for a passcode session, at one address after the other until one answers. A
+/// device that is busy is left with the address it said so at in the first place.
+async fn ask_device<C: Crypto>(
+    link: Link<'_, C>,
+    pairing: &Pairing,
+    device: &mut Device,
+    progress: &Progress<'_>,
+) -> Result<Answer, Error> {
+    let mut answer = Answer::Failed(progress.failed("the device has no address"));
+    for position in 0..device.addresses.len() {
+        let address = Address::Udp(device.addresses[position]);
+        answer = ask(link, pairing, address, progress).await?;
+        match answer {
+            Answer::Failed(_) => {}
+            Answer::Busy => {
+                device.addresses.rotate_left(position);
+                break;
+            }
+            Answer::Session(_) | Answer::Refused => break,
+        }
+    }
+    Ok(answer)
+}
+
+/// Why a device that was tried is not the one, from what says least about the device of the
+/// pairing code to what says most.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Weight {
+    NoAnswer,
+    Refused,
+    Busy,
+}
+
+/// The failure a commissioning ends with when no device takes the passcode: the last one of
+/// the greatest weight.
+#[derive(Default)]
+struct Failure(Option<(Weight, Error)>);
+
+impl Failure {
+    fn note(&mut self, weight: Weight, error: Error) {
+        if self.0.as_ref().is_none_or(|(known, _)| *known <= weight) {
+            self.0 = Some((weight, error));
+        }
+    }
+
+    fn refused(&mut self, progress: &Progress<'_>) {
+        self.note(
+            Weight::Refused,
+            progress.failed_at(
+                CommissioningStep::EstablishingPase,
+                "the device refused the passcode",
+            ),
+        );
+    }
+
+    fn busy(&mut self, progress: &Progress<'_>) {
+        self.note(
+            Weight::Busy,
+            progress.failed_at(
+                CommissioningStep::WaitingForDevice,
+                "the device is still busy with another controller; try again when that one is \
+                 done with it",
+            ),
+        );
+    }
 }
 
 /// Tries the devices `sources` come up with until one of them takes the passcode, and sets
@@ -573,59 +742,93 @@ async fn find_and_set_up<C: Crypto>(
 ) -> Result<CommissionedNode, Error> {
     #[cfg(not(feature = "ble-transport"))]
     let _ = options;
-    let mut addresses = match pairing.place {
-        Place::At(address) => vec![address],
-        Place::Announced(_) => Vec::new(),
-    };
-    let given = !addresses.is_empty();
-    // Why the last device that was tried is not the one.
-    let mut failure = None;
+    let mut devices = VecDeque::new();
+    if let Place::At(address) = pairing.place {
+        devices.push_back(Device {
+            instance: None,
+            addresses: vec![address],
+        });
+    }
+    // The devices that are busy, each with when it is asked again.
+    let mut busy: Vec<(Instant, Device)> = Vec::new();
+    let mut failure = Failure::default();
     loop {
-        if !addresses.is_empty() {
+        if let Some(mut device) = devices.pop_front() {
             progress.reach(CommissioningStep::EstablishingPase);
-        }
-        for address in std::mem::take(&mut addresses) {
-            let established = progress
-                .unless_cancelled(Exchange::establish_pase(
-                    link.matter,
-                    link.crypto,
-                    Address::Udp(address),
-                    *pairing.passcode.expose(),
-                ))
-                .await?;
-            match established {
-                Ok(session) => {
+            match ask_device(link, pairing, &mut device, progress).await? {
+                Answer::Session(session) => {
                     // It is on the network: the radio is free for the next one.
                     sources.close().await;
                     return set_up(link, session, progress, on_network()).await;
                 }
-                Err(error) => {
-                    log::debug!(
-                        "no passcode session with the device at {address}: {:?}",
-                        error.code()
-                    );
-                    failure = Some(progress.failed(reason(&error)));
+                Answer::Busy => match progress.next_try() {
+                    Some(next) => busy.push((next, device)),
+                    None => failure.busy(progress),
+                },
+                Answer::Refused => {
+                    sources.refused(&device);
+                    // Nor under another name it may have announced itself with.
+                    let another = |other: &Device| {
+                        let mut addresses = other.addresses.iter();
+                        !addresses.any(|address| device.addresses.contains(address))
+                    };
+                    devices.retain(another);
+                    busy.retain(|(_, waiting)| another(waiting));
+                    failure.refused(progress);
+                }
+                Answer::Failed(error) => failure.note(Weight::NoAnswer, error),
+            }
+            continue;
+        }
+        // None of them is the device of the pairing code, or it is busy: another one may have
+        // the same discriminator, and is looked for in what is left of the time.
+        let due = busy.iter().map(|(next, _)| *next).min();
+        let found = match due {
+            None => progress.unless_cancelled(sources.next(progress)).await??,
+            Some(due) => {
+                let found = select(sources.next(progress), Timer::at(due));
+                match progress.unless_cancelled(found).await? {
+                    Either::First(found) => found?,
+                    Either::Second(()) => Candidate::Nothing,
                 }
             }
-        }
-        if given {
-            break;
-        }
-        // None of them is the device of the pairing code: another one may have the same
-        // discriminator, and is looked for in what is left of the time.
-        match progress.unless_cancelled(sources.next(progress)).await?? {
-            Candidate::Network(found) => addresses = found,
+        };
+        match found {
+            Candidate::Network(found) => {
+                for device in found {
+                    // A further address of a device that is busy is one more to ask it at.
+                    match busy
+                        .iter_mut()
+                        .find(|(_, waiting)| waiting.instance == device.instance)
+                    {
+                        Some((_, waiting)) => waiting.addresses.extend(device.addresses),
+                        None => devices.push_back(device),
+                    }
+                }
+            }
             #[cfg(feature = "ble-transport")]
             Candidate::Bluetooth(peripheral) => {
                 match over_bluetooth(link, pairing, options, sources, &peripheral, progress).await {
                     Attempt::Done(result) => return result,
-                    Attempt::NotThisDevice(error) => failure = Some(error),
+                    Attempt::Busy => failure.busy(progress),
+                    Attempt::Refused => failure.refused(progress),
+                    Attempt::NotThisDevice(error) => failure.note(Weight::NoAnswer, error),
                 }
             }
-            Candidate::Nothing => break,
+            Candidate::Nothing => {
+                let Some(due) = due else { break };
+                progress.unless_cancelled(Timer::at(due)).await?;
+                let now = Instant::now();
+                devices.extend(
+                    busy.extract_if(.., |(next, _)| *next <= now)
+                        .map(|(_, device)| device),
+                );
+            }
         }
     }
-    Err(failure.unwrap_or_else(|| sources.not_found(progress)))
+    Err(failure
+        .0
+        .map_or_else(|| sources.not_found(progress), |(_, error)| error))
 }
 
 /// How the attempt to commission a device over Bluetooth ended.
@@ -633,7 +836,11 @@ async fn find_and_set_up<C: Crypto>(
 enum Attempt {
     /// It was the device of the pairing code, and this is the result of the commissioning.
     Done(Result<CommissionedNode, Error>),
-    /// It could not be connected to or did not take the passcode: another one may be the
+    /// It has another passcode: another one may be the device.
+    Refused,
+    /// It was busy with another controller for as long as it was asked.
+    Busy,
+    /// It could not be connected to or gave no passcode session: another one may be the
     /// device.
     NotThisDevice(Error),
 }
@@ -704,24 +911,22 @@ async fn over_bluetooth<C: Crypto>(
         }
         log::debug!("node {node}: the Bluetooth transport to the device is up");
         progress.reach(CommissioningStep::EstablishingPase);
-        let session = progress
-            .unless_cancelled(Exchange::establish_pase(
-                link.matter,
-                link.crypto,
-                Address::Btp(address),
-                *pairing.passcode.expose(),
-            ))
-            .await;
-        let session = match session {
-            Ok(Ok(session)) => session,
-            Ok(Err(error)) => {
-                log::debug!(
-                    "node {node}: no passcode session with a device on Bluetooth: {:?}",
-                    error.code()
-                );
-                return Attempt::NotThisDevice(progress.failed(reason(&error)));
+        // The link is kept while the device is busy.
+        let session = loop {
+            match ask(link, pairing, Address::Btp(address), progress).await {
+                Ok(Answer::Session(session)) => break session,
+                Ok(Answer::Busy) => {
+                    let Some(next) = progress.next_try() else {
+                        return Attempt::Busy;
+                    };
+                    if let Err(cancelled) = progress.unless_cancelled(Timer::at(next)).await {
+                        return Attempt::Done(Err(cancelled));
+                    }
+                }
+                Ok(Answer::Refused) => return Attempt::Refused,
+                Ok(Answer::Failed(error)) => return Attempt::NotThisDevice(error),
+                Err(cancelled) => return Attempt::Done(Err(cancelled)),
             }
-            Err(cancelled) => return Attempt::Done(Err(cancelled)),
         };
         let over = OverRadio {
             lost: &lost,
