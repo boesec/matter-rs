@@ -61,6 +61,16 @@ role-controller = [
 ]
 # Adapters: `adapter-<name>`. Each one pulls in its adapter crate and its config section.
 adapter-mqtt = ["dep:matter-rs-adapter-mqtt", "matter-rs-config/adapter-mqtt"]
+# The process adapter (`kind = "process"`): the service starts a program of the user's and
+# talks to it over its standard input and output, so that an adapter can be written in any
+# language. Off by default: a build without it cannot be told by its configuration to start
+# anything. The program runs with the rights of the service; see `doc/process-adapter.md`.
+adapter-process = [
+    "role-bridge",
+    "dep:matter-rs-adapter-process",
+    "matter-rs-adapter-process/role-bridge",
+    "matter-rs-config/adapter-process",
+]
 # TLS for the MQTT adapter (`mqtts://`, `tls_ca`), through rustls with the ring provider.
 # Without it the validation refuses both, naming this feature; it never falls back to plain MQTT.
 mqtt-tls = ["adapter-mqtt", "matter-rs-adapter-mqtt/tls"]
@@ -100,6 +110,7 @@ matter-rs-controller = { workspace = true, features = ["std"], optional = true }
 matter-rs-paa = { workspace = true, optional = true }
 matter-rs-adapter-api = { workspace = true, features = ["std"] }
 matter-rs-adapter-mqtt = { workspace = true, optional = true }
+matter-rs-adapter-process = { workspace = true, optional = true }
 matter-rs-config = { workspace = true }
 matter-rs-mgmt-api = { workspace = true, optional = true }
 matter-rs-ui = { workspace = true, optional = true }

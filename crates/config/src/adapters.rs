@@ -42,6 +42,11 @@ const KINDS: &[AdapterKind] = &[
         feature: "adapter-mqtt",
         compiled_in: cfg!(feature = "adapter-mqtt"),
     },
+    AdapterKind {
+        kind: "process",
+        feature: "adapter-process",
+        compiled_in: cfg!(feature = "adapter-process"),
+    },
     #[cfg(test)]
     AdapterKind {
         kind: "test",
@@ -69,6 +74,10 @@ pub enum AdapterConfig {
     /// An MQTT broker; see the MQTT contract in `doc/mqtt.md`.
     #[cfg(feature = "adapter-mqtt")]
     Mqtt(matter_rs_adapter_mqtt::Config),
+    /// A program the service starts and talks to over its standard input and output; see the
+    /// contract in `doc/process-adapter.md`. Its devices come from the program.
+    #[cfg(feature = "adapter-process")]
+    Process(matter_rs_adapter_process::Config),
     /// An adapter that exists only in this crate's unit tests.
     #[cfg(test)]
     Test(TestAdapterConfig),
@@ -81,6 +90,8 @@ impl AdapterConfig {
         match *self {
             #[cfg(feature = "adapter-mqtt")]
             Self::Mqtt(_) => "mqtt",
+            #[cfg(feature = "adapter-process")]
+            Self::Process(_) => "process",
             #[cfg(test)]
             Self::Test(_) => "test",
         }

@@ -39,7 +39,8 @@ fn check(relative: &str, generated: &str) {
     not(all(
         feature = "role-bridge",
         feature = "role-controller",
-        feature = "adapter-mqtt"
+        feature = "adapter-mqtt",
+        feature = "adapter-process"
     )),
     ignore = "the documents describe a build with every role and adapter"
 )]
@@ -52,7 +53,8 @@ fn schema_is_current() {
     not(all(
         feature = "role-bridge",
         feature = "role-controller",
-        feature = "adapter-mqtt"
+        feature = "adapter-mqtt",
+        feature = "adapter-process"
     )),
     ignore = "the documents describe a build with every role and adapter"
 )]

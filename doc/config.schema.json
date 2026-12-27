@@ -422,6 +422,45 @@
             "url"
           ],
           "description": "An MQTT broker; see the MQTT contract in `doc/mqtt.md`."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "process"
+            },
+            "command": {
+              "type": "string",
+              "description": "The program: the absolute path of an executable file. It is started directly, never\nthrough a shell, so there is no search path, no expansion and no redirection; a script\nis started by naming its interpreter here and the script in `args`."
+            },
+            "args": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "The arguments of the program, each handed over as it is written. Do not put secrets\nhere: other users of the machine can see the arguments of a running program.",
+              "maxItems": 256,
+              "default": []
+            },
+            "env": {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/SecretValue2"
+              },
+              "description": "The environment of the program: these variables and no others. Nothing is inherited\nfrom the service, not even `PATH` or `HOME`. Every value is treated as a secret: write\nit here, or read it with `{ env = \"NAME\" }` (a variable of the service) or\n`{ file = \"PATH\" }`."
+            },
+            "cwd": {
+              "type": "string",
+              "description": "The working directory of the program: an absolute path. Without the key the program\nstarts in the working directory of the service."
+            }
+          },
+          "required": [
+            "kind",
+            "command"
+          ],
+          "description": "A program the service starts and talks to over its standard input and output; see the\ncontract in `doc/process-adapter.md`. Its devices come from the program."
         }
       ],
       "description": "One adapter instance: `kind` selects the adapter, the other keys belong to it."
@@ -480,6 +519,40 @@
         }
       },
       "description": "Reconnect delays after a lost broker connection: the delay starts at `initial`, doubles with\nevery failed attempt and never exceeds `max`. A successful connection resets it."
+    },
+    "SecretValue2": {
+      "description": "A secret value: the text itself, `{ env = \"NAME\" }` to read it from an environment variable of the service, or `{ file = \"PATH\" }` to read it from a file (surrounding whitespace is ignored).",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "env": {
+              "type": "string",
+              "description": "Name of the environment variable that holds the value."
+            }
+          },
+          "required": [
+            "env"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "file": {
+              "type": "string",
+              "description": "Path of the file that holds the value."
+            }
+          },
+          "required": [
+            "file"
+          ],
+          "additionalProperties": false
+        }
+      ]
     },
     "DeviceSection": {
       "type": "object",
@@ -584,7 +657,7 @@
         },
         "token": {
           "description": "The bearer token clients present (`Authorization: Bearer <token>`): printable ASCII\nwithout spaces. A secret: write it here, or read it with `{ env = \"NAME\" }` or\n`{ file = \"PATH\" }`. With a token every endpoint needs it.",
-          "$ref": "#/$defs/SecretValue2"
+          "$ref": "#/$defs/SecretValue3"
         },
         "token_file": {
           "type": "string",
@@ -593,7 +666,7 @@
       },
       "description": "The local management API.\n\nThe API speaks plain HTTP. Without a token it must listen on a loopback address, where the\nread endpoints are then open; the pairing codes and writing the configuration always need a\ntoken."
     },
-    "SecretValue2": {
+    "SecretValue3": {
       "anyOf": [
         {
           "type": "string",

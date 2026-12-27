@@ -157,6 +157,18 @@ Reconnect delays after a lost broker connection: the delay starts at `initial`, 
 | `initial` | number | `1.0` | The delay before the first reconnect attempt, in seconds. |
 | `max` | number | `60.0` | The longest delay between two attempts, in seconds. |
 
+### `adapters` of kind `"process"`
+
+A program the service starts and talks to over its standard input and output; see the contract in `doc/process-adapter.md`. Its devices come from the program.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `kind` | string | required |  |
+| `command` | string | required | The program: the absolute path of an executable file. It is started directly, never through a shell, so there is no search path, no expansion and no redirection; a script is started by naming its interpreter here and the script in `args`. |
+| `args` | array | `[]` | The arguments of the program, each handed over as it is written. Do not put secrets here: other users of the machine can see the arguments of a running program. |
+| `env` | a table | – | The environment of the program: these variables and no others. Nothing is inherited from the service, not even `PATH` or `HOME`. Every value is treated as a secret: write it here, or read it with `{ env = "NAME" }` (a variable of the service) or `{ file = "PATH" }`. |
+| `cwd` | string | – | The working directory of the program: an absolute path. Without the key the program starts in the working directory of the service. |
+
 
 ## `[devices.<id>]`
 
