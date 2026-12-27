@@ -70,7 +70,7 @@
 //! # The rs-matter pin and how to upgrade it
 //!
 //! The workspace manifest pins `rs-matter` and `rs-matter-macros` to one git revision of the
-//! fork <https://github.com/boesec/rs-matter>: `e5ded396d26ad82420067afa66d05a968d2d8c67`, the
+//! fork <https://github.com/boesec/rs-matter>: `3361cd69ea01d70989bf8bda10f2da1ad8057e01`, the
 //! head of its branch `matter-rs`. That is `a6785099f09055d57bb6185b69c4f67f34b3daf3` of
 //! 2026-12-22 of <https://github.com/project-chip/rs-matter>, 0.5.1 plus the unreleased changes
 //! up to that commit, with the fork's own changes merged on top. "Why a fork" below lists
@@ -131,7 +131,8 @@
 //! | `fix/fail-safe-of-another-fabric` | Only the fabric that armed the fail-safe ends it, the commands that need it answer `FAILSAFE_REQUIRED` to the others, and `CSRRequest` can be repeated until a certificate is added |
 //! | `fix/certificate-domain-component` | A certificate with a domain component in a name verifies |
 //! | `fix/root-certificate-validity` | A new root certificate is taken outside its validity period |
-//! | `fix/noc-chain-validity` (on the one before) | `AddNOC` and `UpdateNOC` take certificates outside their validity periods, which CASE goes on checking, and an intermediate certificate with the key of its root; the reason of a refused chain is logged at `info` |
+//! | `fix/noc-chain-validity` (on the one before) | `AddNOC` and `UpdateNOC` take certificates outside their validity periods, and an intermediate certificate with the key of its root; the reason of a refused chain is logged at `info` |
+//! | `fix/case-validity` (on the one before) | CASE takes certificates outside their validity periods, as initiator and as responder, and logs at `info` which one and by how many seconds; every other check of the chain stays |
 //! | `fix/acl-event-of-add-noc` | The access control event of `AddNOC` names the administrator that sent it over CASE |
 //! | `fix/fail-safe-expiry-breadcrumb` | The end of a fail-safe reports `Breadcrumb` and moves the data version |
 //! | `fix/exchange-overflow-keeps-session` | A request that finds all exchanges of its session in use no longer closes the session: it is dropped, and served when the peer sends it again, also when more than 32 other messages came in between |

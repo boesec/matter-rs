@@ -16,8 +16,11 @@ use std::time::Duration;
 use embassy_time::{Timer, with_timeout};
 use matter_rs_engine::{EndpointId, MemoryStorage, Storage};
 use rs_matter::Matter;
-use rs_matter::cert::r#gen::VALID_FOREVER;
-use rs_matter::crypto::{CanonPkcSecretKey, Crypto, test_only_crypto};
+use rs_matter::cert::r#gen::{VALID_FOREVER, Validity};
+use rs_matter::crypto::{
+    CanonAeadKeyRef, CanonPkcSecretKey, Crypto, SecretKey as _, SigningSecretKey as _,
+    test_only_crypto,
+};
 use rs_matter::dm::clusters::decl::general_commissioning::{
     CommissioningErrorEnum, GeneralCommissioningClient as _,
 };
@@ -36,6 +39,7 @@ use rs_matter::onboard::cac::RcacGenerator;
 use rs_matter::onboard::noc::NocGenerator;
 use rs_matter::persist::PERSISTENT_SUBSCRIPTIONS_START;
 use rs_matter::respond::DefaultResponder;
+use rs_matter::sc::case::CaseInitiator;
 use rs_matter::tlv::{FromTLV as _, OctetStr, TLVElement};
 use rs_matter::transport::MatterBuffers;
 use rs_matter::transport::exchange::Exchange;
@@ -452,6 +456,64 @@ fn a_full_table_refuses_the_operational_certificate() {
         Ok(())
     });
     assert_eq!(stored_fabrics(&storage), (1..=FABRICS).collect::<Vec<u8>>());
+}
+
+/// A fabric whose certificates have all expired still connects. Both sides of the handshake
+/// check the chain of the other, so it covers a node that is called and one that calls, as
+/// the controller does.
+#[test]
+fn a_fabric_with_expired_certificates_connects() {
+    const EXPIRED: Validity = Validity {
+        not_before: 1,
+        not_after: 1000,
+    };
+    const FABRIC: u64 = 1;
+    const CALLED: u64 = 0x2001;
+    const CALLING: u64 = 0x2002;
+
+    let storage = with_fabrics(0);
+    with_node(&storage, async |link| {
+        let crypto = test_only_crypto();
+        let mut rcac_buffer = [0_u8; 1024];
+        let mut roots = RcacGenerator::new(&mut rcac_buffer);
+        let (root_key, rcac) = roots.generate(&crypto, FABRIC, EXPIRED)?;
+        let mut noc_buffer = [0_u8; 1024];
+        let mut nocs = NocGenerator::create(root_key.reference(), rcac, &[], &mut noc_buffer)?;
+
+        // The other node starts with a full table.
+        link.ecosystems
+            .with_state(|state| state.fabrics.remove(NonZeroU8::MIN))?;
+        let mut join = |matter: &Matter<'_>, id: u64| -> Result<NonZeroU8, Error> {
+            let key = crypto.generate_secret_key()?;
+            let mut csr_buffer = [0_u8; 1024];
+            let noc = nocs.generate(&crypto, key.csr(&mut csr_buffer)?, id, &[], EXPIRED)?;
+            let mut secret = CanonPkcSecretKey::new();
+            key.write_canon(&mut secret)?;
+            matter.with_state(|state| {
+                assert!(
+                    state.rtc.utc_time().any_secs() > u64::from(EXPIRED.not_after),
+                    "the certificates have expired for the node"
+                );
+                let fabric = state.fabrics.add(
+                    &crypto,
+                    secret.reference(),
+                    rcac,
+                    noc,
+                    &[],
+                    Some(CanonAeadKeyRef::new(&IPK)),
+                    VENDOR_ID,
+                    CALLING,
+                )?;
+                Ok(fabric.fab_idx())
+            })
+        };
+        join(link.node, CALLED)?;
+        let fabric = join(link.ecosystems, CALLING)?;
+
+        let transport = link.ecosystems.transport();
+        let exchange = Exchange::initiate_plaintext(transport, &crypto, PEER).await?;
+        CaseInitiator::perform(link.ecosystems, exchange, &crypto, fabric, CALLED, None).await
+    });
 }
 
 /// Every one of 16 ecosystems has the three subscriptions Matter grants it, at the same time,

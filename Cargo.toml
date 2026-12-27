@@ -87,8 +87,8 @@ critical-section = { version = "1.2", default-features = false }
 # reports whole endpoints, and then everything, instead of the values that changed.
 # `max-exchanges-per-session-16` is the most requests a peer can have under way in one session:
 # with the default of five, a controller that asks for many devices at once waits for turns.
-rs-matter = { git = "https://github.com/boesec/rs-matter", rev = "e5ded396d26ad82420067afa66d05a968d2d8c67", default-features = false, features = ["os", "rustcrypto", "log", "persistent-subscriptions", "max-changed-attrs-256", "max-fabrics-16", "max-sessions-64", "max-exchanges-per-session-16"] }
-rs-matter-macros = { git = "https://github.com/boesec/rs-matter", rev = "e5ded396d26ad82420067afa66d05a968d2d8c67" }
+rs-matter = { git = "https://github.com/boesec/rs-matter", rev = "3361cd69ea01d70989bf8bda10f2da1ad8057e01", default-features = false, features = ["os", "rustcrypto", "log", "persistent-subscriptions", "max-changed-attrs-256", "max-fabrics-16", "max-sessions-64", "max-exchanges-per-session-16"] }
+rs-matter-macros = { git = "https://github.com/boesec/rs-matter", rev = "3361cd69ea01d70989bf8bda10f2da1ad8057e01" }
 # What the rs-matter engine implementation needs around rs-matter: the embassy time driver and
 # timer queue that rs-matter's timers run on under std, the async-io reactor for its UDP
 # sockets, socket2 for the explicit dual-stack bind, if-addrs for interface selection (with

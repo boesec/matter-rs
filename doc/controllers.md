@@ -58,27 +58,21 @@ features or versions.
 
 ## Apple Home
 
-- Not working yet. In December 2026, with a version that took five fabrics, Apple Home joined a
-  bridge and then began a second fabric over the connection of the first. It stopped after the
-  bridge had taken the root certificate of the second one, and the app said that the accessory
-  could not be added. The bridge rolled the second one back; the first one stays and has to be
-  removed before the next attempt.
-- This happened with a full table and with one free place, so the number of fabrics is not the
-  only reason. The cause is not known.
-- What is known: a test that goes the same way with the controller of the Matter SDK enters a
-  second and a third fabric over the connection of the first. It found faults of the bridge on
-  that way, which are fixed: among others, the bridge refused a root certificate with a domain
-  component in its name, and one made by a clock ahead of its own.
-- With these fixed, Apple Home came one step further later in December 2026. The bridge took the
-  root certificate of the second fabric and then refused the certificate for itself (`AddNOC`,
-  status `InvalidNOC`), without saying why. One difference to the Matter SDK is a likely cause,
-  but not a proven one: the bridge refused certificates that are not valid yet by its own clock,
-  which it has from an ecosystem and not from the host. It takes them now, and also a chain whose
-  root and intermediate certificate have the same key. When a connection is set up the validity
-  still counts. Apple Home has not been tried again since.
-- A refusal of the bridge did not show in its log then. Now every command that the bridge refuses
-  while it is being added has a line `Command … of cluster … refused` at the level `info`, so the
-  log of an attempt says whether the bridge or the app ended it.
-- When the bridge refuses such a certificate, a line `NOC chain refused` at the level `info` names
-  the certificate and the check it does not pass. When it takes one that is outside its validity
-  period, a line says which one and by how many seconds.
+- On 2026-12-27 Apple Home was paired with this bridge. It adds two fabrics: the second one over the
+  connection of the first, right after it. Count two places for it (see above).
+- Before the iPad and the HomePod of that home were updated, the pairing failed: the second fabric
+  had a root certificate that had expired, and the bridge refused the connection for that reason.
+  The successful pairing was made after the updates, with certificates within their validity
+  periods. Since then the bridge no longer refuses a connection because of a validity period; this
+  has been tested between two nodes of our own, not with Apple Home.
+- A device made of a thermostat and a humidity sensor was shown with its humidity as the main
+  value, one with an additional plug as a thermostat. Both could be operated as thermostats.
+- When a pairing fails, the first fabric can stay on the bridge. Remove it before the next attempt.
+- The log says at the level `info` what the bridge refuses and what it accepts with a remark:
+  - `Command … of cluster … refused`: a command while the bridge is being added. Without such a line
+    it was the app that ended the attempt.
+  - `NOC chain refused`: the certificate of a new fabric and the check it does not pass.
+  - `The … is accepted, but has expired` or `… is not valid yet`: a certificate of a new fabric
+    outside its validity period, and by how many seconds. With `CASE:` in front it is one of a
+    connection that is being set up. The bridge compares with its own clock, which it has from an
+    ecosystem and not from the host.
