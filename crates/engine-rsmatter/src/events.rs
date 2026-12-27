@@ -220,6 +220,7 @@ mod tests {
             parent: None,
             initial_values: vec![],
             tags: vec![],
+            groups: false,
         }
     }
 
@@ -269,6 +270,7 @@ mod tests {
             Rc::clone(&table),
             Arc::new(Shared::new()),
             Duration::from_millis(100),
+            &matter,
         );
         let data_model = (
             TableMetadata(Rc::clone(&table)),

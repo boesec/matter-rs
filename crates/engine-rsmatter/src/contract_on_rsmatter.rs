@@ -18,8 +18,8 @@ use matter_rs_engine::testing::block_on;
 use matter_rs_engine::{
     Attestation, AttributeId, Capabilities, ClusterDescription, ClusterId, CommandId,
     CommissioningState, DeviceType, DeviceTypeId, EndpointDescription, EndpointId, Engine, Error,
-    Event, FabricIndex, MemoryStorage, NetworkConfig, NodeIdentity, NodeRole, ProductId, Response,
-    Running, Secret, Status, StopReason, Storage, Value, VendorId, Window,
+    Event, FabricIndex, GroupLimits, MemoryStorage, NetworkConfig, NodeIdentity, NodeRole,
+    ProductId, Response, Running, Secret, Status, StopReason, Storage, Value, VendorId, Window,
 };
 use rs_matter::cert::r#gen::VALID_FOREVER;
 use rs_matter::crypto::{
@@ -290,6 +290,7 @@ fn light(id: EndpointId) -> EndpointDescription {
             (LEVEL, CURRENT_LEVEL, Value::U8(0)),
         ],
         tags: vec![],
+        groups: false,
     }
 }
 
@@ -312,6 +313,11 @@ fn configured_capacity_is_reported() {
         max_fabrics: Some(if cfg!(feature = "controller") { 4 } else { 5 }),
         max_subscriptions: Some(15),
         enhanced_window: false,
+        // rs-matter's group table as the feature `groups` of this crate sizes it.
+        groups: cfg!(feature = "groups").then_some(GroupLimits {
+            groups_per_fabric: Some(32),
+            endpoints_per_group: Some(5),
+        }),
     };
     assert_eq!(Engine::capabilities(&engine), expected);
     let node = start(&engine, Arc::new(MemoryStorage::new()));
@@ -588,7 +594,9 @@ fn factory_reset_removes_fabrics_and_keys() {
 fn unanswered_command_times_out() {
     use crate::channel::Shared;
     use crate::handler::DynamicHandler;
+    use crate::matter::new_matter;
     use crate::table::Table;
+    use rs_matter::dm::devices::test::{TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -596,7 +604,13 @@ fn unanswered_command_times_out() {
     // turns the error into a `Failure` status for the client.
     let shared = Arc::new(Shared::new());
     let table = Rc::new(RefCell::new(Table::new(AGGREGATOR, 4)));
-    let handler = DynamicHandler::new(table, Arc::clone(&shared), Duration::from_millis(100));
+    let matter = new_matter(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, 5540);
+    let handler = DynamicHandler::new(
+        table,
+        Arc::clone(&shared),
+        Duration::from_millis(100),
+        &matter,
+    );
 
     let correlation = shared.issue();
     let started = Instant::now();

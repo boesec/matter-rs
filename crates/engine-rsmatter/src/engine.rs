@@ -31,6 +31,17 @@ use crate::controller::{Command, ControllerHandle, ControllerOptions, Controller
 use crate::node::{self, NodeConfig};
 use crate::pairing;
 
+/// The limits of the node's groups, which are those of rs-matter's group table: both numbers
+/// come from Cargo features of rs-matter that the feature `groups` of this crate selects.
+/// `None` in a build without the feature.
+#[cfg(feature = "groups")]
+const GROUP_LIMITS: Option<matter_rs_engine::GroupLimits> = Some(matter_rs_engine::GroupLimits {
+    groups_per_fabric: Some(rs_matter::fabric::MAX_GROUPS_PER_FABRIC),
+    endpoints_per_group: Some(rs_matter::fabric::GROUP_ENDPOINTS_PER_FABRIC),
+});
+#[cfg(not(feature = "groups"))]
+const GROUP_LIMITS: Option<matter_rs_engine::GroupLimits> = None;
+
 /// The default time the product has to answer a command or a write before the engine answers
 /// `Failure` to the client.
 pub const DEFAULT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -217,6 +228,7 @@ impl RsMatterEngine {
             max_fabrics: Some(OTHER_FABRICS),
             max_subscriptions: Some(DEFAULT_MAX_SUBSCRIPTIONS),
             enhanced_window: false,
+            groups: GROUP_LIMITS,
         }
     }
 }

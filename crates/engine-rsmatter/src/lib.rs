@@ -85,7 +85,8 @@
 //! adds `persistent-subscriptions`; "Restarts" below says what it does and why the other one
 //! stays off. It also adds `max-changed-attrs-256`, see the upgrade to `399761c` below.
 //! The feature `controller` of this crate adds `max-sessions-256` and
-//! `max-mdns-resolves-16`. `cargo deny` allows the fork as the only git source.
+//! `max-mdns-resolves-16`; the feature `groups` adds rs-matter's `groups` with its largest
+//! tables, see "Groups" below. `cargo deny` allows the fork as the only git source.
 //!
 //! **Why a fork.** rs-matter keeps all sessions of a node in one table: 16 by default and 64
 //! with its largest feature. A controller needs a session with every device for its
@@ -604,6 +605,52 @@
 //! enabled or disabled; an endpoint-wide notification of the root would re-report every system
 //! cluster to every subscriber on every bridged add or removal.
 //!
+//! # Groups
+//!
+//! With the Cargo feature `groups` the node takes part in Matter's group communication; without
+//! it nothing of it is built, [`Capabilities::groups`] is `None` and an endpoint described with
+//! `groups` is refused as unsupported.
+//!
+//! - **The cluster.** An endpoint whose description sets `groups` gets the Groups cluster
+//!   (revision 4, group names supported) next to the clusters the product lists. The engine
+//!   answers all of it with rs-matter's `GroupsHandler`; the product never sees a command or an
+//!   attribute of it, and listing the cluster itself is an invalid description. `AddGroupIfIdentifying`
+//!   looks at the endpoint's `IdentifyTime` as the product last reported it.
+//! - **The tables.** Memberships and group names live in rs-matter's fabric record, with the
+//!   group key sets and the group key map that Group Key Management on the root endpoint
+//!   serves. rs-matter stores the record whenever one of them changes and removes all of it
+//!   with the fabric. A membership belongs to an endpoint id: it survives a restart and the
+//!   time an endpoint is not there, and comes back with the endpoint. A fabric record written
+//!   by a build without the feature loads with empty tables.
+//! - **Limits.** They are Cargo features of rs-matter, and this crate selects the largest
+//!   there are: 32 groups and 5 group key sets for a fabric, and **5 endpoints in one group**.
+//!   [`Capabilities::groups`] names the first and the last; an `AddGroup` beyond one of them
+//!   answers `ResourceExhausted`. A larger group needs a change in rs-matter.
+//! - **Multicast.** A group has an IPv6 multicast address made of the fabric id and the group
+//!   id. rs-matter tells the module `multicast` which addresses the node's groups have; it
+//!   joins them on the Matter socket, on the interface the node serves, and joins them again
+//!   on another interface when the node moves there. A join that the system refuses is logged
+//!   and tried again with the next change: the node never stops over it.
+//! - **The port.** Controllers send group messages to port 5540 whatever port a node uses
+//!   (the Matter specification gives multicast no other). A node on another port serves the
+//!   cluster and keeps its tables but receives no group message; the engine says so once in
+//!   the log, when the first group address is joined.
+//! - **Commands.** A command for a group is expanded by rs-matter to the members that have
+//!   the cluster and the command, checked against the access control entries of the group,
+//!   and handed to the product as one [`matter_rs_engine::Event::CommandInvoked`] per member.
+//!   rs-matter handles the members one after the other, and a group message has no answer, so
+//!   the engine does not wait for the product: all members' events are queued at once, and the
+//!   product's answer to each is taken and dropped (the last 1024 such answers are expected;
+//!   an answer to an older one is `UnknownCorrelation`). A device whose adapter answers late
+//!   therefore delays no other member and nothing else on the node. Writes to a group are
+//!   rare and are not treated specially: they wait for the product like any write.
+//! - **Secrets.** Epoch keys and the operational group keys derived from them are key
+//!   material as "Secrets" below describes it; a test captures the log at the most verbose
+//!   level while a key set is written, used and stored, and finds no byte of the key.
+//!
+//! The tests of the module `groups_on_rsmatter` run all of this in one process, with a second
+//! rs-matter node as the controller and real group messages over an in-memory network.
+//!
 //! # Dynamic endpoints at this revision
 //!
 //! rs-matter's node metadata may change at run time: path expansion re-reads it at every step
@@ -873,6 +920,8 @@
 //! - The node remembers 256 changed attributes that are not reported to every subscriber
 //!   yet. Beyond that, subscribers get whole clusters or endpoints, and at last everything,
 //!   once (see the upgrade to `399761c`).
+//! - With the feature `groups`, a group has at most 5 endpoints of this node and a fabric at
+//!   most 32 groups and 5 group key sets: rs-matter's largest tables (see "Groups").
 //! - 5 fabrics and 15 subscriptions are compile-time limits of rs-matter's defaults, and so are
 //!   16 sessions and one DNS-SD lookup of an operational node at a time, or 256 and 16 with
 //!   the feature `controller`. The
@@ -1006,9 +1055,13 @@ mod events;
 mod flood;
 #[cfg(test)]
 mod flood_on_rsmatter;
+#[cfg(all(test, feature = "groups"))]
+mod groups_on_rsmatter;
 mod handler;
 mod hold;
 mod matter;
+#[cfg(feature = "groups")]
+mod multicast;
 mod network;
 mod node;
 mod pairing;

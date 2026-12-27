@@ -510,6 +510,12 @@ impl Device {
                 .map(|a| (a.cluster, a.attribute, a.initial.clone()))
                 .collect(),
             tags: self.tags.clone(),
+            // The lights can be put into groups when the engine is built with them.
+            groups: cfg!(feature = "groups")
+                && matches!(
+                    self.kind,
+                    DeviceKind::OnOffLight | DeviceKind::DimmableLight
+                ),
         }
     }
 

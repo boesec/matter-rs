@@ -75,6 +75,8 @@ use crate::events::EVENT_BUFFER_SIZE;
 use crate::handler::{DynamicHandler, TableMetadata};
 use crate::hold::Hold;
 use crate::matter::new_matter;
+#[cfg(feature = "groups")]
+use crate::multicast::GroupAddresses;
 use crate::network;
 use crate::pairing;
 use crate::receive::SocketReceive;
@@ -281,7 +283,12 @@ fn run_node(
         InteractionModelState::new();
 
     let table = Rc::new(RefCell::new(Table::new(aggregator, endpoint_capacity)));
-    let handler = DynamicHandler::new(Rc::clone(&table), Arc::clone(shared), response_timeout);
+    let handler = DynamicHandler::new(
+        Rc::clone(&table),
+        Arc::clone(shared),
+        response_timeout,
+        matter,
+    );
     let rand = crypto.rand().map_err(|e| facade_error(&e.into()))?;
     let data_model = (
         TableMetadata(Rc::clone(&table)),
@@ -371,7 +378,16 @@ fn run_node(
     );
     #[cfg(not(feature = "ble-transport"))]
     let matter_send = &matter_socket;
-    let mut transport = pin!(matter.run(&crypto, matter_send, matter_receive, &matter_socket));
+    // The addresses of the node's groups are joined on the interface the node announces
+    // itself on, and move with it. A build without groups joins none: rs-matter never asks.
+    #[cfg(feature = "groups")]
+    let group_addresses =
+        GroupAddresses::new(&matter_socket, port, ipv6_joined.then_some(interface.index));
+    #[cfg(feature = "groups")]
+    let multicast = &group_addresses;
+    #[cfg(not(feature = "groups"))]
+    let multicast = &matter_socket;
+    let mut transport = pin!(matter.run(&crypto, matter_send, matter_receive, multicast));
     let mdns_job = async {
         let mut watch = AddressWatch::new(network.clone(), interfaces, interface);
         let (mut socket, mut ipv6_joined) = (mdns_socket, ipv6_joined);
@@ -382,6 +398,8 @@ fn run_node(
         loop {
             let served = watch.served().clone();
             let scope = ipv6_joined.then_some(served.index);
+            #[cfg(feature = "groups")]
+            group_addresses.follow(scope);
             let host = Host {
                 hostname: &hostname,
                 ip: served.ipv4.unwrap_or(Ipv4Addr::UNSPECIFIED),
@@ -987,7 +1005,7 @@ async fn handle_request<C, B, T, K, R, S, const NS: usize, const NE: usize>(
 
 /// Tells the interaction model what an add or a removal changed, and bumps the node's
 /// configuration version because its fixed-quality surface changed.
-fn notify_changed<C, B, T, K, R, const NS: usize, const NE: usize>(
+pub(crate) fn notify_changed<C, B, T, K, R, const NS: usize, const NE: usize>(
     im: &InteractionModel<'_, C, B, T, K, R, NS, NE>,
     changed: &Changed,
 ) where
@@ -1133,6 +1151,7 @@ pub fn fuzz_stored_subscriptions(data: &[u8]) {
         Rc::clone(&table),
         Arc::new(Shared::new()),
         Duration::from_millis(100),
+        matter,
     );
     let Ok(rand) = crypto.rand() else {
         return;
@@ -1216,6 +1235,7 @@ mod tests {
             parent,
             initial_values: vec![(ON_OFF, AttributeId::new(0), Value::Bool(false))],
             tags: vec![],
+            groups: false,
         }
     }
 
@@ -1386,6 +1406,7 @@ mod tests {
             Rc::clone(&table),
             Arc::new(Shared::new()),
             Duration::from_millis(100),
+            &matter,
         );
         let data_model = (
             TableMetadata(Rc::clone(&table)),

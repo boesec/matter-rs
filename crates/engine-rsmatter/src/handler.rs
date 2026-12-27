@@ -7,6 +7,15 @@
 //! map (Descriptor attributes are computed, global attributes come from the cluster metadata),
 //! writes and commands become facade events and wait for the product's response, with a
 //! timeout after which the client gets `Failure`.
+//!
+//! With the feature `groups` two things differ. The commands of the Groups cluster, on the
+//! endpoints that were described with it, go to rs-matter's own handler of that cluster and
+//! never to the product: it keeps the group table in the fabric, where rs-matter's access
+//! check and its transport look for it. And a command that arrived for a group is not waited
+//! for: rs-matter hands the handler one command for every member of the group, one after the
+//! other, and nobody gets an answer to any of them, so the event is queued and the next
+//! member is served at once. A member whose adapter is slow, or gone, would otherwise hold up
+//! every member behind it for the response timeout.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -17,6 +26,7 @@ use embassy_time::Timer;
 use matter_rs_engine::{
     AttributeId, ClusterId, CommandId, EndpointId, Event, FabricIndex, Response, Status, Value,
 };
+use rs_matter::Matter;
 use rs_matter::dm::{
     AsyncHandler, AttrDetails, DmError, DmErrorCode, ImStatusErrorCode, InvokeContext, InvokeReply,
     MatchContext, Metadata, Node, ReadContext, ReadReply, Reply, WriteContext,
@@ -42,21 +52,78 @@ impl Metadata for TableMetadata {
 }
 
 /// The handler of the aggregator and the product's endpoints.
-pub(crate) struct DynamicHandler {
+pub(crate) struct DynamicHandler<'a> {
     table: Rc<RefCell<Table>>,
     shared: Arc<Shared>,
     timeout: Duration,
+    /// The node, whose fabrics hold the groups; a build without groups never looks at it.
+    #[cfg_attr(not(feature = "groups"), allow(dead_code))]
+    matter: &'a Matter<'a>,
 }
 
-impl DynamicHandler {
-    /// A handler over `table`, reporting to the product through `shared`, giving the product
-    /// `timeout` to answer a command or a write.
-    pub(crate) fn new(table: Rc<RefCell<Table>>, shared: Arc<Shared>, timeout: Duration) -> Self {
+impl<'a> DynamicHandler<'a> {
+    /// A handler over `table` on the node `matter`, reporting to the product through
+    /// `shared`, giving the product `timeout` to answer a command or a write.
+    pub(crate) fn new(
+        table: Rc<RefCell<Table>>,
+        shared: Arc<Shared>,
+        timeout: Duration,
+        matter: &'a Matter<'a>,
+    ) -> Self {
         Self {
             table,
             shared,
             timeout,
+            matter,
         }
+    }
+
+    /// Whether the request of `ctx` arrived for a group, over a group session: nobody waits
+    /// for an answer to it.
+    #[cfg(feature = "groups")]
+    fn for_a_group(&self, ctx: &impl InvokeContext) -> bool {
+        use rs_matter::Transaction as _;
+        use rs_matter::transport::session::SessionMode;
+
+        let transaction = ctx.transaction_id();
+        transaction
+            .with_state(self.matter, |state| {
+                Ok(matches!(
+                    transaction.session(state.sessions).get_session_mode(),
+                    SessionMode::Group { .. }
+                ))
+            })
+            .unwrap_or(false)
+    }
+
+    /// Hands a command of the Groups cluster to rs-matter's handler of it, which keeps the
+    /// group table of the fabric and stores it.
+    #[cfg(feature = "groups")]
+    fn invoke_groups(
+        &self,
+        ctx: impl InvokeContext,
+        reply: impl InvokeReply,
+    ) -> Result<(), DmError> {
+        use rs_matter::dm::clusters::groups::GroupsHandler;
+        use rs_matter::dm::clusters::identify::IdentifyStatus;
+        use rs_matter::dm::{Dataver, Handler as _};
+
+        /// Whether the endpoint of the command identifies itself right now, which
+        /// `AddGroupIfIdentifying` asks.
+        struct Identifying(bool);
+
+        impl IdentifyStatus for Identifying {
+            fn is_identifying(&self) -> bool {
+                self.0
+            }
+        }
+
+        let identifying = Identifying(self.table.borrow().identifying(ctx.cmd().endpoint_id));
+        // The cluster has no attribute that changes, and its reads are answered from the
+        // table: the data version of this handler is never looked at.
+        GroupsHandler::new_with_identify(Dataver::new(0), self.matter, &identifying)
+            .adapt()
+            .invoke(ctx, reply)
     }
 
     /// Waits for the product's response to `correlation`, at most for the timeout.
@@ -229,7 +296,7 @@ fn reply_with_value(
     }
 }
 
-impl AsyncHandler for DynamicHandler {
+impl AsyncHandler for DynamicHandler<'_> {
     async fn read(&self, ctx: impl ReadContext, reply: impl ReadReply) -> Result<(), DmError> {
         let attr = ctx.attr();
         // rs-matter's own trace of a read names the endpoint only for the ones it knows at
@@ -312,6 +379,12 @@ impl AsyncHandler for DynamicHandler {
             .table
             .borrow()
             .check_command(endpoint, cluster, command)?;
+        #[cfg(feature = "groups")]
+        if cluster == matter_rs_engine::groups::CLUSTER.raw()
+            && self.table.borrow().serves_groups(endpoint)
+        {
+            return self.invoke_groups(ctx, reply);
+        }
         let payload = if ctx.data().is_empty() {
             Value::Null
         } else {
@@ -320,6 +393,23 @@ impl AsyncHandler for DynamicHandler {
                 other => other,
             }
         };
+        #[cfg(feature = "groups")]
+        if self.for_a_group(&ctx) {
+            let correlation = self.shared.issue_unawaited();
+            log::debug!(
+                "command {command:#06X} of cluster {cluster:#06X} for a group reaches endpoint \
+                 {endpoint} as request {correlation}"
+            );
+            self.shared.push_event(Event::CommandInvoked {
+                correlation,
+                endpoint: EndpointId::new(endpoint),
+                cluster: ClusterId::new(cluster),
+                command: CommandId::new(command),
+                payload,
+                fabric: fabric_of(cmd.fab_idx),
+            });
+            return Ok(());
+        }
         let correlation = self.shared.issue();
         self.shared.push_event(Event::CommandInvoked {
             correlation,
