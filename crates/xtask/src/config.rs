@@ -480,6 +480,10 @@ const HEADER: &str = "\
 # `cargo xtask footprint --bless` writes the measured values plus a margin (15 % by default)
 # into this file. It rewrites the whole file in this layout, so edit the values only. It refuses
 # to run in CI, where the budgets are checked, never changed.
+#
+# The profiles of the service and its scale case have fixed limits instead of measured values: a
+# binary of at most 15 MB and at most 25 MB of resident memory, the same on every platform. Do not
+# bless them. Memory is measured on the host target only. The engine example keeps measured values.
 
 ";
 

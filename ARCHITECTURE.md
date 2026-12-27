@@ -261,7 +261,7 @@ stays `unwind`, because the adapter supervisor catches the panics of an adapter 
 
 | Profile | Features | Status |
 |---|---|---|
-| `minimal-bridge` | `--no-default-features --features role-bridge` (no MQTT adapter, journald, JSON logging or schema export) | measured; budget under 4 000 000 bytes on armv7 and aarch64 |
+| `minimal-bridge` | `--no-default-features --features role-bridge` (no MQTT adapter, journald, JSON logging or schema export) | measured; about 3.3 MB on armv7 and aarch64 |
 | `full-bridge` | the defaults | measured |
 | `controller` | the defaults and `role-controller`, run with `mode = "controller"` and the ledger off | measured |
 | `minimal-controller` | `--no-default-features --features role-controller` (no adapter, journald, JSON logging or schema export), run with `mode = "controller"` and the ledger off | measured; no MQTT and no D-Bus crate |
