@@ -20,7 +20,7 @@ are part of no other build; add them to the feature list of any build that needs
 Bluetooth goes with either controller build (`--features role-controller,ble`): the controller
 then also finds new Wi-Fi devices over the Bluetooth service of Linux and gives them their
 network, see [Bluetooth](controller.md#bluetooth). It is the only part that brings D-Bus code,
-about 0.9 MB of binary; the release packages are built without it. The
+1.0 to 1.3 MB of binary depending on the target; the release packages are built without it. The
 process adapter is left out on purpose: with it, the configuration can name a program for the
 service to start. The sizes of the builds are kept within the budgets
 of [`footprint.toml`](../footprint.toml).
