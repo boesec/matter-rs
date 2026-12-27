@@ -50,6 +50,8 @@ pub(crate) mod gate;
 pub(crate) mod interact;
 #[cfg(feature = "ble-transport")]
 pub(crate) mod network_setup;
+#[cfg(test)]
+mod removal_tests;
 pub(crate) mod signal;
 pub(crate) mod state;
 
