@@ -14,14 +14,15 @@ use std::time::Duration;
 
 use matter_rs_adapter_api::Health;
 use matter_rs_adapter_api::controlled::{
-    ControlRequest, ControlledDevice, ControlledHub, SetError, ValueChange,
+    ControlRequest, ControlledDevice, ControlledHub, Measured, Reading, ReadingChange, SetError,
+    ValueChange,
 };
 use matter_rs_adapter_mqtt::discovery;
 use matter_rs_bridge::{Attribute, DeviceEvent, DeviceKind};
 use matter_rs_engine::{ClusterId, CommandId, EndpointId, NodeId, Value};
 use serde_json::{Value as Json, json};
 
-use support::controlled::{Host, device, values};
+use support::controlled::{Host, device, measured, measuring_plug, values};
 use support::{
     Harness, LogCapture, MEASURED, Message, Proxy, TEMPERATURE, TestClient, config, start_broker,
     two_devices,
@@ -1023,4 +1024,180 @@ async fn an_instance_that_does_not_announce_deletes_the_messages_of_its_ids() {
         Harness::start_controlling(config(port, "name = \"a_b\"\n"), Vec::new(), hub.clone()).await;
     harness.wait_health(&Health::Healthy).await;
     wait_retained(port, "homeassistant/#", &[&unrelated]).await;
+}
+
+const PLUG: NodeId = NodeId::new(8);
+
+fn reading(endpoint: u16, reading: Reading, value: Option<Measured>) -> ReadingChange {
+    ReadingChange {
+        endpoint: EndpointId::new(endpoint),
+        reading,
+        value,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_readings_of_a_plug_are_published_when_they_change_and_only_then() {
+    let port = start_broker();
+    let mut watcher = TestClient::connect(port, "watcher").await;
+    watcher.subscribe("matter/status/nodes/#").await;
+    let hub = ControlledHub::new();
+    // What the controller knew when it stopped: the plug drew nothing and could not
+    // measure its voltage; the current and the energies were never reported.
+    hub.put_measured(
+        measuring_plug(8, "Plug", "plug", true),
+        false,
+        values(&[(1, Attribute::OnOff, Value::Bool(true))]),
+        measured(&[(1, Reading::Power, Some(0)), (1, Reading::Voltage, None)]),
+    );
+    hub.set_ready();
+    let harness = Harness::start_controlling(
+        config(port, "ha_discovery = true\n"),
+        Vec::new(),
+        hub.clone(),
+    )
+    .await;
+    harness.wait_health(&Health::Healthy).await;
+
+    // A connection sends the picture in the order of its topics.
+    let power = watcher.expect("matter/status/nodes/plug/1/power").await;
+    assert_eq!(power.val(), json!(0));
+    let first = power.json();
+    assert_eq!(first["ts"], first["lc"]);
+    assert_eq!(
+        watcher
+            .expect("matter/status/nodes/plug/1/voltage")
+            .await
+            .val(),
+        Json::Null
+    );
+    watcher.expect("matter/status/nodes/plug/reachable").await;
+
+    // The device answers and repeats what was known: nothing is published for that. The
+    // next message about the plug's measurements is the one that differs, and it carries
+    // a number beyond what a double holds with every digit.
+    hub.reachable(PLUG, true);
+    hub.readings(
+        PLUG,
+        vec![
+            reading(1, Reading::Power, Some(Some(0))),
+            reading(1, Reading::Voltage, Some(None)),
+        ],
+    );
+    hub.readings(PLUG, vec![reading(1, Reading::Power, Some(Some(0)))]);
+    hub.readings(
+        PLUG,
+        vec![reading(
+            1,
+            Reading::Power,
+            Some(Some(9_007_199_254_740_993)),
+        )],
+    );
+    let measurement = |message: &Message| {
+        message.topic.starts_with("matter/status/nodes/plug/1/")
+            || message.topic.starts_with("matter/status/nodes/plug/2/")
+    };
+    let next = watcher.expect_where("a measurement", measurement).await;
+    assert_eq!(next.topic, "matter/status/nodes/plug/1/power");
+    assert!(
+        next.text().starts_with(r#"{"val":9007199254740993,"ts":"#),
+        "{}",
+        next.text()
+    );
+    let changed = next.json();
+    assert_eq!(changed["ts"], changed["lc"]);
+    assert!(changed["lc"].as_u64() >= first["lc"].as_u64());
+
+    // Readings that were never reported get their topics when they are, on the endpoint
+    // that measures: the plug's own, and the sensor's that is no part.
+    hub.readings(
+        PLUG,
+        vec![
+            reading(1, Reading::Current, Some(Some(-250))),
+            reading(1, Reading::EnergyImported, Some(Some(1_500_000))),
+            reading(2, Reading::EnergyExported, Some(Some(7))),
+        ],
+    );
+    for (topic, value) in [
+        ("matter/status/nodes/plug/1/current", json!(-250)),
+        (
+            "matter/status/nodes/plug/1/energy_imported",
+            json!(1_500_000),
+        ),
+        ("matter/status/nodes/plug/2/energy_exported", json!(7)),
+    ] {
+        let next = watcher.expect_where("a measurement", measurement).await;
+        assert_eq!(next.topic, topic);
+        assert_eq!(next.val(), value);
+        assert!(!is_deletion(&next));
+    }
+
+    // A number becomes null when the device says so, and a reading that is not known any
+    // more loses its topic.
+    hub.readings(
+        PLUG,
+        vec![
+            reading(1, Reading::Power, Some(None)),
+            reading(1, Reading::Voltage, None),
+        ],
+    );
+    // The order of the two inside one change is not part of what is pinned.
+    let mut both = [
+        watcher.expect_where("a measurement", measurement).await,
+        watcher.expect_where("a measurement", measurement).await,
+    ];
+    both.sort_by(|a, b| a.topic.cmp(&b.topic));
+    assert_eq!(both[0].topic, "matter/status/nodes/plug/1/power");
+    assert_eq!(both[0].val(), Json::Null);
+    assert_eq!(both[1].topic, "matter/status/nodes/plug/1/voltage");
+    assert!(is_deletion(&both[1]));
+
+    // Switching the plug publishes the switch and none of the measurements again.
+    hub.values(
+        PLUG,
+        vec![change(
+            EndpointId::new(1),
+            Attribute::OnOff,
+            Some(Value::Bool(false)),
+        )],
+    );
+    let next = watcher.expect_where("a measurement", measurement).await;
+    assert_eq!(next.topic, "matter/status/nodes/plug/1/on_off");
+
+    let held = wait_held(port, "matter/status/nodes/#", |held| held.len() == 6).await;
+    let topics: Vec<&str> = held.iter().map(|(topic, _)| topic.as_str()).collect();
+    assert_eq!(
+        topics,
+        [
+            "matter/status/nodes/plug/1/current",
+            "matter/status/nodes/plug/1/energy_imported",
+            "matter/status/nodes/plug/1/on_off",
+            "matter/status/nodes/plug/1/power",
+            "matter/status/nodes/plug/2/energy_exported",
+            "matter/status/nodes/plug/reachable",
+        ]
+    );
+
+    // Home Assistant is told about the sensors beside the switch, under the ids the
+    // switch always had.
+    let topic = discovery::config_topic("homeassistant", "matter", PLUG);
+    let announced = retained(port, "discovery", &topic).await;
+    let document: Json = serde_json::from_str(&announced[0].1).expect("a discovery message");
+    assert_eq!(
+        document["components"]["e1_switch"]["unique_id"],
+        "matter-rs_matter_node_8_e1_switch"
+    );
+    assert_eq!(
+        document["components"]["e1_power"]["state_topic"],
+        "matter/status/nodes/plug/1/power"
+    );
+    assert_eq!(
+        document["components"]["e2_energy_exported"]["state_class"],
+        "total_increasing"
+    );
+
+    // A device that leaves takes its measurements with it.
+    hub.remove(PLUG);
+    wait_retained(port, "matter/status/nodes/#", &[]).await;
+    harness.shutdown().await;
 }

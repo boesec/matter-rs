@@ -2,7 +2,8 @@
 //! controller on the broker. The input is a stored structure of a node (whatever a device
 //! could report about itself), then a `set` topic and its payload.
 //!
-//! From the structure the parts of the node are described, its status items computed and
+//! From the structure the parts of the node are described, its electrical readings read
+//! from whatever it reported for them, its status items computed and
 //! its Home Assistant discovery message built, in both payload forms; the `set` message is
 //! read against every part. None of it may panic, every topic stays below the node's own
 //! level, and a discovery message is a document that can be written.
@@ -18,7 +19,7 @@
 use std::collections::BTreeMap;
 
 use libfuzzer_sys::fuzz_target;
-use matter_rs_adapter_api::controlled::{ControlledDevice, ControlledState, reverse};
+use matter_rs_adapter_api::controlled::{ControlledDevice, ControlledState, readings, reverse};
 use matter_rs_adapter_mqtt::{discovery, nodes};
 use matter_rs_engine::NodeId;
 
@@ -49,6 +50,24 @@ fuzz_target!(|data: &[u8]| {
         }
         nodes::fuzz_set(part, message);
     }
+    // Whatever the device reported, of any shape, is read as a reading or as nothing.
+    for value in reported.values() {
+        readings::fuzz_read(value);
+    }
+    let meters = readings::meters(&structure, |endpoint, cluster, attribute| {
+        reported.get(&(endpoint, cluster, attribute))
+    });
+    let mut measured = BTreeMap::new();
+    for meter in &meters {
+        for reading in &meter.readings {
+            let value = meter.value(*reading, |cluster, id| {
+                reported.get(&(meter.endpoint, cluster, id))
+            });
+            if let Some(value) = value {
+                measured.insert((meter.endpoint, *reading), value);
+            }
+        }
+    }
     let state = ControlledState {
         device: ControlledDevice {
             node: NodeId::new(7),
@@ -58,13 +77,29 @@ fuzz_target!(|data: &[u8]| {
             set_allowed: true,
             parts,
             not_exposed,
+            meters,
         }
         .into(),
         reachable: true,
         values,
+        readings: measured,
     };
 
     let status = nodes::status_of(&state);
+    // A reading is published as the integer it is, or as null.
+    for ((endpoint, reading), value) in &state.readings {
+        let topic = format!(
+            "nodes/node/{}/{}",
+            endpoint.raw(),
+            nodes::reading_item(*reading)
+        );
+        let (_, json) = status
+            .iter()
+            .find(|(published, _)| *published == topic)
+            .expect("a reading that is known is published");
+        assert_eq!(json.as_i64(), *value);
+        assert_eq!(json.is_null(), value.is_none());
+    }
     assert_eq!(status[0].0, "nodes/node/reachable");
     for (topic, _) in &status {
         assert!(topic.starts_with("nodes/node/"), "{topic}");

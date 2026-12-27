@@ -1960,6 +1960,7 @@ mod controlled {
             set_allowed: true,
             parts,
             not_exposed,
+            meters: Vec::new(),
         }
     }
 

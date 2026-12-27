@@ -159,6 +159,7 @@ impl Outward {
             set_allowed: exposure.set_allowed,
             parts,
             not_exposed,
+            meters: Vec::new(),
         };
         (device, values)
     }

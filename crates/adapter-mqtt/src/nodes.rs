@@ -7,6 +7,7 @@
 //! |---|---|---|
 //! | `<name>/status/nodes/<node>/reachable` | yes | whether the device answers |
 //! | `<name>/status/nodes/<node>/<endpoint>/<item>` | yes | a value of a part, in the unit of the item |
+//! | `<name>/status/nodes/<node>/<endpoint>/<reading>` | yes | what the endpoint measures: `power`, `voltage`, `current`, `energy_imported`, `energy_exported` |
 //! | `<name>/status/nodes/<node>/<endpoint>/action` | no | what a button did: `press`, `multi-press-<n>`, `long-press`, `long-release` |
 //! | `<name>/set/nodes/<node>/<endpoint>/<item>` | – | a value to set, plain or `{"val": ...}` |
 //!
@@ -32,8 +33,19 @@
 //!
 //! A `system_mode` the device reports that is none of `off`, `auto`, `cool`, `heat` is
 //! published as `null`: the item has no word for it.
+//!
+//! # Readings
+//!
+//! What a device measures of its electricity
+//! ([`readings`](matter_rs_adapter_api::controlled::readings)) is published below the
+//! endpoint that measures, which may be a part (a plug that measures) or an endpoint
+//! that has no other item (an electrical sensor of its own). A reading is an integer in
+//! the unit of its cluster (mW, mV, mA, mWh), written out in full whatever its size: a
+//! signed 64-bit number is never rounded here. It cannot be set.
 
-use matter_rs_adapter_api::controlled::{ControlledPart, ControlledSet, ControlledState};
+use matter_rs_adapter_api::controlled::{
+    ControlledPart, ControlledSet, ControlledState, Measured, Reading,
+};
 use matter_rs_bridge::{Attribute, DeviceKind};
 use matter_rs_engine::{EndpointId, Value};
 use serde_json::Value as Json;
@@ -50,6 +62,26 @@ pub const REACHABLE: &str = "reachable";
 
 /// The item a button's actions are published on.
 pub const ACTION: &str = "action";
+
+/// The item a reading is published on.
+#[must_use]
+pub const fn reading_item(reading: Reading) -> &'static str {
+    match reading {
+        Reading::Power => "power",
+        Reading::Voltage => "voltage",
+        Reading::Current => "current",
+        Reading::EnergyImported => "energy_imported",
+        Reading::EnergyExported => "energy_exported",
+        // A reading added later is published when this table names its item.
+        _ => "",
+    }
+}
+
+/// The JSON value of a reading: the integer as it is, with every digit, or null.
+#[must_use]
+pub fn json_of_reading(value: Measured) -> Json {
+    value.map_or(Json::Null, Json::from)
+}
 
 /// The items a part of a node has: the ones of its kind whose attribute the device serves,
 /// and the `command` of a window covering.
@@ -130,8 +162,8 @@ pub fn part_topic(topic: &str, endpoint: EndpointId, item: &str) -> String {
 }
 
 /// The retained status items of a node, as topics below `<name>/status/` with their
-/// values: `reachable` and every item of every part whose value is known. Nothing for a
-/// node that is not mirrored.
+/// values: `reachable`, every item of every part whose value is known, and every reading
+/// of every meter that is known. Nothing for a node that is not mirrored.
 #[must_use]
 pub fn status_of(state: &ControlledState) -> Vec<(String, Json)> {
     let device = &state.device;
@@ -153,6 +185,20 @@ pub fn status_of(state: &ControlledState) -> Vec<(String, Json)> {
                 .and_then(|value| json_of(item, value));
             if let Some(json) = json {
                 items.push((part_topic(&device.topic, part.endpoint, item.item), json));
+            }
+        }
+    }
+    for meter in &device.meters {
+        for reading in &meter.readings {
+            let item = reading_item(*reading);
+            let Some(value) = state.readings.get(&(meter.endpoint, *reading)) else {
+                continue;
+            };
+            if !item.is_empty() {
+                items.push((
+                    part_topic(&device.topic, meter.endpoint, item),
+                    json_of_reading(*value),
+                ));
             }
         }
     }
