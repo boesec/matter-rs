@@ -61,7 +61,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use matter_rs_engine::testing::block_on;
+// The loops of this program wait for events for as long as nothing happens.
+use matter_rs_engine::testing::block_on_unbounded as block_on;
 use matter_rs_engine::{
     Attestation, AttestationFindingKind, AttestationPolicy, AttestationTrust, AttributeId,
     AttributeOutcome, AttributeWrite, ClusterId, CommandId, CommandPath, CommissionableFilter,

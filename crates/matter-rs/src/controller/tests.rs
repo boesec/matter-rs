@@ -5,6 +5,7 @@
 //! clock of its own, which a test moves where a device is to take its time.
 
 use std::io;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -796,6 +797,34 @@ async fn a_storage_that_refuses_writes_is_reported_and_the_controller_goes_on() 
     host.stop().await;
 }
 
+/// Names the test that a process was started for, which then runs it.
+const ALONE: &str = "MATTER_RS_TEST_ALONE";
+
+/// Whether the test `name` of this module is to run here, in a process that runs nothing else.
+/// Elsewhere this runs the test binary once more for that one test, fails when the test fails
+/// there, and says no.
+///
+/// For the tests that read what was logged: whether a log statement is on is remembered for
+/// the whole process, and a test beside them that reaches a statement first can leave it
+/// switched off.
+fn runs_alone(name: &str) -> bool {
+    if std::env::var_os(ALONE).is_some_and(|started_for| started_for == name) {
+        return true;
+    }
+    let module = module_path!();
+    let module = module.split_once("::").map_or(module, |(_, path)| path);
+    let output = Command::new(std::env::current_exe().expect("the test binary"))
+        .args([&format!("{module}::{name}"), "--exact", "--nocapture"])
+        .env(ALONE, name)
+        .output()
+        .expect("the test binary starts");
+    let said = String::from_utf8_lossy(&output.stdout);
+    print!("{said}{}", String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "{name} failed, see above");
+    assert!(said.contains("1 passed"), "{name} did not run");
+    false
+}
+
 /// The lines the controller logs while the test runs, down to the finest level.
 #[derive(Clone, Default)]
 struct Lines(Arc<Mutex<Vec<u8>>>);
@@ -816,6 +845,9 @@ impl io::Write for Lines {
 
 #[tokio::test(start_paused = true)]
 async fn the_log_names_nodes_and_steps_and_never_a_code_or_a_value() {
+    if !runs_alone("the_log_names_nodes_and_steps_and_never_a_code_or_a_value") {
+        return;
+    }
     const CANARY: &str = "canary-label-7f3a";
     let lines = Lines::default();
     let subscriber = {
@@ -1331,6 +1363,9 @@ async fn an_administrator_that_changed_meanwhile_is_not_removed() {
 
 #[tokio::test(start_paused = true)]
 async fn the_codes_of_a_window_are_in_its_answer_and_nowhere_else() {
+    if !runs_alone("the_codes_of_a_window_are_in_its_answer_and_nowhere_else") {
+        return;
+    }
     let lines = Lines::default();
     let subscriber = {
         let lines = lines.clone();
