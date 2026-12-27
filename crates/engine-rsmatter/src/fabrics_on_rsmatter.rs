@@ -160,12 +160,10 @@ impl Link<'_> {
 
         let mut rcac_buffer = [0_u8; 1024];
         let mut roots = RcacGenerator::new(&mut rcac_buffer);
-        let (root_key, rcac): (CanonPkcSecretKey, &[u8]) = roots
-            .generate(&crypto, fabric_id, VALID_FOREVER)
-            .map_err(Into::<Error>::into)?;
+        let (root_key, rcac): (CanonPkcSecretKey, &[u8]) =
+            roots.generate(&crypto, fabric_id, VALID_FOREVER)?;
         let mut noc_buffer = [0_u8; 1024];
-        let mut nocs = NocGenerator::create(root_key.reference(), rcac, &[], &mut noc_buffer)
-            .map_err(Into::<Error>::into)?;
+        let mut nocs = NocGenerator::create(root_key.reference(), rcac, &[], &mut noc_buffer)?;
 
         let nonce = [7_u8; 32];
         let handle = self
@@ -182,8 +180,7 @@ impl Link<'_> {
             let response = handle.response()?;
             let elements = response.nocsr_elements()?;
             let csr = OctetStr::from_tlv(&TLVElement::new(elements.0).structure()?.ctx(1)?)?;
-            nocs.generate(&crypto, csr.0, node_id(fabric_id), &[], VALID_FOREVER)
-                .map_err(Into::<Error>::into)?
+            nocs.generate(&crypto, csr.0, node_id(fabric_id), &[], VALID_FOREVER)?
         };
         handle.complete().await?;
 
