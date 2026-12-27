@@ -54,12 +54,17 @@ pub fn status_of(code: &str) -> StatusCode {
         | "admin_changed"
         | "topic_taken" => StatusCode::CONFLICT,
         "exposure_changed" => StatusCode::PRECONDITION_FAILED,
-        "invalid_pairing_code" => StatusCode::UNPROCESSABLE_ENTITY,
+        // The request is well formed and cannot be carried out as it is: a pairing code that
+        // is none, a device that needs a network the request did not name.
+        "invalid_pairing_code" | "network_credentials_missing" => StatusCode::UNPROCESSABLE_ENTITY,
         // A device of the controller answered and refused.
-        "device_refused" => StatusCode::BAD_GATEWAY,
-        "controller_unavailable" | "stopping" | "busy" => StatusCode::SERVICE_UNAVAILABLE,
+        "device_refused" | "network_refused" => StatusCode::BAD_GATEWAY,
+        // Bluetooth can come back without a restart, like the controller itself.
+        "controller_unavailable" | "stopping" | "busy" | "bluetooth_unavailable" => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
         // The controller, or a device of it, did not answer.
-        "timeout" | "node_unreachable" => StatusCode::GATEWAY_TIMEOUT,
+        "timeout" | "node_unreachable" | "device_not_found" => StatusCode::GATEWAY_TIMEOUT,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -503,6 +508,13 @@ mod tests {
             ("device_refused", StatusCode::BAD_GATEWAY),
             ("node_unreachable", StatusCode::GATEWAY_TIMEOUT),
             ("internal", StatusCode::INTERNAL_SERVER_ERROR),
+            ("bluetooth_unavailable", StatusCode::SERVICE_UNAVAILABLE),
+            ("device_not_found", StatusCode::GATEWAY_TIMEOUT),
+            (
+                "network_credentials_missing",
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            ("network_refused", StatusCode::BAD_GATEWAY),
             (
                 "a code of a later version",
                 StatusCode::INTERNAL_SERVER_ERROR,
