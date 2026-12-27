@@ -35,3 +35,7 @@ Desktop.ini
 /tests/interop/.ruff_cache/
 /tests/interop/.venv/
 /tests/interop/containers/matterjs/node_modules/
+
+# Local secrets, such as setup codes of test devices
+.env
+.env.*
