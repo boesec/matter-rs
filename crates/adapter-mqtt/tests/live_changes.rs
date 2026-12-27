@@ -6,6 +6,8 @@
 //! The adapter talks to the broker through a tap that records every topic it subscribes and
 //! unsubscribes, so a test sees what a change asked the broker for, and what it did not.
 
+#![cfg(feature = "role-bridge")]
+
 mod support;
 
 use std::sync::Arc;

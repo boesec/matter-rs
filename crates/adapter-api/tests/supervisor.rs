@@ -3,6 +3,8 @@
 //! Every test runs on a paused tokio clock: backoff delays and stop timeouts take no real time,
 //! and a condition that never comes true fails at its timeout instead of hanging the suite.
 
+#![cfg(feature = "testing")]
+
 use std::future::Future;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, Once, PoisonError};

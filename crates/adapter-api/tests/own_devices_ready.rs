@@ -2,6 +2,8 @@
 //! one that has no definitions from the configuration, and knows from elsewhere what was
 //! there before the restart. On the fake engine, with a paused clock.
 
+#![cfg(all(feature = "std", feature = "role-bridge"))]
+
 use std::sync::Arc;
 use std::time::Duration;
 

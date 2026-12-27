@@ -6,6 +6,8 @@
 //! awaited. A value that may be null is never awaited; one that may not is awaited until the
 //! source has reported it, in this run of the bridge or in an earlier one.
 
+#![cfg(feature = "role-bridge")]
+
 mod support;
 
 use std::sync::Arc;

@@ -6,6 +6,8 @@
 //! Every test has a base topic of its own: the log capture is one for the process, and the
 //! topic is how a test finds its lines.
 
+#![cfg(feature = "role-bridge")]
+
 mod support;
 
 use std::time::Duration;

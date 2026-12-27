@@ -5,6 +5,8 @@
 //! Reachable means: the broker connection is up, the source is available and, when the mapping
 //! names one, the device's own availability topic says so.
 
+#![cfg(feature = "role-bridge")]
+
 mod support;
 
 use std::time::Duration;

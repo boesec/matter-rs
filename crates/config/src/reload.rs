@@ -376,7 +376,7 @@ mod tests {
         assert!(diff.restart_required.is_empty());
     }
 
-    #[cfg(feature = "adapter-mqtt")]
+    #[cfg(all(feature = "adapter-mqtt", feature = "role-bridge"))]
     mod devices {
         use super::{Changes, NODE, diff, ids};
 
@@ -617,7 +617,7 @@ mod tests {
 
     /// The derived limit follows the devices and is no key of the file: only a changed
     /// `max_endpoints` is reported.
-    #[cfg(feature = "adapter-mqtt")]
+    #[cfg(all(feature = "adapter-mqtt", feature = "role-bridge"))]
     #[test]
     fn a_derived_limit_that_moves_with_the_devices_needs_no_restart() {
         let running = format!(

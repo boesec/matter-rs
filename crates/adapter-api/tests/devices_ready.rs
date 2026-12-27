@@ -4,6 +4,8 @@
 //! The clock is paused, so the time limits take no real time, and what is asserted about them
 //! is exact.
 
+#![cfg(all(feature = "std", feature = "role-bridge"))]
+
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, Once, PoisonError};
 use std::time::Duration;
