@@ -682,12 +682,18 @@ fn a_lamp_is_commissioned_through_the_bluetooth_service_of_linux() {
 #[cfg(all(feature = "ble", target_os = "linux"))]
 const LAMP_DIRECTORY: &str = "MATTER_RS_TEST_LAMP_DIR";
 
+/// The kind of network the lamp below asks for: `thread`, or `wifi`, which it also is
+/// without the variable.
+#[cfg(all(feature = "ble", target_os = "linux"))]
+const LAMP_NETWORK: &str = "MATTER_RS_TEST_LAMP_NETWORK";
+
 /// The lamp of the test above on its own, for a controller in another process: the service
 /// binary, which the interoperability harness operates through its command line and its
 /// management API. The lamp advertises on the adapter `hci0` of the `bluezoo` on the bus of
 /// the environment, writes the text of its QR code into the file `code` of the directory the
 /// environment names, and stays until a file `stop` appears there. It passes when it was
-/// commissioned by then: it is on its network and holds a fabric.
+/// commissioned by then: it is on its network and holds a fabric. The network it asks for is
+/// the Wi-Fi network of its world, or the Thread network when the environment says so.
 #[cfg(all(feature = "ble", target_os = "linux"))]
 #[test]
 #[ignore = "needs bluezoo on a private bus (MATTER_RS_TEST_BLUEZ_BUS), a directory (MATTER_RS_TEST_LAMP_DIR) and a controller"]
@@ -703,10 +709,15 @@ fn a_lamp_waits_on_the_bluetooth_service_of_linux_for_a_controller() {
     let directory = PathBuf::from(
         std::env::var(LAMP_DIRECTORY).unwrap_or_else(|_| panic!("{LAMP_DIRECTORY} is not set")),
     );
+    let network = match std::env::var(LAMP_NETWORK).as_deref() {
+        Err(_) | Ok("wifi") => LightNetwork::Wifi,
+        Ok("thread") => LightNetwork::Thread,
+        Ok(other) => panic!("{LAMP_NETWORK} is `wifi` or `thread`, not {other:?}"),
+    };
     let lamp = BluetoothLamp::on_bluez(
         &Air::new(),
         LampKind {
-            network: LightNetwork::Wifi,
+            network,
             drops_link: false,
             slow: false,
         },
