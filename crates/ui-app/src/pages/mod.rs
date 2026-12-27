@@ -18,6 +18,7 @@ use matter_rs_ui_core::editor::{Editor, Level};
 use matter_rs_ui_core::qr::Modules;
 use matter_rs_ui_core::text::Tone;
 use serde::de::DeserializeOwned;
+use web_sys::js_sys::Date;
 
 pub(crate) use config::ConfigPage;
 pub(crate) use controller::ControllerPage;
@@ -30,6 +31,12 @@ use crate::session::Session;
 
 /// How often a page that shows the state of the service asks for it again.
 const REFRESH: Duration = Duration::from_secs(5);
+
+/// The clock of the browser, since the Unix epoch. Not the time since the page was loaded: that
+/// one may stand still while the machine sleeps.
+fn now() -> Duration {
+    Duration::try_from_secs_f64(Date::now() / 1000.0).unwrap_or_default()
+}
 
 /// What a page shows of something it asked the service for: nothing yet, the answer, or why
 /// there is none.
