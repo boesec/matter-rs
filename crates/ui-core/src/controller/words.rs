@@ -202,14 +202,18 @@ pub fn problems(controller: &Controller) -> Vec<String> {
 #[must_use]
 pub fn step(name: &str) -> &str {
     match name {
-        "discovering" => "Looking for the device on the network",
+        "discovering" => "Looking for the device",
+        "connecting-bluetooth" => "Connecting to the device over Bluetooth",
         "establishing-pase" => "Opening a session with the pairing code",
+        "waiting-for-busy-device" => "Waiting for the device, which another controller keeps busy",
         "reading-device-info" => "Reading what the device is",
         "arming-fail-safe" => "Arming the fail-safe of the device",
         "requesting-attestation" => "Asking for the device attestation",
         "verifying-attestation" => "Verifying the device attestation",
         "requesting-csr" => "Asking for the certificate request",
         "installing-credentials" => "Installing the credentials of the fabric",
+        "configuring-network" => "Giving the device its network",
+        "joining-network" => "Telling the device to join the network",
         "finding-operational" => "Finding the device on the fabric",
         "establishing-case" => "Opening a session on the fabric",
         "completing" => "Completing the commissioning",
@@ -246,18 +250,38 @@ fn ending(error: &CommissioningError, state: &str) -> String {
     match error.code.as_deref() {
         Some("invalid_pairing_code") => said("the code is no Matter pairing code"),
         Some("commissioning_failed") => {
-            let mut text = said("the commissioning failed");
+            let mut text = match failed_step(error.step.as_deref(), message) {
+                Some(named) => full(&named),
+                None => said("the commissioning failed"),
+            };
             text.push_str(match error.step.as_deref() {
                 Some("discovering") => {
                     " Check that the code belongs to the device, that the device is in pairing \
-                     mode and that it is on this network."
+                     mode and that it is on this network or within reach of Bluetooth."
+                }
+                Some("connecting-bluetooth") => {
+                    " Check that the device is in pairing mode and close to the machine with the \
+                     Bluetooth radio."
                 }
                 Some("establishing-pase") => " Check that the code belongs to the device.",
+                Some("waiting-for-busy-device") => {
+                    " Finish or cancel what the other controller is doing with the device first."
+                }
+                Some("configuring-network" | "joining-network") => {
+                    " Check that the network the device was to join is within its reach, and what \
+                     the configuration says about it."
+                }
                 _ => "",
             });
             text.push_str(" The device can be commissioned again.");
             text
         }
+        Some("network_credentials_missing") => format!(
+            "{} This page cannot name a network: set `controller.wifi` in the configuration (a \
+             Thread network is imported with `matter-rs thread import`), or commission from the \
+             command line.",
+            said("the device needs a network and none was given")
+        ),
         Some("attestation_rejected") => format!(
             "{} The device was not commissioned: the findings below are not accepted. For a \
              development device, `controller.attestation.accept` in the configuration lists the \
@@ -282,6 +306,15 @@ fn ending(error: &CommissioningError, state: &str) -> String {
             "the commissioning {state}; the service does not say why"
         )),
     }
+}
+
+/// The message of a failed commissioning with the step said in words. The service names the
+/// step by its internal name; `None` when it did not, or when the step is not known here.
+fn failed_step(name: Option<&str>, message: &str) -> Option<String> {
+    let name = name?;
+    let words = step(name);
+    let reason = message.strip_prefix(&format!("the commissioning failed while {name}: "))?;
+    (words != name).then(|| format!("the commissioning failed at the step “{words}”: {reason}"))
 }
 
 /// What is said when the service forgot the commissioning the page followed.
@@ -771,16 +804,8 @@ mod tests {
     fn steps_are_worded_and_unknown_ones_shown_as_they_came() {
         for name in [
             "discovering",
-            "establishing-pase",
-            "reading-device-info",
-            "arming-fail-safe",
-            "requesting-attestation",
-            "verifying-attestation",
-            "requesting-csr",
-            "installing-credentials",
-            "finding-operational",
-            "establishing-case",
-            "completing",
+            "connecting-bluetooth",
+            "waiting-for-busy-device",
         ] {
             assert_ne!(step(name), name);
         }
@@ -852,6 +877,56 @@ mod tests {
         );
         assert_eq!(other("running").1, Tone::Warning);
         assert!(other("paused").0.contains("“paused”"));
+    }
+
+    #[test]
+    fn a_failure_at_a_newer_step_says_what_to_do() {
+        let at = |step: &str| {
+            ended(
+                "failed",
+                &json!({"code": "commissioning_failed", "message": "it failed", "step": step}),
+            )
+        };
+        assert!(at("connecting-bluetooth").contains("close to the machine"));
+        assert!(at("waiting-for-busy-device").contains("the other controller"));
+        for step in ["configuring-network", "joining-network"] {
+            assert!(at(step).contains("within its reach"), "{step}");
+        }
+        let missing = ended(
+            "failed",
+            &json!({"code": "network_credentials_missing", "message": "none was given"}),
+        );
+        assert!(missing.starts_with("None was given. "), "{missing}");
+        assert!(missing.contains("`controller.wifi`"), "{missing}");
+    }
+
+    #[test]
+    fn the_step_in_the_message_of_a_failure_is_said_in_words() {
+        let said = |step: &str, message: &str| {
+            ended(
+                "failed",
+                &json!({"code": "commissioning_failed", "message": message, "step": step}),
+            )
+        };
+        assert!(
+            said(
+                "waiting-for-busy-device",
+                "the commissioning failed while waiting-for-busy-device: still busy"
+            )
+            .starts_with(
+                "The commissioning failed at the step “Waiting for the device, which another \
+                 controller keeps busy”: still busy."
+            )
+        );
+        // A step of a later service, and a message of another shape, stay as they came.
+        assert!(
+            said(
+                "updating-firmware",
+                "the commissioning failed while updating-firmware: no"
+            )
+            .starts_with("The commissioning failed while updating-firmware: no.")
+        );
+        assert!(said("completing", "gone").starts_with("Gone. "));
     }
 
     #[test]
