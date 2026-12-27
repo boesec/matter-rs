@@ -390,6 +390,14 @@ impl Light {
         }
     }
 
+    /// The Matter port of the running light.
+    pub(crate) fn port(&self) -> u16 {
+        self.state
+            .engine
+            .local_port()
+            .expect("a running light has a port")
+    }
+
     /// The running node of the light.
     pub(crate) fn node(&self) -> Arc<dyn Running> {
         lock(&self.state.node).clone().expect("the light runs")

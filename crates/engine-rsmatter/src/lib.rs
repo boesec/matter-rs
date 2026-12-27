@@ -1110,6 +1110,8 @@ mod flood_on_rsmatter;
 #[cfg(all(test, feature = "groups"))]
 mod groups_on_rsmatter;
 mod handler;
+#[cfg(all(test, feature = "controller"))]
+mod handshakes_on_rsmatter;
 mod hold;
 mod matter;
 #[cfg(feature = "groups")]
@@ -1120,6 +1122,7 @@ mod pairing;
 mod receive;
 #[cfg(all(test, feature = "controller"))]
 mod reconnect_on_rsmatter;
+mod respond;
 #[cfg(all(test, feature = "controller"))]
 mod restart_on_rsmatter;
 mod sorted;
@@ -1144,3 +1147,5 @@ pub use error::{Error, RsMatterError};
 #[doc(hidden)]
 pub use node::fuzz_stored_subscriptions;
 pub use pairing::pairing_info_for;
+#[doc(hidden)]
+pub use respond::fuzz_session_start;
