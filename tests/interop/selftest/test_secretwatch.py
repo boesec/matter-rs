@@ -3,7 +3,13 @@ codes the service made itself, which the harness learns only afterwards."""
 
 from __future__ import annotations
 
-from harness.controllerservice import SecretWatch, window_codes
+import logging
+from pathlib import Path
+
+import pytest
+
+from harness.config import HarnessConfig
+from harness.controllerservice import ControllerService, ControllerSettings, SecretWatch, window_codes
 from harness.redact import MASK, Redactor
 
 
@@ -34,3 +40,27 @@ def test_only_the_answer_to_an_opened_window_carries_codes() -> None:
     assert window_codes({"manual_code": 5}) == []
     assert window_codes(["21987604431"]) == []
     assert window_codes(None) == []
+
+
+def test_a_secret_among_the_arguments_of_a_command_is_not_logged(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    # `echo` stands in for the program: it also answers with its arguments.
+    service = ControllerService(
+        Path("/bin/echo"),
+        HarnessConfig.from_env({}),
+        tmp_path / "work",
+        logs,
+        Redactor(["name-of-a-network"]),
+        logging.getLogger("selftest"),
+        ControllerSettings(),
+    )
+    with caplog.at_level(logging.INFO, logger="selftest"):
+        service.nodes("commission", "--wifi-ssid", "name-of-a-network")
+        service.start_nodes("commission", "--wifi-ssid", "name-of-a-network").communicate(timeout=30)
+    written = (logs / "controller-service-nodes.log").read_text(encoding="utf-8")
+    assert f"$ nodes commission --wifi-ssid {MASK}\n" in written
+    assert "name-of-a-network" not in written + caplog.text
+    assert caplog.text.count(MASK) == 2
