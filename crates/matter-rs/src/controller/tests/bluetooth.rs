@@ -188,11 +188,15 @@ async fn without_a_radio_the_network_goes_on_and_bluetooth_alone_names_the_reaso
 
     let commissioned = run(&service, commission(&on_network, None, None)).await;
     assert_eq!(commissioned["state"], "succeeded", "{commissioned}");
-    let failed = run(&service, commission(&in_range, Some(Over::Bluetooth), None)).await;
-    assert_eq!(failed["state"], "failed", "{failed}");
-    assert_eq!(failed["error"]["code"], "bluetooth_unavailable", "{failed}");
-    assert_eq!(failed["error"]["reason"], "no-adapter", "{failed}");
-    assert_eq!(failed["steps"], json!([]), "{failed}");
+    // Bluetooth alone is refused before a commissioning begins: the last one stays the last.
+    let refused = service
+        .call(commission(&in_range, Some(Over::Bluetooth), None))
+        .await
+        .expect_err("no radio");
+    assert_eq!(refused.code, ErrorCode::BluetoothUnavailable);
+    assert_eq!(refused.details["reason"], "no-adapter");
+    let state = service.state().await;
+    assert_eq!(state["commissioning"]["id"], commissioned["id"], "{state}");
 
     // The adapter is plugged in: the same request works, without a restart.
     world.fake.set_bluetooth(BluetoothState::Ready);

@@ -802,8 +802,8 @@ impl ControllerService {
     /// [`ErrorCode::TooManyNodes`] when the registry is full, [`ErrorCode::Storage`] when no
     /// node id can be recorded, [`ErrorCode::TopicTaken`] and [`ErrorCode::InvalidRequest`]
     /// for a topic name that another node has or that is none,
-    /// [`ErrorCode::BluetoothUnavailable`] for Bluetooth alone where it is not built or not
-    /// switched on; nothing was sent to any device then.
+    /// [`ErrorCode::BluetoothUnavailable`] for Bluetooth alone where it is not built, not
+    /// switched on or cannot be used right now; nothing was sent to any device then.
     pub(crate) async fn commission(&self, order: Order) -> Result<Arc<Commissioning>, Failure> {
         let Order {
             code,
@@ -831,6 +831,13 @@ impl ControllerService {
         options
             .check()
             .map_err(|error| Failure::new(ErrorCode::InvalidRequest, error.to_string()))?;
+        // Bluetooth alone without a radio cannot find anything: said at once, not as the end
+        // of a commissioning that looked for nothing.
+        if matches!(search, SearchOver::Bluetooth)
+            && let Some((reason, message)) = self.radio_unavailable().await
+        {
+            return Err(bluetooth_unavailable(reason, message));
+        }
         self.ask(|reply| Op::Commission {
             code,
             label,
@@ -922,17 +929,11 @@ impl ControllerService {
         }
     }
 
-    /// Whether Bluetooth can be used right now, and why not: what the build and the
-    /// configuration say, and for a radio that is switched on what the engine finds when it
-    /// asks the system at this moment.
-    async fn bluetooth(&self) -> Value {
-        let settings = &self.shared.settings;
-        let (adapter, enabled) = match &settings.radio {
-            Radio::Enabled { adapter } => (adapter.clone(), true),
-            _ => (None, false),
-        };
-        let unavailable = match (settings.radio.off(), &self.controller) {
-            (Some((reason, message)), _) => Some((reason, message)),
+    /// Why Bluetooth cannot be used right now, as a reason and what to do about it; `None`
+    /// when it can. The radio is asked every time: it can come and go while the service runs.
+    async fn radio_unavailable(&self) -> Option<(&'static str, &'static str)> {
+        match (self.shared.settings.radio.off(), &self.controller) {
+            (Some(off), _) => Some(off),
             (None, None) => Some(("failed", "the controller is not running")),
             (None, Some(controller)) => {
                 match tokio::time::timeout(BLUETOOTH_PROBE_TIMEOUT, controller.bluetooth()).await {
@@ -947,7 +948,19 @@ impl ControllerService {
                     )),
                 }
             }
+        }
+    }
+
+    /// Whether Bluetooth can be used right now, and why not: what the build and the
+    /// configuration say, and for a radio that is switched on what the engine finds when it
+    /// asks the system at this moment.
+    async fn bluetooth(&self) -> Value {
+        let settings = &self.shared.settings;
+        let (adapter, enabled) = match &settings.radio {
+            Radio::Enabled { adapter } => (adapter.clone(), true),
+            _ => (None, false),
         };
+        let unavailable = self.radio_unavailable().await;
         json!({
             "enabled": enabled,
             "adapter": adapter,
