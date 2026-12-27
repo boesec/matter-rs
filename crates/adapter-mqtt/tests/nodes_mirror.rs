@@ -468,6 +468,66 @@ async fn a_set_reaches_the_device_and_is_never_echoed() {
     harness.shutdown().await;
 }
 
+/// A `level` set while the lamp is off asks the device to switch on with that level; what
+/// the lamp then reports is published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_level_set_while_the_lamp_is_off_switches_it_on() {
+    let port = start_broker();
+    let mut watcher = TestClient::connect(port, "watcher").await;
+    watcher.subscribe("on/status/nodes/#").await;
+    let sender = TestClient::connect(port, "sender").await;
+    let (hub, host) = hub_with_hall();
+    let harness =
+        Harness::start_controlling(config(port, "name = \"on\"\n"), Vec::new(), hub.clone()).await;
+    harness.wait_health(&Health::Healthy).await;
+    assert_eq!(
+        watcher.expect("on/status/nodes/hall/1/on_off").await.val(),
+        json!(false)
+    );
+
+    sender
+        .publish("on/set/nodes/hall/1/level", "77", false)
+        .await;
+    wait_asked(&harness, &host, 1).await;
+    // MoveToLevelWithOnOff (0x04) with the level, and no command besides it.
+    let asked = host.asked();
+    assert_eq!(asked.len(), 1);
+    let [
+        ControlRequest::Invoke {
+            cluster,
+            command,
+            fields: Value::Struct(fields),
+            ..
+        },
+    ] = &asked[0].1[..]
+    else {
+        panic!("one command: {asked:#?}");
+    };
+    assert_eq!(
+        (*cluster, *command),
+        (ClusterId::new(0x0008), CommandId::new(0x04))
+    );
+    assert_eq!(fields[0], (0, Value::U8(77)));
+
+    // The lamp takes it and reports both.
+    hub.values(
+        HALL,
+        vec![
+            change(LAMP, Attribute::OnOff, Some(Value::Bool(true))),
+            change(LAMP, Attribute::CurrentLevel, Some(Value::U8(77))),
+        ],
+    );
+    assert_eq!(
+        watcher.expect("on/status/nodes/hall/1/on_off").await.val(),
+        json!(true)
+    );
+    assert_eq!(
+        watcher.expect("on/status/nodes/hall/1/level").await.val(),
+        json!(77)
+    );
+    harness.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn renaming_hiding_and_removing_a_node_delete_its_items() {
     let port = start_broker();

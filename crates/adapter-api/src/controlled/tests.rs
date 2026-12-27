@@ -149,7 +149,7 @@ fn rows() -> Vec<Row> {
                 set(Attribute::CurrentLevel, Value::U8(128)),
                 invoke(
                     0x0008,
-                    0x00,
+                    0x04,
                     with(vec![(0, Value::U8(128)), (1, Value::Null)], 2),
                 ),
             )),
@@ -1190,5 +1190,37 @@ fn set_and_command_reach_the_host_as_requests_or_say_why_not() {
     assert_eq!(
         block_on(devices.command(NODE, EP, &command)),
         Err(SetError::NotRunning)
+    );
+}
+
+#[test]
+fn a_level_from_an_adapter_switches_a_light_on_and_one_of_a_controller_keeps_its_variant() {
+    let structure = node(vec![(3, endpoint(&[0x0101], &[ON_OFF, LEVEL]))]);
+    let (parts, _) = describe(&structure, no_values);
+    let light = &parts[0];
+    let fields = Value::Struct(vec![
+        (0, Value::U8(77)),
+        (1, Value::Null),
+        (2, Value::U8(0)),
+        (3, Value::U8(0)),
+    ]);
+
+    // Set from the adapter's side: MoveToLevelWithOnOff, and nothing besides it.
+    let command = light
+        .command_for(&set(Attribute::CurrentLevel, Value::U8(77)), |_| None)
+        .unwrap();
+    assert_eq!(
+        light.requests(&command),
+        Ok(vec![invoke(0x0008, 0x04, fields.clone())])
+    );
+
+    // What a Matter controller sends without on/off stays MoveToLevel.
+    assert_eq!(
+        light.requests(&DeviceCommand::SetLevel {
+            level: 77,
+            transition: None,
+            on_off: None,
+        }),
+        Ok(vec![invoke(0x0008, 0x00, fields)])
     );
 }
