@@ -515,7 +515,7 @@ which is on by default; a binary without it fails the scenarios, or skips them o
 | Test | What it proves |
 |---|---|
 | `test_groups_cluster_is_on_the_lights_and_the_plug` | the lights and the plug list the Groups cluster with the group-names feature and `NameSupport`; the sensor does not |
-| `test_groups_chiptool_forms_a_group_and_switches_it` | chip-tool writes a group key set and the group key map, adds two lights and the plug to a group, adds an access control entry for the group, sets up its own side (`groupsettings`) and sends `on` to the group: the three members get `set/<device>/on_off true` on the broker and read back on, the third light gets nothing |
+| `test_groups_chiptool_forms_a_group_and_switches_it` | chip-tool writes its group key set and the group key map, adds two lights and the plug to a group, adds an access control entry for the group and sends `on` to the group: the three members get `set/<device>/on_off true` on the broker and read back on, the third light gets nothing |
 | `test_groups_a_restart_keeps_the_group` | after a stop and a start on the same state the group answers `ViewGroup` with its name, the group table lists the members, and `off` to the group switches them |
 | `test_groups_a_removed_member_is_left_alone` | a light that left the group with `RemoveGroup` is not switched with it any more |
 | `test_groups_matterjs_forms_a_group` | the matter.js controller (`containers/matterjs/group-controller.mjs`) joins as a second fabric through a commissioning window, writes its own key set, key map and access control entry and adds a light and the plug to a group of its fabric; `ViewGroup` answers with the name, and chip-tool's fabric still sees only its own group |
@@ -523,8 +523,11 @@ which is on by default; a binary without it fails the scenarios, or skips them o
 | `test_groups_matterjs_switches_its_group_without_message_privacy` | the same message sent without the privacy flag (`--privacy=off`, which is how chip-tool sends) switches the two members of the matter.js group and nobody else: everything but the header privacy works between matter.js and the node |
 | `test_groups_certification_scripts` | `TC_G_2_2.py` (the commands of the Groups cluster, on one light), `TC_SC_5_1.py` (adding a member, once for every endpoint with the cluster) and `TC_SC_5_2.py` (receiving group messages) pass through the connectedhomeip Python framework with `pics/service-bridge-groups.pics`, on a fabric the framework commissions itself. Runs last: the framework's cleanup removes the other fabrics |
 
-The key of a group is made for each run and registered with the redactor before a command line
-that carries it is logged, like every other secret of the harness.
+chip-tool loads the group data of the SDK's tests at every start and forgets what `groupsettings`
+changed in the run before, so its group is the one it has (0x0101) and the node is given the key
+set chip-tool sends with (0x01A1, three public test keys). The key of the matter.js group is made
+for each run and registered with the redactor before a command line that carries it is logged,
+like every other secret of the harness.
 
 ### The MQTT adapter over TLS
 
