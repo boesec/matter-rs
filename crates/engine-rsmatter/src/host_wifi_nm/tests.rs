@@ -747,6 +747,21 @@ fn reasons_of_the_device_are_named() {
     }
 }
 
+/// A host whose Wi-Fi is run by `wpa_supplicant` without `NetworkManager` is named as
+/// what it is, and nothing is changed on it; with `NetworkManager` the backend works.
+#[test]
+fn a_host_run_by_wpa_supplicant_alone_is_named() {
+    let nm = furnished();
+    let foreign = nm.foreign();
+    let backend = nm.backend();
+    nm.supplicant_alone(true);
+    assert_eq!(run(backend.probe()), Err(WifiFault::NotSupported));
+    assert!(run(backend.connect(home())).is_err());
+    nm.supplicant_alone(false);
+    assert_untouched(&nm, &foreign);
+    assert_eq!(run(backend.probe()), Ok(()));
+}
+
 #[test]
 fn errors_of_the_bus_are_named_without_their_text() {
     use rs_matter::utils::zbus;

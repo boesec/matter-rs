@@ -97,6 +97,8 @@ struct State {
     /// A scan of the host's own is under way: the next one that is asked for runs after
     /// it, as the real service does it.
     scanning: bool,
+    /// The host has no `NetworkManager`, and `wpa_supplicant` runs its Wi-Fi.
+    supplicant_alone: bool,
     /// The names a scan that waits for the one under way looks for, and when it ends.
     queued: Option<(Vec<Vec<u8>>, Instant)>,
     /// The method whose calls wait, and whether one does.
@@ -312,6 +314,7 @@ impl FakeNm {
             last_scan: 1000,
             revealed: Vec::new(),
             scanning: false,
+            supplicant_alone: false,
             queued: None,
             hold: None,
             hold_at: None,
@@ -404,6 +407,12 @@ impl FakeNm {
     }
 
     /// Sets what the access point says about its security.
+    /// Takes `NetworkManager` off the host and leaves `wpa_supplicant` on the bus, or
+    /// puts things back.
+    pub(super) fn supplicant_alone(&self, alone: bool) {
+        lock(&self.shared).supplicant_alone = alone;
+    }
+
     /// Lets a scan of the host's own be under way when the backend next asks for one.
     pub(super) fn scan_by_itself(&self) {
         lock(&self.shared).scanning = true;
@@ -720,6 +729,10 @@ fn answer(shared: &Shared, call: &Message) -> Message {
     let answer = match (interface, member) {
         (BUS, "Hello") => done.build(&format!(":1.{}", 100 + state.clients.len())),
         (BUS, "GetNameOwner") => done.build(&OWNER),
+        (BUS, "NameHasOwner") => done.build(&state.supplicant_alone),
+        (NM | SETTINGS | PROPERTIES | DEVICE | WIRELESS, _) if state.supplicant_alone => {
+            return refused("org.freedesktop.DBus.Error.ServiceUnknown");
+        }
         (BUS, _) => done.build(&()),
         (NM, "GetPermissions") => {
             let granted = if state.denied { "no" } else { "yes" };

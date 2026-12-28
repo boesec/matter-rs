@@ -66,6 +66,10 @@
 //! used, because it gives its profile a random identifier and removes it when it is dropped,
 //! writes the profile to disk at once, and names every failure a wrong password.
 //!
+//! A host without `NetworkManager` whose Wi-Fi is run by `wpa_supplicant` alone is named
+//! as such ([`WifiFault::NotSupported`]), where a `NetworkManager` that is not there yet is
+//! "service unreachable" and asked again.
+//!
 //! Limits: a password that is not UTF-8 cannot be handed to `NetworkManager` and is
 //! refused as unsupported security, as are WEP and enterprise networks; a password for a
 //! network that takes none is refused instead of joining an open network of that name; the
@@ -109,6 +113,8 @@ const ACTIVE: &str = "org.freedesktop.NetworkManager.Connection.Active";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 const BUS: &str = "org.freedesktop.DBus";
 const BUS_PATH: &str = "/org/freedesktop/DBus";
+/// The name `wpa_supplicant` has on the bus.
+const SUPPLICANT: &str = "fi.w1.wpa_supplicant1";
 
 /// The identifiers of the two connection profiles of the backend. A profile is its own
 /// exactly when its UUID is one of these.
@@ -558,6 +564,7 @@ impl NetworkManagerWifi {
                 shared: Arc::clone(&self.shared),
                 connection: None,
                 previous: None,
+                told_supplicant: false,
             };
             match SharedRuntime::current() {
                 Ok(runtime) => {
@@ -751,6 +758,8 @@ struct Worker {
     /// The profile the Wi-Fi device was on before the trial, which taking the trial back
     /// activates again.
     previous: Option<OwnedObjectPath>,
+    /// Whether it was said that the host is run by `wpa_supplicant` alone.
+    told_supplicant: bool,
 }
 
 impl Worker {
@@ -814,7 +823,26 @@ impl Worker {
 
     async fn probe(&mut self) -> Result<(), WifiFault> {
         let nm = self.nm().await?;
-        nm.allowed().await?;
+        match nm.allowed().await {
+            // No `NetworkManager`. A host whose Wi-Fi is run by `wpa_supplicant` alone is
+            // one this backend cannot set up, which is another thing than a network
+            // service that has not started yet.
+            Err(Trouble::Fault(WifiFault::ServiceUnreachable)) => {
+                return Err(if nm.has_name(SUPPLICANT).await {
+                    if !core::mem::replace(&mut self.told_supplicant, true) {
+                        log::warn!(
+                            "the Wi-Fi of this host is run by wpa_supplicant without \
+                             NetworkManager; this build sets up Wi-Fi through NetworkManager \
+                             only"
+                        );
+                    }
+                    WifiFault::NotSupported
+                } else {
+                    WifiFault::ServiceUnreachable
+                });
+            }
+            other => other?,
+        }
         let device = nm.device(self.setup.interface.as_deref()).await?;
         nm.radio_on().await?;
         if let Ok(bands) = nm.bands(&device).await {
@@ -1485,6 +1513,18 @@ impl Nm {
     }
 
     /// The name `NetworkManager` has on the bus right now: what its signals come from.
+    /// Whether somebody has the name `name` on the bus.
+    async fn has_name(&self, name: &str) -> bool {
+        let body = (name,);
+        let call =
+            self.connection
+                .call_method(Some(BUS), BUS_PATH, Some(BUS), "NameHasOwner", &body);
+        match self.answered("NameHasOwner", call).await {
+            Ok(answer) => answer.body().deserialize::<bool>().unwrap_or(false),
+            Err(_) => false,
+        }
+    }
+
     async fn owner(&self) -> Result<String, Trouble> {
         let call =
             self.connection
