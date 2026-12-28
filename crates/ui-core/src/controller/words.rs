@@ -706,7 +706,7 @@ pub fn failure(failure: &Failure) -> String {
         return own.to_owned();
     }
     let said = if failure.message.trim().is_empty() {
-        format!("The service refused it with `{}`.", failure.code)
+        format!("The service refused it with `{}`.", visible(&failure.code))
     } else {
         full(&failure.message)
     };
@@ -758,6 +758,21 @@ mod tests {
             serde_json::from_value(json!({"id": 1, "node": 2, "state": state, "error": error}))
                 .unwrap();
         commissioning(&value).0
+    }
+
+    /// Found by the fuzz target `controller_answers`: a code nobody knows is shown as it was
+    /// sent, and so is a character in it that hides.
+    #[test]
+    fn an_unknown_code_is_shown_without_characters_that_hide() {
+        let failure = Failure {
+            code: String::from("odd\u{7f}\u{202e}code"),
+            message: String::new(),
+            ..Failure::unreachable("")
+        };
+        assert_eq!(
+            super::failure(&failure),
+            "The service refused it with `odd\\u{7f}\\u{202e}code`."
+        );
     }
 
     #[test]
