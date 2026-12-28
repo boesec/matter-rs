@@ -185,6 +185,19 @@ pub(super) fn resolve_bluetooth(
              names the Wi-Fi network to a node it reached over Bluetooth",
         );
     }
+    // A node that is found by radio and offers no network: allowed, and said, because the
+    // commissioner gives up where the owner expects a pairing.
+    if advertise && build.ble && section.host_wifi == HostWifiBackend::Off {
+        out.warning(
+            &span_at(document, &["bluetooth", "advertise"]),
+            "`bluetooth.advertise` without `bluetooth.host_wifi`: the node advertises while \
+             the machine has no network, and offers the commissioner that finds it no \
+             network to set up. A commissioner of the Matter SDK's kind (chip-tool, the \
+             apps of the ecosystems) then looks for the node on its own network and gives \
+             up. Set `host_wifi`, so that the commissioner sets up the Wi-Fi of this \
+             machine, or give the machine its network yourself before it is paired",
+        );
+    }
     if !usable {
         return None;
     }

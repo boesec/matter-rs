@@ -397,6 +397,9 @@ fn features_matches_cfg() {
     if cfg!(feature = "ble") {
         expected.push("ble");
     }
+    if cfg!(feature = "host-wifi") {
+        expected.push("host-wifi");
+    }
     if cfg!(feature = "ble-proxy") {
         expected.push("ble-proxy");
     }

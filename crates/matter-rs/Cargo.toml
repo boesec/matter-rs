@@ -79,11 +79,25 @@ groups = [
 # D-Bus, which brings the D-Bus client zbus; elsewhere the feature adds no radio. A build
 # without it links no D-Bus code and refuses the section and the table, naming the feature.
 # The service never depends on a radio being there: it starts without one and says why
-# Bluetooth cannot be used.
+# Bluetooth cannot be used. With `bluetooth.advertise` the node itself advertises with that
+# radio while its commissioning window is open and the machine has no network.
 ble = [
     "role-controller",
     "matter-rs-engine-rsmatter/ble",
+    "matter-rs-engine-rsmatter/ble-advertise",
     "matter-rs-config/ble",
+]
+# The Wi-Fi of the machine, set up by the commissioner that pairs the node over Bluetooth
+# (`bluetooth.host_wifi`): for a machine that is on no network yet. Off by default. While the
+# machine has no network the node describes itself as a Wi-Fi device, and what the
+# commissioner names goes to the network service of the machine, NetworkManager, over D-Bus
+# (the client `ble` brings already). The service then also starts on a machine without a
+# network. A build without it refuses the key, naming the feature; with it and without the
+# key nothing of the machine's network is looked at or changed.
+host-wifi = [
+    "ble",
+    "matter-rs-engine-rsmatter/host-wifi-nm",
+    "matter-rs-config/host-wifi",
 ]
 # A Bluetooth radio lent by another machine: a laptop or a small board next to the new device
 # runs a client of the BLE proxy protocol (`matter-ble-proxy`), connects to the management

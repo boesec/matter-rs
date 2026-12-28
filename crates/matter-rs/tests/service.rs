@@ -100,12 +100,18 @@ fn write_private(path: &Path, text: &str) {
     }
 }
 
-/// The binary with a predictable environment.
+/// Where the system bus of these tests is: nowhere. The Bluetooth service and the network
+/// service of the machine the tests run on are reached over that bus, and no test here may
+/// reach them, whatever its configuration switches on.
+const NO_SYSTEM_BUS: &str = "unix:path=/nonexistent/matter-rs-tests/no-system-bus";
+
+/// The binary with a predictable environment, and without the system bus of this machine.
 fn matter_rs() -> Command {
     let mut command = Command::new(BINARY);
     command
         .env_remove("MATTER_RS_CONFIG")
-        .env_remove("RUST_LOG");
+        .env_remove("RUST_LOG")
+        .env("DBUS_SYSTEM_BUS_ADDRESS", NO_SYSTEM_BUS);
     command
 }
 
@@ -1741,6 +1747,81 @@ mod management {
         config
     }
 
+    /// A node that advertises over Bluetooth says in its status what it does about it. The
+    /// machine of the test has a network or it has none; the node says one of the two, and
+    /// that nothing sets up the Wi-Fi.
+    #[cfg(feature = "ble")]
+    #[test]
+    fn the_status_of_a_node_that_advertises_says_what_it_does_about_it() {
+        let directory = scratch("management-advertise");
+        let config = config_with(
+            &directory,
+            &format!(
+                "\n[management]\nenabled = true\nlisten = \"127.0.0.1:0\"\n\
+                 token = \"{TOKEN}\"\n\n[bluetooth]\nadvertise = true\n"
+            ),
+        );
+        let service = Service::start(&config);
+        let address = listen_address(&service);
+        service.wait_for(READY, START_TIMEOUT);
+        let status = running_status(address, Some(TOKEN));
+        // The controller says the same in its state, which `matter-rs nodes status` shows.
+        if super::controller_mode() {
+            let (code, controller) = get(address, "/api/v1/controller", Some(TOKEN));
+            assert_eq!(code, 200, "{controller}");
+            assert_eq!(
+                controller["bluetooth_pairing"], status["bluetooth_pairing"],
+                "{controller}"
+            );
+        }
+        let pairing = &status["bluetooth_pairing"];
+        let advertising = pairing["advertising"].as_str().unwrap_or_default();
+        assert!(
+            ["not-needed", "advertising", "unavailable"].contains(&advertising),
+            "{status}"
+        );
+        assert_eq!(pairing["host_wifi"], "off", "{status}");
+        assert_eq!(pairing["host_wifi_fault"], serde_json::Value::Null);
+        assert_eq!(pairing["missing_rights"], serde_json::json!([]));
+        drop(service.kill());
+    }
+
+    /// The service starts when the Wi-Fi of the machine was asked for and the network
+    /// service cannot be reached: it says why once, with what to do, and its status keeps
+    /// the reason. The system bus of this machine is out of reach for every test here.
+    #[cfg(all(feature = "host-wifi", target_os = "linux"))]
+    #[test]
+    fn a_service_that_cannot_reach_the_network_service_starts_and_says_so() {
+        let directory = scratch("management-host-wifi");
+        let config = config_with(
+            &directory,
+            "\n[management]\nenabled = true\nlisten = \"127.0.0.1:0\"\n\
+             \n[bluetooth]\nadvertise = true\nhost_wifi = \"auto\"\n",
+        );
+        let service = Service::start(&config);
+        let address = listen_address(&service);
+        service.wait_for(READY, START_TIMEOUT);
+        let said = service.wait_for("the Wi-Fi of this machine cannot be set up", START_TIMEOUT);
+        assert!(said.contains("service-unreachable"), "{said}");
+        assert!(said.contains("NetworkManager does not answer"), "{said}");
+        let status = running_status(address, None);
+        let pairing = &status["bluetooth_pairing"];
+        let setup = pairing["host_wifi"].as_str().unwrap_or_default();
+        assert!(["not-needed", "offered"].contains(&setup), "{status}");
+        assert_eq!(
+            pairing["host_wifi_fault"], "service-unreachable",
+            "{status}"
+        );
+        assert!(
+            pairing["host_wifi_message"]
+                .as_str()
+                .is_some_and(|message| message.contains("NetworkManager")),
+            "{status}"
+        );
+        assert_eq!(pairing["missing_rights"], serde_json::json!([]));
+        drop(service.kill());
+    }
+
     #[test]
     fn management_api_serves_status() {
         let directory = scratch("management");
@@ -1767,6 +1848,8 @@ mod management {
             })
         );
         assert_eq!(status["adapters"], serde_json::json!([]));
+        // A node that is not paired over Bluetooth says nothing about it.
+        assert!(status.get("bluetooth_pairing").is_none(), "{status}");
 
         let (code, devices) = get(address, "/api/v1/devices", None);
         assert_eq!(code, 200, "{devices}");

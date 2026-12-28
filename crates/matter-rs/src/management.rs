@@ -261,6 +261,25 @@ fn built_in(_id: &matter_rs_adapter_api::AdapterId) -> bool {
 }
 
 impl ManagementSource for ServiceSource {
+    #[cfg(feature = "ble")]
+    fn bluetooth_pairing(&self) -> BoxFuture<'_, Option<matter_rs_mgmt_api::BluetoothPairing>> {
+        Box::pin(async move {
+            let probe =
+                crate::pairing_state::Probe::configured(&self.reloader.config(), &self.supervisor)?;
+            probe
+                .read()
+                .await
+                .map(|state| matter_rs_mgmt_api::BluetoothPairing {
+                    advertising: state.advertising,
+                    advertising_reason: state.advertising_reason,
+                    host_wifi: state.host_wifi,
+                    host_wifi_fault: state.host_wifi_fault,
+                    host_wifi_message: state.host_wifi_message,
+                    missing_rights: state.missing_rights,
+                })
+        })
+    }
+
     fn status(&self) -> BoxFuture<'_, Status> {
         Box::pin(async move {
             Status {

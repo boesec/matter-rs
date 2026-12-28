@@ -3502,7 +3502,13 @@ mod bluetooth {
         fn advertising_is_off_unless_the_file_asks_for_it() {
             let advertise = |text: &str| {
                 let loaded = loaded(text);
-                assert!(warnings(&loaded).is_empty(), "{:?}", warnings(&loaded));
+                assert!(
+                    warnings(&loaded)
+                        .iter()
+                        .all(|said| said.contains(NO_NETWORK)),
+                    "{:?}",
+                    warnings(&loaded)
+                );
                 loaded
                     .config
                     .bluetooth
@@ -3536,7 +3542,13 @@ mod bluetooth {
         fn the_wifi_of_the_machine_is_left_alone_unless_the_file_asks_for_it() {
             let host_wifi = |text: &str| {
                 let loaded = loaded(text);
-                assert!(warnings(&loaded).is_empty(), "{:?}", warnings(&loaded));
+                assert!(
+                    warnings(&loaded)
+                        .iter()
+                        .all(|said| said.contains(NO_NETWORK)),
+                    "{:?}",
+                    warnings(&loaded)
+                );
                 loaded
                     .config
                     .bluetooth
@@ -3565,6 +3577,40 @@ mod bluetooth {
                     )),
                     HostWifiBackend::Off
                 );
+            }
+        }
+
+        /// What the file is told about a node that advertises and offers no network.
+        const NO_NETWORK: &str = "`bluetooth.advertise` without `bluetooth.host_wifi`";
+
+        /// A node that advertises and does not set up the Wi-Fi of its machine is accepted,
+        /// and the file is told what that leads to: a commissioner that finds the node by
+        /// radio gives up. A node that sets it up, and one that does not advertise, hear
+        /// nothing.
+        #[test]
+        fn advertising_without_a_network_to_offer_is_a_warning() {
+            for mode in [MINIMAL, CONTROLLER] {
+                for unset in ["", "host_wifi = \"off\"\n"] {
+                    let loaded = loaded(&format!("{mode}[bluetooth]\nadvertise = true\n{unset}"));
+                    let warnings = warnings(&loaded);
+                    assert_eq!(warnings.len(), 1, "{warnings:?}");
+                    assert!(warnings[0].contains(NO_NETWORK), "{warnings:?}");
+                    assert!(warnings[0].contains("gives up"), "{warnings:?}");
+                    assert!(warnings[0].contains("Set `host_wifi`"), "{warnings:?}");
+                    assert!(loaded.config.bluetooth.is_some_and(|b| b.advertise));
+                }
+                for quiet in [
+                    "advertise = true\nhost_wifi = \"auto\"\n",
+                    "advertise = true\nhost_wifi = \"network-manager\"\n",
+                    "enabled = false\nadvertise = true\n",
+                ] {
+                    let loaded = loaded(&format!("{mode}[bluetooth]\n{quiet}"));
+                    assert!(
+                        warnings(&loaded).is_empty(),
+                        "{quiet}: {:?}",
+                        warnings(&loaded)
+                    );
+                }
             }
         }
 
@@ -3657,7 +3703,10 @@ mod bluetooth {
         fn a_lent_radio_beside_advertising_in_bridge_mode_is_a_warning() {
             let management = "[management]\nenabled = true\n";
             let text = |mode: &str| {
-                format!("{mode}[bluetooth]\nadvertise = true\n[bluetooth.proxy]\n{management}")
+                format!(
+                    "{mode}[bluetooth]\nadvertise = true\nhost_wifi = \"auto\"\n\
+                     [bluetooth.proxy]\n{management}"
+                )
             };
             let bridge = loaded(&text(MINIMAL));
             let warnings = warnings(&bridge);

@@ -25,6 +25,28 @@ pub struct Status {
     pub reload: Option<ReloadReport>,
 }
 
+/// What a node that is paired over Bluetooth does about it: whether it advertises, and
+/// where it stands with the Wi-Fi of its machine. Every name is one of the engine's stable
+/// names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BluetoothPairing {
+    /// What the node does about advertising: `off`, `idle`, `not-needed`, `advertising`,
+    /// `connected` or `unavailable`.
+    pub advertising: &'static str,
+    /// Why nothing can be advertised, when `advertising` is `unavailable`.
+    pub advertising_reason: Option<&'static str>,
+    /// Where the node stands with the Wi-Fi of its machine: `off`, `not-needed`, `offered`,
+    /// `trial` or `joined`.
+    pub host_wifi: &'static str,
+    /// Why the Wi-Fi cannot be set up, or why the last attempt to join failed.
+    pub host_wifi_fault: Option<&'static str>,
+    /// That reason as a sentence that says what to do.
+    pub host_wifi_message: Option<&'static str>,
+    /// The rights the service lacks to set up the Wi-Fi, by the names the system has for
+    /// them.
+    pub missing_rights: Vec<String>,
+}
+
 /// How a reload of the configuration ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReloadResult {
@@ -353,6 +375,12 @@ pub trait ManagementSource: Send + Sync + 'static {
                 "this service does not reload its configuration",
             )))
         })
+    }
+
+    /// What the node does about being paired over Bluetooth; `None` for a service whose
+    /// configuration does not make the node advertise, which is the default.
+    fn bluetooth_pairing(&self) -> BoxFuture<'_, Option<BluetoothPairing>> {
+        Box::pin(async { None })
     }
 
     /// The controller in one line; `None` for a service that runs in bridge mode, which is

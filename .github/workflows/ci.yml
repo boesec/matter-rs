@@ -122,6 +122,15 @@ jobs:
       # feature above.
       - name: cargo clippy (controller with Bluetooth)
         run: cargo clippy -p matter-rs -p matter-rs-config --no-default-features --features role-controller,ble --all-targets -- -D warnings
+      # The node that sets up the Wi-Fi of its machine, with nothing else optional but what
+      # the feature brings (Bluetooth and the controller). The build before this one refuses
+      # the key.
+      - name: cargo clippy (Wi-Fi of the machine)
+        run: cargo clippy -p matter-rs -p matter-rs-config --no-default-features --features host-wifi --all-targets -- -D warnings
+      - name: cargo test (Wi-Fi of the machine)
+        run: cargo test -p matter-rs -p matter-rs-config --no-default-features --features host-wifi
+        env:
+          MATTER_RS_TEST_MODE: controller
       # The controller that is lent a radio by another machine and has none of its own: a
       # build without the Bluetooth of the system. Some of its tests are about what it lacks.
       - name: cargo clippy (controller with a lent radio)

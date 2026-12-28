@@ -705,9 +705,20 @@ pub(crate) struct ControllerService {
     /// Where commands for groups leave from; none without a controller.
     #[cfg_attr(not(feature = "groups"), allow(dead_code, reason = "used with groups"))]
     groups: Option<Arc<groups::Sender>>,
+    /// Reads what the node does about being paired over Bluetooth; empty where the
+    /// configuration does not make it advertise.
+    #[cfg(feature = "ble")]
+    pairing: Arc<std::sync::OnceLock<crate::pairing_state::Probe>>,
 }
 
 impl ControllerService {
+    /// Has the state say what the node does about being paired over Bluetooth, for a
+    /// service whose configuration makes the node advertise. Only the first one counts.
+    #[cfg(feature = "ble")]
+    pub(crate) fn report_pairing(&self, probe: crate::pairing_state::Probe) {
+        let _ = self.pairing.set(probe);
+    }
+
     /// Asks the actor and waits for its answer, for a bounded time.
     async fn ask<T>(&self, make: impl FnOnce(oneshot::Sender<T>) -> Op) -> Result<T, Failure> {
         if let Some(refusal) = self.shared.refusal() {
@@ -1465,6 +1476,12 @@ impl ControllerService {
             .borrow()
             .as_ref()
             .map(|commissioning| commissioning.to_json());
+        // The node itself on the air: only where the configuration makes it advertise.
+        #[cfg(feature = "ble")]
+        let pairing = match self.pairing.get() {
+            Some(probe) => probe.read().await,
+            None => None,
+        };
         let health = self.shared.health();
         let (state, reason) = match &health.phase {
             Phase::Running => ("running", health.fabric_problem.clone()),
@@ -1507,6 +1524,11 @@ impl ControllerService {
         #[cfg(feature = "groups")]
         {
             state["groups"] = groups;
+        }
+        // A service whose node does not advertise says nothing of it, as before.
+        #[cfg(feature = "ble")]
+        if let Some(pairing) = pairing {
+            state["bluetooth_pairing"] = pairing.to_json();
         }
         // A build without Thread networks says nothing of them, as before.
         #[cfg(feature = "thread")]
@@ -1657,6 +1679,8 @@ impl Host {
                 controller: Some(controller),
                 discoveries: Arc::new(Semaphore::new(DISCOVERIES)),
                 groups: Some(groups),
+                #[cfg(feature = "ble")]
+                pairing: Arc::default(),
             },
             stop: Some(stop),
             actor: Some(actor),
@@ -1687,6 +1711,8 @@ impl Host {
                 controller: None,
                 discoveries: Arc::new(Semaphore::new(DISCOVERIES)),
                 groups: None,
+                #[cfg(feature = "ble")]
+                pairing: Arc::default(),
             },
             stop: None,
             actor: None,

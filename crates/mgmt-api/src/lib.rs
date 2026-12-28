@@ -49,8 +49,8 @@ pub use server::Server;
 #[cfg(feature = "site")]
 pub use site::{CONTENT_SECURITY_POLICY, Site, SiteFile};
 pub use source::{
-    AdapterStatus, Device, DevicePart, ManagementSource, Pairing, PairingCode, ReloadFailure,
-    ReloadReport, ReloadResult, Status, Unavailable, WindowRefusal,
+    AdapterStatus, BluetoothPairing, Device, DevicePart, ManagementSource, Pairing, PairingCode,
+    ReloadFailure, ReloadReport, ReloadResult, Status, Unavailable, WindowRefusal,
 };
 #[cfg(feature = "controller")]
 pub use source::{ControllerFailure, ControllerSummary};

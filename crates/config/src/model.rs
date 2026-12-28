@@ -203,10 +203,12 @@ pub struct BluetoothSection {
     /// node that cannot be found on a network; the QR code then names Bluetooth too. For the
     /// bridge and the controller alike. While the machine has a network the node does not
     /// advertise: it is found there, as a device on Ethernet. What a commissioner does with
-    /// a node it found by radio is set by `host_wifi`. It advertises with the radio of this
-    /// machine (`adapter`), never with one that is lent, and a radio that is missing or
-    /// switched off only leaves the node to the network. `false`, the default, is a node
-    /// that is found on the network only. Needs a build with the Cargo feature `ble`.
+    /// a node it found by radio is set by `host_wifi`; without that the node offers no
+    /// network, a commissioner gives up on it, and the file is warned. It advertises with
+    /// the radio of this machine (`adapter`), never with one that is lent, and a radio that
+    /// is missing or switched off only leaves the node to the network. `false`, the
+    /// default, is a node that is found on the network only. Needs a build with the Cargo
+    /// feature `ble`.
     #[serde(default)]
     pub advertise: bool,
     /// Whether the commissioner that pairs the node over Bluetooth sets up the Wi-Fi of this
@@ -216,10 +218,12 @@ pub struct BluetoothSection {
     /// service of the machine join it. A commissioning that is not completed takes the
     /// network back. `"off"`, the default, leaves the network of the machine alone.
     /// `"network-manager"` uses `NetworkManager`, and `"auto"` the network service that is
-    /// found on the machine. The service makes one connection of its own there, named
-    /// `matter-rs-wifi`, and changes no other. The password goes to the network service
-    /// and is kept nowhere else. Needs `advertise = true`, a build with the Cargo feature
-    /// `host-wifi`, and the right to change the network connections of the machine.
+    /// found on the machine, which is `NetworkManager` too for now: a machine whose Wi-Fi
+    /// `wpa_supplicant` runs alone is not supported, and the service says so. The service
+    /// makes one connection of its own there, named `matter-rs-wifi`, and changes no
+    /// other. The password goes to the network service and is kept nowhere else. Needs
+    /// `advertise = true`, a build with the Cargo feature `host-wifi`, and the right to
+    /// change the network connections of the machine.
     #[serde(default)]
     pub host_wifi: HostWifiBackend,
     /// A radio that another machine lends: a laptop or a small board next to the new device

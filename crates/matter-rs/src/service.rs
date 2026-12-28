@@ -215,18 +215,45 @@ pub(crate) fn engine(
     // the engine touches nothing: the Bluetooth service is asked when a radio is needed, so
     // a machine without one starts as any other.
     #[cfg(all(feature = "ble", target_os = "linux"))]
-    let own: Option<Arc<dyn matter_rs_engine_rsmatter::ble::Radio>> = match &config.bluetooth {
-        Some(bluetooth)
-            if bluetooth.enabled && config.mode == matter_rs_config::Mode::Controller =>
-        {
+    let bluez = config
+        .bluetooth
+        .as_ref()
+        .filter(|bluetooth| bluetooth.enabled)
+        .map(|bluetooth| {
             let radio = matter_rs_engine_rsmatter::ble::BluezRadio::new();
-            let radio = match &bluetooth.adapter {
+            Arc::new(match &bluetooth.adapter {
                 Some(adapter) => radio.with_adapter(adapter.as_str()),
                 None => radio,
+            })
+        });
+    #[cfg(all(feature = "ble", target_os = "linux"))]
+    let own: Option<Arc<dyn matter_rs_engine_rsmatter::ble::Radio>> = bluez
+        .clone()
+        .filter(|_| config.mode == matter_rs_config::Mode::Controller)
+        .map(|radio| radio as Arc<dyn matter_rs_engine_rsmatter::ble::Radio>);
+    // The node itself on the air, where the configuration says so: through the same radio,
+    // while its commissioning window is open and the machine has no network.
+    #[cfg(all(feature = "ble", target_os = "linux"))]
+    let engine = match (&config.bluetooth, bluez) {
+        (Some(bluetooth), Some(radio)) if bluetooth.advertise => {
+            let engine = engine.with_beacon(radio);
+            // And the Wi-Fi of the machine in the hands of the commissioner that pairs
+            // the node there.
+            #[cfg(feature = "host-wifi")]
+            let engine = match crate::host_wifi::backend(bluetooth.host_wifi) {
+                Some(backend) => engine.with_host_wifi(backend),
+                None => engine,
             };
-            Some(Arc::new(radio))
+            engine
         }
-        _ => None,
+        _ => engine,
+    };
+    #[cfg(all(feature = "ble", not(target_os = "linux")))]
+    let engine = match &config.bluetooth {
+        Some(bluetooth) if bluetooth.advertise => {
+            engine.without_beacon(matter_rs_engine::BluetoothFault::NotSupported)
+        }
+        _ => engine,
     };
     #[cfg(all(feature = "ble-proxy", not(all(feature = "ble", target_os = "linux"))))]
     let own: Option<Arc<dyn matter_rs_engine_rsmatter::ble::Radio>> = None;
@@ -716,6 +743,17 @@ async fn serve_bridge(
             }
         }
     });
+    // What the node does about being paired over Bluetooth, for whoever asks the
+    // controller for its state; and said once when the Wi-Fi of the machine was asked for
+    // and cannot be set up.
+    #[cfg(feature = "ble")]
+    if let Some(probe) = crate::pairing_state::Probe::configured(&config, &adapters.supervisor) {
+        #[cfg(feature = "host-wifi")]
+        probe.warn_at_start();
+        if let Some(controller) = &controller {
+            controller.service().report_pairing(probe);
+        }
+    }
     drop(storage);
     let knows_code = config.node.setup.passcode().is_some();
     let reloader = Reloader::new(adapters.supervisor.clone(), config, path, Some(log));

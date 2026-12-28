@@ -169,6 +169,7 @@ fn features_list_the_optional_parts() {
         cfg!(feature = "adapter-process")
     );
     assert_eq!(listed.contains(&"ble"), cfg!(feature = "ble"));
+    assert_eq!(listed.contains(&"host-wifi"), cfg!(feature = "host-wifi"));
     assert_eq!(listed.contains(&"ble-proxy"), cfg!(feature = "ble-proxy"));
     assert_eq!(listed.contains(&"thread"), cfg!(feature = "thread"));
 }
@@ -608,6 +609,80 @@ fn bluetooth_is_accepted_with_the_feature() {
     );
     let listed = text(&run(matter_rs().arg("features")).stdout);
     assert!(listed.lines().any(|line| line == "ble"), "{listed}");
+    let _ = fs::remove_dir_all(&directory);
+}
+
+/// A build that has Bluetooth and cannot set up the Wi-Fi of its machine refuses the key by
+/// the name of the feature, in `validate` and in `run`, and accepts a node that only
+/// advertises, with the warning about what that leads to.
+#[cfg(all(feature = "ble", not(feature = "host-wifi")))]
+#[test]
+fn the_wifi_of_the_machine_needs_the_feature() {
+    let directory = scratch("host-wifi-refused");
+    let path = bluetooth_config(
+        &directory,
+        "[bluetooth]\nadvertise = true\nhost_wifi = \"auto\"\n",
+    );
+    for command in ["validate", "run"] {
+        let output = if command == "validate" {
+            run(matter_rs().arg("validate").arg(&path))
+        } else {
+            run(matter_rs().arg("--config").arg(&path).arg("run"))
+        };
+        assert_eq!(output.status.code(), Some(1), "{}", describe(&output));
+        let shown = describe(&output);
+        assert!(
+            shown.contains("needs the Cargo feature `host-wifi`"),
+            "{command}: {shown}"
+        );
+    }
+    let listed = text(&run(matter_rs().arg("features")).stdout);
+    assert!(!listed.lines().any(|line| line == "host-wifi"), "{listed}");
+    let _ = fs::remove_dir_all(&directory);
+    let directory = scratch("host-wifi-unasked");
+    let path = bluetooth_config(&directory, "[bluetooth]\nadvertise = true\n");
+    let output = run(matter_rs().arg("validate").arg(&path));
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    assert!(
+        describe(&output).contains("`bluetooth.advertise` without `bluetooth.host_wifi`"),
+        "{}",
+        describe(&output)
+    );
+    let _ = fs::remove_dir_all(&directory);
+}
+
+/// With the feature the key is accepted without a word, the build says that it has the
+/// feature, and a node that advertises without it is warned.
+#[cfg(feature = "host-wifi")]
+#[test]
+fn the_wifi_of_the_machine_is_accepted_with_the_feature() {
+    for backend in ["auto", "network-manager"] {
+        let directory = scratch(&format!("host-wifi-{backend}"));
+        let path = bluetooth_config(
+            &directory,
+            &format!("[bluetooth]\nadvertise = true\nhost_wifi = \"{backend}\"\n"),
+        );
+        let output = run(matter_rs().arg("validate").arg(&path));
+        assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+        assert!(
+            describe(&output).contains("valid, 0 warnings"),
+            "{backend}: {}",
+            describe(&output)
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+    let directory = scratch("host-wifi-left-out");
+    let path = bluetooth_config(&directory, "[bluetooth]\nadvertise = true\n");
+    let output = run(matter_rs().arg("validate").arg(&path));
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let shown = describe(&output);
+    assert!(
+        shown.contains("`bluetooth.advertise` without `bluetooth.host_wifi`"),
+        "{shown}"
+    );
+    assert!(shown.contains("gives up"), "{shown}");
+    let listed = text(&run(matter_rs().arg("features")).stdout);
+    assert!(listed.lines().any(|line| line == "host-wifi"), "{listed}");
     let _ = fs::remove_dir_all(&directory);
 }
 
