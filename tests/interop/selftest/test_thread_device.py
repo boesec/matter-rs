@@ -10,7 +10,10 @@ weekly, by hand and for changes of the paths it names, not for every push.
 from __future__ import annotations
 
 import re
+import shutil
+import subprocess
 
+import pytest
 import yaml
 
 from harness.config import INTEROP_ROOT, load_images
@@ -78,3 +81,22 @@ def test_no_other_workflow_runs_the_device_scenario() -> None:
         if workflow.name != "thread-device.yml":
             text = workflow.read_text(encoding="utf-8")
             assert "--device" not in text and "chip-device" not in text, workflow.name
+
+
+def test_the_scripts_a_workflow_starts_are_executable_in_the_repository() -> None:
+    """The mode git keeps, not the one of the file: a checkout that ignores file modes shows
+    every script as executable, and the runner then cannot start it."""
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+    scripts = ["thread-radio/run.sh", "thread-radio/chip-device/build.sh"]
+    listed = subprocess.run(
+        ["git", "ls-files", "--stage", "--", *scripts],
+        cwd=INTEROP_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if listed.returncode != 0:
+        pytest.skip("this is no git checkout")
+    modes = {line.split("\t")[1]: line.split()[0] for line in listed.stdout.splitlines()}
+    assert modes == dict.fromkeys(scripts, "100755"), modes

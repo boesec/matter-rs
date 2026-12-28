@@ -38,4 +38,4 @@ limit=()
     -v "$here:/build:ro" -v "$work:/work" -v "$out:/out" \
     -e CHIP_REPOSITORY="$CHIP_REPOSITORY" -e CHIP_COMMIT="$CHIP_COMMIT" \
     -e CHIP_TARGET="$CHIP_TARGET" -e CHIP_PROGRAM="$CHIP_PROGRAM" -e CHIP_BUILD_JOBS="$cpus" \
-    "$CHIP_BUILD_IMAGE" /build/compile.sh /work /out
+    "$CHIP_BUILD_IMAGE" bash /build/compile.sh /work /out
