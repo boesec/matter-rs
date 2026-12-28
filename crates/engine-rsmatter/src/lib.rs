@@ -1174,6 +1174,12 @@
 //! reported as a wrong password, and together with rs-matter's Wi-Fi list the password
 //! would be written to the store of the node.
 //!
+//! **What it costs** (the example `onoff_node`, x86-64, `release-small`): 2 975 952 bytes
+//! without the features, 3 200 more than before the node could start without a network;
+//! 3 114 576 with `host-wifi` and no backend; 4 121 280 with `host-wifi-nm`, most of it the
+//! D-Bus client; and 4 604 608 beside `ble-advertise` (4 297 280), which links that client
+//! already, so the backend and the Wi-Fi side of the node together are 307 328 bytes there.
+//!
 //! # Session starts
 //!
 //! rs-matter answers every exchange a peer opens with one of a fixed number of handlers, and
