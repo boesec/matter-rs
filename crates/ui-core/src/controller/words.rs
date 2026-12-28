@@ -6,6 +6,10 @@
 
 use serde_json::Value;
 
+mod radios;
+
+pub use radios::*;
+
 use super::{
     Admin, Commissioning, CommissioningError, Controller, Counts, ExposedPart, Exposure,
     MAX_TOPIC_BYTES, NotExposed, Outcome, Question, Removal,
@@ -23,8 +27,9 @@ pub const BRIDGE_MODE: &str = "This service runs in bridge mode: it has no contr
 
 /// What the page says above the actions, which all need the token.
 pub const TOKEN_NEEDED: &str = "Looking at a node, finding, commissioning, labelling, \
-    sharing and removing devices, and how they are shown to the outside, need the management \
-    token (`management.token` in the configuration of the service). Enter it at the top right.";
+    sharing and removing devices, how they are shown to the outside, lending a Bluetooth radio, \
+    and Thread networks need the management token (`management.token` in the configuration of \
+    the service). Enter it at the top right.";
 
 /// A sentence of its own: a capital at the front and a full stop at the end.
 fn full(text: &str) -> String {
@@ -277,10 +282,37 @@ fn ending(error: &CommissioningError, state: &str) -> String {
             text
         }
         Some("network_credentials_missing") => format!(
-            "{} This page cannot name a network: set `controller.wifi` in the configuration (a \
-             Thread network is imported with `matter-rs thread import`), or commission from the \
-             command line.",
-            said("the device needs a network and none was given")
+            "{} {} The device can be commissioned again.",
+            said("the device needs a network and none was given"),
+            match error.kind.as_deref() {
+                Some("wifi") => {
+                    "It joins a Wi-Fi network: choose “A Wi-Fi network I name here” in the form \
+                     and enter its name and password."
+                }
+                Some("thread") => {
+                    "It joins a Thread network: import the dataset of one under “Thread”, or \
+                     choose a stored one in the form."
+                }
+                _ => "Choose the network it is to join in the form.",
+            }
+        ),
+        Some("network_refused") => format!(
+            "{} {} The device can be commissioned again.",
+            said("the device could not join the network it was given"),
+            match error.kind.as_deref() {
+                Some("thread") => {
+                    "Check that a border router of the Thread network is within its reach."
+                }
+                _ => {
+                    "Check the name and the password, and that the Wi-Fi is within its reach: \
+                     many devices use 2.4 GHz only."
+                }
+            }
+        ),
+        Some("device_not_found") => format!(
+            "{} Check that the code belongs to the device, that the device is in pairing mode, \
+             and that it is close to the Bluetooth radio if it is on no network yet.",
+            said("no device with this code answered")
         ),
         Some("attestation_rejected") => format!(
             "{} The device was not commissioned: the findings below are not accepted. For a \
@@ -629,6 +661,9 @@ pub fn failure(failure: &Failure) -> String {
         }
         _ => {}
     }
+    if let Some(said) = radios::refusal(&failure.code) {
+        return said.to_owned();
+    }
     // What a device and its administrators are asked for has sentences of its own.
     let own = match failure.code.as_str() {
         "window_already_open" => {
@@ -693,7 +728,7 @@ pub fn failure(failure: &Failure) -> String {
         "unknown_node" => "It may have been removed meanwhile.",
         "unknown_commissioning" => "It may have ended before the service was restarted.",
         "storage" => "Check the state directory of the service.",
-        _ => "",
+        code => radios::hint(code),
     };
     if hint.is_empty() {
         said
@@ -897,7 +932,19 @@ mod tests {
             &json!({"code": "network_credentials_missing", "message": "none was given"}),
         );
         assert!(missing.starts_with("None was given. "), "{missing}");
-        assert!(missing.contains("`controller.wifi`"), "{missing}");
+        assert!(missing.contains("in the form"), "{missing}");
+        let of_kind = |code: &str, kind: &str| {
+            ended(
+                "failed",
+                &json!({"code": code, "message": "no", "kind": kind}),
+            )
+        };
+        let wifi = of_kind("network_credentials_missing", "wifi");
+        assert!(wifi.contains(super::NAMED_WIFI), "{wifi}");
+        assert!(of_kind("network_credentials_missing", "thread").contains("import the dataset"));
+        assert!(of_kind("network_refused", "wifi").contains("the name and the password"));
+        assert!(of_kind("network_refused", "thread").contains("border router"));
+        assert!(of_kind("device_not_found", "").contains("in pairing mode"));
     }
 
     #[test]

@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 
-use crate::controller::NewNode;
+use crate::controller::{JoinNetwork, NewNode, Over, Plan};
 
 /// What every page says when the service asks for the management token and none was sent.
 pub const TOKEN_MISSING: &str = "This service answers with its management token only. Enter \
@@ -73,6 +73,27 @@ impl DeviceCode {
 impl fmt::Debug for DeviceCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("DeviceCode(<redacted>)")
+    }
+}
+
+/// The dataset of a Thread network, as the user pasted it. It holds the key of the network, and
+/// its `Debug` output does not show it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Dataset(String);
+
+impl Dataset {
+    /// A dataset from what the user typed: surrounding white space is dropped, and an empty
+    /// input is no dataset. Whether it is one is for the service to say.
+    #[must_use]
+    pub fn new(text: &str) -> Option<Self> {
+        let text = text.trim();
+        (!text.is_empty()).then(|| Self(text.to_owned()))
+    }
+}
+
+impl fmt::Debug for Dataset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Dataset(<redacted>)")
     }
 }
 
@@ -343,22 +364,147 @@ impl Request {
         )
     }
 
-    /// `POST /controller/discover`: what announces itself within `seconds`.
+    /// `POST /controller/discover`: what announces itself within `seconds`, looked for in the
+    /// place `over`. What is not given is not named, and the service then does what is usual
+    /// for it: how long it listens depends on where it looks.
     #[must_use]
-    pub fn discover(seconds: u32) -> Self {
-        Self::new(Method::Post, "/controller/discover").with_json(&json!({ "window_s": seconds }))
+    pub fn discover(seconds: Option<u32>, over: Option<Over>) -> Self {
+        let mut body = json!({});
+        if let Some(seconds) = seconds {
+            body["window_s"] = json!(seconds);
+        }
+        if let Some(over) = over {
+            body["over"] = json!(over.name());
+        }
+        Self::new(Method::Post, "/controller/discover").with_json(&body)
     }
 
     /// `POST /controller/commissioning`: commissions the device with this code, under `label`
-    /// as typed; an empty text is no label. `shown` says how it is shown to the outside. The
-    /// body holds the code.
+    /// as typed; an empty text is no label. `shown` says how it is shown to the outside,
+    /// `over` where it is looked for and `network` what it joins when it is found over
+    /// Bluetooth; what is not given is not named. The body holds the code, and the password of
+    /// a Wi-Fi network.
     #[must_use]
-    pub fn commission(code: &DeviceCode, label: &str, shown: NewNode) -> Self {
-        Self::new(Method::Post, "/controller/commissioning").with_json(&json!({
+    pub fn commission(
+        code: &DeviceCode,
+        label: &str,
+        shown: NewNode,
+        over: Option<Over>,
+        network: &JoinNetwork,
+    ) -> Self {
+        let mut body = json!({
             "code": code.0,
             "label": typed_label(label),
             "exposure": shown.to_json(),
+        });
+        if let Some(over) = over {
+            body["over"] = json!(over.name());
+        }
+        match network {
+            JoinNetwork::Unnamed => {}
+            JoinNetwork::Wifi { ssid, password } => {
+                body["wifi"] = json!({ "ssid": ssid });
+                if !password.is_empty() {
+                    body["wifi"]["password"] = json!(password);
+                }
+            }
+            JoinNetwork::Thread(name) => body["thread"] = json!(name),
+        }
+        Self::new(Method::Post, "/controller/commissioning").with_json(&body)
+    }
+
+    /// `POST /controller/bluetooth/proxy`: lets machines in that lend their Bluetooth radio,
+    /// for `minutes`. The answer carries the address they connect to, this once.
+    #[must_use]
+    pub fn open_radio(minutes: u64) -> Self {
+        Self::new(Method::Post, "/controller/bluetooth/proxy")
+            .with_json(&json!({ "minutes": minutes }))
+    }
+
+    /// `DELETE /controller/bluetooth/proxy`: lets nobody in any more and disconnects the
+    /// machines that are in.
+    #[must_use]
+    pub fn close_radio() -> Self {
+        Self::new(Method::Delete, "/controller/bluetooth/proxy")
+    }
+
+    /// `GET /controller/thread/networks`.
+    #[must_use]
+    pub fn thread_networks() -> Self {
+        Self::new(Method::Get, "/controller/thread/networks")
+    }
+
+    /// `POST /controller/thread/networks`: takes the dataset of a network in, under `name` as
+    /// typed; an empty text leaves the name to the service. The body holds the dataset.
+    #[must_use]
+    pub fn import_network(dataset: &Dataset, name: &str, default: bool) -> Self {
+        Self::new(Method::Post, "/controller/thread/networks").with_json(&json!({
+            "dataset": dataset.0,
+            "name": typed_label(name),
+            "default": default,
         }))
+    }
+
+    /// `DELETE /controller/thread/networks/{name}`: forgets a network, which
+    /// [`Networks::confirmed`] has asked the user about. `None` for a name that is no segment
+    /// of an address: a browser takes `.` and `..` for directories, also when they are escaped.
+    ///
+    /// [`Networks::confirmed`]: crate::controller::Networks::confirmed
+    pub(crate) fn forget_network(name: &str) -> Option<Self> {
+        let segment = segment(name)?;
+        let path = format!("/controller/thread/networks/{segment}");
+        Some(Self::new(Method::Delete, &path))
+    }
+
+    /// `PUT /controller/thread/default`: makes a network the default.
+    #[must_use]
+    pub fn default_network(name: &str) -> Self {
+        Self::new(Method::Put, "/controller/thread/default").with_json(&json!({ "name": name }))
+    }
+
+    /// `POST /controller/thread/border-routers`: looks for border routers on the local network
+    /// for as long as the service does unasked.
+    #[must_use]
+    pub fn border_routers() -> Self {
+        Self::new(Method::Post, "/controller/thread/border-routers")
+    }
+
+    /// `POST /controller/thread/radio/survey`: what is around the Thread radio. It changes
+    /// nothing.
+    #[must_use]
+    pub fn survey() -> Self {
+        Self::new(Method::Post, "/controller/thread/radio/survey")
+    }
+
+    /// `POST /controller/thread/radio/form`: forms the network of a plan the user confirmed;
+    /// [`Desk::form`] makes it.
+    ///
+    /// [`Desk::form`]: crate::controller::Desk::form
+    pub(crate) fn form_network(plan: &Plan) -> Self {
+        let mut body = json!({
+            "confirm": true,
+            "name": plan.name,
+            "network_name": plan.network_name,
+        });
+        if let Some(channel) = plan.channel {
+            body["channel"] = json!(channel);
+        }
+        Self::new(Method::Post, "/controller/thread/radio/form").with_json(&body)
+    }
+
+    /// `POST /controller/thread/radio/join`: lets the radio join a network that is known.
+    #[must_use]
+    pub fn join_network(name: &str) -> Self {
+        Self::new(Method::Post, "/controller/thread/radio/join").with_json(&json!({ "name": name }))
+    }
+
+    /// `POST /controller/thread/radio/leave`: lets the radio leave the network the user
+    /// confirmed; [`Desk::leaving`] makes it.
+    ///
+    /// [`Desk::leaving`]: crate::controller::Desk::leaving
+    pub(crate) fn leave_network() -> Self {
+        Self::new(Method::Post, "/controller/thread/radio/leave")
+            .with_json(&json!({ "confirm": true }))
     }
 
     /// `DELETE /controller/commissioning/{id}`: cancels it.
@@ -394,6 +540,23 @@ impl Request {
 /// The label a user typed: without surrounding white space, and none for an empty one.
 fn typed_label(text: &str) -> Option<&str> {
     Some(text.trim()).filter(|label| !label.is_empty())
+}
+
+/// A name as one segment of a path: everything but letters, digits, `-`, `_`, `.` and `~` is
+/// escaped. `None` for a name a browser does not keep as a segment.
+fn segment(name: &str) -> Option<String> {
+    if matches!(name, "" | "." | "..") {
+        return None;
+    }
+    let mut out = String::with_capacity(name.len());
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    Some(out)
 }
 
 /// A file the management API reads, checks and writes.
@@ -495,6 +658,13 @@ impl Failure {
     #[must_use]
     pub fn is_unauthorized(&self) -> bool {
         self.status == 401
+    }
+
+    /// Nobody knows whether what was asked for was done: there was no answer, or the service
+    /// gave up waiting for one.
+    #[must_use]
+    pub fn is_unanswered(&self) -> bool {
+        self.status == 0 || self.code == "timeout"
     }
 
     /// The service has no token configured, and what was asked for is served with one only.
@@ -903,10 +1073,10 @@ impl Diagnostic {
 #[cfg(test)]
 mod tests {
     use super::{
-        DeviceCode, Diagnostic, Document, Failure, File, Method, PairingCode, Request, Response,
-        Status, TOKEN_MISSING, TOKEN_WRONG, Token, parse,
+        Dataset, DeviceCode, Diagnostic, Document, Failure, File, Method, PairingCode, Request,
+        Response, Status, TOKEN_MISSING, TOKEN_WRONG, Token, parse,
     };
-    use crate::controller::NewNode;
+    use crate::controller::{JoinNetwork, NewNode, Over};
 
     const TOKEN: &str = "t0ken-SECRET-0123456789";
 
@@ -935,10 +1105,22 @@ mod tests {
             manual_code: String::from("34970112332"),
         };
         let typed = DeviceCode::new(" 12345678901 ").unwrap();
-        let commission =
-            Request::commission(&typed, "Hall", NewNode::default()).with_token(Some(&token));
-        let shown = format!("{token:?} {request:?} {code:?} {typed:?} {commission:?}");
+        let wifi = JoinNetwork::Wifi {
+            ssid: String::from("home-SECRET"),
+            password: String::from("wifi-password-SECRET"),
+        };
+        let commission = Request::commission(&typed, "Hall", NewNode::default(), None, &wifi)
+            .with_token(Some(&token));
+        let dataset = Dataset::new(" 0e08000000000001 ").unwrap();
+        let import = Request::import_network(&dataset, "", false);
+        let shown = format!(
+            "{token:?} {request:?} {code:?} {typed:?} {commission:?} {wifi:?} {dataset:?} \
+             {import:?}"
+        );
         for secret in [
+            "home-SECRET",
+            "wifi-password-SECRET",
+            "0e08000000000001",
             TOKEN,
             "MT:Y.K9042C00KA0648G00",
             "34970112332",
@@ -1037,10 +1219,22 @@ mod tests {
             shown(Request::label_node(7, "  ")),
             with("PUT /api/v1/controller/nodes/7/label", r#"{"label":null}"#)
         );
-        assert_eq!(
-            shown(Request::discover(15)),
-            with("POST /api/v1/controller/discover", r#"{"window_s":15}"#)
-        );
+        // Without a chosen time the request names none: the default is the service's.
+        for (seconds, over, body) in [
+            (None, None, "{}"),
+            (None, Some(Over::Both), r#"{"over":"both"}"#),
+            (Some(15), None, r#"{"window_s":15}"#),
+            (
+                Some(60),
+                Some(Over::Bluetooth),
+                r#"{"window_s":60,"over":"bluetooth"}"#,
+            ),
+        ] {
+            assert_eq!(
+                shown(Request::discover(seconds, over)),
+                with("POST /api/v1/controller/discover", body)
+            );
+        }
 
         assert_eq!(
             shown(Request::open_window(7, 15)),
@@ -1073,7 +1267,8 @@ mod tests {
         // The code goes into the body and nowhere else; without one there is no request.
         assert_eq!(DeviceCode::new(" \n"), None);
         let code = DeviceCode::new(" MT:Y.K9042C00KA0648G00\n").unwrap();
-        let request = Request::commission(&code, "", NewNode::default());
+        let request =
+            Request::commission(&code, "", NewNode::default(), None, &JoinNetwork::Unnamed);
         assert_eq!(request.path, "/api/v1/controller/commissioning");
         assert_eq!(
             request.headers(),
@@ -1094,13 +1289,55 @@ mod tests {
             set: false,
             bridge_all: true,
         };
-        let request = Request::commission(&code, "", shown);
+        let request = Request::commission(&code, "", shown, None, &JoinNetwork::Unnamed);
         let body: serde_json::Value =
             serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
         assert_eq!(
             body["exposure"],
             serde_json::json!({ "mirrored": false, "set": false, "bridged": "all" })
         );
+    }
+
+    #[test]
+    fn a_commissioning_names_the_place_and_the_network_that_were_chosen() {
+        let code = DeviceCode::new("34970112332").unwrap();
+        let body = |over, network: JoinNetwork| -> serde_json::Value {
+            let request = Request::commission(&code, "", NewNode::default(), over, &network);
+            serde_json::from_str(request.body.as_deref().unwrap()).unwrap()
+        };
+        let wifi = |password: &str| JoinNetwork::Wifi {
+            ssid: String::from(" home "),
+            password: String::from(password),
+        };
+        let sent = body(Some(Over::Both), wifi("pass word "));
+        assert_eq!(sent["over"], "both");
+        // Both are taken as they were typed: a space can be part of either.
+        assert_eq!(
+            sent["wifi"],
+            serde_json::json!({ "ssid": " home ", "password": "pass word " })
+        );
+        assert_eq!(sent.get("thread"), None);
+        // An open network has no password.
+        let sent = body(Some(Over::Bluetooth), wifi(""));
+        assert_eq!(sent["wifi"], serde_json::json!({ "ssid": " home " }));
+        let sent = body(None, JoinNetwork::Thread(String::from("house")));
+        assert_eq!(sent["thread"], "house");
+        assert_eq!((sent.get("wifi"), sent.get("over")), (None, None));
+    }
+
+    #[test]
+    fn the_name_of_a_thread_network_is_one_segment_of_the_address() {
+        let path = |name: &str| Request::forget_network(name).map(|request| request.path);
+        let base = "/api/v1/controller/thread/networks/";
+        assert_eq!(path("house").unwrap(), format!("{base}house"));
+        assert_eq!(
+            path("a/b?c#d e%ü").unwrap(),
+            format!("{base}a%2Fb%3Fc%23d%20e%25%C3%BC")
+        );
+        // A browser would take these for a directory, and the request for another one.
+        for name in [".", "..", ""] {
+            assert_eq!(path(name), None);
+        }
     }
 
     #[test]

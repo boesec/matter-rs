@@ -68,6 +68,18 @@ impl Board {
         self.asked
     }
 
+    /// The number of the last question for the state.
+    #[must_use]
+    pub const fn asked(&self) -> u64 {
+        self.asked
+    }
+
+    /// The number of the question whose answer is known: what the state says is not older.
+    #[must_use]
+    pub const fn known(&self) -> u64 {
+        self.known
+    }
+
     /// Takes the answer of `GET /controller` to the question `number`.
     pub fn answered(&mut self, number: u64, answer: Result<Controller, Failure>) {
         if number <= self.known {

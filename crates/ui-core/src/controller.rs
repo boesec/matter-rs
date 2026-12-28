@@ -11,6 +11,9 @@
 //! - [`Presence`] says whether the service has a controller, and so whether the page exists.
 //! - [`Window`] holds the code of a commissioning window while it may be shown, and
 //!   [`Administrators`] the administrators of a device.
+//! - [`Bluetooth`] and [`Lending`] are the Bluetooth of the service and the radio another
+//!   machine lends it, [`Thread`], [`Networks`] and [`Desk`] its Thread networks and its Thread
+//!   radio.
 //! - [`Outside`] is the form of the settings that say how a node is shown to the outside.
 //! - [`words`] puts states, steps, findings, values and failures into words.
 
@@ -20,11 +23,17 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
+mod bluetooth;
 mod board;
 mod exposure;
 mod sharing;
+mod thread;
 pub mod words;
 
+pub use bluetooth::{
+    Bluetooth, DEFAULT_LENDING_MINUTES, JoinNetwork, LENDING_MINUTES, Lending, LendingCommand,
+    Lent, OpenedRadio, Over, PageAddress,
+};
 pub use board::{Board, Presence};
 pub use exposure::{
     Bridged, Choice, ExposedPart, Exposure, MAX_TOPIC_BYTES, NewNode, NotExposed, Outcome, Outside,
@@ -32,6 +41,11 @@ pub use exposure::{
 };
 pub use sharing::{
     Admin, Administrators, Admins, DEFAULT_WINDOW_MINUTES, OpenedWindow, WINDOW_MINUTES, Window,
+};
+pub use thread::{
+    BorderRouter, BorderRouters, CHANNELS, DEFAULT_NETWORK_NAME, Desk, Heard, Neighbour, Networks,
+    Plan, RadioChange, RadioNetwork, Step, Survey, Thread, ThreadNetwork, ThreadNetworks,
+    ThreadRadio,
 };
 
 /// A part of an answer, read from its JSON as far as it is what is expected.
@@ -48,6 +62,12 @@ trait Read: Sized {
 impl Read for u64 {
     fn read(json: &Value) -> Option<Self> {
         json.as_u64()
+    }
+}
+
+impl Read for i64 {
+    fn read(json: &Value) -> Option<Self> {
+        json.as_i64()
     }
 }
 
@@ -115,7 +135,13 @@ answers!(
     Removal,
     OpenedWindow,
     Admins,
-    Exposure
+    Exposure,
+    OpenedRadio,
+    ThreadNetworks,
+    ThreadNetwork,
+    BorderRouters,
+    Survey,
+    RadioChange
 );
 
 /// `GET /controller`: the controller's state and capacity.
@@ -133,6 +159,10 @@ pub struct Controller {
     pub nodes: Option<Counts>,
     /// The commissioning that runs, or the last one that ended.
     pub commissioning: Option<Commissioning>,
+    /// Its Bluetooth; absent from a service that does not say.
+    pub bluetooth: Option<Bluetooth>,
+    /// Its Thread networks; absent from a build without them.
+    pub thread: Option<Thread>,
     /// The attestation policy and the trust roots.
     pub attestation: Attestation,
     /// What went wrong with its stored state.
@@ -150,6 +180,8 @@ impl Read for Controller {
             max_nodes: member(json, "max_nodes"),
             nodes: member(json, "nodes"),
             commissioning: member(json, "commissioning"),
+            bluetooth: member(json, "bluetooth"),
+            thread: member(json, "thread"),
             attestation: member(json, "attestation").unwrap_or_default(),
             storage: member(json, "storage").unwrap_or_default(),
             removals: list(json, "removals"),
@@ -487,6 +519,8 @@ impl Read for Attribute {
 pub struct Discovery {
     /// How long the controller listened, in seconds.
     pub window_s: Option<u64>,
+    /// Where it looked: `network`, `bluetooth` or `both`.
+    pub over: Option<String>,
     /// The devices; absent from an answer that does not list any.
     pub devices: Option<Vec<Commissionable>>,
 }
@@ -495,6 +529,7 @@ impl Read for Discovery {
     fn read(json: &Value) -> Option<Self> {
         json.is_object().then(|| Self {
             window_s: member(json, "window_s"),
+            over: member(json, "over"),
             devices: member(json, "devices"),
         })
     }
@@ -517,6 +552,8 @@ pub struct Commissionable {
     pub device_type: Option<u64>,
     /// The name it gives itself.
     pub device_name: Option<String>,
+    /// How it answered: `network` or `bluetooth`.
+    pub medium: Option<String>,
 }
 
 impl Read for Commissionable {
@@ -529,6 +566,7 @@ impl Read for Commissionable {
             product_id: member(json, "product_id"),
             device_type: member(json, "device_type"),
             device_name: member(json, "device_name"),
+            medium: member(json, "medium"),
         })
     }
 }
@@ -606,6 +644,8 @@ pub struct CommissioningError {
     pub step: Option<String>,
     /// Why it was cancelled.
     pub reason: Option<String>,
+    /// The kind of network the device asked for or was given: `wifi` or `thread`.
+    pub kind: Option<String>,
 }
 
 impl Read for CommissioningError {
@@ -615,6 +655,7 @@ impl Read for CommissioningError {
             message: member(json, "message"),
             step: member(json, "step"),
             reason: member(json, "reason"),
+            kind: member(json, "kind"),
         })
     }
 }

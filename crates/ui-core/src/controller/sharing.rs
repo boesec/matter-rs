@@ -97,7 +97,7 @@ impl Window {
             Err(failure) => {
                 // Without an answer in time the window may have been opened all the same. Its
                 // code is lost then, and all that can be done is to close it.
-                let unanswered = failure.status == 0 || failure.code == "timeout";
+                let unanswered = failure.is_unanswered();
                 let mut text = words::failure(&failure);
                 if unanswered {
                     text.push(' ');
