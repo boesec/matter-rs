@@ -4403,9 +4403,9 @@ mod controller {
         use matter_rs_ui_core::api::{DeviceCode, Request, Response, Status, Token, parse};
         use matter_rs_ui_core::controller::{
             Administrators, Admins, Board, Bridged, Choice, Commissioning, Controller,
-            DEFAULT_WINDOW_MINUTES, Discovery, ExposedPart, Exposure, NewNode, NodeDetail,
-            NodeSummary, Nodes, OpenedWindow, Outcome, Outside, Presence, Removal, Switch,
-            WINDOW_MINUTES, Window, words,
+            DEFAULT_WINDOW_MINUTES, Discovery, ExposedPart, Exposure, JoinNetwork, NewNode,
+            NodeDetail, NodeSummary, Nodes, OpenedWindow, Outcome, Outside, Presence, Removal,
+            Switch, WINDOW_MINUTES, Window, words,
         };
         use matter_rs_ui_core::route::Page;
 
@@ -4451,6 +4451,11 @@ mod controller {
                 .find_map(|word| word.strip_prefix("address="))
                 .and_then(|address| address.parse().ok())
                 .unwrap_or_else(|| panic!("no address in {line:?}"))
+        }
+
+        /// The request to commission a device that is on the network already.
+        fn commission(code: &DeviceCode, label: &str) -> Request {
+            Request::commission(code, label, NewNode::default(), None, &JoinNetwork::Unnamed)
         }
 
         /// Asks for the state as the page does until the commissioning it follows has ended.
@@ -4505,7 +4510,8 @@ mod controller {
             let nodes: Nodes = parse(&call(Request::controller_nodes())).expect("the nodes");
             assert_eq!(nodes.nodes, Some(Vec::new()));
 
-            let found: Discovery = parse(&call(Request::discover(1))).expect("the discovery");
+            let found: Discovery =
+                parse(&call(Request::discover(Some(1), None))).expect("the discovery");
             assert_eq!(found.window_s, Some(1));
             assert!(found.devices.is_some());
 
@@ -4554,8 +4560,7 @@ mod controller {
 
             // A text that is no pairing code ends the commissioning, and the page says why.
             let wrong = DeviceCode::new("12").expect("something typed");
-            let begun = parse(&call(Request::commission(&wrong, "", NewNode::default())))
-                .expect("it begins");
+            let begun = parse(&call(commission(&wrong, ""))).expect("it begins");
             board.commissioning_answered(begun);
             let end = follow(&mut board, &call);
             assert_eq!(end.state.as_deref(), Some("failed"));
@@ -4567,13 +4572,11 @@ mod controller {
 
             // The code of a device that is not there: it is looked for until it is cancelled.
             let code = DeviceCode::new(DEVICE_CODE).expect("a code");
-            let begun = call(Request::commission(&code, "lamp", NewNode::default()));
+            let begun = call(commission(&code, "lamp"));
             assert_eq!(begun.status, 202, "{}", begun.body);
             board.commissioning_answered(parse(&begun).expect("it begins"));
             assert!(board.is_following());
-            let busy =
-                parse::<Commissioning>(&call(Request::commission(&code, "", NewNode::default())))
-                    .unwrap_err();
+            let busy = parse::<Commissioning>(&call(commission(&code, ""))).unwrap_err();
             assert_eq!(busy.code, "commissioning_in_progress");
 
             // A page that is loaded meanwhile finds it.
@@ -4602,6 +4605,156 @@ mod controller {
             assert!(!log.contains(TOKEN), "the log contains the token");
             for (what, text) in [("page", format!("{board:?}")), ("answer", begun.body)] {
                 assert!(!text.contains(DEVICE_CODE), "the {what} holds the code");
+            }
+        }
+
+        /// What the page does with Bluetooth, lent radios, Wi-Fi and Thread, against the running
+        /// service: it has no radio, so what needs one is refused, and the page says why.
+        #[cfg(all(feature = "ble-proxy", feature = "thread-radio"))]
+        #[test]
+        fn the_controller_page_lends_radios_and_keeps_thread_networks() {
+            use matter_rs_ui_core::api::{Dataset, Failure};
+            use matter_rs_ui_core::controller::{
+                BorderRouters, Desk, LENDING_MINUTES, Lending, Networks, OpenedRadio, Over,
+                PageAddress, Plan, RadioChange, Survey, ThreadNetwork, ThreadNetworks,
+            };
+
+            // The example of the OpenThread project, not a network of anybody.
+            const DATASET: &str = "0e080000000000010000000300001335060004001fffe002084fe76e9a8b5edaf50708fde46f999f0698e20510d47f5027a414ffeebaefa92285cc84fa030f4f70656e5468726561642d653439630102e49c0410b92f8c7fbb4f9f3e08492ee3915fbd2f0c0402a0fff8";
+            const PASSWORD: &str = "wifi-password-SECRET";
+
+            let directory = scratch("controller-ui-radios");
+            let config = controller_config(
+                &directory,
+                &format!(
+                    "\n[management]\nenabled = true\nlisten = \"127.0.0.1:0\"\ntoken = \"{TOKEN}\"\n\n\
+                     [bluetooth.proxy]\n\n[thread.radio]\ndevice = \"/dev/no-such-radio\"\n"
+                ),
+            );
+            // Neither the Bluetooth nor a border router agent of this machine: the system bus
+            // is an address nothing listens on.
+            let bus = format!("unix:path={}", directory.join("no-such-bus").display());
+            let environment = [("DBUS_SYSTEM_BUS_ADDRESS", bus.as_str())];
+            let service = Service::start_with_env(&config, &environment);
+            let address = address(&service);
+            service.wait_for(STARTED, START_TIMEOUT);
+            let token = Token::new(TOKEN);
+            let call = |request: Request| send(address, &request.with_token(token.as_ref()));
+            let state = || -> Controller { parse(&call(Request::controller())).expect("a state") };
+
+            // Bluetooth cannot be used: no place is offered, and the page says why.
+            let bluetooth = state().bluetooth.expect("the state of Bluetooth");
+            assert!(bluetooth.places().is_empty());
+            assert!(words::only_network(Some(&bluetooth)).is_some());
+            assert!(!words::lent(&bluetooth.lent.expect("lent radios")).is_empty());
+
+            // The way in opens for every time the page offers, and closes.
+            let page = PageAddress {
+                protocol: String::from("http:"),
+                host: String::from("bridge.example:8080"),
+                path: String::from("/"),
+            };
+            for minutes in LENDING_MINUTES {
+                let answer = parse::<OpenedRadio>(&call(Request::open_radio(minutes)));
+                let mut lending = Lending::default();
+                let clock = (Duration::ZERO, Duration::ZERO);
+                lending.opened(minutes, clock, &page, 0, answer);
+                let shown = lending.command().expect("a command").command.clone();
+                let start = "matter-ble-proxy --server ws://bridge.example:8080/api/v1/";
+                assert!(shown.starts_with(start), "no address of the page");
+                assert!(
+                    lending
+                        .seconds_left()
+                        .is_some_and(|left| left <= minutes * 60)
+                );
+            }
+            let lent = state().bluetooth.and_then(|bluetooth| bluetooth.lent);
+            assert_eq!(lent.and_then(|lent| lent.open), Some(true));
+            parse::<serde_json::Value>(&call(Request::close_radio())).expect("it closes");
+            let lent = state().bluetooth.and_then(|bluetooth| bluetooth.lent);
+            assert_eq!(lent.and_then(|lent| lent.open), Some(false));
+
+            // A device gets a Wi-Fi network, or one of the Thread networks.
+            let code = DeviceCode::new(DEVICE_CODE).expect("a code");
+            let join = |network: &JoinNetwork| {
+                call(Request::commission(
+                    &code,
+                    "",
+                    NewNode::default(),
+                    Some(Over::Network),
+                    network,
+                ))
+            };
+            let begun = join(&JoinNetwork::Wifi {
+                ssid: String::from("somewhere"),
+                password: String::from(PASSWORD),
+            });
+            assert_eq!(begun.status, 202, "{}", begun.body);
+            let begun: Commissioning = parse(&begun).expect("it begins");
+            let mut board = Board::default();
+            let id = begun.id.expect("an id");
+            board.commissioning_answered(begun);
+            let cancelled = call(Request::cancel_commissioning(id));
+            board.commissioning_answered(parse(&cancelled).expect("it is being cancelled"));
+            follow(&mut board, &call);
+            let refused = join(&JoinNetwork::Thread(String::from("attic")));
+            let refused = parse::<Commissioning>(&refused).unwrap_err();
+            assert_eq!(refused.code, "unknown_thread_network", "{refused:?}");
+
+            // Networks are imported, chosen and removed, also with a name that has to be
+            // escaped in an address.
+            let dataset = Dataset::new(DATASET).expect("a dataset");
+            let name = "a/b garden";
+            let import = Request::import_network(&dataset, name, false);
+            let imported: ThreadNetwork = parse(&call(import)).expect("the network");
+            assert_eq!(imported.name.as_deref(), Some(name));
+            assert_eq!(imported.has_network_key, Some(true));
+            parse::<serde_json::Value>(&call(Request::default_network(name))).expect("chosen");
+            let mut networks = Networks::default();
+            let number = networks.ask();
+            networks.answered(
+                number,
+                parse::<ThreadNetworks>(&call(Request::thread_networks())),
+            );
+            assert_eq!(networks.joinable(), [name]);
+            networks.confirm(name);
+            let request = networks
+                .confirmed()
+                .expect("the request that was confirmed");
+            parse::<serde_json::Value>(&call(request)).expect("removed");
+            assert_eq!(state().thread.expect("Thread").networks, Some(0));
+            let routers: BorderRouters = parse(&call(Request::border_routers())).expect("a search");
+            assert!(routers.border_routers.is_some());
+
+            // The radio is not there: the state says so, and so does every refusal.
+            let radio = state().thread.and_then(|thread| thread.radio);
+            let radio = radio.expect("the radio");
+            assert!(!radio.is_running() && words::radio_reason(&radio).is_some());
+            let mut desk = Desk::default();
+            desk.looked(Ok(Survey::default()));
+            desk.plan(Plan::new("attic", "", Some(20)));
+            let form = desk.form().expect("the request to form");
+            desk.leave(Some(&radio));
+            let leave = desk.leaving(Some(&radio)).expect("the request to leave");
+            let refusals: [Option<Failure>; 4] = [
+                parse::<Survey>(&call(Request::survey())).err(),
+                parse::<ThreadNetwork>(&call(form)).err(),
+                parse::<RadioChange>(&call(Request::join_network(name))).err(),
+                parse::<RadioChange>(&call(leave)).err(),
+            ];
+            for refusal in refusals {
+                let refusal = refusal.expect("there is no radio");
+                // Understood as a request, and refused for the radio or the network only.
+                assert!(
+                    ["thread_radio_unavailable", "unknown_thread_network"]
+                        .contains(&refusal.code.as_str()),
+                    "{refusal:?}"
+                );
+            }
+
+            let log = service.kill().join("\n");
+            for secret in [DATASET, PASSWORD, DEVICE_CODE, TOKEN] {
+                assert!(!log.contains(secret), "the log contains a secret");
             }
         }
 
