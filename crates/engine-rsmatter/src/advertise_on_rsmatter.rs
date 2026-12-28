@@ -202,20 +202,24 @@ fn a_node_that_stops_takes_itself_off_the_air() {
 fn a_radio_that_fails_is_asked_again_only_after_a_pause() {
     let beacon = FakeBeacon::new();
     beacon.fail(BluetoothFault::AdapterOff);
-    let patience = short_patience();
-    let engine = engine_with(&beacon, patience);
+    let engine = engine_with(&beacon, short_patience());
     let node = start(&engine, Arc::new(MemoryStorage::new()));
     wait_for_state(
         &*node,
         BluetoothAdvertising::Unavailable(BluetoothFault::AdapterOff),
     );
+    // Asked again, and never more often than the pause allows: the time is taken before
+    // the first count and after the last, so it is never shorter than what is counted.
     let began = Instant::now();
     let asked_before = beacon.asked();
-    thread::sleep(Duration::from_millis(1100));
+    wait_until("the radio is asked again", || {
+        beacon.asked() >= asked_before + 3
+    });
+    thread::sleep(Duration::from_millis(300));
     let asked = beacon.asked() - asked_before;
     let pauses = usize::try_from(began.elapsed().as_millis() / 200).unwrap();
     assert!(
-        (2..=pauses + 1).contains(&asked),
+        asked <= pauses + 1,
         "asked {asked} times in {pauses} pauses"
     );
     // The node is commissionable on the network as ever.

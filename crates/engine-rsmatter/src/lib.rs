@@ -1114,7 +1114,17 @@
 //! goes out at the interval the Bluetooth service chooses; the faster interval the
 //! specification asks for during the first 30 seconds is not requested.
 //!
-//! **Cost.** FOOTPRINT
+//! **Cost**, measured on x86-64 Linux with the release build of the example node, stripped,
+//! idle with an open window, six seconds after its start (three runs each). The binary
+//! grows from 4 559 232 to 7 487 760 bytes with the feature, and beside the controller's
+//! radio (`ble`, which links the D-Bus client already) from 6 260 216 to 8 940 048 bytes:
+//! 2.7 to 2.9 MB, nearly all of it the D-Bus client and the objects it serves. A node built
+//! with the feature and given no beacon has a resident set of 6.6 to 6.8 MB where the build
+//! without it has 5.5 MB, and a heap peak 48 bytes higher (198 578 bytes). While it
+//! advertises, with the connection to the Bluetooth service and its thread, the resident
+//! set is 8.1 to 8.2 MB and the heap peak 289 435 bytes. A build without the feature
+//! contains none of it: no D-Bus client is linked and no name of the Bluetooth service is
+//! in the binary.
 //!
 //! # Session starts
 //!
