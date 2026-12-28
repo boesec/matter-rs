@@ -131,7 +131,7 @@ mode = "controller"
 max_binary_bytes = 30_000_000
 max_rss_bytes = 30_000_000
 reference_binary_bytes = 12_930_600
-reference_rss_bytes = 11_591_680
+reference_rss_bytes = 12_836_864
 
 [profile.budget.aarch64-unknown-linux-musl]
 max_binary_bytes = 30_000_000
