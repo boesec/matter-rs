@@ -461,6 +461,21 @@ impl FakeNm {
             .map(|profile| profile.ssid.clone())
     }
 
+    /// The name of the network the device is joining and is not on yet.
+    pub(super) fn joining(&self) -> Option<Vec<u8>> {
+        let state = lock(&self.shared);
+        let active = state.active.as_ref().filter(|active| !active.activated)?;
+        // Only once the device said so.
+        if !(40..100).contains(&state.device_state) {
+            return None;
+        }
+        state
+            .profiles
+            .iter()
+            .find(|profile| profile.number == active.profile)
+            .map(|profile| profile.ssid.clone())
+    }
+
     pub(super) fn own(&self) -> Vec<(Vec<u8>, bool)> {
         lock(&self.shared)
             .profiles
@@ -602,6 +617,13 @@ fn serve(
             .member()
             .map(|member| member.as_str().to_owned())
             .unwrap_or_default();
+        // What a client does when it stops listening comes whenever its runtime gets to it:
+        // it is no step of what the backend does, and is neither counted nor held.
+        if method == "RemoveMatch" {
+            let answer = answer(shared, &call);
+            lock(writer).write_all(answer.data())?;
+            continue;
+        }
         // A call that is held waits here, before anything of it is done.
         loop {
             let mut state = lock(shared);

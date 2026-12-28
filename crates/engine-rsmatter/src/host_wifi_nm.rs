@@ -113,13 +113,10 @@ const DEVICE_TYPE_WIFI: u32 = 2;
 /// `NM_DEVICE_STATE_*`
 /// (<https://networkmanager.dev/docs/api/latest/nm-dbus-types.html#NMDeviceState>).
 const STATE_DISCONNECTED: u32 = 30;
-const STATE_PREPARE: u32 = 40;
-const STATE_SECONDARIES: u32 = 90;
 const STATE_ACTIVATED: u32 = 100;
 const STATE_FAILED: u32 = 120;
 /// `NM_ACTIVE_CONNECTION_STATE_*`.
 const ACTIVE_ACTIVATED: u32 = 2;
-const ACTIVE_DEACTIVATED: u32 = 4;
 /// `NM_SETTINGS_ADD_CONNECTION2_FLAG_IN_MEMORY | ..._BLOCK_AUTOCONNECT`.
 const ADD_ON_TRIAL: u32 = 0x02 | 0x20;
 /// `NM_SETTINGS_UPDATE2_FLAG_TO_DISK`.
@@ -947,9 +944,6 @@ impl Worker {
         slot: &Slot<Result<(), WifiFault>>,
         end: Instant,
     ) -> Result<(), WifiFault> {
-        // Whether the device was seen activating: what it says before is the end of the
-        // connection it was on.
-        let mut begun = false;
         loop {
             if slot.given_up() {
                 return Err(WifiFault::Failed);
@@ -968,23 +962,31 @@ impl Worker {
                     else {
                         continue;
                     };
+                    // The device also tells the end of what it was on before, and of what
+                    // the host tried by itself in between: a bad state counts only once
+                    // this activation is over.
                     match new {
-                        STATE_PREPARE..=STATE_SECONDARIES => begun = true,
                         STATE_ACTIVATED if nm.is_on(device, profile).await? => return Ok(()),
-                        STATE_FAILED if begun => return Err(reason_fault(reason)),
-                        0..=STATE_DISCONNECTED if begun => return Err(WifiFault::Failed),
+                        STATE_FAILED if !nm.is_under_way(active).await? => {
+                            return Err(why(&mut states, Some(reason)).await);
+                        }
+                        0..=STATE_DISCONNECTED if !nm.is_under_way(active).await? => {
+                            return Err(why(&mut states, None).await);
+                        }
                         _ => {}
                     }
                 }
                 // The bus is gone.
                 Some(_) => return Err(WifiFault::ServiceUnreachable),
                 // Nothing was heard for a while: the activation is looked at itself.
-                None => match nm.number(active.as_str(), ACTIVE, "State").await {
-                    Ok(ACTIVE_ACTIVATED) if nm.is_on(device, profile).await? => return Ok(()),
-                    Ok(ACTIVE_DEACTIVATED) | Err(Trouble::Gone) => return Err(WifiFault::Failed),
-                    Ok(_) => {}
-                    Err(Trouble::Fault(fault)) => return Err(fault),
-                },
+                None => {
+                    if !nm.is_under_way(active).await? {
+                        return Err(why(&mut states, None).await);
+                    }
+                    if nm.is_on(device, profile).await? {
+                        return Ok(());
+                    }
+                }
             }
         }
     }
@@ -1067,6 +1069,22 @@ impl Worker {
                 trial: !profile.saved,
             }))
     }
+}
+
+/// Why an activation that is over failed: the reason of the last failure the device told,
+/// `heard` when it told none after that.
+///
+/// The look at the activation that found it over was answered after the device told its
+/// failure, and answers and signals arrive in the order they were sent: what the device
+/// said is in the stream by now, and nothing is waited for.
+async fn why(states: &mut MessageStream, heard: Option<u32>) -> WifiFault {
+    let mut reason = heard;
+    while let Some(Some(Ok(signal))) = futures_lite::future::poll_once(states.next()).await {
+        if let Ok((STATE_FAILED, _old, told)) = signal.body().deserialize::<(u32, u32, u32)>() {
+            reason = Some(told);
+        }
+    }
+    reason.map_or(WifiFault::Failed, reason_fault)
 }
 
 /// `future`, or `None` when it takes longer than `time`.
@@ -1389,6 +1407,16 @@ impl Nm {
             self.number(device.as_str(), DEVICE, "State").await? == STATE_ACTIVATED
                 && self.profile_on(device).await?.as_ref() == Some(profile),
         )
+    }
+
+    /// Whether the activation is still there, on its way or done: `false` once it failed,
+    /// was replaced or is gone.
+    async fn is_under_way(&self, active: &OwnedObjectPath) -> Result<bool, Trouble> {
+        match self.number(active.as_str(), ACTIVE, "State").await {
+            Ok(state) => Ok(state <= ACTIVE_ACTIVATED),
+            Err(Trouble::Gone) => Ok(false),
+            Err(trouble) => Err(trouble),
+        }
     }
 
     /// The name `NetworkManager` has on the bus right now: what its signals come from.

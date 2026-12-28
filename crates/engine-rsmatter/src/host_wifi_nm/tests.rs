@@ -232,6 +232,38 @@ fn a_call_nobody_polled_is_not_made() {
     assert_eq!(nm.own(), Vec::new());
 }
 
+/// What the host does by itself while a join is prepared is not taken for the join: after
+/// the earlier trial is deleted the host goes for a connection it knows, and when the new
+/// trial is activated the device tells the end of that attempt.
+#[test]
+fn what_the_host_tries_by_itself_is_not_taken_for_the_join() {
+    let nm = furnished();
+    let foreign = nm.foreign();
+    let backend = nm.backend();
+    assert_eq!(run(backend.connect(home())), Ok(()));
+
+    nm.hold_joins(true);
+    // After the backend listens to the device and before it activates its profile.
+    nm.hold_call("AddConnection2");
+    let mut join = backend.connect(WifiCredentials::new(ATTIC, ATTIC_PASSWORD));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(join.as_mut().poll(&mut context).is_pending());
+    wait_until("the backend is about to add its profile", || nm.waiting());
+    wait_until("the host goes for the connection it knows", || {
+        nm.joining().as_deref() == Some(OTHER)
+    });
+    nm.release();
+    wait_until("the device joins with the profile of the backend", || {
+        nm.joining().as_deref() == Some(ATTIC)
+    });
+    nm.hold_joins(false);
+    assert_eq!(run(join), Ok(()));
+    assert_eq!(nm.joined().as_deref(), Some(ATTIC));
+    assert_eq!(nm.own(), [(ATTIC.to_vec(), false)]);
+    assert_eq!(run(backend.revert()), Ok(()));
+    assert_untouched(&nm, &foreign);
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Action {
     Commit,
