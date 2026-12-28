@@ -401,7 +401,8 @@ impl WifiSetup {
                     Err(fault) => {
                         if owed.is_none() {
                             log::warn!(
-                                "the network service of the host could not be asked for                                  the Wi-Fi it is on: {fault}; it is asked again"
+                                "the network service of the host could not be asked for \
+                                 the Wi-Fi it is on: {fault}; it is asked again"
                             );
                         }
                         let mut inner = self.inner.borrow_mut();
@@ -428,7 +429,8 @@ impl WifiSetup {
             (Step::Commit, Err(fault)) => {
                 if owed.is_none() {
                     log::warn!(
-                        "the Wi-Fi of the host was not made permanent: {fault}; it is                          tried again"
+                        "the Wi-Fi of the host was not made permanent: {fault}; it is \
+                         tried again"
                     );
                 }
                 inner.owed = Some(Command::Commit);
