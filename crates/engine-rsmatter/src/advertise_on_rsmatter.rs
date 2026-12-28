@@ -1325,6 +1325,114 @@ mod between_two_nodes {
             eyes.unplug(6);
         }
 
+        /// A commissioner that subscribed and then says nothing more, not even that it
+        /// unsubscribes, is let go of by the node, and that is the end of its subscription
+        /// whatever the Bluetooth service does with it: the node is on the air again, and
+        /// the next commissioner is served.
+        #[test]
+        #[ignore = "needs bluezoo with two virtual adapters on a private bus, named in MATTER_RS_TEST_BLUEZ_BUS"]
+        fn a_commissioner_that_is_let_go_of_leaves_the_node_on_the_air() {
+            use std::collections::HashMap;
+
+            use rs_matter::utils::zbus::OwnedVariant as OwnedValue;
+
+            use crate::ble::{C2_UUID, CentralEvent};
+
+            let _ = capture();
+            let eyes = Eyes::new();
+            let own = eyes.plug(7);
+            let radio = radio(&own);
+            let on_air = block_on_within(
+                radio.advertise(Advertisement {
+                    discriminator: 0x0B7B,
+                    vendor_id: 0xFFF1,
+                    product_id: 0x8001,
+                }),
+                TIMEOUT,
+            )
+            .expect("the node is on the air");
+            assert_eq!(eyes.advertisements(&own), 1);
+
+            // A commissioner by hand, on the adapter `hci1`: it finds the node, connects and
+            // subscribes to C2, as the commissioner of the SDK does.
+            let call = |path: &str, interface: &str, method: &str| {
+                block_on(
+                    eyes.0
+                        .call_method(Some("org.bluez"), path, Some(interface), method, &()),
+                )
+            };
+            type Objects = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
+            let objects = || -> Objects {
+                call(
+                    "/",
+                    "org.freedesktop.DBus.ObjectManager",
+                    "GetManagedObjects",
+                )
+                .expect("the service lists its objects")
+                .body()
+                .deserialize()
+                .expect("objects")
+            };
+            let subscribe = |adapter: &str| {
+                let adapter = format!("/org/bluez/{adapter}");
+                let device = format!("{adapter}/dev_00_00_00_33_33_07");
+                call(&adapter, "org.bluez.Adapter1", "StartDiscovery").expect("a scan");
+                wait_until("the commissioner sees the node", || {
+                    objects().keys().any(|path| path.as_str() == device)
+                });
+                call(&adapter, "org.bluez.Adapter1", "StopDiscovery").expect("no scan");
+                call(&device, "org.bluez.Device1", "Connect").expect("a connection");
+                let characteristic = || {
+                    objects().into_iter().find_map(|(path, interfaces)| {
+                        let uuid = interfaces
+                            .get("org.bluez.GattCharacteristic1")?
+                            .get("UUID")?
+                            .try_clone()
+                            .ok()
+                            .and_then(|uuid| String::try_from(uuid).ok())?;
+                        (path.as_str().starts_with(&device) && uuid.eq_ignore_ascii_case(C2_UUID))
+                            .then(|| path.as_str().to_owned())
+                    })
+                };
+                wait_until("the commissioner sees C2", || characteristic().is_some());
+                let c2 = characteristic().expect("C2");
+                call(&c2, "org.bluez.GattCharacteristic1", "StartNotify").expect("subscribed");
+                match block_on_within(on_air.next(), TIMEOUT).expect("the radio is there") {
+                    CentralEvent::Subscribed { central, .. } => central,
+                    other => panic!("not a subscription: {other:?}"),
+                }
+            };
+
+            let central = subscribe("hci1");
+            wait_until("a node that is connected to is off the air", || {
+                eyes.advertisements(&own) == 0
+            });
+            // The node lets go; the commissioner never said that it unsubscribes.
+            block_on_within(on_air.release(&central), TIMEOUT).expect("let go of");
+            match block_on_within(on_air.next(), TIMEOUT).expect("the radio is there") {
+                CentralEvent::Unsubscribed { central: gone } => assert_eq!(gone, central),
+                other => panic!("not the end of the subscription: {other:?}"),
+            }
+            wait_until("the node is on the air again", || {
+                eyes.advertisements(&own) == 1
+            });
+            // And the next commissioner is served: one with an adapter of its own, because
+            // the mock does not connect an adapter to the same node twice.
+            let next = eyes.plug(8);
+            let again = subscribe(&next);
+            assert_ne!(again, central);
+            wait_until("off the air while it is served", || {
+                eyes.advertisements(&own) == 0
+            });
+
+            block_on_within(on_air.stop(), TIMEOUT).unwrap();
+            wait_until("nothing is left", || {
+                eyes.advertisements(&own) == 0 && eyes.objects_of_nodes() == 0
+            });
+            eyes.unplug(8);
+            eyes.unplug(7);
+        }
+
         /// What the adapter cannot do beside what it does already is refused with a named
         /// error and leaves nothing behind: an adapter that advertises as much as it can
         /// takes no more, the node says so, and advertises once there is room.

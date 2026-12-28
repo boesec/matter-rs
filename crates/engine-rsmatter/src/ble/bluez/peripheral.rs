@@ -863,11 +863,27 @@ impl Announced for OnAir {
                 .ok_or(RadioError::Disconnected)?;
             let device = DeviceProxy::builder(&self.connection)
                 .destination(BLUEZ)
-                .path(path)
+                .path(path.clone())
                 .build()
                 .await
                 .map_err(|error| bus_error(&error))?;
-            device.disconnect().await.map_err(|error| bus_error(&error))
+            let ended = device.disconnect().await.map_err(|error| bus_error(&error));
+            // The subscription of that commissioner ends here, whatever the Bluetooth
+            // service does with its end of the socket: one that keeps it open (a
+            // commissioner that went away without unsubscribing, a service that does not
+            // close on a disconnect) would leave the node off the air and deaf to the next
+            // commissioner. The reader hears the end and says that it is over.
+            let socket = lock(&self.state.subscription)
+                .as_ref()
+                .filter(|subscription| subscription.central == path.as_str())
+                .map(|subscription| subscription.socket.clone());
+            if let Some(socket) = socket
+                && let Err(error) = socket.get_ref().shutdown(std::net::Shutdown::Both)
+            {
+                log::debug!("the subscription was not ended: {error}");
+                self.state.unsubscribed(&socket);
+            }
+            ended
         })
     }
 
