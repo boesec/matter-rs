@@ -620,6 +620,31 @@ async fn groups_are_named_changed_limited_and_deleted_after_a_confirmation() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn deleting_a_group_without_members_waits_for_nobody() {
+    let world = World::new();
+    let host = world.start().await;
+    let service = host.service();
+    let group = create(&service, "empty").await;
+
+    let before = tokio::time::Instant::now();
+    let deleted = service
+        .call(Request::GroupDelete {
+            group: GroupRef::Id(group),
+            confirm: true,
+            wait: WAIT,
+        })
+        .await
+        .expect("deleted");
+    assert_eq!(deleted["deleted"], json!(true));
+    assert!(
+        before.elapsed() < Duration::from_secs(1),
+        "the answer waited {:?} for devices that do not exist",
+        before.elapsed()
+    );
+    host.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_group_that_is_deleted_while_a_device_is_off_is_dropped_when_it_is_back() {
     let world = World::new();
     let host = world.start().await;

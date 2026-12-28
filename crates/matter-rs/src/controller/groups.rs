@@ -621,6 +621,11 @@ impl Part {
     /// A waiter for `nodes`: it is told when each of them was asked once from now on.
     fn wait_for(&mut self, nodes: BTreeSet<NodeId>) -> Asked {
         let (done, asked) = oneshot::channel();
+        if nodes.is_empty() {
+            // Nobody to ask: the request has nothing to wait for.
+            let _ = done.send(());
+            return asked;
+        }
         self.waiters.retain(|waiter| !waiter.done.is_closed());
         self.waiters.push(Waiter {
             since: self.started,
