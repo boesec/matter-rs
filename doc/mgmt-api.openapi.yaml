@@ -1140,6 +1140,8 @@ paths:
         and over Bluetooth as well where Bluetooth is switched on (`[bluetooth]` in a build
         with the feature `ble`). A radio that cannot be used right now does not fail a search
         that also looks on the network; asked for alone it is `503 bluetooth_unavailable`.
+        `over` of the answer says where the controller really looked, and `not_searched` what
+        it left out of the places that were asked for, and why.
         At most two discoveries run at a time (`busy`). Always needs the token.
       requestBody:
         required: false
@@ -1180,8 +1182,29 @@ paths:
                   window_s:
                     type: integer
                   over:
-                    description: Where the controller looked.
+                    description: |
+                      Where the controller really looked; `network` also for a search over both
+                      when Bluetooth could not be used.
                     $ref: "#/components/schemas/SearchOver"
+                  not_searched:
+                    description: |
+                      What was to be searched and was not. Null when every place was searched;
+                      also without `over` in the request while Bluetooth is not switched on,
+                      because then only the network was asked for. Absent from an older service.
+                    oneOf:
+                      - type: object
+                        required: [over, reason, message]
+                        properties:
+                          over:
+                            type: string
+                            const: bluetooth
+                          reason:
+                            type: string
+                            description: Why; the names of `reason` in the state of Bluetooth.
+                          message:
+                            type: string
+                            description: What to do about it, for people.
+                      - type: "null"
                   devices:
                     type: array
                     items:
@@ -1898,8 +1921,9 @@ paths:
                   type: [string, "null"]
                   description: |
                     The name the network is known under: 1 to 32 bytes, no control characters,
-                    no space at its ends. Without it: the name the network has here already,
-                    or the network name of the dataset.
+                    no space at its ends, and neither `.` nor `..`, which a browser takes for
+                    a directory in an address. Without it: the name the network has here
+                    already, or the network name of the dataset, to which the same applies.
                   maxLength: 32
                 default:
                   type: boolean
@@ -2003,9 +2027,20 @@ paths:
       description: |
         The dataset is removed from the state directory. Devices that joined the network stay
         on it. When the default is forgotten, the first network that remains becomes the
-        default. Always needs the token.
+        default. A radio of this machine that is on the network stays on it, but cannot come
+        back to it later without a copy of the dataset: forgetting that network needs
+        `confirm=true`. Always needs the token.
       parameters:
         - $ref: "#/components/parameters/ThreadNetworkName"
+        - name: confirm
+          in: query
+          required: false
+          description: |
+            `true` forgets the network also when the radio of this machine is on it, or when
+            it is not known whether it is. Not needed for any other network.
+          schema:
+            type: boolean
+            default: false
       responses:
         "200":
           description: The network is forgotten.
@@ -2024,7 +2059,15 @@ paths:
                     type: [string, "null"]
                     description: The default network afterwards; null when none is known.
         "400":
-          $ref: "#/components/responses/ControllerInvalidRequest"
+          description: |
+            `confirmation_missing` (with `kind`, always `thread-network`, `thread_network`, the
+            name, and `in_use`): the radio of this machine is on the network (`in_use` is
+            true), or it is not known whether it is (`in_use` is null), and the query has no
+            `confirm=true`; nothing was forgotten. Or `invalid_request`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
@@ -2333,7 +2376,9 @@ paths:
                     wanted.
                 name:
                   type: [string, "null"]
-                  description: The name the network is known under; its network name without it.
+                  description: |
+                    The name the network is known under; its network name without it. Neither
+                    `.` nor `..`, which a browser takes for a directory in an address.
                   maxLength: 32
                 network_name:
                   type: [string, "null"]
@@ -2475,7 +2520,9 @@ paths:
       description: |
         The radio forgets its network, and the devices of that network are not reached
         through this machine afterwards. The controller keeps the network it knows, with
-        its dataset. Nothing is left without `"confirm": true`. Always needs the token.
+        its dataset. Nothing is left without `"confirm": true`. `extended_pan_id` and `name`
+        say which network that was confirmed for: a radio that is on another one by then
+        stays on it. Always needs the token.
       requestBody:
         required: true
         content:
@@ -2487,6 +2534,18 @@ paths:
                 confirm:
                   type: boolean
                   description: Must be true.
+                extended_pan_id:
+                  type: [string, "null"]
+                  description: |
+                    The extended PAN id of the network to leave, as `network` of the radio
+                    has it. Without it, and without `name`: whichever the radio is on.
+                  pattern: "^[0-9a-fA-F]{16}$"
+                name:
+                  type: [string, "null"]
+                  description: |
+                    The name of the network to leave, as `known_as` of the radio has it. With
+                    both, both have to fit.
+                  maxLength: 32
       responses:
         "200":
           description: The radio left its network.
@@ -2509,7 +2568,9 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "409":
           description: |
-            `thread_radio_idle`: the radio is on no network. `thread_radio_not_enabled`,
+            `thread_network_changed` (with `thread_network` and `extended_pan_id` of the
+            network the radio is on now): the radio is on another network than the request
+            names; nothing was changed. `thread_radio_idle`: the radio is on no network. `thread_radio_not_enabled`,
             `thread_not_enabled`, `not_controller_mode`.
           content:
             application/json:
@@ -3470,6 +3531,29 @@ components:
           description: The removals that ended since the start, the latest last, at most 16.
           items:
             $ref: "#/components/schemas/Removal"
+        setup:
+          type: object
+          description: |
+            Which of the optional parts of the controller are there: `not-built` (the build
+            lacks the Cargo feature), `not-configured` (the configuration has no section for
+            it, or Bluetooth is switched off) or `present`, which says nothing of whether the
+            part works right now. Absent from an older service.
+          required: [lent_radios, thread, thread_radio]
+          properties:
+            lent_radios:
+              type: string
+              enum: [not-built, not-configured, present]
+              description: |
+                Bluetooth radios of other machines (feature `ble-proxy`, `[bluetooth.proxy]`).
+            thread:
+              type: string
+              enum: [not-built, not-configured, present]
+              description: The Thread networks (feature `thread`, `[thread]`).
+            thread_radio:
+              type: string
+              enum: [not-built, not-configured, present]
+              description: |
+                The Thread radio of this machine (feature `thread-radio`, `[thread.radio]`).
         thread:
           type: object
           description: |

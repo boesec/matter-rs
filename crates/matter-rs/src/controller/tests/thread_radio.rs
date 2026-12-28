@@ -18,11 +18,11 @@ use matter_rs_thread_radio::{Agent, Beacon, DbusAgent, RadioSettings};
 use serde_json::{Value, json};
 
 use super::{Lines, World, ended, settings};
-use crate::control::protocol::{ErrorCode, ExposureArgs, Failure, Over, Request};
+use crate::control::protocol::{ErrorCode, ExposureArgs, Failure, Over, Request, request_from};
 use crate::controller::thread::radio::Radio as ThreadRadio;
 use crate::controller::thread::testing::FakeLan;
 use crate::controller::thread::{Lan, Part};
-use crate::controller::{ControllerService, Radio, Settings, Threads};
+use crate::controller::{ControllerService, Host, Radio, Settings, Threads};
 
 /// A dataset of the command line reference of `OpenThread`
 /// (<https://github.com/openthread/openthread/blob/main/src/cli/README_DATASET.md>); its
@@ -81,6 +81,30 @@ fn import(dataset: &str, name: &str) -> Request {
         dataset: Secret::new(String::from(dataset)),
         default: false,
     }
+}
+
+fn leave(confirm: bool) -> Request {
+    Request::ThreadLeave {
+        confirm,
+        extended_pan_id: None,
+        name: None,
+    }
+}
+
+/// A request as the management API and the control socket make it of its arguments.
+fn request(op: &str, arguments: Value) -> Request {
+    let Value::Object(arguments) = arguments else {
+        panic!("arguments are an object");
+    };
+    request_from(op, &arguments).expect("a request")
+}
+
+/// The radio is on another network by something else than the service.
+fn moved_to(bus: &FakeBus, dataset: Vec<u8>, role: &str) {
+    let mut said = bus.world();
+    let agent = said.agent.as_mut().expect("an agent");
+    agent.dataset = dataset;
+    agent.role = String::from(role);
 }
 
 fn join(name: Option<&str>) -> Request {
@@ -170,7 +194,7 @@ async fn nothing_is_formed_or_left_without_a_confirmation() {
     // The same for a radio that is on a network and is asked to leave it.
     service.call(form(None, true)).await.expect("formed");
     let before = agent_dataset(&bus);
-    let failure = refused(&service, Request::ThreadLeave { confirm: false }).await;
+    let failure = refused(&service, leave(false)).await;
     assert_eq!(failure.code, ErrorCode::ConfirmationMissing);
     assert!(
         failure.message.contains("nothing was changed"),
@@ -362,7 +386,7 @@ async fn the_radio_joins_a_known_network_once_and_leaves_it_on_request() {
     let failure = refused(&service, join(Some("cellar"))).await;
     assert_eq!(failure.code, ErrorCode::UnknownThreadNetwork);
     // Nothing to leave either.
-    let failure = refused(&service, Request::ThreadLeave { confirm: true }).await;
+    let failure = refused(&service, leave(true)).await;
     assert_eq!(failure.code, ErrorCode::ThreadRadioIdle);
     assert_eq!(changes(&bus), Vec::<String>::new());
 
@@ -384,10 +408,7 @@ async fn the_radio_joins_a_known_network_once_and_leaves_it_on_request() {
     assert_eq!(again["joined"], false);
     assert_eq!(changes(&bus), ["Set:ActiveDatasetTlvs", "Join"]);
 
-    let left = service
-        .call(Request::ThreadLeave { confirm: true })
-        .await
-        .expect("left");
+    let left = service.call(leave(true)).await.expect("left");
     assert_eq!(left, json!({"left": true, "name": "garden"}));
     assert_eq!(
         changes(&bus),
@@ -399,6 +420,201 @@ async fn the_radio_joins_a_known_network_once_and_leaves_it_on_request() {
         known(&service).await["networks"].as_array().map(Vec::len),
         Some(2)
     );
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn the_radio_leaves_the_network_that_was_confirmed_and_no_other() {
+    let world = World::new();
+    let lan = Arc::new(FakeLan::default());
+    let bus = FakeBus::start("wpan0");
+    let host = world.start_with(with_radio(&world, &lan, &bus)).await;
+    let service = host.service();
+    service
+        .call(import(GARDEN, "garden"))
+        .await
+        .expect("imported");
+    service.call(join(Some("garden"))).await.expect("joined");
+    let shown = service.call(Request::ThreadRadio).await.expect("a state");
+    let garden = shown["network"]["extended_pan_id"].clone();
+    assert_eq!(garden, "b182e6a17996cecc");
+
+    // By the time the answer arrives the radio is on another network, which the controller
+    // does not know: it stays there.
+    let strangers = dataset(7, "strangers", 20);
+    moved_to(&bus, strangers.clone(), "router");
+    let before = changes(&bus);
+    for arguments in [
+        json!({"confirm": true, "extended_pan_id": garden}),
+        json!({"confirm": true, "name": "garden"}),
+        json!({"confirm": true, "extended_pan_id": garden, "name": "garden"}),
+        // The id is the right one and the name is not.
+        json!({"confirm": true, "extended_pan_id": "fa4e000000000007", "name": "garden"}),
+    ] {
+        let failure = refused(&service, request("thread_leave", arguments.clone())).await;
+        assert_eq!(
+            failure.code,
+            ErrorCode::ThreadNetworkChanged,
+            "{arguments}: {failure:?}"
+        );
+        assert!(
+            failure.message.contains("nothing was changed"),
+            "{failure:?}"
+        );
+        // The answer names the network the radio is on now.
+        assert_eq!(failure.details["thread_network"], Value::Null);
+        assert_eq!(failure.details["extended_pan_id"], "fa4e000000000007");
+    }
+    assert_eq!(changes(&bus), before);
+    assert_eq!(agent_dataset(&bus), strangers);
+    // Without a confirmation nothing else matters.
+    let failure = refused(
+        &service,
+        request("thread_leave", json!({"extended_pan_id": garden})),
+    )
+    .await;
+    assert_eq!(failure.code, ErrorCode::ConfirmationMissing);
+
+    // A radio whose Thread is off keeps its network, which is the one that is left.
+    moved_to(&bus, strangers, "disabled");
+    let failure = refused(
+        &service,
+        request(
+            "thread_leave",
+            json!({"confirm": true, "extended_pan_id": garden}),
+        ),
+    )
+    .await;
+    assert_eq!(failure.code, ErrorCode::ThreadNetworkChanged);
+    let left = service
+        .call(request(
+            "thread_leave",
+            json!({"confirm": true, "extended_pan_id": "FA4E000000000007"}),
+        ))
+        .await
+        .expect("left");
+    assert_eq!(left, json!({"left": true, "name": null}));
+
+    // The confirmed network, by its id and by its name; and with neither, whichever it is.
+    for arguments in [
+        json!({"confirm": true, "extended_pan_id": garden, "name": "garden"}),
+        json!({"confirm": true, "name": "garden", "extended_pan_id": null}),
+        json!({"confirm": true}),
+    ] {
+        service.call(join(Some("garden"))).await.expect("joined");
+        let left = service
+            .call(request("thread_leave", arguments))
+            .await
+            .expect("left");
+        assert_eq!(left, json!({"left": true, "name": "garden"}));
+        assert_eq!(agent_dataset(&bus), Vec::<u8>::new());
+    }
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn the_network_the_radio_is_on_is_forgotten_only_with_a_confirmation() {
+    let world = World::new();
+    let lan = Arc::new(FakeLan::default());
+    let bus = FakeBus::start("wpan0");
+    let host = world.start_with(with_radio(&world, &lan, &bus)).await;
+    let service = host.service();
+    let forget = |arguments: Value| request("thread_forget", arguments);
+    let keep = async |arguments: Value, in_use: Value| {
+        let networks = known(&service).await;
+        let failure = refused(&service, forget(arguments)).await;
+        assert_eq!(failure.code, ErrorCode::ConfirmationMissing, "{failure:?}");
+        assert_eq!(failure.details["kind"], "thread-network");
+        assert_eq!(failure.details["thread_network"], "garden");
+        assert_eq!(failure.details["in_use"], in_use, "{failure:?}");
+        // Both ways to confirm are named.
+        assert!(failure.message.contains("`confirm=true`"), "{failure:?}");
+        assert!(
+            failure.message.contains("`matter-rs thread forget`"),
+            "{failure:?}"
+        );
+        assert_eq!(known(&service).await, networks);
+    };
+    for (dataset, name) in [(GARDEN, "garden"), (KEYLESS, "keyless")] {
+        service.call(import(dataset, name)).await.expect("imported");
+    }
+    service.call(join(Some("garden"))).await.expect("joined");
+
+    keep(json!({"name": "garden"}), json!(true)).await;
+    keep(json!({"name": "garden", "confirm": false}), json!(true)).await;
+    // Thread is off, and the radio would be on the network again.
+    let garden = agent_dataset(&bus);
+    moved_to(&bus, garden.clone(), "disabled");
+    keep(json!({"name": "garden"}), json!(true)).await;
+    // A name no network has is that, and not a question.
+    let failure = refused(&service, forget(json!({"name": "attic"}))).await;
+    assert_eq!(failure.code, ErrorCode::UnknownThreadNetwork);
+    // Another network than the one the radio is on is forgotten as ever.
+    let forgotten = service
+        .call(forget(json!({"name": "keyless"})))
+        .await
+        .expect("forgotten");
+    assert_eq!(
+        forgotten,
+        json!({"name": "keyless", "forgotten": true, "default": "garden"})
+    );
+
+    // A radio that cannot be asked is not said to be on no network.
+    let agent = bus.world().agent.take();
+    keep(json!({"name": "garden"}), Value::Null).await;
+    bus.world().agent = agent;
+
+    // Confirmed it is forgotten, and the radio is left alone.
+    let before = changes(&bus);
+    service
+        .call(forget(json!({"name": "garden", "confirm": true})))
+        .await
+        .expect("forgotten");
+    assert_eq!(known(&service).await["networks"], json!([]));
+    assert_eq!(changes(&bus), before);
+    assert_eq!(agent_dataset(&bus), garden);
+    service.call(leave(true)).await.expect("left");
+
+    // A radio on no network keeps no network from being forgotten.
+    service
+        .call(import(GARDEN, "garden"))
+        .await
+        .expect("imported");
+    service
+        .call(forget(json!({"name": "garden"})))
+        .await
+        .expect("forgotten");
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn a_network_is_not_forgotten_unasked_while_the_radio_changes_its_network() {
+    let world = World::new();
+    let lan = Arc::new(FakeLan::default());
+    let bus = FakeBus::start("wpan0");
+    let host = world.start_with(with_radio(&world, &lan, &bus)).await;
+    let service = host.service();
+    service
+        .call(import(GARDEN, "garden"))
+        .await
+        .expect("imported");
+    // The agent takes its time to join: the radio is on no network yet, but will be.
+    bus.world().agent.as_mut().expect("an agent").silent_on = Some(String::from("Join"));
+    let joining = tokio::spawn({
+        let service = service.clone();
+        async move { service.call(join(Some("garden"))).await }
+    });
+    while !changes(&bus).contains(&String::from("Set:ActiveDatasetTlvs")) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let failure = refused(
+        &service,
+        request("thread_forget", json!({"name": "garden"})),
+    )
+    .await;
+    assert_eq!(failure.code, ErrorCode::ConfirmationMissing);
+    assert_eq!(failure.details["in_use"], Value::Null, "{failure:?}");
+    joining.abort();
     host.stop().await;
 }
 
@@ -502,7 +718,7 @@ async fn a_radio_that_cannot_be_asked_is_named_and_stops_nothing_else() {
         for request in [
             form(None, true),
             join(None),
-            Request::ThreadLeave { confirm: true },
+            leave(true),
             Request::ThreadSurvey {
                 window: Duration::from_secs(1),
             },
@@ -594,11 +810,20 @@ async fn a_build_or_a_configuration_without_the_radio_says_so() {
         .await;
     let service = host.service();
     assert_eq!(radio_of_state(&service).await, json!({"configured": false}));
+    // Its networks are forgotten without a question: no radio is on one.
+    service
+        .call(import(GARDEN, "garden"))
+        .await
+        .expect("imported");
+    service
+        .call(request("thread_forget", json!({"name": "garden"})))
+        .await
+        .expect("forgotten");
     for request in [
         Request::ThreadRadio,
         form(None, true),
         join(None),
-        Request::ThreadLeave { confirm: true },
+        leave(true),
         Request::ThreadSurvey {
             window: Duration::from_secs(1),
         },
@@ -609,6 +834,90 @@ async fn a_build_or_a_configuration_without_the_radio_says_so() {
             ErrorCode::ThreadRadioNotEnabled,
             "{failure:?}"
         );
+    }
+    host.stop().await;
+}
+
+/// The state tells a part this build does not have, one the configuration does not switch
+/// on and one that is there apart.
+#[tokio::test]
+async fn the_state_says_which_parts_are_there() {
+    let world = World::new();
+    let lan = Arc::new(FakeLan::default());
+    let bus = FakeBus::start("wpan0");
+    let networks = || {
+        let storage: Arc<dyn Storage> = world.storage.clone();
+        let of_lan: Arc<dyn Lan> = lan.clone();
+        Threads::Enabled(Arc::new(Part::load(storage, of_lan)))
+    };
+    let with = |threads: Threads| Settings {
+        threads,
+        ..settings(8, AttestationPolicy::strict())
+    };
+    let lent = if cfg!(feature = "ble-proxy") {
+        "not-configured"
+    } else {
+        "not-built"
+    };
+    for (settings, thread, thread_radio) in [
+        (with(Threads::Disabled), "not-configured", "not-configured"),
+        (with(networks()), "present", "not-configured"),
+        (with_radio(&world, &lan, &bus), "present", "present"),
+    ] {
+        let host = world.start_with(settings.clone()).await;
+        let state = host.service().state().await;
+        let expected = json!({"lent_radios": lent, "thread": thread, "thread_radio": thread_radio});
+        assert_eq!(state["setup"], expected);
+        host.stop().await;
+        // It does not depend on the controller running.
+        let failed = Host::failed(String::from("no fabric"), settings, None);
+        assert_eq!(failed.service().state().await["setup"], expected);
+    }
+    #[cfg(feature = "ble-proxy")]
+    {
+        let host = world
+            .start_with(Settings {
+                lent: Some(crate::lent_radio::LentRadios::new(None)),
+                ..settings(8, AttestationPolicy::strict())
+            })
+            .await;
+        let state = host.service().state().await;
+        assert_eq!(state["setup"]["lent_radios"], "present");
+        host.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_controller_that_did_not_start_still_serves_the_thread_networks_and_the_radio() {
+    let world = World::new();
+    let lan = Arc::new(FakeLan::default());
+    *lan.routers.lock().expect("the routers") = Some(Vec::new());
+    let bus = FakeBus::start("wpan0");
+    let host = Host::failed(
+        String::from("the fabric cannot be read"),
+        with_radio(&world, &lan, &bus),
+        None,
+    );
+    let service = host.service();
+    for (op, arguments) in [
+        ("thread_radio", json!({})),
+        ("thread_survey", json!({"window_s": 1})),
+        ("thread_form", json!({"confirm": true, "name": "house"})),
+        ("thread_leave", json!({"confirm": true, "name": "house"})),
+        (
+            "thread_import",
+            json!({"dataset": GARDEN, "name": "garden"}),
+        ),
+        ("thread_networks", json!({})),
+        ("thread_network", json!({"name": "garden"})),
+        ("thread_default", json!({"name": "garden"})),
+        ("thread_routers", json!({"window_s": 1})),
+        ("thread_join", json!({})),
+        ("thread_leave", json!({"confirm": true})),
+        ("thread_forget", json!({"name": "house"})),
+    ] {
+        let served = service.call(request(op, arguments)).await;
+        assert!(served.is_ok(), "{op}: {served:?}");
     }
     host.stop().await;
 }
@@ -665,11 +974,11 @@ async fn a_key_of_the_radio_is_in_no_log_line_answer_state_failure_or_debug_outp
         Request::ThreadNetworks,
         Request::ThreadNetwork(String::from("house")),
         join(Some("house")),
-        Request::ThreadLeave { confirm: true },
+        leave(true),
         import(GARDEN, "garden"),
         join(Some("garden")),
         survey(),
-        Request::ThreadLeave { confirm: true },
+        leave(true),
     ] {
         say(Ok(json!(format!("{request:?}"))));
         say(service.call(request).await);

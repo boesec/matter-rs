@@ -1024,6 +1024,7 @@ fn DiscoverView(radios: Radios, has_token: Memo<bool>) -> impl IntoView {
 }
 
 fn discovery_view(found: Discovery, none: String) -> AnyView {
+    let missed = words::not_searched(&found);
     let devices = match found.devices {
         None => {
             return view! { <p class="muted">"The service does not list what it found."</p> }
@@ -1057,6 +1058,7 @@ fn discovery_view(found: Discovery, none: String) -> AnyView {
         })
         .collect_view();
     view! {
+        {missed.map(|missed| view! { <p class="muted">{missed}</p> })}
         <div class="scroll">
             <table>
                 <thead>

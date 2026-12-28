@@ -3755,6 +3755,287 @@ mod controller {
         }
     }
 
+    /// One request to the management API of a running service; the status and the JSON body.
+    #[cfg(all(feature = "thread-radio", feature = "mgmt-api"))]
+    fn api(
+        address: std::net::SocketAddr,
+        token: &str,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> (u16, serde_json::Value) {
+        let mut stream =
+            std::net::TcpStream::connect(address).expect("connect to the management API");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .expect("set the read timeout");
+        write!(
+            stream,
+            "{method} /api/v1/controller{path} HTTP/1.1\r\nHost: localhost\r\n\
+             Connection: close\r\nAuthorization: Bearer {token}\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .expect("send the request");
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).expect("read the answer");
+        let answer = String::from_utf8_lossy(&answer).into_owned();
+        let status = answer
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or_else(|| panic!("no status code in {answer:?}"));
+        let (_, body) = answer.split_once("\r\n\r\n").expect("an HTTP answer");
+        let body = serde_json::from_str(body)
+            .unwrap_or_else(|error| panic!("{path}: no JSON ({error}): {body}"));
+        (status, body)
+    }
+
+    /// The configuration of a service with Thread networks, a Thread radio and the
+    /// management API; no real agent is asked, because the test names the bus.
+    #[cfg(all(feature = "thread-radio", feature = "mgmt-api"))]
+    fn radio_config(directory: &Path, token: &str) -> PathBuf {
+        controller_config(
+            directory,
+            &format!(
+                "\n[thread]\n\n[thread.radio]\ndevice = \"/dev/ttyACM0\"\n\n[management]\n\
+                 enabled = true\nlisten = \"127.0.0.1:0\"\ntoken = \"{token}\"\n"
+            ),
+        )
+    }
+
+    /// The address the management API of a starting service listens on.
+    #[cfg(all(feature = "thread-radio", feature = "mgmt-api"))]
+    fn api_address(service: &Service) -> std::net::SocketAddr {
+        let line = service.wait_for("management API listening", START_TIMEOUT);
+        line.split_whitespace()
+            .find_map(|word| word.strip_prefix("address="))
+            .and_then(|address| address.parse().ok())
+            .unwrap_or_else(|| panic!("no address in {line:?}"))
+    }
+
+    /// The network the Thread radio is on, through both interfaces of the running service:
+    /// it is forgotten only with a confirmation, it is left only when it is the one that
+    /// was confirmed, and no network gets the name of a directory.
+    #[cfg(all(feature = "thread-radio", feature = "mgmt-api"))]
+    #[test]
+    fn the_network_of_the_thread_radio_is_kept_until_it_is_confirmed() {
+        use matter_rs_thread_radio::testing::{FakeBus, dataset};
+
+        const TOKEN: &str = "e2e-thread-radio-token-0123456789";
+
+        let hex =
+            |bytes: Vec<u8>| -> String { bytes.iter().map(|byte| format!("{byte:02x}")).collect() };
+        let directory = scratch("controller-thread-radio-api");
+        let config = radio_config(&directory, TOKEN);
+        let state = directory.join("state");
+        let bus = FakeBus::start("wpan0");
+        let bus_address = bus.address();
+        let service =
+            Service::start_with_env(&config, &[("DBUS_SYSTEM_BUS_ADDRESS", &bus_address)]);
+        let address = api_address(&service);
+        service.wait_for(STARTED, START_TIMEOUT);
+        let api = |method: &str, path: &str, body: &str| api(address, TOKEN, method, path, body);
+        let thread = |arguments: &[&str]| {
+            let mut command = matter_rs();
+            command.arg("thread").arg("--state-dir").arg(&state);
+            command.args(arguments);
+            command.stdin(Stdio::null());
+            command
+        };
+
+        let (code, answer) = api("GET", "", "");
+        assert_eq!(code, 200, "{answer}");
+        assert_eq!(answer["setup"]["thread"], "present", "{answer}");
+        assert_eq!(answer["setup"]["thread_radio"], "present", "{answer}");
+
+        for (id, name) in [(1, "home"), (2, "garden")] {
+            let body = serde_json::json!({"dataset": hex(dataset(id, name, 15)), "name": name});
+            let (code, answer) = api("POST", "/thread/networks", &body.to_string());
+            assert_eq!(code, 200, "{answer}");
+        }
+        // The names a browser takes for directories, given or brought along.
+        for body in [
+            serde_json::json!({"dataset": hex(dataset(3, "attic", 15)), "name": ".."}),
+            serde_json::json!({"dataset": hex(dataset(3, ".", 15))}),
+        ] {
+            let (code, answer) = api("POST", "/thread/networks", &body.to_string());
+            assert_eq!(code, 400, "{answer}");
+            assert_eq!(answer["error"], "invalid_request", "{answer}");
+        }
+        for body in [
+            r#"{"confirm": true, "name": "."}"#,
+            r#"{"confirm": true, "network_name": ".."}"#,
+        ] {
+            let (code, answer) = api("POST", "/thread/radio/form", body);
+            assert_eq!(code, 400, "{answer}");
+            assert_eq!(answer["error"], "invalid_request", "{answer}");
+        }
+        for arguments in [
+            &["import", "--name", ".."][..],
+            &["form", "--yes", "--name", "."],
+            &["form", "--yes", "--network-name", ".."],
+        ] {
+            let (code, text) = run_once(&mut thread(arguments));
+            assert_eq!(code, Some(2), "{text}");
+            assert!(text.contains("another name"), "{text}");
+        }
+        assert!(bus.world().changes.is_empty());
+
+        let (code, answer) = api("POST", "/thread/radio/join", r#"{"name": "home"}"#);
+        assert_eq!(code, 200, "{answer}");
+        let home = answer["radio"]["network"]["extended_pan_id"].clone();
+
+        // Forgetting: refused through both without a confirmation, by the same name.
+        let (code, answer) = api("DELETE", "/thread/networks/home", "");
+        assert_eq!(code, 400, "{answer}");
+        assert_eq!(answer["error"], "confirmation_missing", "{answer}");
+        assert_eq!(answer["kind"], "thread-network", "{answer}");
+        assert_eq!(answer["in_use"], true, "{answer}");
+        assert!(
+            answer["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("`confirm=true`")),
+            "{answer}"
+        );
+        let (code, refused) = json_of(&mut thread(&["--json", "forget", "home"]));
+        assert_eq!(code, Some(1), "{refused}");
+        assert_eq!(
+            refused["error"]["code"], "confirmation_missing",
+            "{refused}"
+        );
+        assert_eq!(refused["error"]["kind"], "thread-network", "{refused}");
+        let (code, text) = run_once(&mut thread(&["forget", "home"]));
+        assert_eq!(code, Some(1), "{text}");
+        assert!(text.contains("Give --yes"), "{text}");
+        let (code, answer) = api("DELETE", "/thread/networks/home?confirm=yes", "");
+        assert_eq!(code, 400, "{answer}");
+        assert_eq!(answer["error"], "invalid_request", "{answer}");
+        let (code, answer) = api("GET", "/thread/networks/home", "");
+        assert_eq!(code, 200, "{answer}");
+
+        // Leaving: only the network that was confirmed.
+        let confirmed = serde_json::json!({"confirm": true, "extended_pan_id": home});
+        let elsewhere = serde_json::json!({"confirm": true,
+                                           "extended_pan_id": "fa4e000000000002"});
+        let (code, answer) = api("POST", "/thread/radio/leave", &elsewhere.to_string());
+        assert_eq!(code, 409, "{answer}");
+        assert_eq!(answer["error"], "thread_network_changed", "{answer}");
+        assert_eq!(answer["thread_network"], "home", "{answer}");
+        assert_eq!(answer["extended_pan_id"], home, "{answer}");
+        let (code, refused) = json_of(&mut thread(&["--json", "leave", "garden", "--yes"]));
+        assert_eq!(code, Some(1), "{refused}");
+        assert_eq!(
+            refused["error"]["code"], "thread_network_changed",
+            "{refused}"
+        );
+        let (code, refused) = json_of(&mut thread(&["--json", "leave", "garden"]));
+        assert_eq!(code, Some(1), "{refused}");
+        assert_eq!(
+            refused["error"]["code"], "thread_network_changed",
+            "{refused}"
+        );
+        assert!(!bus.world().changes.contains(&String::from("LeaveNetwork")));
+        let (code, answer) = api("POST", "/thread/radio/leave", &confirmed.to_string());
+        assert_eq!(code, 200, "{answer}");
+        assert_eq!(answer, serde_json::json!({"left": true, "name": "home"}));
+        let (code, answer) = api("POST", "/thread/radio/join", r#"{"name": "home"}"#);
+        assert_eq!(code, 200, "{answer}");
+        let (code, text) = run_once(&mut thread(&["leave", "home", "--yes"]));
+        assert_eq!(code, Some(0), "{text}");
+        assert!(text.contains("left the network home"), "{text}");
+
+        // Confirmed, the network in use is forgotten; another one needs no confirmation.
+        let (code, answer) = api("POST", "/thread/radio/join", r#"{"name": "home"}"#);
+        assert_eq!(code, 200, "{answer}");
+        let (code, answer) = api("DELETE", "/thread/networks/garden", "");
+        assert_eq!(code, 200, "{answer}");
+        let (code, answer) = api("DELETE", "/thread/networks/home?confirm=true", "");
+        assert_eq!(code, 200, "{answer}");
+        let body = serde_json::json!({"dataset": hex(dataset(1, "home", 15)), "name": "home"});
+        let (code, answer) = api("POST", "/thread/networks", &body.to_string());
+        assert_eq!(code, 200, "{answer}");
+        let (code, text) = run_once(&mut thread(&["forget", "home", "--yes"]));
+        assert_eq!(code, Some(0), "{text}");
+        assert!(text.starts_with("Thread network home forgotten"), "{text}");
+
+        service.signal("TERM");
+        let (exit, output, _) = service.wait_exit(STOP_TIMEOUT);
+        assert!(exit.success(), "{}", output.join("\n"));
+    }
+
+    /// What the management API serves of a controller that did not start: its state, the
+    /// Thread networks and the Thread radio, and of the rest the reason.
+    #[cfg(all(feature = "thread-radio", feature = "mgmt-api"))]
+    #[test]
+    fn the_management_api_of_a_controller_that_did_not_start_says_what_it_serves() {
+        use matter_rs_thread_radio::testing::{FakeBus, dataset};
+
+        const TOKEN: &str = "e2e-failed-token-0123456789abcdef";
+
+        let directory = scratch("controller-failed-api");
+        let config = radio_config(&directory, TOKEN);
+        let state = directory.join("state");
+        let bus = FakeBus::start("wpan0");
+        let bus_address = bus.address();
+        let environment = [("DBUS_SYSTEM_BUS_ADDRESS", bus_address.as_str())];
+        let service = Service::start_with_env(&config, &environment);
+        service.wait_for(STARTED, START_TIMEOUT);
+        service.signal("TERM");
+        let (exit, _, _) = service.wait_exit(STOP_TIMEOUT);
+        assert!(exit.success());
+        write_private(&state.join("service%2Fcontroller-fabric-id"), "not an id");
+
+        let service = Service::start_with_env(&config, &environment);
+        let address = api_address(&service);
+        service.wait_for(READY, START_TIMEOUT);
+        service.wait_for("the controller did not start", START_TIMEOUT);
+        let api = |method: &str, path: &str, body: &str| api(address, TOKEN, method, path, body);
+        let import: String = dataset(9, "home", 15)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let import = format!(r#"{{"dataset": "{import}"}}"#);
+        for (method, path, body) in [
+            ("GET", "", ""),
+            ("POST", "/thread/networks", import.as_str()),
+            ("GET", "/thread/networks", ""),
+            ("GET", "/thread/networks/home", ""),
+            ("PUT", "/thread/default", r#"{"name": "home"}"#),
+            ("GET", "/thread/radio", ""),
+            ("POST", "/thread/radio/join", ""),
+            ("POST", "/thread/radio/leave", r#"{"confirm": true}"#),
+            (
+                "POST",
+                "/thread/radio/form",
+                r#"{"confirm": true, "name": "house"}"#,
+            ),
+            ("DELETE", "/thread/networks/home", ""),
+        ] {
+            let (code, answer) = api(method, path, body);
+            assert_eq!(code, 200, "{method} {path}: {answer}");
+        }
+        assert_eq!(api("GET", "", "").1["state"], "failed");
+        for (method, path, body) in [
+            ("GET", "/nodes", ""),
+            ("GET", "/nodes/2", ""),
+            ("POST", "/discover", ""),
+            ("POST", "/commissioning", r#"{"code": "34970112332"}"#),
+            ("DELETE", "/commissioning/1", ""),
+            ("DELETE", "/nodes/2", ""),
+            ("GET", "/nodes/2/admins", ""),
+            ("POST", "/nodes/2/window", ""),
+        ] {
+            let (code, answer) = api(method, path, body);
+            assert_eq!(code, 503, "{method} {path}: {answer}");
+            assert_eq!(answer["error"], "controller_unavailable", "{answer}");
+        }
+        let (code, answer) = api("GET", "/commissioning/1", "");
+        assert_eq!(code, 404, "{answer}");
+        assert_eq!(answer["error"], "unknown_commissioning");
+        drop(service.kill());
+    }
+
     /// The whole way of a lent radio through the running service: the operator opens the way
     /// in on the command line and is shown the address once; a machine connects with it,
     /// without a token and by any name; a guess is answered like a path that does not exist;
@@ -3850,6 +4131,14 @@ mod controller {
         };
         assert_eq!(status["bluetooth"]["reason"], reason, "{status}");
         assert_eq!(status["bluetooth"]["lent"]["open"], false, "{status}");
+        assert_eq!(status["setup"]["lent_radios"], "present", "{status}");
+        // A search of both says that it was one of the network, and why.
+        let (code, found) =
+            json_of(nodes(&state).args(["--json", "discover", "--over", "both", "--window", "1"]));
+        assert_eq!(code, Some(0), "{found}");
+        assert_eq!(found["over"], "network", "{found}");
+        assert_eq!(found["not_searched"]["over"], "bluetooth", "{found}");
+        assert_eq!(found["not_searched"]["reason"], reason, "{found}");
         let unknown = dial(address, "/api/v1/no-such-path", "localhost").0;
         assert!(unknown.contains("401"), "{unknown}");
         let guess = format!("{BASE}/a-GUESS-that-is-no-secret-0123456789abcdefgh");
@@ -4080,6 +4369,32 @@ mod controller {
         );
         assert_eq!(code, 200, "{found}");
         assert!(found["devices"].is_array(), "{found}");
+        // No Bluetooth is switched on: the usual search misses nothing, and the one that
+        // names Bluetooth is told so.
+        assert_eq!(found["over"], "network", "{found}");
+        assert!(found["not_searched"].is_null(), "{found}");
+        let (code, _, found) = http(
+            address,
+            "POST",
+            "/api/v1/controller/discover",
+            Some(TOKEN),
+            "{\"window_s\":1,\"over\":\"both\"}",
+        );
+        assert_eq!(code, 200, "{found}");
+        assert_eq!(found["over"], "network", "{found}");
+        assert_eq!(found["not_searched"]["over"], "bluetooth", "{found}");
+        // What this service has not says why.
+        for (part, built) in [
+            ("lent_radios", cfg!(feature = "ble-proxy")),
+            ("thread", cfg!(feature = "thread")),
+            ("thread_radio", cfg!(feature = "thread-radio")),
+        ] {
+            assert_eq!(
+                controller["setup"][part],
+                if built { "not-configured" } else { "not-built" },
+                "{part}: {controller}"
+            );
+        }
 
         // A commissioning is accepted at once and followed at its own address, also after
         // the client that started it has gone: every request here is a connection of its own.
@@ -4616,7 +4931,7 @@ mod controller {
             use matter_rs_ui_core::api::{Dataset, Failure};
             use matter_rs_ui_core::controller::{
                 BorderRouters, Desk, LENDING_MINUTES, Lending, Networks, OpenedRadio, Over,
-                PageAddress, Plan, RadioChange, Survey, ThreadNetwork, ThreadNetworks,
+                PageAddress, Plan, RadioChange, RadioOn, Survey, ThreadNetwork, ThreadNetworks,
             };
 
             // The example of the OpenThread project, not a network of anybody.
@@ -4717,11 +5032,20 @@ mod controller {
                 parse::<ThreadNetworks>(&call(Request::thread_networks())),
             );
             assert_eq!(networks.joinable(), [name]);
+            // The radio cannot be asked whether it is on the network: the service wants the
+            // user to know that, and the page asks once more.
             networks.confirm(name);
-            let request = networks
-                .confirmed()
-                .expect("the request that was confirmed");
-            parse::<serde_json::Value>(&call(request)).expect("removed");
+            for asked_back in [None, Some(RadioOn::NotKnown)] {
+                let removing = networks.confirming().expect("a question");
+                assert_eq!(removing.asked_back, asked_back);
+                let thread = state().thread;
+                let request = networks
+                    .confirmed(thread.as_ref())
+                    .expect("the request that was confirmed");
+                networks.removed(parse::<serde_json::Value>(&call(request)));
+            }
+            let (said, _) = networks.notice().expect("what became of it");
+            assert_eq!(said, words::NETWORK_REMOVED);
             assert_eq!(state().thread.expect("Thread").networks, Some(0));
             let routers: BorderRouters = parse(&call(Request::border_routers())).expect("a search");
             assert!(routers.border_routers.is_some());

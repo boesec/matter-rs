@@ -64,6 +64,7 @@ pub fn status_of(code: &str) -> StatusCode {
         | "thread_radio_not_enabled"
         | "thread_radio_in_use"
         | "thread_radio_idle"
+        | "thread_network_changed"
         | "groups_not_enabled"
         | "too_many_groups"
         | "group_full" => StatusCode::CONFLICT,
@@ -656,7 +657,7 @@ pub(super) mod groups {
 #[cfg(feature = "thread")]
 pub(super) mod thread {
     use super::{
-        Bytes, BytesRejection, ConnectInfo, Extension, Map, Path, Response, SocketAddr, State,
+        Bytes, BytesRejection, ConnectInfo, Extension, Map, Path, Response, SocketAddr, State, Uri,
         Value, answer, arguments, call, json, peer_text,
     };
     use crate::router::AppState;
@@ -693,11 +694,30 @@ pub(super) mod thread {
         answer(result.await)
     }
 
+    /// Forgets a network. The query says `confirm=true` where the controller asks for a
+    /// confirmation; as this request took no query before, any other parameter is passed
+    /// over.
     pub(in crate::router) async fn forget(
         State(state): State<AppState>,
         Path(name): Path<String>,
+        uri: Uri,
     ) -> Response {
-        answer(call(&state, "thread_forget", named(name)).await)
+        let mut arguments = named(name);
+        let confirm = uri
+            .query()
+            .unwrap_or("")
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("confirm="));
+        if let Some(confirm) = confirm {
+            // What is neither of the two is the controller's to refuse.
+            let confirm = match confirm {
+                "true" => json!(true),
+                "false" => json!(false),
+                other => json!(other),
+            };
+            arguments.insert(String::from("confirm"), confirm);
+        }
+        answer(call(&state, "thread_forget", arguments).await)
     }
 
     pub(in crate::router) async fn set_default(
@@ -828,6 +848,7 @@ mod tests {
             ("thread_radio_not_enabled", StatusCode::CONFLICT),
             ("thread_radio_in_use", StatusCode::CONFLICT),
             ("thread_radio_idle", StatusCode::CONFLICT),
+            ("thread_network_changed", StatusCode::CONFLICT),
             ("thread_radio_unavailable", StatusCode::SERVICE_UNAVAILABLE),
             ("groups_not_enabled", StatusCode::CONFLICT),
             ("unknown_group", StatusCode::NOT_FOUND),

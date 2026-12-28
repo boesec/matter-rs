@@ -124,6 +124,80 @@ async fn a_search_without_bluetooth_keeps_the_short_window() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_search_names_where_it_looked_and_why_not_over_bluetooth() {
+    let world = World::new();
+    let found = async |service: &ControllerService, body: Value| {
+        let Value::Object(arguments) = body else {
+            panic!("a body is an object");
+        };
+        let request = request_from("discover", &arguments).expect("a request");
+        service.call(request).await.expect("a discovery")
+    };
+    let host = world.start_with(with_radio(false)).await;
+    let service = host.service();
+    let anywhere = [
+        json!({}),
+        json!({"over": "both"}),
+        json!({"window_s": 1}),
+        json!({"over": "both", "window_s": 1}),
+    ];
+    for body in &anywhere {
+        let answer = found(&service, body.clone()).await;
+        assert_eq!(answer["over"], "both", "{body}: {answer}");
+        assert_eq!(answer["not_searched"], Value::Null, "{body}: {answer}");
+    }
+    let answer = found(&service, json!({"over": "bluetooth"})).await;
+    assert_eq!(answer["over"], "bluetooth");
+    assert_eq!(answer["not_searched"], Value::Null);
+
+    // No radio right now: only the network was searched, whatever the request says of the
+    // window, and the answer says why.
+    world
+        .fake
+        .set_bluetooth(BluetoothState::Unavailable(BluetoothFault::NoAdapter));
+    for body in &anywhere {
+        let answer = found(&service, body.clone()).await;
+        assert_eq!(answer["over"], "network", "{body}: {answer}");
+        let missed = &answer["not_searched"];
+        assert_eq!(missed["over"], "bluetooth", "{body}: {answer}");
+        assert_eq!(missed["reason"], "no-adapter", "{body}: {answer}");
+        assert!(
+            missed["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("adapter")),
+            "{answer}"
+        );
+    }
+    // Who asks for the network misses nothing.
+    let answer = found(&service, json!({"over": "network"})).await;
+    assert_eq!(answer["over"], "network");
+    assert_eq!(answer["not_searched"], Value::Null);
+    host.stop().await;
+
+    // Without Bluetooth in the service the usual search is one of the network, and only who
+    // names Bluetooth is told that there is none.
+    for (radio, reason) in [
+        (Radio::NotBuilt, "not-built"),
+        (Radio::Disabled, "disabled"),
+    ] {
+        let host = world
+            .start_with(Settings {
+                radio,
+                ..settings(8, AttestationPolicy::strict())
+            })
+            .await;
+        let service = host.service();
+        let answer = found(&service, json!({})).await;
+        assert_eq!(answer["over"], "network");
+        assert_eq!(answer["not_searched"], Value::Null, "{answer}");
+        let answer = found(&service, json!({"over": "both"})).await;
+        assert_eq!(answer["over"], "network");
+        assert_eq!(answer["not_searched"]["reason"], reason, "{answer}");
+        host.stop().await;
+    }
+}
+
 fn commission(device: &FakeDevice, over: Option<Over>, wifi: Option<(&str, &str)>) -> Request {
     Request::Commission {
         code: device.manual_code(),

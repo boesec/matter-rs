@@ -44,8 +44,8 @@ pub use sharing::{
 };
 pub use thread::{
     BorderRouter, BorderRouters, CHANNELS, DEFAULT_NETWORK_NAME, Desk, Heard, Neighbour, Networks,
-    Plan, RadioChange, RadioNetwork, Step, Survey, Thread, ThreadNetwork, ThreadNetworks,
-    ThreadRadio,
+    Plan, RadioChange, RadioNetwork, RadioOn, Removing, Step, Survey, Thread, ThreadNetwork,
+    ThreadNetworks, ThreadRadio, check_new_name,
 };
 
 /// A part of an answer, read from its JSON as far as it is what is expected.
@@ -163,6 +163,8 @@ pub struct Controller {
     pub bluetooth: Option<Bluetooth>,
     /// Its Thread networks; absent from a build without them.
     pub thread: Option<Thread>,
+    /// Which optional parts it has; absent from an older service, which does not say.
+    pub setup: Option<Setup>,
     /// The attestation policy and the trust roots.
     pub attestation: Attestation,
     /// What went wrong with its stored state.
@@ -182,6 +184,7 @@ impl Read for Controller {
             commissioning: member(json, "commissioning"),
             bluetooth: member(json, "bluetooth"),
             thread: member(json, "thread"),
+            setup: member(json, "setup"),
             attestation: member(json, "attestation").unwrap_or_default(),
             storage: member(json, "storage").unwrap_or_default(),
             removals: list(json, "removals"),
@@ -198,6 +201,28 @@ impl Controller {
             self.state.as_deref(),
             Some("failed" | "stopping" | "stopped")
         )
+    }
+}
+
+/// `setup` in the state of the controller: for each optional part `not-built`,
+/// `not-configured`, `present` or a word a later service adds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Setup {
+    /// Bluetooth radios other machines lend.
+    pub lent_radios: Option<String>,
+    /// Thread networks.
+    pub thread: Option<String>,
+    /// The Thread radio of the machine.
+    pub thread_radio: Option<String>,
+}
+
+impl Read for Setup {
+    fn read(json: &Value) -> Option<Self> {
+        json.is_object().then(|| Self {
+            lent_radios: member(json, "lent_radios"),
+            thread: member(json, "thread"),
+            thread_radio: member(json, "thread_radio"),
+        })
     }
 }
 
@@ -521,8 +546,42 @@ pub struct Discovery {
     pub window_s: Option<u64>,
     /// Where it looked: `network`, `bluetooth` or `both`.
     pub over: Option<String>,
+    /// What was to be searched and was not.
+    pub missed: Missed,
     /// The devices; absent from an answer that does not list any.
     pub devices: Option<Vec<Commissionable>>,
+}
+
+/// `not_searched` in the answer to a search.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Missed {
+    /// An older service does not say.
+    #[default]
+    NotSaid,
+    /// Everything was searched that was to be.
+    Nothing,
+    /// Bluetooth was not searched.
+    Bluetooth {
+        /// The stable name of the reason.
+        reason: Option<String>,
+        /// What to do about it, for people.
+        message: Option<String>,
+    },
+}
+
+impl Missed {
+    fn read(answer: &Value) -> Self {
+        match answer.get("not_searched") {
+            None => Self::NotSaid,
+            Some(missed) if missed.get("over") == Some(&Value::from("bluetooth")) => {
+                Self::Bluetooth {
+                    reason: member(missed, "reason"),
+                    message: member(missed, "message"),
+                }
+            }
+            Some(_) => Self::Nothing,
+        }
+    }
 }
 
 impl Read for Discovery {
@@ -530,6 +589,7 @@ impl Read for Discovery {
         json.is_object().then(|| Self {
             window_s: member(json, "window_s"),
             over: member(json, "over"),
+            missed: Missed::read(json),
             devices: member(json, "devices"),
         })
     }

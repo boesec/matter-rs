@@ -20,7 +20,7 @@
 //! | `state` | – | the controller's state and capacity |
 //! | `nodes` | – | the list of nodes |
 //! | `node` | `node` | one node with its structure and values |
-//! | `discover` | `window_s`, `discriminator`, `vendor_id`, `product_id`, `over`, `announce` (all optional) | the commissionable devices found |
+//! | `discover` | `window_s`, `discriminator`, `vendor_id`, `product_id`, `over`, `announce` (all optional) | the commissionable devices found, where was looked, and why not over Bluetooth where that was asked for |
 //! | `commission` | `code`, `label` (optional), `exposure` (optional: the members of `expose`), `over` (optional), `wifi` (optional: `ssid`, `password`), `thread` (optional: the name of a Thread network) | `event` lines while it runs, then its end |
 //! | `commissioning` | `id` | the state of a commissioning |
 //! | `cancel` | `id` (optional: the commissioning this connection started) | the state after the request |
@@ -36,14 +36,14 @@
 //! | `thread_networks` | – | the Thread networks the controller knows, and which one is the default |
 //! | `thread_network` | `name` | one Thread network: what its dataset says that is no secret |
 //! | `thread_import` | `dataset` (hexadecimal text), `name` (optional), `default` (optional) | the network as it is known now |
-//! | `thread_forget` | `name` | that it is forgotten, and the default afterwards |
+//! | `thread_forget` | `name`, `confirm` (needed for the network the Thread radio of this machine is on) | that it is forgotten, and the default afterwards |
 //! | `thread_default` | `name` | the default afterwards |
 //! | `thread_routers` | `window_s` (optional, 1 to 30) | the border routers that answered a search |
 //! | `thread_radio` | – | the state of the Thread radio of this machine: the role, the network and the neighbours the border router agent reports, or the named reason it reports nothing |
 //! | `thread_survey` | `window_s` (optional, 1 to 30) | what is around before a network is formed: the IEEE 802.15.4 networks the radio hears, the border routers that answered a search, the state of the radio |
 //! | `thread_form` | `confirm` (must be `true`), `name`, `network_name`, `channel` (all optional) | the new network as it is known now; it is the default |
 //! | `thread_join` | `name` (optional: the default network) | the network the radio joined |
-//! | `thread_leave` | `confirm` (must be `true`) | the network the radio left; it stays known |
+//! | `thread_leave` | `confirm` (must be `true`), `extended_pan_id`, `name` (both optional: the network that was confirmed) | the network the radio left; it stays known |
 //! | `groups` | – | the groups of the controller with their members and where each member stands |
 //! | `group` | `group` | one group |
 //! | `group_create` | `name`, `topic` (optional), `set` (optional) | the new group |
@@ -75,7 +75,11 @@
 //!
 //! `over` says where devices are looked for: `"network"`, `"bluetooth"` or `"both"`. Without
 //! it the service looks over both where it has Bluetooth switched on, and on the network
-//! otherwise.
+//! otherwise. The `over` of an answer is where it really looked: `"network"` when Bluetooth
+//! was asked for as well and cannot be used.
+//!
+//! `thread_leave` takes the extended PAN id and the name of the network it was confirmed
+//! for: with them nothing is left when the radio is on another network by then.
 //!
 //! The answer to `window_open` is the one answer that carries a secret: the pairing codes of
 //! the window the controller opened on a device, which exist for that window alone. They go
@@ -610,7 +614,12 @@ pub enum Request {
         default: bool,
     },
     /// Forget a Thread network.
-    ThreadForget(String),
+    ThreadForget {
+        /// The name of the network.
+        name: String,
+        /// The confirmation, which the network the radio of this machine is on needs.
+        confirm: bool,
+    },
     /// Make a Thread network the default.
     ThreadDefault(String),
     /// Look for the border routers that announce themselves on the local network.
@@ -646,6 +655,11 @@ pub enum Request {
     ThreadLeave {
         /// The confirmation. Without it nothing is left.
         confirm: bool,
+        /// The extended PAN id of the network that was confirmed: another one is not left.
+        extended_pan_id: Option<u64>,
+        /// The name the controller knows the network under that was confirmed: another one
+        /// is not left.
+        name: Option<String>,
     },
     /// How a node is shown to the outside: its settings, its parts and the endpoints that
     /// are none.
@@ -777,8 +791,8 @@ pub enum ErrorCode {
     /// removing the node does that.
     OwnFabric,
     /// A request that needs a confirmation came without it: the removal of an administrator
-    /// without the vendor id and the fabric id of the entry, forming a Thread network or
-    /// leaving one without `confirm`.
+    /// without the vendor id and the fabric id of the entry, forming a Thread network,
+    /// leaving one or forgetting the one the radio is on without `confirm`.
     ConfirmationMissing,
     /// The device's entry with this fabric index is not the administrator that was
     /// confirmed: the list changed.
@@ -818,6 +832,8 @@ pub enum ErrorCode {
     ThreadRadioInUse,
     /// The radio is on no Thread network.
     ThreadRadioIdle,
+    /// The radio is on another Thread network than the one that was confirmed.
+    ThreadNetworkChanged,
     /// The build has no groups, or the groups of the controller cannot be used; the
     /// message says which.
     GroupsNotEnabled,
@@ -839,7 +855,7 @@ pub enum ErrorCode {
 
 impl ErrorCode {
     /// Every code.
-    pub const ALL: [ErrorCode; 48] = [
+    pub const ALL: [ErrorCode; 49] = [
         Self::InvalidRequest,
         Self::UnsupportedVersion,
         Self::Forbidden,
@@ -880,6 +896,7 @@ impl ErrorCode {
         Self::ThreadRadioUnavailable,
         Self::ThreadRadioInUse,
         Self::ThreadRadioIdle,
+        Self::ThreadNetworkChanged,
         Self::GroupsNotEnabled,
         Self::UnknownGroup,
         Self::UnknownMember,
@@ -934,6 +951,7 @@ impl ErrorCode {
             Self::ThreadRadioUnavailable => "thread_radio_unavailable",
             Self::ThreadRadioInUse => "thread_radio_in_use",
             Self::ThreadRadioIdle => "thread_radio_idle",
+            Self::ThreadNetworkChanged => "thread_network_changed",
             Self::GroupsNotEnabled => "groups_not_enabled",
             Self::UnknownGroup => "unknown_group",
             Self::UnknownMember => "unknown_member",
@@ -1200,6 +1218,25 @@ pub fn check_thread_name(name: &str) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Checks the name a Thread network is to be known under from now on: a [name](check_thread_name)
+/// that is not `.` or `..`. In the path of a URL these two name a directory, also when they
+/// are written with percent signs, so a network with such a name could not be shown or
+/// forgotten through the management API. A network that has one of them already keeps it.
+///
+/// # Errors
+///
+/// The reason the text is no name for a new network.
+pub fn check_new_thread_name(name: &str) -> Result<(), Failure> {
+    check_thread_name(name)?;
+    if matches!(name, "." | "..") {
+        return Err(invalid(format!(
+            "a Thread network cannot be called {name:?}: a browser takes the name for a \
+             directory of the address. Give it another name"
+        )));
+    }
+    Ok(())
+}
+
 /// Checks the text of a Thread dataset as far as its form goes without reading it: not
 /// empty and not longer than [`MAX_THREAD_DATASET_TEXT_LEN`]. Whether it is a dataset is
 /// the service's to say.
@@ -1224,8 +1261,6 @@ pub fn check_thread_dataset(text: &str) -> Result<(), Failure> {
     Ok(())
 }
 
-/// The `name` member of a request about a Thread network; `None` when it may be left out
-/// and is.
 /// Checks the network name of a Thread network: 1 to 16 bytes, no control characters.
 ///
 /// # Errors
@@ -1244,6 +1279,8 @@ pub fn check_thread_network_name(name: &str) -> Result<(), Failure> {
     Ok(())
 }
 
+/// The `name` member of a request about a Thread network; `None` when it may be left out
+/// and is.
 fn thread_name(
     object: &Map<String, Value>,
     key: &str,
@@ -1258,6 +1295,35 @@ fn thread_name(
         Some(_) => Err(invalid(format!(
             "`{key}` must be a string: the name of the Thread network"
         ))),
+    }
+}
+
+/// The `name` member of a request that names a Thread network anew; `None` when it is left
+/// out.
+fn new_thread_name(object: &Map<String, Value>) -> Result<Option<String>, Failure> {
+    let name = thread_name(object, "name", false)?;
+    name.as_deref().map_or(Ok(()), check_new_thread_name)?;
+    Ok(name)
+}
+
+/// The `extended_pan_id` member of a request; `None` when it is left out.
+fn optional_extended_pan_id(object: &Map<String, Value>) -> Result<Option<u64>, Failure> {
+    let refusal = || {
+        invalid(
+            "`extended_pan_id` must be a string: the 16 hexadecimal digits of the extended \
+             PAN id",
+        )
+    };
+    match object.get("extended_pan_id") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text))
+            if text.len() == 16 && text.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            u64::from_str_radix(text, 16)
+                .map(Some)
+                .map_err(|_| refusal())
+        }
+        Some(_) => Err(refusal()),
     }
 }
 
@@ -1461,7 +1527,7 @@ pub fn request_from(op: &str, arguments: &Map<String, Value>) -> Result<Request,
             };
             check_thread_dataset(dataset)?;
             Ok(Request::ThreadImport {
-                name: thread_name(arguments, "name", false)?,
+                name: new_thread_name(arguments)?,
                 dataset: Secret::new(dataset.to_owned()),
                 default: match arguments.get("default") {
                     None | Some(Value::Null) => false,
@@ -1470,7 +1536,10 @@ pub fn request_from(op: &str, arguments: &Map<String, Value>) -> Result<Request,
                 },
             })
         }
-        "thread_forget" => required_thread_name(arguments).map(Request::ThreadForget),
+        "thread_forget" => Ok(Request::ThreadForget {
+            name: required_thread_name(arguments)?,
+            confirm: optional_bool(arguments, "confirm")?.unwrap_or(false),
+        }),
         "thread_default" => required_thread_name(arguments).map(Request::ThreadDefault),
         "thread_routers" => Ok(Request::ThreadRouters {
             window: seconds(
@@ -1509,8 +1578,15 @@ pub fn request_from(op: &str, arguments: &Map<String, Value>) -> Result<Request,
                 }
                 None => None,
             };
+            let name = new_thread_name(arguments)?;
+            // Without a name the network is known under its network name.
+            if name.is_none()
+                && let Some(network_name) = &network_name
+            {
+                check_new_thread_name(network_name)?;
+            }
             Ok(Request::ThreadForm {
-                name: thread_name(arguments, "name", false)?,
+                name,
                 network_name,
                 channel,
                 confirm: optional_bool(arguments, "confirm")?.unwrap_or(false),
@@ -1521,6 +1597,8 @@ pub fn request_from(op: &str, arguments: &Map<String, Value>) -> Result<Request,
         }),
         "thread_leave" => Ok(Request::ThreadLeave {
             confirm: optional_bool(arguments, "confirm")?.unwrap_or(false),
+            extended_pan_id: optional_extended_pan_id(arguments)?,
+            name: thread_name(arguments, "name", false)?,
         }),
         "exposure" => node(arguments).map(Request::Exposure),
         "expose" => Ok(Request::Expose {
@@ -1697,9 +1775,10 @@ pub fn request_line(request: &Request) -> String {
             put("dataset", json!(dataset.expose()));
             put("default", json!(default));
         }
-        Request::ThreadForget(name) => {
+        Request::ThreadForget { name, confirm } => {
             put("op", json!("thread_forget"));
             put("name", json!(name));
+            put("confirm", json!(confirm));
         }
         Request::ThreadDefault(name) => {
             put("op", json!("thread_default"));
@@ -1730,9 +1809,18 @@ pub fn request_line(request: &Request) -> String {
             put("op", json!("thread_join"));
             put("name", json!(name));
         }
-        Request::ThreadLeave { confirm } => {
+        Request::ThreadLeave {
+            confirm,
+            extended_pan_id,
+            name,
+        } => {
             put("op", json!("thread_leave"));
             put("confirm", json!(confirm));
+            put(
+                "extended_pan_id",
+                json!(extended_pan_id.map(|id| format!("{id:016x}"))),
+            );
+            put("name", json!(name));
         }
         Request::Commissioning(id) => {
             put("op", json!("commissioning"));
@@ -2366,7 +2454,16 @@ mod tests {
                 dataset: Secret::new(String::from(DATASET)),
                 default: true,
             },
-            Request::ThreadForget(String::from("home")),
+            Request::ThreadForget {
+                name: String::from("home"),
+                confirm: false,
+            },
+            // A network that got such a name before is still named by it.
+            Request::ThreadForget {
+                name: String::from(".."),
+                confirm: true,
+            },
+            Request::ThreadNetwork(String::from(".")),
             Request::ThreadDefault("n".repeat(MAX_THREAD_NAME_LEN)),
             Request::ThreadRouters {
                 window: DEFAULT_ROUTERS_WINDOW,
@@ -2394,7 +2491,16 @@ mod tests {
                 name: Some(String::from("home")),
             },
             Request::ThreadJoin { name: None },
-            Request::ThreadLeave { confirm: true },
+            Request::ThreadLeave {
+                confirm: true,
+                extended_pan_id: None,
+                name: None,
+            },
+            Request::ThreadLeave {
+                confirm: true,
+                extended_pan_id: Some(0x00aa_0000_0000_0001),
+                name: Some(String::from("home")),
+            },
             Request::Commission {
                 code: Secret::new(String::from("34970112332")),
                 label: None,
@@ -2427,7 +2533,29 @@ mod tests {
         );
         assert_eq!(
             parse(r#"{"v":1,"op":"thread_leave"}"#),
-            Ok(Request::ThreadLeave { confirm: false })
+            Ok(Request::ThreadLeave {
+                confirm: false,
+                extended_pan_id: None,
+                name: None,
+            })
+        );
+        assert_eq!(
+            parse(r#"{"v":1,"op":"thread_forget","name":"home"}"#),
+            Ok(Request::ThreadForget {
+                name: String::from("home"),
+                confirm: false,
+            })
+        );
+        // The digits of an extended PAN id are read in both cases.
+        assert_eq!(
+            parse(
+                r#"{"v":1,"op":"thread_leave","confirm":true,"extended_pan_id":"4FE76e9a8b5edaf5"}"#
+            ),
+            Ok(Request::ThreadLeave {
+                confirm: true,
+                extended_pan_id: Some(0x4fe7_6e9a_8b5e_daf5),
+                name: None,
+            })
         );
         // The dataset is taken without the white space around it.
         assert_eq!(
@@ -2514,11 +2642,56 @@ mod tests {
             r#"{"v":1,"op":"thread_form","confirm":true,"name":""}"#,
             r#"{"v":1,"op":"thread_join","name":7}"#,
             r#"{"v":1,"op":"thread_leave","confirm":1}"#,
+            r#"{"v":1,"op":"thread_leave","confirm":true,"name":7}"#,
+            r#"{"v":1,"op":"thread_leave","confirm":true,"extended_pan_id":7}"#,
+            r#"{"v":1,"op":"thread_leave","confirm":true,"extended_pan_id":""}"#,
+            r#"{"v":1,"op":"thread_leave","confirm":true,"extended_pan_id":"4fe76e9a8b5edaf"}"#,
+            r#"{"v":1,"op":"thread_leave","confirm":true,"extended_pan_id":"+fe76e9a8b5edaf5"}"#,
+            r#"{"v":1,"op":"thread_forget","name":"home","confirm":"yes"}"#,
             r#"{"v":1,"op":"commission","code":"34970112332","thread":7}"#,
             r#"{"v":1,"op":"commission","code":"34970112332","thread":" x"}"#,
         ] {
             let failure = parse(line).expect_err("refused");
             assert_eq!(failure.code, ErrorCode::InvalidRequest, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_thread_network_is_not_named_like_a_directory_any_more() {
+        for name in [".", ".."] {
+            // It was a name, and still names a network that has it.
+            assert_eq!(check_thread_name(name), Ok(()));
+            assert_eq!(
+                check_new_thread_name(name).expect_err("refused").code,
+                ErrorCode::InvalidRequest
+            );
+            for arguments in [
+                json!({"op": "thread_import", "dataset": "0e08", "name": name}),
+                json!({"op": "thread_form", "confirm": true, "name": name}),
+                json!({"op": "thread_form", "confirm": true, "network_name": name}),
+            ] {
+                let mut line = arguments.clone();
+                line["v"] = json!(VERSION);
+                let failure = parse(&line.to_string()).expect_err("refused");
+                assert_eq!(failure.code, ErrorCode::InvalidRequest, "{arguments}");
+                assert!(failure.message.contains("another name"), "{failure}");
+            }
+            for op in [
+                "thread_network",
+                "thread_forget",
+                "thread_default",
+                "thread_join",
+            ] {
+                let line = json!({"v": VERSION, "op": op, "name": name}).to_string();
+                assert!(parse(&line).is_ok(), "{line}");
+            }
+            // The network name on the air is not the name in a path.
+            let line = json!({"v": VERSION, "op": "thread_form", "confirm": true,
+                              "network_name": name, "name": "house"});
+            assert!(parse(&line.to_string()).is_ok(), "{line}");
+        }
+        for name in ["...", ".home", "a.b", "matter-rs"] {
+            assert_eq!(check_new_thread_name(name), Ok(()), "{name}");
         }
     }
 

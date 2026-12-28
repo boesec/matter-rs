@@ -22,7 +22,7 @@ use matter_rs_engine::{
 use serde_json::{Value, json};
 
 use super::{CancelReason, ControllerService, Host, OWN_NODE, Order, Radio, Settings};
-use crate::control::protocol::{ErrorCode, ExposureArgs, Failure, Request};
+use crate::control::protocol::{ErrorCode, ExposureArgs, Failure, Request, request_from};
 
 #[cfg(feature = "groups")]
 mod groups;
@@ -775,6 +775,94 @@ async fn a_controller_that_did_not_start_answers_with_the_reason() {
         ),
         ErrorCode::ControllerUnavailable
     );
+    host.stop().await;
+}
+
+/// What the documentation of the management API lists for a controller that did not start:
+/// its state, the commissioning there never was, and nothing else that needs the controller.
+#[tokio::test(start_paused = true)]
+async fn a_controller_that_did_not_start_refuses_what_needs_it() {
+    let host = Host::failed(
+        String::from("the fabric cannot be read"),
+        settings(8, AttestationPolicy::strict()),
+        None,
+    );
+    let service = host.service();
+    let call = async |op: &str, arguments: Value| {
+        let Value::Object(arguments) = arguments else {
+            panic!("arguments are an object");
+        };
+        let request = request_from(op, &arguments).expect("a request");
+        service.call(request).await
+    };
+    assert!(call("state", json!({})).await.is_ok());
+    assert_eq!(
+        code_of(call("commissioning", json!({"id": 1})).await),
+        ErrorCode::UnknownCommissioning
+    );
+    for (op, arguments) in [
+        ("nodes", json!({})),
+        ("node", json!({"node": 2})),
+        ("discover", json!({})),
+        ("commission", json!({"code": "34970112332"})),
+        ("cancel", json!({"id": 1})),
+        ("label", json!({"node": 2, "label": "lamp"})),
+        ("remove", json!({"node": 2})),
+        ("window_open", json!({"node": 2})),
+        ("window_close", json!({"node": 2})),
+        ("admins", json!({"node": 2})),
+        (
+            "admin_remove",
+            json!({"node": 2, "fabric_index": 2, "vendor_id": 1, "fabric_id": "0B"}),
+        ),
+        ("exposure", json!({"node": 2})),
+        ("expose", json!({"node": 2, "set": true})),
+        #[cfg(feature = "groups")]
+        ("groups", json!({})),
+        #[cfg(feature = "groups")]
+        ("group", json!({"group": 1})),
+        #[cfg(feature = "groups")]
+        ("group_create", json!({"name": "Hall"})),
+        #[cfg(feature = "groups")]
+        ("group_change", json!({"group": 1, "name": "Hall"})),
+        #[cfg(feature = "groups")]
+        ("group_delete", json!({"group": 1, "confirm": true})),
+        #[cfg(feature = "groups")]
+        ("group_add", json!({"group": 1, "node": 2})),
+        #[cfg(feature = "groups")]
+        ("group_remove", json!({"group": 1, "node": 2})),
+        #[cfg(feature = "groups")]
+        ("group_send", json!({"group": 1, "command": "on"})),
+    ] {
+        assert_eq!(
+            code_of(call(op, arguments).await),
+            ErrorCode::ControllerUnavailable,
+            "{op}"
+        );
+    }
+    host.stop().await;
+}
+
+/// The way in for lent radios is the service's, not the controller's.
+#[cfg(feature = "ble-proxy")]
+#[tokio::test(start_paused = true)]
+async fn a_controller_that_did_not_start_still_lets_lent_radios_in() {
+    let host = Host::failed(
+        String::from("the fabric cannot be read"),
+        Settings {
+            lent: Some(crate::lent_radio::LentRadios::new(None)),
+            ..settings(8, AttestationPolicy::strict())
+        },
+        None,
+    );
+    let service = host.service();
+    let opened = service
+        .call(Request::RadioOpen { minutes: 5 })
+        .await
+        .expect("opened");
+    assert_eq!(opened["minutes"], 5);
+    let closed = service.call(Request::RadioClose).await.expect("closed");
+    assert_eq!(closed["was_open"], true);
     host.stop().await;
 }
 

@@ -16,7 +16,7 @@ use matter_rs_engine::{
 use serde_json::{Value, json};
 
 use super::{Lines, World, ended, settings};
-use crate::control::protocol::{ErrorCode, ExposureArgs, Failure, Over, Request};
+use crate::control::protocol::{ErrorCode, ExposureArgs, Failure, Over, Request, request_from};
 use crate::controller::thread::testing::FakeLan;
 use crate::controller::thread::{Lan, Part};
 use crate::controller::{ControllerService, Radio, Settings, Threads};
@@ -79,6 +79,13 @@ fn import(dataset: &str, name: Option<&str>, default: bool) -> Request {
         name: name.map(String::from),
         dataset: Secret::new(String::from(dataset)),
         default,
+    }
+}
+
+fn forget(name: String) -> Request {
+    Request::ThreadForget {
+        name,
+        confirm: false,
     }
 }
 
@@ -244,7 +251,7 @@ async fn networks_are_imported_listed_made_the_default_and_forgotten() {
     for request in [
         Request::ThreadNetwork(String::from("attic")),
         Request::ThreadDefault(String::from("attic")),
-        Request::ThreadForget(String::from("attic")),
+        forget(String::from("attic")),
     ] {
         let unknown = service.call(request).await.expect_err("no such network");
         assert_eq!(unknown.code, ErrorCode::UnknownThreadNetwork);
@@ -252,7 +259,7 @@ async fn networks_are_imported_listed_made_the_default_and_forgotten() {
 
     // Forgetting the default leaves the first one that remains as the default.
     let forgotten = service
-        .call(Request::ThreadForget(String::from("garden")))
+        .call(forget(String::from("garden")))
         .await
         .expect("forgotten");
     assert_eq!(
@@ -268,11 +275,103 @@ async fn networks_are_imported_listed_made_the_default_and_forgotten() {
     assert_eq!(names(&list), [HOME_NAME]);
     assert_eq!(list["default"], HOME_NAME);
     let last = service
-        .call(Request::ThreadForget(String::from(HOME_NAME)))
+        .call(forget(String::from(HOME_NAME)))
         .await
         .expect("forgotten");
     assert_eq!(last["default"], Value::Null);
     assert_eq!(state(&service).await["networks"], 0);
+    host.stop().await;
+}
+
+/// Extended PAN id and network name of a network, and a channel.
+fn named(id: u8, network_name: &str) -> String {
+    use std::fmt::Write as _;
+    let mut hex = format!(
+        "000300000f0208d0000000000000{id:02x}03{:02x}",
+        network_name.len()
+    );
+    for byte in network_name.bytes() {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_network_cannot_get_the_name_of_a_directory_and_one_that_has_it_stays_usable() {
+    let world = World::new();
+    let lan = Arc::new(FakeLan::default());
+    // Two networks an earlier build took in under such names.
+    {
+        let storage: Arc<dyn Storage> = world.storage.clone();
+        let mut stored =
+            matter_rs_controller::thread::ThreadNetworks::load(storage).expect("no networks yet");
+        for (id, name) in [(1, "."), (2, "..")] {
+            let dataset = Dataset::from_hex(&named(id, name)).expect("a dataset");
+            stored.import(None, dataset, false).expect("stored");
+        }
+    }
+    let host = world.start_with(with_thread(&world, &lan)).await;
+    let service = host.service();
+    assert_eq!(
+        names(&service.call(Request::ThreadNetworks).await.expect("a list")),
+        [".", ".."]
+    );
+    for name in [".", ".."] {
+        // Neither the name of a request, as either interface makes one of its arguments ...
+        for arguments in [
+            json!({"dataset": HOME, "name": name}),
+            json!({"dataset": named(9, "attic"), "name": name}),
+        ] {
+            let Value::Object(arguments) = arguments else {
+                panic!("an object");
+            };
+            let refused = request_from("thread_import", &arguments).expect_err("no name");
+            assert_eq!(refused.code, ErrorCode::InvalidRequest);
+        }
+        // ... nor the one a dataset brings along names a network anew.
+        let refused = service
+            .call(import(&named(9, name), None, false))
+            .await
+            .expect_err("no name");
+        assert_eq!(refused.code, ErrorCode::InvalidRequest, "{refused:?}");
+        assert!(refused.message.contains("another name"), "{refused:?}");
+    }
+    // With a name of its own the same dataset is taken.
+    let taken = service
+        .call(import(&named(9, "."), Some("attic"), false))
+        .await
+        .expect("imported");
+    assert_eq!(taken["name"], "attic");
+    // The ones that are there are shown, updated and chosen as before ...
+    let shown = service
+        .call(Request::ThreadNetwork(String::from(".")))
+        .await
+        .expect("shown");
+    assert_eq!(shown["extended_pan_id"], "d000000000000001");
+    let updated = service
+        .call(import(&named(1, "."), None, false))
+        .await
+        .expect("the dataset of a network that is known");
+    assert_eq!(updated["replaced"], true);
+    assert_eq!(updated["name"], ".");
+    service
+        .call(Request::ThreadDefault(String::from("..")))
+        .await
+        .expect("the default");
+    // ... get another name with their dataset, and are forgotten.
+    let renamed = service
+        .call(import(&named(1, "."), Some("cellar"), false))
+        .await
+        .expect("renamed");
+    assert_eq!(renamed["name"], "cellar");
+    service
+        .call(forget(String::from("..")))
+        .await
+        .expect("forgotten");
+    assert_eq!(
+        names(&service.call(Request::ThreadNetworks).await.expect("a list")),
+        ["cellar", "attic"]
+    );
     host.stop().await;
 }
 
@@ -432,7 +531,7 @@ async fn a_service_without_thread_networks_says_what_is_missing() {
             Request::ThreadNetworks,
             Request::ThreadNetwork(String::from("home")),
             import(HOME, None, false),
-            Request::ThreadForget(String::from("home")),
+            forget(String::from("home")),
             Request::ThreadDefault(String::from("home")),
             Request::ThreadRouters {
                 window: std::time::Duration::from_secs(1),
@@ -859,9 +958,7 @@ async fn a_dataset_is_in_no_log_line_answer_state_failure_or_debug_output() {
     say(Ok(run(&service, commission(&second, Some("garden"))).await));
     say(Ok(unreached(&world, &service, 3).await));
     say(service.call(Request::Nodes).await);
-    say(service
-        .call(Request::ThreadForget(String::from("garden")))
-        .await);
+    say(service.call(forget(String::from("garden"))).await);
     host.stop().await;
 
     let log = String::from_utf8(lines.0.lock().unwrap().clone()).expect("the log is text");

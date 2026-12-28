@@ -43,6 +43,13 @@ pub struct World {
     pub thread: Value,
     /// `thread.radio` of its state; `null` leaves it out.
     pub radio: Value,
+    /// `setup` of its state; `null` leaves it out.
+    pub setup: Value,
+    /// `not_searched` in the answer to a search over both.
+    pub missed: Value,
+    /// Whether it is a service from before it said which parts it has and what it did not
+    /// search, and before it compared the network of the radio with the confirmed one.
+    pub older: bool,
     /// The Thread networks.
     pub networks: Vec<Value>,
     /// The commissioning that ran last.
@@ -80,6 +87,9 @@ impl World {
             "attestation": {"accept": [], "trust": null},
             "storage": {"last_error": null, "unreadable_records": []}, "removals": [],
         });
+        if !self.setup.is_null() && !self.older {
+            state["setup"] = self.setup.clone();
+        }
         if !self.bluetooth.is_null() {
             state["bluetooth"] = self.bluetooth.clone();
         }
@@ -96,6 +106,30 @@ impl World {
         state
     }
 
+    /// What the service refuses for the network the radio is on.
+    fn refuses(&self, op: &str, arguments: &Map<String, Value>) -> Option<ControllerFailure> {
+        if self.older {
+            return None;
+        }
+        let on = &self.radio["network"];
+        match op {
+            "thread_forget"
+                if on["known_as"] == arguments["name"]
+                    && arguments.get("confirm") != Some(&json!(true)) =>
+            {
+                let mut failure = ControllerService::refused("confirmation_missing", "confirm it");
+                failure.details.insert(String::from("in_use"), json!(true));
+                Some(failure)
+            }
+            "thread_leave" => ["extended_pan_id", "name"]
+                .iter()
+                .zip(["extended_pan_id", "known_as"])
+                .any(|(named, is)| arguments.get(*named).is_some_and(|named| *named != on[is]))
+                .then(|| ControllerService::refused("thread_network_changed", "another one")),
+            _ => None,
+        }
+    }
+
     fn answer(&mut self, op: &str, arguments: &Map<String, Value>) -> Value {
         let name = arguments.get("name").cloned().unwrap_or_default();
         match op {
@@ -105,7 +139,21 @@ impl World {
                 let over = arguments.get("over").cloned().unwrap_or(json!("both"));
                 let usual = if over == "network" { 5 } else { 15 };
                 let window = arguments.get("window_s").cloned().unwrap_or(json!(usual));
-                json!({"window_s": window, "over": over, "devices": []})
+                let mut found = json!({"window_s": window, "over": over, "devices": []});
+                if !self.older {
+                    let missed = if over == "both" {
+                        self.missed.clone()
+                    } else {
+                        Value::Null
+                    };
+                    if !missed.is_null() {
+                        found["over"] = json!("network");
+                        found["devices"] = json!([{"instance_name": "0011223344556677",
+                            "discriminator": 3840, "medium": "network", "addresses": []}]);
+                    }
+                    found["not_searched"] = missed;
+                }
+                found
             }
             "commission" => {
                 self.commissioning = json!({"id": 1, "state": "succeeded", "node": 2,
@@ -223,6 +271,10 @@ impl ControllerService {
                          "max_radios": 4}}),
             thread: json!({"enabled": true, "error": null}),
             radio: radio(None),
+            setup: json!({"lent_radios": "present", "thread": "present",
+                          "thread_radio": "present"}),
+            missed: Value::Null,
+            older: false,
             networks: Vec::new(),
             commissioning: Value::Null,
             refusal: None,
@@ -296,6 +348,9 @@ impl ManagementSource for ControllerService {
             }
             if let Some((_, code, message)) = world.refusal.take_if(|(name, _, _)| *name == op) {
                 return Err(Self::refused(code, message));
+            }
+            if let Some(failure) = world.refuses(op, &arguments) {
+                return Err(failure);
             }
             Ok(world.answer(op, &arguments))
         })

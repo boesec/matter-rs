@@ -277,8 +277,9 @@ entered and whenever a page is opened.
 - **Find devices in pairing mode** lists the devices that announce themselves, with the
   discriminator, vendor and product they announce and whether they were found on the network or
   over Bluetooth. The place to look in is chosen as above. "The usual time" leaves the time to
-  the service, which listens longer when Bluetooth is searched too. When nothing was found the
-  page says where it looked.
+  the service, which listens longer when Bluetooth is searched too. When Bluetooth was to be
+  searched and was not, the page says so with the reason, also when devices were found on the
+  network. When nothing was found it says where the service looked.
 - **Bluetooth:** whether the service can use it and, if not, why and what to do.
   - **Lending a radio.** A computer nearer to the device can lend its Bluetooth (see [the
     controller guide](controller.md#bluetooth)). "Open the way in" lets such computers in for the
@@ -293,11 +294,14 @@ entered and whenever a page is opened.
 - **Thread networks** this controller can hand to devices, with their channel and ids, which one
   is the default, and whether the key is there; the key itself is never shown.
   - **Import:** the dataset of an existing network goes into a masked field that is emptied when
-    it is sent, also when the service refuses it.
+    it is sent, also when the service refuses it. The names `.` and `..` are refused before
+    anything is sent.
   - "Make it the default" chooses the network a device gets when none is named. "Remove" asks
     first and says what is lost: the dataset with the key is deleted here, so that no further
-    device can be added to the network from here. Devices in the network stay in it. See [the
-    controller guide](controller.md#thread-networks).
+    device can be added to the network from here. Devices in the network stay in it. When the
+    Thread radio of the machine is on the network, or the service cannot tell, the question says
+    what that means; if the service knows it and the page did not, the page asks once more. See
+    [the controller guide](controller.md#thread-networks).
   - "Look for border routers" lists the border routers that announce themselves on the network.
 - **Thread radio of this machine** (see [the controller
   guide](controller.md#a-thread-radio-of-this-machine)): its state, the network it is on, and the
@@ -310,13 +314,15 @@ entered and whenever a page is opened.
   - **Leave** asks first and says what is lost: the devices of the network are no longer reached
     through this machine. A network this controller knows stays known here; for one it does not
     know the page says that there is no way back without a copy of the dataset. If the radio is
-    on another network by the time of the answer, nothing is sent and the page asks again.
+    on another network by the time of the answer, nothing is sent and the page asks again; if
+    only the service knows that yet, it refuses, and the page says that nothing was changed.
   - The service refuses to form or join while the radio is on a network; the page offers it only
     when it is on none.
 
 Bluetooth, lent radios, Thread and the Thread radio are parts a build or a configuration can
 lack. What is missing is not offered, and the page says which Cargo feature or which section of
-the configuration it needs. A service that does not report one of them at all is not said to have
+the configuration it needs, as the service tells the two apart; for an older service that does
+not, it names both. A service that does not report one of them at all is not said to have
 it switched off: it is an older one or a build without it, and the page says that.
 
 What a later service adds (a state, a step, a finding, an error code) is shown by its name, and

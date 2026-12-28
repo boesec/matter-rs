@@ -160,6 +160,9 @@ pub(crate) struct Settings {
     pub(crate) threads: Threads,
 }
 
+/// What the state says of an optional part the build does not have.
+const NOT_BUILT: &str = "not-built";
+
 /// What the build and the configuration say about Thread networks.
 #[derive(Debug, Clone)]
 #[allow(
@@ -640,6 +643,8 @@ pub(crate) struct Discovery<'a> {
     filter: CommissionableFilter,
     window: Duration,
     search: SearchOver,
+    /// Why Bluetooth is not searched although it was to be: a reason and the sentence.
+    not_searched: Option<(&'static str, &'static str)>,
 }
 
 impl Discovery<'_> {
@@ -672,6 +677,11 @@ impl Discovery<'_> {
                 Ok(json!({
                     "window_s": self.window.as_secs(),
                     "over": self.search.name(),
+                    "not_searched": self.not_searched.map(|(reason, message)| json!({
+                        "over": SearchOver::Bluetooth.name(),
+                        "reason": reason,
+                        "message": message,
+                    })),
                     "devices": devices,
                 }))
             }
@@ -730,7 +740,7 @@ impl ControllerService {
             Request::ThreadNetworks
                 | Request::ThreadNetwork(_)
                 | Request::ThreadImport { .. }
-                | Request::ThreadForget(_)
+                | Request::ThreadForget { .. }
                 | Request::ThreadDefault(_)
                 | Request::ThreadRouters { .. }
                 | Request::ThreadRadio
@@ -842,7 +852,7 @@ impl ControllerService {
             Request::ThreadNetworks
             | Request::ThreadNetwork(_)
             | Request::ThreadImport { .. }
-            | Request::ThreadForget(_)
+            | Request::ThreadForget { .. }
             | Request::ThreadDefault(_)
             | Request::ThreadRouters { .. }
             | Request::ThreadRadio
@@ -1055,7 +1065,11 @@ impl ControllerService {
                 dataset,
                 default,
             } => part.import(name.as_deref(), &dataset, default),
-            Request::ThreadForget(name) => part.forget(&name),
+            #[cfg(feature = "thread-radio")]
+            Request::ThreadForget { name, confirm } => part.forget_unused(&name, confirm).await,
+            // Without a radio no network is in use here: there is nothing to confirm.
+            #[cfg(not(feature = "thread-radio"))]
+            Request::ThreadForget { name, .. } => part.forget(&name),
             Request::ThreadDefault(name) => part.set_default(&name),
             Request::ThreadRouters { window } => part.routers(window).await,
             #[cfg(feature = "thread-radio")]
@@ -1075,7 +1089,20 @@ impl ControllerService {
             #[cfg(feature = "thread-radio")]
             Request::ThreadJoin { name } => part.join(name.as_deref()).await,
             #[cfg(feature = "thread-radio")]
-            Request::ThreadLeave { confirm } => part.leave(confirm).await,
+            Request::ThreadLeave {
+                confirm,
+                extended_pan_id,
+                name,
+            } => {
+                part.leave(
+                    confirm,
+                    &thread::radio::Confirmed {
+                        id: extended_pan_id.map(u64::to_be_bytes),
+                        name,
+                    },
+                )
+                .await
+            }
             #[cfg(not(feature = "thread-radio"))]
             Request::ThreadRadio
             | Request::ThreadSurvey { .. }
@@ -1267,7 +1294,8 @@ impl ControllerService {
 
     /// Everything about a discovery that is settled before it listens: that it may run,
     /// where it looks and for how long. A window that is given is used as it is; without
-    /// one it is longer when Bluetooth is searched.
+    /// one it is longer when Bluetooth is searched. A search of both that finds no radio it
+    /// can use is one of the network, and knows why.
     ///
     /// # Errors
     ///
@@ -1296,17 +1324,23 @@ impl ControllerService {
                 ),
             ));
         };
-        // The radio is asked only where the answer changes something.
-        let only_bluetooth = matches!(search, SearchOver::Bluetooth);
-        let radio = if only_bluetooth || (window.is_none() && search.bluetooth()) {
+        // Whoever asked for Bluetooth, or left the choice to a service that has it switched
+        // on, is told when it was not searched.
+        let wants_bluetooth = search.bluetooth() || matches!(over, Some(Over::Both));
+        let not_searched = if wants_bluetooth {
             self.radio_unavailable().await
         } else {
             None
         };
-        if only_bluetooth && let Some((reason, message)) = radio {
-            return Err(bluetooth_unavailable(reason, message));
-        }
-        let window = window.unwrap_or(if search.bluetooth() && radio.is_none() {
+        let search = match (search, not_searched) {
+            (SearchOver::Bluetooth, Some((reason, message))) => {
+                return Err(bluetooth_unavailable(reason, message));
+            }
+            // What the answer names is what is searched.
+            (_, Some(_)) => SearchOver::Network,
+            (search, None) => search,
+        };
+        let window = window.unwrap_or(if search.bluetooth() {
             DEFAULT_BLUETOOTH_DISCOVER_WINDOW
         } else {
             DEFAULT_DISCOVER_WINDOW
@@ -1317,6 +1351,7 @@ impl ControllerService {
             filter,
             window,
             search,
+            not_searched,
         })
     }
 
@@ -1381,6 +1416,33 @@ impl ControllerService {
         }
     }
 
+    /// Which of the optional parts this service has: `present`, `not-configured` where the
+    /// build has the part and the configuration does not switch it on, and `not-built`.
+    fn setup(&self) -> Value {
+        let settings = &self.shared.settings;
+        let part = |present| if present { "present" } else { "not-configured" };
+        #[cfg(feature = "ble-proxy")]
+        let lent_radios = part(settings.lent.is_some());
+        #[cfg(not(feature = "ble-proxy"))]
+        let lent_radios = NOT_BUILT;
+        let thread = match &settings.threads {
+            Threads::NotBuilt => NOT_BUILT,
+            Threads::Disabled => part(false),
+            #[cfg(feature = "thread")]
+            Threads::Enabled(_) => part(true),
+        };
+        #[cfg(feature = "thread-radio")]
+        let thread_radio =
+            part(matches!(&settings.threads, Threads::Enabled(part) if part.has_radio()));
+        #[cfg(not(feature = "thread-radio"))]
+        let thread_radio = NOT_BUILT;
+        json!({
+            "lent_radios": lent_radios,
+            "thread": thread,
+            "thread_radio": thread_radio,
+        })
+    }
+
     /// The controller's state and capacity. Always answers, also when the controller is not
     /// running: then it says why. A controller that runs while its fabric is missing on the
     /// node says that as the reason too.
@@ -1428,6 +1490,7 @@ impl ControllerService {
             "nodes": nodes,
             "commissioning": commissioning,
             "bluetooth": bluetooth,
+            "setup": self.setup(),
             "attestation": {
                 "accept": settings.policy.accepted().map(|kind| kind.name()).collect::<Vec<_>>(),
                 "trust": self.shared.trust.as_ref().map(trust::Status::to_json),

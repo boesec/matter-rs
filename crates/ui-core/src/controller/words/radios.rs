@@ -2,8 +2,8 @@
 
 use super::{full, number, or_unknown, quoted};
 use crate::controller::{
-    Bluetooth, BorderRouter, Discovery, Lent, Over, Plan, RadioChange, RadioNetwork, Thread,
-    ThreadNetwork, ThreadRadio,
+    Bluetooth, BorderRouter, Discovery, Lent, Missed, Over, Plan, RadioChange, RadioNetwork,
+    RadioOn, Removing, Setup, Thread, ThreadNetwork, ThreadRadio,
 };
 use crate::text::{Tone, visible};
 
@@ -88,9 +88,33 @@ pub fn medium(medium: Option<&str>) -> String {
     }
 }
 
-/// That a search found nothing, naming what was searched. `asked` is the place the user chose
-/// and `bluetooth` what the state says now: a search in both places goes on over the network
-/// alone when Bluetooth cannot be used, and its answer does not say so.
+/// That Bluetooth was not searched although it was to be, and why, as the answer to a search
+/// says it; `None` when nothing was missed, and for an older service, which does not say.
+#[must_use]
+pub fn not_searched(found: &Discovery) -> Option<String> {
+    let Missed::Bluetooth { reason, message } = &found.missed else {
+        return None;
+    };
+    let bluetooth = Bluetooth {
+        available: Some(false),
+        reason: reason.clone(),
+        message: message.clone(),
+        ..Bluetooth::default()
+    };
+    Some(without_bluetooth(&bluetooth))
+}
+
+fn without_bluetooth(bluetooth: &Bluetooth) -> String {
+    format!(
+        "Bluetooth was not searched. {}",
+        bluetooth_reason(Some(bluetooth)).unwrap_or_default()
+    )
+}
+
+/// That a search found nothing, naming what was searched. The answer says it; the other two are
+/// for an older service: `asked` is the place the user chose and `bluetooth` what the state says
+/// now, because there a search in both places goes on over the network alone when Bluetooth
+/// cannot be used, and its answer does not say so.
 #[must_use]
 pub fn nothing_found(
     found: &Discovery,
@@ -98,20 +122,19 @@ pub fn nothing_found(
     bluetooth: Option<&Bluetooth>,
 ) -> String {
     let over = found.over.as_deref().map_or(asked, Over::from_name);
-    let missing = bluetooth.filter(|bluetooth| bluetooth.available == Some(false));
-    let (place, hint) = match (over, missing) {
-        (Some(Over::Both), Some(bluetooth)) => (
-            " on this network",
-            format!(
-                " Bluetooth was not searched. {}",
-                bluetooth_reason(Some(bluetooth)).unwrap_or_default()
-            ),
-        ),
-        (Some(Over::Both), None) => (" on this network or over Bluetooth", String::new()),
-        (Some(Over::Network), _) => (" on this network", String::new()),
-        (Some(Over::Bluetooth), _) => (" over Bluetooth", String::new()),
-        (None, _) => ("", String::new()),
+    let concluded = bluetooth
+        .filter(|bluetooth| bluetooth.available == Some(false))
+        .filter(|_| found.missed == Missed::NotSaid && over == Some(Over::Both))
+        .map(without_bluetooth);
+    let place = match over {
+        Some(Over::Both) if concluded.is_none() => " on this network or over Bluetooth",
+        Some(Over::Both | Over::Network) => " on this network",
+        Some(Over::Bluetooth) => " over Bluetooth",
+        None => "",
     };
+    let hint = not_searched(found)
+        .or(concluded)
+        .map_or_else(String::new, |hint| format!(" {hint}"));
     let time = found
         .window_s
         .map_or_else(String::new, |seconds| format!(" within {seconds} seconds"));
@@ -159,6 +182,23 @@ pub const LENDING_PURPOSE: &str = "Bluetooth reaches about ten metres. Another c
 pub const NOT_LENT: &str = "This service accepts no Bluetooth radios of other computers. That \
     needs a build with the Cargo feature `ble-proxy`, `[bluetooth]` and `[bluetooth.proxy]` in \
     the configuration file and a restart.";
+
+/// Why no radio can be lent, as far as the service says it: a build without the part is
+/// another matter than a configuration without it.
+#[must_use]
+pub fn not_lent(setup: Option<&Setup>) -> &'static str {
+    match setup.and_then(|setup| setup.lent_radios.as_deref()) {
+        Some("not-built") => {
+            "This build of the service cannot use Bluetooth radios of other computers: that \
+             needs a build with the Cargo feature `ble-proxy`."
+        }
+        Some("not-configured") => {
+            "This service accepts no Bluetooth radios of other computers: add `[bluetooth]` and \
+             `[bluetooth.proxy]` to the configuration file and restart it."
+        }
+        _ => NOT_LENT,
+    }
+}
 
 /// What is said beside the command.
 pub const LENDING_COMMAND: &str = "Start this on the other computer. The address ends in a \
@@ -218,20 +258,35 @@ pub const THREAD_PURPOSE: &str = "Thread is a radio network for small devices. A
     it with the dataset of the network, which this service keeps and hands to the device while \
     it is added.";
 
+/// What is said where Thread networks are built and not configured.
+const THREAD_OFF: &str = "Thread networks are not switched on: add a `[thread]` section to the \
+    configuration file and restart the service.";
+
+/// What is said where a Thread radio is built and not configured.
+const RADIO_OFF: &str = "No Thread radio is set up: add `[thread.radio]` with the device of the \
+    radio stick to the configuration file and restart the service.";
+
 /// Why there are no Thread networks here; `None` where there are.
 #[must_use]
-pub fn no_thread(thread: Option<&Thread>) -> Option<String> {
+pub fn no_thread(thread: Option<&Thread>, setup: Option<&Setup>) -> Option<String> {
     let Some(thread) = thread else {
+        match setup.and_then(|setup| setup.thread.as_deref()) {
+            Some("not-built") => {
+                return Some(String::from(
+                    "This build of the service has no Thread networks: they need a build with \
+                     the Cargo feature `thread`.",
+                ));
+            }
+            Some("not-configured") => return Some(String::from(THREAD_OFF)),
+            _ => {}
+        }
         return Some(String::from(
             "This service says nothing of Thread networks. They need a build with the Cargo \
              feature `thread`, a `[thread]` section in the configuration file and a restart.",
         ));
     };
     match (thread.enabled, thread.error.as_deref()) {
-        (Some(false), _) => Some(String::from(
-            "Thread networks are not switched on: add a `[thread]` section to the \
-             configuration file and restart the service.",
-        )),
+        (Some(false), _) => Some(String::from(THREAD_OFF)),
         (_, Some(error)) => Some(format!(
             "The Thread networks cannot be read, and none can be changed. {}",
             full(error)
@@ -242,18 +297,20 @@ pub fn no_thread(thread: Option<&Thread>) -> Option<String> {
 
 /// Why there is no Thread radio here; `None` where there is one.
 #[must_use]
-pub fn no_radio(radio: Option<&ThreadRadio>) -> Option<&'static str> {
-    match radio.map(|radio| radio.configured) {
-        None => Some(
+pub fn no_radio(radio: Option<&ThreadRadio>, setup: Option<&Setup>) -> Option<&'static str> {
+    let said = setup.and_then(|setup| setup.thread_radio.as_deref());
+    match (radio.map(|radio| radio.configured), said) {
+        (None, Some("not-built")) => Some(
+            "This build of the service drives no Thread radio of its own: that needs a build \
+             with the Cargo feature `thread-radio`.",
+        ),
+        (None, Some("not-configured")) | (Some(Some(false)), _) => Some(RADIO_OFF),
+        (None, _) => Some(
             "This service says nothing of a Thread radio of its own. It needs a build with the \
              Cargo feature `thread-radio`, a radio stick, `[thread.radio]` in the configuration \
              file and a restart.",
         ),
-        Some(Some(false)) => Some(
-            "No Thread radio is set up: add `[thread.radio]` with the device of the radio \
-             stick to the configuration file and restart the service.",
-        ),
-        Some(_) => None,
+        (Some(_), _) => None,
     }
 }
 
@@ -375,6 +432,11 @@ pub const NETWORK_REMOVED: &str = "The Thread network and its key were deleted h
 pub const NAME_WITHOUT_ADDRESS: &str = "A browser cannot name this network to the service. \
     Remove it with `matter-rs thread forget` on the machine of the service. Nothing was changed.";
 
+/// What is said of a name for a new network that names a directory.
+pub const NAME_OF_A_DIRECTORY: &str = "A Thread network cannot be called `.` or `..` in this \
+    controller: a browser takes such a name for a directory. Give it another name. Nothing was \
+    changed.";
+
 /// That a dataset was taken in, and the tone of it.
 #[must_use]
 pub fn imported(network: &ThreadNetwork) -> (String, Tone) {
@@ -406,10 +468,20 @@ pub fn default_set(name: &str) -> String {
     )
 }
 
-/// What the page asks before it removes the network `name`, a sentence for each thing that is
-/// lost.
+/// Whether the question before a removal says that the Thread radio is on the network or may
+/// be: the service asked back for it, or the state says it.
+pub(in crate::controller) fn removal_names_the_radio(
+    removing: &Removing,
+    thread: Option<&Thread>,
+) -> bool {
+    let on = thread.and_then(|thread| thread.radio.as_ref()?.network.as_ref()?.known_as.as_deref());
+    removing.asked_back.is_some() || on == Some(removing.name.as_str())
+}
+
+/// What the page asks before it removes a network, a sentence for each thing that is lost.
 #[must_use]
-pub fn network_removal(name: &str, thread: Option<&Thread>) -> Vec<String> {
+pub fn network_removal(removing: &Removing, thread: Option<&Thread>) -> Vec<String> {
+    let name = removing.name.as_str();
     let mut out = vec![
         format!(
             "Remove the Thread network {} from this controller?",
@@ -421,13 +493,17 @@ pub fn network_removal(name: &str, thread: Option<&Thread>) -> Vec<String> {
              here. Devices that are in the network stay in it and go on working.",
         ),
     ];
-    let radio = thread
-        .and_then(|thread| thread.radio.as_ref())
-        .and_then(|radio| radio.network.as_ref());
-    if radio.is_some_and(|network| network.known_as.as_deref() == Some(name)) {
+    if removal_names_the_radio(removing, thread) {
         out.push(String::from(
-            "The Thread radio of this machine is on this network. It stays on it, but when it \
-             leaves the network later, it cannot come back without a copy of the dataset.",
+            if removing.asked_back == Some(RadioOn::NotKnown) {
+                "The service cannot tell whether the Thread radio of this machine is on this \
+                 network, and has removed nothing yet. A radio that is on it stays on it, but \
+                 when it leaves the network later, it cannot come back without a copy of the \
+                 dataset."
+            } else {
+                "The Thread radio of this machine is on this network. It stays on it, but when \
+                 it leaves the network later, it cannot come back without a copy of the dataset."
+            },
         ));
     }
     if thread.and_then(|thread| thread.default.as_deref()) == Some(name) {
@@ -551,6 +627,11 @@ pub const LEAVING_CHANGED: &str = "The network of the radio has changed in the m
     what you confirmed is no longer what would happen. Nothing was sent; look at the question \
     again.";
 
+/// What is said when the service found the radio on another network than the confirmed one.
+pub const LEFT_NOTHING: &str = "The radio is on another Thread network by now than the one you \
+    confirmed. Nothing was changed: look at the network it is on, and let it leave that one if \
+    you still want to.";
+
 /// What is said when a radio that is on a network is to form or join another one.
 pub const RADIO_IN_USE: &str = "The Thread radio is on a network already, or still holds one. \
     Nothing was changed: let it leave that network first.";
@@ -570,6 +651,7 @@ pub(super) fn refusal(code: &str) -> Option<&'static str> {
     Some(match code {
         "radio_not_enabled" => NOT_LENT,
         "thread_radio_in_use" => RADIO_IN_USE,
+        "thread_network_changed" => LEFT_NOTHING,
         "thread_radio_idle" => "The Thread radio is on no network: there is nothing to leave.",
         "unknown_thread_network" => {
             "This controller does not know the Thread network: it was removed in the meantime, \
@@ -605,13 +687,13 @@ mod tests {
 
     use super::{
         bluetooth_reason, bluetooth_state, forming, imported, leaving, lent, network_removal,
-        no_radio, no_thread, nothing_found, only_network, radio_network, radio_reason, radio_state,
-        usual_network,
+        no_radio, no_thread, not_lent, not_searched, nothing_found, only_network, radio_network,
+        radio_reason, radio_state, usual_network,
     };
     use crate::api::{Failure, Response, parse};
     use crate::controller::{
-        Bluetooth, Controller, Discovery, Lent, Over, Plan, Thread, ThreadNetwork, ThreadRadio,
-        words,
+        Bluetooth, Controller, Discovery, Lent, Over, Plan, RadioOn, Removing, Setup, Thread,
+        ThreadNetwork, ThreadRadio, words,
     };
     use crate::text::Tone;
 
@@ -631,6 +713,13 @@ mod tests {
         thread(&json!({"enabled": true, "radio": body}))
             .radio
             .unwrap()
+    }
+
+    fn removing(name: &str, asked_back: Option<RadioOn>) -> Removing {
+        Removing {
+            name: name.to_owned(),
+            asked_back,
+        }
     }
 
     #[test]
@@ -701,6 +790,40 @@ mod tests {
             "No device in pairing mode answered on this network within 5 seconds. Bluetooth was \
              not searched. Plug one in."
         );
+        // A service that says what it missed is believed, whatever the state said before or
+        // says since.
+        let said_by = |over: &str, missed: Value| -> Discovery {
+            serde_json::from_value(json!({"window_s": 5, "over": over, "devices": [],
+                                          "not_searched": missed}))
+            .unwrap()
+        };
+        let missed = json!({"over": "bluetooth", "reason": "no-adapter",
+                            "message": "plug one in"});
+        for state in [&ready, &gone] {
+            let answer = said_by("network", missed.clone());
+            assert_eq!(
+                nothing_found(&answer, Some(Over::Both), Some(state)),
+                "No device in pairing mode answered on this network within 5 seconds. Bluetooth \
+                 was not searched. Plug one in."
+            );
+            assert_eq!(
+                not_searched(&answer).unwrap(),
+                "Bluetooth was not searched. Plug one in."
+            );
+            let answer = said_by("both", Value::Null);
+            assert!(
+                nothing_found(&answer, Some(Over::Both), Some(state))
+                    .contains("on this network or over Bluetooth within")
+            );
+            assert_eq!(not_searched(&answer), None);
+        }
+        let lend = json!({"over": "bluetooth", "reason": "no-remote-radio", "message": "run"});
+        assert!(
+            not_searched(&said_by("network", lend))
+                .unwrap()
+                .contains("Lend it one below.")
+        );
+        assert_eq!(not_searched(&found(Some("both"), 5)), None);
         // A service that does not say where it looked: what was chosen, or nothing.
         let said = nothing_found(&found(None, 5), Some(Over::Network), None);
         assert!(said.contains("answered on this network within"));
@@ -749,28 +872,80 @@ mod tests {
 
     #[test]
     fn thread_that_is_missing_is_said_with_its_reason() {
-        assert!(no_thread(None).unwrap().contains("feature `thread`"));
-        let off = no_thread(Some(&thread(&json!({"enabled": false})))).unwrap();
+        assert!(no_thread(None, None).unwrap().contains("feature `thread`"));
+        let off = no_thread(Some(&thread(&json!({"enabled": false}))), None).unwrap();
         assert!(
             off.contains("`[thread]`") && !off.contains("feature"),
             "{off}"
         );
         let broken = thread(&json!({"enabled": true, "error": "the record is corrupt"}));
         assert!(
-            no_thread(Some(&broken))
+            no_thread(Some(&broken), None)
                 .unwrap()
                 .ends_with("The record is corrupt.")
         );
-        assert_eq!(no_thread(Some(&thread(&json!({"enabled": true})))), None);
-        assert_eq!(no_thread(Some(&thread(&json!({})))), None);
+        assert_eq!(
+            no_thread(Some(&thread(&json!({"enabled": true}))), None),
+            None
+        );
+        assert_eq!(no_thread(Some(&thread(&json!({}))), None), None);
 
-        assert!(no_radio(None).unwrap().contains("feature `thread-radio`"));
-        let none = no_radio(Some(&radio(&json!({"configured": false})))).unwrap();
+        assert!(
+            no_radio(None, None)
+                .unwrap()
+                .contains("feature `thread-radio`")
+        );
+        let none = no_radio(Some(&radio(&json!({"configured": false}))), None).unwrap();
         assert!(
             none.contains("`[thread.radio]`") && !none.contains("feature"),
             "{none}"
         );
-        assert_eq!(no_radio(Some(&radio(&json!({"configured": true})))), None);
+        assert_eq!(
+            no_radio(Some(&radio(&json!({"configured": true}))), None),
+            None
+        );
+    }
+
+    #[test]
+    fn a_part_that_is_not_built_is_told_from_one_that_is_not_configured() {
+        let setup = |word: &str| {
+            state(&json!({"setup": {"lent_radios": word, "thread": word, "thread_radio": word}}))
+                .setup
+                .unwrap()
+        };
+        let said = |setup: &Setup| {
+            [
+                String::from(not_lent(Some(setup))),
+                no_thread(None, Some(setup)).unwrap(),
+                String::from(no_radio(None, Some(setup)).unwrap()),
+            ]
+        };
+        for text in said(&setup("not-built")) {
+            assert!(
+                text.contains("Cargo feature") && !text.contains("configuration"),
+                "{text}"
+            );
+        }
+        for text in said(&setup("not-configured")) {
+            assert!(
+                text.contains("configuration file") && !text.contains("Cargo feature"),
+                "{text}"
+            );
+        }
+        // Nothing is concluded from what is not said: both are named.
+        for text in said(&setup("a-later-word"))
+            .into_iter()
+            .chain(said(&Setup::default()))
+            .chain([String::from(not_lent(None))])
+        {
+            assert!(
+                text.contains("Cargo feature") && text.contains("configuration"),
+                "{text}"
+            );
+        }
+        // What the service shows of a part is there, whatever its setup says.
+        let there = thread(&json!({"enabled": true}));
+        assert_eq!(no_thread(Some(&there), Some(&setup("not-built"))), None);
     }
 
     #[test]
@@ -801,7 +976,7 @@ mod tests {
         let said = |default: &str, on: Option<&str>| {
             let thread = thread(&json!({"enabled": true, "default": default,
                 "radio": {"network": {"known_as": on}}}));
-            network_removal("house", Some(&thread)).join(" ")
+            network_removal(&removing("house", None), Some(&thread)).join(" ")
         };
         let plain = said("garden", Some("garden"));
         assert!(
@@ -815,6 +990,11 @@ mod tests {
         );
         assert!(said("house", None).contains("It is the default network."));
         assert!(said("garden", Some("house")).contains("cannot come back"));
+        // The service asked back: the state of the page is older than its answer.
+        let on = network_removal(&removing("house", Some(RadioOn::Yes)), None).join(" ");
+        assert!(on.contains("is on this network. It stays"), "{on}");
+        let perhaps = network_removal(&removing("house", Some(RadioOn::NotKnown)), None).join(" ");
+        assert!(perhaps.contains("cannot tell whether"), "{perhaps}");
     }
 
     #[test]
@@ -875,7 +1055,7 @@ mod tests {
         let thread =
             thread(&json!({"default": name, "radio": {"network": {"network_name": name}}}));
         let radio = thread.radio.as_ref().unwrap();
-        let mut said = network_removal(name, Some(&thread));
+        let mut said = network_removal(&removing(name, Some(RadioOn::Yes)), Some(&thread));
         said.extend(leaving(radio.network.as_ref()));
         said.push(radio_network(radio.network.as_ref()));
         said.push(usual_network(
@@ -907,6 +1087,7 @@ mod tests {
             (409, "thread_radio_not_enabled", "The message."),
             (409, "thread_radio_in_use", "leave that network first"),
             (409, "thread_radio_idle", "nothing to leave"),
+            (409, "thread_network_changed", "Nothing was changed"),
             (503, "thread_radio_unavailable", "`matter-rs-otbr`"),
         ] {
             let said = refused(status, code);
