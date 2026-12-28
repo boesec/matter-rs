@@ -334,6 +334,35 @@ impl Light {
         )
     }
 
+    /// A light that advertises over Bluetooth through `beacon` while its commissioning
+    /// window is open.
+    #[cfg(feature = "ble-advertise")]
+    pub(crate) fn on_air(
+        beacon: Arc<dyn crate::ble::Beacon>,
+        patience: crate::advertise::Patience,
+    ) -> Self {
+        Self::built_on(
+            RsMatterEngine::new()
+                .with_beacon(beacon)
+                .with_advertising_patience(patience),
+            identity("light"),
+            Arc::new(MemoryStorage::new()),
+            false,
+        )
+    }
+
+    /// What the light is to a commissioner.
+    #[cfg(feature = "ble-advertise")]
+    pub(crate) fn identity(&self) -> &NodeIdentity {
+        &self.state.identity
+    }
+
+    /// The running node of the light.
+    #[cfg(feature = "ble-advertise")]
+    pub(crate) fn running(&self) -> Arc<dyn Running> {
+        lock(&self.state.node).clone().expect("the light runs")
+    }
+
     fn built(identity: NodeIdentity, storage: Arc<dyn Storage>, keeps_port: bool) -> Self {
         Self::built_on(RsMatterEngine::new(), identity, storage, keeps_port)
     }
@@ -797,6 +826,16 @@ impl Fixture {
             .with_radio(radio);
         Self {
             engine: FixtureEngine::new(engine),
+            identity: identity("controller"),
+            air: crate::ble_fake::Air::new(),
+        }
+    }
+
+    /// A fixture around `engine` as it is, with the radio and the beacon it was given.
+    #[cfg(all(feature = "ble", feature = "ble-advertise", target_os = "linux"))]
+    pub(crate) fn around(engine: RsMatterEngine) -> Self {
+        Self {
+            engine: FixtureEngine::new(engine.with_controller_subscriptions(SUBSCRIPTIONS)),
             identity: identity("controller"),
             air: crate::ble_fake::Air::new(),
         }

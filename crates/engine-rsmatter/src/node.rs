@@ -48,7 +48,7 @@ use rs_matter::transport::MatterBuffers;
 use rs_matter::transport::exchange::Exchange;
 use rs_matter::transport::network::MatterLocalService;
 use rs_matter::transport::network::mdns::builtin::{BuiltinMdns, Host};
-#[cfg(feature = "ble-transport")]
+#[cfg(any(feature = "ble-transport", feature = "ble-advertise"))]
 use rs_matter::transport::network::{Address, ChainedNetwork};
 use rs_matter::transport::proto::sc::{SCStatusCodes, sc_write};
 use rs_matter::transport::session::{Session, SessionMode, SessionState};
@@ -56,6 +56,8 @@ use rs_matter::utils::futures::{Coalesce, Either, select, select4};
 use rs_matter::utils::storage::pooled::{Buffers, ByteBuffers};
 
 use crate::addresses::{AddressWatch, Interfaces, Step};
+#[cfg(feature = "ble-advertise")]
+use crate::advertise::Advertiser;
 use crate::attestation::NodeAttestation;
 use crate::changes::{ChangeWatch, Snapshot};
 use crate::channel::{Reply, Request, Shared};
@@ -170,6 +172,52 @@ pub(crate) struct NodeConfig {
     /// How long a commissioning looks over Bluetooth, when it is not the default.
     #[cfg(feature = "ble-transport")]
     pub(crate) bluetooth_scan_time: Option<Duration>,
+    /// What the node advertises itself through over Bluetooth, when the product gave it
+    /// something.
+    #[cfg(feature = "ble-advertise")]
+    pub(crate) beacon: Option<Arc<dyn crate::ble::Beacon>>,
+    /// The times of the advertising job.
+    #[cfg(feature = "ble-advertise")]
+    pub(crate) patience: crate::advertise::Patience,
+}
+
+/// The advertising side of the node; nothing in a build without it.
+#[cfg(feature = "ble-advertise")]
+type OnAir = Advertiser;
+#[cfg(not(feature = "ble-advertise"))]
+type OnAir = ();
+
+/// What the node does about advertising over Bluetooth.
+#[cfg(feature = "ble-advertise")]
+fn advertising(air: &OnAir) -> matter_rs_engine::BluetoothAdvertising {
+    air.state()
+}
+
+#[cfg(not(feature = "ble-advertise"))]
+fn advertising((): &OnAir) -> matter_rs_engine::BluetoothAdvertising {
+    matter_rs_engine::BluetoothAdvertising::Off
+}
+
+/// The pairing information of the node: its QR code names Bluetooth where the node
+/// advertises there.
+#[cfg(feature = "ble-advertise")]
+fn pairing_info(
+    identity: &NodeIdentity,
+    air: &OnAir,
+) -> Result<matter_rs_engine::PairingInfo, crate::Error> {
+    if air.is_on() {
+        pairing::pairing_info_with_bluetooth(identity)
+    } else {
+        pairing::pairing_info_for(identity)
+    }
+}
+
+#[cfg(not(feature = "ble-advertise"))]
+fn pairing_info(
+    identity: &NodeIdentity,
+    (): &OnAir,
+) -> Result<matter_rs_engine::PairingInfo, crate::Error> {
+    pairing::pairing_info_for(identity)
 }
 
 /// The body of the engine thread.
@@ -253,6 +301,10 @@ fn run_node(
         radio,
         #[cfg(feature = "ble-transport")]
         bluetooth_scan_time,
+        #[cfg(feature = "ble-advertise")]
+        beacon,
+        #[cfg(feature = "ble-advertise")]
+        patience,
     } = config;
     let NodeRole::Bridge { aggregator } = role else {
         return Err(Error::Unsupported {
@@ -377,6 +429,15 @@ fn run_node(
         network::register(mdns_socket).map_err(|e| io_error("registering the mDNS socket", &e))?;
     #[cfg(feature = "ble-transport")]
     let bluetooth = Bluetooth::new(radio, bluetooth_scan_time);
+    #[cfg(feature = "ble-advertise")]
+    let air = Advertiser::new(
+        beacon,
+        identity.vendor_id.raw(),
+        identity.product_id.raw(),
+        patience,
+    );
+    #[cfg(not(feature = "ble-advertise"))]
+    let air = ();
     #[cfg(feature = "controller")]
     let tasks = LocalTasks::new();
     #[cfg(feature = "controller")]
@@ -418,14 +479,39 @@ fn run_node(
     let matter_receive = SocketReceive::new(&matter_socket);
     #[cfg(test)]
     let matter_receive = matter_receive.flooded(floods.as_ref().map(|floods| &floods.matter));
-    // With Bluetooth the node has two ways out: what is addressed to a Bluetooth peer goes to
-    // the transport protocol the radio carries, everything else to the socket as before.
-    #[cfg(feature = "ble-transport")]
+    // With Bluetooth the node has more than one way out: what is addressed to a Bluetooth
+    // peer goes to the transport protocol the radio carries, everything else to the socket
+    // as before. The controller's side talks to the device it commissions, the advertising
+    // side to the commissioner that found the node; each has a transport session of its own,
+    // and a message goes to the side that serves its address.
+    #[cfg(all(feature = "ble-transport", not(feature = "ble-advertise")))]
     let (matter_send, matter_receive) = (
         ChainedNetwork::new(Address::is_udp, &matter_socket, &bluetooth),
         ChainedNetwork::new(Address::is_udp, matter_receive, bluetooth.btp()),
     );
-    #[cfg(not(feature = "ble-transport"))]
+    #[cfg(all(feature = "ble-advertise", not(feature = "ble-transport")))]
+    let (matter_send, matter_receive) = (
+        ChainedNetwork::new(Address::is_udp, &matter_socket, &air),
+        ChainedNetwork::new(Address::is_udp, matter_receive, air.btp()),
+    );
+    #[cfg(all(feature = "ble-advertise", feature = "ble-transport"))]
+    let (matter_send, matter_receive) = (
+        ChainedNetwork::new(
+            Address::is_udp,
+            &matter_socket,
+            ChainedNetwork::new(
+                |address: &Address| address.btp().is_some_and(|peer| air.serves(peer)),
+                &air,
+                &bluetooth,
+            ),
+        ),
+        ChainedNetwork::new(
+            Address::is_udp,
+            matter_receive,
+            ChainedNetwork::new(Address::is_udp, air.btp(), bluetooth.btp()),
+        ),
+    );
+    #[cfg(not(any(feature = "ble-transport", feature = "ble-advertise")))]
     let matter_send = &matter_socket;
     // The addresses of the node's groups are joined on the interface the node announces
     // itself on, and move with it. A build without groups joins none: rs-matter never asks.
@@ -502,13 +588,22 @@ fn run_node(
         side.check_fabric();
         let hidden = side.hidden_fabric();
         keep.check(&im, matter, hidden);
-        snapshot(matter, hidden)
+        let (snapshot, _discriminator) = snapshot(matter, hidden);
+        // The node is on the air exactly while a window is open, whoever opened it.
+        #[cfg(feature = "ble-advertise")]
+        air.observe(_discriminator);
+        snapshot
     });
     let mut service = pin!(service_loop(
-        shared, &im, matter, &crypto, &kv, &table, &index, &identity, &hold, &changes, &side,
+        shared, &im, matter, &crypto, &kv, &table, &index, &identity, &hold, &changes, &side, &air,
         stop_reply
     ));
+    #[cfg(not(feature = "ble-advertise"))]
     let mut side_jobs = pin!(side.run(&kv));
+    // The advertising runs beside the controller's jobs: it is no part of what the node
+    // is held back from, because nobody is answered over it before the transport runs.
+    #[cfg(feature = "ble-advertise")]
+    let mut side_jobs = pin!(select(side.run(&kv), air.run(matter)).coalesce());
     // While the node is held back none of rs-matter's jobs runs: it announces nothing, resumes
     // no subscription and takes no datagram. What a controller sends meanwhile waits in the
     // socket and is answered as soon as the node is released. The requests of the product are
@@ -749,14 +844,25 @@ impl KeepCommissionable {
 
 /// What the node shows of its commissioning and fabrics right now, without the fabric
 /// `hidden`.
-fn snapshot(matter: &Matter<'_>, hidden: Option<NonZeroU8>) -> Snapshot {
+///
+/// The second value is the discriminator of the commissioning window that is open, which
+/// is the one its commissionable DNS-SD record carries: the node's own for a basic window,
+/// the one an administrator chose for an enhanced one.
+fn snapshot(matter: &Matter<'_>, hidden: Option<NonZeroU8>) -> (Snapshot, Option<u16>) {
+    let mut discriminator = None;
     let window = match matter.comm_window_state() {
         CommWindowState::Closed => None,
         CommWindowState::Open { .. } => {
             let mut enhanced = false;
             let _ = matter.mdns_services(|service| {
-                if let MatterLocalService::Commissionable { enhanced: e, .. } = service {
+                if let MatterLocalService::Commissionable {
+                    enhanced: e,
+                    discriminator: d,
+                    ..
+                } = service
+                {
                     enhanced = e;
+                    discriminator = Some(d);
                 }
                 Ok(())
             });
@@ -787,13 +893,14 @@ fn snapshot(matter: &Matter<'_>, hidden: Option<NonZeroU8>) -> Snapshot {
             })
             .collect()
     });
-    Snapshot {
+    let snapshot = Snapshot {
         state: CommissioningState {
             commissioned: !fabrics.is_empty(),
             window,
         },
         fabrics,
-    }
+    };
+    (snapshot, discriminator)
 }
 
 /// Drains the product's requests, next to rs-matter's jobs, and reports what each request
@@ -811,6 +918,7 @@ async fn service_loop<C, G, B, T, K, R, O, S, const NS: usize, const NE: usize>(
     hold: &Hold,
     changes: &ChangeWatch<'_, O>,
     side: &S,
+    air: &OnAir,
     stop_reply: &mut Option<Reply<Result<(), Error>>>,
 ) -> Result<(), rs_matter::error::Error>
 where
@@ -827,6 +935,8 @@ where
         match shared.next_request().await {
             Request::Stop(reply) => {
                 side.node_stopping();
+                #[cfg(feature = "ble-advertise")]
+                air.shut();
                 if let Err(error) = im.emit_shut_down() {
                     log::debug!("shut-down event not emitted: {error:?}");
                 }
@@ -845,7 +955,10 @@ where
                 return Ok(());
             }
             other => {
-                handle_request(other, shared, im, matter, kv, table, index, identity, side).await;
+                handle_request(
+                    other, shared, im, matter, kv, table, index, identity, side, air,
+                )
+                .await;
             }
         }
         changes.report();
@@ -922,6 +1035,7 @@ async fn handle_request<C, B, T, K, R, S, const NS: usize, const NE: usize>(
     index: &KeyIndex,
     identity: &NodeIdentity,
     side: &S,
+    air: &OnAir,
 ) where
     C: Crypto,
     B: ByteBuffers,
@@ -995,7 +1109,7 @@ async fn handle_request<C, B, T, K, R, S, const NS: usize, const NE: usize>(
             reply.complete(result);
         }
         Request::CommissioningState(reply) => {
-            reply.complete(Ok(snapshot(matter, side.hidden_fabric()).state));
+            reply.complete(Ok(snapshot(matter, side.hidden_fabric()).0.state));
         }
         Request::OpenWindow(window, timeout, reply) => {
             let result = match window {
@@ -1021,6 +1135,7 @@ async fn handle_request<C, B, T, K, R, S, const NS: usize, const NE: usize>(
         }
         Request::Fabrics(reply) => {
             reply.complete(Ok(snapshot(matter, side.hidden_fabric())
+                .0
                 .fabrics
                 .into_values()
                 .collect()));
@@ -1035,13 +1150,12 @@ async fn handle_request<C, B, T, K, R, S, const NS: usize, const NE: usize>(
             });
         }
         Request::PairingInfo(reply) => {
-            reply.complete(
-                pairing::pairing_info_for(identity).map_err(|error| match error {
-                    crate::Error::Engine(inner) => inner,
-                    other => Error::Engine(other.to_string()),
-                }),
-            );
+            reply.complete(pairing_info(identity, air).map_err(|error| match error {
+                crate::Error::Engine(inner) => inner,
+                other => Error::Engine(other.to_string()),
+            }));
         }
+        Request::BluetoothAdvertising(reply) => reply.complete(Ok(advertising(air))),
         Request::FactoryReset(reply) => {
             log::info!("factory reset");
             let result = matter

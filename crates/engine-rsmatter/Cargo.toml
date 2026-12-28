@@ -48,6 +48,14 @@ ble-transport = ["controller"]
 # The radio of this machine behind the seam: BlueZ over D-Bus, with rs-matter's `zbus`
 # proxies. Linux only: elsewhere it adds no radio. Off by default, so that a build without it links no D-Bus code.
 ble = ["ble-transport", "rs-matter/zbus", "dep:futures-lite", "dep:zruntime"]
+# The node itself on Bluetooth LE: while a commissioning window is open it advertises the
+# Matter service and serves a commissioner over rs-matter's BTP in the peripheral role, so
+# that a node whose host is on the network already is also found by radio. It needs no
+# controller: a bridge alone can have it. The beacon seam (`ble::Beacon`) comes with it, and
+# on Linux the beacon of this machine, BlueZ over D-Bus with `zbus`, the same code and the
+# same connection the feature `ble` uses for the controller's radio. Off by default: a build
+# without it contains nothing of it, and a node that is given no beacon is what it was.
+ble-advertise = ["rs-matter/zbus", "dep:futures-lite", "dep:zruntime"]
 
 [dependencies]
 matter-rs-engine = { workspace = true, features = ["std"] }

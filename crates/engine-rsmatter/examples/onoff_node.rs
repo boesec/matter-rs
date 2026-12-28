@@ -13,6 +13,7 @@
 //! onoff_node [--state-dir DIR] [--interface NAME] [--port N] [--discriminator N]
 //!            [--passcode N] [--ipv4-only] [--print-pairing] [--no-initial-device]
 //!            [--endpoint-capacity N] [--heap-stats] [--controller]
+//!            [--bluetooth-advertise BUS] [--bluetooth-adapter NAME]
 //! ```
 //!
 //! Unless `--no-initial-device` is given, the node starts with one on/off light at endpoint 2,
@@ -36,6 +37,12 @@
 //! nothing else with it. It needs a build with the feature `controller` and is refused
 //! otherwise.
 //!
+//! `--bluetooth-advertise` makes the node advertise over Bluetooth while its commissioning
+//! window is open, through the Bluetooth service (`BlueZ`) on the D-Bus at the address `BUS`,
+//! or on the system bus for the word `system`; `--bluetooth-adapter` names the adapter, the
+//! first one otherwise. The pairing codes then name Bluetooth. Both need a build for Linux
+//! with the feature `ble-advertise` and are refused otherwise.
+//!
 //! # Line protocol on standard input
 //!
 //! One command per line; the answer is one line `ok` or `err <reason>` on standard output.
@@ -47,6 +54,7 @@
 //! | `set <endpoint> <cluster> <attribute> <value>` | Sets an attribute the endpoint lists; ids in hex (`0x0006`) or decimal |
 //! | `reachable <endpoint> true\|false` | Marks a bridged endpoint reachable or not |
 //! | `pairing` | Prints the manual pairing code and the QR text (the only command that shows a secret) |
+//! | `bluetooth` | Prints the line `bluetooth <state>`: what the node does about advertising over Bluetooth (`off`, `idle`, `advertising`, `connected`, or `unavailable <reason>`) |
 //! | `quit` | Stops the node; the process exits after the stop event |
 //!
 //! The parent of `add` may also be given as a bare endpoint number after the device type. Each
@@ -94,10 +102,10 @@ use std::thread;
 // The loops of this program wait for events for as long as nothing happens.
 use matter_rs_engine::testing::block_on_unbounded as block_on;
 use matter_rs_engine::{
-    Attestation, AttributeId, ClusterDescription, ClusterId, CommandId, DeviceType, DeviceTypeId,
-    DirectoryStorage, EndpointDescription, EndpointId, Engine, Event, EventId, Kind, NetworkConfig,
-    NodeIdentity, NodeRole, ProductId, Response, Running, Secret, SemanticTag, Status, Storage,
-    Value, VendorId, bridged_device,
+    Attestation, AttributeId, BluetoothAdvertising, ClusterDescription, ClusterId, CommandId,
+    DeviceType, DeviceTypeId, DirectoryStorage, EndpointDescription, EndpointId, Engine, Event,
+    EventId, Kind, NetworkConfig, NodeIdentity, NodeRole, ProductId, Response, Running, Secret,
+    SemanticTag, Status, Storage, Value, VendorId, bridged_device,
 };
 use matter_rs_engine_rsmatter::RsMatterEngine;
 
@@ -173,6 +181,49 @@ struct Options {
     endpoint_capacity: Option<usize>,
     heap_stats: bool,
     controller: bool,
+    /// The bus of the Bluetooth service the node advertises through; `system` for the
+    /// system bus.
+    bluetooth_bus: Option<String>,
+    bluetooth_adapter: Option<String>,
+}
+
+/// Whether this build can advertise the node over Bluetooth.
+const CAN_ADVERTISE: bool = cfg!(all(feature = "ble-advertise", target_os = "linux"));
+
+/// The engine with the beacon the options ask for.
+#[cfg(all(feature = "ble-advertise", target_os = "linux"))]
+fn on_air(engine: RsMatterEngine, options: &Options) -> RsMatterEngine {
+    use matter_rs_engine_rsmatter::ble::BluezRadio;
+    let Some(bus) = &options.bluetooth_bus else {
+        return engine;
+    };
+    let mut radio = BluezRadio::new();
+    if bus != "system" {
+        radio = radio.on_bus(bus.as_str());
+    }
+    if let Some(adapter) = &options.bluetooth_adapter {
+        radio = radio.with_adapter(adapter.as_str());
+    }
+    engine.with_beacon(Arc::new(radio))
+}
+
+#[cfg(not(all(feature = "ble-advertise", target_os = "linux")))]
+fn on_air(engine: RsMatterEngine, _options: &Options) -> RsMatterEngine {
+    engine
+}
+
+/// The pairing information of `identity` as the node of these options shows it.
+fn pairing_info(
+    identity: &NodeIdentity,
+    options: &Options,
+) -> Result<matter_rs_engine::PairingInfo, String> {
+    #[cfg(feature = "ble-advertise")]
+    if options.bluetooth_bus.is_some() {
+        return matter_rs_engine_rsmatter::pairing_info_with_bluetooth(identity)
+            .map_err(|e| format!("pairing info: {e}"));
+    }
+    let _ = options;
+    matter_rs_engine_rsmatter::pairing_info_for(identity).map_err(|e| format!("pairing info: {e}"))
 }
 
 fn parse_options() -> Result<Options, String> {
@@ -188,6 +239,8 @@ fn parse_options() -> Result<Options, String> {
         endpoint_capacity: None,
         heap_stats: false,
         controller: false,
+        bluetooth_bus: None,
+        bluetooth_adapter: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -229,8 +282,24 @@ fn parse_options() -> Result<Options, String> {
                 }
                 options.controller = true;
             }
+            "--bluetooth-advertise" | "--bluetooth-adapter" if !CAN_ADVERTISE => {
+                return Err(format!(
+                    "{arg} needs a build for Linux with the feature `ble-advertise`"
+                ));
+            }
+            "--bluetooth-advertise" => {
+                options.bluetooth_bus = Some(value("--bluetooth-advertise")?);
+            }
+            "--bluetooth-adapter" => {
+                options.bluetooth_adapter = Some(value("--bluetooth-adapter")?);
+            }
             other => return Err(format!("unknown argument {other}")),
         }
+    }
+    if options.bluetooth_adapter.is_some() && options.bluetooth_bus.is_none() {
+        return Err(String::from(
+            "--bluetooth-adapter needs --bluetooth-advertise",
+        ));
     }
     Ok(options)
 }
@@ -595,6 +664,7 @@ enum Command {
         reachable: bool,
     },
     Pairing,
+    Bluetooth,
     Quit,
 }
 
@@ -722,6 +792,7 @@ fn parse_command(line: &str) -> Result<Command, String> {
             )
         }
         "pairing" => (Command::Pairing, 1),
+        "bluetooth" => (Command::Bluetooth, 1),
         "quit" | "stop" => (Command::Quit, 1),
         other => return Err(format!("unknown command {other:?}")),
     };
@@ -843,6 +914,12 @@ impl Product {
             Command::Pairing => {
                 let info = block_on(self.node.pairing_info()).map_err(|e| e.to_string())?;
                 print_pairing(info.manual_code.expose(), info.qr_text.expose());
+                Ok(())
+            }
+            Command::Bluetooth => {
+                let state =
+                    block_on(self.node.bluetooth_advertising()).map_err(|e| e.to_string())?;
+                println!("{}", bluetooth_line(state));
                 Ok(())
             }
             Command::Quit => block_on(self.node.stop()).map_err(|e| e.to_string()),
@@ -973,6 +1050,16 @@ fn level_field(payload: &Value) -> Option<u8> {
 }
 
 /// The one place this example shows the codes, on explicit request.
+/// The line the command `bluetooth` prints.
+fn bluetooth_line(state: BluetoothAdvertising) -> String {
+    match state {
+        BluetoothAdvertising::Unavailable(fault) => {
+            format!("bluetooth unavailable {}", fault.name())
+        }
+        other => format!("bluetooth {}", other.name()),
+    }
+}
+
 fn print_pairing(manual_code: &str, qr_text: &str) {
     println!("onoff_node: pairing code {manual_code}");
     println!("onoff_node: qr text {qr_text}");
@@ -1100,8 +1187,7 @@ fn run(options: Options) -> Result<(), String> {
     let (on, label) = load_state(&*storage);
 
     if options.print_pairing {
-        let info = matter_rs_engine_rsmatter::pairing_info_for(&identity)
-            .map_err(|e| format!("pairing info: {e}"))?;
+        let info = pairing_info(&identity, &options)?;
         print_pairing(info.manual_code.expose(), info.qr_text.expose());
     }
 
@@ -1109,6 +1195,7 @@ fn run(options: Options) -> Result<(), String> {
         Some(capacity) => RsMatterEngine::new().with_endpoint_capacity(capacity),
         None => RsMatterEngine::new(),
     };
+    let engine = on_air(engine, &options);
     let node = block_on(engine.start(
         identity.clone(),
         network,
@@ -1272,6 +1359,25 @@ mod tests {
     }
 
     #[test]
+    fn the_bluetooth_line_names_the_state_and_the_reason() {
+        use matter_rs_engine::{BluetoothAdvertising, BluetoothFault};
+        assert_eq!(
+            super::bluetooth_line(BluetoothAdvertising::Off),
+            "bluetooth off"
+        );
+        assert_eq!(
+            super::bluetooth_line(BluetoothAdvertising::Advertising),
+            "bluetooth advertising"
+        );
+        assert_eq!(
+            super::bluetooth_line(BluetoothAdvertising::Unavailable(
+                BluetoothFault::AdapterOff
+            )),
+            "bluetooth unavailable adapter-off"
+        );
+    }
+
+    #[test]
     fn heap_stats_lines_name_peak_and_current() {
         assert_eq!(
             heap_stats_lines(4096, 1024),
@@ -1353,6 +1459,7 @@ mod tests {
             })
         );
         assert_eq!(parse_command("pairing"), Ok(Command::Pairing));
+        assert_eq!(parse_command("bluetooth"), Ok(Command::Bluetooth));
         assert_eq!(parse_command("quit"), Ok(Command::Quit));
         assert_eq!(parse_command("stop"), Ok(Command::Quit));
     }

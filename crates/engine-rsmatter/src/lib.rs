@@ -1252,12 +1252,18 @@ mod access_on_rsmatter;
 mod addresses;
 #[cfg(test)]
 mod addresses_on_rsmatter;
+#[cfg(feature = "ble-advertise")]
+mod advertise;
+#[cfg(all(test, feature = "ble-advertise"))]
+mod advertise_on_rsmatter;
 mod attestation;
 #[cfg(all(test, feature = "controller"))]
 mod attestation_on_rsmatter;
 #[cfg(test)]
 mod attestation_vectors;
-#[cfg(feature = "ble-transport")]
+#[cfg(all(test, feature = "ble-advertise"))]
+mod beacon_fake;
+#[cfg(any(feature = "ble-transport", feature = "ble-advertise"))]
 pub mod ble;
 #[cfg(all(test, feature = "ble-transport"))]
 mod ble_fake;
@@ -1331,6 +1337,8 @@ pub use engine::{DEFAULT_ENDPOINT_CAPACITY, DEFAULT_RESPONSE_TIMEOUT, RsMatterEn
 pub use error::{Error, RsMatterError};
 #[doc(hidden)]
 pub use node::fuzz_stored_subscriptions;
+#[cfg(feature = "ble-advertise")]
+pub use pairing::pairing_info_with_bluetooth;
 pub use pairing::{check_setup_credentials, pairing_info_for};
 #[doc(hidden)]
 pub use respond::fuzz_session_start;
