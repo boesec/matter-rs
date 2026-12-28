@@ -141,7 +141,9 @@ radio_is .role null || fail "a role is invented: $(radio .role)"
 thread radio | grep -q "cannot be used" || fail "the text does not say that the radio cannot be used"
 cli nodes --state-dir "$state" status | grep -q "thread radio: cannot be used" \
     || fail "the state of the controller does not name the radio"
-journalctl --no-pager -u "$service_unit" | grep -q "Thread radio: .*(agent-not-installed)" \
+# (Without -q: a grep that ends at its first match would end journalctl before it has written
+# everything, and that counts as a failure of the pipeline.)
+journalctl --no-pager -u "$service_unit" | grep "Thread radio: .*(agent-not-installed)" >/dev/null \
     || fail "the log does not name the missing agent"
 
 step "matter-rs runs as its own user without any capability"
