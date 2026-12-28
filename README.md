@@ -171,10 +171,10 @@ architecture (`x86_64` and `aarch64`, musl, no dependencies on the system's libc
 `SHA256SUMS` file. Replace `VERSION` by the release version.
 
 The packages contain the bridge with the MQTT adapter, the controller, Bluetooth, lent Bluetooth
-radios and the management API they come in through
-([release packages](doc/builds.md#release-packages)), not the web UI. They run as a bridge until
-the configuration says `mode = "controller"`, and the management API is off until `[management]`
-is configured.
+radios and the management API they come in through, Thread networks and the support for a Thread
+radio of the machine ([release packages](doc/builds.md#release-packages)), not the web UI. They
+run as a bridge until the configuration says `mode = "controller"`, and the management API and the
+Thread radio are off until `[management]` and `[thread.radio]` are configured.
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
