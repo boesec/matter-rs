@@ -238,6 +238,52 @@ fn the_pairing_code_of_a_device_is_masked_and_kept_nowhere() {
 }
 
 #[test]
+fn network_credentials_are_masked_and_emptied_when_they_are_read() {
+    let sources = application_sources();
+    let page = |name: &str| -> &str {
+        &sources
+            .iter()
+            .find(|(path, _)| path.ends_with(name))
+            .expect("the page")
+            .1
+    };
+    for (name, id) in [
+        ("pages/controller.rs", "wifi-password"),
+        ("pages/radios.rs", "thread-dataset"),
+    ] {
+        let field = page(name)
+            .split("<input")
+            .find(|tag| tag.contains(&format!("id=\"{id}\"")))
+            .expect("the field");
+        let field = &field[..field.find("/>").expect("the tag ends")];
+        assert!(field.contains("type=\"password\""), "{field}");
+        assert!(field.contains("autocomplete=\"off\""), "{field}");
+        // No signal follows what is typed.
+        assert!(
+            !field.contains("on:") && !field.contains("prop:"),
+            "{field}"
+        );
+    }
+    // They are read by the one function that empties the field with the same call.
+    assert!(page("pages/radios.rs").contains("take(dataset).as_deref().and_then(Dataset::new)"));
+    assert!(page("pages/controller.rs").contains("(take(self.ssid), take(self.password))"));
+    let take = page("pages/radios.rs")
+        .split("fn take(")
+        .nth(1)
+        .expect("the function");
+    let read = take.find("field.value()").expect("the field is read");
+    let next = take[read..].split(';').nth(1).expect("a next statement");
+    assert_eq!(next.trim(), "field.set_value(\"\")");
+    // The command with the address for lending a radio lives in one signal of the component
+    // that draws it.
+    for (path, text) in &sources {
+        let count = text.matches("Lending::default()").count();
+        let expected = usize::from(path.ends_with("pages/radios.rs"));
+        assert_eq!(count, expected, "{}", path.display());
+    }
+}
+
+#[test]
 fn the_code_of_a_window_is_drawn_and_goes_nowhere_else() {
     let sources = application_sources();
     let files_with = |needle: &str| -> Vec<String> {

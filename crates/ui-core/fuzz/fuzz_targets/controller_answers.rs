@@ -18,8 +18,10 @@ use core::time::Duration;
 use libfuzzer_sys::fuzz_target;
 use matter_rs_ui_core::api::{Response, Status, parse};
 use matter_rs_ui_core::controller::{
-    Administrators, Admins, Board, Choice, Commissioning, Controller, Discovery, Exposure,
-    NodeDetail, Nodes, OpenedWindow, Outcome, Outside, Presence, Removal, Window, words,
+    Administrators, Admins, Board, BorderRouters, Choice, Commissioning, Controller, Desk,
+    Discovery, Exposure, Lending, Networks, NodeDetail, Nodes, OpenedRadio, OpenedWindow, Outcome,
+    Outside, Over, PageAddress, Plan, Presence, RadioChange, Removal, Survey, ThreadNetwork,
+    ThreadNetworks, Window, words,
 };
 use matter_rs_ui_core::text::visible;
 
@@ -134,7 +136,10 @@ fuzz_target!(|data: &[u8]| {
         );
         let _ = words::without_part(&current.without_part());
         let without_room = current.without_room();
-        assert_eq!(words::without_room(current).is_some(), !without_room.is_empty());
+        assert_eq!(
+            words::without_room(current).is_some(),
+            !without_room.is_empty()
+        );
         for part in current.parts.iter().flatten() {
             // Bridged on is said only when the service said that it is.
             let (text, _) = words::part_state(part, part.bridged);
@@ -147,8 +152,88 @@ fuzz_target!(|data: &[u8]| {
             let _ = words::device_types(other);
         }
     }
-    let _ = parse::<Discovery>(&response);
+    radios(&response);
     if let Ok(removal) = parse::<Removal>(&response) {
         let _ = words::removal(&removal);
     }
 });
+
+/// The answers about Bluetooth, lent radios and Thread. What a radio, a border router or a
+/// network calls itself is put into words without a character that hides.
+fn radios(response: &Response) {
+    let controller = parse::<Controller>(response).ok();
+    let bluetooth = controller.as_ref().and_then(|c| c.bluetooth.as_ref());
+    let thread = controller.as_ref().and_then(|c| c.thread.as_ref());
+    let radio = thread.and_then(|thread| thread.radio.as_ref());
+    let network = radio.and_then(|radio| radio.network.as_ref());
+    let mut said = vec![
+        words::usual_network(bluetooth, thread),
+        words::radio_network(network),
+    ];
+    // Bluetooth that cannot be used has a reason, and one that can be used offers its places.
+    assert!(!words::bluetooth_state(bluetooth).0.is_empty());
+    said.extend(words::bluetooth_reason(bluetooth));
+    said.extend(words::only_network(bluetooth));
+    said.extend(words::no_thread(thread));
+    said.extend(words::leaving(network));
+    said.extend(words::network_removal("attic", thread));
+    let _ = words::no_radio(radio);
+    if let Some(radio) = radio {
+        said.push(words::radio_state(radio).0);
+        said.extend(words::radio_reason(radio));
+    }
+    if let Ok(found) = parse::<Discovery>(response) {
+        said.push(words::nothing_found(&found, Some(Over::Both), bluetooth));
+        for device in found.devices.iter().flatten() {
+            said.push(words::medium(device.medium.as_deref()));
+        }
+    }
+
+    let page = PageAddress {
+        protocol: String::from("http:"),
+        host: String::from("bridge.example:8080"),
+        path: String::from("/"),
+    };
+    let mut lending = Lending::default();
+    let clock = (Duration::ZERO, Duration::from_secs(1));
+    lending.opened(15, clock, &page, 0, parse::<OpenedRadio>(response));
+    // The command is shown with the time left, and never one without the other.
+    assert_eq!(
+        lending.command().is_some(),
+        lending.seconds_left().is_some()
+    );
+    said.extend(lending.command().map(|command| command.command.clone()));
+    let lent = bluetooth.and_then(|bluetooth| bluetooth.lent.as_ref());
+    said.extend(lent.map(words::lent));
+    lending.seen(1, lent);
+    lending.tick(Duration::MAX);
+    assert!(lending.command().is_none());
+
+    let mut networks = Networks::default();
+    let number = networks.ask();
+    networks.answered(number, parse::<ThreadNetworks>(response));
+    let _ = networks.joinable();
+    networks.imported(parse::<ThreadNetwork>(response));
+    said.extend(networks.notice().map(|(text, _)| text.clone()));
+    if let Ok(routers) = parse::<BorderRouters>(response) {
+        let routers = routers.border_routers.iter().flatten();
+        said.extend(routers.map(words::border_router));
+    }
+
+    let mut desk = Desk::default();
+    desk.looked(parse::<Survey>(response));
+    desk.plan(Plan::new("", "", None));
+    if desk.form().is_some() {
+        desk.formed(parse::<ThreadNetwork>(response));
+        said.extend(desk.notice().map(|(text, _)| text.clone()));
+    }
+    desk.leave(radio);
+    let _ = desk.leaving(radio);
+    desk.left(parse::<RadioChange>(response));
+    said.extend(desk.notice().map(|(text, _)| text.clone()));
+    desk.joined(parse::<RadioChange>(response));
+    said.extend(desk.notice().map(|(text, _)| text.clone()));
+    for text in said {
+        assert_eq!(visible(&text), text);
+    }
+}
