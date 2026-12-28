@@ -75,6 +75,13 @@ impl Flood {
     }
 
     /// Makes the socket miss the first DNS query from now on that contains `name`.
+    #[cfg_attr(
+        not(feature = "controller"),
+        expect(
+            dead_code,
+            reason = "only the controller's reconnect test loses a question"
+        )
+    )]
     pub(crate) fn lose_first_question_for(&self, name: &str) {
         *self.lost.lock().unwrap_or_else(PoisonError::into_inner) = Some(Lost {
             name: name.as_bytes().to_vec(),
@@ -84,6 +91,13 @@ impl Flood {
     }
 
     /// How many datagrams of that question were lost.
+    #[cfg_attr(
+        not(feature = "controller"),
+        expect(
+            dead_code,
+            reason = "only the controller's reconnect test loses a question"
+        )
+    )]
     pub(crate) fn lost(&self) -> u64 {
         let lost = self.lost.lock().unwrap_or_else(PoisonError::into_inner);
         lost.as_ref().map_or(0, |lost| lost.copies)

@@ -9,6 +9,12 @@ publish = false
 [package.metadata]
 cargo-fuzz = true
 
+# The features of the binary that the included file names. Declared so that the compiler knows
+# them; off, because the target parses the same lines without them.
+[features]
+groups = []
+thread-radio = []
+
 [dependencies]
 libfuzzer-sys = "0.4"
 # What the included file of the binary needs, and nothing of the binary itself.

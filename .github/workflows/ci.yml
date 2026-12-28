@@ -102,7 +102,7 @@ jobs:
         run: cargo clippy -p matter-rs -p matter-rs-config --no-default-features --features role-bridge,adapter-process --all-targets -- -D warnings
       # The workspace test run builds the engine with its controller; a bridge build has none.
       - name: cargo test (engine without the controller)
-        run: cargo test -p matter-rs-engine-rsmatter
+        run: cargo test --config "build.warnings='deny'" -p matter-rs-engine-rsmatter
       - name: cargo check (default features)
         run: cargo check -p matter-rs
       # The controller is a feature the default build leaves out. Controller mode is the bridge
@@ -161,6 +161,7 @@ jobs:
       # an implementation of the critical section; nothing runs here.
       - name: cargo clippy and build (single crates)
         run: |
+          cargo clippy -p matter-rs-engine --no-default-features --all-targets -- -D warnings
           cargo clippy -p matter-rs-config --no-default-features --features adapter-mqtt --all-targets -- -D warnings
           cargo clippy -p matter-rs-adapter-mqtt --no-default-features --all-targets -- -D warnings
           cargo clippy -p matter-rs-adapter-api --all-targets -- -D warnings

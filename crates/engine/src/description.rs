@@ -298,7 +298,7 @@ impl EndpointDescription {
 mod tests {
     use alloc::vec;
 
-    use alloc::string::String;
+    use alloc::string::{String, ToString};
 
     use super::{ClusterDescription, EndpointDescription, SemanticTag};
     use crate::id::{AttributeId, ClusterId, CommandId, EndpointId, EventId, VendorId};

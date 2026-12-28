@@ -48,7 +48,7 @@ $steps = @(
     @{ Name = 'fuzz-paa';          Args = @('check', '--manifest-path', 'crates/paa/fuzz/Cargo.toml', '--bins') },
     @{ Name = 'fuzz-engine-rsmatter'; Args = @('check', '--manifest-path', 'crates/engine-rsmatter/fuzz/Cargo.toml', '--bins') },
     @{ Name = 'fuzz-controller';   Args = @('check', '--manifest-path', 'crates/controller/fuzz/Cargo.toml', '--bins') },
-    @{ Name = 'fuzz-matter-rs';    Args = @('check', '--manifest-path', 'crates/matter-rs/fuzz/Cargo.toml', '--bins') },
+    @{ Name = 'fuzz-matter-rs';    Args = @('check', '--config', "build.warnings='deny'", '--manifest-path', 'crates/matter-rs/fuzz/Cargo.toml', '--bins') },
     @{ Name = 'fuzz-ble-proxy';    Args = @('check', '--manifest-path', 'crates/ble-proxy/fuzz/Cargo.toml', '--bins') },
     @{ Name = 'fuzz-thread-radio'; Args = @('check', '--manifest-path', 'crates/thread-radio/fuzz/Cargo.toml', '--bins') },
     # The no_std tier must build without the standard library; the target comes from
@@ -71,7 +71,7 @@ $steps = @(
     # The workspace test run builds the engine with its controller, because it turns every
     # feature on. A bridge build has none: fewer sessions, a smaller timer queue and no
     # controller code. The engine's tests run in that build here.
-    @{ Name = 'engine-bridge-test'; Args = @('test', '-p', 'matter-rs-engine-rsmatter') },
+    @{ Name = 'engine-bridge-test'; Args = @('test', '--config', "build.warnings='deny'", '-p', 'matter-rs-engine-rsmatter') },
     @{ Name = 'default-build'; Args = @('check', '-p', 'matter-rs') },
     # The controller is a feature of the binary that the default build leaves out. The scenarios
     # of the service run a second time in controller mode: that mode is the bridge and more, so
@@ -112,6 +112,7 @@ $steps = @(
     # implementation of the critical section. Nothing runs here: the tests run in the workspace
     # test run above. One command per crate, because in a shared one the features of one crate's
     # dependencies would reach the others.
+    @{ Name = 'single-crate-engine'; Args = @('clippy', '-p', 'matter-rs-engine', '--no-default-features', '--all-targets', '--', '-D', 'warnings') },
     @{ Name = 'single-crate-config'; Args = @('clippy', '-p', 'matter-rs-config', '--no-default-features', '--features', 'adapter-mqtt', '--all-targets', '--', '-D', 'warnings') },
     @{ Name = 'single-crate-adapter-mqtt'; Args = @('clippy', '-p', 'matter-rs-adapter-mqtt', '--no-default-features', '--all-targets', '--', '-D', 'warnings') },
     @{ Name = 'single-crate-adapter-api'; Args = @('clippy', '-p', 'matter-rs-adapter-api', '--all-targets', '--', '-D', 'warnings') },

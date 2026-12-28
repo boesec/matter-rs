@@ -99,7 +99,10 @@ run fuzz-ui-core check --manifest-path crates/ui-core/fuzz/Cargo.toml --bins
 run fuzz-paa check --manifest-path crates/paa/fuzz/Cargo.toml --bins
 run fuzz-engine-rsmatter check --manifest-path crates/engine-rsmatter/fuzz/Cargo.toml --bins
 run fuzz-controller check --manifest-path crates/controller/fuzz/Cargo.toml --bins
-run fuzz-matter-rs check --manifest-path crates/matter-rs/fuzz/Cargo.toml --bins
+# This one includes a source file of the binary, so a feature that the file names and the fuzz
+# crate does not declare shows up as a warning.
+run fuzz-matter-rs check --config "build.warnings='deny'" \
+    --manifest-path crates/matter-rs/fuzz/Cargo.toml --bins
 run fuzz-ble-proxy check --manifest-path crates/ble-proxy/fuzz/Cargo.toml --bins
 run fuzz-thread-radio check --manifest-path crates/thread-radio/fuzz/Cargo.toml --bins
 # The no_std tier must build without the standard library; the target comes from
@@ -126,7 +129,8 @@ run bridge-with-programs-clippy clippy -p matter-rs -p matter-rs-config --no-def
 # The workspace test run builds the engine with its controller, because it turns every
 # feature on. A bridge build has none: fewer sessions, a smaller timer queue and no
 # controller code. The engine's tests run in that build here.
-run_tests engine-bridge-test test -p matter-rs-engine-rsmatter
+# Warnings fail it: code that only the controller uses must not be dead in this build.
+run_tests engine-bridge-test test --config "build.warnings='deny'" -p matter-rs-engine-rsmatter
 run default-build check -p matter-rs
 # The controller is a feature of the binary that the default build leaves out. The scenarios of
 # the service run a second time in controller mode: that mode is the bridge and more, so each of
@@ -182,6 +186,8 @@ MATTER_RS_TEST_MODE=controller run_tests controller-thread-radio-test test -p ma
 # the critical section. Nothing runs here: the tests run in the workspace test run above. One
 # command per crate, because in a shared one the features of one crate's dependencies would
 # reach the others.
+run single-crate-engine clippy -p matter-rs-engine --no-default-features --all-targets \
+    -- -D warnings
 run single-crate-config clippy -p matter-rs-config --no-default-features --features adapter-mqtt \
     --all-targets -- -D warnings
 run single-crate-adapter-mqtt clippy -p matter-rs-adapter-mqtt --no-default-features \
