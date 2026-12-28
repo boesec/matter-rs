@@ -192,6 +192,8 @@ impl matter_rs_engine::contract::AirUnderTest for OnAir {
         self.0.plug();
     }
 
+    fn set_host_network(&self, _connected: bool) {}
+
     fn names_bluetooth(&self, qr_text: &str) -> bool {
         crate::advertise_on_rsmatter::found_over(qr_text)
             .contains(rs_matter::pairing::DiscoveryCapabilities::BLE)

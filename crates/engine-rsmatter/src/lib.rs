@@ -1417,6 +1417,8 @@ mod matter;
 #[cfg(feature = "groups")]
 mod multicast;
 mod network;
+#[cfg(all(test, feature = "controller"))]
+mod network_kind_on_rsmatter;
 mod node;
 mod pairing;
 mod receive;
