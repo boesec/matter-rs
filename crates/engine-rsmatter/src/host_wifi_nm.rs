@@ -1512,7 +1512,6 @@ impl Nm {
         }
     }
 
-    /// The name `NetworkManager` has on the bus right now: what its signals come from.
     /// Whether somebody has the name `name` on the bus.
     async fn has_name(&self, name: &str) -> bool {
         let body = (name,);
@@ -1525,6 +1524,7 @@ impl Nm {
         }
     }
 
+    /// The name `NetworkManager` has on the bus right now: what its signals come from.
     async fn owner(&self) -> Result<String, Trouble> {
         let call =
             self.connection

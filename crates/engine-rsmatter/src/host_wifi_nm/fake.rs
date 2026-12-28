@@ -406,7 +406,6 @@ impl FakeNm {
         self.change(ssid, |air| air.hidden = true);
     }
 
-    /// Sets what the access point says about its security.
     /// Takes `NetworkManager` off the host and leaves `wpa_supplicant` on the bus, or
     /// puts things back.
     pub(super) fn supplicant_alone(&self, alone: bool) {
@@ -418,6 +417,7 @@ impl FakeNm {
         lock(&self.shared).scanning = true;
     }
 
+    /// Sets what the access point says about its security.
     pub(super) fn secure(&self, ssid: &[u8], flags: u32, wpa: u32, rsn: u32) {
         self.change(ssid, |air| air.flags = (flags, wpa, rsn));
     }
