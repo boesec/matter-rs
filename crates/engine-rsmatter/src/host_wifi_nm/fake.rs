@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rs_matter::utils::zbus::message::{Message, PrimaryHeader, Type};
 use rs_matter::utils::zbus::{OwnedObjectPath, OwnedVariant, Variant};
@@ -35,6 +35,8 @@ const ACTIVES: &str = "/org/freedesktop/NetworkManager/ActiveConnection/";
 const OWNER: &str = ":1.1";
 /// How long a step of a join takes.
 const STEP: Duration = Duration::from_millis(2);
+/// How long a scan takes that waited for one under way.
+const SCAN: Duration = Duration::from_millis(60);
 
 static DIRECTORIES: AtomicU32 = AtomicU32::new(0);
 
@@ -92,6 +94,11 @@ struct State {
     last_scan: i64,
     /// The hidden networks a scan asked for by name.
     revealed: Vec<Vec<u8>>,
+    /// A scan of the host's own is under way: the next one that is asked for runs after
+    /// it, as the real service does it.
+    scanning: bool,
+    /// The names a scan that waits for the one under way looks for, and when it ends.
+    queued: Option<(Vec<Vec<u8>>, Instant)>,
     /// The method whose calls wait, and whether one does.
     hold: Option<String>,
     /// The call that waits, counted from the first one the fake got.
@@ -224,6 +231,12 @@ fn join(shared: &Shared, generation: u64, profile: u32) {
                 (Some(password), Some(given)) => password == given.as_bytes(),
                 _ => false,
             };
+            if !admitted && known.key_management.as_deref() == Some("sae") {
+                // What the real service does with a password WPA3 refuses: it tries for
+                // a while and then says that the network was not found.
+                fail(shared, state, profile, 53);
+                return false;
+            }
             if !admitted {
                 state.emit(60, 0);
                 fail(shared, state, profile, 7);
@@ -298,6 +311,8 @@ impl FakeNm {
             clock: 0,
             last_scan: 1000,
             revealed: Vec::new(),
+            scanning: false,
+            queued: None,
             hold: None,
             hold_at: None,
             waiting: false,
@@ -389,6 +404,11 @@ impl FakeNm {
     }
 
     /// Sets what the access point says about its security.
+    /// Lets a scan of the host's own be under way when the backend next asks for one.
+    pub(super) fn scan_by_itself(&self) {
+        lock(&self.shared).scanning = true;
+    }
+
     pub(super) fn secure(&self, ssid: &[u8], flags: u32, wpa: u32, rsn: u32) {
         self.change(ssid, |air| air.flags = (flags, wpa, rsn));
     }
@@ -759,7 +779,17 @@ fn answer(shared: &Shared, call: &Message) -> Message {
                 (WIRELESS, "WirelessCapabilities") if path == DEVICE_PATH => {
                     Variant::from(0x200_u32 | 0x400 | 0x800)
                 }
-                (WIRELESS, "LastScan") if path == DEVICE_PATH => Variant::from(state.last_scan),
+                (WIRELESS, "LastScan") if path == DEVICE_PATH => {
+                    if let Some((ssids, due)) = state.queued.take() {
+                        if Instant::now() >= due {
+                            state.revealed.extend(ssids);
+                            state.last_scan += 1;
+                        } else {
+                            state.queued = Some((ssids, due));
+                        }
+                    }
+                    Variant::from(state.last_scan)
+                }
                 (PROFILE, "Unsaved") => {
                     let Some(profile) = numbered(path, PROFILES)
                         .and_then(|number| state.profiles.iter().find(|p| p.number == number))
@@ -795,8 +825,9 @@ fn answer(shared: &Shared, call: &Message) -> Message {
             else {
                 return unknown();
             };
-            // What `NetworkManager` makes of the strength: -100 dBm is 0 %, -50 dBm 100 %.
-            let strength = (i16::from(air.rssi) + 100).clamp(0, 50) * 2;
+            // What `NetworkManager` makes of the strength: -100 dBm is 0 %, -40 dBm and
+            // better 100 %.
+            let strength = (i16::from(air.rssi) + 100).clamp(0, 60) * 5 / 3;
             done.build(&properties([
                 ("Ssid", Variant::from(air.ssid.clone())),
                 (
@@ -814,11 +845,20 @@ fn answer(shared: &Shared, call: &Message) -> Message {
             ]))
         }
         (WIRELESS, "RequestScan") => {
-            if let Ok((options,)) = body.deserialize::<(Section,)>()
-                && let Some(ssids) = options.get("ssids")
-                && let Ok(ssids) = ssids.try_clone()
-                && let Ok(ssids) = Vec::<Vec<u8>>::try_from(ssids)
-            {
+            let ssids = body
+                .deserialize::<(Section,)>()
+                .ok()
+                .and_then(|(options,)| {
+                    options
+                        .get("ssids")
+                        .and_then(|ssids| ssids.try_clone().ok())
+                })
+                .and_then(|ssids| Vec::<Vec<u8>>::try_from(ssids).ok())
+                .unwrap_or_default();
+            if core::mem::take(&mut state.scanning) {
+                // The scan under way ends first, and has not looked for these names.
+                state.queued = Some((ssids, Instant::now() + SCAN));
+            } else {
                 state.revealed.extend(ssids);
             }
             state.last_scan += 1;

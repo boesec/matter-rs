@@ -493,12 +493,35 @@ fn the_security_of_the_network_decides_how_it_is_joined() {
     assert_eq!(run(backend.connect(home())), Ok(()));
     assert_eq!(key_management(), Some(Some(String::from("sae"))));
     assert_eq!(run(backend.revert()), Ok(()));
+    // The real service says of a password WPA3 refuses that the network was not found.
+    // A network that is still in range was found: it is the password.
+    let wrong = WifiCredentials::new(HOME, &b"not-the-password"[..]);
+    assert_eq!(run(backend.connect(wrong)), Err(WifiFault::AuthFailed));
+    assert_untouched(&nm, &foreign);
     // WPA2 and WPA3 together.
     nm.secure(HOME, 0x1, 0, 0x100 | 0x400 | 0x8);
     assert_eq!(run(backend.connect(home())), Ok(()));
     assert_eq!(key_management(), Some(Some(String::from("wpa-psk"))));
     assert_eq!(run(backend.revert()), Ok(()));
     assert_untouched(&nm, &foreign);
+}
+
+/// The real service takes a request for a scan while one of its own is under way, and
+/// scans again after it. The scan that ends first did not look for the name: the backend
+/// waits for the one that did.
+#[test]
+fn a_scan_that_was_under_way_is_not_taken_for_the_one_asked_for() {
+    let nm = furnished();
+    nm.hide(HOME);
+    let backend = nm.backend();
+    nm.scan_by_itself();
+    let found = run(backend.scan(Some(HOME.to_vec()))).expect("a scan for the network");
+    assert_eq!(found.len(), 1);
+
+    let nm = furnished();
+    nm.hide(HOME);
+    nm.scan_by_itself();
+    assert_eq!(run(nm.backend().connect(home())), Ok(()));
 }
 
 /// A network that hides its name is found by a scan for it and joined with a profile that
@@ -615,7 +638,7 @@ fn tests_have_no_way_to_the_system_bus() {
 fn the_limits_cover_what_the_backend_waits_for() {
     let limits = NetworkManagerWifi::new().limits();
     assert_eq!(limits.connect_time, Duration::from_secs(90));
-    assert_eq!(limits.scan_time, Duration::from_secs(25));
+    assert_eq!(limits.scan_time, Duration::from_secs(30));
     assert_eq!(limits.bands, [WifiBand::Band2G4]);
     assert_eq!(
         whole_seconds(Duration::from_millis(1)),
@@ -809,9 +832,10 @@ fn frequencies_and_strengths_are_translated() {
         assert_eq!(band_and_channel(frequency), (band, channel), "{frequency}");
     }
     assert_eq!(rssi_of(0), -100);
-    assert_eq!(rssi_of(60), -70);
-    assert_eq!(rssi_of(100), -50);
-    assert_eq!(rssi_of(255), -50);
+    assert_eq!(rssi_of(50), -70);
+    assert_eq!(rssi_of(84), -50);
+    assert_eq!(rssi_of(100), -40);
+    assert_eq!(rssi_of(255), -40);
     assert_eq!(bssid_of("02:00:5E:10:00:FF"), [2, 0, 0x5e, 0x10, 0, 0xff]);
     assert_eq!(bssid_of("not an address"), [0; 6]);
     assert_eq!(bssid_of(""), [0; 6]);

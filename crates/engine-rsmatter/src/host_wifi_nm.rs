@@ -40,6 +40,26 @@
 //! `debug`, never the text that comes with them, and neither the name of a network nor
 //! anything of a password.
 //!
+//! **What the real service does**, seen on `NetworkManager` 1.52 with simulated radios
+//! (`examples/host_wifi_lab.rs` runs the contract suite against it):
+//!
+//! - A profile added in memory is shown as unsaved and kept below `/run`; `Update2` with
+//!   the flag "to disk" and no settings writes it to `/etc` as it is, password included,
+//!   and from then on the host joins it by itself, after a restart of the service, after
+//!   a reboot, and when the network comes back into range.
+//! - The block against connecting by itself is not part of the profile: when the service
+//!   restarts while the host does not, a trial is still known and the host joins it by
+//!   itself. It is still unsaved, so it is found as a trial and taken back, and a reboot
+//!   forgets it.
+//! - A password WPA2 refuses ends in "no secrets"; one WPA3 refuses in "network not
+//!   found", after the service tried for some twenty seconds. A network that is still in
+//!   range was found, so that is named a wrong password here.
+//! - A request for a scan is taken while a scan is under way and served by a scan after
+//!   it, and refused while the device is not ready; see [`Nm::look_around`].
+//! - The strength of an access point is a percentage in which -40 dBm and better are 100.
+//! - A service that is there and does not answer: every call ends after the time for one
+//!   call with "service unreachable", and the backend works when the service does.
+//!
 //! What was learned from rs-matter's own `NetworkManager` code
 //! (<https://github.com/project-chip/rs-matter/blob/main/rs-matter-dm/src/networks/wifi/nm.rs>):
 //! the settings a Wi-Fi profile needs and the calls that add and activate it. It is not
@@ -150,7 +170,7 @@ impl Times {
     const DEFAULT: Self = Self {
         call: Duration::from_secs(10),
         join: Duration::from_secs(80),
-        scan: Duration::from_secs(15),
+        scan: Duration::from_secs(20),
         look: Duration::from_millis(500),
     };
 
@@ -298,9 +318,9 @@ impl AccessPoint {
 }
 
 /// The signal strength in dBm for the percentage `NetworkManager` makes of it: it shows
-/// -100 dBm as 0 % and -50 dBm and better as 100 %.
+/// -100 dBm as 0 % and -40 dBm and better as 100 %.
 fn rssi_of(strength: u8) -> i8 {
-    let dbm = i16::from(strength.min(100)) / 2 - 100;
+    let dbm = (i16::from(strength.min(100)) * 6 + 5) / 10 - 100;
     i8::try_from(dbm).unwrap_or(i8::MIN)
 }
 
@@ -923,13 +943,27 @@ impl Worker {
             return Err(WifiFault::Failed);
         }
 
+        let secured = !matches!(key, Key::Open);
         let profile = nm.add(uuid, &interface, ssid, hidden, key).await?;
         if slot.given_up() {
             return Err(WifiFault::Failed);
         }
         let active = nm.activate(&profile, device).await?;
-        self.wait_for_join(nm, device, &profile, &active, states, slot, end)
-            .await
+        let joined = self
+            .wait_for_join(nm, device, &profile, &active, states, slot, end)
+            .await;
+        // `NetworkManager` says "network not found" of a password that WPA3 refuses. A
+        // network that is still in range was found: what it refused is the password.
+        if joined == Err(WifiFault::NetworkNotFound)
+            && secured
+            && nm
+                .access_points(device)
+                .await
+                .is_ok_and(|points| points.iter().any(|point| point.ssid == ssid))
+        {
+            return Err(WifiFault::AuthFailed);
+        }
+        joined
     }
 
     /// Waits until the device is on `profile`, or says why it is not.
@@ -1254,27 +1288,58 @@ impl Nm {
         i64::try_from(value).ok()
     }
 
-    /// Has the device scan, for the network `ssid` or for all, and waits until it has. A
-    /// device that does not scan, because it just did or is at it already, is not waited
-    /// for long: what it knows is what there is.
+    /// Has the device scan, for the network `ssid` or for all, and waits until it has.
+    ///
+    /// `NetworkManager` refuses a scan while the device is not ready for one (its radio
+    /// was just switched on, or it is joining a network): the request is repeated for a
+    /// while, and then what the device knows is what there is.
+    ///
+    /// It takes a request while a scan is under way and scans again after it, so the
+    /// first scan that ends may be one that began before the request and did not look for
+    /// `ssid`: when it did not find the network that is looked for, the next one is waited
+    /// for as well.
     async fn look_around(&self, device: &OwnedObjectPath, ssid: Option<&[u8]>) {
-        let before = self.last_scan(device).await;
-        let mut options: HashMap<&str, Variant<'_>> = HashMap::new();
-        if let Some(ssid) = ssid {
-            options.insert("ssids", Variant::from(vec![ssid.to_vec()]));
+        let pause = self.times.look.min(Duration::from_millis(200));
+        let mut end = Instant::now() + self.times.scan;
+        let refused_until = Instant::now() + self.times.scan / 2;
+        let mut before = self.last_scan(device).await;
+        loop {
+            let mut options: HashMap<&str, Variant<'_>> = HashMap::new();
+            if let Some(ssid) = ssid {
+                options.insert("ssids", Variant::from(vec![ssid.to_vec()]));
+            }
+            match call!(self, device.as_str(), WIRELESS, "RequestScan", &(options,)) {
+                Ok(_) => break,
+                // `Device.NotAllowed`, which is what a device that is not ready says.
+                Err(Trouble::Fault(WifiFault::Failed)) if Instant::now() < refused_until => {
+                    Timer::after(pause * 5).await;
+                }
+                Err(_) => return,
+            }
         }
-        let asked = call!(self, device.as_str(), WIRELESS, "RequestScan", &(options,));
-        let patience = if asked.is_ok() {
-            self.times.scan
-        } else {
-            self.times.scan.min(Duration::from_secs(3))
-        };
-        let end = Instant::now() + patience;
+        let mut ended = 0;
         while Instant::now() < end {
-            Timer::after(self.times.look.min(Duration::from_millis(200))).await;
-            if self.last_scan(device).await != before {
+            Timer::after(pause).await;
+            let last = self.last_scan(device).await;
+            if last == before {
+                continue;
+            }
+            before = last;
+            ended += 1;
+            let Some(ssid) = ssid else {
+                return;
+            };
+            if ended == 2 {
                 return;
             }
+            let found = self
+                .access_points(device)
+                .await
+                .is_ok_and(|points| points.iter().any(|point| point.ssid == ssid));
+            if found {
+                return;
+            }
+            end = end.min(Instant::now() + self.times.scan / 2);
         }
     }
 
