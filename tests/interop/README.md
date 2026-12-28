@@ -39,7 +39,7 @@ uploads `logs/` as an artefact.
 |---|---|
 | `conftest.py` | Fixtures: configuration, redactor, harness log, both DUTs, their chip-tools, the commissioned DUTs |
 | `harness/` | The harness: process control with log collection (`process.py`), redaction (`redact.py`), chip-tool with its interactive session (`chiptool.py`), the lookup of bridged devices by id (`devices.py`), the engine DUT driver (`enginedut.py`), the controller probe driver (`controllerprobe.py`), the registry probe driver (`registryprobe.py`), the plan and the DUT of the scale scenario (`scale.py`), the service DUT (`servicedut.py`), the service in controller mode with its command line and its management API (`controllerservice.py`), the Mosquitto broker (plain, or with TLS and a password on a CA generated at test time) and the service with an MQTT adapter (`mqtt.py`), the shell (`shell.py`), the Python framework runner (`pythontc.py`), pins and configuration (`config.py`), manual pairing code and QR text (`pairing.py`), the Bluetooth mock on a bus of its own and the machine that lends its radio (`bluetooth.py`) |
-| `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_engine_restart.py` those of a node that restarts, `test_scale.py` the scenarios with several hundred bridged devices, `test_controller.py`, `test_controller_attestation.py` and `test_controller_subscriptions.py` the scenarios of the engine's controller, `test_controller_registry.py` those of the controller's node registry, `test_controller_bluetooth.py` the commissioning over Bluetooth, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios, `test_service_own_product.py` those of the service as a product of one's own, `test_groups.py` the group scenarios of the bridge, `test_second_fabric.py` those of a second fabric over an existing session, `test_service_controller.py`, `test_service_controller_admins.py`, `test_service_controller_adapters.py`, `test_service_controller_readings.py`, `test_service_controller_scale.py`, `test_service_controller_bluetooth.py`, `test_service_controller_lent_radio.py` and `test_service_controller_thread.py` those of the service in controller mode |
+| `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_engine_restart.py` those of a node that restarts, `test_scale.py` the scenarios with several hundred bridged devices, `test_controller.py`, `test_controller_attestation.py` and `test_controller_subscriptions.py` the scenarios of the engine's controller, `test_controller_registry.py` those of the controller's node registry, `test_controller_bluetooth.py` the commissioning over Bluetooth, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios, `test_service_own_product.py` those of the service as a product of one's own, `test_groups.py` the group scenarios of the bridge, `test_second_fabric.py` those of a second fabric over an existing session, `test_service_controller.py`, `test_service_controller_admins.py`, `test_service_controller_adapters.py`, `test_service_controller_readings.py`, `test_service_controller_scale.py`, `test_service_controller_bluetooth.py`, `test_service_controller_lent_radio.py`, `test_service_controller_thread.py` and `test_service_controller_groups.py` those of the service in controller mode |
 | `probes/` | Programs that run inside the certification image on connectedhomeip's Python controller (`second_fabric.py`) |
 | `selftest/test_*.py` | Tests of the harness itself; run without Docker |
 | `thread-radio/` | The Thread radio of the machine, end to end: one scenario of its own in a podman container with systemd, the border router agent and OpenThread's simulated radio, and optionally a Matter device of connectedhomeip on that Thread network (`thread-radio/chip-device/` builds it); not part of the pytest run, see [`thread-radio/README.md`](thread-radio/README.md) |
@@ -632,6 +632,31 @@ to each other.
 | `test_shell_is_reported_what_changes_and_nothing_else` | a subscription of the shell is reported the new power and energy readings in ascending order and the `CumulativeEnergyMeasured` event with its measurement; the voltage, the current and the accuracies, which never change, are not reported again |
 | `test_bridged_plug_keeps_its_endpoint_and_its_sensor_over_a_restart` | after a restart of the service the plug has the same endpoint with the same device types, and its power goes on growing for the shell |
 | `test_service_logged_no_secret` | no line of the service at `debug` carries a secret |
+
+### Groups of the controller
+
+`scenarios/test_service_controller_groups.py` runs the service in controller mode with a
+matter.js light and the `chip-all-clusters-app` as members of the same groups. The binary needs
+the feature `groups` next to those of the other controller scenarios; the default build has it.
+
+A controller sends a message for a group to the multicast address of the group and to port
+5540, and a device joins that address on the socket of its own port. On one machine exactly one
+device can have port 5540, so the scenarios run twice: once with each make on that port (the
+"listener"), the other one on a port of its own. The other device is a member all the same and
+takes everything the controller writes; that it switches is not expected and not checked.
+
+| Test | What it proves |
+|---|---|
+| `test_both_makes_take_a_group_and_one_command_switches_it` | both devices are commissioned and made members of a group, one through `matter-rs groups add`, one through the management API: each takes the key set, the key map entry, the membership and the access control entry and is `done`. `on`, `off` and `toggle` for the group, through both ways in, answer `sent` and switch the listener, which is read from what the light reports. Adding the same member again changes nothing |
+| `test_an_endpoint_without_groups_is_refused_with_a_reason` | an endpoint that does not serve the Groups cluster (the root endpoint of the matter.js light; the all-clusters app serves it there too, so the scenario looks one up) is refused with `no_groups_cluster` and a message that names the cluster, once on each device and once through each way in; the group is as before |
+| `test_a_device_that_was_off_gets_the_group_when_it_is_back` | the listener's container is stopped and it is made a member of a second group: the answer says `pending` with a reason, the state of the controller counts one pending member, and a command for that group names it as not ready. The service is restarted and still knows what is owed. The container starts again on its state: without a further request the member turns `done`, and the second group switches the light both ways |
+| `test_a_member_that_left_does_not_follow_the_group_any_more` | the listener is taken out of the first group: the device that stays is `done` again (it has the new key), nothing is left to drop, a command for the first group does not switch the listener over several report intervals, and one for the second group still does |
+| `test_a_removed_node_is_in_no_group` | the other device is removed from the controller and is a member of no group; the group it shared with the listener has a new key, the listener is `done` again and still switches. Deleting a group needs the confirmation |
+| `test_service_logged_no_secret` | the `debug` log of the service holds no passcode, pairing code or token |
+
+The devices log what they are sent, at their own `debug` level: the log of the matter.js light
+in `logs/` contains the key of a group as the device received it. It is a random key of a
+fabric that exists for one run.
 
 ### The service with the MQTT adapter
 

@@ -101,6 +101,16 @@ pub(crate) enum Action {
         /// Do not ask.
         yes: bool,
     },
+    /// The deletion of a group; it is still to be confirmed.
+    #[cfg(feature = "groups")]
+    GroupDelete {
+        /// The group.
+        group: crate::control::protocol::GroupRef,
+        /// How long to wait for the devices.
+        wait: std::time::Duration,
+        /// Do not ask.
+        yes: bool,
+    },
     /// The removal of another administrator from a node; it is still to be confirmed.
     RemoveAdmin {
         /// The node.
@@ -232,6 +242,30 @@ pub(crate) fn run(
                 }
                 request
             }
+            #[cfg(feature = "groups")]
+            Action::GroupDelete { group, wait, yes } => {
+                let request = Request::GroupDelete {
+                    group: group.clone(),
+                    confirm: true,
+                    wait,
+                };
+                if !yes {
+                    // The group as it is now: the question names it and its members.
+                    let mut open = Connection::open(&state_dir).await?;
+                    let show = Request::Group(group);
+                    let shown = match open.ask(&show, json).await {
+                        Ok(shown) => shown,
+                        Err(failure) => return Ok((show, Err(failure))),
+                    };
+                    match confirmed(&group_delete_question(&shown), GROUP_DELETE_UNASKED).await {
+                        Ok(true) => {}
+                        Ok(false) => return Err(String::from("nothing was deleted")),
+                        Err(failure) => return Ok((request, Err(failure))),
+                    }
+                    connection = Some(open);
+                }
+                request
+            }
             Action::RemoveAdmin {
                 node,
                 fabric_index,
@@ -357,8 +391,20 @@ fn explain(failure: &Failure) -> String {
              is the unit `matter-rs-otbr.service`, whose log says more (`journalctl -u \
              matter-rs-otbr`). Devices on other networks are not concerned",
         ),
+        ErrorCode::UnknownGroup | ErrorCode::UnknownMember => {
+            text.push_str("\n`matter-rs groups list` shows the groups and their members");
+        }
+        ErrorCode::GroupsNotEnabled => text.push_str(
+            "\nGroups need a build with the Cargo feature `groups` and `mode = \"controller\"`",
+        ),
+        ErrorCode::NoGroupsCluster => text.push_str(
+            "\n`matter-rs nodes show` lists the clusters of every endpoint of a node; the \
+             Groups cluster has the id 4",
+        ),
         ErrorCode::ConfirmationMissing
-            if failure.details.get("kind") == Some(&serde_json::json!("thread-radio")) => {}
+            if failure.details.get("kind") == Some(&serde_json::json!("thread-radio"))
+                || failure.details.get("kind") == Some(&serde_json::json!("group"))
+                || failure.details.contains_key("group") => {}
         ErrorCode::ConfirmationMissing | ErrorCode::AdminChanged => {
             text.push_str(
                 "\n`matter-rs nodes admins list` shows the administrators as they are now",
@@ -441,6 +487,24 @@ fn removal(
         },
         question,
     ))
+}
+
+/// What deleting a group says when nobody can be asked.
+#[cfg(feature = "groups")]
+const GROUP_DELETE_UNASKED: &str = "deleting a group needs a confirmation and standard input \
+                                    is no terminal: give --yes to delete without being asked";
+
+/// The question that confirms the deletion of a group.
+#[cfg(feature = "groups")]
+fn group_delete_question(group: &Value) -> String {
+    let members = group["members"].as_array().map_or(0, Vec::len);
+    format!(
+        "Delete group {} ({}) with {members} member{}? Every member device drops the group, \
+         and this cannot be undone. [y/N] ",
+        group["group"],
+        text(&group["name"]),
+        if members == 1 { "" } else { "s" },
+    )
 }
 
 /// What a removal says when nobody can be asked.
@@ -539,10 +603,11 @@ async fn confirmed(question: &str, unasked: &str) -> Result<bool, Failure> {
     if !io::stdin().is_terminal() {
         return Err(Failure::new(ErrorCode::ConfirmationMissing, unasked).with(
             "kind",
-            serde_json::json!(if unasked == REMOVAL_UNASKED {
-                "admin"
-            } else {
-                "thread-radio"
+            serde_json::json!(match unasked {
+                REMOVAL_UNASKED => "admin",
+                #[cfg(feature = "groups")]
+                GROUP_DELETE_UNASKED => "group",
+                _ => "thread-radio",
             }),
         ));
     }
@@ -1074,6 +1139,32 @@ fn render(request: &Request, answer: &Value) -> String {
             ),
         },
         Request::Exposure(_) | Request::Expose { .. } => render_exposure(answer),
+        Request::Groups => render_groups(answer),
+        Request::Group(_)
+        | Request::GroupCreate { .. }
+        | Request::GroupChange { .. }
+        | Request::GroupAdd { .. }
+        | Request::GroupRemove { .. } => render_group(answer),
+        Request::GroupDelete { .. } => {
+            let mut out = format!("group {} deleted\n", answer["group"]);
+            out.push_str(&render_leaving(&answer["leaving"]));
+            out
+        }
+        Request::GroupSend { .. } => {
+            let mut out = format!(
+                "{} sent to group {}; what its members did is what they report\n",
+                text(&answer["command"]),
+                answer["group"]
+            );
+            let not_ready = answer["not_ready"]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice);
+            if !not_ready.is_empty() {
+                out.push_str("not ready to hear it:\n");
+                out.push_str(&render_members(not_ready));
+            }
+            out
+        }
         Request::AdminRemove { .. } => {
             let removed = &answer["removed"];
             format!(
@@ -1085,6 +1176,94 @@ fn render(request: &Request, answer: &Value) -> String {
             )
         }
     }
+}
+
+/// The members of a group as a table.
+fn render_members(members: &[Value]) -> String {
+    let rows: Vec<Vec<String>> = members
+        .iter()
+        .map(|member| {
+            vec![
+                text(&member["node"]),
+                text(&member["endpoint"]),
+                match &member["kind"] {
+                    Value::Null => text(&member["state"]),
+                    kind => format!("{} ({})", text(&member["state"]), text(kind)),
+                },
+                match &member["reason"] {
+                    Value::Null => String::new(),
+                    reason => text(reason),
+                },
+            ]
+        })
+        .collect();
+    table(&["NODE", "ENDPOINT", "STATE", "REASON"], &rows)
+}
+
+/// The devices that still have to drop a group.
+fn render_leaving(leaving: &Value) -> String {
+    let mut out = String::new();
+    for device in leaving.as_array().map_or(&[][..], Vec::as_slice) {
+        let endpoints: Vec<String> = device["endpoints"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .map(text)
+            .collect();
+        out.push_str(&format!(
+            "node {} still has to drop it (endpoint {}); it is told when it is back\n",
+            device["node"],
+            endpoints.join(", ")
+        ));
+    }
+    out
+}
+
+/// One group with its members.
+fn render_group(group: &Value) -> String {
+    let mut out = format!(
+        "group {}: {} (topic {}, `set` {})\n",
+        group["group"],
+        text(&group["name"]),
+        text(&group["topic"]),
+        if group["set"] == true { "on" } else { "off" },
+    );
+    let members = group["members"].as_array().map_or(&[][..], Vec::as_slice);
+    if members.is_empty() {
+        out.push_str("no members\n");
+    } else {
+        out.push_str(&render_members(members));
+    }
+    out.push_str(&render_leaving(&group["leaving"]));
+    out
+}
+
+/// The groups of the controller.
+fn render_groups(answer: &Value) -> String {
+    let groups = answer["groups"].as_array().map_or(&[][..], Vec::as_slice);
+    if groups.is_empty() {
+        return String::from("no groups\n");
+    }
+    let rows: Vec<Vec<String>> = groups
+        .iter()
+        .map(|group| {
+            vec![
+                text(&group["group"]),
+                text(&group["name"]),
+                text(&group["topic"]),
+                String::from(if group["set"] == true { "on" } else { "off" }),
+                text(&group["done"]),
+                text(&group["pending"]),
+                text(&group["refused"]),
+            ]
+        })
+        .collect();
+    table(
+        &[
+            "GROUP", "NAME", "TOPIC", "SET", "DONE", "PENDING", "REFUSED",
+        ],
+        &rows,
+    )
 }
 
 /// Whether a key of a dataset is there. The key itself is in no answer.
@@ -1593,6 +1772,24 @@ fn render_state(state: &Value) -> String {
             });
         }
     }
+    // Only a build with groups says anything about them.
+    let groups = &state["groups"];
+    match (&groups["error"], groups["groups"].as_u64()) {
+        (Value::String(error), _) => {
+            out.push_str(&format!("groups: not available: {}\n", shown(error)));
+        }
+        (_, Some(count)) => {
+            out.push_str(&format!("groups: {count}"));
+            if let Some(pending @ 1..) = groups["pending_members"].as_u64() {
+                out.push_str(&format!(
+                    ", {pending} member{} still to be given the group (`matter-rs groups list`)",
+                    if pending == 1 { "" } else { "s" }
+                ));
+            }
+            out.push('\n');
+        }
+        _ => {}
+    }
     // Only a build with Thread networks says anything about them.
     let thread = &state["thread"];
     if thread["enabled"] == true {
@@ -1858,6 +2055,8 @@ mod tests {
     use tokio::io::AsyncWriteExt as _;
     use tokio::net::UnixStream;
 
+    #[cfg(feature = "groups")]
+    use super::group_delete_question;
     use super::{
         Connection, Lines, MAX_LINE, explain, is_unsafe_to_show, is_yes, json_line, lines,
         password_line, read_limited, removal, render, render_admins, render_discovered,
@@ -1865,7 +2064,7 @@ mod tests {
     };
     #[cfg(feature = "thread-radio")]
     use super::{form_question, leave_question, radio_is_free};
-    use crate::control::protocol::{ErrorCode, Failure, Request};
+    use crate::control::protocol::{ErrorCode, Failure, GroupCommandArg, GroupRef, Request};
 
     #[test]
     fn a_table_is_as_wide_as_its_cells() {
@@ -2120,6 +2319,113 @@ mod tests {
             let none = render_discovered(&json!({"window_s": 5, "over": over, "devices": []}));
             assert!(none.contains(words), "{none}");
         }
+    }
+
+    #[test]
+    fn groups_are_shown_with_where_every_member_stands() {
+        let group = json!({
+            "group": 1, "name": "Living room", "topic": "living_room", "set": true,
+            "members": [
+                {"node": 2, "endpoint": 1, "state": "done", "reason": null},
+                {"node": 3, "endpoint": 1, "state": "pending",
+                 "reason": "the device is not reachable; it is given the change when it is back"},
+                {"node": 4, "endpoint": 2, "state": "refused", "kind": "no-room",
+                 "reason": "the device has no room for another group or key: status 0x89"},
+            ],
+            "done": 1, "pending": 1, "refused": 1,
+            "leaving": [{"node": 9, "endpoints": [1, 2]}],
+        });
+        let one = render(&Request::Group(GroupRef::Id(1)), &group);
+        assert!(
+            one.starts_with("group 1: Living room (topic living_room, `set` on)\n"),
+            "{one}"
+        );
+        for said in [
+            "done",
+            "pending",
+            "it is given the change when it is back",
+            "refused (no-room)",
+            "status 0x89",
+            "node 9 still has to drop it (endpoint 1, 2)",
+        ] {
+            assert!(one.contains(said), "{said}: {one}");
+        }
+        let list = render(
+            &Request::Groups,
+            &json!({"groups": [group], "max_groups": 32, "max_members": 256}),
+        );
+        assert!(list.contains("GROUP"), "{list}");
+        assert!(list.contains("living_room"), "{list}");
+        assert_eq!(
+            render(&Request::Groups, &json!({"groups": []})),
+            "no groups\n"
+        );
+
+        // A command says that it was sent, and who may not hear it.
+        let request = Request::GroupSend {
+            group: GroupRef::Id(1),
+            command: GroupCommandArg::On,
+        };
+        let sent = render(
+            &request,
+            &json!({"group": 1, "command": "on", "result": "sent", "not_ready": []}),
+        );
+        assert_eq!(
+            sent,
+            "on sent to group 1; what its members did is what they report\n"
+        );
+        let sent = render(
+            &request,
+            &json!({"group": 1, "command": "on", "result": "sent",
+                    "not_ready": [{"node": 3, "endpoint": 1, "state": "pending",
+                                   "reason": "the device was not asked yet"}]}),
+        );
+        assert!(sent.contains("not ready to hear it"), "{sent}");
+        assert!(sent.contains("the device was not asked yet"), "{sent}");
+
+        let deleted = render(
+            &Request::GroupDelete {
+                group: GroupRef::Id(1),
+                confirm: true,
+                wait: Duration::ZERO,
+            },
+            &json!({"group": 1, "deleted": true, "leaving": [{"node": 3, "endpoints": [1]}]}),
+        );
+        assert!(deleted.starts_with("group 1 deleted\n"), "{deleted}");
+        assert!(deleted.contains("node 3 still has to drop it"), "{deleted}");
+
+        // The state names the groups and what is still due.
+        let state = render(
+            &Request::State,
+            &json!({"mode": "controller", "state": "running",
+                    "groups": {"enabled": true, "groups": 2, "pending_members": 1,
+                               "error": null}}),
+        );
+        assert!(
+            state.contains("groups: 2, 1 member still to be given the group"),
+            "{state}"
+        );
+        for (code, said) in [
+            (ErrorCode::UnknownGroup, "matter-rs groups list"),
+            (ErrorCode::GroupsNotEnabled, "Cargo feature `groups`"),
+            (ErrorCode::NoGroupsCluster, "the id 4"),
+        ] {
+            assert!(explain(&Failure::new(code, "no")).contains(said), "{said}");
+        }
+    }
+
+    #[cfg(feature = "groups")]
+    #[test]
+    fn the_question_before_a_group_is_deleted_names_it() {
+        let question = group_delete_question(&json!({
+            "group": 3, "name": "Hall",
+            "members": [{"node": 2, "endpoint": 1, "state": "done", "reason": null}],
+        }));
+        assert!(
+            question.starts_with("Delete group 3 (Hall) with 1 member?"),
+            "{question}"
+        );
+        assert!(question.ends_with("[y/N] "), "{question}");
     }
 
     #[test]

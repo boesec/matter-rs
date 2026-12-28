@@ -187,6 +187,150 @@ enum Command {
         #[command(subcommand)]
         command: ThreadCommand,
     },
+    /// Keep and switch the groups of the controller of the running service (Cargo features
+    /// `role-controller` and `groups`, Unix): several devices that one message switches;
+    /// see --help.
+    #[cfg(all(feature = "role-controller", feature = "groups"))]
+    #[command(long_about = GROUPS_ABOUT)]
+    Groups {
+        /// The state directory of the running service. Without it, the state directory of
+        /// the configuration file is used.
+        #[arg(long, global = true, value_name = "PATH")]
+        state_dir: Option<PathBuf>,
+        /// Print the answer as JSON instead of text.
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        command: GroupsCommand,
+    },
+}
+
+/// The long help of `groups`.
+#[cfg(all(feature = "role-controller", feature = "groups"))]
+const GROUPS_ABOUT: &str = "Keep and switch the groups of the controller of the running service.
+
+A group is a set of endpoints of the controller's nodes that one message switches: the lamps of a room go on at the same moment instead of one after the other. The controller makes the group on every member device (a key of its own for the group, the membership of the endpoint, and the right of the group to operate exactly that endpoint) and sends `on`, `off`, `toggle` and `level` to it.
+
+A group is named by its id or by its topic name, as `list` prints them. A member is an endpoint of a node; `add` without --endpoint takes every endpoint of the node that serves groups.
+
+Every member is `done`, `pending` or `refused`. A device that is off when a member is added or removed is given the change when it is back, also after a restart of the service; until then the member is `pending` and the answer says why. A device without the Groups cluster, or without room for another group, is `refused` with the reason and keeps nothing of the group; the other members are not concerned.
+
+After a member was removed the group has a new key, so that the device that left cannot follow it any more. The members that stay are given the new key at once; one that is off does not hear the group until it is back, and is `pending` until then.
+
+Nobody answers a message for a group. `on`, `off`, `toggle` and `level` say that the message was sent and which members are not ready to hear it; what the devices did is what they report, at each node (`matter-rs nodes show`).
+
+How it works: as `matter-rs nodes` does, over the Unix socket control.sock in the state directory of the service, which only the user of the service and root can open. It needs `mode = \"controller\"`. The management API offers the same operations under /api/v1/controller/groups, and MQTT the commands under <name>/set/groups/<group>/.";
+
+#[cfg(all(feature = "role-controller", feature = "groups"))]
+#[derive(Debug, Subcommand)]
+enum GroupsCommand {
+    /// List the groups with their members and where each member stands.
+    List,
+    /// Print one group.
+    Show {
+        /// The id or the topic name of the group, as `list` prints them.
+        #[arg(value_name = "GROUP")]
+        group: String,
+    },
+    /// Create a group without members.
+    Create {
+        /// The name of the group, up to 64 characters.
+        #[arg(value_name = "NAME")]
+        name: String,
+        /// The name of the group in MQTT topics: one topic level. Without it the name is
+        /// made from the name of the group.
+        #[arg(long, value_name = "NAME")]
+        topic: Option<String>,
+        /// Take no `set` messages for the group.
+        #[arg(long)]
+        read_only: bool,
+    },
+    /// Change the name, the topic name or the `set` switch of a group. No device is
+    /// concerned.
+    Change {
+        /// The id or the topic name of the group.
+        #[arg(value_name = "GROUP")]
+        group: String,
+        /// The new name, up to 64 characters.
+        #[arg(long, value_name = "TEXT")]
+        name: Option<String>,
+        /// The new name in MQTT topics: one topic level.
+        #[arg(long, value_name = "NAME")]
+        topic: Option<String>,
+        /// Take `set` messages for the group, or not.
+        #[arg(long, value_name = "on|off", value_parser = on_off_argument)]
+        set: Option<bool>,
+    },
+    /// Delete a group, after a confirmation: every member device drops it.
+    Delete {
+        /// The id or the topic name of the group.
+        #[arg(value_name = "GROUP")]
+        group: String,
+        /// How many seconds to wait for the devices, up to 120.
+        #[arg(long, value_name = "SECONDS", default_value_t = 15, value_parser = clap::value_parser!(u64).range(0..=120))]
+        wait: u64,
+        /// Do not ask for the confirmation.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Make endpoints of a node members of a group.
+    Add {
+        /// The id or the topic name of the group.
+        #[arg(value_name = "GROUP")]
+        group: String,
+        /// The node id.
+        #[arg(value_name = "NODE")]
+        node: u64,
+        /// The endpoint. Without it: every endpoint of the node that serves groups.
+        #[arg(long, value_name = "ENDPOINT")]
+        endpoint: Option<u16>,
+        /// How many seconds to wait for the device, up to 120.
+        #[arg(long, value_name = "SECONDS", default_value_t = 15, value_parser = clap::value_parser!(u64).range(0..=120))]
+        wait: u64,
+    },
+    /// Take endpoints of a node out of a group. The group gets a new key, which its other
+    /// members are given.
+    Remove {
+        /// The id or the topic name of the group.
+        #[arg(value_name = "GROUP")]
+        group: String,
+        /// The node id.
+        #[arg(value_name = "NODE")]
+        node: u64,
+        /// The endpoint. Without it: every member endpoint of the node.
+        #[arg(long, value_name = "ENDPOINT")]
+        endpoint: Option<u16>,
+        /// How many seconds to wait for the devices, up to 120.
+        #[arg(long, value_name = "SECONDS", default_value_t = 15, value_parser = clap::value_parser!(u64).range(0..=120))]
+        wait: u64,
+    },
+    /// Switch the members of a group on.
+    On {
+        /// The id or the topic name of the group.
+        #[arg(value_name = "GROUP")]
+        group: String,
+    },
+    /// Switch the members of a group off.
+    Off {
+        /// The id or the topic name of the group.
+        #[arg(value_name = "GROUP")]
+        group: String,
+    },
+    /// Switch every member of a group to its other state.
+    Toggle {
+        /// The id or the topic name of the group.
+        #[arg(value_name = "GROUP")]
+        group: String,
+    },
+    /// Set the level of the members of a group; a member that is off switches on.
+    Level {
+        /// The id or the topic name of the group.
+        #[arg(value_name = "GROUP")]
+        group: String,
+        /// The level, 1 to 254.
+        #[arg(value_name = "LEVEL", value_parser = clap::value_parser!(u8).range(1..=254))]
+        level: u8,
+    },
 }
 
 /// The long help of `thread`; `$radio` is what it says about a radio of this machine.
@@ -755,7 +899,140 @@ fn main() -> ExitCode {
             json,
             command,
         } => thread(cli.config, state_dir, json, command),
+        #[cfg(all(feature = "role-controller", feature = "groups"))]
+        Command::Groups {
+            state_dir,
+            json,
+            command,
+        } => groups(cli.config, state_dir, json, command),
     }
+}
+
+/// Asks the controller of the running service about its groups.
+#[cfg(all(feature = "role-controller", feature = "groups", unix))]
+fn groups(
+    config: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
+    json: bool,
+    command: GroupsCommand,
+) -> ExitCode {
+    use std::time::Duration;
+
+    use control::client::Action;
+    use control::protocol::{GroupCommandArg, GroupRef, Request, check_group_name, check_topic};
+
+    let refuse = |failure: control::protocol::Failure| -> ! {
+        Cli::command()
+            .error(ErrorKind::ValueValidation, failure.message)
+            .exit()
+    };
+    let named = |group: String| {
+        let group = GroupRef::from_word(&group);
+        match &group {
+            GroupRef::Id(0) => refuse(control::protocol::Failure::new(
+                control::protocol::ErrorCode::InvalidRequest,
+                "the id of a group is 1 to 65535",
+            )),
+            GroupRef::Topic(topic) => {
+                if let Err(failure) = check_topic(topic) {
+                    refuse(failure);
+                }
+            }
+            GroupRef::Id(_) => {}
+        }
+        group
+    };
+    let name_of = |name: Option<String>| {
+        if let Some(Err(failure)) = name.as_deref().map(check_group_name) {
+            refuse(failure);
+        }
+        name
+    };
+    let topic_of = |topic: Option<String>| {
+        if let Some(Err(failure)) = topic.as_deref().map(check_topic) {
+            refuse(failure);
+        }
+        topic
+    };
+    let send = |group: String, command: GroupCommandArg| {
+        Action::Ask(Request::GroupSend {
+            group: named(group),
+            command,
+        })
+    };
+    let action = match command {
+        GroupsCommand::List => Action::Ask(Request::Groups),
+        GroupsCommand::Show { group } => Action::Ask(Request::Group(named(group))),
+        GroupsCommand::Create {
+            name,
+            topic,
+            read_only,
+        } => Action::Ask(Request::GroupCreate {
+            name: name_of(Some(name)).unwrap_or_default(),
+            topic: topic_of(topic),
+            set: read_only.then_some(false),
+        }),
+        GroupsCommand::Change {
+            group,
+            name,
+            topic,
+            set,
+        } => Action::Ask(Request::GroupChange {
+            group: named(group),
+            name: name_of(name),
+            topic: topic_of(topic),
+            set,
+        }),
+        GroupsCommand::Delete { group, wait, yes } => Action::GroupDelete {
+            group: named(group),
+            wait: Duration::from_secs(wait),
+            yes,
+        },
+        GroupsCommand::Add {
+            group,
+            node,
+            endpoint,
+            wait,
+        } => Action::Ask(Request::GroupAdd {
+            group: named(group),
+            node,
+            endpoint,
+            wait: Duration::from_secs(wait),
+        }),
+        GroupsCommand::Remove {
+            group,
+            node,
+            endpoint,
+            wait,
+        } => Action::Ask(Request::GroupRemove {
+            group: named(group),
+            node,
+            endpoint,
+            wait: Duration::from_secs(wait),
+        }),
+        GroupsCommand::On { group } => send(group, GroupCommandArg::On),
+        GroupsCommand::Off { group } => send(group, GroupCommandArg::Off),
+        GroupsCommand::Toggle { group } => send(group, GroupCommandArg::Toggle),
+        GroupsCommand::Level { group, level } => send(group, GroupCommandArg::Level(level)),
+    };
+    control::client::run(config, state_dir, action, json)
+}
+
+/// Windows keeps the subcommand, so that it answers with the reason instead of as an unknown
+/// command.
+#[cfg(all(feature = "role-controller", feature = "groups", not(unix)))]
+fn groups(
+    _config: Option<PathBuf>,
+    _state_dir: Option<PathBuf>,
+    _json: bool,
+    _command: GroupsCommand,
+) -> ExitCode {
+    eprintln!(
+        "error: `matter-rs groups` is not supported on Windows: it talks to the running \
+         service over a Unix socket. The management API offers the same operations under \
+         /api/v1/controller/groups"
+    );
+    ExitCode::from(2)
 }
 
 /// Asks the controller of the running service about its Thread networks.

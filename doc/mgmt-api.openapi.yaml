@@ -1387,6 +1387,435 @@ paths:
           $ref: "#/components/responses/NotControllerMode"
         "503":
           $ref: "#/components/responses/ControllerUnavailable"
+  /api/v1/controller/groups:
+    get:
+      operationId: listGroups
+      summary: Lists the groups of the controller with their members.
+      description: |
+        A group is a set of endpoints of the controller's nodes that one message switches.
+        Every member says where it stands: `done`, `pending` with the reason, or `refused`
+        with the kind and the reason. Needs a build with the Cargo feature `groups` (the
+        paths under `/controller/groups` do not exist without it).
+
+        The key of a group is in no request and no answer. All the same the operations
+        always need the token: they say which devices there are, and they change them.
+      responses:
+        "200":
+          description: The groups, in the order of their ids.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [groups, max_groups, max_members]
+                properties:
+                  groups:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Group"
+                  max_groups:
+                    type: integer
+                    description: How many groups the controller keeps at most.
+                  max_members:
+                    type: integer
+                    description: How many members a group has at most.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/GroupsUnavailable"
+        "503":
+          $ref: "#/components/responses/ControllerUnavailable"
+    post:
+      operationId: createGroup
+      summary: Creates a group without members.
+      description: |
+        The group gets the lowest free group id and a key of its own from the random source
+        of the system. No device is concerned until a member is added. Always needs the
+        token.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name:
+                  type: string
+                  description: The name of the group. It lives in the controller only.
+                  minLength: 1
+                  maxLength: 64
+                topic:
+                  type: string
+                  description: |
+                    The name of the group in MQTT topics: one topic level of 1 to 64 bytes
+                    without `/`, `+`, `#` and control characters, unique among the groups.
+                    Without it the name is made from `name`, or is `group-<id>`.
+                  minLength: 1
+                  maxLength: 64
+                set:
+                  type: boolean
+                  description: Whether `set` messages for the group are taken; they are without it.
+      responses:
+        "200":
+          description: The new group.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Group"
+        "400":
+          $ref: "#/components/responses/ControllerInvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: |
+            `too_many_groups` (with `max_groups` where it is the controller's own limit),
+            `topic_taken` (with `group`: the topic name belongs to another group),
+            `groups_not_enabled` (the record of the groups cannot be read; the message says
+            why), or `not_controller_mode`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/BodyTooLarge"
+        "500":
+          $ref: "#/components/responses/GroupsStorage"
+        "503":
+          $ref: "#/components/responses/ControllerUnavailable"
+  /api/v1/controller/groups/{group}:
+    get:
+      operationId: getGroup
+      summary: Shows one group with its members.
+      description: Always needs the token.
+      parameters:
+        - $ref: "#/components/parameters/Group"
+      responses:
+        "200":
+          description: The group.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Group"
+        "400":
+          $ref: "#/components/responses/ControllerInvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/UnknownGroup"
+        "409":
+          $ref: "#/components/responses/GroupsUnavailable"
+        "503":
+          $ref: "#/components/responses/ControllerUnavailable"
+    patch:
+      operationId: changeGroup
+      summary: Changes the name, the topic name or the `set` switch of a group.
+      description: |
+        Every member of the body is optional; what is missing stays. No device is concerned.
+        Always needs the token.
+      parameters:
+        - $ref: "#/components/parameters/Group"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 64
+                topic:
+                  type: string
+                  minLength: 1
+                  maxLength: 64
+                set:
+                  type: boolean
+      responses:
+        "200":
+          description: The group after the change.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Group"
+        "400":
+          $ref: "#/components/responses/ControllerInvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/UnknownGroup"
+        "409":
+          description: |
+            `topic_taken` (with `group`), `groups_not_enabled`, or `not_controller_mode`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/BodyTooLarge"
+        "500":
+          $ref: "#/components/responses/GroupsStorage"
+        "503":
+          $ref: "#/components/responses/ControllerUnavailable"
+    delete:
+      operationId: deleteGroup
+      summary: Deletes a group; every member device drops it.
+      description: |
+        Needs the confirmation `confirm=true` in the query: the group is taken off every
+        member device, which cannot be undone. The request waits for the devices for
+        `wait_s` seconds at most and answers with the devices that still have to drop the
+        group; a device that is off is told when it is back. Always needs the token.
+      parameters:
+        - $ref: "#/components/parameters/Group"
+        - name: confirm
+          in: query
+          description: The confirmation; nothing is deleted without `true`.
+          schema:
+            type: boolean
+        - $ref: "#/components/parameters/GroupWait"
+      responses:
+        "200":
+          description: The group is deleted.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [group, deleted, leaving]
+                properties:
+                  group:
+                    type: integer
+                  deleted:
+                    type: boolean
+                  leaving:
+                    type: array
+                    description: The devices that still have to drop the group.
+                    items:
+                      $ref: "#/components/schemas/GroupLeaving"
+        "400":
+          description: |
+            `confirmation_missing`: the query has no `confirm=true`. Or `invalid_request`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/UnknownGroup"
+        "409":
+          $ref: "#/components/responses/GroupsUnavailable"
+        "500":
+          $ref: "#/components/responses/GroupsStorage"
+        "503":
+          $ref: "#/components/responses/ControllerUnavailable"
+  /api/v1/controller/groups/{group}/members:
+    post:
+      operationId: addGroupMember
+      summary: Makes endpoints of a node members of a group.
+      description: |
+        The device is given the key of the group, the membership of the endpoint and an
+        access control entry that lets the group operate exactly its member endpoints. The
+        request waits for the device for `wait_s` seconds at most and answers with the
+        group, where the member is `done`, `pending` (the device is off or did not answer;
+        it is given the group when it is back, also after a restart) or `refused` (the
+        device said no; nothing of the group is left on it). Repeating the request is
+        harmless. Always needs the token.
+      parameters:
+        - $ref: "#/components/parameters/Group"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [node]
+              properties:
+                node:
+                  type: integer
+                  minimum: 1
+                endpoint:
+                  type: integer
+                  minimum: 0
+                  maximum: 65535
+                  description: |
+                    The endpoint. Without it every endpoint of the node that serves groups.
+                wait_s:
+                  type: integer
+                  minimum: 0
+                  maximum: 120
+                  default: 15
+      responses:
+        "200":
+          description: The group, with where the member stands.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Group"
+        "400":
+          $ref: "#/components/responses/ControllerInvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: "`unknown_group`, or `unknown_node` (with `node`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            `group_full` (with `max_members`), `groups_not_enabled`, or `not_controller_mode`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/BodyTooLarge"
+        "422":
+          description: |
+            `no_groups_cluster` (with `node`, and `endpoint` where one was named): the
+            endpoint, or every endpoint of the node, has no Groups cluster. Nothing was
+            changed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "500":
+          $ref: "#/components/responses/GroupsStorage"
+        "503":
+          $ref: "#/components/responses/ControllerUnavailable"
+  /api/v1/controller/groups/{group}/members/{node}:
+    delete:
+      operationId: removeGroupMember
+      summary: Takes endpoints of a node out of a group.
+      description: |
+        The group gets a new key at once, so that the device that left cannot follow it any
+        more, and the members that stay are given the new key. A member whose device is off
+        is `pending` until it is back and does not hear the group until then; the group
+        works for every member that has the new key. Always needs the token.
+      parameters:
+        - $ref: "#/components/parameters/Group"
+        - $ref: "#/components/parameters/Node"
+        - name: endpoint
+          in: query
+          description: The endpoint. Without it every member endpoint of the node.
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 65535
+        - $ref: "#/components/parameters/GroupWait"
+      responses:
+        "200":
+          description: The group after the removal.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Group"
+        "400":
+          $ref: "#/components/responses/ControllerInvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: |
+            `unknown_group`, or `unknown_member` (with `group`, `node` and, where one was
+            named, `endpoint`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          $ref: "#/components/responses/GroupsUnavailable"
+        "500":
+          $ref: "#/components/responses/GroupsStorage"
+        "503":
+          $ref: "#/components/responses/ControllerUnavailable"
+  /api/v1/controller/groups/{group}/send:
+    post:
+      operationId: sendToGroup
+      summary: Sends a command to a group.
+      description: |
+        One message for all members, which nobody answers. `200` says that the message was
+        sent: not that a device received it, and not what a device did. That is what the
+        members report, at each node. `not_ready` lists the members that are not `done` and
+        so may not hear it. Always needs the token.
+      parameters:
+        - $ref: "#/components/parameters/Group"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [command]
+              properties:
+                command:
+                  type: string
+                  enum: [on, off, toggle, level]
+                level:
+                  type: integer
+                  minimum: 1
+                  maximum: 254
+                  description: With `level` only. A member that is off switches on.
+      responses:
+        "200":
+          description: The command was sent.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [group, command, result, not_ready]
+                properties:
+                  group:
+                    type: integer
+                  command:
+                    type: string
+                  result:
+                    type: string
+                    enum: [sent]
+                  not_ready:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/GroupMember"
+        "400":
+          $ref: "#/components/responses/ControllerInvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/UnknownGroup"
+        "409":
+          $ref: "#/components/responses/GroupsUnavailable"
+        "413":
+          $ref: "#/components/responses/BodyTooLarge"
+        "503":
+          description: |
+            `network_unavailable`: the node has no network that reaches a group (IPv6
+            multicast). `busy`: too many commands for groups are waiting. Or
+            `controller_unavailable`, `stopping`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "504":
+          description: "`timeout`: the controller did not send the command in time."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
   /api/v1/controller/thread/networks:
     get:
       operationId: listThreadNetworks
@@ -2264,6 +2693,25 @@ components:
         type: string
         minLength: 1
         maxLength: 32
+    Group:
+      name: group
+      in: path
+      required: true
+      description: |
+        The group: its id (a decimal number) or its topic name, percent-encoded where it
+        needs it.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 64
+    GroupWait:
+      name: wait_s
+      in: query
+      description: How many seconds to wait for the devices, 15 without it.
+      schema:
+        type: integer
+        minimum: 0
+        maximum: 120
     CommissioningId:
       name: id
       in: path
@@ -2395,6 +2843,29 @@ components:
         container), `access-denied` (the service's user may not talk to BlueZ),
         `not-supported` or `failed`. The first two need a change and a restart; the others
         end without one as soon as the cause is gone.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    UnknownGroup:
+      description: The controller has no such group (`unknown_group`, with `group`).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    GroupsUnavailable:
+      description: |
+        `groups_not_enabled`: the record of the groups in the state directory cannot be read;
+        the message says why, the record is left as it is and the controller runs. Or
+        `not_controller_mode`.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    GroupsStorage:
+      description: |
+        `storage`: the record of the groups in the state directory cannot be written; nothing
+        was changed. The message says why, and never anything of a key.
       content:
         application/json:
           schema:
@@ -3741,3 +4212,74 @@ components:
         ours:
           type: boolean
           description: Whether the entry is this controller's own fabric. Exactly one entry is.
+    Group:
+      description: A group of the controller. Its key is never shown.
+      type: object
+      required: [group, name, topic, set, members, done, pending, refused, leaving]
+      properties:
+        group:
+          type: integer
+          description: The group id, which is also the id of its key set on the devices.
+          minimum: 1
+          maximum: 65535
+        name:
+          type: string
+        topic:
+          type: string
+          description: The name of the group in MQTT topics.
+        set:
+          type: boolean
+          description: Whether `set` messages for the group are taken.
+        members:
+          type: array
+          items:
+            $ref: "#/components/schemas/GroupMember"
+        done:
+          type: integer
+          description: How many members are `done`.
+        pending:
+          type: integer
+        refused:
+          type: integer
+        leaving:
+          type: array
+          description: |
+            The devices that still have to drop the group for endpoints that left it.
+          items:
+            $ref: "#/components/schemas/GroupLeaving"
+    GroupMember:
+      type: object
+      required: [node, endpoint, state, reason]
+      properties:
+        node:
+          type: integer
+        endpoint:
+          type: integer
+        state:
+          type: string
+          description: |
+            `done`: the device has the current key of the group and the endpoint is a member.
+            `pending`: the device is still to be given it; it is asked again when it is
+            back and from time to time. `refused`: the device said no and keeps nothing of
+            the group; it is asked again when the member is added again.
+          enum: [done, pending, refused]
+        reason:
+          type: [string, "null"]
+          description: Why the member is not `done`; null when it is.
+        kind:
+          type: string
+          description: |
+            With `refused` only. `no-groups`: the endpoint has no Groups cluster.
+            `no-room`: the device has no room for another group, key or access control
+            entry. `refused`: anything else the device answered.
+          enum: [no-groups, no-room, refused]
+    GroupLeaving:
+      type: object
+      required: [node, endpoints]
+      properties:
+        node:
+          type: integer
+        endpoints:
+          type: array
+          items:
+            type: integer

@@ -109,7 +109,8 @@ What to know before relying on it:
   take about 200 KB of memory for the 16 fabrics a node can join, used or not.
 - **Messages with and without header privacy are read.** The controllers built on the
   connectedhomeip SDK and matter.js obfuscate the header of every group message; the bridge
-  reads those and the ones sent in the clear. It sends no group messages itself.
+  reads those and the ones sent in the clear. The bridge sends no group messages; the
+  [controller](controller.md#groups) sends its own with header privacy.
 - **An update announces the cluster.** A bridge that is updated from a build without groups
   comes back with the Groups cluster on its lights and plugs and a higher
   `ConfigurationVersion`; its fabrics, and everything stored for them, stay as they are.

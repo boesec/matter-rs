@@ -24,6 +24,9 @@ use serde_json::{Value, json};
 use super::{CancelReason, ControllerService, Host, OWN_NODE, Order, Radio, Settings};
 use crate::control::protocol::{ErrorCode, ExposureArgs, Failure, Request};
 
+#[cfg(feature = "groups")]
+mod groups;
+
 /// A storage that can be told to refuse every write.
 #[derive(Default)]
 struct Flaky {

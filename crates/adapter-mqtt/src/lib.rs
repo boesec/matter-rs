@@ -64,6 +64,8 @@ pub mod echo;
 mod error;
 #[cfg(feature = "role-bridge")]
 pub mod events;
+#[cfg(all(feature = "role-controller", feature = "groups"))]
+pub mod groups;
 pub mod instance;
 #[cfg(feature = "role-bridge")]
 pub mod mapping;

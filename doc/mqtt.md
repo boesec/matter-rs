@@ -1460,6 +1460,45 @@ connect (the ids that are `matter-rs_<name>_node_` followed by a number, so thos
 whose name only begins with `<name>` stay); messages below a prefix that was configured earlier
 stay.
 
+### 6.3 Groups
+
+A [group of the controller](controller.md#groups) is several endpoints of its nodes that one
+message switches. In a build with the Cargo feature `groups` the instance takes the commands
+for a group over MQTT, where the nodes are shown (`mirror_nodes`):
+
+| Topic | Retained | Payload | Meaning |
+|---|---|---|---|
+| `<name>/set/groups/<group>/on_off` | – | a boolean, plain or `{ "val": ... }` | Switches every member on (`true`) or off (`false`) |
+| `<name>/set/groups/<group>/level` | – | a number from 1 to 254, plain or `{ "val": ... }` | Sets the level of every member that has one; a member that is off switches on |
+| `<name>/set/groups/<group>/toggle` | – | `true`, plain or `{ "val": true }` | Switches every member to its other state |
+
+- `<group>` is the group's topic name: one topic level, made from the name of the group when it
+  is created (`Living room` becomes `living_room`, with the group id appended when another
+  group has that name; `group-<id>` when the name gives none), or given by the operator. It
+  stays when the group is renamed; only the operator changes it. Groups are created, changed
+  and deleted through the command line and the management API, never over MQTT.
+- The payloads are read as those of a node's `on_off` and `level` items are: a level is the
+  Matter level, a fraction is rounded, and a number outside 1 to 254 is refused, not clamped.
+  `toggle` takes `true` only: there is nothing a `false` could ask for.
+- `level` is sent as Matter's `MoveToLevelWithOnOff`, as for a single node: a light that is
+  off switches on with that level. `on_off` and `toggle` are the commands `On`, `Off` and
+  `Toggle` of the On/Off cluster.
+- A **retained** `set` is ignored with a warning that names the topic and not the payload.
+- A group whose `set` is switched off takes no command over MQTT; the command line and the
+  management API still switch it.
+- A command that is not carried out is logged at `warn` with its topic and the reason, never
+  with its payload: an unknown group, an unknown item, a payload that is no value of the item,
+  a group whose `set` is off, a controller that has no network to send on, more than 16
+  commands waiting.
+
+**A group has no status topic.** Nobody answers a message for a group: the controller knows
+that it sent the message, not what any member did. A group has no state of its own either;
+its members may differ, and a member can be switched on its own at any time. What a command
+did is seen where it is true, at the members:
+`<name>/status/nodes/<node>/<endpoint>/on_off` and `level` change when the devices report.
+Whether every member device has the group (and so hears it) is state of the controller, shown
+by `matter-rs groups show` and the management API, not on the broker.
+
 ## Deviations from the specification
 
 | Specification | matter-rs | Reason |
@@ -1484,4 +1523,5 @@ stay.
 | Section 8, the interface description (Home Assistant MQTT discovery) | published for the nodes of the controller only, and only with `ha_discovery = true`; off by default | A device that is paired with Home Assistant over Matter as well would show there twice. Whoever has Home Assistant on MQTT only switches it on. |
 | Section 8, units in the interface description | the items keep the units of the Matter clusters (hundredths of a degree, levels 1 to 254; mW, mV, mA and mWh for the readings of a meter); the discovery messages convert them in templates to the usual ones (W, V, A, kWh) | The same item reads the same whether a device is controlled here or mapped from another source. |
 | Section 3.3, a rejected or failed `set` is logged at `warn` with its topic and payload | for a `set` of a node (`<name>/set/nodes/...`) the warning names the topic and the reason, not the payload | The values of devices do not belong in the log an operator keeps. The raw message is in the `debug` log (see [section 4](#4-logging)). |
+| Section 3.3, every `set` topic has a status topic that answers it | the `set` topics of a group (`<name>/set/groups/<group>/...`) have no status topic | A message for a group is answered by nobody and a group has no state of its own; the state is that of each member and is published there ([section 6.3](#63-groups)). A status of the group would be a value the instance made up. |
 | Section 8, each device of a bridging adapter is linked to the bridge's device with `via_device` | the devices of the nodes have no `via_device` | The instance announces no device of its own that they could point to. |

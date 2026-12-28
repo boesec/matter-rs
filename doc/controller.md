@@ -927,6 +927,131 @@ A node that is the service's own node (the controller can commission the bridge 
 is listed like any node, but its parts are never bridged on: they would be the bridge's own
 devices a second time.
 
+## Groups
+
+A group is several endpoints of the controller's nodes that **one message** switches: the lamps
+of a room go on at the same moment instead of one after the other, however many there are. The
+controller makes the group on every member device and sends the commands; the devices need
+nothing but the Groups cluster. Groups are part of builds with the Cargo feature `groups` (in
+the default build); a build without it has neither the command nor the routes nor the topics.
+
+```sh
+matter-rs groups create "Living room"        # prints the group with its id and topic name
+matter-rs groups add 1 2                     # every endpoint of node 2 that serves groups
+matter-rs groups add living_room 3 --endpoint 1
+matter-rs groups list
+matter-rs groups on living_room
+matter-rs groups level 1 128                 # a member that is off switches on
+matter-rs groups remove 1 3
+matter-rs groups delete 1                    # asks first
+```
+
+| Command | What it does |
+|---|---|
+| `list`, `show <group>` | The groups with their members and where each member stands |
+| `create <name> [--topic <name>] [--read-only]` | A new group without members. The name has up to 64 characters |
+| `change <group> [--name <text>] [--topic <name>] [--set on\|off]` | The name, the topic name or the `set` switch. No device is concerned |
+| `add <group> <node> [--endpoint <n>] [--wait <s>]` | Makes an endpoint of a node a member; without `--endpoint` every endpoint of the node that serves the Groups cluster |
+| `remove <group> <node> [--endpoint <n>] [--wait <s>]` | Takes an endpoint, or every member endpoint of the node, out of the group |
+| `delete <group> [--wait <s>] [--yes]` | Deletes the group after a confirmation: every member device drops it |
+| `on`, `off`, `toggle <group>`, `level <group> <1-254>` | Sends the command to the group |
+
+A group is named by its id or by its topic name. `--json` prints every answer as JSON, and
+`--state-dir` names the state directory as for `matter-rs nodes`. The
+[management API](mgmt-api.md#groups) offers the same operations, and MQTT the commands
+([MQTT contract](mqtt.md#63-groups)).
+
+**How many.** Every group has a key of its own, and the Matter engine holds five group keys
+for the controller's fabric: the sixth group is refused (`too_many_groups`) until one is
+deleted. The service itself would keep 32 groups with 256 members altogether. A device has
+limits of its own, often three keys and a handful of groups for each fabric: a device that is
+to be in more groups than it has room for refuses the next one (`no-room`, see below) and
+stays in the ones it has.
+
+### What a member device is given
+
+A device follows a group when it has four things, and the controller gives them in this
+order: the **key** of the group (every group has a key of its own), the entry that maps the
+group to that key, the **membership** of the endpoint, and an **access entry** that lets the
+group operate that endpoint. They are taken away in the reverse order. So a device never acts
+on a group it has no key for, and never keeps a right for a group it left.
+
+The access entry is as narrow as it can be: its only subject is the group, its privilege is
+"operate", and its targets are exactly the member endpoints of that device. Nothing of another
+administrator is touched: the controller reads and writes only the entries of its own fabric,
+changes only those of the group at hand, writes everything else back as it was (its own
+administrator entry first of all), and never writes a list in which that entry is missing.
+
+### Done, pending, refused
+
+Every member is in one of three states, and every answer and `show` says which, with a reason:
+
+| State | Meaning |
+|---|---|
+| `done` | The device has the current key of the group and the endpoint is a member |
+| `pending` | The device was not given all of it yet: it is off, it did not answer, or an attempt failed in a way that may pass. The controller tries again by itself |
+| `refused` | The device said no. `kind` is `no-groups` (the endpoint has no Groups cluster), `no-room` (the device has no room for another group or key) or `refused` (anything else the device answered). It is not asked again until the member is added again |
+
+What is wanted is stored before any device is asked. **A device that is off when a member is
+added or removed is given the change when it is back**, also when the service was restarted
+meanwhile: the controller asks a device after every change, as soon as its subscription stands
+again, and every two minutes while something is owed. `add`, `remove` and `delete` wait up to
+`--wait` seconds (15 by default, 120 at most) for the devices and then answer with the state
+reached; the rest goes on in the background. Repeating a command is harmless: every step
+either finds its result or overwrites it.
+
+A device that refuses changes nothing for the others, and nothing of the group stays on it.
+`add` for an endpoint that is known to have no Groups cluster is refused at once
+(`no_groups_cluster`) and the group is not changed.
+
+### Removing members: a new key
+
+When a member is removed (or its node is [removed](#removing) from the controller, which takes
+it out of every group), **the group gets a new key at once**. The device that left is told to
+drop the group; but even one that cannot be told, because it is off or was reset, cannot follow
+the group any more, since nobody uses the old key.
+
+The controller sends with the new key from that moment. Every remaining member is `pending`
+until its device has the new key; one that is reachable has it within a moment. **A member
+that is off at that time does not hear the group until it is back** and was given the key; it
+is `pending` with that reason all the while, and the commands for the group name it as not
+ready. The group stays usable for every member that has the new key.
+
+Devices that still have to drop a group are listed as `leaving` with the group until they did.
+A group id is used again after its group was deleted, always with a new key.
+
+### What a command does
+
+`on`, `off`, `toggle` and `level` are sent once, as one message to all members. **Nobody
+answers a message for a group**, so the answer says `sent`, and names the members that are not
+ready to hear it (`pending` or `refused`). What the devices did is what they report through
+their subscriptions: `matter-rs nodes show <node>`, the status topics of the nodes, the bridged
+devices. `level` is Matter's `MoveToLevelWithOnOff`: a light that is off switches on. A member
+that has no level ignores it.
+
+A command needs a network interface with IPv6 that multicast can be sent on
+(`network_unavailable` otherwise). Devices on a Thread network hear a group only when the
+border router forwards the multicast of the group to them.
+
+**Only a device on the Matter port hears a group.** The message goes to the multicast address
+of the group and to UDP port 5540, as Matter says and as every controller sends it; the port a
+device answers on is no part of a group. Devices listen for their groups on the port they run
+on, which is 5540 for a device of its own. A device that runs on another port (one of several
+Matter nodes on the same machine, as some software bridges are) takes the group, is `done`,
+and never hears a command for it: the controller cannot tell, since nobody answers. Switch
+such a device on its own.
+
+### When the fabric was restored, and when the record cannot be read
+
+The keys of the groups are kept in the state directory and given to the Matter engine at every
+start. When the engine had to [restore the controller's fabric](#when-the-controller-fails) it
+is given them again without anybody asking.
+
+A record of the groups that cannot be read is left as it is and logged; the controller runs,
+and every request about groups answers `groups_not_enabled` with the reason until the record is
+restored from a backup or removed (the member devices then keep what they were given, until
+they are reset or the groups are made again).
+
 ## Sharing a device with another ecosystem
 
 A Matter device keeps a list of its administrators: every controller that commissioned it has a
@@ -1133,6 +1258,7 @@ state:
 | `engine/controller/ca/` | **The private keys** of the root and the intermediate certificate, and the identity protection key of the fabric |
 | `controller/nodes/` | The nodes: the list, and per node its label, structure, last values and how it is shown to the outside |
 | `controller/node-ids/next` | The next node id |
+| `controller/groups/state` | The groups: names, members, what every device was given, and **the keys of the groups** (feature `groups`) |
 | `controller/thread/networks` | **The datasets of the Thread networks**, with their network keys (feature `thread`) |
 | `paa-roots.cache/` | The cached root certificates of the ledger; can be fetched again |
 | `control.sock` | The control socket; not part of a backup |

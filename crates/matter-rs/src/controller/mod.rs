@@ -88,6 +88,11 @@ use crate::control::protocol::{
 
 mod actor;
 pub(crate) mod bridged;
+#[cfg(feature = "groups")]
+mod groups;
+#[cfg(not(feature = "groups"))]
+#[path = "no_groups.rs"]
+mod groups;
 pub(crate) mod outcome;
 mod outward;
 #[cfg(test)]
@@ -609,6 +614,9 @@ enum Op {
         node: u64,
         reply: oneshot::Sender<Result<oneshot::Receiver<Value>, Failure>>,
     },
+    /// A request about the groups.
+    #[cfg(feature = "groups")]
+    Group(groups::GroupOp),
 }
 
 /// Which commissionable devices a request asks for.
@@ -684,6 +692,9 @@ pub(crate) struct ControllerService {
     commissioning: watch::Receiver<Option<Arc<Commissioning>>>,
     controller: Option<Arc<dyn ControllerRunning>>,
     discoveries: Arc<Semaphore>,
+    /// Where commands for groups leave from; none without a controller.
+    #[cfg_attr(not(feature = "groups"), allow(dead_code, reason = "used with groups"))]
+    groups: Option<Arc<groups::Sender>>,
 }
 
 impl ControllerService {
@@ -729,6 +740,19 @@ impl ControllerService {
                 | Request::ThreadLeave { .. }
         ) {
             return self.thread_request(request).await;
+        }
+        if matches!(
+            request,
+            Request::Groups
+                | Request::Group(_)
+                | Request::GroupCreate { .. }
+                | Request::GroupChange { .. }
+                | Request::GroupDelete { .. }
+                | Request::GroupAdd { .. }
+                | Request::GroupRemove { .. }
+                | Request::GroupSend { .. }
+        ) {
+            return self.group_request(request).await;
         }
         match request {
             Request::State => Ok(self.state().await),
@@ -826,6 +850,17 @@ impl ControllerService {
             | Request::ThreadForm { .. }
             | Request::ThreadJoin { .. }
             | Request::ThreadLeave { .. } => Err(self.shared.settings.threads.refusal()),
+            Request::Groups
+            | Request::Group(_)
+            | Request::GroupCreate { .. }
+            | Request::GroupChange { .. }
+            | Request::GroupDelete { .. }
+            | Request::GroupAdd { .. }
+            | Request::GroupRemove { .. }
+            | Request::GroupSend { .. } => Err(Failure::new(
+                ErrorCode::InvalidRequest,
+                "the request is none the controller serves here",
+            )),
             Request::AdminRemove {
                 node,
                 fabric_index,
@@ -1359,6 +1394,10 @@ impl ControllerService {
             Threads::Enabled(part) => part.radio_status().await,
             _ => json!({ "configured": false }),
         };
+        // The groups come from the actor as well. A build without groups says nothing of
+        // them, as before.
+        #[cfg(feature = "groups")]
+        let groups = self.groups_status().await;
         let commissioning = self
             .commissioning
             .borrow()
@@ -1402,6 +1441,10 @@ impl ControllerService {
             },
             "removals": health.removals,
         });
+        #[cfg(feature = "groups")]
+        {
+            state["groups"] = groups;
+        }
         // A build without Thread networks says nothing of them, as before.
         #[cfg(feature = "thread")]
         {
@@ -1532,6 +1575,7 @@ impl Host {
         let (ops, received) = mpsc::channel(32);
         let (changes, commissioning) = watch::channel(None);
         let (stop, stopped) = oneshot::channel();
+        let groups = groups::Sender::new(Arc::clone(&controller));
         let actor = tokio::spawn(actor::run(actor::Parts {
             controller: Arc::clone(&controller),
             storage,
@@ -1540,6 +1584,7 @@ impl Host {
             commissioning: changes,
             stop: stopped,
             outward,
+            groups: Arc::clone(&groups),
         }));
         Self {
             service: ControllerService {
@@ -1548,6 +1593,7 @@ impl Host {
                 commissioning,
                 controller: Some(controller),
                 discoveries: Arc::new(Semaphore::new(DISCOVERIES)),
+                groups: Some(groups),
             },
             stop: Some(stop),
             actor: Some(actor),
@@ -1577,6 +1623,7 @@ impl Host {
                 commissioning,
                 controller: None,
                 discoveries: Arc::new(Semaphore::new(DISCOVERIES)),
+                groups: None,
             },
             stop: None,
             actor: None,

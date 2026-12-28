@@ -81,6 +81,50 @@ pub enum Error {
         /// The index of the entry that was to be removed.
         fabric: FabricIndex,
     },
+    /// The controller has no group with this id.
+    #[cfg(feature = "groups")]
+    #[error("the controller has no group {0}")]
+    UnknownGroup(matter_rs_engine::GroupId),
+    /// The endpoint is no member of the group.
+    #[cfg(feature = "groups")]
+    #[error("endpoint {endpoint} of node {node} is no member of group {group}")]
+    UnknownMember {
+        /// The group.
+        group: matter_rs_engine::GroupId,
+        /// The node.
+        node: NodeId,
+        /// The endpoint.
+        endpoint: matter_rs_engine::EndpointId,
+    },
+    /// The controller keeps no more groups.
+    #[cfg(feature = "groups")]
+    #[error("the controller keeps at most {max} groups")]
+    TooManyGroups {
+        /// The limit.
+        max: usize,
+    },
+    /// A group takes no more members.
+    #[cfg(feature = "groups")]
+    #[error("a group has at most {max} members")]
+    TooManyMembers {
+        /// The limit.
+        max: usize,
+    },
+    /// The text is no name of a group: empty, too long, or with control characters.
+    #[cfg(feature = "groups")]
+    #[error("a group name has 1 to 64 characters and no control characters")]
+    InvalidGroupName,
+    /// Another group has the topic name.
+    #[cfg(feature = "groups")]
+    #[error("group {group} has that topic name already")]
+    GroupTopicTaken {
+        /// The group that has it.
+        group: matter_rs_engine::GroupId,
+    },
+    /// The system gave no random bytes for a key.
+    #[cfg(feature = "groups")]
+    #[error("the system's random source gave no key")]
+    NoRandomness,
 }
 
 #[cfg(test)]

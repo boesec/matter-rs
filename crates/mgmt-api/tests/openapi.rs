@@ -27,6 +27,9 @@ fn served_by_this_build(path: &str) -> bool {
     if path.starts_with("/api/v1/controller/thread") {
         return cfg!(feature = "thread");
     }
+    if path.starts_with("/api/v1/controller/groups") {
+        return cfg!(feature = "groups");
+    }
     cfg!(feature = "controller") || !path.starts_with("/api/v1/controller")
 }
 

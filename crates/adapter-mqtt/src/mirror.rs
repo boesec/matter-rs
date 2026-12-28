@@ -422,6 +422,8 @@ impl Mirror {
         if self.subscribe_set {
             self.subscribe_set = false;
             subscribe.push(format!("{}/set/{}/#", self.name, nodes::LEVEL));
+            #[cfg(feature = "groups")]
+            subscribe.push(format!("{}/set/{}/#", self.name, crate::groups::LEVEL));
         }
         if self.sweep == Sweep::Waiting && self.ready {
             subscribe.extend(self.sweep_filters());
@@ -487,6 +489,15 @@ impl Mirror {
             self.on_set(topic, rest, bytes, retained);
             return true;
         }
+        #[cfg(feature = "groups")]
+        if let Some(rest) = rest
+            .strip_prefix("/set/")
+            .and_then(|rest| rest.strip_prefix(crate::groups::LEVEL))
+            .and_then(|rest| rest.strip_prefix('/'))
+        {
+            self.on_group_set(topic, rest, bytes, retained);
+            return true;
+        }
         if rest
             .strip_prefix("/status/")
             .and_then(|rest| rest.strip_prefix(nodes::LEVEL))
@@ -513,6 +524,46 @@ impl Mirror {
             self.label
         );
         self.mark(topic.to_owned());
+    }
+
+    /// A `set` message for a group of the controller. Which groups there are, and whether
+    /// one takes `set` messages, is the host's to say.
+    #[cfg(feature = "groups")]
+    fn on_group_set(&self, topic: &str, rest: &str, bytes: &[u8], retained: bool) {
+        if retained {
+            // The last `set` somebody retained is no request of this moment.
+            log::warn!(
+                "{}: ignored the retained set on {topic}; a `set` message must not be \
+                 retained, clear it with an empty retained message",
+                self.label
+            );
+            return;
+        }
+        let refuse = |reason: &dyn core::fmt::Display| {
+            log::warn!(
+                "{}: the set on {topic} was not carried out: {reason}",
+                self.label
+            );
+        };
+        let set = match crate::groups::parse_set_topic(rest) {
+            Ok(set) => set,
+            Err(reason) => return refuse(&reason),
+        };
+        let request = match crate::groups::set_of(set.item, bytes) {
+            Ok(request) => request,
+            Err(reason) => return refuse(&reason),
+        };
+        // Queued by the host in the order of the calls; the answer is awaited beside the
+        // adapter. It says that the message for the group was sent: what the members did
+        // arrives as the values they report.
+        let answer = self.devices.group_set(set.group, request);
+        let label = self.label.clone();
+        let topic = topic.to_owned();
+        tokio::spawn(async move {
+            if let Err(error) = answer.await {
+                log::warn!("{label}: the set on {topic} was not carried out: {error}");
+            }
+        });
     }
 
     fn on_set(&mut self, topic: &str, rest: &str, bytes: &[u8], retained: bool) {
