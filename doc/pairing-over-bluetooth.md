@@ -109,8 +109,9 @@ nothing else. That works where all of this holds:
 2. **Its configuration file exists and `wpa_supplicant` may write it**: the file
    (`/etc/wpa_supplicant/wpa_supplicant-wlan0.conf` for that unit) has the line
    `update_config=1`. A minimal file is that line alone.
-3. **A DHCP client serves the interface**: `systemd-networkd` with a `.network` file for the
-   interface (`DHCP=yes`), `dhcpcd`, or `ifupdown`. The service assigns no address. It waits
+3. **A DHCP client serves the interface** and leaves `wpa_supplicant` alone:
+   `systemd-networkd` with a `.network` file for the interface (`DHCP=yes`), or `dhcpcd`
+   for the interface (both were tried). The service assigns no address. It waits
    30 seconds for one after the Wi-Fi is joined and reports `no-address` otherwise, which is
    also what a machine without a DHCP client gets: the service cannot tell the two apart.
 
