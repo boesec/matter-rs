@@ -1,8 +1,10 @@
-# Container image of the matter-rs service, built with the controller, Bluetooth and lent
-# Bluetooth radios like the release packages. It starts as a bridge until the configuration says
+# Container image of the matter-rs service, built with the controller, Bluetooth, lent
+# Bluetooth radios and the support for a Thread radio like the release packages. It starts as a bridge until the configuration says
 # `mode = "controller"`. A Bluetooth adapter of the host is not visible inside a container; the
 # controller borrows the radio of another machine instead (`[bluetooth.proxy]`, which needs
 # `[management]`), see doc/controller.md. Devices on the network are commissioned as usual.
+# A Thread radio does not work in a container either: the image has no border router agent, no
+# system D-Bus and none of the rights an agent needs (doc/builds.md).
 #
 # Build from the repository root:
 #
@@ -47,7 +49,7 @@ COPY . .
 # The features are the same as in .github/workflows/release.yml. Without the symbol table, like the
 # binaries of the release packages: with it the binary is near the size limit for no gain.
 ENV CARGO_PROFILE_RELEASE_STRIP=symbols
-RUN cargo build --release --locked -p matter-rs --features role-controller,ble,ble-proxy \
+RUN cargo build --release --locked -p matter-rs --features role-controller,ble,ble-proxy,thread-radio \
     && packaging/deb/check-size.sh target/release/matter-rs \
     && install -D -m 0755 target/release/matter-rs /out/matter-rs
 

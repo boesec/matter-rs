@@ -1,5 +1,5 @@
-# Release packages: builds the service binary, with the controller, Bluetooth and lent Bluetooth
-# radios, for two static musl targets with cargo-zigbuild, packs a tarball and a .deb per target,
+# Release packages: builds the service binary, with the controller, Bluetooth, lent Bluetooth
+# radios and the support for a Thread radio of the machine, for two static musl targets with cargo-zigbuild, packs a tarball and a .deb per target,
 # tests the amd64 .deb in a Debian container, and writes SHA256SUMS over everything. No shipped
 # binary may be larger than 30,000,000 bytes (packaging/deb/check-size.sh). The optional package
 # matter-rs-otbr (Thread border router agent, see doc/otbr-package.md) is built from its pinned
@@ -38,7 +38,7 @@ env:
   CARGO_ZIGBUILD_VERSION: 0.23.4
   # What the packages contain on top of the default features. The same list as in
   # packaging/container/Dockerfile.
-  FEATURES: role-controller,ble,ble-proxy
+  FEATURES: role-controller,ble,ble-proxy,thread-radio
 
 jobs:
   version:

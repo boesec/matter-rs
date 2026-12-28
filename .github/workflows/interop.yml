@@ -273,7 +273,7 @@ jobs:
       ZIGLANG_VERSION: 0.15.2
       CARGO_ZIGBUILD_VERSION: 0.23.4
       TARGET: x86_64-unknown-linux-musl
-      # What the release packages contain on top of the default features, and the radio.
+      # What the release packages contain on top of the default features.
       FEATURES: role-controller,ble,ble-proxy,thread-radio
     steps:
       - uses: actions/checkout@v7

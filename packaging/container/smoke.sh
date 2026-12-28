@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Smoke test of a built container image: the binary runs, writes a starter configuration that it
-# accepts, it contains the controller, Bluetooth and lent radios, and the service starts on the
+# accepts, it contains the controller, Bluetooth, lent radios and the Thread radio support, and the service starts on the
 # starter configuration as a bridge and, with `mode = "controller"`, as a controller, and stops
 # cleanly on SIGTERM. With the starter configuration nothing listens on a TCP port; with
 # `[management]` and `[bluetooth.proxy]` the management API listens and the way in for a lent
-# radio opens.
+# radio opens. A Thread radio does not work in a container: without `[thread.radio]` nothing is
+# said of one, with it the radio is reported as unusable and the service runs.
 #
 # Usage: packaging/container/smoke.sh IMAGE
 set -euo pipefail
@@ -42,7 +43,7 @@ docker run --rm --entrypoint sh "$image" -c \
 echo "== matter-rs features"
 features="$(docker run --rm "$image" features)"
 echo "$features"
-for feature in role-bridge role-controller ble ble-proxy mgmt-api; do
+for feature in role-bridge role-controller ble ble-proxy mgmt-api thread thread-radio; do
     if ! grep -qx "$feature" <<<"$features"; then
         echo "the image has no feature $feature" >&2
         exit 1
@@ -88,6 +89,10 @@ done
 docker logs "$name" 2>&1 | grep "node is running"
 docker exec "$name" matter-rs nodes --config /tmp/c.toml status
 assert_no_tcp_listener "a controller with the starter configuration"
+if docker exec "$name" matter-rs thread --config /tmp/c.toml radio >/dev/null 2>&1; then
+    echo "a controller without [thread] answered about a Thread radio" >&2
+    exit 1
+fi
 docker stop --time 20 "$name" >/dev/null
 code=$(docker inspect --format '{{.State.ExitCode}}' "$name")
 if [ "$code" != "0" ]; then
@@ -102,7 +107,8 @@ docker run -d --name "$name" --entrypoint sh "$image" -c \
     { echo "mode = \"controller\""; cat /tmp/i.toml
       printf "\n[controller.attestation.dcl]\nenabled = false\n"
       printf "\n[management]\nenabled = true\nlisten = \"127.0.0.1:8080\"\n"
-      printf "\n[bluetooth]\n[bluetooth.proxy]\n"; } >/tmp/c.toml
+      printf "\n[bluetooth]\n[bluetooth.proxy]\n"
+      printf "\n[thread]\n[thread.radio]\ndevice = \"/dev/ttyACM0\"\n"; } >/tmp/c.toml
     matter-rs validate /tmp/c.toml && exec matter-rs run --config /tmp/c.toml'
 for _ in $(seq 1 60); do
     if docker logs "$name" 2>&1 | grep -q "node is running"; then
@@ -121,6 +127,12 @@ fi
 way_in="$(docker exec "$name" matter-rs nodes --config /tmp/c.toml radio open)"
 if ! grep -q "matter-ble-proxy --server ws://" <<<"$way_in"; then
     echo "radio open did not print how to start the lending machine" >&2
+    exit 1
+fi
+# The configured Thread radio cannot be used here, and that stops nothing else.
+radio="$(docker exec "$name" matter-rs thread --config /tmp/c.toml radio)"
+if ! grep -q "(bus-unreachable)" <<<"$radio"; then
+    echo "the Thread radio is not reported as unusable for want of a bus: $radio" >&2
     exit 1
 fi
 docker stop --time 20 "$name" >/dev/null

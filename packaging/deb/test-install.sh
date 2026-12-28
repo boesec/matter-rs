@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Installs the amd64 .deb in a Debian container and checks what the binary contains, that the
 # service starts as a bridge and as a controller, that the installed configuration opens no TCP
-# port while a configured management API and lent radios work, and the install, upgrade, remove
-# and purge behaviour. Runs the same way in CI and locally.
+# port while a configured management API and lent radios work, that the support for a Thread
+# radio stays idle without `[thread.radio]` (no agent, no further unit or package, nothing asked
+# of the system), and the install, upgrade, remove and purge behaviour. Runs the same way in CI and locally.
 #
 # Usage: packaging/deb/test-install.sh DEB [IMAGE]
 #   IMAGE defaults to debian:stable. The container engine is podman, or docker when there is no
@@ -44,9 +45,28 @@ dpkg-query -W -f='${Conffiles}' matter-rs | grep -q . && fail "package has conff
 step "the package contains the controller, Bluetooth and lent radios"
 features="$(matter-rs features)"
 echo "$features"
-for feature in role-bridge role-controller ble ble-proxy mgmt-api adapter-mqtt mqtt-tls; do
+for feature in role-bridge role-controller ble ble-proxy mgmt-api adapter-mqtt mqtt-tls \
+    thread thread-radio; do
     grep -qx "$feature" <<<"$features" || fail "the binary has no feature $feature"
 done
+
+step "the Thread radio support adds no package, unit or policy, and no agent"
+depends="$(dpkg-query -W -f='${Depends}|${Recommends}|${Pre-Depends}' matter-rs)"
+[ "$depends" = "procps|ca-certificates|" ] || fail "the package requires more than before: $depends"
+if dpkg-query -W -f='${db:Status-Status}' matter-rs-otbr 2>/dev/null | grep -qx installed; then
+    fail "installing matter-rs installed the agent's package"
+fi
+units="$(dpkg -L matter-rs | grep -E '\.(service|socket|timer|path)$')"
+[ "$units" = /lib/systemd/system/matter-rs.service ] || fail "the package has other units: $units"
+policies="$(dpkg -L matter-rs | grep '/dbus-1/.*\.conf$')"
+[ "$policies" = /usr/share/dbus-1/system.d/matter-rs-bluetooth.conf ] ||
+    fail "the package has other bus policies: $policies"
+links="$(find /etc/systemd/system -name '*matter-rs*' -printf '%f\n')"
+[ "$links" = matter-rs.service ] || fail "other units are enabled: $links"
+status=0
+matter-rs --config "$cfg" thread agent >/tmp/agent.log 2>&1 || status=$?
+[ "$status" = 78 ] ||
+    { cat /tmp/agent.log >&2; fail "without [thread.radio] 'thread agent' ended with $status, not 78"; }
 
 # The service as its unit runs it, without systemd: the state directory is made by hand.
 install -d -m 0700 -o matter-rs -g matter-rs /var/lib/matter-rs
@@ -110,6 +130,10 @@ status="$(as_service matter-rs nodes --config "$controller" status)" ||
 echo "$status"
 grep -q "service-unreachable" <<<"$status" || fail "Bluetooth is not reported as unreachable"
 assert_no_tcp_listener "a controller without [management]"
+if as_service matter-rs thread --config "$controller" radio >/tmp/radio.log 2>&1; then
+    cat /tmp/radio.log >&2
+    fail "a controller without [thread] answered about a Thread radio"
+fi
 stop_service
 
 step "accepts lent radios when [management] and [bluetooth.proxy] are configured"
@@ -200,6 +224,45 @@ grep -q "AccessDenied" <<<"$refused" || fail "the test's bus lets every user in:
 refused="$(runuser -u matter-rs -- dbus-send --system --print-reply --dest=org.freedesktop.DBus / \
     org.freedesktop.DBus.RequestName string:org.bluez.other uint32:0 2>&1 || true)"
 grep -q "AccessDenied" <<<"$refused" || fail "the service user may own a name: $refused"
+
+step "without [thread.radio] the service asks for no agent and no unit on the system bus"
+radio_cfg=/etc/matter-rs/radio-test.toml
+install -d -m 0700 -o matter-rs -g matter-rs /var/lib/matter-rs
+# The calls a controller with this configuration makes on the bus, until the radio's state was
+# asked for once.
+bus_calls() { # EXTRA-TABLES
+    {
+        echo 'mode = "controller"'
+        cat "$cfg"
+        printf '\n[controller.attestation.dcl]\nenabled = false\n\n[bluetooth]\n\n[thread]\n%b' "$1"
+    } >"$radio_cfg"
+    chgrp matter-rs "$radio_cfg"
+    chmod 0640 "$radio_cfg"
+    matter-rs validate "$radio_cfg" >/dev/null || fail "the configuration does not validate"
+    dbus-monitor --system >/tmp/monitor.log &
+    local monitor=$!
+    sleep 1
+    start_service "$radio_cfg"
+    # The state of the controller includes the radio's, so this is where the agent is asked.
+    as_service matter-rs nodes --config "$radio_cfg" --json status >/tmp/radio.log ||
+        { cat /tmp/run.log >&2; fail "the controller does not answer"; }
+    stop_service
+    sleep 1
+    kill "$monitor"
+    wait "$monitor" 2>/dev/null || true
+}
+asked_for_radio() {
+    grep -E "destination=(io\.openthread|org\.freedesktop\.systemd1)" /tmp/monitor.log
+}
+bus_calls ""
+grep -Eq '"configured": ?false' /tmp/radio.log || fail "a radio without a table: $(cat /tmp/radio.log)"
+grep -q "destination=org.bluez" /tmp/monitor.log || fail "the monitor saw no call of the service"
+if asked_for_radio; then fail "the service asked for a Thread radio that is not configured"; fi
+# The other way round, so that the check above can fail: with the table the service asks.
+bus_calls '[thread.radio]\ndevice = "/dev/ttyACM-test"\n'
+asked_for_radio >/dev/null || fail "with [thread.radio] the monitor saw no question for the agent"
+grep -Eq '"configured": ?true' /tmp/radio.log || fail "a radio with a table: $(cat /tmp/radio.log)"
+rm -rf "$radio_cfg" /var/lib/matter-rs
 kill "$standin"
 wait "$standin" 2>/dev/null || true
 kill "$(cat /run/dbus/pid)"
@@ -207,8 +270,17 @@ rm -f /etc/dbus-1/system.d/test-strict-bluez.conf /run/dbus/pid
 
 step "upgrade (second install of the same package) keeps the configuration"
 before="$(sha256sum "$cfg")"
+# As on a machine that runs systemd, with a stand-in that only notes what it is asked to do.
+mkdir -p /run/systemd/system
+printf '#!/bin/sh\necho "$*" >>/tmp/systemctl.log\n' >/usr/local/sbin/systemctl
+chmod 0755 /usr/local/sbin/systemctl
+: >/tmp/systemctl.log
 dpkg -i /pkg/matter-rs.deb >/dev/null
+rm -rf /usr/local/sbin/systemctl /run/systemd/system
 [ "$before" = "$(sha256sum "$cfg")" ] || fail "configuration changed by the second install"
+asked="$(cat /tmp/systemctl.log)"
+[ "$asked" = "$(printf 'daemon-reload\ntry-restart matter-rs.service')" ] ||
+    fail "the upgrade asked systemd for more than to restart the service: $asked"
 
 step "upgrade and reinstall keep a configuration directory that was opened for saving"
 chmod 0770 /etc/matter-rs
