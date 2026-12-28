@@ -1373,12 +1373,16 @@ fn render_groups(answer: &Value) -> String {
             ]
         })
         .collect();
-    table(
+    let mut out = table(
         &[
             "GROUP", "NAME", "TOPIC", "SET", "DONE", "PENDING", "REFUSED",
         ],
         &rows,
-    )
+    );
+    if let Some(max) = answer["max_groups"].as_u64() {
+        out.push_str(&format!("{} of {max} groups\n", groups.len()));
+    }
+    out
 }
 
 /// Whether a key of a dataset is there. The key itself is in no answer.
@@ -1964,6 +1968,9 @@ fn render_state(state: &Value) -> String {
         }
         (_, Some(count)) => {
             out.push_str(&format!("groups: {count}"));
+            if let Some(max) = groups["max_groups"].as_u64() {
+                out.push_str(&format!(" of {max}"));
+            }
             if let Some(pending @ 1..) = groups["pending_members"].as_u64() {
                 out.push_str(&format!(
                     ", {pending} member{} still to be given the group (`matter-rs groups list`)",
@@ -2590,6 +2597,7 @@ mod tests {
         );
         assert!(list.contains("GROUP"), "{list}");
         assert!(list.contains("living_room"), "{list}");
+        assert!(list.ends_with("\n1 of 32 groups\n"), "{list}");
         assert_eq!(
             render(&Request::Groups, &json!({"groups": []})),
             "no groups\n"
@@ -2632,11 +2640,11 @@ mod tests {
         let state = render(
             &Request::State,
             &json!({"mode": "controller", "state": "running",
-                    "groups": {"enabled": true, "groups": 2, "pending_members": 1,
-                               "error": null}}),
+                    "groups": {"enabled": true, "groups": 2, "max_groups": 32,
+                               "pending_members": 1, "error": null}}),
         );
         assert!(
-            state.contains("groups: 2, 1 member still to be given the group"),
+            state.contains("groups: 2 of 32, 1 member still to be given the group"),
             "{state}"
         );
         for (code, said) in [

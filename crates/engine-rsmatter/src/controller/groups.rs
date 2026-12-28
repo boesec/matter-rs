@@ -28,7 +28,7 @@ use matter_rs_engine::{Error, GroupCommand, GroupId, GroupKey, Value};
 use rs_matter::Matter;
 use rs_matter::crypto::{CanonAeadKey, Crypto};
 use rs_matter::error::ErrorCode;
-use rs_matter::fabric::{FabricPersist, Fabrics};
+use rs_matter::fabric::{FabricPersist, Fabrics, MAX_GROUP_KEYS_PER_FABRIC, MAX_GROUPS_PER_FABRIC};
 use rs_matter::group_keys::{GroupEpochKeyEntry, GroupKeySet};
 use rs_matter::im::{CmdDataTag, CmdPath};
 use rs_matter::persist::{KvBlobStoreAccess, PersistErrorCode};
@@ -38,6 +38,14 @@ use rs_matter::utils::storage::Vec as BoundedVec;
 
 use super::fabric::rs_error;
 use super::interact::{Link, write_fields};
+
+/// How many groups with a key set each the controller can send to: what the fabric of the
+/// controller has room for in its two tables, the group key sets and the group key map.
+pub const CONTROLLER_GROUPS: usize = if MAX_GROUP_KEYS_PER_FABRIC < MAX_GROUPS_PER_FABRIC {
+    MAX_GROUP_KEYS_PER_FABRIC
+} else {
+    MAX_GROUPS_PER_FABRIC
+};
 
 /// The security policy of the key set: trust first, the one every device supports.
 const TRUST_FIRST: u8 = 0;

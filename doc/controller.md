@@ -962,12 +962,17 @@ A group is named by its id or by its topic name. `--json` prints every answer as
 [management API](mgmt-api.md#groups) offers the same operations, and MQTT the commands
 ([MQTT contract](mqtt.md#63-groups)).
 
-**How many.** Every group has a key of its own, and the Matter engine holds five group keys
-for the controller's fabric: the sixth group is refused (`too_many_groups`) until one is
-deleted. The service itself would keep 32 groups with 256 members each. A device has
-limits of its own, often three keys and a handful of groups for each fabric: a device that is
-to be in more groups than it has room for refuses the next one (`no-room`, see below) and
-stays in the ones it has.
+**How many.** The controller keeps 32 groups with 256 members each. The next group is refused
+(`too_many_groups`) until one is deleted; `matter-rs groups list` says how many of them there
+are. Every group has a key of its own, so 32 is also the number of group keys the controller
+holds. A device has limits of its own, often three keys and a handful of groups for each
+fabric: a device that is to be in more groups than it has room for refuses the next one
+(`no-room`, see below) and stays in the ones it has.
+
+Earlier versions held five group keys, and so five groups. An update keeps them.
+After going back to such a version with more than five, the devices of the controller stay and
+the first five groups work; the others are kept and work again after the next update. An
+ecosystem that stored more than five group keys on the node does not reach it until then.
 
 ### What a member device is given
 

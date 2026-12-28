@@ -1438,9 +1438,11 @@ paths:
                   max_groups:
                     type: integer
                     description: How many groups the controller keeps at most.
+                    example: 32
                   max_members:
                     type: integer
                     description: How many members a group has at most.
+                    example: 256
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":

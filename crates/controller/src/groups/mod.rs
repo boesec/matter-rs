@@ -83,8 +83,9 @@ pub mod record;
 
 pub use device::{Failure, NodeOutcome, RefusalKind};
 
-/// The most groups the controller keeps. An engine may hold fewer keys; it says so when a
-/// group is created.
+/// The most groups the controller keeps, and the one place this number is: every answer that
+/// names it takes it from here. Every group has a key of its own, which the engine has to have
+/// room for; the product checks at compile time that its engine has room for this many.
 pub const MAX_GROUPS: usize = 32;
 
 /// The most members of one group.

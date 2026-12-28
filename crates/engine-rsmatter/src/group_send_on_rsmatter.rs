@@ -1,6 +1,6 @@
 //! Commands for groups from this engine's controller, beyond what the controller suite of
-//! the facade shows for every engine: a node without IPv6, a fabric without room for one
-//! more key, and the log.
+//! the facade shows for every engine: a node without IPv6, how many keys a fabric has room
+//! for, the state of a build that had fewer, and the log.
 //!
 //! The suite itself sends to real lights of this engine (see `GroupRelay` in
 //! `controller_on_rsmatter`), and `tests/group_command.rs` sends to a light that listens on
@@ -16,12 +16,16 @@ use matter_rs_engine::{
     MemoryStorage, NodeId, Secret, Storage, Value,
 };
 
+use rs_matter::dm::devices::test::{TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
+
 use crate::addresses::Interfaces;
 use crate::contract_on_rsmatter::{capture, line_with_a_secret};
 use crate::controller_on_rsmatter::{
     COMMISSION_TIMEOUT, Fixture, GroupRelay, LIGHT, Light, accepting, alone, renderings, started,
     stop,
 };
+use crate::matter::new_matter;
+use crate::store::{FacadeKvStore, KeyIndex};
 
 const ON_OFF: ClusterId = ClusterId::new(0x0006);
 const ON: GroupCommand = GroupCommand::new(ON_OFF, CommandId::new(0x01));
@@ -91,51 +95,109 @@ fn a_node_without_ipv6_has_no_network_for_a_group() {
     stop(&*node);
 }
 
-/// A fabric has room for a few key sets. One more is refused by name, the group it was
-/// meant for stays unknown, and the groups that have their keys are sent to as before, also
-/// after a restart: the refused change left nothing behind in the fabric or in its record.
+/// The controller has 32 groups with a key each: written out here and not taken from the
+/// constant under test. One more is refused by name, the group it was meant for stays
+/// unknown, and the groups that have their keys are sent to as before, also after a restart:
+/// the refused change left nothing behind in the fabric or in its record.
 #[test]
-fn a_key_the_fabric_has_no_room_for_is_refused_and_changes_nothing() {
+fn a_controller_has_32_group_keys_and_refuses_one_more() {
+    const GROUPS: u16 = 32;
+    assert_eq!(crate::CONTROLLER_GROUPS, usize::from(GROUPS));
     let fixture = Fixture::new();
     let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
     let (node, controller) = started(&fixture, Arc::clone(&storage));
     let group = |number: u16| GroupId::new(0x0D10 + number);
 
-    let mut taken = 0_u16;
-    let refused = loop {
-        match set_key(&*controller, group(taken), key(0x0D60 + taken)) {
-            Ok(()) => taken += 1,
-            Err(error) => break error,
-        }
-        assert!(taken < 64, "the fabric takes key sets without end");
-    };
-    assert!(taken > 0, "the fabric takes no key set at all: {refused:?}");
+    for number in 0..GROUPS {
+        set_key(&*controller, group(number), key(0x0D60 + number))
+            .unwrap_or_else(|error| panic!("the key of group {number}: {error}"));
+    }
     assert_eq!(
-        refused,
-        Error::CapacityExceeded {
+        set_key(&*controller, group(GROUPS), key(0x0D60 + GROUPS)),
+        Err(Error::CapacityExceeded {
             what: "group key sets"
-        }
+        })
     );
     let check = |controller: &dyn ControllerRunning| {
-        for number in 0..taken {
+        for number in 0..GROUPS {
             send(controller, group(number)).expect("a group with a key is sent to");
         }
         assert_eq!(
-            send(controller, group(taken)),
-            Err(Error::UnknownGroup(group(taken)))
+            send(controller, group(GROUPS)),
+            Err(Error::UnknownGroup(group(GROUPS)))
         );
+        // A key that is there takes no more room, and may be another one.
+        set_key(controller, group(GROUPS - 1), key(0x0D60 + GROUPS - 1)).expect("replaced");
     };
     check(&*controller);
-    // A group more in a key set that is there needs no room for a key set.
-    set_key(&*controller, group(taken), key(0x0D60)).expect("the key set is there");
-    send(&*controller, group(taken)).expect("sent");
+    // As many groups as keys: one more finds no room either, with a key set that is there.
+    assert_eq!(
+        set_key(&*controller, group(GROUPS), key(0x0D60)),
+        Err(Error::CapacityExceeded { what: "groups" })
+    );
+    check(&*controller);
     stop(&*node);
 
     let (node, controller) = started(&fixture, storage);
-    for number in 0..=taken {
-        send(&*controller, group(number)).expect("the keys outlasted the restart");
+    check(&*controller);
+    stop(&*node);
+}
+
+/// The state of a controller whose fabric had room for five key sets, and had five, is a
+/// state of this one: the five groups are there with their keys, and 27 more find room next
+/// to them.
+#[test]
+fn the_groups_of_a_controller_with_five_keys_are_kept() {
+    const STORED: &str = include_str!("../tests/vectors/state-five-groups.txt");
+    let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+    for line in STORED.lines().filter(|line| !line.starts_with('#')) {
+        let (key, hex) = line.split_once(' ').expect("a key and its value");
+        let value: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).expect("hexadecimal"))
+            .collect();
+        storage.store(key, &value).expect("stored");
+    }
+    let group = |number: u16| GroupId::new(0x0D10 + number);
+
+    // What rs-matter reads of the record: every key set, with its one epoch key, and the
+    // group each is for.
+    let assert_five = |more: usize| {
+        let matter = new_matter(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, 5540);
+        let index = Arc::new(KeyIndex::load(Arc::clone(&storage)).expect("the index"));
+        let kv = matter.kv(FacadeKvStore::new(Arc::clone(&storage), index));
+        matter.startup(&kv).expect("the state is read");
+        matter.with_state(|state| {
+            let mut fabrics = state.fabrics.iter();
+            let groups = fabrics.next().expect("the controller's fabric").groups();
+            assert!(fabrics.next().is_none());
+            assert_eq!(groups.key_set_iter().count(), 5 + more);
+            assert_eq!(groups.key_map_iter().count(), 5 + more);
+            for (number, key_set) in (0_u8..5).zip(groups.key_set_iter()) {
+                let id = 0x0D60 + u16::from(number);
+                assert_eq!(key_set.group_key_set_id, id);
+                assert_eq!(key_set.epoch_keys.len(), 1);
+                assert_eq!(key_set.epoch_keys[0].epoch_start_time, 1);
+                assert_eq!(
+                    key_set.epoch_keys[0].epoch_key.access(),
+                    &[0x40 + number; GROUP_KEY_LEN]
+                );
+                assert_eq!(groups.key_map_get(0x0D10 + u16::from(number)), Some(id));
+            }
+        });
+    };
+    assert_five(0);
+
+    let fixture = Fixture::new();
+    let (node, controller) = started(&fixture, Arc::clone(&storage));
+    for number in 0..5 {
+        send(&*controller, group(number)).expect("the groups of before are sent to");
+    }
+    for number in 5..32 {
+        set_key(&*controller, group(number), key(0x0D60 + number)).expect("room for 32");
     }
     stop(&*node);
+    assert_five(27);
 }
 
 /// No log line carries the key of a group, at any level: not when the controller is given

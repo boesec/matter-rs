@@ -20,6 +20,7 @@ publish = false
 controller = [
     "matter-rs-engine/controller",
     "dep:domain",
+    "dep:rs-matter-node-core",
     "rs-matter/max-sessions-256",
     "rs-matter/max-mdns-resolves-16",
     "embassy-time-queue-utils/generic-queue-128",
@@ -27,15 +28,20 @@ controller = [
 # Groups: the Groups cluster on the endpoints the product asks it for, group keys and the
 # group table per fabric, and commands that arrive for a group by IPv6 multicast. Off by
 # default: a build without it serves no Groups cluster, keeps rs-matter's one group key set
-# per fabric and joins no multicast group besides DNS-SD. The numbers are the largest the
-# pinned rs-matter has: 32 groups and 5 key sets per fabric, 128 endpoints in a group. The
-# tables of every fabric (12 KB each) make the node's `Matter` object several times as large. A
-# fabric is stored as one record, of up to 16 KB when all its groups are full: `kv-blob-store-32768` is
-# the buffer that takes it, where the default of 4 KB would lose it.
+# per fabric and joins no multicast group besides DNS-SD. A fabric has 32 groups, 128 endpoints
+# in a group, and 5 key sets, or 32 with the controller: it sends to groups that have a key
+# each, and its keys are in its own fabric. rs-matter has one size for all fabrics, so only a
+# build with both features has the larger table; a bridge pays nothing for it. The feature is
+# one of `rs-matter-node-core` because Cargo can make a feature depend on another one only
+# through an optional dependency, which `controller` turns on. The tables of every fabric
+# (12 KB each, 14 KB with the controller) make the node's `Matter` object several times as
+# large. A fabric is stored as one record, of up to 20 KB when all its tables are full:
+# `kv-blob-store-32768` is the buffer that takes it, where the default of 4 KB would not.
 groups = [
     "rs-matter/groups",
     "rs-matter/max-groups-per-fabric-32",
     "rs-matter/max-group-keys-per-fabric-5",
+    "rs-matter-node-core?/max-group-keys-per-fabric-32",
     "rs-matter/max-group-endpoints-per-fabric-128",
     "rs-matter/kv-blob-store-32768",
 ]
@@ -77,6 +83,9 @@ host-wifi-wpa = ["host-wifi", "rs-matter/zbus", "dep:futures-lite", "dep:zruntim
 matter-rs-engine = { workspace = true, features = ["std"] }
 rs-matter = { workspace = true }
 rs-matter-macros = { workspace = true }
+# No code of this crate names it: it is what lets the feature `groups` size the group key table
+# for builds with `controller` alone (`rs-matter-node-core?/…`).
+rs-matter-node-core = { workspace = true, optional = true }
 embassy-time = { workspace = true }
 embassy-time-queue-utils = { workspace = true }
 async-io = { workspace = true }

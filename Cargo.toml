@@ -96,8 +96,11 @@ critical-section = { version = "1.2", default-features = false }
 # reports whole endpoints, and then everything, instead of the values that changed.
 # `max-exchanges-per-session-16` is the most requests a peer can have under way in one session:
 # with the default of five, a controller that asks for many devices at once waits for turns.
-rs-matter = { git = "https://github.com/boesec/rs-matter", rev = "825b605ecc1b84ef55161c19b4181b2c45c0c436", default-features = false, features = ["os", "rustcrypto", "log", "persistent-subscriptions", "max-changed-attrs-256", "max-fabrics-16", "max-sessions-64", "max-exchanges-per-session-16"] }
-rs-matter-macros = { git = "https://github.com/boesec/rs-matter", rev = "825b605ecc1b84ef55161c19b4181b2c45c0c436" }
+rs-matter = { git = "https://github.com/boesec/rs-matter", rev = "ad85544279439c97b1ab72a1174c253e31e50821", default-features = false, features = ["os", "rustcrypto", "log", "persistent-subscriptions", "max-changed-attrs-256", "max-fabrics-16", "max-sessions-64", "max-exchanges-per-session-16"] }
+rs-matter-macros = { git = "https://github.com/boesec/rs-matter", rev = "ad85544279439c97b1ab72a1174c253e31e50821" }
+# The micro crate with the fabric table, named only to size the group key table for builds with the
+# controller and groups together: see the features of `matter-rs-engine-rsmatter`.
+rs-matter-node-core = { git = "https://github.com/boesec/rs-matter", rev = "ad85544279439c97b1ab72a1174c253e31e50821", default-features = false }
 # What the rs-matter engine implementation needs around rs-matter: the embassy time driver and
 # timer queue that rs-matter's timers run on under std, the async-io reactor for its UDP
 # sockets, socket2 for the explicit dual-stack bind, if-addrs for interface selection (with

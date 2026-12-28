@@ -127,9 +127,11 @@ What to know before relying on it:
   port (`[network] port`) serves the cluster and keeps its groups, but no group message reaches
   it; the service says so once in its log when the first group is joined.
 - **128 devices of one bridge in a group.** The engine's group table holds at most 128
-  endpoints of the node in one group, 32 groups and 5 group key sets for each fabric. A
-  controller that adds one more device to a group gets `ResourceExhausted` for it. The tables
-  take about 200 KB of memory for the 16 fabrics a node can join, used or not.
+  endpoints of the node in one group, and 32 groups for each fabric. A controller that adds
+  one more device to a group gets `ResourceExhausted` for it. Each fabric has room for 5 group
+  key sets, or 32 in a build with `role-controller`, whose own controller gives every group a
+  key of its own. The tables take about 200 KB of memory for the 16 fabrics a node can join,
+  used or not, and about 230 KB with `role-controller`.
 - **Messages with and without header privacy are read.** The controllers built on the
   connectedhomeip SDK and matter.js obfuscate the header of every group message; the bridge
   reads those and the ones sent in the clear. The bridge sends no group messages; the
