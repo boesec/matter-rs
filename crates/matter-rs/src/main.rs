@@ -360,9 +360,8 @@ enum NodesCommand {
         /// the service has Bluetooth switched on, the network otherwise.
         #[arg(long, value_name = "WHERE", value_parser = parse_over)]
         over: Option<control::protocol::Over>,
-        /// How many seconds to listen, up to 60.
-        #[arg(long, value_name = "SECONDS", default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..=60))]
-        window: u64,
+        #[arg(long, value_name = "SECONDS", help = discover_window_help(), value_parser = clap::value_parser!(u64).range(1..=60))]
+        window: Option<u64>,
         /// Only devices with this discriminator (0 to 4095).
         #[arg(long, value_name = "NUMBER", value_parser = clap::value_parser!(u16).range(0..=4095))]
         discriminator: Option<u16>,
@@ -855,6 +854,18 @@ fn thread(
     ExitCode::from(2)
 }
 
+/// The help of `nodes discover --window`, with the service's defaults.
+#[cfg(feature = "role-controller")]
+fn discover_window_help() -> String {
+    use control::protocol::{DEFAULT_BLUETOOTH_DISCOVER_WINDOW, DEFAULT_DISCOVER_WINDOW};
+    format!(
+        "How many seconds to listen, up to 60. Without it: {} where the service searches \
+         over Bluetooth, {} for the network alone",
+        DEFAULT_BLUETOOTH_DISCOVER_WINDOW.as_secs(),
+        DEFAULT_DISCOVER_WINDOW.as_secs()
+    )
+}
+
 /// Reads where to look for devices: `network`, `bluetooth` or `both`.
 #[cfg(feature = "role-controller")]
 fn parse_over(text: &str) -> Result<control::protocol::Over, String> {
@@ -963,11 +974,12 @@ fn nodes(
             vendor_id,
             product_id,
         } => Action::Ask(Request::Discover {
-            window: Duration::from_secs(window),
+            window: window.map(Duration::from_secs),
             discriminator,
             vendor_id,
             product_id,
             over,
+            announce: true,
         }),
         NodesCommand::Commission {
             code_file,
@@ -1387,6 +1399,33 @@ mod tests {
     #[test]
     fn command_line_definition_is_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[cfg(feature = "role-controller")]
+    #[test]
+    fn a_discovery_without_a_window_leaves_it_to_the_service() {
+        use clap::Parser as _;
+
+        let window = |arguments: &[&str]| {
+            let line = ["matter-rs", "nodes", "discover"].iter().chain(arguments);
+            match Cli::try_parse_from(line).expect("a command line").command {
+                super::Command::Nodes {
+                    command: super::NodesCommand::Discover { window, .. },
+                    ..
+                } => window,
+                _ => panic!("no discovery"),
+            }
+        };
+        assert_eq!(window(&[]), None);
+        assert_eq!(window(&["--over", "bluetooth"]), None);
+        assert_eq!(window(&["--window", "5"]), Some(5));
+        assert_eq!(window(&["--window", "60"]), Some(60));
+        // The help names both defaults.
+        let help = super::discover_window_help();
+        assert!(
+            help.contains("15 where the service searches over Bluetooth, 5 for the network"),
+            "{help}"
+        );
     }
 
     #[test]

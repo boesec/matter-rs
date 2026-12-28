@@ -216,11 +216,12 @@ async fn a_device_is_commissioned_shown_labelled_and_removed() {
 
     let found = service
         .call(Request::Discover {
-            window: Duration::from_secs(1),
+            window: Some(Duration::from_secs(1)),
             discriminator: None,
             vendor_id: None,
             product_id: None,
             over: None,
+            announce: false,
         })
         .await
         .expect("the discovery answers");
@@ -760,11 +761,12 @@ async fn a_controller_that_did_not_start_answers_with_the_reason() {
         code_of(
             service
                 .call(Request::Discover {
-                    window: Duration::from_secs(1),
+                    window: Some(Duration::from_secs(1)),
                     discriminator: None,
                     vendor_id: None,
                     product_id: None,
                     over: None,
+                    announce: false,
                 })
                 .await
         ),
