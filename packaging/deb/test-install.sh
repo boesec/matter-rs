@@ -292,8 +292,21 @@ for _ in $(seq 100); do
 done
 # Whether polkit lets a process of USER do ACTION without asking anybody.
 may() { # USER ACTION
-    setpriv --reuid "$1" --regid "$1" --clear-groups sleep 30 &
-    local process=$! status=0
+    # The group by its number: a user's group need not have the user's name.
+    local user group process status=0
+    user="$(id -u "$1")"
+    group="$(id -g "$1")"
+    setpriv --reuid "$user" --regid "$group" --clear-groups sleep 30 &
+    process=$!
+    # polkit judges a process by the user it runs as when it is asked: until setpriv has
+    # changed the user and started the program, that is still root.
+    for _ in $(seq 100); do
+        if [ "$(cat "/proc/$process/comm" 2>/dev/null)" = sleep ] &&
+            [ "$(stat -c %u "/proc/$process")" = "$user" ]; then break; fi
+        sleep 0.05
+    done
+    [ "$(stat -c %u "/proc/$process" 2>/dev/null)" = "$user" ] ||
+        fail "no process of the user $1 to ask polkit about"
     pkcheck --action-id "$2" --process "$process" >/dev/null 2>&1 || status=$?
     kill "$process"
     wait "$process" 2>/dev/null || true
