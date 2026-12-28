@@ -963,7 +963,7 @@ A group is named by its id or by its topic name. `--json` prints every answer as
 
 **How many.** Every group has a key of its own, and the Matter engine holds five group keys
 for the controller's fabric: the sixth group is refused (`too_many_groups`) until one is
-deleted. The service itself would keep 32 groups with 256 members altogether. A device has
+deleted. The service itself would keep 32 groups with 256 members each. A device has
 limits of its own, often three keys and a handful of groups for each fabric: a device that is
 to be in more groups than it has room for refuses the next one (`no-room`, see below) and
 stays in the ones it has.
