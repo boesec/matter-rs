@@ -18,7 +18,7 @@
 use core::fmt;
 use std::time::Duration;
 
-use rumqttc::{AsyncClient, Event, Incoming, Outgoing, QoS};
+use rumqttc::{AsyncClient, Event, Incoming, Outgoing, QoS, SubscribeReasonCode};
 use tokio::time::{Instant, timeout_at};
 
 use super::info::bridge_info_topic;
@@ -51,6 +51,11 @@ pub enum FetchError {
         /// What happened.
         reason: String,
     },
+    /// The broker's access rules refused the subscription of the device list.
+    Refused {
+        /// The topic that was refused.
+        topic: String,
+    },
     /// The broker delivered no device list in time.
     Timeout {
         /// The topic that was read.
@@ -67,6 +72,11 @@ impl fmt::Display for FetchError {
             Self::Connection { host, reason } => {
                 write!(f, "the connection to the broker {host} failed: {reason}")
             }
+            Self::Refused { topic } => write!(
+                f,
+                "the broker's access rules refuse to subscribe `{topic}`; check that this user \
+                 may read the topic"
+            ),
             Self::Timeout { topic, waited } => write!(
                 f,
                 "the broker delivered no retained message on `{topic}` within {} s; check the \
@@ -104,7 +114,7 @@ pub struct Fetched {
 /// # Errors
 ///
 /// [`FetchError`] when the configuration is not usable, the broker cannot be reached or
-/// refuses the connection, or no device list arrives within `wait`.
+/// refuses the connection or the subscription, or no device list arrives within `wait`.
 pub async fn fetch_device_list(
     config: &Config,
     instance: &str,
@@ -159,6 +169,9 @@ async fn fetch(
     let mut bridge_info: Option<Vec<u8>> = None;
     // Set once the device list is there: how long the information may still take.
     let mut info_deadline: Option<Instant> = None;
+    // The packet ids of the two subscriptions, to tell their answers apart.
+    let mut list_id: Option<u16> = None;
+    let mut info_id: Option<u16> = None;
     loop {
         if devices.is_some() && (bridge_info.is_some() || !with_info) {
             break;
@@ -178,6 +191,28 @@ async fn fetch(
                 client
                     .try_subscribe(topic.as_str(), QoS::AtMostOnce)
                     .map_err(|error| connection(error.to_string()))?;
+            }
+            Ok(Event::Outgoing(Outgoing::Subscribe(id))) => {
+                // The list is subscribed first; the information only once it is there.
+                if list_id.is_none() {
+                    list_id = Some(id);
+                } else {
+                    info_id = Some(id);
+                }
+            }
+            Ok(Event::Incoming(Incoming::SubAck(ack)))
+                if ack.return_codes.contains(&SubscribeReasonCode::Failure) =>
+            {
+                if list_id == Some(ack.pkid) && devices.is_none() {
+                    return Err(FetchError::Refused { topic });
+                }
+                if info_id == Some(ack.pkid) {
+                    log::warn!(
+                        "{instance}: the broker's access rules refuse to subscribe \
+                         `{info_topic}`; the import goes on without the bridge information"
+                    );
+                    break;
+                }
             }
             Ok(Event::Incoming(Incoming::Publish(publish)))
                 if publish.topic == topic && devices.is_none() =>

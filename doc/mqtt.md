@@ -877,6 +877,13 @@ payload the mapping cannot read at `debug`, and so a payload on an availability 
 payload map does not list, an action value that no events table of its device lists (once per
 value and device) and a retained action.
 
+`subscribed to <n> topics` is logged when the broker has answered, and counts what it granted.
+Topics its access rules refuse are named in one `warn` line per connection (a few of them, then
+how many more); the count line then also says how many were refused. The adapter goes on with what
+was granted and asks again at the next connection only. A broker that accepts a subscription and
+only withholds the messages cannot be noticed. The import of Zigbee2MQTT's device list fails when
+the broker refuses the list's topic; without the bridge information it goes on, with a warning.
+
 A device the engine refuses at start (no endpoint capacity left, a duplicate key) is logged at
 `warn` with its key and the reason, left out, and does not stop the others; the instance reports
 `degraded: devices not added: <keys>`. If none of the configured devices can be added, the
@@ -890,7 +897,7 @@ device(s) for their state`). That the instance stops asking, because its connect
 right after its queries twice in a row, is logged once at `warn`.
 
 A change of the devices is logged at `info` with the number of added, changed and removed
-devices, followed by a line per device and by the number of topics that were subscribed;
+devices, followed by a line per device and by the number of topics that the broker granted;
 unsubscribed topics are logged at `debug`.
 
 A [confirmed command](#confirmed-commands-confirm_commands) that fails (no echo within the

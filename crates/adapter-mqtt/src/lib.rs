@@ -76,6 +76,8 @@ pub mod nodes;
 pub mod payload;
 #[cfg(feature = "role-bridge")]
 mod stats;
+#[cfg(feature = "role-bridge")]
+mod subscriptions;
 #[cfg(all(feature = "tls", feature = "role-bridge"))]
 mod tls;
 pub mod transform;
