@@ -1,5 +1,5 @@
-//! Pins what the release packages are: built with the controller, Bluetooth and lent radios, the
-//! same in the container image, no shipped binary over the size limit, and a pre-release `.deb`
+//! Pins what the release packages are: built with the controller, Bluetooth, lent radios and the
+//! Thread radio support, the same in the container image, no shipped binary over the size limit, and a pre-release `.deb`
 //! whose version sorts before the release.
 //!
 //! The scripts are run with bash, so the tests are for Linux, where the packages are built.
@@ -176,8 +176,8 @@ fn built_features(file: &str, variable: Option<&str>) -> Vec<String> {
 }
 
 #[test]
-fn packages_and_image_are_built_with_the_controller_and_bluetooth() {
-    let expected = ["role-controller", "ble", "ble-proxy"];
+fn packages_and_image_are_built_with_the_controller_and_both_radios() {
+    let expected = ["role-controller", "ble", "ble-proxy", "thread-radio"];
     assert_eq!(
         built_features(".github/workflows/release.yml", Some("FEATURES")),
         expected
