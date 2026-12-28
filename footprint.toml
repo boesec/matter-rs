@@ -117,6 +117,30 @@ reference_binary_bytes = 7_204_424
 max_binary_bytes = 30_000_000
 reference_binary_bytes = 7_097_944
 
+[[profile]]
+name = "release-package"
+description = "What the release packages contain: the default features and the controller with both radios, measured in controller mode with the ledger off (--features role-controller,ble,host-wifi,ble-proxy,thread-radio)"
+default_features = true
+features = ["role-controller", "ble", "host-wifi", "ble-proxy", "thread-radio"]
+mode = "controller"
+
+# The stripped binary, and the resident set size of `matter-rs run` with the starter
+# configuration and no devices, a few seconds after the node is running. Cross targets: the
+# stripped binary only.
+[profile.budget.x86_64-unknown-linux-gnu]
+max_binary_bytes = 30_000_000
+max_rss_bytes = 30_000_000
+reference_binary_bytes = 12_930_600
+reference_rss_bytes = 11_591_680
+
+[profile.budget.aarch64-unknown-linux-musl]
+max_binary_bytes = 30_000_000
+reference_binary_bytes = 10_423_616
+
+[profile.budget.armv7-unknown-linux-musleabihf]
+max_binary_bytes = 30_000_000
+reference_binary_bytes = 10_414_040
+
 # The engine example with bridged devices, the stand-in for a bridge with devices until the
 # service has an adapter that feeds it devices. It is built with `release-small`, started with
 # `--heap-stats`, gets its devices through its line protocol on standard input, and is measured

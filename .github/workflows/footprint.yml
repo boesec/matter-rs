@@ -30,7 +30,8 @@ jobs:
   footprint:
     name: footprint
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # A run without a cache has taken over 40 minutes with one profile fewer than today.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v7
 

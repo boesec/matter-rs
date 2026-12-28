@@ -405,12 +405,14 @@ single test run gets a network of its own the same way:
 
 ## Footprint
 
-The binary is measured against budgets so that it keeps fitting small Linux boards. Four build
+The binary is measured against budgets so that it keeps fitting small Linux boards. Five build
 profiles of the binary are measured: `minimal-bridge` (`--no-default-features --features
 role-bridge`: no MQTT adapter, no journald, no JSON logging, no schema export; about 3.3 MB on
 armv7 and aarch64), `minimal-controller` (`--no-default-features --features role-controller`,
-run in controller mode), `full-bridge` (the default features) and `controller` (the default
-features and `role-controller`, run in controller mode). The limit is the same for all of them and
+run in controller mode), `full-bridge` (the default features), `controller` (the default
+features and `role-controller`, run in controller mode) and `release-package` (the feature set of
+the release packages, also run in controller mode). Idle memory is measured on x86_64 only, so
+there is no figure for aarch64 and armv7. The limit is the same for all of them and
 on every platform: 30 MB for the binary and 30 MB of memory. None of them contains the web UI. `cargo xtask footprint` builds them with the Cargo profile `release-small`
 (optimised for size, stripped, fat LTO, one codegen unit), measures the binary
 size, the idle memory of `matter-rs run`, and the memory and heap peak of the engine example

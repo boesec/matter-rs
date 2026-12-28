@@ -272,6 +272,7 @@ stays `unwind`, because the adapter supervisor catches the panics of an adapter 
 | `full-bridge` | the defaults | measured |
 | `controller` | the defaults and `role-controller`, run with `mode = "controller"` and the ledger off | measured |
 | `minimal-controller` | `--no-default-features --features role-controller` (no adapter, journald, JSON logging or schema export), run with `mode = "controller"` and the ledger off | measured; no MQTT and no D-Bus crate |
+| `release-package` | the defaults and `role-controller,ble,host-wifi,ble-proxy,thread-radio`, the feature set of the release packages, run with `mode = "controller"` and the ledger off | measured; idle memory on x86_64 only |
 
 What each build is for is described in [`doc/builds.md`](doc/builds.md).
 

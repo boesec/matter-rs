@@ -194,6 +194,51 @@ fn packages_and_image_are_built_with_the_controller_and_both_radios() {
     );
 }
 
+/// The footprint profile that stands for the release packages is built with what they are built
+/// with, and held to the limits of the service on every platform it lists.
+#[test]
+fn the_footprint_measures_the_feature_set_of_the_release_packages() {
+    let footprint: toml::Table = toml::from_str(&read(&workspace_root().join("footprint.toml")))
+        .expect("the footprint file is TOML");
+    let profile = footprint["profile"]
+        .as_array()
+        .expect("profiles")
+        .iter()
+        .find(|profile| profile["name"].as_str() == Some("release-package"))
+        .expect("a profile release-package");
+    assert_eq!(profile["default_features"].as_bool(), Some(true));
+    assert!(profile.get("planned").is_none(), "the profile is measured");
+    let features: Vec<&str> = profile["features"]
+        .as_array()
+        .expect("features")
+        .iter()
+        .map(|feature| feature.as_str().expect("a feature is a string"))
+        .collect();
+    assert_eq!(
+        features,
+        built_features(".github/workflows/release.yml", Some("FEATURES"))
+    );
+
+    let targets = footprint["cross_targets"]
+        .as_array()
+        .expect("cross targets")
+        .iter()
+        .chain([&footprint["host_target"]]);
+    for target in targets {
+        let target = target.as_str().expect("a target is a string");
+        let budget = &profile["budget"][target];
+        let limit = i64::try_from(LIMIT).expect("the limit fits");
+        assert_eq!(
+            budget["max_binary_bytes"].as_integer(),
+            Some(limit),
+            "{target}"
+        );
+        if target == footprint["host_target"].as_str().expect("a host target") {
+            assert_eq!(budget["max_rss_bytes"].as_integer(), Some(limit));
+        }
+    }
+}
+
 #[test]
 fn the_release_workflow_and_the_image_check_the_size() {
     let workflow = read(&workspace_root().join(".github/workflows/release.yml"));
