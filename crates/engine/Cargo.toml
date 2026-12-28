@@ -40,6 +40,10 @@ name = "contract_fake"
 required-features = ["testing"]
 
 [[test]]
+name = "host_wifi_contract_fake"
+required-features = ["testing"]
+
+[[test]]
 name = "controller_contract_fake"
 required-features = ["testing"]
 

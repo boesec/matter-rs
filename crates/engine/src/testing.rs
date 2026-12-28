@@ -32,9 +32,17 @@
 //! advertises while a window is open, [`FakeEngine::advertised_over_bluetooth`] is what a
 //! commissioner in radio range would see, and [`FakeEngine::set_bluetooth_adapter`] takes the
 //! adapter away and gives it back. An enhanced window of the fake has the discriminator of
-//! the identity, where a real engine draws one.
+//! the identity, where a real engine draws one. The host of a fake has no network until
+//! [`FakeEngine::set_host_network`] gives it one, and a node whose host has a network does
+//! not advertise.
+//!
+//! Setting up the Wi-Fi of the host is a switch too: a fake built with
+//! [`FakeEngine::setting_up_wifi`] works on a [`FakeHost`], and
+//! [`FakeEngine::commission_over_bluetooth`] is the commissioner that reaches the node over
+//! Bluetooth and hands it a Wi-Fi.
 
 mod controller;
+mod host_wifi;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
@@ -52,6 +60,7 @@ use crate::engine::{
     descriptor, groups,
 };
 use crate::error::Error;
+use crate::host_wifi::{HostWifi as _, HostWifiSetup, HostWifiState, WifiCredentials, WifiFault};
 use crate::id::{
     AttributeId, ClusterId, CommandId, EndpointId, EventId, FabricIndex, ROOT_ENDPOINT,
 };
@@ -60,6 +69,8 @@ use crate::secret::Secret;
 use crate::status::Status;
 use crate::storage::Storage;
 use crate::value::Value;
+
+pub use host_wifi::{FakeHost, FakeHostWifi};
 
 pub use controller::{
     FakeAttribute, FakeCluster, FakeCommand, FakeControllerEngine, FakeDevice, FakeDeviceConfig,
@@ -163,6 +174,12 @@ struct State {
     advertise: bool,
     /// Why the Bluetooth adapter cannot be used right now, if it cannot.
     adapter_fault: Option<BluetoothFault>,
+    /// Whether the host has a network, where the node does not set up its Wi-Fi.
+    host_network: bool,
+    /// The host whose Wi-Fi the node sets up, if it does.
+    wifi: Option<FakeHost>,
+    /// Why the last attempt to join a Wi-Fi failed.
+    wifi_fault: Option<WifiFault>,
 }
 
 /// What marks the placeholder QR text of a fake that advertises over Bluetooth.
@@ -233,6 +250,9 @@ impl FakeEngine {
                     groups: BTreeMap::new(),
                     advertise: false,
                     adapter_fault: None,
+                    host_network: false,
+                    wifi: None,
+                    wifi_fault: None,
                 }),
             }),
         }
@@ -251,6 +271,99 @@ impl FakeEngine {
     /// `None`.
     pub fn set_bluetooth_adapter(&self, fault: Option<BluetoothFault>) {
         self.shared.lock().adapter_fault = fault;
+    }
+
+    /// Gives the host of the node a network that no commissioner gave it, a cable, or takes
+    /// it away. The host of a fake starts without one.
+    pub fn set_host_network(&self, connected: bool) {
+        let mut state = self.shared.lock();
+        state.host_network = connected;
+        if let Some(host) = &state.wifi {
+            host.set_wired(connected);
+        }
+    }
+
+    /// Makes the node of this engine set up the Wi-Fi of `host` while that host has no
+    /// network.
+    #[must_use]
+    pub fn setting_up_wifi(self, host: &FakeHost) -> Self {
+        {
+            let mut state = self.shared.lock();
+            host.set_wired(state.host_network);
+            state.wifi = Some(host.clone());
+        }
+        self
+    }
+
+    /// Commissions the node as a commissioner does that found it over Bluetooth: it hands
+    /// the node `credentials`, has the host join that network, and completes with `fabric`.
+    /// A failure leaves the node without the fabric and the host as it was, and
+    /// [`Running::host_wifi`] names the fault.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotRunning`] when no node runs; [`Error::Engine`] when the node is not
+    /// advertised, offers no Wi-Fi setup, or the host could not join; what
+    /// [`add_fabric`](Self::add_fabric) says about `fabric`.
+    pub fn commission_over_bluetooth(
+        &self,
+        fabric: FabricInfo,
+        credentials: WifiCredentials,
+    ) -> Result<(), Error> {
+        let host = {
+            let state = self.shared.lock();
+            state.require_running()?;
+            if state.bluetooth_advertising() != BluetoothAdvertising::Advertising {
+                return Err(Error::Engine(String::from(
+                    "the node is not advertised over Bluetooth",
+                )));
+            }
+            match &state.wifi {
+                Some(host) if state.host_wifi().setup == HostWifiSetup::Offered => host.clone(),
+                _ => {
+                    return Err(Error::Engine(String::from(
+                        "the node offers no Wi-Fi setup",
+                    )));
+                }
+            }
+        };
+        let backend = host.backend();
+        let limit = Duration::from_secs(30);
+        let joined = match credentials.check() {
+            Ok(()) => block_on_within(backend.connect(credentials), limit),
+            Err(_) => Err(WifiFault::Failed),
+        };
+        let outcome = match joined {
+            Ok(()) => self
+                .add_fabric(fabric)
+                .map_err(|error| (None, error))
+                .and_then(|()| {
+                    block_on_within(backend.commit(), limit).map_err(|fault| {
+                        (
+                            Some(fault),
+                            Error::Engine(format!("the Wi-Fi was not kept: {fault}")),
+                        )
+                    })
+                }),
+            Err(fault) => Err((
+                Some(fault),
+                Error::Engine(format!("the host did not join the Wi-Fi: {fault}")),
+            )),
+        };
+        match outcome {
+            Ok(()) => {
+                self.shared.lock().wifi_fault = None;
+                Ok(())
+            }
+            Err((fault, error)) => {
+                // The way back of an abandoned commissioning.
+                let _ = block_on_within(backend.revert(), limit);
+                if let Some(fault) = fault {
+                    self.shared.lock().wifi_fault = Some(fault);
+                }
+                Err(error)
+            }
+        }
     }
 
     /// The discriminator a commissioner in radio range sees the node advertise, or `None`
@@ -666,10 +779,45 @@ impl State {
             BluetoothAdvertising::Off
         } else if !self.running || self.window.is_none() {
             BluetoothAdvertising::Idle
+        } else if self.host_has_network() {
+            BluetoothAdvertising::NotNeeded
         } else if let Some(fault) = self.adapter_fault {
             BluetoothAdvertising::Unavailable(fault)
         } else {
             BluetoothAdvertising::Advertising
+        }
+    }
+
+    /// Whether the host has a network, by cable or by Wi-Fi.
+    fn host_has_network(&self) -> bool {
+        self.wifi
+            .as_ref()
+            .map_or(self.host_network, FakeHost::has_network)
+    }
+
+    /// What the node says about the Wi-Fi of its host.
+    fn host_wifi(&self) -> HostWifiState {
+        let Some(host) = &self.wifi else {
+            return HostWifiState::OFF;
+        };
+        let joined = host.joined();
+        let own = host.own();
+        let on = |permanent: bool| {
+            own.iter()
+                .any(|(ssid, kept)| *kept == permanent && Some(ssid) == joined.as_ref())
+        };
+        let setup = if on(true) {
+            HostWifiSetup::Joined
+        } else if on(false) {
+            HostWifiSetup::Trial
+        } else if host.has_network() {
+            HostWifiSetup::NotNeeded
+        } else {
+            HostWifiSetup::Offered
+        };
+        HostWifiState {
+            setup,
+            fault: self.wifi_fault,
         }
     }
 
@@ -1203,6 +1351,11 @@ impl State {
                 reason: String::from("neither IPv4 nor IPv6 is enabled"),
             });
         }
+        if let Some(host) = &self.wifi {
+            // A trial nobody committed is taken back by the node that starts.
+            let _ = block_on_within(host.backend().revert(), Duration::from_secs(30));
+        }
+        self.wifi_fault = None;
         self.running = true;
         self.identity = Some(identity);
         self.role = Some(role);
@@ -1367,6 +1520,14 @@ impl Running for FakeRunning {
             let state = self.shared.lock();
             state.require_running()?;
             Ok(state.bluetooth_advertising())
+        })
+    }
+
+    fn host_wifi(&self) -> BoxFuture<'_, Result<HostWifiState, Error>> {
+        Box::pin(async move {
+            let state = self.shared.lock();
+            state.require_running()?;
+            Ok(state.host_wifi())
         })
     }
 

@@ -5,13 +5,16 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use matter_rs_engine::contract::{AdvertisingFixture, AirUnderTest, CASES, EngineUnderTest};
-use matter_rs_engine::testing::FakeEngine;
+use matter_rs_engine::contract::{
+    AdvertisingFixture, AirUnderTest, CASES, EngineUnderTest, HostWifiFixture,
+    WifiCommissionerUnderTest,
+};
+use matter_rs_engine::testing::{FakeEngine, FakeHost};
 use matter_rs_engine::{
     Attestation, AttributeId, AttributeValue, BluetoothFault, BoxFuture, Capabilities, ClusterId,
     CommissioningState, Correlation, EndpointDescription, EndpointId, Engine, Error, Event,
     EventId, FabricIndex, FabricInfo, NetworkConfig, NodeIdentity, NodeRole, PairingInfo, Response,
-    Running, Storage, Value, Window,
+    Running, Storage, Value, WifiCredentials, Window,
 };
 
 /// The fake engine as the suite sees it; it keeps the engine it handed out last so that
@@ -58,6 +61,37 @@ impl EngineUnderTest for FakeUnderTest {
             air: Box::new(FakeAir(fake)),
         })
     }
+
+    fn host_wifi(&self) -> Option<HostWifiFixture> {
+        let host = FakeHost::new();
+        let fake = FakeEngine::new()
+            .advertising_over_bluetooth()
+            .setting_up_wifi(&host);
+        Some(HostWifiFixture {
+            engine: Box::new(fake.clone()),
+            host: Box::new(host),
+            air: Box::new(FakeAir(fake.clone())),
+            commissioner: Box::new(FakeCommissioner(fake)),
+        })
+    }
+}
+
+/// The commissioner of a fake engine: the fake's own.
+struct FakeCommissioner(FakeEngine);
+
+impl WifiCommissionerUnderTest for FakeCommissioner {
+    fn commission(&self, _node: &dyn Running, ssid: &[u8], password: &[u8]) -> Result<(), String> {
+        let fabric = FabricInfo {
+            index: FabricIndex::new(1),
+            vendor_id: matter_rs_engine::VendorId::new(0xFFF1),
+            fabric_id: 0x1234,
+            node_id: 1,
+            label: String::from("commissioner"),
+        };
+        self.0
+            .commission_over_bluetooth(fabric, WifiCredentials::new(ssid, password))
+            .map_err(|error| error.to_string())
+    }
 }
 
 /// The radio of a fake engine: what the fake says it advertises.
@@ -75,6 +109,10 @@ impl AirUnderTest for FakeAir {
 
     fn plug(&self) {
         self.0.set_bluetooth_adapter(None);
+    }
+
+    fn set_host_network(&self, connected: bool) {
+        self.0.set_host_network(connected);
     }
 
     fn names_bluetooth(&self, qr_text: &str) -> bool {
@@ -155,6 +193,11 @@ fn every_case_is_in_the_table() {
         "tags_are_served_on_the_descriptor",
         "groups_are_served_where_asked_or_refused",
         "groups_cluster_in_list_rejected",
+        "bluetooth_advertising_follows_the_network_of_the_host",
+        "host_wifi_is_off_unless_asked_for",
+        "a_host_with_a_network_is_offered_no_wifi",
+        "a_host_without_a_network_is_given_a_wifi",
+        "a_wifi_that_cannot_be_joined_leaves_the_host_as_it_was",
     ] {
         assert!(names.contains(&expected), "case {expected} is missing");
     }

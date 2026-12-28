@@ -84,18 +84,46 @@
 //!   answer to a group command, so the engine does not either: the events of all members are
 //!   queued at once, and a member whose answer is late holds up nothing. The product answers
 //!   each of them like any other command; the engine takes the answer and drops it.
-//! - **Advertising over Bluetooth follows the commissioning window.** A node whose engine
-//!   was told to advertise over Bluetooth does so while a commissioning window is open, and
-//!   only then: whoever opened the window, the product or an administrator over Matter, with
-//!   the discriminator of that window. It stops when the window closes, by a call, by its
-//!   timeout or because a commissioning completed, and when the node stops. The text of the
-//!   QR code names Bluetooth beside the network exactly on such a node; the manual code is
-//!   the same on every node. Bluetooth is never needed: an adapter that is missing, switched
-//!   off or lost while the window is open changes nothing about the window or about pairing
-//!   over the network, [`Running::bluetooth_advertising`] says why nothing is advertised,
-//!   and the engine looks again by itself until the adapter is back. A node that was not
-//!   told to advertise says [`BluetoothAdvertising::Off`] and is in every respect the node
-//!   it was before engines knew of Bluetooth.
+//! - **Advertising over Bluetooth follows the commissioning window and the network of the
+//!   host.** A node whose engine was told to advertise over Bluetooth does so while a
+//!   commissioning window is open and its host has no network, and only then: whoever
+//!   opened the window, the product or an administrator over Matter, with the discriminator
+//!   of that window. It stops when the window closes, by a call, by its timeout or because
+//!   a commissioning completed, when the host gets a network, and when the node stops; a
+//!   commissioner that is connected over Bluetooth when the host gets its network is
+//!   served to the end of its connection. A host that loses its network while a window is
+//!   open is advertised again. "Has a network" is said of the interface the node was told
+//!   to use, or of any when it was told none. The text of the QR code names Bluetooth
+//!   beside the network exactly on a node that was told to advertise; the manual code is
+//!   the same on every node. Bluetooth is never needed: an adapter that is missing,
+//!   switched off or lost while the window is open changes nothing about the window or
+//!   about pairing over the network, [`Running::bluetooth_advertising`] says why nothing is
+//!   advertised, and the engine looks again by itself until the adapter is back. A node
+//!   that was not told to advertise says [`BluetoothAdvertising::Off`] and is in every
+//!   respect the node it was before engines knew of Bluetooth.
+//! - **The node sets up the Wi-Fi of its host.** A node whose engine was given the network
+//!   service of its host ([`HostWifi`]) describes itself by what its host has. While the
+//!   host has a network that no commissioner gave it, the node is a node on Ethernet, the
+//!   same in every respect as a node of an engine that was given nothing, and
+//!   [`Running::host_wifi`] says [`HostWifiSetup::NotNeeded`]. While the host has none, the
+//!   node is a node on Wi-Fi without a network ([`HostWifiSetup::Offered`]): a commissioner
+//!   asks it for the networks in range, names one with its password and tells the node to
+//!   join, and the node has its host join on trial ([`HostWifiSetup::Trial`]). When the
+//!   commissioning completes, the trial becomes the permanent connection of the host
+//!   ([`HostWifiSetup::Joined`]), and the node stays a node on Wi-Fi for as long as it
+//!   keeps that network. When the commissioning is abandoned and its fail-safe runs out,
+//!   and when the node stops or starts with a trial left over, the trial is taken back and
+//!   the host is as it was. A join that fails leaves the host as it was at once; the
+//!   commissioner is told why in the terms of Matter, and [`HostWifiState::fault`] names
+//!   it. How the node describes itself does not change while a fail-safe is armed. The
+//!   node keeps one network; it is forgotten with the last fabric and by a factory reset,
+//!   and the connection of the host stays, because taking it away would cut the host off.
+//!   A network that is removed over Matter is removed from the host when the commissioning
+//!   that removed it completes. A network that was added and never joined is not kept.
+//!   The password is a secret from the moment it is decoded: it is in no log, no error and
+//!   no debug output, and the name of a network is in no log at `info` or above. A
+//!   connection of the host that the node did not make is never changed or removed. A node
+//!   that was given nothing says [`HostWifiSetup::Off`].
 //!
 //! [`EndpointDescription::initial_values`]: crate::EndpointDescription::initial_values
 //! [`EndpointDescription::groups`]: crate::EndpointDescription::groups
@@ -118,6 +146,9 @@ use crate::description::EndpointDescription;
 #[cfg(doc)]
 use crate::description::SemanticTag;
 use crate::error::Error;
+use crate::host_wifi::HostWifiState;
+#[cfg(doc)]
+use crate::host_wifi::{HostWifi, HostWifiSetup};
 use crate::id::{AttributeId, ClusterId, CommandId, EndpointId, EventId, FabricIndex, VendorId};
 use crate::identity::{Attestation, NetworkConfig, NodeIdentity, NodeRole};
 use crate::secret::Secret;
@@ -372,6 +403,18 @@ pub trait Running: Send + Sync {
     /// [`Error::NotRunning`] after `stop`.
     fn bluetooth_advertising(&self) -> BoxFuture<'_, Result<BluetoothAdvertising, Error>> {
         Box::pin(async { Ok(BluetoothAdvertising::Off) })
+    }
+
+    /// Where the node stands with the Wi-Fi of its host.
+    ///
+    /// The default is [`HostWifiState::OFF`]: an engine that sets up no Wi-Fi needs no
+    /// change, and neither does a product that never asks.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotRunning`] after `stop`.
+    fn host_wifi(&self) -> BoxFuture<'_, Result<HostWifiState, Error>> {
+        Box::pin(async { Ok(HostWifiState::OFF) })
     }
 
     /// The limits of the engine; the same as [`Engine::capabilities`].

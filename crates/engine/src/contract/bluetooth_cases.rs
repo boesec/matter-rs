@@ -1,7 +1,8 @@
 //! The cases of the engine contract suite about advertising over Bluetooth.
 //!
-//! They pin the rule "advertising over Bluetooth follows the commissioning window" of the
-//! [`engine`](crate::engine) module. An engine that has no Bluetooth passes them by saying
+//! They pin the rule "advertising over Bluetooth follows the commissioning window and the
+//! network of the host" of the [`engine`](crate::engine) module. The host of the engine
+//! they run on has no network, except where a case gives it one. An engine that has no Bluetooth passes them by saying
 //! so: its [`EngineUnderTest::advertising`] is `None`, and what is left to check is that it
 //! reports [`BluetoothAdvertising::Off`].
 
@@ -243,6 +244,67 @@ pub fn bluetooth_adapter_that_is_lost_is_named_and_comes_back(eut: &dyn EngineUn
     expect_state(eut, &*node, lost);
     air.plug();
     expect_state(eut, &*node, BluetoothAdvertising::Advertising);
+    stop(eut, &*node);
+    expect_air(eut, air, "after the node stopped", |seen| seen.is_none());
+}
+
+/// Rule "advertising over Bluetooth follows the commissioning window and the network of the
+/// host", the network: a node whose host has a network is not advertised and says why,
+/// and its window is open as ever; when the host loses the network the node is advertised,
+/// and when the network is back it is taken off the air. Without a window the network of
+/// the host changes nothing.
+pub fn bluetooth_advertising_follows_the_network_of_the_host(eut: &dyn EngineUnderTest) {
+    let Some(fixture) = eut.advertising() else {
+        return;
+    };
+    let air = &*fixture.air;
+    let own = eut.identity().discriminator;
+    let window_open = CommissioningState {
+        commissioned: false,
+        window: Some(Window::Basic),
+    };
+
+    // On a network before the node starts.
+    air.set_host_network(true);
+    let node = start_on(eut, &*fixture.engine, eut.storage());
+    expect_state(eut, &*node, BluetoothAdvertising::NotNeeded);
+    assert_eq!(air.advertised(), None);
+    assert_eq!(run(eut, node.commissioning_state()), Ok(window_open));
+
+    // The network goes and comes back while the window is open.
+    air.set_host_network(false);
+    expect_state(eut, &*node, BluetoothAdvertising::Advertising);
+    expect_air(eut, air, "the host lost its network", |seen| {
+        seen == Some(own)
+    });
+    air.set_host_network(true);
+    expect_state(eut, &*node, BluetoothAdvertising::NotNeeded);
+    expect_air(eut, air, "the host has a network again", |seen| {
+        seen.is_none()
+    });
+    assert_eq!(run(eut, node.commissioning_state()), Ok(window_open));
+
+    // An adapter nobody uses is nobody's business.
+    air.unplug();
+    assert_eq!(
+        run(eut, node.bluetooth_advertising()),
+        Ok(BluetoothAdvertising::NotNeeded)
+    );
+    air.plug();
+
+    // Without a window there is nothing to advertise, network or not.
+    close(eut, &*node);
+    expect_state(eut, &*node, BluetoothAdvertising::Idle);
+    air.set_host_network(false);
+    assert_eq!(
+        run(eut, node.bluetooth_advertising()),
+        Ok(BluetoothAdvertising::Idle)
+    );
+    open(eut, &*node, Window::Basic);
+    expect_state(eut, &*node, BluetoothAdvertising::Advertising);
+    expect_air(eut, air, "a window on a host without a network", |seen| {
+        seen == Some(own)
+    });
     stop(eut, &*node);
     expect_air(eut, air, "after the node stopped", |seen| seen.is_none());
 }

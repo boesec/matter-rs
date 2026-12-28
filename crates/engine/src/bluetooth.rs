@@ -3,12 +3,12 @@
 //!
 //! Bluetooth is optional in every engine. A controller uses it to find and commission devices
 //! that are not on the network yet (the feature `controller` has the rest of that). A node
-//! uses it to be found: while its commissioning window is open it advertises, and a
-//! commissioner in radio range connects and sets up the passcode session over Bluetooth.
-//! The node is on the network already, so everything after that session runs over the
-//! network as with any other commissioning. Whether a node advertises is a setting of the
-//! engine, off unless the product turns it on; [`Running::bluetooth_advertising`] says what
-//! comes of it.
+//! uses it to be found while its host has no network: while its commissioning window is
+//! open it advertises, and a commissioner in radio range connects, sets up the passcode
+//! session over Bluetooth and gives the host a network (see `host_wifi`). A host that has
+//! a network is found there, and its node advertises nothing. Whether a node advertises is
+//! a setting of the engine, off unless the product turns it on;
+//! [`Running::bluetooth_advertising`] says what comes of it.
 //!
 //! [`Running::bluetooth_advertising`]: crate::Running::bluetooth_advertising
 
@@ -78,10 +78,9 @@ impl fmt::Display for BluetoothFault {
 
 /// What a node does about announcing itself over Bluetooth.
 ///
-/// The node advertises while a commissioning window is open and never otherwise, whoever
-/// opened the window and with whichever passcode. Bluetooth is one more way to find the
-/// node, never the only one: whatever this says, the node is found and commissioned over
-/// the network as before.
+/// The node advertises while a commissioning window is open and its host has no network,
+/// and never otherwise, whoever opened the window and with whichever passcode. Whatever
+/// this says, a node whose host has a network is found and commissioned there as before.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum BluetoothAdvertising {
@@ -90,6 +89,9 @@ pub enum BluetoothAdvertising {
     Off,
     /// No commissioning window is open, so nothing is advertised.
     Idle,
+    /// A commissioning window is open and the host has a network: the node is found
+    /// there, and nothing is advertised over Bluetooth.
+    NotNeeded,
     /// A commissioning window is open and the node advertises it.
     Advertising,
     /// A commissioner is connected over Bluetooth. Nothing is advertised meanwhile: the
@@ -108,6 +110,7 @@ impl BluetoothAdvertising {
         match self {
             Self::Off => "off",
             Self::Idle => "idle",
+            Self::NotNeeded => "not-needed",
             Self::Advertising => "advertising",
             Self::Connected => "connected",
             Self::Unavailable(_) => "unavailable",
@@ -120,6 +123,7 @@ impl fmt::Display for BluetoothAdvertising {
         match self {
             Self::Off => f.write_str("the node does not advertise over Bluetooth"),
             Self::Idle => f.write_str("no commissioning window is open"),
+            Self::NotNeeded => f.write_str("the host has a network; the node is found there"),
             Self::Advertising => f.write_str("the node advertises over Bluetooth"),
             Self::Connected => f.write_str("a commissioner is connected over Bluetooth"),
             Self::Unavailable(fault) => write!(f, "the node cannot advertise: {fault}"),
@@ -164,6 +168,11 @@ mod tests {
     fn advertising_states_are_named_and_carry_their_fault() {
         assert_eq!(BluetoothAdvertising::Off.name(), "off");
         assert_eq!(BluetoothAdvertising::Idle.name(), "idle");
+        assert_eq!(BluetoothAdvertising::NotNeeded.name(), "not-needed");
+        assert_eq!(
+            BluetoothAdvertising::NotNeeded.to_string(),
+            "the host has a network; the node is found there"
+        );
         assert_eq!(BluetoothAdvertising::Advertising.name(), "advertising");
         assert_eq!(BluetoothAdvertising::Connected.name(), "connected");
         let lost = BluetoothAdvertising::Unavailable(BluetoothFault::NoAdapter);

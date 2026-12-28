@@ -27,6 +27,9 @@
 //!   writes, invokes and subscribes on them, `ControllerEvent`s come back. An engine that is no
 //!   controller says so through `Engine::controller`. A build without the feature contains
 //!   nothing of it.
+//! - **The Wi-Fi of the host**: [`HostWifi`] is the network service of the host as a node
+//!   needs it to be given a Wi-Fi network by its commissioner, [`HostWifiState`] what a
+//!   node says about it.
 //! - **Errors** ([`Error`]) and the [`Secret`] wrapper for passcodes, keys and pairing codes.
 //! - **The fake engine** [`testing::FakeEngine`] behind the `testing` feature, for testing
 //!   product code without a Matter stack.
@@ -189,6 +192,7 @@ pub mod controller;
 mod description;
 pub mod engine;
 mod error;
+pub mod host_wifi;
 mod id;
 mod identity;
 mod secret;
@@ -219,6 +223,10 @@ pub use engine::{
     descriptor, groups,
 };
 pub use error::Error;
+pub use host_wifi::{
+    HostWifi, HostWifiSetup, HostWifiState, JoinedWifi, MAX_SSID_LEN, MAX_WIFI_SECRET_LEN,
+    WifiBand, WifiCredentials, WifiFault, WifiLimits, WifiNetwork, WifiSecurity,
+};
 pub use id::{
     AttributeId, ClusterId, CommandId, DeviceTypeId, EndpointId, EventId, FabricIndex, ProductId,
     ROOT_ENDPOINT, VendorId,
