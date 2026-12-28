@@ -496,6 +496,18 @@ mod tests {
                 ("minimal-controller", false, false, vec!["role-controller"]),
                 ("full-bridge", false, true, vec![]),
                 ("controller", false, true, vec!["role-controller"]),
+                (
+                    "release-package",
+                    false,
+                    true,
+                    vec![
+                        "role-controller",
+                        "ble",
+                        "host-wifi",
+                        "ble-proxy",
+                        "thread-radio"
+                    ]
+                ),
             ]
         );
 
@@ -550,6 +562,7 @@ mod tests {
             "minimal-controller",
             "full-bridge",
             "controller",
+            "release-package",
         ] {
             for target in std::iter::once(&footprint.host_target).chain(&footprint.cross_targets) {
                 assert!(
@@ -576,7 +589,16 @@ mod tests {
             .iter()
             .map(|profile| profile.mode.as_deref())
             .collect();
-        assert_eq!(modes, [None, Some("controller"), None, Some("controller")]);
+        assert_eq!(
+            modes,
+            [
+                None,
+                Some("controller"),
+                None,
+                Some("controller"),
+                Some("controller")
+            ]
+        );
 
         // The scale case: memory of the example and of the full bridge, on the host only.
         let host = &footprint.host_target;
@@ -595,7 +617,7 @@ mod tests {
                 ("onoff_node-scale", host.as_str(), Metric::HeapPeak),
             ]
         );
-        assert_eq!(plan.len(), 4 * 3 + 4 * 2 + 4 + 5);
-        assert_eq!(super::plan(&footprint, false).len(), 4 * 3 + 4 + 5);
+        assert_eq!(plan.len(), 5 * 3 + 5 * 2 + 4 + 5);
+        assert_eq!(super::plan(&footprint, false).len(), 5 * 3 + 4 + 5);
     }
 }
