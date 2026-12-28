@@ -44,7 +44,7 @@ def run_command(
     args: tuple[str, ...] | list[str],
     *,
     name: str,
-    host_network: bool = True,
+    network: str = "host",
     interactive: bool = False,
     mounts: tuple[tuple[str, str, bool], ...] = (),
     env: dict[str, str] | None = None,
@@ -55,11 +55,10 @@ def run_command(
     """Build a ``docker run --rm`` command line.
 
     ``mounts`` are ``(source, target, read_only)`` triples; a source that is not an absolute path
-    is a named volume. ``security_opts`` are passed as ``--security-opt`` values.
+    is a named volume. ``security_opts`` are passed as ``--security-opt`` values. ``network`` is
+    ``host`` or a network made with :func:`create_network`.
     """
-    command: list[str] = ["docker", "run", "--rm", "--name", name]
-    if host_network:
-        command += ["--network", "host"]
+    command: list[str] = ["docker", "run", "--rm", "--name", name, "--network", network]
     if interactive:
         command.append("-i")
     for option in security_opts:
@@ -107,6 +106,27 @@ def signal_container(name: str, signal: str) -> None:
 def remove_container(name: str) -> None:
     subprocess.run(
         ["docker", "rm", "-f", name],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+        timeout=60,
+    )
+
+
+def create_network(name: str, interface: str, subnet: str) -> None:
+    """Make a bridge network whose containers have an IPv6 address of ``subnet`` each, beside
+    an IPv4 address of Docker's choice. ``interface`` is what the host calls its end of it: a
+    program of the host that uses this interface is on one link with the containers."""
+    command = ["docker", "network", "create", "--driver", "bridge", "--ipv6", "--subnet", subnet]
+    command += ["--opt", f"com.docker.network.bridge.name={interface}", name]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=60, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(f"making the network {name} failed: {result.stderr.strip()}")
+
+
+def remove_network(name: str) -> None:
+    subprocess.run(
+        ["docker", "network", "rm", name],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         check=False,

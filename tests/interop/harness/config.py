@@ -231,6 +231,7 @@ class HarnessConfig:
         discriminator: int,
         product_id: int,
         script: str = "device.mjs",
+        network: str = "host",
     ) -> DutSpec:
         """A matter.js device in its container, with its state in a named volume: the on/off
         light, or what ``script`` of the image is."""
@@ -241,7 +242,7 @@ class HarnessConfig:
             "run",
             "--rm",
             "--network",
-            "host",
+            network,
             "--name",
             container,
             "-v",
@@ -277,8 +278,9 @@ class HarnessConfig:
             product_id=self.product_id,
         )
 
-    def controlled_matterjs(self, port: int = CONTROLLED_MATTERJS_PORT) -> ControlledDevice:
-        """A second matter.js light, for the controller under test alone.
+    def controlled_matterjs(self, port: int = CONTROLLED_MATTERJS_PORT, network: str = "host") -> ControlledDevice:
+        """A second matter.js light, for the controller under test alone, on the Docker network
+        ``network``.
 
         Its default port is the one chip-tool binds as a commissioner: a scenario that runs
         both at once gives the light another one."""
@@ -288,6 +290,7 @@ class HarnessConfig:
             port=port,
             discriminator=CONTROLLED_MATTERJS_DISCRIMINATOR,
             product_id=CONTROLLED_MATTERJS_PRODUCT_ID,
+            network=network,
         )
         return ControlledDevice(
             spec=spec,
@@ -328,10 +331,12 @@ class HarnessConfig:
         component: str = "controlled-all-clusters",
         port: int = CONTROLLED_ALL_CLUSTERS_PORT,
         discriminator: int = CONTROLLED_ALL_CLUSTERS_DISCRIMINATOR,
+        network: str = "host",
     ) -> ControlledDevice:
         """The ``chip-all-clusters-app`` of the certification image, for the controller under test.
 
-        It runs on the host network like every counterpart. The D-Bus socket is mounted as for
+        It runs on the host network like every counterpart, unless ``network`` names one of
+        Docker's. The D-Bus socket is mounted as for
         the other programs of that image, for a build that announces itself through the host's
         Avahi daemon; a build with its own mDNS responder does not use it. Its state lives in a
         named volume; its on/off light is endpoint 1.
@@ -352,6 +357,7 @@ class HarnessConfig:
                 "/state/kvs",
             ),
             name=container,
+            network=network,
             mounts=(
                 (self.dbus_socket, self.dbus_socket, False),
                 (volume, "/state", False),

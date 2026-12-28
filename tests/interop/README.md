@@ -654,6 +654,15 @@ takes everything the controller writes; that it switches is not expected and not
 | `test_a_removed_node_is_in_no_group` | the other device is removed from the controller and is a member of no group; the group it shared with the listener has a new key, the listener is `done` again and still switches. Deleting a group needs the confirmation |
 | `test_service_logged_no_secret` | the `debug` log of the service holds no passcode, pairing code or token |
 
+`scenarios/test_service_controller_groups_addresses.py` shows what the host network cannot: one
+command that switches both. Both devices are on a bridge network of Docker, each with an address
+of its own and on port 5540, and the service on the host serves the host's end of that bridge
+(`[network] interface`).
+
+| Test | What it proves |
+|---|---|
+| `test_one_group_command_switches_two_makes_on_addresses_of_their_own` | the matter.js light and the all-clusters app are members of one group; `on`, `off` and `toggle` are one message each, and both devices report the new state every time |
+
 The devices log what they are sent, at their own `debug` level: the log of the matter.js light
 in `logs/` contains the key of a group as the device received it. It is a random key of a
 fabric that exists for one run.
