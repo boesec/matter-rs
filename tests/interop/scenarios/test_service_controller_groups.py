@@ -91,7 +91,7 @@ WAIT = 60
 # What a light that must not follow a command is watched for: several reports.
 QUIET = 3 * MAX_INTERVAL
 
-ROOT = 0
+GROUPS_CLUSTER = 0x0004
 ON_OFF_CLUSTER = 0x0006
 ON_OFF_ATTRIBUTE = 0x0000
 
@@ -358,15 +358,26 @@ def test_both_makes_take_a_group_and_one_command_switches_it(world: World) -> No
     world.wait_light(True)
 
 
+def without_groups(world: World, member: Member) -> int:
+    """An endpoint of the device that does not serve the Groups cluster. Which one that is
+    differs: the root endpoint of the matter.js light, not that of the all-clusters app."""
+    assert member.node is not None
+    for entry in world.operator.node(member.node)["endpoints"]:
+        if GROUPS_CLUSTER not in {cluster["cluster"] for cluster in entry["clusters"]}:
+            return int(entry["endpoint"])
+    pytest.fail(f"every endpoint of the {member.kind} device serves the Groups cluster")
+
+
 def test_an_endpoint_without_groups_is_refused_with_a_reason(world: World) -> None:
-    """The root endpoint of a device serves no groups: it is refused, the reason says why, and
-    the group is as it was."""
+    """An endpoint that serves no groups is refused, the reason says why, and the group is as
+    it was: once on each device, once through each way in."""
     group = group_of(world.both)
     before = world.group(group)
+    listener, other = world.listener, world.other
     with pytest.raises(ControllerFailure) as by_cli:
-        world.cli("add", str(group), str(world.listener.node), "--endpoint", str(ROOT))
+        world.cli("add", str(group), str(listener.node), "--endpoint", str(without_groups(world, listener)))
     with pytest.raises(ControllerFailure) as by_api:
-        world.api("POST", f"/{group}/members", {"node": world.other.node, "endpoint": ROOT})
+        world.api("POST", f"/{group}/members", {"node": other.node, "endpoint": without_groups(world, other)})
     for refused in (by_cli.value, by_api.value):
         assert refused.code == "no_groups_cluster", refused
         assert "Groups" in refused.message, f"the reason does not name the cluster: {refused.message}"
@@ -419,7 +430,8 @@ def test_a_member_that_left_does_not_follow_the_group_any_more(world: World) -> 
     both, later = group_of(world.both), group_of(world.later)
     listener, other = world.listener, world.other
     answer = world.cli("remove", str(both), str(listener.node), "--endpoint", str(listener.light), "--wait", str(WAIT))
-    assert all(entry["node"] != listener.node for entry in answer["members"]), answer
+    left = (listener.node, listener.light)
+    assert all((entry["node"], entry["endpoint"]) != left for entry in answer["members"]), answer
     world.wait_done(both, other)
     wait_for("the device that left has dropped the group", lambda: world.group(both)["leaving"] == [], REPORT_TIMEOUT)
 
