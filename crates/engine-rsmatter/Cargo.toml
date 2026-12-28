@@ -115,6 +115,13 @@ name = "controller_probe"
 required-features = ["controller"]
 test = true
 
+# Runs the contract suite of the Wi-Fi backends against the real NetworkManager of a virtual
+# machine with simulated radios (`scripts/vm/host-wifi-lab.sh`). It refuses to run anywhere
+# else.
+[[example]]
+name = "host_wifi_lab"
+required-features = ["host-wifi-nm"]
+
 # Sends a command for a group to a node that listens on the Matter port, which only one node
 # of a network of its own can: a test binary of its own.
 [[test]]

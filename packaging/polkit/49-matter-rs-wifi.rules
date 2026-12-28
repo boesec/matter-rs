@@ -1,0 +1,16 @@
+// Lets the service set up the Wi-Fi of this machine through NetworkManager while it is paired
+// over Bluetooth (`[bluetooth] host_wifi`): the user `matter-rs`, and nobody else, may scan,
+// make a connection for the whole system and switch connections. The service runs without any
+// other privilege. Remove this file to take the rights away; the service then says which
+// ones it lacks and sets up no Wi-Fi.
+polkit.addRule(function(action, subject) {
+    if (subject.user !== "matter-rs") {
+        return polkit.Result.NOT_HANDLED;
+    }
+    if (action.id === "org.freedesktop.NetworkManager.settings.modify.system" ||
+        action.id === "org.freedesktop.NetworkManager.network-control" ||
+        action.id === "org.freedesktop.NetworkManager.wifi.scan") {
+        return polkit.Result.YES;
+    }
+    return polkit.Result.NOT_HANDLED;
+});
