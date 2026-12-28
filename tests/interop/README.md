@@ -42,7 +42,7 @@ uploads `logs/` as an artefact.
 | `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_engine_restart.py` those of a node that restarts, `test_scale.py` the scenarios with several hundred bridged devices, `test_controller.py`, `test_controller_attestation.py` and `test_controller_subscriptions.py` the scenarios of the engine's controller, `test_controller_registry.py` those of the controller's node registry, `test_controller_bluetooth.py` the commissioning over Bluetooth, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios, `test_service_own_product.py` those of the service as a product of one's own, `test_groups.py` the group scenarios of the bridge, `test_second_fabric.py` those of a second fabric over an existing session, `test_service_controller.py`, `test_service_controller_admins.py`, `test_service_controller_adapters.py`, `test_service_controller_readings.py`, `test_service_controller_scale.py`, `test_service_controller_bluetooth.py`, `test_service_controller_lent_radio.py` and `test_service_controller_thread.py` those of the service in controller mode |
 | `probes/` | Programs that run inside the certification image on connectedhomeip's Python controller (`second_fabric.py`) |
 | `selftest/test_*.py` | Tests of the harness itself; run without Docker |
-| `thread-radio/` | The Thread radio of the machine, end to end: one scenario of its own in a podman container with systemd, the border router agent and OpenThread's simulated radio; not part of the pytest run, see [`thread-radio/README.md`](thread-radio/README.md) |
+| `thread-radio/` | The Thread radio of the machine, end to end: one scenario of its own in a podman container with systemd, the border router agent and OpenThread's simulated radio, and optionally a Matter device of connectedhomeip on that Thread network (`thread-radio/chip-device/` builds it); not part of the pytest run, see [`thread-radio/README.md`](thread-radio/README.md) |
 | `containers/images.toml` | Every image with tag and digest; the harness pulls by digest |
 | `containers/matterjs/` | `Dockerfile`, `package.json`, `package-lock.json`, `device.mjs` (the matter.js light), `measuring-plug.mjs` (a matter.js plug with power and energy readings) and `group-controller.mjs` (a matter.js controller that forms a group and switches it) of the matter.js image |
 | `pics/` | Hand-written PICS files, one per DUT (`matterjs-onoff.pics`, `engine-onoff-node.pics`, `service-bridge-groups.pics`) |
@@ -362,16 +362,15 @@ harness holds as `LAMP_THREAD_DATASET` (a self-test compares it with the engine'
 router: once it was given its dataset it is reached over the network of the machine. The way
 of a dataset from the import through the store and the engine over Bluetooth to a device that
 checks it is covered, and the commissioning to its end; that a device on a Thread mesh is
-reached through a border router is not. connectedhomeip tests that with `bluezoo`, an
-`otbr-agent` on a simulated radio (`ot-rcp`) and a Linux example application built with an
-embedded simulated OpenThread node (`--thread-node-id`). The pinned certification image has no
-such application: its examples know Thread only as `--thread`, which needs a second
-`otbr-agent` for the device and does not register the device with the border router's SRP
-server. A scenario of that kind needs a build of connectedhomeip of its own (about 30 to 60
-minutes on a hosted runner without a cache) and a border router built for the runner; it is
-not part of this harness. What the service says when a border router or the route to the
-Thread network is missing is tested in the service's own test suite against a described
-local network.
+reached through a border router is not. That is shown by the scenario in
+[`thread-radio/`](thread-radio/README.md) when it runs with a device: an example application
+of connectedhomeip with a simulated Thread radio joins the network the service's own border
+router formed, is commissioned over the same Bluetooth mock and switched through the border
+router. The pinned certification image has no such application, so that scenario builds one
+from the pinned sources; it runs in the workflow *Thread device*, weekly and when the Thread or
+Bluetooth path changes, not with this harness. What the service says when a border router or
+the route to the Thread network is missing is tested in the service's own test suite against a
+described local network.
 
 The binary is `INTEROP_SERVICE_DUT`, which must then have been built with
 `--features role-controller,mgmt-api,ble,thread`; without the variable the fixture builds it.

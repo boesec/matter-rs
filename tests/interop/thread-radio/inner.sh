@@ -14,6 +14,9 @@ object=/io/openthread/BorderRouter/wpan0
 # Everything the command line of matter-rs says in this test, to look for keys in at the end.
 said=/tmp/said
 : >"$said"
+# With a Matter device (run.sh --device) the steps of device.sh are part of the run.
+device=no
+[ ! -e /opt/chip-device ] || device=yes
 
 step() { echo "== $*"; }
 fail() {
@@ -97,6 +100,11 @@ node_state_in() {
     [[ " $* " == *" $seen "* ]]
 }
 
+if [ "$device" = yes ]; then
+    # shellcheck source=tests/interop/thread-radio/device.sh
+    . /opt/device.sh
+fi
+
 step "wait for the system"
 wait_for 60 "the system bus" busctl status
 [ -d /run/systemd/system ] || fail "systemd is not running"
@@ -128,6 +136,10 @@ sed -i 's/^level = "info".*/level = "debug"/' "$config"
     echo 'device = "/dev/ttyRCP0"'
     echo 'backbone = "infra0"'
 } >>"$config"
+if [ "$device" = yes ]; then
+    device_configure
+    device_machine
+fi
 matter-rs validate "$config" >/dev/null || fail "the configuration is refused"
 # The file as it is after the service saved it: its own, and no other user's to read. The unit of
 # the agent must read it all the same.
@@ -141,7 +153,9 @@ radio_is .role null || fail "a role is invented: $(radio .role)"
 thread radio | grep -q "cannot be used" || fail "the text does not say that the radio cannot be used"
 cli nodes --state-dir "$state" status | grep -q "thread radio: cannot be used" \
     || fail "the state of the controller does not name the radio"
-journalctl --no-pager -u "$service_unit" | grep -q "Thread radio: .*(agent-not-installed)" \
+# (Without -q: a grep that ends at its first match would end journalctl before it has written
+# everything, and that counts as a failure of the pipeline.)
+journalctl --no-pager -u "$service_unit" | grep "Thread radio: .*(agent-not-installed)" >/dev/null \
     || fail "the log does not name the missing agent"
 
 step "matter-rs runs as its own user without any capability"
@@ -275,6 +289,8 @@ address="$(node_address)"
 wait_for 60 "an answer of the node to this machine" ping -6 -c 1 -W 2 "$address"
 wait_for 120 "an answer of the node to the local network" nsenter --net=/run/netns/lan ping -6 -c 1 -W 2 "$address"
 
+[ "$device" = no ] || device_joins
+
 step "after a restart of both services the radio is on the same network"
 systemctl restart "$agent_unit" "$service_unit"
 wait_for 60 "the controller" controller_answers
@@ -283,6 +299,7 @@ wait_for 120 "the radio to be attached again" role_in leader router child
 radio_is .network.known_as house || fail "known as $(radio .network.known_as) after the restart"
 [ "$(thread --json list | jq '.networks | length')" = 1 ] || fail "networks after the restart"
 wait_for 240 "an answer of the node to the local network after the restart" lan_reaches_node
+[ "$device" = no ] || device_after_restart
 
 step "an agent that crashes is named, the controller goes on, and the agent comes back"
 kill -SEGV "$(main_pid "$agent_unit")"
@@ -305,6 +322,8 @@ wait_for 240 "the radio to be attached" role_in leader router child
 [ "$(tlv 5)" = "$key" ] || fail "joined another network"
 radio_is .network.known_as house || fail "known as $(radio .network.known_as) after the join"
 wait_for 240 "the radio and the node to hear each other again" has_neighbour
+
+[ "$device" = no ] || device_secrets
 
 step "no key in a log, an answer, an argument or the environment of a process"
 journalctl --sync

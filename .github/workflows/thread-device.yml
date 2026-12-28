@@ -1,0 +1,197 @@
+# A Matter device on the Thread network of the service's own border router: the scenario of
+# tests/interop/thread-radio with a device (run.sh --device). The device is an example
+# application of connectedhomeip with a simulated Thread radio, built here from pinned sources,
+# which takes most of an hour without a cache. So this is not part of the workflow Interop: it
+# runs once a week, by hand, and when the Thread or Bluetooth path of the service or the scenario
+# itself changes. See tests/interop/thread-radio/README.md.
+name: Thread device
+
+on:
+  schedule:
+    # Weekly, Monday 04:41 UTC.
+    - cron: "41 4 * * 1"
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/thread-device.yml
+      - tests/interop/thread-radio/**
+      - packaging/otbr/**
+      - crates/thread-radio/**
+      - crates/controller/src/thread/**
+      - crates/matter-rs/src/thread_agent.rs
+      - crates/matter-rs/src/controller/thread.rs
+      - crates/matter-rs/src/controller/thread/**
+      - crates/engine-rsmatter/src/ble.rs
+      - crates/engine-rsmatter/src/ble/**
+      - crates/engine-rsmatter/src/controller/bluetooth.rs
+      - crates/config/src/load/bluetooth.rs
+      - crates/config/src/load/thread.rs
+  pull_request:
+    paths:
+      - .github/workflows/thread-device.yml
+      - tests/interop/thread-radio/**
+      - packaging/otbr/**
+      - crates/thread-radio/**
+      - crates/controller/src/thread/**
+      - crates/matter-rs/src/thread_agent.rs
+      - crates/matter-rs/src/controller/thread.rs
+      - crates/matter-rs/src/controller/thread/**
+      - crates/engine-rsmatter/src/ble.rs
+      - crates/engine-rsmatter/src/ble/**
+      - crates/engine-rsmatter/src/controller/bluetooth.rs
+      - crates/config/src/load/bluetooth.rs
+      - crates/config/src/load/thread.rs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # Pinned tools of the cross builds, the same as in release.yml, footprint.yml and interop.yml.
+  ZIGLANG_VERSION: 0.15.2
+  CARGO_ZIGBUILD_VERSION: 0.23.4
+  TARGET: x86_64-unknown-linux-musl
+  # The service as the job `thread-radio` of the workflow Interop builds it, so the two share
+  # their build cache: what the release packages contain on top of the default features, and
+  # the radio. The MQTT adapter is a default feature.
+  FEATURES: role-controller,ble,ble-proxy,thread-radio
+  # The machine of the scenario: Debian 13, by digest.
+  SCENARIO_BASE: docker.io/library/debian:trixie@sha256:a6a49c76a9f57125e5351d1fabd20e68b6ee5a0d4a2346dc95e793f240f081c9
+
+jobs:
+  thread-device:
+    name: Thread device scenario
+    # The device and the border router agent are built for x86_64 only.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Lint the scripts
+        run: shellcheck -x tests/interop/thread-radio/*.sh tests/interop/thread-radio/chip-device/*.sh
+
+      # The device changes only with its pins and its build scripts. The cache holds the one
+      # stripped program, not the sources or the build tree.
+      - name: Restore the device
+        id: device-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: dist-device
+          key: thread-device-amd64-${{ hashFiles('tests/interop/thread-radio/chip-device/**') }}
+
+      # The sources and the build tree take several GB: they go where the runner has most room.
+      - name: Build the device from the pinned sources
+        if: steps.device-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          df -h / /mnt || true
+          place="$RUNNER_TEMP"
+          if mountpoint -q /mnt && [ "$(df --output=avail /mnt | tail -n 1)" -gt "$(df --output=avail "$RUNNER_TEMP" | tail -n 1)" ]; then
+            place=/mnt
+          fi
+          export CHIP_DEVICE_WORK="$place/chip-device"
+          sudo mkdir -p "$CHIP_DEVICE_WORK"
+          sudo chown "$(id -u):$(id -g)" "$CHIP_DEVICE_WORK"
+          started=$(date +%s)
+          tests/interop/thread-radio/chip-device/build.sh dist-device
+          echo "DEVICE_BUILD_SECONDS=$(($(date +%s) - started))" >> "$GITHUB_ENV"
+          du -sh "$CHIP_DEVICE_WORK" dist-device
+          df -h / /mnt || true
+
+      - name: Save the device
+        if: steps.device-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: dist-device
+          key: ${{ steps.device-cache.outputs.cache-primary-key }}
+
+      # The same key as in the workflow Interop, which builds the same package.
+      - name: Restore the agent package and the simulated radios
+        id: otbr-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: dist-otbr
+          key: thread-radio-otbr-amd64-${{ hashFiles('packaging/otbr/**') }}
+
+      - name: Build the agent package from the pinned sources
+        if: steps.otbr-cache.outputs.cache-hit != 'true'
+        run: packaging/otbr/build.sh amd64 dist-otbr
+
+      - name: Save the agent package and the simulated radios
+        if: steps.otbr-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: dist-otbr
+          key: ${{ steps.otbr-cache.outputs.cache-primary-key }}
+
+      # rustup reads rust-toolchain.toml; the x86_64 musl target is not in it.
+      - name: Install toolchain
+        run: |
+          rustup toolchain install
+          rustup target add "$TARGET"
+
+      - name: Cache cargo registry and build output
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: thread-radio-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: thread-radio-
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install zig
+        run: |
+          python -m pip install "ziglang==${ZIGLANG_VERSION}"
+          python -m ziglang version
+
+      - name: Restore cargo-zigbuild
+        id: cargo-zigbuild-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cargo/bin/cargo-zigbuild
+          key: cargo-zigbuild-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_ZIGBUILD_VERSION }}
+
+      - name: Install cargo-zigbuild
+        if: steps.cargo-zigbuild-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked cargo-zigbuild --version "$CARGO_ZIGBUILD_VERSION"
+
+      - name: Save cargo-zigbuild
+        if: steps.cargo-zigbuild-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cargo/bin/cargo-zigbuild
+          key: ${{ steps.cargo-zigbuild-cache.outputs.cache-primary-key }}
+
+      - name: Build the service with the Thread radio and Bluetooth
+        run: cargo zigbuild --release --locked -p matter-rs --features "$FEATURES" --target "$TARGET"
+
+      - name: Run the scenario with the device in a Debian container with systemd
+        run: |
+          set -euo pipefail
+          chmod +x dist-otbr/ot-rcp-amd64 dist-otbr/ot-cli-ftd-amd64 dist-device/chip-all-clusters-app-amd64
+          cat dist-device/chip-all-clusters-app-amd64.commit
+          started=$(date +%s)
+          tests/interop/thread-radio/run.sh --device dist-device/chip-all-clusters-app-amd64 \
+            "target/$TARGET/release/matter-rs" dist-otbr/matter-rs-otbr_*_amd64.deb \
+            dist-otbr/ot-rcp-amd64 dist-otbr/ot-cli-ftd-amd64 "$SCENARIO_BASE"
+          echo "SCENARIO_SECONDS=$(($(date +%s) - started))" >> "$GITHUB_ENV"
+
+      - name: Write the step summary
+        if: always()
+        run: |
+          {
+            echo "## Thread device scenario"
+            echo
+            echo "Device: cache hit \`${{ steps.device-cache.outputs.cache-hit }}\`, build ${DEVICE_BUILD_SECONDS:-0} s, $(du -sh dist-device 2>/dev/null | cut -f 1)."
+            echo "Scenario: ${SCENARIO_SECONDS:-?} s."
+          } >> "$GITHUB_STEP_SUMMARY"
