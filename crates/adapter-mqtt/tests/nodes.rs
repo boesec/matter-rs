@@ -138,6 +138,50 @@ fn the_items_carry_the_units_of_the_device_mappings() {
 }
 
 #[test]
+fn a_number_reads_the_same_in_whatever_width_the_device_sent_it() {
+    // A device may send a number in a wider encoding than it needs; the items read the number.
+    let wide = state(
+        &[
+            DeviceKind::OccupancySensor,
+            DeviceKind::WindowCovering,
+            DeviceKind::Thermostat,
+            DeviceKind::DimmableLight,
+        ],
+        &[
+            (1, Attribute::Occupancy, Value::U64(1)),
+            (2, Attribute::CoveringOperationalStatus, Value::U64(0b01)),
+            (2, Attribute::LiftPosition, Value::U64(2500)),
+            (3, Attribute::LocalTemperature, Value::I64(-150)),
+            (3, Attribute::SystemMode, Value::U64(4)),
+            (3, Attribute::ThermostatRunningState, Value::U64(0b10)),
+            (4, Attribute::CurrentLevel, Value::U64(254)),
+        ],
+    );
+    assert_eq!(
+        published(&wide)[1..],
+        [
+            item("nodes/hall/1/occupancy", json!(true)),
+            item("nodes/hall/2/moving", json!("opening")),
+            item("nodes/hall/2/position", json!(2500)),
+            item("nodes/hall/3/local_temperature", json!(-150)),
+            item("nodes/hall/3/system_mode", json!("heat")),
+            item("nodes/hall/3/running_state", json!("cooling")),
+            item("nodes/hall/4/level", json!(254)),
+        ]
+    );
+
+    // A number beyond what any item holds is not published, and a signed number is no bitmap.
+    let odd = state(
+        &[DeviceKind::DimmableLight, DeviceKind::OccupancySensor],
+        &[
+            (1, Attribute::CurrentLevel, Value::U64(u64::MAX)),
+            (2, Attribute::Occupancy, Value::I64(1)),
+        ],
+    );
+    assert_eq!(published(&odd)[1..], []);
+}
+
+#[test]
 fn a_set_topic_names_node_endpoint_and_item() {
     let set = nodes::parse_set_topic("hall/12/on_off").expect("a set topic");
     assert_eq!(

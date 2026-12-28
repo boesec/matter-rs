@@ -174,6 +174,9 @@ impl ValueType {
     }
 
     /// The number of an attribute value of this type; `None` for null or a mismatch.
+    ///
+    /// A device may send a number in any width. A 64-bit one counts when it fits 32 bits,
+    /// far beyond what any item holds.
     #[must_use]
     pub fn number_of(self, value: &Value) -> Option<f64> {
         match value {
@@ -184,6 +187,8 @@ impl ValueType {
             Value::U32(n) => Some(f64::from(*n)),
             Value::I32(n) => Some(f64::from(*n)),
             Value::I8(n) => Some(f64::from(*n)),
+            Value::U64(n) => u32::try_from(*n).ok().map(f64::from),
+            Value::I64(n) => i32::try_from(*n).ok().map(f64::from),
             _ => None,
         }
     }
