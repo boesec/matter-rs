@@ -285,6 +285,41 @@ fn table() -> Vec<Entry> {
             post(controller::thread::routers),
         ),
     ]);
+    // The Thread radio of this machine: its state, what is around it, and the three requests
+    // that change its network.
+    #[cfg(feature = "thread-radio")]
+    table.extend([
+        entry(
+            "/controller/thread/radio",
+            Method::GET,
+            Access::Token,
+            get(controller::thread_radio::state),
+        ),
+        entry(
+            "/controller/thread/radio/survey",
+            Method::POST,
+            Access::Token,
+            post(controller::thread_radio::survey),
+        ),
+        entry(
+            "/controller/thread/radio/form",
+            Method::POST,
+            Access::Token,
+            post(controller::thread_radio::form),
+        ),
+        entry(
+            "/controller/thread/radio/join",
+            Method::POST,
+            Access::Token,
+            post(controller::thread_radio::join),
+        ),
+        entry(
+            "/controller/thread/radio/leave",
+            Method::POST,
+            Access::Token,
+            post(controller::thread_radio::leave),
+        ),
+    ]);
     // The way in for machines that lend their Bluetooth radio is opened and closed by
     // whoever has the token. The route they connect to is not in this table: it has a gate
     // of its own ([`radio`]).
@@ -1111,6 +1146,7 @@ mod tests {
             } else {
                 14
             } + if cfg!(feature = "thread") { 6 } else { 0 }
+                + if cfg!(feature = "thread-radio") { 5 } else { 0 }
         );
         for route in &routes {
             assert!(route.path.starts_with(API_PREFIX), "{route:?}");

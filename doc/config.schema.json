@@ -69,7 +69,7 @@
       "$ref": "#/$defs/BluetoothSection"
     },
     "thread": {
-      "description": "Thread networks: the controller keeps the datasets of the Thread networks its operator\nimports (`matter-rs thread import`) and hands the right one to a Thread device while\nit commissions it over Bluetooth. The section's presence switches that on. The\ndatasets are not part of this file: they hold the network keys and are kept in the\nstate directory. The service has no Thread radio and forms no network; the devices\nare reached through a border router of the network. It needs a build with the Cargo\nfeature `thread`. In bridge mode the section has no effect and the validation says\nso. Changing it takes a restart.",
+      "description": "Thread networks: the controller keeps the datasets of the Thread networks its operator\nimports (`matter-rs thread import`) and hands the right one to a Thread device while\nit commissions it over Bluetooth. The section's presence switches that on. The\ndatasets are not part of this file: they hold the network keys and are kept in the\nstate directory. Without a `[thread.radio]` table the service has no Thread radio and\nforms no network; the devices are reached through a border router of the network. It\nneeds a build with the Cargo feature `thread`. In bridge mode the section has no\neffect and the validation says so. Changing it takes a restart.",
       "$ref": "#/$defs/ThreadSection"
     }
   },
@@ -948,9 +948,64 @@
           "type": "boolean",
           "description": "Whether Thread networks are used. `false` keeps the section and the stored networks\nand switches them off.",
           "default": true
+        },
+        "radio": {
+          "description": "A Thread radio of this machine: a radio stick with a radio co-processor (RCP)\nfirmware, driven by the border router agent `otbr-agent`, which runs beside the service\nas a service of its own (package `matter-rs-otbr`). The unit of the agent reads this\ntable and starts the agent with it; the service asks the agent for its state and\ntells it to form, join or leave a network (`matter-rs thread radio`). Nothing is\nformed or joined by itself. Needs a build with the Cargo feature `thread-radio`.",
+          "$ref": "#/$defs/ThreadRadioSection"
         }
       },
       "description": "Thread networks."
+    },
+    "ThreadRadioSection": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Whether the radio is used. `false` keeps the table; the agent is then not started\nand the service does not ask for it.",
+          "default": true
+        },
+        "device": {
+          "type": "string",
+          "description": "The serial device of the radio stick: an absolute path below `/dev/`, such as\n`\"/dev/ttyACM0\"`. A name below `/dev/serial/by-id/` stays the same when other\ndevices are plugged in. Nothing else is accepted: the agent runs as root and is\ngiven this path.",
+          "minLength": 6,
+          "maxLength": 255
+        },
+        "baudrate": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "The speed of the serial line, which is the one the firmware of the stick is built\nfor. With the wrong one the radio does not answer.",
+          "default": 460800
+        },
+        "flow_control": {
+          "type": "boolean",
+          "description": "Whether the serial line uses hardware flow control (RTS/CTS). Some sticks need it at\ntheir speed; the firmware's description says so.",
+          "default": false
+        },
+        "interface": {
+          "type": "string",
+          "description": "The name of the Thread network interface the agent creates: a lower-case letter,\nthen lower-case letters, digits and `_`, at most 15 bytes. The agent's name on the\nsystem bus ends in it, and the bus policy of the package allows `wpan0`: another\nname needs a policy of your own (see the package's documentation).",
+          "minLength": 1,
+          "maxLength": 15,
+          "default": "wpan0"
+        },
+        "backbone": {
+          "type": "string",
+          "description": "The network interface of the local network the border router serves, such as\n`\"eth0\"`. Without it the agent's unit takes the interface the default route of the\nmachine leaves through at the moment it starts.",
+          "minLength": 1,
+          "maxLength": 15
+        },
+        "forwarding": {
+          "type": "boolean",
+          "description": "Whether the start of the agent lets the kernel forward IPv6 between the interfaces\n(`net.ipv6.conf.all.forwarding`) and keeps the machine accepting the router\nadvertisements of the local network on the backbone interface (`accept_ra = 2`,\nroute information up to /64). A border router needs both. `false` leaves the\nkernel's settings alone, for a machine whose administrator sets them.",
+          "default": true
+        }
+      },
+      "required": [
+        "device"
+      ],
+      "description": "The Thread radio of this machine."
     }
   }
 }

@@ -39,6 +39,11 @@
 //! | `thread_forget` | `name` | that it is forgotten, and the default afterwards |
 //! | `thread_default` | `name` | the default afterwards |
 //! | `thread_routers` | `window_s` (optional, 1 to 30) | the border routers that answered a search |
+//! | `thread_radio` | – | the state of the Thread radio of this machine: the role, the network and the neighbours the border router agent reports, or the named reason it reports nothing |
+//! | `thread_survey` | `window_s` (optional, 1 to 30) | what is around before a network is formed: the IEEE 802.15.4 networks the radio hears, the border routers that answered a search, the state of the radio |
+//! | `thread_form` | `confirm` (must be `true`), `name`, `network_name`, `channel` (all optional) | the new network as it is known now; it is the default |
+//! | `thread_join` | `name` (optional: the default network) | the network the radio joined |
+//! | `thread_leave` | `confirm` (must be `true`) | the network the radio left; it stays known |
 //! | `expose` | `node`, `topic`, `mirrored`, `set`, `bridged` (all optional: what to change), `expected` (optional: an object with the same members, the settings the change was made for) | the same after the change; refused when the settings are not the expected ones |
 //!
 //! An answer is `{"v":1,"ok":<value>}` or `{"v":1,"error":{"code":..,"message":..,..}}`; a
@@ -138,6 +143,13 @@ pub const MAX_BRIDGED_ENDPOINTS: usize = 256;
 
 /// The longest name of a Thread network, in bytes.
 pub const MAX_THREAD_NAME_LEN: usize = 32;
+
+/// The longest network name of a Thread network, in bytes.
+pub const MAX_THREAD_NETWORK_NAME_LEN: usize = 16;
+
+/// The network name of a network the radio forms when the request names none.
+#[cfg(feature = "thread-radio")]
+pub const DEFAULT_THREAD_NETWORK_NAME: &str = "matter-rs";
 
 /// The longest text of a Thread dataset, in bytes: 254 octets as hexadecimal digits, and
 /// room for white space.
@@ -514,6 +526,35 @@ pub enum Request {
         /// How long to listen.
         window: Duration,
     },
+    /// The state of the Thread radio of this machine.
+    ThreadRadio,
+    /// What is around before a network is formed: the IEEE 802.15.4 networks the radio
+    /// hears and the border routers that announce themselves on the local network.
+    ThreadSurvey {
+        /// How long to listen for border routers.
+        window: Duration,
+    },
+    /// Form a new Thread network with the radio of this machine.
+    ThreadForm {
+        /// The name the network is known under; its network name without it.
+        name: Option<String>,
+        /// The network name the Thread network gets; `matter-rs` without it.
+        network_name: Option<String>,
+        /// The channel, 11 to 26; the agent chooses without it.
+        channel: Option<u8>,
+        /// The confirmation. Without it nothing is formed.
+        confirm: bool,
+    },
+    /// Let the radio of this machine join a network that is known.
+    ThreadJoin {
+        /// The name of the network; the default network without it.
+        name: Option<String>,
+    },
+    /// Let the radio of this machine leave its network.
+    ThreadLeave {
+        /// The confirmation. Without it nothing is left.
+        confirm: bool,
+    },
     /// How a node is shown to the outside: its settings, its parts and the endpoints that
     /// are none.
     Exposure(u64),
@@ -581,8 +622,9 @@ pub enum ErrorCode {
     /// The entry is the controller's own fabric, which is not removed as an administrator:
     /// removing the node does that.
     OwnFabric,
-    /// The removal of an administrator came without its confirmation: the vendor id and the
-    /// fabric id of the entry.
+    /// A request that needs a confirmation came without it: the removal of an administrator
+    /// without the vendor id and the fabric id of the entry, forming a Thread network or
+    /// leaving one without `confirm`.
     ConfirmationMissing,
     /// The device's entry with this fabric index is not the administrator that was
     /// confirmed: the list changed.
@@ -612,13 +654,23 @@ pub enum ErrorCode {
     ThreadNameTaken,
     /// What was given is no dataset of a Thread network.
     InvalidDataset,
+    /// The Thread radio was asked for, and the service drives none: the build or the
+    /// configuration has no part for it.
+    ThreadRadioNotEnabled,
+    /// The border router agent of the radio cannot be asked or refused; `reason` and the
+    /// message say why.
+    ThreadRadioUnavailable,
+    /// The radio is on a Thread network already: it forms and joins none until it left.
+    ThreadRadioInUse,
+    /// The radio is on no Thread network.
+    ThreadRadioIdle,
     /// Anything else; the message says what.
     Internal,
 }
 
 impl ErrorCode {
     /// Every code.
-    pub const ALL: [ErrorCode; 37] = [
+    pub const ALL: [ErrorCode; 41] = [
         Self::InvalidRequest,
         Self::UnsupportedVersion,
         Self::Forbidden,
@@ -655,6 +707,10 @@ impl ErrorCode {
         Self::UnknownThreadNetwork,
         Self::ThreadNameTaken,
         Self::InvalidDataset,
+        Self::ThreadRadioNotEnabled,
+        Self::ThreadRadioUnavailable,
+        Self::ThreadRadioInUse,
+        Self::ThreadRadioIdle,
         Self::Internal,
     ];
 
@@ -698,6 +754,10 @@ impl ErrorCode {
             Self::UnknownThreadNetwork => "unknown_thread_network",
             Self::ThreadNameTaken => "thread_name_taken",
             Self::InvalidDataset => "invalid_dataset",
+            Self::ThreadRadioNotEnabled => "thread_radio_not_enabled",
+            Self::ThreadRadioUnavailable => "thread_radio_unavailable",
+            Self::ThreadRadioInUse => "thread_radio_in_use",
+            Self::ThreadRadioIdle => "thread_radio_idle",
             Self::Internal => "internal",
         }
     }
@@ -974,6 +1034,24 @@ pub fn check_thread_dataset(text: &str) -> Result<(), Failure> {
 
 /// The `name` member of a request about a Thread network; `None` when it may be left out
 /// and is.
+/// Checks the network name of a Thread network: 1 to 16 bytes, no control characters.
+///
+/// # Errors
+///
+/// [`ErrorCode::InvalidRequest`] for any other text.
+pub fn check_thread_network_name(name: &str) -> Result<(), Failure> {
+    if name.is_empty()
+        || name.len() > MAX_THREAD_NETWORK_NAME_LEN
+        || name.chars().any(char::is_control)
+    {
+        return Err(invalid(format!(
+            "the network name of a Thread network has 1 to {MAX_THREAD_NETWORK_NAME_LEN} bytes \
+             and no control characters"
+        )));
+    }
+    Ok(())
+}
+
 fn thread_name(
     object: &Map<String, Value>,
     key: &str,
@@ -1134,6 +1212,47 @@ pub fn request_from(op: &str, arguments: &Map<String, Value>) -> Result<Request,
                 MAX_ROUTERS_WINDOW,
             )?,
         }),
+        "thread_radio" => Ok(Request::ThreadRadio),
+        "thread_survey" => Ok(Request::ThreadSurvey {
+            window: seconds(
+                arguments,
+                "window_s",
+                DEFAULT_ROUTERS_WINDOW,
+                1,
+                MAX_ROUTERS_WINDOW,
+            )?,
+        }),
+        "thread_form" => {
+            let network_name = match arguments.get("network_name") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(name)) => {
+                    check_thread_network_name(name)?;
+                    Some(name.clone())
+                }
+                Some(_) => return Err(invalid("`network_name` must be a string")),
+            };
+            let channel = match optional_number(arguments, "channel", 26)? {
+                Some(channel @ 11..=26) => u8::try_from(channel).ok(),
+                Some(_) => {
+                    return Err(invalid(
+                        "`channel` must be a channel of the 2.4 GHz band, 11 to 26",
+                    ));
+                }
+                None => None,
+            };
+            Ok(Request::ThreadForm {
+                name: thread_name(arguments, "name", false)?,
+                network_name,
+                channel,
+                confirm: optional_bool(arguments, "confirm")?.unwrap_or(false),
+            })
+        }
+        "thread_join" => Ok(Request::ThreadJoin {
+            name: thread_name(arguments, "name", false)?,
+        }),
+        "thread_leave" => Ok(Request::ThreadLeave {
+            confirm: optional_bool(arguments, "confirm")?.unwrap_or(false),
+        }),
         "exposure" => node(arguments).map(Request::Exposure),
         "expose" => Ok(Request::Expose {
             node: node(arguments)?,
@@ -1282,6 +1401,31 @@ pub fn request_line(request: &Request) -> String {
         Request::ThreadRouters { window } => {
             put("op", json!("thread_routers"));
             put("window_s", json!(window.as_secs()));
+        }
+        Request::ThreadRadio => put("op", json!("thread_radio")),
+        Request::ThreadSurvey { window } => {
+            put("op", json!("thread_survey"));
+            put("window_s", json!(window.as_secs()));
+        }
+        Request::ThreadForm {
+            name,
+            network_name,
+            channel,
+            confirm,
+        } => {
+            put("op", json!("thread_form"));
+            put("name", json!(name));
+            put("network_name", json!(network_name));
+            put("channel", json!(channel));
+            put("confirm", json!(confirm));
+        }
+        Request::ThreadJoin { name } => {
+            put("op", json!("thread_join"));
+            put("name", json!(name));
+        }
+        Request::ThreadLeave { confirm } => {
+            put("op", json!("thread_leave"));
+            put("confirm", json!(confirm));
         }
         Request::Commissioning(id) => {
             put("op", json!("commissioning"));
@@ -1718,6 +1862,27 @@ mod tests {
             Request::ThreadRouters {
                 window: MAX_ROUTERS_WINDOW,
             },
+            Request::ThreadRadio,
+            Request::ThreadSurvey {
+                window: DEFAULT_ROUTERS_WINDOW,
+            },
+            Request::ThreadForm {
+                name: Some(String::from("the house")),
+                network_name: Some("n".repeat(MAX_THREAD_NETWORK_NAME_LEN)),
+                channel: Some(26),
+                confirm: true,
+            },
+            Request::ThreadForm {
+                name: None,
+                network_name: None,
+                channel: None,
+                confirm: false,
+            },
+            Request::ThreadJoin {
+                name: Some(String::from("home")),
+            },
+            Request::ThreadJoin { name: None },
+            Request::ThreadLeave { confirm: true },
             Request::Commission {
                 code: Secret::new(String::from("34970112332")),
                 label: None,
@@ -1737,6 +1902,20 @@ mod tests {
             Ok(Request::ThreadRouters {
                 window: DEFAULT_ROUTERS_WINDOW,
             })
+        );
+        // A request that does not say that it is confirmed is not.
+        assert_eq!(
+            parse(r#"{"v":1,"op":"thread_form"}"#),
+            Ok(Request::ThreadForm {
+                name: None,
+                network_name: None,
+                channel: None,
+                confirm: false,
+            })
+        );
+        assert_eq!(
+            parse(r#"{"v":1,"op":"thread_leave"}"#),
+            Ok(Request::ThreadLeave { confirm: false })
         );
         // The dataset is taken without the white space around it.
         assert_eq!(
@@ -1813,6 +1992,16 @@ mod tests {
             r#"{"v":1,"op":"thread_import"}"#,
             r#"{"v":1,"op":"thread_routers","window_s":0}"#,
             r#"{"v":1,"op":"thread_routers","window_s":31}"#,
+            r#"{"v":1,"op":"thread_survey","window_s":31}"#,
+            r#"{"v":1,"op":"thread_form","confirm":"yes"}"#,
+            r#"{"v":1,"op":"thread_form","confirm":true,"channel":10}"#,
+            r#"{"v":1,"op":"thread_form","confirm":true,"channel":27}"#,
+            r#"{"v":1,"op":"thread_form","confirm":true,"network_name":""}"#,
+            r#"{"v":1,"op":"thread_form","confirm":true,"network_name":"seventeen bytes .."}"#,
+            r#"{"v":1,"op":"thread_form","confirm":true,"network_name":7}"#,
+            r#"{"v":1,"op":"thread_form","confirm":true,"name":""}"#,
+            r#"{"v":1,"op":"thread_join","name":7}"#,
+            r#"{"v":1,"op":"thread_leave","confirm":1}"#,
             r#"{"v":1,"op":"commission","code":"34970112332","thread":7}"#,
             r#"{"v":1,"op":"commission","code":"34970112332","thread":" x"}"#,
         ] {

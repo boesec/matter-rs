@@ -1499,3 +1499,5 @@ mod bluetooth;
 mod outward;
 #[cfg(feature = "thread")]
 mod thread;
+#[cfg(all(feature = "thread-radio", target_os = "linux"))]
+mod thread_radio;

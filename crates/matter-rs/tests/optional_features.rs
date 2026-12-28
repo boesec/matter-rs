@@ -769,3 +769,168 @@ fn the_command_line_has_no_argument_for_a_password() {
     }
     let _ = fs::remove_dir_all(&directory);
 }
+
+/// A build without the Thread radio refuses its table with the name of the feature, has none
+/// of its commands and says nothing about it.
+#[cfg(not(feature = "thread-radio"))]
+#[test]
+fn the_thread_radio_needs_the_feature() {
+    let directory = scratch("thread-radio-refused");
+    let path = controller_mode_config(&directory);
+    let text_of = fs::read_to_string(&path).expect("read the configuration");
+    fs::write(
+        &path,
+        format!("{text_of}\n[thread.radio]\ndevice = \"/dev/ttyACM0\"\n"),
+    )
+    .expect("write the configuration");
+    #[cfg(feature = "role-controller")]
+    {
+        let output = run(matter_rs().arg("validate").arg(&path));
+        assert_eq!(output.status.code(), Some(1), "{}", describe(&output));
+        // A build without Thread networks refuses the section the table is in.
+        let expected = if cfg!(feature = "thread") {
+            "`[thread.radio]` needs the Cargo feature `thread-radio`"
+        } else {
+            "the `[thread]` section needs the Cargo feature `thread`"
+        };
+        assert!(
+            describe(&output).contains(expected),
+            "{}",
+            describe(&output)
+        );
+    }
+    let listed = text(&run(matter_rs().arg("features")).stdout);
+    assert!(
+        !listed.lines().any(|line| line == "thread-radio"),
+        "{listed}"
+    );
+    #[cfg(feature = "thread")]
+    {
+        let help = text(&run(matter_rs().args(["thread", "--help"])).stdout);
+        assert!(help.contains("has no Thread radio"), "{help}");
+        for word in ["thread-radio", "[thread.radio]", "matter-rs-otbr"] {
+            assert!(!help.contains(word), "{word}: {help}");
+        }
+        for command in ["radio", "form", "join", "leave", "agent"] {
+            let output = run(matter_rs()
+                .current_dir(&directory)
+                .args(["thread", command])
+                .stdin(std::process::Stdio::null()));
+            assert_eq!(output.status.code(), Some(2), "{}", describe(&output));
+            assert!(output.stdout.is_empty(), "{}", describe(&output));
+        }
+    }
+    let _ = fs::remove_dir_all(&directory);
+}
+
+/// With the feature the table is accepted, the build says that it has the feature, and the
+/// commands exist; what they do is in the tests of the controller.
+#[cfg(feature = "thread-radio")]
+#[test]
+fn the_thread_radio_is_accepted_with_the_feature() {
+    let directory = scratch("thread-radio-accepted");
+    let path = controller_mode_config(&directory);
+    let text_of = fs::read_to_string(&path).expect("read the configuration");
+    fs::write(
+        &path,
+        format!("{text_of}\n[thread.radio]\ndevice = \"/dev/ttyACM0\"\n"),
+    )
+    .expect("write the configuration");
+    let output = run(matter_rs().arg("validate").arg(&path));
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let listed = text(&run(matter_rs().arg("features")).stdout);
+    assert!(
+        listed.lines().any(|line| line == "thread-radio"),
+        "{listed}"
+    );
+    let help = run(matter_rs().args(["thread", "--help"]));
+    assert_eq!(help.status.code(), Some(0), "{}", describe(&help));
+    let help = text(&help.stdout);
+    for command in ["radio", "form", "join", "leave", "agent"] {
+        assert!(help.contains(command), "{command}: {help}");
+    }
+    assert!(help.contains("Nothing is formed by itself"), "{help}");
+    let _ = fs::remove_dir_all(&directory);
+}
+
+/// The command the unit of the border router agent runs: it turns the table into the
+/// arguments of the agent and becomes the agent, and what is missing has its exit code.
+#[cfg(all(feature = "thread-radio", unix))]
+#[test]
+fn the_agent_is_started_with_what_the_table_says() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = scratch("thread-agent");
+    let config = directory.join("config.toml");
+    // A device node every machine has stands for the radio.
+    let table = "[thread.radio]\ndevice = \"/dev/null\"\nbaudrate = 115200\n\
+                 backbone = \"lo\"\nforwarding = false\n";
+    fs::write(&config, table).expect("write the configuration");
+    let said = directory.join("said");
+    let agent = directory.join("agent");
+    fs::write(
+        &agent,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 7\n",
+            said.display()
+        ),
+    )
+    .expect("write the agent");
+    fs::set_permissions(&agent, fs::Permissions::from_mode(0o755)).expect("make it a program");
+    let command = |config: &Path, agent: &Path| {
+        let mut command = matter_rs();
+        command
+            .arg("--config")
+            .arg(config)
+            .args(["thread", "agent", "--agent"])
+            .arg(agent)
+            .stdin(std::process::Stdio::null());
+        command
+    };
+    let arguments = "-I\nwpan0\n-B\nlo\nspinel+hdlc+uart:///dev/null?uart-baudrate=115200\n";
+
+    // Printed, nothing is started.
+    let output = run(command(&config, &agent).arg("--print"));
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    assert_eq!(
+        text(&output.stdout),
+        format!("{}\n{arguments}", agent.display())
+    );
+    assert!(!said.exists());
+
+    // Started: the command becomes the agent, so the exit code is the agent's.
+    let output = run(&mut command(&config, &agent));
+    assert_eq!(output.status.code(), Some(7), "{}", describe(&output));
+    assert_eq!(fs::read_to_string(&said).expect("the agent ran"), arguments);
+
+    // The agent is not installed.
+    let output = run(&mut command(&config, &directory.join("no-agent")));
+    assert_eq!(output.status.code(), Some(69), "{}", describe(&output));
+    assert!(
+        text(&output.stderr).contains("is not installed"),
+        "{}",
+        describe(&output)
+    );
+
+    // The radio is not plugged in.
+    fs::write(
+        &config,
+        "[thread.radio]\ndevice = \"/dev/no-such-radio\"\nbackbone = \"lo\"\n",
+    )
+    .expect("write the configuration");
+    let output = run(&mut command(&config, &agent));
+    assert_eq!(output.status.code(), Some(66), "{}", describe(&output));
+    assert!(
+        text(&output.stderr).contains("plugged in"),
+        "{}",
+        describe(&output)
+    );
+
+    // No radio is configured, and a file that is not there.
+    fs::write(&config, "mode = \"controller\"\n").expect("write the configuration");
+    for config in [config.clone(), directory.join("no-config.toml")] {
+        let output = run(&mut command(&config, &agent));
+        assert_eq!(output.status.code(), Some(78), "{}", describe(&output));
+    }
+    let _ = fs::remove_dir_all(&directory);
+}

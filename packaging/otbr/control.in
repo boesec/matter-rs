@@ -4,7 +4,8 @@ Architecture: @ARCH@
 Maintainer: matter-rs authors <noreply@users.noreply.github.com>
 Installed-Size: @SIZE@
 Depends: default-dbus-system-bus | dbus-system-bus
-Suggests: matter-rs, ipset, iptables
+Recommends: matter-rs
+Suggests: ipset, iptables
 Section: net
 Priority: optional
 Homepage: https://github.com/boesec/matter-rs
@@ -17,7 +18,8 @@ Description: Thread border router agent for matter-rs
  OpenThread's own package.
  .
  The web interface and the REST interface of the agent are not built in; it is
- controlled over D-Bus, by root.
+ controlled over D-Bus, by root and by the service user of matter-rs. Its unit
+ starts it with the radio that the configuration file of matter-rs names.
  .
  Installing the package starts nothing and enables nothing, and the agent never
  forms or joins a Thread network by itself.

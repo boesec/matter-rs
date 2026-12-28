@@ -53,6 +53,8 @@ mod management;
 mod reload;
 mod service;
 mod signals;
+#[cfg(all(feature = "thread-radio", unix))]
+mod thread_agent;
 
 use crate::identity::{ServiceEnvironment, node_identity};
 use clap::error::ErrorKind;
@@ -187,21 +189,39 @@ enum Command {
     },
 }
 
-/// The long help of `thread`.
+/// The long help of `thread`; `$radio` is what it says about a radio of this machine.
 #[cfg(feature = "thread")]
-const THREAD_ABOUT: &str = "Keep the Thread networks of the controller of the running service.
+macro_rules! thread_about {
+    ($radio:literal) => {
+        concat!(
+            "Keep the Thread networks of the controller of the running service.
 
 A Thread device joins a Thread network when it is commissioned: the controller hands it the dataset of that network over Bluetooth. These commands keep the datasets of the networks you have. `import` takes the dataset of a network as a border router gives it out, in hexadecimal (for example `ot-ctl dataset active -x`, or the app of the border router); `list` and `show` print what is known, `forget` drops a network, `default` chooses the network a device is given when its commissioning names none (the first one imported, until you choose). `routers` looks for the border routers that announce themselves on the local network and says which known network each one is on. `matter-rs nodes commission --thread-network <name>` gives a device a certain network.
 
 The dataset holds the key of the network: whoever has it can join the network. It is never an argument, where every user of the machine could read it in the process list. `import` asks for it on the terminal without showing it; when standard input is no terminal it reads the dataset from there, and `--file` reads it from a file (`-` is standard input). The service keeps it in its state directory, readable by the user of the service only, and never gives it out again: `show` prints the names, the channel and the ids of a network, which every border router announces, and of its keys only whether they are there.
 
-The service has no Thread radio and forms no network. A device on a Thread network is reached through a border router of that network on the same local network as the service.
+",
+            $radio,
+            "
 
 How it works: as `matter-rs nodes` does, over the Unix socket control.sock in the state directory of the service, which only the user of the service and root can open. It needs `mode = \"controller\"` and a `[thread]` section in the configuration. The management API offers the same operations under /api/v1/controller/thread.
 
 With --json the answer is printed as one JSON object on standard output; a failure is `{\"error\": {\"code\": ..., \"message\": ...}}` and the message also goes to standard error.
 
-Exit codes: 0 when the service did it; 1 when no controller runs on the state directory or the request failed; 2 on wrong usage, on Windows and in a build without the feature; 130 after Ctrl-C at the prompt for the dataset.";
+Exit codes: 0 when the service did it; 1 when no controller runs on the state directory or the request failed; 2 on wrong usage, on Windows and in a build without the feature; 130 after Ctrl-C at the prompt for the dataset."
+        )
+    };
+}
+
+#[cfg(all(feature = "thread", not(feature = "thread-radio")))]
+const THREAD_ABOUT: &str = thread_about!(
+    "The service has no Thread radio and forms no network. A device on a Thread network is reached through a border router of that network on the same local network as the service."
+);
+
+#[cfg(feature = "thread-radio")]
+const THREAD_ABOUT: &str = thread_about!(
+    "A device on a Thread network is reached through a border router of that network on the same local network as the service. That can be the border router of somebody else, or this machine with a radio stick of its own (a build with the Cargo feature `thread-radio`, a `[thread.radio]` table and the border router agent of the package `matter-rs-otbr`): `radio` prints the state of that radio, `form` lets it form a new network, `join` lets it join a network that is known, `leave` takes it off its network. Nothing is formed by itself: `form` shows the networks the radio hears and the border routers on the local network and asks before it changes anything, `leave` asks too, and `--yes` answers for scripts. A network the radio formed is kept like an imported one and becomes the default network. `agent` is not for people: the unit of the border router agent starts the agent with it."
+);
 
 #[cfg(feature = "thread")]
 #[derive(Debug, Subcommand)]
@@ -247,6 +267,59 @@ enum ThreadCommand {
         /// How many seconds to listen, up to 30.
         #[arg(long, value_name = "SECONDS", default_value_t = 3, value_parser = clap::value_parser!(u64).range(1..=30))]
         window: u64,
+    },
+    /// Print the state of the Thread radio of this machine (Cargo feature `thread-radio`):
+    /// whether its border router agent runs and why not, its role, its network and its
+    /// neighbours.
+    #[cfg(feature = "thread-radio")]
+    Radio,
+    /// Form a new Thread network with the radio of this machine. The command first shows
+    /// the networks the radio hears and the border routers on the local network, then asks.
+    /// The new network is kept and becomes the default network.
+    #[cfg(feature = "thread-radio")]
+    Form {
+        /// The name the network is known under, up to 32 bytes. Without it: its network
+        /// name.
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+        /// The network name the Thread network announces, up to 16 bytes.
+        #[arg(long, value_name = "NAME", default_value = control::protocol::DEFAULT_THREAD_NETWORK_NAME)]
+        network_name: String,
+        /// The channel, 11 to 26. Without it the radio chooses one.
+        #[arg(long, value_name = "CHANNEL", value_parser = clap::value_parser!(u8).range(11..=26))]
+        channel: Option<u8>,
+        /// How many seconds to listen for border routers before asking, up to 30.
+        #[arg(long, value_name = "SECONDS", default_value_t = 3, value_parser = clap::value_parser!(u64).range(1..=30))]
+        window: u64,
+        /// Form the network without looking around and without asking.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Let the radio of this machine join a Thread network the controller knows.
+    #[cfg(feature = "thread-radio")]
+    Join {
+        /// The name of the network, as `list` prints it. Without it: the default network.
+        #[arg(value_name = "NAME")]
+        name: Option<String>,
+    },
+    /// Let the radio of this machine leave its Thread network, after a confirmation. The
+    /// radio forgets the network; a network the controller knows stays known.
+    #[cfg(feature = "thread-radio")]
+    Leave {
+        /// Leave without asking.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Start the border router agent with what `[thread.radio]` says. This is the command
+    /// the unit of the agent runs; it does not talk to the service.
+    #[cfg(feature = "thread-radio")]
+    Agent {
+        /// The agent to start.
+        #[arg(long, value_name = "PATH")]
+        agent: Option<PathBuf>,
+        /// Print the agent and its arguments, one a line, and start nothing.
+        #[arg(long)]
+        print: bool,
     },
 }
 
@@ -707,7 +780,44 @@ fn thread(
         }
         name
     };
+    #[cfg(feature = "thread-radio")]
+    let command = match command {
+        // Not a request to the service: the unit of the agent runs it.
+        ThreadCommand::Agent { agent, print } => return thread_agent::run(config, agent, print),
+        command => command,
+    };
     let action = match command {
+        #[cfg(feature = "thread-radio")]
+        ThreadCommand::Agent { .. } => unreachable!("handled above"),
+        #[cfg(feature = "thread-radio")]
+        ThreadCommand::Radio => Action::Ask(Request::ThreadRadio),
+        #[cfg(feature = "thread-radio")]
+        ThreadCommand::Form {
+            name,
+            network_name,
+            channel,
+            window,
+            yes,
+        } => {
+            if let Err(failure) = control::protocol::check_thread_network_name(&network_name) {
+                Cli::command()
+                    .error(ErrorKind::ValueValidation, failure.message)
+                    .exit();
+            }
+            Action::ThreadForm {
+                name: name.map(checked),
+                network_name: Some(network_name),
+                channel,
+                window: Duration::from_secs(window),
+                yes,
+            }
+        }
+        #[cfg(feature = "thread-radio")]
+        ThreadCommand::Join { name } => Action::Ask(Request::ThreadJoin {
+            name: name.map(checked),
+        }),
+        #[cfg(feature = "thread-radio")]
+        ThreadCommand::Leave { yes } => Action::ThreadLeave { yes },
         ThreadCommand::List => Action::Ask(Request::ThreadNetworks),
         ThreadCommand::Show { name } => Action::Ask(Request::ThreadNetwork(checked(name))),
         ThreadCommand::Import {
@@ -1086,6 +1196,9 @@ fn enabled_features() -> Vec<&'static str> {
     }
     if cfg!(feature = "thread") {
         features.push("thread");
+    }
+    if cfg!(feature = "thread-radio") {
+        features.push("thread-radio");
     }
     features
 }

@@ -110,6 +110,22 @@ thread = [
     "matter-rs-config/thread",
     "matter-rs-mgmt-api?/thread",
 ]
+# A Thread radio of the machine itself: a radio stick, driven by OpenThread's border router
+# agent, which runs beside the service as a service of its own (package `matter-rs-otbr`). The
+# service asks the agent over the system bus for the state of the radio and lets it form, join
+# or leave a network on request (`[thread.radio]`, `matter-rs thread form|join|leave|radio`);
+# `matter-rs thread agent` is the command the agent's unit starts the agent with. Off by
+# default, and a feature of its own on top of `thread`: keeping the datasets of networks that
+# other border routers serve needs no bus client and no command that runs as root, so a build
+# for that use has neither. On Linux it brings the D-Bus client zbus, as `ble` does; elsewhere
+# it adds no radio. A build without it contains none of it and refuses the table, naming the
+# feature. The service never depends on the radio or the agent being there.
+thread-radio = [
+    "thread",
+    "dep:matter-rs-thread-radio",
+    "matter-rs-config/thread-radio",
+    "matter-rs-mgmt-api?/thread-radio",
+]
 # Adapters: `adapter-<name>`. Each one pulls in its adapter crate and its config section.
 adapter-mqtt = ["dep:matter-rs-adapter-mqtt", "matter-rs-config/adapter-mqtt"]
 # The process adapter (`kind = "process"`): the service starts a program of the user's and
@@ -160,6 +176,7 @@ matter-rs-bridge = { workspace = true, features = ["std"], optional = true }
 matter-rs-controller = { workspace = true, features = ["std"], optional = true }
 matter-rs-paa = { workspace = true, optional = true }
 matter-rs-ble-proxy = { workspace = true, optional = true }
+matter-rs-thread-radio = { workspace = true, features = ["dbus"], optional = true }
 matter-rs-adapter-api = { workspace = true, features = ["std"] }
 matter-rs-adapter-mqtt = { workspace = true, optional = true }
 matter-rs-adapter-process = { workspace = true, optional = true }
@@ -201,6 +218,8 @@ env_logger = { workspace = true }
 # test. The same pair the MQTT adapter's integration tests use.
 rumqttd = { workspace = true }
 rumqttc = { workspace = true }
+# The bus of the tests, with a border router agent and a service manager on it.
+matter-rs-thread-radio = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

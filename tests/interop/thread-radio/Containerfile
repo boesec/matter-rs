@@ -1,0 +1,9 @@
+# The machine of the Thread radio scenario: Debian with systemd and D-Bus, and the tools the
+# scenario itself uses. Everything is installed here, because the container runs without network.
+ARG BASE
+FROM ${BASE}
+RUN apt-get update -qq \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+        bsdutils dbus iproute2 iputils-ping jq procps socat systemd systemd-sysv \
+    && rm -rf /var/lib/apt/lists/*
+CMD ["/sbin/init"]

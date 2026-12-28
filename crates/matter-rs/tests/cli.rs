@@ -403,6 +403,9 @@ fn features_matches_cfg() {
     if cfg!(feature = "thread") {
         expected.push("thread");
     }
+    if cfg!(feature = "thread-radio") {
+        expected.push("thread-radio");
+    }
     assert_eq!(listed, expected);
 }
 

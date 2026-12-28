@@ -57,7 +57,10 @@ pub fn status_of(code: &str) -> StatusCode {
         | "topic_taken"
         | "radio_not_enabled"
         | "thread_not_enabled"
-        | "thread_name_taken" => StatusCode::CONFLICT,
+        | "thread_name_taken"
+        | "thread_radio_not_enabled"
+        | "thread_radio_in_use"
+        | "thread_radio_idle" => StatusCode::CONFLICT,
         "exposure_changed" => StatusCode::PRECONDITION_FAILED,
         // The request is well formed and cannot be carried out as it is: a pairing code that
         // is none, a device that needs a network the request did not name.
@@ -68,9 +71,12 @@ pub fn status_of(code: &str) -> StatusCode {
         // A device of the controller answered and refused.
         "device_refused" | "network_refused" => StatusCode::BAD_GATEWAY,
         // Bluetooth can come back without a restart, like the controller itself.
-        "controller_unavailable" | "stopping" | "busy" | "bluetooth_unavailable" => {
-            StatusCode::SERVICE_UNAVAILABLE
-        }
+        // The same holds for the Thread radio and its border router agent.
+        "controller_unavailable"
+        | "stopping"
+        | "busy"
+        | "bluetooth_unavailable"
+        | "thread_radio_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
         // The controller, or a device of it, did not answer.
         "timeout" | "node_unreachable" | "device_not_found" => StatusCode::GATEWAY_TIMEOUT,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
@@ -556,6 +562,71 @@ pub(super) mod thread {
     }
 }
 
+/// The Thread radio of this machine (Cargo feature `thread-radio`), under
+/// `/controller/thread/radio`.
+///
+/// No body and no answer here carries a dataset: the radio is given a network by the name
+/// the controller knows it under, and a network it forms goes to the controller's store
+/// without passing through a request.
+#[cfg(feature = "thread-radio")]
+pub(super) mod thread_radio {
+    use super::{
+        Bytes, BytesRejection, ConnectInfo, Extension, Map, Response, SocketAddr, State, answer,
+        arguments, call, peer_text,
+    };
+    use crate::router::AppState;
+
+    pub(in crate::router) async fn state(State(state): State<AppState>) -> Response {
+        answer(call(&state, "thread_radio", Map::new()).await)
+    }
+
+    /// What is around: the networks the radio hears and the border routers on the local
+    /// network. It changes nothing.
+    pub(in crate::router) async fn survey(
+        State(state): State<AppState>,
+        body: Result<Bytes, BytesRejection>,
+    ) -> Response {
+        let result = async { call(&state, "thread_survey", arguments(body)?).await };
+        answer(result.await)
+    }
+
+    /// Forms a network; without `"confirm": true` in the body nothing is changed.
+    pub(in crate::router) async fn form(
+        State(state): State<AppState>,
+        peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+        body: Result<Bytes, BytesRejection>,
+    ) -> Response {
+        log::info!(
+            "management API: a new Thread network requested by {}",
+            peer_text(peer.map(|Extension(ConnectInfo(peer))| peer))
+        );
+        let result = async { call(&state, "thread_form", arguments(body)?).await };
+        answer(result.await)
+    }
+
+    pub(in crate::router) async fn join(
+        State(state): State<AppState>,
+        body: Result<Bytes, BytesRejection>,
+    ) -> Response {
+        let result = async { call(&state, "thread_join", arguments(body)?).await };
+        answer(result.await)
+    }
+
+    /// Leaves the network; without `"confirm": true` in the body nothing is changed.
+    pub(in crate::router) async fn leave(
+        State(state): State<AppState>,
+        peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+        body: Result<Bytes, BytesRejection>,
+    ) -> Response {
+        log::info!(
+            "management API: leaving the Thread network requested by {}",
+            peer_text(peer.map(|Extension(ConnectInfo(peer))| peer))
+        );
+        let result = async { call(&state, "thread_leave", arguments(body)?).await };
+        answer(result.await)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use axum::http::StatusCode;
@@ -599,6 +670,10 @@ mod tests {
             ("thread_name_taken", StatusCode::CONFLICT),
             ("unknown_thread_network", StatusCode::NOT_FOUND),
             ("invalid_dataset", StatusCode::UNPROCESSABLE_ENTITY),
+            ("thread_radio_not_enabled", StatusCode::CONFLICT),
+            ("thread_radio_in_use", StatusCode::CONFLICT),
+            ("thread_radio_idle", StatusCode::CONFLICT),
+            ("thread_radio_unavailable", StatusCode::SERVICE_UNAVAILABLE),
             (
                 "a code of a later version",
                 StatusCode::INTERNAL_SERVER_ERROR,

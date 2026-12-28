@@ -38,6 +38,11 @@ ble-proxy = ["bluetooth", "mgmt-api"]
 # feature. Without it the validation refuses the section, naming the feature. Thread networks
 # serve the controller, so the feature brings the controller's section with it.
 thread = ["role-controller"]
+# The Thread radio of the machine itself: `[thread.radio]`. Selected by the binary's
+# `thread-radio` feature. Without it the validation refuses the table, naming the feature. The
+# rules a radio is held to are those of the crate that builds the arguments of the border router
+# agent from it; that crate is used without its D-Bus client here.
+thread-radio = ["thread", "dep:matter-rs-thread-radio"]
 # Configuration of the MQTT adapter. Selected by the binary's `adapter-mqtt` feature.
 adapter-mqtt = ["dep:matter-rs-adapter-mqtt"]
 # Configuration of the process adapter. Selected by the binary's `adapter-process` feature.
@@ -57,6 +62,7 @@ mgmt-api = []
 matter-rs-engine = { workspace = true, features = ["std"] }
 matter-rs-bridge = { workspace = true, features = ["std"], optional = true }
 matter-rs-controller = { workspace = true, features = ["std"], optional = true }
+matter-rs-thread-radio = { workspace = true, optional = true }
 matter-rs-adapter-api = { workspace = true, features = ["std"] }
 matter-rs-adapter-mqtt = { workspace = true, optional = true }
 matter-rs-adapter-process = { workspace = true, optional = true }

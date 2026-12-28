@@ -31,6 +31,8 @@ mod devices;
 mod include;
 mod management;
 mod node;
+#[cfg(feature = "thread-radio")]
+mod thread;
 
 #[cfg(feature = "bluetooth")]
 pub use bluetooth::{BluetoothConfig, BluetoothProxyConfig};
@@ -42,6 +44,8 @@ pub use controller::{
 pub use controller::{MAX_WIFI_PASSWORD_LEN, MAX_WIFI_SSID_LEN, WifiConfig};
 pub use management::ManagementConfig;
 use node::ResolvedNode;
+#[cfg(feature = "thread-radio")]
+pub use thread::thread_radio_from_text;
 
 /// A configuration file to load: its text and what is known about where it came from.
 #[derive(Debug, Clone, Copy)]
@@ -94,6 +98,11 @@ pub struct Config {
     /// field.
     #[cfg(feature = "thread")]
     pub thread: bool,
+    /// The Thread radio of this machine, if the `[thread.radio]` table is present and
+    /// neither it nor Thread is switched off. A build without the Cargo feature
+    /// `thread-radio` refuses the table and has no such field.
+    #[cfg(feature = "thread-radio")]
+    pub thread_radio: Option<matter_rs_thread_radio::RadioSettings>,
     /// Bridged devices by id, each with the mapping of its adapter's kind: those of the file
     /// and those of its devices file.
     #[cfg(feature = "role-bridge")]
@@ -243,6 +252,8 @@ pub(crate) struct Build {
     pub(crate) ble_proxy: bool,
     /// Whether the binary keeps Thread networks (feature `thread`).
     pub(crate) thread: bool,
+    /// Whether the binary drives a Thread radio of its machine (feature `thread-radio`).
+    pub(crate) thread_radio: bool,
 }
 
 impl Build {
@@ -257,6 +268,7 @@ impl Build {
             ble: cfg!(feature = "ble"),
             ble_proxy: cfg!(feature = "ble-proxy"),
             thread: cfg!(feature = "thread"),
+            thread_radio: cfg!(feature = "thread-radio"),
         }
     }
 
@@ -412,6 +424,8 @@ pub(crate) fn load_with_build(
                     controller: Some(controller),
                 #[cfg(feature = "bluetooth")]
                     bluetooth: Some(bluetooth),
+                #[cfg(feature = "thread-radio")]
+                    thread_radio: Some(thread_radio),
                 endpoints: Some(endpoints),
                 #[cfg(feature = "role-bridge")]
                     devices: Some(mut devices),
@@ -440,6 +454,10 @@ pub(crate) fn load_with_build(
             #[cfg(feature = "thread")]
             {
                 config.thread = thread;
+                #[cfg(feature = "thread-radio")]
+                {
+                    config.thread_radio = thread_radio;
+                }
             }
             config.devices_file = devices_file;
             Ok(Loaded {
@@ -540,6 +558,17 @@ fn check_structure(
                 "the `[thread]` section needs the Cargo feature `thread`, which is not compiled \
                  into this build",
             ),
+            // The table of the radio is known to every build with Thread networks; only one
+            // with the radio has a part for it.
+            "thread"
+                if !build.thread_radio && value_at(document, &["thread", "radio"]).is_some() =>
+            {
+                out.error(
+                    &span_at(document, &["thread", "radio"]),
+                    "`[thread.radio]` needs the Cargo feature `thread-radio`, which is not \
+                     compiled into this build",
+                );
+            }
             _ => {}
         }
     }
@@ -666,6 +695,9 @@ struct Resolved {
     /// Bluetooth; the inner `None` when the file has no `[bluetooth]` section.
     #[cfg(feature = "bluetooth")]
     bluetooth: Option<Option<BluetoothConfig>>,
+    /// The Thread radio; the inner `None` when the file names none or switches it off.
+    #[cfg(feature = "thread-radio")]
+    thread_radio: Option<Option<matter_rs_thread_radio::RadioSettings>>,
     /// The endpoint capacity; `None` when the devices need more endpoints than the limit.
     endpoints: Option<EndpointCapacity>,
     #[cfg(feature = "role-bridge")]
@@ -805,6 +837,12 @@ fn check_rules(
         #[cfg(feature = "bluetooth")]
         bluetooth: if build.bluetooth() {
             bluetooth::resolve_bluetooth(file, document, build, out)
+        } else {
+            Some(None)
+        },
+        #[cfg(feature = "thread-radio")]
+        thread_radio: if build.thread {
+            thread::resolve_thread_radio(file, document, build, out)
         } else {
             Some(None)
         },
@@ -968,6 +1006,8 @@ fn build_config(
         bluetooth: None,
         #[cfg(feature = "thread")]
         thread: false,
+        #[cfg(feature = "thread-radio")]
+        thread_radio: None,
         #[cfg(feature = "role-bridge")]
         devices,
         // Set by the caller, which read the file.

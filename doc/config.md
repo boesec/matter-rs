@@ -46,7 +46,8 @@ them changed says that a restart is required and names it:
 `state.dir`, `log.engine_level`, `log.format`, `log.journald`, `bridge.enabled`,
 `management.enabled`, `management.listen`, `management.token`, `controller.max_nodes`,
 `controller.report_interval`, `controller.fabric_label`, `controller.attestation`,
-`controller.wifi`, `bluetooth.enabled`, `bluetooth.adapter`, `bluetooth.proxy`, `thread.enabled`.
+`controller.wifi`, `bluetooth.enabled`, `bluetooth.adapter`, `bluetooth.proxy`, `thread.enabled`,
+`thread.radio`.
 
 ## Top-level keys
 
@@ -453,10 +454,11 @@ This section is optional.
 
 ## `[thread]`
 
-Thread networks: the controller keeps the datasets of the Thread networks its operator imports (`matter-rs thread import`) and hands the right one to a Thread device while it commissions it over Bluetooth. The section's presence switches that on. The datasets are not part of this file: they hold the network keys and are kept in the state directory. The service has no Thread radio and forms no network; the devices are reached through a border router of the network. It needs a build with the Cargo feature `thread`. In bridge mode the section has no effect and the validation says so. Changing it takes a restart.
+Thread networks: the controller keeps the datasets of the Thread networks its operator imports (`matter-rs thread import`) and hands the right one to a Thread device while it commissions it over Bluetooth. The section's presence switches that on. The datasets are not part of this file: they hold the network keys and are kept in the state directory. Without a `[thread.radio]` table the service has no Thread radio and forms no network; the devices are reached through a border router of the network. It needs a build with the Cargo feature `thread`. In bridge mode the section has no effect and the validation says so. Changing it takes a restart.
 
 This section is optional.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `enabled` | boolean | `true` | Whether Thread networks are used. `false` keeps the section and the stored networks and switches them off. |
+| `radio` | a table with `device` | – | A Thread radio of this machine: a radio stick with a radio co-processor (RCP) firmware, driven by the border router agent `otbr-agent`, which runs beside the service as a service of its own (package `matter-rs-otbr`). The unit of the agent reads this table and starts the agent with it; the service asks the agent for its state and tells it to form, join or leave a network (`matter-rs thread radio`). Nothing is formed or joined by itself. Needs a build with the Cargo feature `thread-radio`. |

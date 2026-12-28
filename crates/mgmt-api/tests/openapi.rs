@@ -21,6 +21,9 @@ fn served_by_this_build(path: &str) -> bool {
     if path.starts_with("/api/v1/controller/bluetooth/proxy") {
         return cfg!(feature = "ble-proxy");
     }
+    if path.starts_with("/api/v1/controller/thread/radio") {
+        return cfg!(feature = "thread-radio");
+    }
     if path.starts_with("/api/v1/controller/thread") {
         return cfg!(feature = "thread");
     }

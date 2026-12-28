@@ -53,6 +53,7 @@ const RULES: &[(&str, &[&str])] = &[
     ("matter-rs-controller", &["matter-rs-engine"]),
     ("matter-rs-paa", &["matter-rs-engine"]),
     ("matter-rs-ble-proxy", &["matter-rs-engine"]),
+    ("matter-rs-thread-radio", &["matter-rs-engine"]),
     (
         "matter-rs-adapter-api",
         &[
@@ -87,6 +88,7 @@ const RULES: &[(&str, &[&str])] = &[
             "matter-rs-engine",
             "matter-rs-bridge",
             "matter-rs-controller",
+            "matter-rs-thread-radio",
         ],
     ),
     (
@@ -132,6 +134,7 @@ const RULES: &[(&str, &[&str])] = &[
             "matter-rs-controller",
             "matter-rs-paa",
             "matter-rs-ble-proxy",
+            "matter-rs-thread-radio",
         ],
     ),
 ];
@@ -819,13 +822,14 @@ fn minimal_controller_has_no_mqtt_and_no_dbus() {
     );
 }
 
-/// Every feature of the binary but the two that bring a Bluetooth radio.
-const ALL_BUT_BLUETOOTH: &str = "role-bridge,role-controller,groups,adapter-mqtt,adapter-process,\
+/// Every feature of the binary but the two that bring a Bluetooth radio and the one that
+/// brings the Thread radio of the machine.
+const ALL_BUT_RADIOS: &str = "role-bridge,role-controller,groups,adapter-mqtt,adapter-process,\
                                  mqtt-tls,z2m-import,journald,log-json,schema,mgmt-api,ui,thread";
 
 /// Bluetooth is optional and means absent when it is not chosen: no build without the feature
-/// `ble` resolves a D-Bus client, whatever else it has, and none has the engine's radio. With
-/// the feature the build has both.
+/// `ble` or `thread-radio` resolves a D-Bus client, whatever else it has, and none without
+/// `ble` has the engine's radio. With the feature the build has both.
 #[test]
 fn dbus_only_with_bluetooth() {
     const ENGINE: &str = "matter-rs-engine-rsmatter";
@@ -841,21 +845,18 @@ fn dbus_only_with_bluetooth() {
         .expect("a features table")
         .keys()
         .map(String::as_str)
-        .filter(|name| !["default", "ble", "ble-proxy"].contains(name))
+        .filter(|name| !["default", "ble", "ble-proxy", "thread-radio"].contains(name))
         .collect();
     declared.sort_unstable();
-    let mut listed: Vec<&str> = ALL_BUT_BLUETOOTH.split(',').collect();
+    let mut listed: Vec<&str> = ALL_BUT_RADIOS.split(',').collect();
     listed.sort_unstable();
-    assert_eq!(
-        listed, declared,
-        "ALL_BUT_BLUETOOTH names every other feature"
-    );
+    assert_eq!(listed, declared, "ALL_BUT_RADIOS names every other feature");
 
     for arguments in [
         &[][..],
         &["--no-default-features", "--features", "role-bridge"],
         &["--no-default-features", "--features", "role-controller"],
-        &["--no-default-features", "--features", ALL_BUT_BLUETOOTH],
+        &["--no-default-features", "--features", ALL_BUT_RADIOS],
     ] {
         let packages = resolved_packages(arguments);
         let found: Vec<&str> = DBUS_STACK
@@ -890,6 +891,67 @@ fn dbus_only_with_bluetooth() {
     assert!(config.contains("ble"), "{config:?}");
 }
 
+/// The Thread radio of the machine is optional and means absent when it is not chosen: no
+/// build without the feature `thread-radio` resolves the crate that asks the border router
+/// agent, the builds with Bluetooth and with Thread networks included. The feature alone
+/// brings that crate, the D-Bus client it asks with, Thread networks and the table of the
+/// configuration, and no Bluetooth.
+#[test]
+fn thread_radio_only_with_its_feature() {
+    const RADIO: &str = "matter-rs-thread-radio";
+    const ENGINE: &str = "matter-rs-engine-rsmatter";
+    let all_but_this = format!("{ALL_BUT_RADIOS},ble,ble-proxy");
+    for arguments in [
+        &[][..],
+        &["--no-default-features", "--features", "role-bridge"],
+        &["--no-default-features", "--features", "role-controller"],
+        &["--no-default-features", "--features", "thread"],
+        &["--no-default-features", "--features", &all_but_this],
+    ] {
+        let packages = resolved_packages(arguments);
+        assert!(!packages.contains(RADIO), "{arguments:?} resolves {RADIO}");
+        for package in ["matter-rs-config", "matter-rs-mgmt-api"] {
+            if packages.contains(package) {
+                let features = features_of(package, arguments);
+                assert!(
+                    !features.contains("thread-radio"),
+                    "{arguments:?}: {features:?}"
+                );
+            }
+        }
+    }
+
+    let arguments = ["--no-default-features", "--features", "thread-radio"];
+    let packages = resolved_packages(&arguments);
+    for expected in [RADIO, "matter-rs-controller"] {
+        assert!(packages.contains(expected), "{expected}: {packages:?}");
+    }
+    if cfg!(target_os = "linux") {
+        assert!(
+            packages.contains("zbus"),
+            "`thread-radio` resolves no zbus: {packages:?}"
+        );
+    }
+    // The agent is asked with the D-Bus client the workspace has already, and never through
+    // the C library.
+    for name in ["dbus", "dbus-tokio", "libdbus-sys", "bluer", "btleplug"] {
+        assert!(!packages.contains(name), "`thread-radio` resolves {name}");
+    }
+    let config = features_of("matter-rs-config", &arguments);
+    for feature in ["thread", "thread-radio"] {
+        assert!(config.contains(feature), "{feature}: {config:?}");
+    }
+    let controller = features_of("matter-rs-controller", &arguments);
+    assert!(controller.contains("thread"), "{controller:?}");
+    let engine = features_of(ENGINE, &arguments);
+    for feature in ["ble", "ble-transport"] {
+        assert!(
+            !engine.contains(feature),
+            "`thread-radio` turns on the engine's `{feature}`: {engine:?}"
+        );
+    }
+}
+
 /// What only the server for lent radios brings: our crate for it and the WebSocket
 /// implementation of the HTTP stack.
 const LENT_RADIO_STACK: [&str; 3] = ["matter-rs-ble-proxy", "tungstenite", "tokio-tungstenite"];
@@ -901,7 +963,7 @@ const LENT_RADIO_STACK: [&str; 3] = ["matter-rs-ble-proxy", "tungstenite", "toki
 #[test]
 fn lent_radios_only_with_their_feature() {
     const ENGINE: &str = "matter-rs-engine-rsmatter";
-    let all_but_these = format!("{ALL_BUT_BLUETOOTH},ble");
+    let all_but_these = format!("{ALL_BUT_RADIOS},ble");
     for arguments in [
         &[][..],
         &["--no-default-features", "--features", "role-bridge"],
@@ -964,7 +1026,7 @@ fn thread_networks_only_with_their_feature() {
         "matter-rs-config",
         "matter-rs-mgmt-api",
     ];
-    let all_but_thread = ALL_BUT_BLUETOOTH.replace(",thread", "");
+    let all_but_thread = ALL_BUT_RADIOS.replace(",thread", "");
     assert!(!all_but_thread.contains("thread"), "{all_but_thread}");
     let all_but_thread = format!("{all_but_thread},ble,ble-proxy");
     for arguments in [

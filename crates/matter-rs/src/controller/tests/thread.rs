@@ -118,6 +118,18 @@ async fn state(service: &ControllerService) -> Value {
     service.call(Request::State).await.expect("the state")["thread"].clone()
 }
 
+/// What the state says about Thread without a failure. A build with the radio part adds that no
+/// radio is configured; one without it says nothing about a radio.
+fn expected_state(networks: usize, default: Option<&str>) -> Value {
+    let mut expected = json!({
+        "enabled": true, "networks": networks, "default": default, "error": null,
+    });
+    if cfg!(feature = "thread-radio") {
+        expected["radio"] = json!({"configured": false});
+    }
+    expected
+}
+
 fn names(list: &Value) -> Vec<&str> {
     list["networks"]
         .as_array()
@@ -161,10 +173,7 @@ async fn networks_are_imported_listed_made_the_default_and_forgotten() {
     let host = world.start_with(with_thread(&world, &lan)).await;
     let service = host.service();
 
-    assert_eq!(
-        state(&service).await,
-        json!({"enabled": true, "networks": 0, "default": null, "error": null})
-    );
+    assert_eq!(state(&service).await, expected_state(0, None));
     let empty = service.call(Request::ThreadNetworks).await.expect("a list");
     assert_eq!(empty, json!({"networks": [], "default": null}));
 
@@ -202,10 +211,7 @@ async fn networks_are_imported_listed_made_the_default_and_forgotten() {
     let list = service.call(Request::ThreadNetworks).await.expect("a list");
     assert_eq!(names(&list), [HOME_NAME, "garden"]);
     assert_eq!(list["default"], HOME_NAME);
-    assert_eq!(
-        state(&service).await,
-        json!({"enabled": true, "networks": 2, "default": HOME_NAME, "error": null})
-    );
+    assert_eq!(state(&service).await, expected_state(2, Some(HOME_NAME)));
 
     // The same network again replaces its dataset and keeps its name; a name another
     // network has is refused.

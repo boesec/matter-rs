@@ -35,6 +35,7 @@ fn build() -> Build {
         ble: cfg!(feature = "bluetooth"),
         ble_proxy: cfg!(feature = "bluetooth"),
         thread: cfg!(feature = "thread"),
+        thread_radio: cfg!(feature = "thread-radio"),
     }
 }
 
@@ -3152,6 +3153,206 @@ mod thread {
             );
             let off = super::super::loaded(&format!("{MINIMAL}[thread]\nenabled = false\n"));
             assert!(super::super::warnings(&off).is_empty());
+        }
+
+        #[test]
+        fn the_radio_without_its_feature_is_refused_by_its_name() {
+            let without = Build {
+                thread_radio: false,
+                ..build()
+            };
+            for table in [
+                "[thread.radio]\ndevice = \"/dev/ttyACM0\"\n",
+                "[thread.radio]\nenabled = false\ndevice = \"/dev/ttyACM0\"\n",
+            ] {
+                let errors = errors_with(
+                    &format!("{CONTROLLER}[thread]\n{table}"),
+                    &environment(),
+                    &without,
+                );
+                assert_eq!(errors.len(), 1, "{errors:#?}");
+                assert_eq!(
+                    errors[0].message,
+                    "`[thread.radio]` needs the Cargo feature `thread-radio`, which is not \
+                     compiled into this build"
+                );
+            }
+            // Thread networks without a radio load as before.
+            load_with_build(
+                &source(&format!("{CONTROLLER}[thread]\n")),
+                &environment(),
+                &without,
+            )
+            .unwrap();
+        }
+    }
+
+    #[cfg(feature = "thread-radio")]
+    mod radio {
+        use super::super::*;
+        use crate::{RadioSettings, thread_radio_from_text};
+
+        const CONTROLLER: &str = "mode = \"controller\"\n[node]\npasscode = 13572468\n\
+                                  discriminator = 3840\n[bridge]\n";
+
+        fn radio(table: &str) -> Option<RadioSettings> {
+            let loaded = loaded(&format!("{CONTROLLER}[thread]\n[thread.radio]\n{table}"));
+            assert!(warnings(&loaded).is_empty(), "{:?}", warnings(&loaded));
+            loaded.config.thread_radio
+        }
+
+        #[test]
+        fn the_table_names_the_radio_with_its_defaults() {
+            assert_eq!(loaded(CONTROLLER).config.thread_radio, None);
+            assert_eq!(
+                loaded(&format!("{CONTROLLER}[thread]\n"))
+                    .config
+                    .thread_radio,
+                None
+            );
+            let defaults = radio("device = \"/dev/ttyACM0\"\n").expect("a radio");
+            assert_eq!(
+                defaults,
+                RadioSettings {
+                    device: String::from("/dev/ttyACM0"),
+                    baudrate: 460_800,
+                    flow_control: false,
+                    interface: String::from("wpan0"),
+                    backbone: None,
+                    forwarding: true,
+                }
+            );
+            assert_eq!(defaults.baudrate, matter_rs_thread_radio::DEFAULT_BAUDRATE);
+            assert_eq!(
+                defaults.interface,
+                matter_rs_thread_radio::DEFAULT_INTERFACE
+            );
+            let all = radio(
+                "device = \"/dev/serial/by-id/usb-Example_Stick-if00\"\nbaudrate = 115200\n\
+                 flow_control = true\ninterface = \"thread0\"\nbackbone = \"eth0\"\n\
+                 forwarding = false\n",
+            );
+            assert_eq!(
+                all,
+                Some(RadioSettings {
+                    device: String::from("/dev/serial/by-id/usb-Example_Stick-if00"),
+                    baudrate: 115_200,
+                    flow_control: true,
+                    interface: String::from("thread0"),
+                    backbone: Some(String::from("eth0")),
+                    forwarding: false,
+                })
+            );
+        }
+
+        #[test]
+        fn a_radio_or_thread_that_is_switched_off_is_no_radio() {
+            assert_eq!(radio("enabled = false\ndevice = \"/dev/ttyACM0\"\n"), None);
+            let off = loaded(&format!(
+                "{CONTROLLER}[thread]\nenabled = false\n[thread.radio]\ndevice = \"/dev/ttyACM0\"\n"
+            ));
+            assert_eq!(off.config.thread_radio, None);
+        }
+
+        #[test]
+        fn what_is_no_radio_is_refused_by_its_key() {
+            for (table, key) in [
+                ("", "device"),
+                ("device = \"ttyACM0\"\n", "device"),
+                ("device = \"/etc/passwd\"\n", "device"),
+                ("device = \"/dev/../etc/passwd\"\n", "device"),
+                ("device = \"/dev/ttyACM0?forkpty-arg=1\"\n", "device"),
+                ("device = \"spinel+hdlc+forkpty:///bin/sh\"\n", "device"),
+                ("device = 7\n", "device"),
+                ("device = \"/dev/ttyACM0\"\nbaudrate = 460801\n", "baudrate"),
+                (
+                    "device = \"/dev/ttyACM0\"\nbaudrate = \"fast\"\n",
+                    "baudrate",
+                ),
+                (
+                    "device = \"/dev/ttyACM0\"\ninterface = \"Wpan-0\"\n",
+                    "interface",
+                ),
+                (
+                    "device = \"/dev/ttyACM0\"\nbackbone = \"eth 0\"\n",
+                    "backbone",
+                ),
+                (
+                    "device = \"/dev/ttyACM0\"\nbackbone = \"wpan0\"\n",
+                    "interface",
+                ),
+                ("device = \"/dev/ttyACM0\"\ndataset = \"0e08\"\n", "dataset"),
+                (
+                    "device = \"/dev/ttyACM0\"\nnetwork_key = \"00\"\n",
+                    "network_key",
+                ),
+            ] {
+                let errors = errors(&format!("{CONTROLLER}[thread]\n[thread.radio]\n{table}"));
+                assert_eq!(errors.len(), 1, "{table}: {errors:#?}");
+                assert!(
+                    errors[0].message.contains(key),
+                    "{table}: {}",
+                    errors[0].message
+                );
+            }
+        }
+
+        #[test]
+        fn the_radio_in_bridge_mode_is_a_warning() {
+            let loaded = loaded(&format!(
+                "{MINIMAL}[thread]\n[thread.radio]\ndevice = \"/dev/ttyACM0\"\n"
+            ));
+            let warnings = warnings(&loaded);
+            assert!(
+                warnings
+                    .iter()
+                    .any(|warning| warning.contains("does not use `[thread.radio]` in bridge mode")),
+                "{warnings:?}"
+            );
+        }
+
+        #[test]
+        fn the_unit_of_the_agent_reads_the_table_alone() {
+            let radio = "[thread.radio]\ndevice = \"/dev/ttyUSB0\"\nbackbone = \"end0\"\n";
+            // A secret from the environment of the service, a section this function does
+            // not know and a value that is wrong elsewhere do not keep the agent from
+            // starting.
+            let file = format!(
+                "mode = \"elsewhere\"\n[node]\npasscode = {{ env = \"NOT_SET_HERE\" }}\n\
+                 [adapters.mqtt]\nkind = 7\n{radio}[something]\nnew = true\n"
+            );
+            let settings = thread_radio_from_text(&file)
+                .expect("a readable file")
+                .expect("a radio");
+            assert_eq!(settings.device, "/dev/ttyUSB0");
+            assert_eq!(settings.backbone.as_deref(), Some("end0"));
+            assert_eq!(settings.baudrate, 460_800);
+
+            assert_eq!(thread_radio_from_text(""), Ok(None));
+            assert_eq!(thread_radio_from_text("[thread]\n"), Ok(None));
+            assert_eq!(
+                thread_radio_from_text(&format!("[thread]\nenabled = false\n{radio}")),
+                Ok(None)
+            );
+            assert_eq!(
+                thread_radio_from_text(
+                    "[thread.radio]\nenabled = false\ndevice = \"/dev/ttyUSB0\"\n"
+                ),
+                Ok(None)
+            );
+            for bad in [
+                "[thread.radio]\ndevice = \"/bin/sh\"\n",
+                "[thread.radio]\ndevice = \"/dev/ttyUSB0\"\nbaudrate = 1\n",
+                "[thread.radio]\n",
+                "[thread.radio]\ndevice = \"/dev/ttyUSB0\"\nprogram = \"/bin/sh\"\n",
+                "[thread\n",
+                "\u{0}",
+            ] {
+                let error = thread_radio_from_text(bad).expect_err(bad);
+                // What it says names keys and rules, never what the file holds.
+                assert!(!error.contains("/bin/sh"), "{error}");
+                assert!(!error.contains('\n'), "{error}");
+            }
         }
     }
 }

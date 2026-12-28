@@ -1,26 +1,40 @@
 # systemd unit of the Thread border router agent. The package installs it disabled and stopped, and
-# it does nothing before it is configured: without /etc/matter-rs-otbr/agent.env the start is
-# skipped. That file holds the agent's arguments, for example:
+# it does nothing before matter-rs is configured for a radio: the agent is started by
+# `matter-rs thread agent`, which turns the `[thread.radio]` table of matter-rs' configuration file
+# into the agent's arguments. There is no second file to edit.
 #
-#   OTBR_AGENT_OPTS=-I wpan0 -B eth0 spinel+hdlc+uart:///dev/ttyACM0?uart-baudrate=460800
+# - Without matter-rs or without its configuration file the start is skipped.
+# - A configuration without a `[thread.radio]` table ends the start with exit status 78, and the
+#   unit does not try again. A radio that is not plugged in (66) is tried again every few seconds.
+# - The command reads the configuration file as a member of the group matter-rs, which the
+#   file belongs to whether root wrote it or the service saved it: the agent has no capability to
+#   read other users' files, and gets none for this. Without that group (a matter-rs that was not
+#   installed from its package) the start fails with status 216; create the group, or take the
+#   line out in a drop-in when root owns the file.
+#   A configuration file somewhere else is named in a drop-in that replaces ExecStart.
 #
-# Arguments are visible to every user of the machine: never put a network key there. The agent
-# takes a network only over D-Bus, and keeps it in its state directory.
+# Arguments are visible to every user of the machine. They name the serial device, its speed and two
+# network interfaces, never a network key: the agent takes a network only over D-Bus, and keeps it in
+# its state directory.
 
 [Unit]
 Description=Thread border router agent of matter-rs (OpenThread otbr-agent)
 Documentation=https://github.com/boesec/matter-rs/blob/master/doc/otbr-package.md
-ConditionPathExists=/etc/matter-rs-otbr/agent.env
+ConditionPathExists=/usr/bin/matter-rs
+ConditionPathExists=/etc/matter-rs/config.toml
 Requires=dbus.socket
 After=dbus.socket network.target
 
 [Service]
 Type=simple
-EnvironmentFile=/etc/matter-rs-otbr/agent.env
-ExecStart=/usr/sbin/matter-rs-otbr-agent $OTBR_AGENT_OPTS
+SupplementaryGroups=matter-rs
+ExecStart=/usr/bin/matter-rs --config /etc/matter-rs/config.toml thread agent
 KillMode=mixed
 Restart=on-failure
 RestartSec=5
+# Wrong usage (a matter-rs without the feature `thread-radio`), no radio configured and no group
+# matter-rs: trying again changes nothing.
+RestartPreventExitStatus=2 78 216
 
 # The network with its keys. The path is compiled into the agent.
 StateDirectory=matter-rs-otbr
@@ -29,7 +43,8 @@ UMask=0077
 
 # The agent creates the Thread interface, sets addresses and routes and uses raw sockets, so it runs
 # as root, but only with the capabilities for that. The radio and /dev/net/tun are devices, hence no
-# PrivateDevices.
+# PrivateDevices. The command that starts it switches IPv6 forwarding on (unless `forwarding = false`),
+# hence no ProtectKernelTunables.
 NoNewPrivileges=yes
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
 ProtectSystem=full

@@ -2381,6 +2381,7 @@ dependencies = [
  "matter-rs-engine-rsmatter",
  "matter-rs-mgmt-api",
  "matter-rs-paa",
+ "matter-rs-thread-radio",
  "matter-rs-ui",
  "matter-rs-ui-core",
  "rumqttc",
@@ -2488,6 +2489,7 @@ dependencies = [
  "matter-rs-bridge",
  "matter-rs-controller",
  "matter-rs-engine",
+ "matter-rs-thread-radio",
  "schemars",
  "serde",
  "serde_json",
@@ -2569,6 +2571,17 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "matter-rs-thread-radio"
+version = "0.0.0"
+dependencies = [
+ "matter-rs-engine",
+ "serde",
+ "thiserror 2.0.21",
+ "tokio",
+ "zbus",
 ]
 
 [[package]]

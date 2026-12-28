@@ -484,10 +484,12 @@ the Thread network and the local network (many smart speakers, hubs and Wi-Fi ro
 one). The controller does its part in a build with the feature `thread` (off by default):
 it keeps the datasets of the Thread networks you have and gives the right one to a device.
 
-**What it is not.** The service has no Thread radio, runs no Thread stack and forms no
-network. It uses Thread networks that exist, and it needs Bluetooth to reach the new device
-(`ble`, or a lent radio with `ble-proxy`) and a border router of the network on the same local
-network as the service.
+**What it is not.** The service runs no Thread stack, and with the feature `thread` alone it
+has no Thread radio and forms no network. It uses Thread networks that exist, and it needs
+Bluetooth to reach the new device (`ble`, or a lent radio with `ble-proxy`) and a border
+router of the network on the same local network as the service. That border router can be
+this machine, with a radio stick and the border router agent beside the service: see
+[A Thread radio of this machine](#a-thread-radio-of-this-machine).
 
 ```sh
 cargo build --release --features role-controller,ble,thread
@@ -597,6 +599,192 @@ it took. Name the network with `--thread-network` to have the failure looked int
 
 The device keeps nothing of a commissioning that failed this way for long: its fail-safe
 timer runs out and it is commissionable again, as after any failed commissioning.
+
+## A Thread radio of this machine
+
+Without a border router of somebody else, the machine of the service can be one itself: with
+a radio stick and OpenThread's border router agent, `otbr-agent`. The agent is a program of
+its own, with its own systemd unit, shipped as the optional package
+[`matter-rs-otbr`](otbr-package.md). It drives the stick, runs the Thread stack and routes
+between the Thread network and the local network. The service only tells it what to do, in a
+build with the feature `thread-radio` (off by default, it brings `thread` with it):
+
+```sh
+cargo build --release --features role-controller,ble,thread-radio
+```
+
+```toml
+mode = "controller"
+
+[bluetooth]
+[thread]
+
+[thread.radio]
+device = "/dev/serial/by-id/usb-…-if00"   # the stick; required
+# baudrate = 460800          # the speed its firmware is built for
+# flow_control = false       # hardware flow control, where the firmware uses it
+# interface = "wpan0"        # the Thread network interface the agent creates
+# backbone = "eth0"          # the interface of the local network; the default route's without it
+# forwarding = true          # let the agent's unit switch IPv6 forwarding on
+```
+
+**One configuration.** The table is all there is to edit. The service reads it to know which
+agent to ask, and the unit of the agent starts the agent through `matter-rs thread agent`,
+which reads the same table and turns it into the agent's arguments. The
+[configuration reference](config.md#thread) describes every key. A build without the
+feature refuses the table, naming the feature.
+
+Setting it up, once both packages are installed and the table is written:
+
+```sh
+sudo systemctl enable --now matter-rs-otbr    # the agent
+sudo systemctl restart matter-rs              # the service reads the table at its start
+matter-rs thread radio                        # the state of the radio
+matter-rs thread form                         # a new network, after a look around and a question
+```
+
+### What the radio does, and only on request
+
+| Command | What it does |
+|---|---|
+| `matter-rs thread radio` | The state: whether the agent runs and why not, the role of the radio (`disabled`, `detached`, `child`, `router`, `leader`), the network it is on with its channel and under which name the controller knows it, the neighbours with their signal strength, and the versions of the radio's firmware and of the agent |
+| `matter-rs thread form` | Forms a new Thread network. It first shows what is around, the IEEE 802.15.4 networks the radio hears (Thread and Zigbee networks both are) and the border routers on the local network, and asks. `--network-name` (up to 16 bytes, `matter-rs` without it), `--name` (the name the controller keeps it under, the network name without it), `--channel` (11 to 26, the radio chooses without it), `--window` (how long to listen for border routers), `--yes` (do not look around, do not ask) |
+| `matter-rs thread join [<name>]` | Lets the radio join a network the controller knows, the default network without a name: this machine becomes one more border router of that network |
+| `matter-rs thread leave` | Takes the radio off its network, after a question (`--yes` answers it). The radio forgets the network; the controller keeps the network it knows, so `join` brings the radio back |
+
+- **Nothing is formed by itself.** Not at the start of the agent, not at the start of the
+  service, not when a Thread device is commissioned and no network is known. Without a
+  confirmation `form` and `leave` change nothing; a command that cannot ask (no terminal) and
+  was not given `--yes` ends with `confirmation_missing`. The management API wants
+  `"confirm": true` in the same two requests.
+- **Look before you form.** A Thread network that is there already, of a smart speaker or a
+  hub, is usually the one to use: import its dataset or let the radio `join` it. A second
+  network beside it works, and the devices of the two do not mesh with each other.
+- **A radio that is on a network forms and joins no other** (`thread_radio_in_use`); nothing
+  is changed then. That also holds for a radio that is switched off and still has the dataset
+  of a network. `leave` comes first.
+- **The network of the radio is a known network.** The agent makes the key of a network it
+  forms. Its dataset goes to the Thread networks of the controller at once, under the name
+  given, and becomes the default: the next Thread device that is commissioned is given it,
+  and `matter-rs thread show` shows it like an imported one. When it cannot be kept (a full
+  disk), the radio leaves the network again, because a network whose key nobody kept is of no
+  use.
+- **After a restart** of the agent, the service or the machine, the radio is on the same
+  network again: the agent keeps it in `/var/lib/matter-rs-otbr`, the controller in its state
+  directory. Both belong into the [backup](#backup-the-state-directory); the agent's
+  directory holds the network key too.
+
+### When the radio cannot be used
+
+The agent is a separate service, so it can be missing or down while the controller runs. That
+stops nothing else: devices on the IP network and on other Thread networks are commissioned
+and controlled as before, every request about the radio answers within seconds, and the state
+says what is wrong. `matter-rs thread radio`, `matter-rs nodes status`, `GET /controller` and
+the log (one line whenever the state changes) name the reason:
+
+| Reason | What it means | What to do |
+|---|---|---|
+| `agent-not-installed` | The machine has no unit `matter-rs-otbr.service` | Install the package `matter-rs-otbr` |
+| `agent-stopped` | The unit is there and not started | `systemctl enable --now matter-rs-otbr` |
+| `agent-not-configured` | The unit found no usable `[thread.radio]` table in the configuration file, or a `matter-rs` without the feature | `journalctl -u matter-rs-otbr` says which |
+| `radio-missing` | The serial device of the table is not there. The unit tries again every few seconds | Plug the stick in; check `device` (a name below `/dev/serial/by-id/` stays the same across restarts) |
+| `radio-silent` | The agent says it got no answer on the serial line | A wrong `baudrate` or `flow_control`, or a stick whose firmware is not a radio co-processor firmware (see below) |
+| `radio-incompatible` | The firmware of the stick speaks another version of the protocol than the agent | Flash a firmware that fits the agent's OpenThread state |
+| `agent-failed` | The agent ended in another way, or crashed. The unit starts it again. A radio that does not answer while the agent starts shows like this too: the agent then ends with its general error a few seconds after every start | `journalctl -u matter-rs-otbr`; when it ends at every start, what `radio-silent` says |
+| `agent-starting` | The unit runs and the agent is not on the bus yet | Wait a moment |
+| `access-denied` | The system bus does not let the user of the service talk to the agent | See [the access of the service](#the-access-of-the-service-to-the-agent) |
+| `agent-not-answering` | The agent is on the bus and does not answer in time | `journalctl -u matter-rs-otbr` |
+| `bus-unreachable` | The system bus cannot be reached | A machine without D-Bus, or a container without the socket of the bus |
+| `not-supported` | This is not Linux | |
+| `not-known` | The service manager could not be asked why the agent is not there | A machine without systemd; look at the agent yourself |
+
+**Nothing is made up.** While the agent cannot be asked, role, network and neighbours are
+`null` in JSON and absent in the text; they are not shown as "disabled" or "none".
+
+### Sticks and their firmware
+
+The agent drives a radio with a **radio co-processor (RCP) firmware**: the stick is only the
+IEEE 802.15.4 radio and speaks OpenThread's Spinel protocol over its serial line, the Thread
+stack runs in the agent. That is a firmware of its own. A stick as it is sold for Zigbee
+(a Zigbee coordinator firmware) or with a network co-processor (NCP) firmware does not work
+and usually shows as `agent-failed` at every start, or as `radio-silent`.
+
+Sticks for which an OpenThread RCP firmware exists include those with a Nordic nRF52840 (the
+nRF52840 Dongle; OpenThread publishes the firmware sources), with a Silicon Labs EFR32MG21
+or MG24 (Home Assistant Connect ZBT-1 and ZBT-2, Sonoff ZBDongle-E) and with a Texas
+Instruments CC2652 (Sonoff ZBDongle-P). Take the firmware from the maker of the stick or the
+chip, and take `baudrate` and `flow_control` from its documentation: they are properties of
+the firmware build, not of the chip, and a wrong value shows as `agent-failed` at every start or as
+`radio-silent`. 460800 baud is
+common for the Silicon Labs builds, some of them with hardware flow control; a stick whose
+chip speaks USB itself ignores the speed. The firmware should be of an OpenThread state near
+the agent's ([the package](otbr-package.md) says which); a firmware whose version of the
+protocol the agent cannot work with shows as `radio-incompatible`.
+
+**One radio is on one network.** A stick cannot be the Zigbee coordinator of Zigbee2MQTT or
+ZHA and the Thread radio of this machine at the same time: the firmware is one or the other,
+and two programs cannot share a serial line. Running Zigbee and Thread side by side takes two
+sticks. "Multiprotocol" firmware, which puts both on one radio behind a further daemon, is
+not supported by the package. Thread and Zigbee share the 2.4 GHz channels 11 to 26; `form`
+shows the networks it hears with their channels, so a free one can be chosen with `--channel`.
+
+matter-rs is tested against OpenThread's simulated radio, with the agent and the unit as they
+are shipped. Which sticks were tried is not part of this document yet.
+
+### The access of the service to the agent
+
+The agent runs as root, because it creates a network interface and sets routes; its unit
+gives it the capabilities for that and no others. The service stays what it is: its own
+user, without any capability, and it is not root for the radio either. It talks to the agent
+over the system bus, where the package `matter-rs-otbr` lets exactly two users in:
+
+- **root**, without limits;
+- **`matter-rs`**, the user of the service, for the agent with the interface name `wpan0`,
+  and only to read and write its properties, to scan, to attach to a network and to leave it.
+  Everything else the agent offers stays closed to it: resetting the radio to factory state,
+  commissioning other border routers, registering prefixes and services.
+
+What that means: the properties of the agent include its active dataset, **with the network
+key**. The service has that key in its own store for every network the radio formed or joined
+through it, so nothing new is opened there; but it could also read the key of a network the
+agent was given in another way, and replace the agent's network. Whoever can act as the user
+`matter-rs` can do the same. The bus cannot tell single properties apart, so this cannot be
+made narrower with the agent as it is.
+
+With another `interface` than `wpan0` the name of the agent on the bus is another one: copy
+`/usr/share/dbus-1/system.d/matter-rs-otbr.conf` to `/etc/dbus-1/system.d/` and put the
+interface name in. The service reads the state of the agent's unit from the service manager
+as well, which every user may.
+
+No dataset and no key is ever in a command line argument, an environment file, a log line, an
+answer of the command line or the API, or an error: a network goes from the agent to the
+store of the controller and back over the bus, and from the store to a device over the
+encrypted commissioning session.
+
+### Routing between the Thread network and the local network
+
+A border router forwards IPv6 packets between the two networks, which the Linux kernel does
+only when told to. `matter-rs thread agent`, the command of the agent's unit, therefore sets
+three kernel settings before it starts the agent:
+
+| Setting | Value | Why |
+|---|---|---|
+| `net.ipv6.conf.all.forwarding` | `1` | Forward between the interfaces |
+| `net.ipv6.conf.<backbone>.accept_ra` | `2` | With forwarding on, the kernel ignores router advertisements unless told otherwise: the machine would lose its own IPv6 address and default route on the local network |
+| `net.ipv6.conf.<backbone>.accept_ra_rt_info_max_plen` | `64` | Take the routes other border routers announce |
+
+This makes the machine an IPv6 router between its interfaces. Where that is not wanted, or
+where the machine sets these itself, write `forwarding = false`: nothing is changed then, and
+devices on the Thread network are reached from other machines only when forwarding is on in
+some other way. The settings are not taken back when the agent stops.
+
+The other machines of the local network (the phone of an ecosystem, another controller)
+reach the Thread devices when they accept the route the border router announces. The machine
+of the service itself reaches them over the Thread interface directly.
+
+**Not set up: the packet filter.** OpenThread's border router also filters what is forwarded
+into the Thread network; [the package](otbr-package.md#what-the-package-does-not-set-up) says
+exactly which sets and rules that takes and why they are left to the administrator.
 
 ## Showing nodes to the outside
 
@@ -939,6 +1127,10 @@ state:
 | `controller/thread/networks` | **The datasets of the Thread networks**, with their network keys (feature `thread`) |
 | `paa-roots.cache/` | The cached root certificates of the ledger; can be fetched again |
 | `control.sock` | The control socket; not part of a backup |
+
+With a [Thread radio of this machine](#a-thread-radio-of-this-machine), the border router
+agent keeps the network of the radio in a directory of its own, `/var/lib/matter-rs-otbr`,
+readable by root only. It holds the network key as well and belongs into the backup.
 
 The directory and its files are readable by the user of the service only. Back up the whole
 directory, with the service stopped or right after a clean stop, and keep the copy as safe as
