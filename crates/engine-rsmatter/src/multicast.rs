@@ -428,6 +428,10 @@ mod tests {
     /// sends it, leaves on the interface the socket was told, and no longer there after the
     /// node moved. Who listens on the other interface does not get it. In the test network
     /// only, as the test above.
+    ///
+    /// Linux only: a listener is bound to its interface, which no other system offers, and
+    /// the test network exists there only.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_multicast_leaves_on_the_interface_the_node_uses() {
         let Some((index, _)) = multicast_interface() else {
