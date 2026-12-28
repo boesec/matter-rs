@@ -1845,6 +1845,53 @@ fn missing_part(
     }
 }
 
+/// What a node that is paired over Bluetooth does about it, and where it stands with the
+/// Wi-Fi of its machine; nothing for a state that does not speak of it.
+fn bluetooth_pairing(pairing: &Value) -> String {
+    if !pairing.is_object() {
+        return String::new();
+    }
+    let advertising = match pairing["advertising"].as_str().unwrap_or_default() {
+        "off" => String::from("off"),
+        "idle" => String::from("waiting for a commissioning window"),
+        "not-needed" => String::from("not needed, the machine has a network"),
+        "advertising" => String::from("on the air"),
+        "connected" => String::from("a commissioner is connected"),
+        "unavailable" => format!("not possible ({})", text(&pairing["advertising_reason"])),
+        other => shown(other),
+    };
+    let mut out = format!("pairing over bluetooth: {advertising}\n");
+    let wifi = match pairing["host_wifi"].as_str().unwrap_or_default() {
+        "off" => return out,
+        "not-needed" => String::from("not set up here, the machine has a network"),
+        "offered" => {
+            String::from("none yet; the commissioner that pairs the node over Bluetooth names one")
+        }
+        "trial" => String::from("joined on trial, until the commissioning completes"),
+        "joined" => String::from("set up by a commissioner"),
+        other => shown(other),
+    };
+    out.push_str(&format!("wifi of this machine: {wifi}\n"));
+    if !pairing["host_wifi_fault"].is_null() {
+        out.push_str(&format!(
+            "  cannot be set up: {} ({})\n",
+            text(&pairing["host_wifi_message"]),
+            text(&pairing["host_wifi_fault"])
+        ));
+    }
+    let rights: Vec<String> = pairing["missing_rights"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(shown)
+        .collect();
+    if !rights.is_empty() {
+        out.push_str(&format!("  missing rights: {}\n", rights.join(", ")));
+    }
+    out
+}
+
 fn render_state(state: &Value) -> String {
     let mut out = format!("controller: {}\n", text(&state["state"]));
     if let Some(reason) = state["reason"].as_str() {
@@ -1868,6 +1915,7 @@ fn render_state(state: &Value) -> String {
     } else {
         out.push_str(&format!("nodes: at most {}\n", state["max_nodes"]));
     }
+    out.push_str(&bluetooth_pairing(&state["bluetooth_pairing"]));
     let bluetooth = &state["bluetooth"];
     if bluetooth.is_object() {
         let adapter = match bluetooth["adapter"].as_str() {
@@ -2224,9 +2272,9 @@ mod tests {
     #[cfg(feature = "groups")]
     use super::group_delete_question;
     use super::{
-        Connection, Lines, MAX_LINE, explain, is_unsafe_to_show, is_yes, json_line, lines,
-        password_line, read_limited, removal, render, render_admins, render_discovered,
-        render_node, render_nodes, render_state, searching, shown, table,
+        Connection, Lines, MAX_LINE, bluetooth_pairing, explain, is_unsafe_to_show, is_yes,
+        json_line, lines, password_line, read_limited, removal, render, render_admins,
+        render_discovered, render_node, render_nodes, render_state, searching, shown, table,
     };
     #[cfg(feature = "thread-radio")]
     use super::{form_question, leave_question, names_shown_network, radio_is_free};
@@ -2783,6 +2831,47 @@ mod tests {
         ] {
             assert!(explain(&Failure::new(code, "no")).contains(said), "{said}");
         }
+    }
+
+    /// A node that advertises says what it does about it, and where it stands with the
+    /// Wi-Fi of its machine; a state without the key adds no line.
+    #[test]
+    fn the_state_of_a_node_that_is_paired_over_bluetooth_is_said_in_words() {
+        assert_eq!(bluetooth_pairing(&Value::Null), "");
+        let waiting = json!({
+            "advertising": "advertising", "advertising_reason": null,
+            "host_wifi": "offered", "host_wifi_fault": null, "host_wifi_message": null,
+            "missing_rights": [],
+        });
+        assert_eq!(
+            bluetooth_pairing(&waiting),
+            "pairing over bluetooth: on the air\n\
+             wifi of this machine: none yet; the commissioner that pairs the node over \
+             Bluetooth names one\n"
+        );
+        let refused = json!({
+            "advertising": "unavailable", "advertising_reason": "adapter-off",
+            "host_wifi": "offered", "host_wifi_fault": "access-denied",
+            "host_wifi_message": "the system does not let the service",
+            "missing_rights": ["org.example.one", "org.example.two"],
+        });
+        assert_eq!(
+            bluetooth_pairing(&refused),
+            "pairing over bluetooth: not possible (adapter-off)\n\
+             wifi of this machine: none yet; the commissioner that pairs the node over \
+             Bluetooth names one\n  \
+             cannot be set up: the system does not let the service (access-denied)\n  \
+             missing rights: org.example.one, org.example.two\n"
+        );
+        let unasked = json!({
+            "advertising": "not-needed", "advertising_reason": null,
+            "host_wifi": "off", "host_wifi_fault": null, "host_wifi_message": null,
+            "missing_rights": [],
+        });
+        assert_eq!(
+            bluetooth_pairing(&unasked),
+            "pairing over bluetooth: not needed, the machine has a network\n"
+        );
     }
 
     fn running_radio() -> Value {

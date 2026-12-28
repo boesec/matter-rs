@@ -719,13 +719,24 @@ async fn status(State(state): State<AppState>) -> Json<Value> {
             })
         })
         .collect();
-    #[cfg_attr(not(feature = "controller"), allow(unused_mut))]
     let mut body = json!({
         "version": status.version,
         "node": node_state_json(status.node),
         "adapters": adapters,
         "reload": status.reload.as_ref().map(reload_json),
     });
+    // Only on a service whose node advertises over Bluetooth: every other one answers what
+    // it always did.
+    if let Some(pairing) = state.source.bluetooth_pairing().await {
+        body["bluetooth_pairing"] = json!({
+            "advertising": pairing.advertising,
+            "advertising_reason": pairing.advertising_reason,
+            "host_wifi": pairing.host_wifi,
+            "host_wifi_fault": pairing.host_wifi_fault,
+            "host_wifi_message": pairing.host_wifi_message,
+            "missing_rights": pairing.missing_rights,
+        });
+    }
     #[cfg(feature = "controller")]
     {
         let controller = state.source.controller_summary();

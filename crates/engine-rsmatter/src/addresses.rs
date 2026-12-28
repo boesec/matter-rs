@@ -20,6 +20,11 @@
 //! - The node stays with the interface it chose at its start. Only when the configuration
 //!   names none, and that interface has been without an address for [`GONE_FOR_GOOD`], another
 //!   one is chosen; the node returns as soon as its first choice has an address again.
+//! - A node that started on a host without a network has no interface yet
+//!   ([`AddressWatch::waiting`]). It takes the first one that fits its configuration, and
+//!   that one is its choice from then on.
+//! - While there is nothing to announce the node asks more often ([`OFFLINE_INTERVAL`]):
+//!   somebody waits for the node to turn up.
 
 use std::fmt;
 use std::io;
@@ -37,6 +42,10 @@ use crate::network::{
 /// allow anyway.
 const INTERVAL: Duration = Duration::from_secs(10);
 
+/// How often the node asks while it has no address to announce: a host that was just given
+/// a network is found on it within seconds.
+const OFFLINE_INTERVAL: Duration = Duration::from_secs(2);
+
 /// How long after a differing reading the second one is taken.
 const SETTLE: Duration = Duration::from_secs(2);
 
@@ -53,6 +62,7 @@ pub(crate) type InterfaceSource = Arc<dyn Fn() -> io::Result<Vec<SystemInterface
 pub(crate) struct Interfaces {
     pub(crate) source: InterfaceSource,
     pub(crate) interval: Duration,
+    pub(crate) offline_interval: Duration,
     pub(crate) settle: Duration,
     pub(crate) gone_for_good: Duration,
 }
@@ -63,6 +73,7 @@ impl Default for Interfaces {
         Self {
             source: Arc::new(system_interfaces),
             interval: INTERVAL,
+            offline_interval: OFFLINE_INTERVAL,
             settle: SETTLE,
             gone_for_good: GONE_FOR_GOOD,
         }
@@ -70,6 +81,21 @@ impl Default for Interfaces {
 }
 
 impl Interfaces {
+    /// The same interfaces without those that cannot be the network of the host: what a
+    /// node chooses from that waits for its host to be given a network, and must not
+    /// settle on the bridge of a container runtime meanwhile.
+    #[cfg_attr(not(feature = "host-wifi"), allow(dead_code))]
+    pub(crate) fn uplinks_only(mut self) -> Self {
+        let all = self.source;
+        self.source = Arc::new(move || {
+            all().map(|mut list| {
+                list.retain(|interface| interface.loopback || interface.is_uplink());
+                list
+            })
+        });
+        self
+    }
+
     /// Picks the interface for `config` as the node starts.
     pub(crate) fn select(&self, config: &NetworkConfig) -> Result<InterfaceAddresses, Error> {
         let interfaces = (self.source)().map_err(|error| Error::InvalidIdentity {
@@ -102,6 +128,8 @@ pub(crate) struct AddressWatch {
     gone_since: Option<Instant>,
     /// Whether the node was without an address since it last announced.
     was_gone: bool,
+    /// Whether the node has not had an interface yet.
+    homeless: bool,
 }
 
 impl AddressWatch {
@@ -119,6 +147,29 @@ impl AddressWatch {
             pending: None,
             gone_since: None,
             was_gone: false,
+            homeless: false,
+        }
+    }
+
+    /// A watch for a node that started without an interface to serve: the host had no
+    /// network. The first interface that fits the configuration is a change.
+    pub(crate) fn waiting(config: NetworkConfig, interfaces: Interfaces) -> Self {
+        let name = config.interface.clone().unwrap_or_default();
+        Self {
+            config,
+            interfaces,
+            home: name.clone(),
+            served: InterfaceAddresses {
+                name,
+                index: 0,
+                ipv4: None,
+                ipv6: Vec::new(),
+            },
+            pending: None,
+            gone_since: None,
+            // Nothing was announced, so there is nothing to warn about.
+            was_gone: true,
+            homeless: true,
         }
     }
 
@@ -129,6 +180,10 @@ impl AddressWatch {
 
     /// Notes that the node serves `addresses` now.
     pub(crate) fn serve(&mut self, addresses: InterfaceAddresses) {
+        if self.homeless {
+            self.homeless = false;
+            self.home.clone_from(&addresses.name);
+        }
         self.served = addresses;
         self.pending = None;
         self.was_gone = false;
@@ -153,7 +208,7 @@ impl AddressWatch {
                     self.served.name
                 );
             }
-            return Step::Wait(self.interfaces.interval);
+            return Step::Wait(self.interfaces.offline_interval);
         };
         if !self.was_gone && found.same_as(&self.served) {
             self.pending = None;
@@ -184,7 +239,8 @@ impl AddressWatch {
         }
         let since = *self.gone_since.get_or_insert(now);
         if self.config.interface.is_some()
-            || now.saturating_duration_since(since) < self.interfaces.gone_for_good
+            || (!self.homeless
+                && now.saturating_duration_since(since) < self.interfaces.gone_for_good)
         {
             return None;
         }
@@ -242,6 +298,31 @@ mod tests {
         interface("other", &[Ipv4Addr::new(198, 51, 100, 1)], &[LINK_LOCAL])
     }
 
+    /// A node that waits for its host to be given a network chooses among the interfaces
+    /// that can be that network: the bridge of a container runtime is not there for it,
+    /// before or after the network came. Without the restriction the choice is the old one.
+    #[test]
+    fn a_node_that_waits_for_a_network_does_not_settle_on_a_dead_end() {
+        let bridge = SystemInterface {
+            dead_end: true,
+            ..interface("docker0", &[Ipv4Addr::new(172, 17, 0, 1)], &[LINK_LOCAL])
+        };
+        let list = Arc::new(Mutex::new(vec![bridge.clone()]));
+        let read = Arc::clone(&list);
+        let all = Interfaces {
+            source: Arc::new(move || Ok(read.lock().unwrap().clone())),
+            ..Interfaces::default()
+        };
+        let config = NetworkConfig::default();
+        let uplinks = all.clone().uplinks_only();
+        assert_eq!(all.select(&config).unwrap().name, "docker0");
+        assert!(uplinks.select(&config).is_err(), "a dead end was chosen");
+
+        *list.lock().unwrap() = vec![bridge, lan(&[LINK_LOCAL])];
+        assert_eq!(all.select(&config).unwrap().name, "docker0");
+        assert_eq!(uplinks.select(&config).unwrap().name, "lan");
+    }
+
     /// A watch on a list the test changes, with a clock the test moves.
     struct Bench {
         list: Arc<Mutex<Option<Vec<SystemInterface>>>>,
@@ -283,8 +364,16 @@ mod tests {
             step
         }
 
+        /// A reading that changes nothing. While there is nothing to announce the next
+        /// one comes sooner.
         fn unchanged(&mut self) {
-            assert_eq!(self.read(), Step::Wait(super::INTERVAL));
+            let step = self.read();
+            let wait = if self.watch.was_gone {
+                super::OFFLINE_INTERVAL
+            } else {
+                super::INTERVAL
+            };
+            assert_eq!(step, Step::Wait(wait));
         }
 
         /// Two readings that confirm one another; the change is served.

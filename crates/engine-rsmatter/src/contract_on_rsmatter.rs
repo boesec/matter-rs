@@ -97,7 +97,7 @@ struct RsMatterUnderTest {
 
 /// An engine shared between the suite, which owns it as a `Box<dyn Engine>`, and the
 /// [`RsMatterUnderTest`] that reads through it.
-struct SharedEngine(Arc<RsMatterEngine>);
+pub(crate) struct SharedEngine(pub(crate) Arc<RsMatterEngine>);
 
 impl Engine for SharedEngine {
     fn start(
@@ -153,6 +153,85 @@ impl EngineUnderTest for RsMatterUnderTest {
             .as_ref()
             .expect("an engine was handed out")
             .data_version(endpoint, cluster)
+    }
+
+    #[cfg(all(
+        feature = "host-wifi",
+        feature = "ble-advertise",
+        feature = "ble-transport"
+    ))]
+    fn host_wifi(&self) -> Option<matter_rs_engine::contract::HostWifiFixture> {
+        Some(crate::host_wifi_on_rsmatter::fixture(|engine| {
+            *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(engine));
+        }))
+    }
+
+    #[cfg(feature = "ble-advertise")]
+    fn advertising(&self) -> Option<matter_rs_engine::contract::AdvertisingFixture> {
+        let beacon = crate::beacon_fake::FakeBeacon::new();
+        // The host of the fixture has no network until the suite gives it one; the host of
+        // the test run has one all along.
+        let connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let judge = Arc::clone(&connected);
+        let engine = Arc::new(
+            engine()
+                .with_endpoint_capacity(8)
+                .with_beacon(Arc::clone(&beacon) as Arc<dyn crate::ble::Beacon>)
+                .with_advertising_patience(crate::advertise_on_rsmatter::short_patience())
+                .with_interfaces(quick_looks())
+                .with_host_network(Arc::new(move || {
+                    judge.load(std::sync::atomic::Ordering::SeqCst)
+                })),
+        );
+        *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&engine));
+        Some(matter_rs_engine::contract::AdvertisingFixture {
+            engine: Box::new(SharedEngine(engine)),
+            air: Box::new(OnAir(beacon, connected)),
+        })
+    }
+}
+
+/// The fake beacon as the suite looks at it.
+#[cfg(feature = "ble-advertise")]
+struct OnAir(
+    Arc<crate::beacon_fake::FakeBeacon>,
+    Arc<std::sync::atomic::AtomicBool>,
+);
+
+/// The interfaces of this host, looked at often enough for a test that changes what the
+/// host says about its network.
+#[cfg(feature = "ble-advertise")]
+pub(crate) fn quick_looks() -> crate::addresses::Interfaces {
+    crate::addresses::Interfaces {
+        interval: Duration::from_millis(100),
+        offline_interval: Duration::from_millis(100),
+        ..crate::addresses::Interfaces::default()
+    }
+}
+
+#[cfg(feature = "ble-advertise")]
+impl matter_rs_engine::contract::AirUnderTest for OnAir {
+    fn advertised(&self) -> Option<u16> {
+        self.0
+            .advertised()
+            .map(|advertised| advertised.discriminator)
+    }
+
+    fn unplug(&self) {
+        self.0.unplug();
+    }
+
+    fn plug(&self) {
+        self.0.plug();
+    }
+
+    fn set_host_network(&self, connected: bool) {
+        self.1.store(connected, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn names_bluetooth(&self, qr_text: &str) -> bool {
+        crate::advertise_on_rsmatter::found_over(qr_text)
+            .contains(rs_matter::pairing::DiscoveryCapabilities::BLE)
     }
 }
 
@@ -235,6 +314,16 @@ mod with_controller {
 
         fn data_version(&self, endpoint: EndpointId, cluster: ClusterId) -> Option<u32> {
             self.0.data_version(endpoint, cluster)
+        }
+
+        #[cfg(feature = "ble-advertise")]
+        fn advertising(&self) -> Option<matter_rs_engine::contract::AdvertisingFixture> {
+            self.0
+                .advertising()
+                .map(|fixture| matter_rs_engine::contract::AdvertisingFixture {
+                    engine: Box::new(WithController(fixture.engine)),
+                    air: fixture.air,
+                })
         }
     }
 
@@ -1055,6 +1144,33 @@ fn pairing_info_matches_the_offline_computation() {
     assert_eq!(
         crate::pairing_info_for(&identity()).unwrap().qr_text,
         info.qr_text
+    );
+    stop(&*node);
+}
+
+/// The text of the QR code of [`identity`]: the standard flow, found on the IP network and
+/// nowhere else. A node that is not told to advertise over Bluetooth shows exactly this, in
+/// every build.
+const QR_TEXT: &str = "MT:-24J0AFN00KA0648G00";
+
+/// What a commissioner is given of a node that does not advertise over Bluetooth is pinned
+/// byte for byte: the text of the QR code, the manual code and the discriminator, from the
+/// running node and from the computation without one.
+#[test]
+fn pairing_data_without_bluetooth_is_pinned() {
+    let engine = engine();
+    let node = start(&engine, Arc::new(MemoryStorage::new()));
+    let info = block_on(node.pairing_info()).unwrap();
+    assert_eq!(info.qr_text.expose(), QR_TEXT);
+    assert_eq!(info.manual_code.expose(), MANUAL_CODE);
+    assert_eq!(info.discriminator, 3840);
+    assert_eq!(crate::pairing_info_for(&identity()).unwrap(), info);
+    assert_eq!(
+        block_on(node.commissioning_state()).unwrap(),
+        CommissioningState {
+            commissioned: false,
+            window: Some(Window::Basic),
+        }
     );
     stop(&*node);
 }

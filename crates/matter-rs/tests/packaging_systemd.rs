@@ -253,6 +253,93 @@ fn the_unit_reaches_the_system_bus_and_no_bluetooth_socket() {
     assert!(value("IPAddressDeny").is_empty());
 }
 
+/// The rule for polkit gives the service user the three rights the Wi-Fi backend needs in
+/// `NetworkManager`, and nothing else to anybody: one rule, one user, three actions, one
+/// answer.
+#[test]
+fn the_polkit_rule_gives_the_service_user_three_rights_and_nothing_else() {
+    let rule = read(&workspace_root().join("packaging/polkit/49-matter-rs-wifi.rules"));
+    let code: String = rule
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let rights = [
+        "org.freedesktop.NetworkManager.settings.modify.system",
+        "org.freedesktop.NetworkManager.network-control",
+        "org.freedesktop.NetworkManager.wifi.scan",
+    ];
+    #[cfg(all(feature = "host-wifi", target_os = "linux"))]
+    assert_eq!(
+        matter_rs_engine_rsmatter::NetworkManagerWifi::RIGHTS,
+        rights,
+        "the rule and the backend name the same rights"
+    );
+    for right in rights {
+        assert!(
+            code.contains(&format!("action.id === \"{right}\"")),
+            "{right}"
+        );
+    }
+    assert_eq!(code.matches("action.id").count(), rights.len(), "{code}");
+    assert_eq!(code.matches("polkit.addRule").count(), 1, "{code}");
+    assert_eq!(code.matches("polkit.Result.YES").count(), 1, "{code}");
+    assert!(code.contains("subject.user !== \"matter-rs\""), "{code}");
+    // Whoever is not the service user is not this rule's business, and it never matches by
+    // a group or a prefix.
+    for wide in ["isInGroup", "indexOf", "startsWith", "match("] {
+        assert!(!code.contains(wide), "the rule uses {wide}");
+    }
+
+    // The example that takes the rights away says no to the same user, and only to it.
+    let off = read(&workspace_root().join("packaging/polkit/48-matter-rs-wifi-off.rules.example"));
+    assert!(off.contains("subject.user === \"matter-rs\""), "{off}");
+    assert!(off.contains("polkit.Result.NO"), "{off}");
+    assert!(!off.contains("polkit.Result.YES"), "{off}");
+}
+
+/// The rule is in both packages, at the place polkit reads and dpkg removes with the
+/// package, never below `/etc`; the scripts that check and test the package look at it, and
+/// the documents say that it is there and how to take its rights away.
+#[test]
+fn both_packages_carry_the_polkit_rule() {
+    let source = "packaging/polkit/49-matter-rs-wifi.rules";
+    let example = "48-matter-rs-wifi-off.rules.example";
+    for path in [
+        "packaging/deb/build-deb.sh",
+        ".github/workflows/release.yml",
+    ] {
+        let text = read(&workspace_root().join(path));
+        assert!(text.contains(source), "{path} does not pack {source}");
+        assert!(text.contains(example), "{path} does not pack {example}");
+    }
+    let installed = "usr/share/polkit-1/rules.d/49-matter-rs-wifi.rules";
+    for path in [
+        "packaging/deb/build-deb.sh",
+        "packaging/deb/check-package.sh",
+        "packaging/deb/test-install.sh",
+        "doc/pairing-over-bluetooth.md",
+        "doc/builds.md",
+        "README.md",
+    ] {
+        let text = read(&workspace_root().join(path));
+        assert!(text.contains(installed), "{path} does not name {installed}");
+    }
+    let guide = read(&workspace_root().join("doc/pairing-over-bluetooth.md"));
+    assert!(guide.contains(example), "the guide does not name {example}");
+    assert!(
+        guide.contains("/etc/polkit-1/rules.d/48-matter-rs-wifi-off.rules"),
+        "the guide does not say where the example goes"
+    );
+    // The install test asks polkit itself, and looks after a removal.
+    let test = read(&workspace_root().join("packaging/deb/test-install.sh"));
+    assert!(
+        test.contains("pkcheck"),
+        "the install test does not ask polkit"
+    );
+    assert!(test.contains("the polkit rule is still there after remove"));
+}
+
 #[test]
 fn both_packages_carry_the_bus_policy() {
     let source = "packaging/dbus/matter-rs-bluetooth.conf";

@@ -822,8 +822,9 @@ fn minimal_controller_has_no_mqtt_and_no_dbus() {
     );
 }
 
-/// Every feature of the binary but the two that bring a Bluetooth radio and the one that
-/// brings the Thread radio of the machine.
+/// Every feature of the binary but the two that bring a Bluetooth radio, the one that sets
+/// up the Wi-Fi of the machine (it brings the radio of the machine with it) and the one
+/// that brings the Thread radio of the machine.
 const ALL_BUT_RADIOS: &str = "role-bridge,role-controller,groups,adapter-mqtt,adapter-process,\
                                  mqtt-tls,z2m-import,journald,log-json,schema,mgmt-api,ui,thread";
 
@@ -845,7 +846,7 @@ fn dbus_only_with_bluetooth() {
         .expect("a features table")
         .keys()
         .map(String::as_str)
-        .filter(|name| !["default", "ble", "ble-proxy", "thread-radio"].contains(name))
+        .filter(|name| !["default", "ble", "host-wifi", "ble-proxy", "thread-radio"].contains(name))
         .collect();
     declared.sort_unstable();
     let mut listed: Vec<&str> = ALL_BUT_RADIOS.split(',').collect();
@@ -866,7 +867,13 @@ fn dbus_only_with_bluetooth() {
             .collect();
         assert!(found.is_empty(), "{arguments:?} resolves {found:?}");
         let engine = features_of(ENGINE, arguments);
-        for feature in ["ble", "ble-transport"] {
+        for feature in [
+            "ble",
+            "ble-transport",
+            "ble-advertise",
+            "host-wifi",
+            "host-wifi-nm",
+        ] {
             assert!(
                 !engine.contains(feature),
                 "{arguments:?} turns on the engine's `{feature}`: {engine:?}"
@@ -889,6 +896,19 @@ fn dbus_only_with_bluetooth() {
     assert!(engine.contains("ble"), "{engine:?}");
     let config = features_of("matter-rs-config", &arguments);
     assert!(config.contains("ble"), "{config:?}");
+    // Bluetooth alone sets up no Wi-Fi: nothing of the backend is built, and the
+    // configuration refuses the key.
+    assert!(!engine.contains("host-wifi-nm"), "{engine:?}");
+    assert!(!config.contains("host-wifi"), "{config:?}");
+
+    // The Wi-Fi of the machine comes with its own feature, which brings Bluetooth.
+    let arguments = ["--no-default-features", "--features", "host-wifi"];
+    let engine = features_of(ENGINE, &arguments);
+    for feature in ["ble", "ble-advertise", "host-wifi-nm"] {
+        assert!(engine.contains(feature), "{feature}: {engine:?}");
+    }
+    let config = features_of("matter-rs-config", &arguments);
+    assert!(config.contains("host-wifi"), "{config:?}");
 }
 
 /// The Thread radio of the machine is optional and means absent when it is not chosen: no
@@ -900,7 +920,7 @@ fn dbus_only_with_bluetooth() {
 fn thread_radio_only_with_its_feature() {
     const RADIO: &str = "matter-rs-thread-radio";
     const ENGINE: &str = "matter-rs-engine-rsmatter";
-    let all_but_this = format!("{ALL_BUT_RADIOS},ble,ble-proxy");
+    let all_but_this = format!("{ALL_BUT_RADIOS},ble,host-wifi,ble-proxy");
     for arguments in [
         &[][..],
         &["--no-default-features", "--features", "role-bridge"],

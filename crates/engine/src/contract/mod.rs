@@ -56,9 +56,12 @@
 //! node at a time is fine because the cases of one process may run in parallel only when each
 //! case has its own engine, which [`EngineUnderTest::engine`] guarantees.
 
+mod bluetooth_cases;
 mod cases;
 pub mod controller;
 mod controller_cases;
+pub mod host_wifi;
+mod host_wifi_cases;
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -74,6 +77,11 @@ use std::task::{Wake, Waker};
 use std::thread::{self, Thread};
 use std::time::Instant;
 
+pub use bluetooth_cases::{
+    bluetooth_adapter_that_is_lost_is_named_and_comes_back,
+    bluetooth_advertising_follows_the_network_of_the_host,
+    bluetooth_advertising_follows_the_window, bluetooth_advertising_is_off_unless_asked_for,
+};
 pub use cases::{
     a_verifier_in_place_of_the_passcode, basic_window_open_close_are_events,
     capacity_matches_capabilities, commissioning_state_readable, duplicate_endpoint_rejected,
@@ -87,6 +95,10 @@ pub use cases::{
     set_attributes_is_atomic, set_reachable_on_bridged_endpoint, start_stop_restart,
     stop_ends_event_stream, tags_are_served_on_the_descriptor, unchanged_value_is_not_reported,
     unchanged_values_of_a_batch_are_not_reported, unknown_parent_rejected,
+};
+pub use host_wifi_cases::{
+    a_host_with_a_network_is_offered_no_wifi, a_host_without_a_network_is_given_a_wifi,
+    a_wifi_that_cannot_be_joined_leaves_the_host_as_it_was, host_wifi_is_off_unless_asked_for,
 };
 
 use crate::engine::{Engine, Event, Running};
@@ -224,6 +236,87 @@ pub trait EngineUnderTest: Sync {
              {endpoint}, cluster {cluster}; implement EngineUnderTest::data_version"
         )
     }
+
+    /// A fresh engine that advertises over Bluetooth on a simulated radio, for the cases
+    /// about that; `None`, the default, for an engine that has no Bluetooth. Those cases
+    /// then only check that the engine says so.
+    fn advertising(&self) -> Option<AdvertisingFixture> {
+        None
+    }
+
+    /// A fresh engine that sets up the Wi-Fi of a simulated host and advertises over
+    /// Bluetooth on a simulated radio, with a commissioner in radio range, for the cases
+    /// about that; `None`, the default, for an engine that cannot. Those cases then only
+    /// check that the engine says so.
+    fn host_wifi(&self) -> Option<HostWifiFixture> {
+        None
+    }
+}
+
+/// An engine that was told to set up the Wi-Fi of its host, with that host, the radio it
+/// advertises on and a commissioner, as the suite sees them.
+pub struct HostWifiFixture {
+    /// A fresh engine whose node sets up the Wi-Fi of `host` and advertises over Bluetooth.
+    pub engine: Box<dyn Engine>,
+    /// The host: a fresh one with a Wi-Fi interface, no network in range and no
+    /// connection. Whether it has a network is what the engine goes by; the cable is
+    /// [`AirUnderTest::set_host_network`] of `air`.
+    pub host: Box<dyn host_wifi::SimulatedHost>,
+    /// What a commissioner in radio range of the engine sees, and the cable of the host.
+    pub air: Box<dyn AirUnderTest>,
+    /// A commissioner in radio range that reaches the network of the host only once the
+    /// host joined the Wi-Fi.
+    pub commissioner: Box<dyn WifiCommissionerUnderTest>,
+}
+
+/// A commissioner that finds a node over Bluetooth and hands it a Wi-Fi, as the suite sees
+/// it.
+pub trait WifiCommissionerUnderTest {
+    /// Commissions `node`, which is advertised over Bluetooth: finds it there, hands it the
+    /// network `ssid` with `password`, has it join, and completes the commissioning on
+    /// that network. A commissioning that fails is abandoned as a commissioner abandons
+    /// it, and the reason is returned.
+    ///
+    /// # Errors
+    ///
+    /// Why the node was not commissioned.
+    fn commission(&self, node: &dyn Running, ssid: &[u8], password: &[u8]) -> Result<(), String>;
+}
+
+/// An engine that was told to advertise over Bluetooth, with the radio it advertises on as
+/// the suite sees it.
+pub struct AdvertisingFixture {
+    /// A fresh engine whose node advertises over Bluetooth while its commissioning window
+    /// is open and its host has no network. The host of the fixture has none until
+    /// [`AirUnderTest::set_host_network`] gives it one.
+    pub engine: Box<dyn Engine>,
+    /// What a commissioner in radio range of that engine sees, and the switch of its
+    /// adapter.
+    pub air: Box<dyn AirUnderTest>,
+}
+
+/// The radio an engine under test advertises on, as the suite sees it: a simulated one, so
+/// that no case needs Bluetooth hardware.
+pub trait AirUnderTest {
+    /// The discriminator a commissioner in radio range sees the node advertise right now,
+    /// or `None` when the node advertises nothing.
+    fn advertised(&self) -> Option<u16>;
+
+    /// Takes the adapter away: from now on the engine finds none
+    /// ([`BluetoothFault::NoAdapter`](crate::BluetoothFault::NoAdapter)), and what it
+    /// advertised is off the air.
+    fn unplug(&self);
+
+    /// Gives the adapter back.
+    fn plug(&self);
+
+    /// Gives the host of the engine a network that no commissioner gave it, as a cable
+    /// does, or takes it away.
+    fn set_host_network(&self, connected: bool);
+
+    /// Whether `qr_text`, the text of a QR code of this engine, names Bluetooth as a way to
+    /// find the node.
+    fn names_bluetooth(&self, qr_text: &str) -> bool;
 }
 
 /// One case of the suite: a function that panics when the engine breaks the rule it pins.
@@ -317,6 +410,38 @@ pub const CASES: &[(&str, Case)] = &[
         "groups_cluster_in_list_rejected",
         groups_cluster_in_list_rejected,
     ),
+    (
+        "bluetooth_advertising_is_off_unless_asked_for",
+        bluetooth_advertising_is_off_unless_asked_for,
+    ),
+    (
+        "bluetooth_advertising_follows_the_window",
+        bluetooth_advertising_follows_the_window,
+    ),
+    (
+        "bluetooth_adapter_that_is_lost_is_named_and_comes_back",
+        bluetooth_adapter_that_is_lost_is_named_and_comes_back,
+    ),
+    (
+        "bluetooth_advertising_follows_the_network_of_the_host",
+        bluetooth_advertising_follows_the_network_of_the_host,
+    ),
+    (
+        "host_wifi_is_off_unless_asked_for",
+        host_wifi_is_off_unless_asked_for,
+    ),
+    (
+        "a_host_with_a_network_is_offered_no_wifi",
+        a_host_with_a_network_is_offered_no_wifi,
+    ),
+    (
+        "a_host_without_a_network_is_given_a_wifi",
+        a_host_without_a_network_is_given_a_wifi,
+    ),
+    (
+        "a_wifi_that_cannot_be_joined_leaves_the_host_as_it_was",
+        a_wifi_that_cannot_be_joined_leaves_the_host_as_it_was,
+    ),
 ];
 
 /// Expands to one `#[test]` function per case of the engine contract suite.
@@ -361,6 +486,14 @@ macro_rules! contract_tests {
             tags_are_served_on_the_descriptor,
             groups_are_served_where_asked_or_refused,
             groups_cluster_in_list_rejected,
+            bluetooth_advertising_is_off_unless_asked_for,
+            bluetooth_advertising_follows_the_window,
+            bluetooth_adapter_that_is_lost_is_named_and_comes_back,
+            bluetooth_advertising_follows_the_network_of_the_host,
+            host_wifi_is_off_unless_asked_for,
+            a_host_with_a_network_is_offered_no_wifi,
+            a_host_without_a_network_is_given_a_wifi,
+            a_wifi_that_cannot_be_joined_leaves_the_host_as_it_was,
         }
     };
     (@cases $eut:expr; $($case:ident),* $(,)?) => {
@@ -696,7 +829,7 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), CASES.len(), "every case is listed once");
-        assert_eq!(CASES.len(), 28);
+        assert_eq!(CASES.len(), 36);
     }
 
     #[test]

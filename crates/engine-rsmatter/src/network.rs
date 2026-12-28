@@ -59,6 +59,17 @@ pub(crate) struct SystemInterface {
     /// Those of `ipv6` that are not meant to be handed to others, as far as the system says:
     /// see [`unsettled_addresses`].
     pub(crate) unsettled: Vec<Ipv6Addr>,
+    /// Whether the interface cannot be the network of the host, as far as the system says:
+    /// see [`leads_nowhere`]. The choice of the interface a node announces itself on does
+    /// not look at it.
+    pub(crate) dead_end: bool,
+}
+
+impl SystemInterface {
+    /// Whether the interface can be what connects the host to its network.
+    pub(crate) fn is_uplink(&self) -> bool {
+        !self.loopback && !self.dead_end
+    }
 }
 
 /// The interfaces of this host, grouped by name.
@@ -95,7 +106,118 @@ pub(crate) fn system_interfaces() -> io::Result<Vec<SystemInterface>> {
             }
         }
     }
+    mark_dead_ends(&mut interfaces);
     Ok(interfaces)
+}
+
+/// Marks the interfaces that cannot be the network of the host. Linux tells; elsewhere
+/// every interface can be.
+fn mark_dead_ends(interfaces: &mut [SystemInterface]) {
+    #[cfg(target_os = "linux")]
+    {
+        // Below the process's own directory, where a service with a restricted view of
+        // /proc has them too.
+        let mut routed = parse_default_routes_v4(
+            &std::fs::read_to_string("/proc/self/net/route").unwrap_or_default(),
+        );
+        routed.extend(parse_default_routes_v6(
+            &std::fs::read_to_string("/proc/self/net/ipv6_route").unwrap_or_default(),
+        ));
+        let devices = std::path::Path::new("/sys/class/net");
+        for interface in interfaces.iter_mut().filter(|i| !i.loopback) {
+            interface.dead_end = leads_nowhere(devices, &interface.name, &routed);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = interfaces;
+}
+
+/// Whether the interface `name` cannot be the network of the host: it is not a piece of
+/// hardware, is not built on one (as a bridge, a bond or a VLAN is), and no default route
+/// leads through it. That is what the bridges of container and virtual-machine runtimes
+/// are, the ends of their virtual cables, tunnels of a VPN that is not the way out, and the
+/// interface of a Thread border router. `devices` is the directory the system lists its
+/// interfaces in (`/sys/class/net`); an interface it does not list can be the network.
+///
+/// Inside a container the interface of the host's network is a virtual cable as well; it
+/// counts because the default route leads through it.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn leads_nowhere(devices: &std::path::Path, name: &str, routed: &[String]) -> bool {
+    /// How deep interfaces built on each other are followed.
+    const DEPTH: usize = 4;
+
+    fn hardware(devices: &std::path::Path, name: &str, depth: usize) -> bool {
+        let of = devices.join(name);
+        if of.join("device").exists() {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        let Ok(entries) = std::fs::read_dir(&of) else {
+            return false;
+        };
+        entries.flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .and_then(|file| file.strip_prefix("lower_"))
+                .is_some_and(|lower| hardware(devices, lower, depth - 1))
+        })
+    }
+
+    if routed.iter().any(|routed| routed == name) || !devices.join(name).exists() {
+        return false;
+    }
+    !hardware(devices, name, DEPTH)
+}
+
+/// The interfaces an IPv4 default route leads through, from the kernel's routing table
+/// (`/proc/net/route`): a header line, then one line per route with the interface, the
+/// destination, the gateway, the flags and, as the eighth field, the mask, in hexadecimal.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_default_routes_v4(listing: &str) -> Vec<String> {
+    /// `RTF_UP` of <linux/route.h>.
+    const UP: u32 = 0x1;
+    listing
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let (name, destination, flags, mask) = (
+                fields.first()?,
+                fields.get(1)?,
+                fields.get(3)?,
+                fields.get(7)?,
+            );
+            let zero = |field: &str| u32::from_str_radix(field, 16) == Ok(0);
+            let up = u32::from_str_radix(flags, 16).ok()? & UP != 0;
+            (zero(destination) && zero(mask) && up).then(|| (*name).to_owned())
+        })
+        .collect()
+}
+
+/// The interfaces an IPv6 default route leads through, from the kernel's routing table
+/// (`/proc/net/ipv6_route`): one line per route with the destination and its prefix
+/// length, the source and its prefix length, the next hop, the metric, two counters, the
+/// flags and the interface. A default route the kernel keeps to refuse packets is none.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_default_routes_v6(listing: &str) -> Vec<String> {
+    /// `RTF_UP` and `RTF_REJECT` of <linux/route.h>.
+    const UP: u32 = 0x1;
+    const REJECT: u32 = 0x200;
+    listing
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let [destination, length, _, _, _, _, _, _, flags, name] = fields[..] else {
+                return None;
+            };
+            let flags = u32::from_str_radix(flags, 16).ok()?;
+            let default = u128::from_str_radix(destination, 16) == Ok(0)
+                && u8::from_str_radix(length, 16) == Ok(0);
+            (default && flags & UP != 0 && flags & REJECT == 0).then(|| name.to_owned())
+        })
+        .collect()
 }
 
 /// The IPv6 addresses that are not to be announced while there are others, with the names of
@@ -172,6 +294,24 @@ pub(crate) fn choose_interface(
             chosen.name
         ),
     })
+}
+
+/// Whether the host has a network for a node with the configuration `config`: the
+/// interface the node is told to use has an address of an enabled IP family, or, when it
+/// is told none, any interface that can be the network of the host has
+/// ([`SystemInterface::is_uplink`]). The interface the node names has the last word: it
+/// counts whatever it is.
+#[cfg_attr(
+    not(any(feature = "ble-advertise", feature = "host-wifi")),
+    allow(dead_code)
+)]
+pub(crate) fn has_network(config: &NetworkConfig, interfaces: &[SystemInterface]) -> bool {
+    if config.interface.is_some() {
+        return choose_interface(config, interfaces).is_ok();
+    }
+    interfaces
+        .iter()
+        .any(|interface| interface.is_uplink() && addresses_of(config, interface, None).is_some())
 }
 
 /// The addresses of `interface` the node announces under `config`; `None` when it has none.
@@ -348,8 +488,8 @@ mod tests {
     use matter_rs_engine::{Error, NetworkConfig};
 
     use super::{
-        SystemInterface, addresses_of, bind_matter_socket, choose_interface, hostname,
-        parse_unsettled, register,
+        SystemInterface, addresses_of, bind_matter_socket, choose_interface, has_network, hostname,
+        leads_nowhere, parse_default_routes_v4, parse_default_routes_v6, parse_unsettled, register,
     };
 
     fn lan() -> SystemInterface {
@@ -363,6 +503,7 @@ mod tests {
                 Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
             ],
             unsettled: vec![],
+            dead_end: false,
         }
     }
 
@@ -374,6 +515,7 @@ mod tests {
             ipv4: vec![Ipv4Addr::new(10, 0, 0, 2)],
             ipv6: vec![],
             unsettled: vec![],
+            dead_end: false,
         }
     }
 
@@ -385,7 +527,158 @@ mod tests {
             ipv4: vec![Ipv4Addr::LOCALHOST],
             ipv6: vec![Ipv6Addr::LOCALHOST],
             unsettled: vec![],
+            dead_end: false,
         }
+    }
+
+    /// The bridge of a container runtime: an address of each family, and no way out.
+    fn bridge(name: &str, index: u32) -> SystemInterface {
+        SystemInterface {
+            name: name.into(),
+            index,
+            loopback: false,
+            ipv4: vec![Ipv4Addr::new(172, 17, 0, 1)],
+            ipv6: vec![Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0x42)],
+            unsettled: vec![],
+            dead_end: true,
+        }
+    }
+
+    /// The interface a node announces itself on is chosen as it always was: whether an
+    /// interface can be the network of the host is not looked at. A host whose first
+    /// interface is a bridge without a way out keeps announcing on it until its
+    /// configuration names another one, and a host whose bridge comes later is not
+    /// affected at all.
+    #[test]
+    fn the_choice_of_the_interface_does_not_look_at_dead_ends() {
+        let config = NetworkConfig::default();
+        for (list, chosen) in [
+            (vec![loopback(), bridge("docker0", 2), lan()], "docker0"),
+            (vec![loopback(), lan(), bridge("docker0", 9)], "lan"),
+            (vec![loopback(), v4_only(), bridge("virbr0", 9)], "virbr0"),
+            (vec![loopback(), bridge("docker0", 2)], "docker0"),
+            (
+                vec![bridge("br-1", 2), bridge("veth1", 3), v4_only()],
+                "br-1",
+            ),
+        ] {
+            assert_eq!(choose_interface(&config, &list).unwrap().name, chosen);
+            // The same list without the marks gives the same choice.
+            let unmarked: Vec<SystemInterface> = list
+                .into_iter()
+                .map(|interface| SystemInterface {
+                    dead_end: false,
+                    ..interface
+                })
+                .collect();
+            assert_eq!(choose_interface(&config, &unmarked).unwrap().name, chosen);
+        }
+    }
+
+    /// A host has a network when an interface that can be its network has an address.
+    /// Bridges of containers and virtual machines do not make one, however many there
+    /// are; an interface the configuration names counts whatever it is.
+    #[test]
+    fn bridges_without_a_way_out_are_no_network() {
+        let config = NetworkConfig::default();
+        let virtual_only = [
+            loopback(),
+            bridge("docker0", 2),
+            bridge("veth3f2a", 3),
+            bridge("virbr0", 4),
+            bridge("podman1", 5),
+        ];
+        assert!(!has_network(&config, &virtual_only));
+        assert!(choose_interface(&config, &virtual_only).is_ok());
+        let mut with_lan = virtual_only.to_vec();
+        with_lan.push(lan());
+        assert!(has_network(&config, &with_lan));
+        assert!(!has_network(&config, &[loopback()]));
+        assert!(!has_network(&config, &[]));
+
+        // An uplink without an address of an enabled family is no network either.
+        let v4_off = NetworkConfig {
+            ipv4: false,
+            ..NetworkConfig::default()
+        };
+        assert!(!has_network(&v4_off, &[loopback(), v4_only()]));
+
+        let named = NetworkConfig {
+            interface: Some("docker0".into()),
+            ..NetworkConfig::default()
+        };
+        assert!(has_network(&named, &virtual_only));
+        let named = NetworkConfig {
+            interface: Some("lan".into()),
+            ..NetworkConfig::default()
+        };
+        assert!(!has_network(&named, &virtual_only));
+    }
+
+    /// What the kernel's routing tables say about the way out.
+    #[test]
+    fn default_routes_are_read_from_the_routing_tables() {
+        let v4 = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
+                  eth0\t00000000\t0100A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n\
+                  eth0\t0000A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n\
+                  docker0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n\
+                  wg0\t00000000\t00000000\t0000\t0\t0\t0\t00000000\t0\t0\t0\n\
+                  short line\n";
+        assert_eq!(parse_default_routes_v4(v4), ["eth0"]);
+        assert!(parse_default_routes_v4("").is_empty());
+
+        let v6 = "\
+20010db8000000000000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000064 00000002 00000000 00400001     eth0
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000064 00000002 00000000 00400003    wlan0
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 ffffffff 00000001 00000000 00200200       lo
+00000000000000000000000000000001 80 00000000000000000000000000000000 00 00000000000000000000000000000000 00000000 00000004 00000000 80200001       lo
+not a route
+zz 00 0 00 0 0 0 0 00000003 eth9
+";
+        assert_eq!(parse_default_routes_v6(v6), ["wlan0"]);
+        assert!(parse_default_routes_v6("").is_empty());
+    }
+
+    /// What the system's list of interfaces says about what an interface is made of.
+    #[test]
+    fn hardware_and_what_is_built_on_it_can_be_the_network() {
+        let devices = std::env::temp_dir().join(format!("mrs-net-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&devices);
+        let make = |path: &str| std::fs::create_dir_all(devices.join(path)).unwrap();
+        // A network card, a bridge on it, a VLAN on the bridge.
+        make("eth0/device");
+        make("br0/lower_eth0");
+        make("br0.7/lower_br0");
+        // The bridge of a container runtime with the end of a virtual cable in it, a
+        // tunnel, and the interface a container has.
+        make("docker0/lower_veth1");
+        make("veth1");
+        make("tun0");
+        make("eth1");
+        // Two interfaces that name each other.
+        make("loop-a/lower_loop-b");
+        make("loop-b/lower_loop-a");
+
+        let none: [String; 0] = [];
+        for (name, nowhere) in [
+            ("eth0", false),
+            ("br0", false),
+            ("br0.7", false),
+            ("docker0", true),
+            ("veth1", true),
+            ("tun0", true),
+            ("eth1", true),
+            ("loop-a", true),
+            // Not listed: nothing says it leads nowhere.
+            ("unknown0", false),
+        ] {
+            assert_eq!(leads_nowhere(&devices, name, &none), nowhere, "{name}");
+        }
+        // A default route makes a network of anything: the interface of a container.
+        let routed = [String::from("eth1")];
+        assert!(!leads_nowhere(&devices, "eth1", &routed));
+        assert!(leads_nowhere(&devices, "tun0", &routed));
+        std::fs::remove_dir_all(&devices).unwrap();
     }
 
     #[test]

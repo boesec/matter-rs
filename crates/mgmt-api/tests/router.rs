@@ -88,6 +88,35 @@ async fn status_reports_version_node_and_adapters() {
     );
 }
 
+/// A service whose node advertises over Bluetooth says what the node does about it and
+/// where it stands with the Wi-Fi of its machine; every other service answers without the
+/// key (the test above compares the whole answer).
+#[tokio::test]
+async fn status_of_a_node_that_advertises_says_what_it_does_about_it() {
+    let source = FakeSource::new(&scratch("status-bluetooth"));
+    *source.bluetooth_pairing.lock().unwrap() = Some(matter_rs_mgmt_api::BluetoothPairing {
+        advertising: "advertising",
+        advertising_reason: None,
+        host_wifi: "offered",
+        host_wifi_fault: Some("access-denied"),
+        host_wifi_message: Some("the system does not let the service"),
+        missing_rights: vec![String::from("org.example.right")],
+    });
+    let app = app_over(source, false);
+    let status = get(STATUS).send(&app).await.json();
+    assert_eq!(
+        status["bluetooth_pairing"],
+        json!({
+            "advertising": "advertising",
+            "advertising_reason": null,
+            "host_wifi": "offered",
+            "host_wifi_fault": "access-denied",
+            "host_wifi_message": "the system does not let the service",
+            "missing_rights": ["org.example.right"],
+        })
+    );
+}
+
 #[tokio::test]
 async fn status_of_a_node_that_is_not_running_invents_nothing() {
     let source = FakeSource::new(&scratch("status-stopped"));

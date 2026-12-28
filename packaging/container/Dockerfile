@@ -49,7 +49,7 @@ COPY . .
 # The features are the same as in .github/workflows/release.yml. Without the symbol table, like the
 # binaries of the release packages: with it the binary is near the size limit for no gain.
 ENV CARGO_PROFILE_RELEASE_STRIP=symbols
-RUN cargo build --release --locked -p matter-rs --features role-controller,ble,ble-proxy,thread-radio \
+RUN cargo build --release --locked -p matter-rs --features role-controller,ble,host-wifi,ble-proxy,thread-radio \
     && packaging/deb/check-size.sh target/release/matter-rs \
     && install -D -m 0755 target/release/matter-rs /out/matter-rs
 

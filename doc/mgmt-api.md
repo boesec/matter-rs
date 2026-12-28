@@ -104,6 +104,16 @@ body may be at most 256 KiB (`413 body_too_large`).
 | `POST /config/devices-file/validate` | Body: the TOML text of a devices file. Checks the configuration with it; `valid` and the `diagnostics` of both files |
 | `PUT /config/devices-file` | Body: the TOML text; header `If-Match` with the entity tag. Validates, then replaces or creates the file. Always needs the token |
 
+Where the configuration makes the node advertise over Bluetooth (`bluetooth.advertise`),
+`GET /status` also has `bluetooth_pairing`: `advertising` (`idle`, `not-needed` while the machine
+has a network, `advertising`, `connected`, or `unavailable` with `advertising_reason`) and
+`host_wifi`, where the node stands with the Wi-Fi of its machine (`off`, `not-needed`, `offered`,
+`trial`, `joined`). When the Wi-Fi cannot be set up, or the last attempt to join failed,
+`host_wifi_fault` names the reason, `host_wifi_message` says what to do, and `missing_rights`
+lists the polkit rights the service lacks. The name of a network is never part of it. Every
+other service answers without the key. In controller mode `GET /controller` has the same
+object, and `matter-rs nodes status` says it in words.
+
 In a build with the Cargo feature `role-controller`, `GET /status` also has `mode` (`bridge` or
 `controller`) and `controller`: `null` in bridge mode, else its `state` and, when it is not
 running, the `reason`. The routes of the controller are described [below](#the-controller).

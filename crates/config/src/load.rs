@@ -250,6 +250,10 @@ pub(crate) struct Build {
     pub(crate) ble: bool,
     /// Whether the binary can use a radio another machine lends it (feature `ble-proxy`).
     pub(crate) ble_proxy: bool,
+    /// Whether the binary can set up the Wi-Fi of its machine (feature `host-wifi`). Read by
+    /// the rules of the `[bluetooth]` section, which a build without Bluetooth does not have.
+    #[cfg_attr(not(feature = "bluetooth"), allow(dead_code))]
+    pub(crate) host_wifi: bool,
     /// Whether the binary keeps Thread networks (feature `thread`).
     pub(crate) thread: bool,
     /// Whether the binary drives a Thread radio of its machine (feature `thread-radio`).
@@ -267,6 +271,7 @@ impl Build {
             role_controller: cfg!(feature = "role-controller"),
             ble: cfg!(feature = "ble"),
             ble_proxy: cfg!(feature = "ble-proxy"),
+            host_wifi: cfg!(feature = "host-wifi"),
             thread: cfg!(feature = "thread"),
             thread_radio: cfg!(feature = "thread-radio"),
         }

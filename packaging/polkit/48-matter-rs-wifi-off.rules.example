@@ -1,0 +1,14 @@
+// Takes away what the rule 49-matter-rs-wifi.rules of the package matter-rs gives: with this
+// file the user `matter-rs` may change nothing in NetworkManager, so the service cannot set
+// up the Wi-Fi of this machine (`[bluetooth] host_wifi`), whatever its configuration says.
+//
+// Copy it to /etc/polkit-1/rules.d/48-matter-rs-wifi-off.rules. polkit reads the rules in
+// the order of their file names and stops at the first that decides, so this one comes
+// first. It stays over upgrades of the package; remove the copy to give the rights back.
+polkit.addRule(function(action, subject) {
+    if (subject.user === "matter-rs" &&
+        action.id.indexOf("org.freedesktop.NetworkManager.") === 0) {
+        return polkit.Result.NO;
+    }
+    return polkit.Result.NOT_HANDLED;
+});

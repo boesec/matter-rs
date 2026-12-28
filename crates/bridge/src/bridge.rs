@@ -838,6 +838,26 @@ impl Bridge {
         Ok(self.inner.node.pairing_info().await?)
     }
 
+    /// What the node does about advertising over Bluetooth right now.
+    ///
+    /// # Errors
+    ///
+    /// The engine's errors, wrapped.
+    pub async fn bluetooth_advertising(
+        &self,
+    ) -> Result<matter_rs_engine::BluetoothAdvertising, Error> {
+        Ok(self.inner.node.bluetooth_advertising().await?)
+    }
+
+    /// Where the node stands with the Wi-Fi of its host.
+    ///
+    /// # Errors
+    ///
+    /// The engine's errors, wrapped.
+    pub async fn host_wifi(&self) -> Result<matter_rs_engine::HostWifiState, Error> {
+        Ok(self.inner.node.host_wifi().await?)
+    }
+
     /// Opens a commissioning window.
     ///
     /// # Errors

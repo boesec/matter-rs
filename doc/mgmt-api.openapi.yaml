@@ -3004,6 +3004,8 @@ components:
           oneOf:
             - $ref: "#/components/schemas/Reload"
             - type: "null"
+        bluetooth_pairing:
+          $ref: "#/components/schemas/BluetoothPairing"
         mode:
           type: string
           enum: [bridge, controller]
@@ -3470,6 +3472,8 @@ components:
             - type: "null"
         bluetooth:
           $ref: "#/components/schemas/ControllerBluetooth"
+        bluetooth_pairing:
+          $ref: "#/components/schemas/BluetoothPairing"
         attestation:
           type: object
           required: [accept, trust]
@@ -3949,6 +3953,60 @@ components:
       type: string
       enum: [network, bluetooth, both]
       description: Where commissionable devices are looked for.
+    BluetoothPairing:
+      type: object
+      description: |
+        What the node does about being paired over Bluetooth. Present only where the
+        configuration makes the node advertise (`bluetooth.advertise`); every other
+        service answers without it.
+      required:
+        - advertising
+        - advertising_reason
+        - host_wifi
+        - host_wifi_fault
+        - host_wifi_message
+        - missing_rights
+      properties:
+        advertising:
+          type: string
+          enum: [off, idle, not-needed, advertising, connected, unavailable]
+          description: |
+            `idle`: no commissioning window is open. `not-needed`: the machine has a
+            network, where the node is found. `advertising`, `connected`: on the air, or
+            serving a commissioner. `unavailable`: nothing to advertise with.
+        advertising_reason:
+          type: [string, "null"]
+          description: |
+            Why nothing can be advertised, when `advertising` is `unavailable`:
+            `no-adapter`, `adapter-off`, `adapter-busy`, `service-unreachable`,
+            `access-denied`, `not-supported`, `remote-radio` or `failed`.
+        host_wifi:
+          type: string
+          enum: [off, not-needed, offered, trial, joined]
+          description: |
+            Where the node stands with the Wi-Fi of its machine (`bluetooth.host_wifi`).
+            `off`: not asked for, or not in this build. `not-needed`: the machine has a
+            network no commissioner gave it. `offered`: the machine has none, and a
+            commissioner that pairs the node over Bluetooth can name one. `trial`: joined,
+            until the commissioning completes. `joined`: set up.
+        host_wifi_fault:
+          type: [string, "null"]
+          description: |
+            Why the Wi-Fi cannot be set up, or why the last attempt to join failed:
+            `not-supported` (the Wi-Fi is not run by NetworkManager),
+            `service-unreachable`, `access-denied`, `no-interface`, `radio-off`,
+            `network-not-found`, `auth-failed`, `unsupported-security`, `no-address`,
+            `timed-out` or `failed`. Never the name of a network.
+        host_wifi_message:
+          type: [string, "null"]
+          description: The same reason as a sentence that says what to do.
+        missing_rights:
+          type: array
+          description: |
+            The rights the service lacks to set up the Wi-Fi, by the names polkit has for
+            them; empty when none is missing or it cannot be told.
+          items:
+            type: string
     ControllerBluetooth:
       type: object
       description: |

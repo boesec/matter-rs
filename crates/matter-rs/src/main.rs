@@ -41,6 +41,8 @@ mod commissioning;
 mod control;
 #[cfg(feature = "role-controller")]
 mod controller;
+#[cfg(feature = "host-wifi")]
+mod host_wifi;
 mod identity;
 #[cfg(feature = "z2m-import")]
 mod import;
@@ -49,6 +51,8 @@ mod lent_radio;
 mod logging;
 #[cfg(all(feature = "mgmt-api", feature = "role-bridge"))]
 mod management;
+#[cfg(feature = "ble")]
+mod pairing_state;
 #[cfg(feature = "role-bridge")]
 mod reload;
 mod service;
@@ -1503,6 +1507,9 @@ fn enabled_features() -> Vec<&'static str> {
     if cfg!(feature = "ble") {
         features.push("ble");
     }
+    if cfg!(feature = "host-wifi") {
+        features.push("host-wifi");
+    }
     if cfg!(feature = "ble-proxy") {
         features.push("ble-proxy");
     }
@@ -1755,6 +1762,7 @@ mod tests {
         );
         assert_eq!(features.contains(&"groups"), cfg!(feature = "groups"));
         assert_eq!(features.contains(&"ble"), cfg!(feature = "ble"));
+        assert_eq!(features.contains(&"host-wifi"), cfg!(feature = "host-wifi"));
     }
 
     #[test]

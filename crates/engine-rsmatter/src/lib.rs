@@ -1014,6 +1014,177 @@
 //! (<https://github.com/project-chip/rs-matter/issues/721>). The node has more for another
 //! reason, see "Session starts" and "Many requests of one peer" below.
 //!
+//! # The node on Bluetooth
+//!
+//! A node of this engine is on the network before anybody commissions it, and a
+//! commissioner finds it there by DNS-SD. With the feature `ble-advertise` and a beacon
+//! ([`RsMatterEngine::with_beacon`], see [`ble`]) it is also found by radio: while a
+//! commissioning window is open the node advertises the Matter service over Bluetooth LE and
+//! serves a commissioner over rs-matter's Bluetooth Transport Protocol in the peripheral
+//! role. Off by default, and a node that is given no beacon is what it is without the
+//! feature, byte for byte in its pairing codes.
+//!
+//! **Advertising follows the window.** After every poll of the node's jobs the engine
+//! thread compares the commissioning window with the one it saw before, the same look that
+//! reports [`Event::CommissioningChanged`](matter_rs_engine::Event). Whatever opened or
+//! closed the window is seen there: the product, the start of a node that is on no fabric,
+//! another administrator over Matter (whose window has a discriminator of its own, which
+//! is the one advertised), the timeout, a commissioning that completed, and rs-matter
+//! closing the window after twenty passcode handshakes that failed. When the node stops,
+//! it takes itself off the air before it says goodbye on the network.
+//! [`Running::bluetooth_advertising`](matter_rs_engine::Running::bluetooth_advertising) says
+//! what the node does: `Off`, `Idle` (no window), `Advertising`, `Connected` or
+//! `Unavailable` with the reason.
+//!
+//! **The node stays a node on Ethernet.** Its Network Commissioning cluster is the one for
+//! Ethernet as before, so a commissioner has no network to hand over. The QR code names
+//! Bluetooth beside the IP network ([`pairing_info_with_bluetooth`]) while the host has no
+//! network, which is while the node is advertised: a commissioner built on the SDK goes
+//! by what the code names and looks over Bluetooth first, where a node on a network is not
+//! to be found. So the code [`Running::pairing_info`](matter_rs_engine::Running::pairing_info)
+//! gives follows the network of the host, and a code that was read before the host got its
+//! network still pairs, over the network, with a commissioner that looks there as well. The
+//! manual code has no room for any of that. The passcode session runs over Bluetooth when the commissioner chooses
+//! that; rs-matter answers every message on the transport it came in on, so the
+//! commissioner decides when to go on over the network.
+//!
+//! **What commissioners do with a node on Ethernet they met over Bluetooth**, read in their
+//! sources on 2026-12-28:
+//!
+//! - The controller of this crate asks the node for its networks, sees Ethernet, gives it
+//!   none, finds it by DNS-SD and completes over the network. Tested between two nodes of
+//!   this crate, in memory and through the Bluetooth service of Linux.
+//! - matter.js does the same: its network steps run only when the passcode session is on
+//!   Bluetooth, are satisfied by an Ethernet interface without credentials, and are
+//!   followed by a reconnect over the network, where the commissioning is completed
+//!   ([`ControllerCommissioningFlow.ts`](https://github.com/matter-js/matter.js/blob/60174f9c1b596022081ebac96f426913ea25595e/packages/protocol/src/peer/ControllerCommissioningFlow.ts),
+//!   `#validateNetwork` and `#reconnectWithDevice`).
+//! - The commissioner of the Matter SDK (connectedhomeip) does **not**. It decides from the
+//!   transport alone that a device met over Bluetooth needs a network
+//!   ([`AutoCommissioner.cpp`](https://github.com/project-chip/connectedhomeip/blob/7d9f8b4f6f545453845355e50f747ef0d9fa2531/src/controller/AutoCommissioner.cpp),
+//!   `mNeedsNetworkSetup = mNeedsNetworkSetup || (transportType == Transport::Type::kBle)`),
+//!   and when the device then has neither a Wi-Fi nor a Thread endpoint, it logs "Network
+//!   setup is needed, but commissionee does not support any network types we know about"
+//!   and ends the commissioning with `CHIP_ERROR_INCORRECT_STATE` after the node has got
+//!   its operational certificate (`GetNextCommissioningStageNetworkSetup` in the same
+//!   file); it does not try again over the network. Its setup-code pairing looks over
+//!   Bluetooth and over DNS-SD at the same time when the code names both and prefers what
+//!   it hears over Bluetooth
+//!   ([`SetUpCodePairer.cpp`](https://github.com/project-chip/connectedhomeip/blob/7d9f8b4f6f545453845355e50f747ef0d9fa2531/src/controller/SetUpCodePairer.cpp)). chip-tool's
+//!   `pairing code` without network credentials looks on the network only
+//!   ([`PairingCommand.cpp`](https://github.com/project-chip/connectedhomeip/blob/7d9f8b4f6f545453845355e50f747ef0d9fa2531/examples/chip-tool/commands/pairing/PairingCommand.cpp)),
+//!   so it is not affected; `pairing code-wifi` and `ble-wifi` are. The SDK has no test of
+//!   an Ethernet device over Bluetooth.
+//!
+//! So a commissioner built on that SDK that hears the node over Bluetooth first may fail
+//! where it would have succeeded on the network, and whether the ecosystems' commissioners
+//! behave like the SDK's cannot be read from its repository. That is why the setting is off
+//! by default and a decision for each installation.
+//!
+//! **Guessing and idling.** The passcode is protected by rs-matter's count of handshakes
+//! that failed, which belongs to the window and not to a transport: attempts over Bluetooth
+//! and over the network add up to the twenty after which the window is closed, and one
+//! handshake runs at a time, whatever it came over. A handshake that is abandoned is
+//! counted when rs-matter gives up waiting for its end. The Bluetooth side serves one
+//! commissioner at a time. It disconnects one that has set up no transport session after
+//! 30 seconds, one whose transport session stopped acknowledging (rs-matter's 30 seconds),
+//! and one that has no Matter session a minute after it subscribed. Nothing of what a
+//! commissioner sends is logged, and the node logs neither its passcode nor a pairing code.
+//!
+//! **A radio that is not there.** A beacon that cannot advertise is named in the state
+//! (`no-adapter`, `adapter-off`, `adapter-busy`, `service-unreachable`, `access-denied`,
+//! `not-supported`, `failed`), logged once for each reason and asked again every ten seconds
+//! while the window is open; one that goes away while the node advertises ends what is on
+//! the air and is treated the same. Nothing else of the node waits for it. A radio lent by
+//! another machine does not advertise; the name for that is
+//! [`BluetoothFault::RemoteRadio`](matter_rs_engine::BluetoothFault). A product whose only
+//! radio is a lent one tells the engine so ([`RsMatterEngine::without_beacon`]), and the
+//! node's state then reads `Unavailable` with that reason instead of `Off`.
+//!
+//! **One adapter for both sides.** [`ble::BluezRadio`] is the controller's radio and the
+//! node's beacon at once, on one connection to the Bluetooth service. The service is asked
+//! for each thing as it is needed and decides what the adapter can do at once: with the
+//! mock of the test suite a node advertises while its controller scans with the same
+//! adapter and commissions a device through it. What the service refuses is named
+//! (`adapter-busy` for an adapter that advertises as much as it can) and leaves nothing
+//! registered. The beacon changes nothing of the adapter: it registers its own service and
+//! advertisement and removes exactly those. The controller's scan still switches the
+//! adapter on when it finds it off, as before.
+//!
+//! **Limits.** A commissioner that connects to the adapter and never touches the Matter
+//! service is the Bluetooth service's business and not seen here. The Matter sessions of a
+//! commissioner that was disconnected are left to rs-matter's own expiry. rs-matter's
+//! transport holds one Bluetooth session for each side, so the node serves one commissioner
+//! over Bluetooth while its controller commissions one device over it. The advertisement
+//! goes out at the interval the Bluetooth service chooses; the faster interval the
+//! specification asks for during the first 30 seconds is not requested.
+//!
+//! **Cost**, measured on x86-64 Linux with the release build of the example node, stripped,
+//! idle with an open window, six seconds after its start (three runs each). The binary
+//! grows from 4 559 232 to 7 487 760 bytes with the feature, and beside the controller's
+//! radio (`ble`, which links the D-Bus client already) from 6 260 216 to 8 940 048 bytes:
+//! 2.7 to 2.9 MB, nearly all of it the D-Bus client and the objects it serves. A node built
+//! with the feature and given no beacon has a resident set of 6.6 to 6.8 MB where the build
+//! without it has 5.5 MB, and a heap peak 48 bytes higher (198 578 bytes). While it
+//! advertises, with the connection to the Bluetooth service and its thread, the resident
+//! set is 8.1 to 8.2 MB and the heap peak 289 435 bytes. A build without the feature
+//! contains none of it: no D-Bus client is linked and no name of the Bluetooth service is
+//! in the binary.
+//!
+//! # The Wi-Fi of the host
+//!
+//! A node whose host is on no network is found by nobody over DNS-SD. With the feature
+//! `host-wifi` and a backend for the network service of the host
+//! ([`RsMatterEngine::with_host_wifi`], the contract is
+//! [`HostWifi`](matter_rs_engine::HostWifi)) such a node starts all the same, is found by
+//! radio (feature `ble-advertise`) and is handed a Wi-Fi network by the commissioner that
+//! pairs it, as any Wi-Fi device is. Off by default; a build without the feature has
+//! rs-matter's Ethernet handlers on its root endpoint, and a node that is given no backend
+//! is a node on Ethernet in a build with it, attribute for attribute.
+//!
+//! **What the node is follows the network of the host.** The node describes itself as a
+//! node on Wi-Fi (Network Commissioning with the Wi-Fi feature, no Ethernet diagnostics)
+//! exactly when it has a backend that can do its work and the host has no network, is on
+//! a trial, or is on a network a commissioner gave it. Otherwise it is a node on Ethernet.
+//! Whether the host has a network is judged by the interfaces the node may use
+//! (`[network]`), looked at every ten seconds, every two while there is none, and at once
+//! after the backend did something. A change of kind is told to subscribers as a change
+//! of the root endpoint. The node advertises over Bluetooth only while a commissioning
+//! window is open and the host has no network; a commissioner that is being served keeps
+//! its link when the network arrives.
+//!
+//! **One network, and the password stays out of rs-matter.** The node holds one network.
+//! What `AddOrUpdateWiFiNetwork` carries is decoded into a
+//! [`WifiCredentials`](matter_rs_engine::WifiCredentials), whose password is a secret, and
+//! kept in the memory of the engine until the fail-safe ends; rs-matter's own list is
+//! handed a placeholder. The store holds the name of the network only, and only once a
+//! commissioning completed. `ConnectNetwork` is one attempt of the backend: rs-matter's
+//! retries of a join that failed are answered with the result of the first.
+//!
+//! **The fail-safe decides.** A join is a trial of the backend. When the commissioning
+//! completes, the trial is committed; when the fail-safe runs out or the commissioner
+//! disarms it, the trial is taken back and the host is on what it was on before. What the
+//! fail-safe asks for is queued and done before the next command is looked at, so calls of
+//! the backend never overlap. When the last fabric is removed, the list of the node is
+//! emptied and the connection of the host stays: the host would otherwise be cut off from
+//! whoever administers it.
+//!
+//! **`NetworkManager`** (feature `host-wifi-nm`, Linux): [`NetworkManagerWifi`] is the
+//! backend for hosts whose network is run by `NetworkManager`, over D-Bus. It makes one
+//! connection profile of its own, recognised by a fixed identifier and the name
+//! `matter-rs-wifi`, and changes no other. rs-matter's own `NetworkManager` code
+//! (`rs-matter-dm/src/networks/wifi/nm.rs`) is not used: its profile has a random
+//! identifier and is removed when the object is dropped, it is written to disk before the
+//! join is known to work, the connection the host was on is not restored, every failure is
+//! reported as a wrong password, and together with rs-matter's Wi-Fi list the password
+//! would be written to the store of the node.
+//!
+//! **What it costs** (the example `onoff_node`, x86-64, `release-small`): 2 975 952 bytes
+//! without the features, 3 200 more than before the node could start without a network;
+//! 3 114 576 with `host-wifi` and no backend; 4 121 280 with `host-wifi-nm`, most of it the
+//! D-Bus client; and 4 604 608 beside `ble-advertise` (4 297 280), which links that client
+//! already, so the backend and the Wi-Fi side of the node together are 307 328 bytes there.
+//!
 //! # Session starts
 //!
 //! rs-matter answers every exchange a peer opens with one of a fixed number of handlers, and
@@ -1252,12 +1423,18 @@ mod access_on_rsmatter;
 mod addresses;
 #[cfg(test)]
 mod addresses_on_rsmatter;
+#[cfg(feature = "ble-advertise")]
+mod advertise;
+#[cfg(all(test, feature = "ble-advertise"))]
+mod advertise_on_rsmatter;
 mod attestation;
 #[cfg(all(test, feature = "controller"))]
 mod attestation_on_rsmatter;
 #[cfg(test)]
 mod attestation_vectors;
-#[cfg(feature = "ble-transport")]
+#[cfg(all(test, feature = "ble-advertise"))]
+mod beacon_fake;
+#[cfg(any(feature = "ble-transport", feature = "ble-advertise"))]
 pub mod ble;
 #[cfg(all(test, feature = "ble-transport"))]
 mod ble_fake;
@@ -1295,10 +1472,25 @@ mod handler;
 #[cfg(all(test, feature = "controller"))]
 mod handshakes_on_rsmatter;
 mod hold;
+#[cfg(feature = "host-wifi")]
+mod host_wifi;
+#[cfg(all(feature = "host-wifi-nm", target_os = "linux"))]
+mod host_wifi_nm;
+#[cfg(all(
+    test,
+    feature = "host-wifi",
+    feature = "ble-advertise",
+    feature = "ble-transport"
+))]
+mod host_wifi_on_rsmatter;
+#[cfg(any(feature = "ble-advertise", feature = "host-wifi"))]
+mod hostnet;
 mod matter;
 #[cfg(feature = "groups")]
 mod multicast;
 mod network;
+#[cfg(all(test, feature = "controller"))]
+mod network_kind_on_rsmatter;
 mod node;
 mod pairing;
 mod receive;
@@ -1329,8 +1521,12 @@ pub use controller::attestation::{
 };
 pub use engine::{DEFAULT_ENDPOINT_CAPACITY, DEFAULT_RESPONSE_TIMEOUT, RsMatterEngine};
 pub use error::{Error, RsMatterError};
+#[cfg(all(feature = "host-wifi-nm", target_os = "linux"))]
+pub use host_wifi_nm::NetworkManagerWifi;
 #[doc(hidden)]
 pub use node::fuzz_stored_subscriptions;
+#[cfg(feature = "ble-advertise")]
+pub use pairing::pairing_info_with_bluetooth;
 pub use pairing::{check_setup_credentials, pairing_info_for};
 #[doc(hidden)]
 pub use respond::fuzz_session_start;

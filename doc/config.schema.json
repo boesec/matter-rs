@@ -65,7 +65,7 @@
       "$ref": "#/$defs/ControllerSection"
     },
     "bluetooth": {
-      "description": "Bluetooth LE: the radio the controller finds and commissions devices with that are not\non a network yet. The section's presence switches Bluetooth on. The radio is the one of\nthe machine itself, one that another machine lends (`[bluetooth.proxy]`), or both. The\nmachine's own radio needs a build with the Cargo feature `ble` and, on Linux, the\nBluetooth service of the system (`bluetoothd`), which the service talks to over D-Bus;\na lent radio needs a build with the Cargo feature `ble-proxy`. The service starts and\nruns without a usable radio: `matter-rs nodes status` and the management API say why\nBluetooth is not available, and a radio that appears later is used without a restart.\nIn bridge mode the section has no effect and the validation says so. Changing it takes\na restart.",
+      "description": "Bluetooth LE: the radio the controller finds and commissions devices with that are not\non a network yet, and the node itself advertises with where `advertise` says so. The\nsection's presence switches Bluetooth on. The radio is the one of\nthe machine itself, one that another machine lends (`[bluetooth.proxy]`), or both. The\nmachine's own radio needs a build with the Cargo feature `ble` and, on Linux, the\nBluetooth service of the system (`bluetoothd`), which the service talks to over D-Bus;\na lent radio needs a build with the Cargo feature `ble-proxy`. The service starts and\nruns without a usable radio: `matter-rs nodes status` and the management API say why\nBluetooth is not available, and a radio that appears later is used without a restart.\nIn bridge mode the section has no effect and the validation says so. Changing it takes\na restart.",
       "$ref": "#/$defs/BluetoothSection"
     },
     "thread": {
@@ -915,12 +915,42 @@
           "minLength": 1,
           "maxLength": 32
         },
+        "advertise": {
+          "type": "boolean",
+          "description": "Whether the node itself advertises over Bluetooth while its commissioning window is\nopen and the machine has no network, so that a commissioner in radio range finds a\nnode that cannot be found on a network; the QR code then names Bluetooth too. For the\nbridge and the controller alike. While the machine has a network the node does not\nadvertise: it is found there, as a device on Ethernet. What a commissioner does with\na node it found by radio is set by `host_wifi`; without that the node offers no\nnetwork, a commissioner gives up on it, and the file is warned. It advertises with\nthe radio of this machine (`adapter`), never with one that is lent, and a radio that\nis missing or switched off only leaves the node to the network. `false`, the\ndefault, is a node that is found on the network only. Needs a build with the Cargo\nfeature `ble`.",
+          "default": false
+        },
+        "host_wifi": {
+          "$ref": "#/$defs/HostWifiBackend",
+          "description": "Whether the commissioner that pairs the node over Bluetooth sets up the Wi-Fi of this\nmachine, for a machine that is on no network yet. While the machine has no network,\nthe node then describes itself as a Wi-Fi device: the commissioner names a network\nand its password, as it does for any Wi-Fi device, and the node has the network\nservice of the machine join it. A commissioning that is not completed takes the\nnetwork back. `\"off\"`, the default, leaves the network of the machine alone.\n`\"network-manager\"` uses `NetworkManager`, and `\"auto\"` the network service that is\nfound on the machine, which is `NetworkManager` too for now: a machine whose Wi-Fi\n`wpa_supplicant` runs alone is not supported, and the service says so. The service\nmakes one connection of its own there, named `matter-rs-wifi`, and changes no\nother. The password goes to the network service and is kept nowhere else. Needs\n`advertise = true`, a build with the Cargo feature `host-wifi`, and the right to\nchange the network connections of the machine.",
+          "default": "off"
+        },
         "proxy": {
           "description": "A radio that another machine lends: a laptop or a small board next to the new device\nruns the program `matter-ble-proxy` and connects to the management API, and the\ncontroller scans and commissions through that machine's Bluetooth. The table's\npresence allows it; nobody can connect until the operator opens the way in for a\nlimited time (`matter-rs nodes radio open`). Needs a build with the Cargo feature\n`ble-proxy` and a served management API (`[management]`).",
           "$ref": "#/$defs/BluetoothProxySection"
         }
       },
       "description": "Bluetooth LE."
+    },
+    "HostWifiBackend": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "off",
+          "description": "Nothing: the network of the machine is left alone."
+        },
+        {
+          "type": "string",
+          "const": "auto",
+          "description": "The network service that is found on the machine."
+        },
+        {
+          "type": "string",
+          "const": "network-manager",
+          "description": "`NetworkManager`."
+        }
+      ],
+      "description": "What sets up the Wi-Fi of the machine for a node that is paired over Bluetooth."
     },
     "BluetoothProxySection": {
       "type": "object",

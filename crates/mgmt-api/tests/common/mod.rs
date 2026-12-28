@@ -137,6 +137,9 @@ pub struct FakeSource {
     pub reload: Option<Result<ReloadReport, Unavailable>>,
     /// The last report a reload returned, as the status shows it.
     pub last_reload: Mutex<Option<ReloadReport>>,
+    /// What the node does about being paired over Bluetooth; `None` leaves the trait's
+    /// default, a node that does not advertise.
+    pub bluetooth_pairing: Mutex<Option<matter_rs_mgmt_api::BluetoothPairing>>,
 }
 
 impl FakeSource {
@@ -163,6 +166,7 @@ impl FakeSource {
             }),
             reload: None,
             last_reload: Mutex::new(None),
+            bluetooth_pairing: Mutex::new(None),
         }
     }
 
@@ -190,6 +194,15 @@ impl FakeSource {
 }
 
 impl ManagementSource for FakeSource {
+    fn bluetooth_pairing(&self) -> BoxFuture<'_, Option<matter_rs_mgmt_api::BluetoothPairing>> {
+        Box::pin(async move {
+            self.bluetooth_pairing
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        })
+    }
+
     fn status(&self) -> BoxFuture<'_, Status> {
         Box::pin(async move {
             Status {

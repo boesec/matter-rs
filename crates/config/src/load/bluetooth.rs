@@ -5,7 +5,7 @@ use toml::de::DeTable;
 
 use super::{Build, bool_at, span_at, str_at, value_at};
 use crate::diagnostic::Collector;
-use crate::model::ConfigFile;
+use crate::model::{ConfigFile, HostWifiBackend};
 
 /// Bluetooth as configured.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,6 +15,13 @@ pub struct BluetoothConfig {
     /// The adapter to use, by the name the system gives it; the first one the Bluetooth
     /// service has when none is named.
     pub adapter: Option<String>,
+    /// Whether the node itself advertises over Bluetooth while its commissioning window is
+    /// open. Never `true` while `enabled` is not.
+    pub advertise: bool,
+    /// What sets up the Wi-Fi of the machine for a node that is paired over Bluetooth.
+    /// [`HostWifiBackend::Off`] while the node does not advertise: no commissioner would
+    /// reach it to name a network.
+    pub host_wifi: HostWifiBackend,
     /// Radios that other machines lend; `None` when none are accepted.
     pub proxy: Option<BluetoothProxyConfig>,
 }
@@ -82,6 +89,32 @@ pub(super) fn resolve_bluetooth(
         );
     }
 
+    // Asked for, whether or not the section is switched on: a build that cannot do it says
+    // so before somebody switches it on.
+    let advertises = bool_at(document, &["bluetooth", "advertise"], false) == Some(true);
+    if advertises && !build.ble {
+        usable = false;
+        out.error(
+            &span_at(document, &["bluetooth", "advertise"]),
+            "`bluetooth.advertise` advertises with a radio of this machine, which needs the \
+             Cargo feature `ble`, not compiled into this build; a radio another machine lends \
+             (`[bluetooth.proxy]`) does not advertise",
+        );
+    }
+
+    // Asked for likewise. A value that is none of the backends is left to the structure
+    // check.
+    let sets_up_wifi =
+        str_at(document, &["bluetooth", "host_wifi"]).is_some_and(|backend| backend != "off");
+    if sets_up_wifi && !build.host_wifi {
+        usable = false;
+        out.error(
+            &span_at(document, &["bluetooth", "host_wifi"]),
+            "`bluetooth.host_wifi` sets up the Wi-Fi of this machine, which needs the Cargo \
+             feature `host-wifi`, not compiled into this build",
+        );
+    }
+
     let lends = value_at(document, &["bluetooth", "proxy"]).is_some();
     let lending =
         lends && bool_at(document, &["bluetooth", "proxy", "enabled"], true) == Some(true);
@@ -120,11 +153,22 @@ pub(super) fn resolve_bluetooth(
 
     let file = file?;
     let section = file.bluetooth.as_ref()?;
-    if section.enabled && str_at(document, &["mode"]) != Some("controller") {
+    if section.enabled && !section.advertise && str_at(document, &["mode"]) != Some("controller") {
         out.warning(
             &span_at(document, &["bluetooth"]),
             "the `[bluetooth]` section has no effect in bridge mode: Bluetooth is used by the \
-             controller (`mode = \"controller\"`)",
+             controller (`mode = \"controller\"`), and by the node itself only with \
+             `advertise = true`",
+        );
+    } else if section.enabled
+        && section.advertise
+        && lending
+        && str_at(document, &["mode"]) != Some("controller")
+    {
+        out.warning(
+            &span_at(document, &["bluetooth", "proxy"]),
+            "`[bluetooth.proxy]` has no effect in bridge mode: a lent radio is used by the \
+             controller (`mode = \"controller\"`) and does not advertise",
         );
     } else if section.enabled && !build.ble && !lending {
         out.warning(
@@ -133,12 +177,39 @@ pub(super) fn resolve_bluetooth(
              (Cargo feature `ble`) and no `[bluetooth.proxy]` accepts one that is lent",
         );
     }
+    let advertise = section.enabled && section.advertise;
+    if section.enabled && !section.advertise && section.host_wifi != HostWifiBackend::Off {
+        out.warning(
+            &span_at(document, &["bluetooth", "host_wifi"]),
+            "`bluetooth.host_wifi` has no effect without `advertise = true`: a commissioner \
+             names the Wi-Fi network to a node it reached over Bluetooth",
+        );
+    }
+    // A node that is found by radio and offers no network: allowed, and said, because the
+    // commissioner gives up where the owner expects a pairing.
+    if advertise && build.ble && section.host_wifi == HostWifiBackend::Off {
+        out.warning(
+            &span_at(document, &["bluetooth", "advertise"]),
+            "`bluetooth.advertise` without `bluetooth.host_wifi`: the node advertises while \
+             the machine has no network, and offers the commissioner that finds it no \
+             network to set up. A commissioner of the Matter SDK's kind (chip-tool, the \
+             apps of the ecosystems) then looks for the node on its own network and gives \
+             up. Set `host_wifi`, so that the commissioner sets up the Wi-Fi of this \
+             machine, or give the machine its network yourself before it is paired",
+        );
+    }
     if !usable {
         return None;
     }
     Some(Some(BluetoothConfig {
         enabled: section.enabled,
         adapter: section.adapter.clone(),
+        advertise,
+        host_wifi: if advertise {
+            section.host_wifi
+        } else {
+            HostWifiBackend::Off
+        },
         proxy: section
             .proxy
             .as_ref()

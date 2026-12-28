@@ -1,4 +1,4 @@
-//! The Bluetooth radio of the controller, behind a seam.
+//! The Bluetooth radio of the node, behind a seam.
 //!
 //! A device that is not on the network yet is commissioned over Bluetooth LE: it advertises
 //! the Matter service, the commissioner connects to it and the two exchange Matter messages
@@ -9,14 +9,25 @@
 //! - **C2**, on which the device indicates.
 //!
 //! The protocol on top of the two (handshake, segments, acknowledgements) is the engine's
-//! and the same for every radio. What differs is how the bytes get to the device: through
-//! the Bluetooth service of this machine ([`BluezRadio`], feature `ble`), through a proxy
-//! elsewhere on the network, or through a fake in tests. [`Radio`] is what the engine needs
-//! of any of them, and nothing more: looking for devices, connecting to one, writing C1,
-//! hearing C2 and disconnecting. An engine is given its radio with
-//! [`RsMatterEngine::with_radio`](crate::RsMatterEngine::with_radio); without one it has no
-//! Bluetooth. Two radios are one with [`Both`]: whichever of them hears a device connects
-//! to it.
+//! and the same for every radio. What differs is how the bytes get to the other side:
+//! through the Bluetooth service of this machine ([`BluezRadio`]), through a proxy elsewhere
+//! on the network, or through a fake in tests. The node can be on either side, and the seam
+//! has a trait for each:
+//!
+//! - **[`Radio`]**, the commissioner's side (feature `ble-transport`): looking for devices,
+//!   connecting to one, writing C1, hearing C2 and disconnecting. An engine is given its
+//!   radio with [`RsMatterEngine::with_radio`](crate::RsMatterEngine::with_radio); without
+//!   one its controller has no Bluetooth. Two radios are one with [`Both`]: whichever of them
+//!   hears a device connects to it.
+//! - **[`Beacon`]**, the device's side (feature `ble-advertise`): advertising the Matter
+//!   service, hearing what a commissioner writes to C1, indicating on C2 and letting go of a
+//!   commissioner. An engine is given it with
+//!   [`RsMatterEngine::with_beacon`](crate::RsMatterEngine::with_beacon); its node then
+//!   advertises while a commissioning window is open, and only then. Without one the node
+//!   is found over the network alone.
+//!
+//! One [`BluezRadio`] is both: the controller and the node's own advertising share the
+//! adapter and the connection to the Bluetooth service.
 //!
 //! # Rules for a radio
 //!
@@ -30,7 +41,12 @@
 //!   [`RadioLink::indication`] may be dropped at any time without losing a sighting or an
 //!   indication: the next call gets it.
 //! - **One at a time.** The engine never scans while it is connected and never holds two
-//!   links, so a radio need not support either.
+//!   links, so a radio need not support either. A beacon serves one commissioner at a time
+//!   and refuses a second.
+//! - **Nothing is changed that the engine did not make.** A beacon registers its own
+//!   advertisement and its own service and removes exactly those; it switches no adapter
+//!   on, renames none and makes none discoverable. An adapter that is off is named
+//!   ([`BluetoothFault::AdapterOff`]) and left off.
 //! - **No secrets.** The bytes written and indicated are Matter messages, encrypted but for
 //!   the handshake of the passcode session. A radio logs none of them.
 
@@ -40,13 +56,15 @@ use std::pin::Pin;
 
 use matter_rs_engine::BluetoothFault;
 
-#[cfg(all(feature = "ble", target_os = "linux"))]
+#[cfg(all(any(feature = "ble", feature = "ble-advertise"), target_os = "linux"))]
 mod bluez;
+#[cfg(feature = "ble-transport")]
 mod both;
 
+#[cfg(feature = "ble-transport")]
 pub use both::Both;
 
-#[cfg(all(feature = "ble", target_os = "linux"))]
+#[cfg(all(any(feature = "ble", feature = "ble-advertise"), target_os = "linux"))]
 pub use bluez::BluezRadio;
 
 /// The 16-bit UUID of the Matter service a commissionable device advertises and serves.
@@ -103,6 +121,7 @@ impl fmt::Display for RadioError {
 impl std::error::Error for RadioError {}
 
 /// A Bluetooth LE radio in the central role.
+#[cfg(feature = "ble-transport")]
 pub trait Radio: Send + Sync {
     /// Whether the radio can be used right now.
     ///
@@ -120,6 +139,7 @@ pub trait Radio: Send + Sync {
 }
 
 /// A device a scan saw.
+#[cfg(feature = "ble-transport")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sighting {
     /// The radio's name for the device, to connect to it. It means something to the radio
@@ -130,6 +150,7 @@ pub struct Sighting {
 }
 
 /// A scan in progress. Dropping it stops it.
+#[cfg(feature = "ble-transport")]
 pub trait RadioScan: Send {
     /// The next device that advertises the Matter service. A device may be reported more
     /// than once. The future may be dropped and the call repeated.
@@ -140,6 +161,7 @@ pub trait RadioScan: Send {
 }
 
 /// A connection to a device. Dropping it disconnects.
+#[cfg(feature = "ble-transport")]
 pub trait RadioLink: Send + Sync {
     /// The size of an attribute protocol packet on this link (the ATT MTU), where the radio
     /// knows it.
@@ -189,9 +211,113 @@ pub struct Advertisement {
     pub product_id: u16,
 }
 
+/// A Bluetooth LE radio in the peripheral role: the node itself is found and connected to.
+#[cfg(feature = "ble-advertise")]
+pub trait Beacon: Send + Sync {
+    /// Serves the Matter service with its two characteristics and advertises `announced`
+    /// until what it returns is stopped or dropped.
+    ///
+    /// # Errors
+    ///
+    /// [`RadioError::Unavailable`] saying why the radio cannot advertise right now: no
+    /// adapter, one that is switched off, a Bluetooth service that does not answer or
+    /// refuses. Nothing is left registered after an error.
+    ///
+    /// # Giving up
+    ///
+    /// The future may be dropped at any point, and what it returns may be dropped instead
+    /// of stopped: the radio then takes back by itself, in the background, whatever it
+    /// had registered by then. Nothing stays on the air or with the Bluetooth service of
+    /// the system because nobody waited for it.
+    fn advertise(&self, announced: Advertisement) -> RadioFuture<'_, Box<dyn Announced>>;
+}
+
+/// What a commissioner does with the node it found.
+#[cfg(feature = "ble-advertise")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CentralEvent {
+    /// A commissioner wrote `data` to C1.
+    Written {
+        /// The radio's name for the commissioner.
+        central: String,
+        /// The size of an attribute protocol packet on the link to it, where the radio
+        /// knows it.
+        mtu: Option<u16>,
+        /// What was written.
+        data: Vec<u8>,
+    },
+    /// A commissioner subscribed to the indications of C2. From now on nothing is
+    /// advertised, and what the node indicates goes to this commissioner.
+    Subscribed {
+        /// The radio's name for the commissioner.
+        central: String,
+        /// The size of an attribute protocol packet on the link to it, where the radio
+        /// knows it.
+        mtu: Option<u16>,
+    },
+    /// The commissioner that was subscribed is gone: it unsubscribed, disconnected or was
+    /// let go of. The node is advertised again.
+    Unsubscribed {
+        /// The radio's name for the commissioner. It may be one the node let go of a while
+        /// ago and no longer serves.
+        central: String,
+    },
+}
+
+/// The node on the air: its advertisement and its Matter service, while this exists.
+/// Dropping it takes both away.
+#[cfg(feature = "ble-advertise")]
+pub trait Announced: Send + Sync {
+    /// The next thing a commissioner does. The future may be dropped and the call
+    /// repeated without losing anything.
+    ///
+    /// # Errors
+    ///
+    /// [`RadioError::Unavailable`] or [`RadioError::RadioLost`] once the radio is gone: the
+    /// adapter was pulled or switched off, or the Bluetooth service ended. Nothing is on
+    /// the air then, and this is of no further use.
+    fn next(&self) -> RadioFuture<'_, CentralEvent>;
+
+    /// Indicates `data` on C2 to the commissioner that is subscribed.
+    ///
+    /// # Errors
+    ///
+    /// [`RadioError::Disconnected`] when nobody is subscribed.
+    fn indicate(&self, data: Vec<u8>) -> RadioFuture<'_, ()>;
+
+    /// Lets go of the commissioner `central`: its connection is ended, where the radio can
+    /// end it. [`CentralEvent::Unsubscribed`] follows when it was subscribed.
+    fn release(&self, central: &str) -> RadioFuture<'_, ()>;
+
+    /// Takes the advertisement and the service away and waits until they are gone. They
+    /// are taken away as well when the future is dropped before that.
+    fn stop(self: Box<Self>) -> RadioFuture<'static, ()>;
+}
+
 impl Advertisement {
     /// The operation code of a commissionable device's advertisement.
     const COMMISSIONABLE: u8 = 0x00;
+
+    /// The service data of the advertisement of a commissionable device: the operation
+    /// code, the discriminator with the version of the advertisement (zero) above it, the
+    /// vendor id, the product id and a byte of flags, none of which is set (the node has no
+    /// additional data to read over Bluetooth).
+    #[must_use]
+    pub fn service_data(&self) -> Vec<u8> {
+        let [low, high] = (self.discriminator & 0x0FFF).to_le_bytes();
+        let [vendor_low, vendor_high] = self.vendor_id.to_le_bytes();
+        let [product_low, product_high] = self.product_id.to_le_bytes();
+        vec![
+            Self::COMMISSIONABLE,
+            low,
+            high,
+            vendor_low,
+            vendor_high,
+            product_low,
+            product_high,
+            0x00,
+        ]
+    }
 
     /// Reads the service data of the Matter service. `None` for anything that is not the
     /// advertisement of a commissionable device.
@@ -250,6 +376,42 @@ mod tests {
         assert_eq!(
             Advertisement::parse(&versioned).map(|seen| seen.discriminator),
             Some(0x234)
+        );
+    }
+
+    /// What a node advertises is what a commissioner reads: the bytes of the Matter Core
+    /// Specification ("Matter BLE Service Data payload format"), which rs-matter's own
+    /// peripheral produces too.
+    #[test]
+    fn what_a_node_advertises_reads_back_and_is_what_rs_matter_advertises() {
+        use rs_matter::dm::clusters::basic_info::BasicInfoConfig;
+        use rs_matter::transport::network::btp::AdvData;
+
+        let advertised = Advertisement {
+            discriminator: 3840,
+            vendor_id: 0xFFF1,
+            product_id: 0x8001,
+        };
+        let data = advertised.service_data();
+        assert_eq!(data, [0x00, 0x00, 0x0F, 0xF1, 0xFF, 0x01, 0x80, 0x00]);
+        assert_eq!(Advertisement::parse(&data), Some(advertised));
+        let theirs = AdvData::new(
+            &BasicInfoConfig {
+                vid: 0xFFF1,
+                pid: 0x8001,
+                ..BasicInfoConfig::new()
+            },
+            3840,
+        );
+        assert_eq!(theirs.service_payload_iter().collect::<Vec<_>>(), data);
+        // Only twelve bits of a discriminator are advertised.
+        let wide = Advertisement {
+            discriminator: 0xFABC,
+            ..advertised
+        };
+        assert_eq!(
+            Advertisement::parse(&wide.service_data()).map(|seen| seen.discriminator),
+            Some(0x0ABC)
         );
     }
 

@@ -62,6 +62,8 @@ pub const RESTART_ONLY_KEYS: &[&str] = &[
     "controller.wifi",
     "bluetooth.enabled",
     "bluetooth.adapter",
+    "bluetooth.advertise",
+    "bluetooth.host_wifi",
     "bluetooth.proxy",
     "thread.enabled",
     "thread.radio",
@@ -182,23 +184,36 @@ fn restart_required(running: &Config, new: &Config) -> Vec<&'static str> {
     let (max_nodes, report_interval, fabric_label, attestation) = (false, false, false, false);
     // Without Bluetooth the section and the table are refused, so there is nothing to compare.
     #[cfg(feature = "bluetooth")]
-    let (wifi, bluetooth_enabled, bluetooth_adapter, bluetooth_proxy) = {
+    let bluetooth_host_wifi = {
+        let enabled = |config: &Config| config.bluetooth.as_ref().is_some_and(|b| b.enabled);
+        let backend = |config: &Config| config.bluetooth.as_ref().map(|b| b.host_wifi);
+        // What a node that does not advertise would set up is not in use, and the change of
+        // the advertising is named by itself.
+        enabled(running) && enabled(new) && backend(running) != backend(new)
+    };
+    #[cfg(feature = "bluetooth")]
+    let (wifi, bluetooth_enabled, bluetooth_adapter, bluetooth_advertise, bluetooth_proxy) = {
         let wifi = |config: &Config| config.controller.as_ref().and_then(|c| c.wifi.clone());
         let enabled = |config: &Config| config.bluetooth.as_ref().is_some_and(|b| b.enabled);
         let adapter = |config: &Config| config.bluetooth.as_ref().and_then(|b| b.adapter.clone());
         let proxy = |config: &Config| config.bluetooth.as_ref().and_then(|b| b.proxy.clone());
+        let advertise = |config: &Config| config.bluetooth.as_ref().is_some_and(|b| b.advertise);
         (
             wifi(running) != wifi(new),
             enabled(running) != enabled(new),
             // The adapter of a radio that is off is not in use.
             enabled(running) && enabled(new) && adapter(running) != adapter(new),
+            // Nor does a radio that is off advertise.
+            enabled(running) && enabled(new) && advertise(running) != advertise(new),
             // Nor is what a radio that is off would accept.
             enabled(running) && enabled(new) && proxy(running) != proxy(new),
         )
     };
     #[cfg(not(feature = "bluetooth"))]
-    let (wifi, bluetooth_enabled, bluetooth_adapter, bluetooth_proxy) =
-        (false, false, false, false);
+    let (wifi, bluetooth_enabled, bluetooth_adapter, bluetooth_advertise, bluetooth_proxy) =
+        (false, false, false, false, false);
+    #[cfg(not(feature = "bluetooth"))]
+    let bluetooth_host_wifi = false;
     #[cfg(feature = "thread")]
     let thread_enabled = running.thread != new.thread;
     // Without the feature the section is refused, so there is nothing to compare.
@@ -209,7 +224,7 @@ fn restart_required(running: &Config, new: &Config) -> Vec<&'static str> {
     // Without the feature the table is refused, so there is nothing to compare.
     #[cfg(not(feature = "thread-radio"))]
     let thread_radio = false;
-    let differs: [(&'static str, bool); 40] = [
+    let differs: [(&'static str, bool); 42] = [
         ("mode", running.mode != new.mode),
         ("node.vendor_id", a.vendor_id != b.vendor_id),
         ("node.product_id", a.product_id != b.product_id),
@@ -284,6 +299,8 @@ fn restart_required(running: &Config, new: &Config) -> Vec<&'static str> {
         ("controller.wifi", wifi),
         ("bluetooth.enabled", bluetooth_enabled),
         ("bluetooth.adapter", bluetooth_adapter),
+        ("bluetooth.advertise", bluetooth_advertise),
+        ("bluetooth.host_wifi", bluetooth_host_wifi),
         ("bluetooth.proxy", bluetooth_proxy),
         ("thread.enabled", thread_enabled),
         ("thread.radio", thread_radio),
@@ -382,6 +399,7 @@ mod tests {
             role_controller: cfg!(feature = "role-controller"),
             ble: cfg!(feature = "bluetooth"),
             ble_proxy: cfg!(feature = "bluetooth"),
+            host_wifi: cfg!(feature = "bluetooth"),
             thread: cfg!(feature = "thread"),
             thread_radio: cfg!(feature = "thread-radio"),
         };
@@ -538,6 +556,41 @@ mod tests {
             ["bluetooth.enabled"]
         );
         assert!(diff(&controller, &off).restart_required.is_empty());
+        // Advertising the node itself, with the radio on.
+        let advertising = format!("{on}advertise = true\n");
+        assert_eq!(
+            diff(&on, &advertising).restart_required,
+            ["bluetooth.advertise"]
+        );
+        assert_eq!(
+            diff(&advertising, &on).restart_required,
+            ["bluetooth.advertise"]
+        );
+        assert!(
+            diff(&off, &format!("{off}advertise = true\n"))
+                .restart_required
+                .is_empty()
+        );
+        // What sets up the Wi-Fi of the machine, of a node that advertises.
+        let setting_up = format!("{advertising}host_wifi = \"auto\"\n");
+        let by_name = format!("{advertising}host_wifi = \"network-manager\"\n");
+        for (running, new) in [
+            (&advertising, &setting_up),
+            (&setting_up, &advertising),
+            (&setting_up, &by_name),
+        ] {
+            assert_eq!(diff(running, new).restart_required, ["bluetooth.host_wifi"]);
+        }
+        // Without advertising it sets up nothing, so nothing of it changed.
+        assert!(
+            diff(&on, &format!("{on}host_wifi = \"auto\"\n"))
+                .restart_required
+                .is_empty()
+        );
+        assert_eq!(
+            diff(&on, &setting_up).restart_required,
+            ["bluetooth.advertise", "bluetooth.host_wifi"]
+        );
         // Lent radios: accepting them, and the address they are given, with the radio on.
         let management = "[management]\nenabled = true\n";
         let lent = |rest: &str| format!("{on}[bluetooth.proxy]\n{rest}{management}");
@@ -624,7 +677,8 @@ mod tests {
                 format!("{running}[bluetooth]\nadapter = \"hci0\"\n[bluetooth.proxy]\n"),
                 format!(
                     "{new}[controller.wifi]\nssid = \"home\"\n\
-                     [bluetooth]\nadapter = \"hci1\"\n"
+                     [bluetooth]\nadapter = \"hci1\"\nadvertise = true\n\
+                     host_wifi = \"auto\"\n"
                 ),
             )
         } else {

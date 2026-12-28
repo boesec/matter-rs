@@ -257,6 +257,56 @@ jobs:
           retention-days: 14
           if-no-files-found: warn
 
+  bluetooth-service:
+    name: node on the air (bluezoo)
+    # The tests of the engine that a normal test run ignores because they need a Bluetooth
+    # service: the node advertises and is commissioned through BlueZ's D-Bus interface, served
+    # by the mock bluezoo with virtual adapters on a private bus (scripts/bluezoo-tests.sh).
+    # The two tests that only take long, ten minutes together, run in the nightly and the
+    # manual run, not on every push.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: .
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v7
+
+      # rustup reads rust-toolchain.toml and installs the pinned toolchain.
+      - name: Install toolchain
+        run: rustup toolchain install
+
+      - name: Cache cargo registry and build output
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release
+          key: bluezoo-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: bluezoo-cargo-${{ runner.os }}-${{ runner.arch }}-
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install the pinned bluezoo
+        run: |
+          pin="$(grep '^bluezoo==' tests/interop/requirements.txt)"
+          test -n "$pin"
+          python -m pip install "$pin"
+
+      - name: The node on the air through the Bluetooth service of Linux
+        run: scripts/bluezoo-tests.sh
+
+      - name: The tests that take long (nightly and manual runs)
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: scripts/bluezoo-tests.sh --long
+
   thread-radio:
     name: Thread radio scenario
     # The border router agent is built on x86_64 only, so this job does not share the arm64
@@ -274,7 +324,7 @@ jobs:
       CARGO_ZIGBUILD_VERSION: 0.23.4
       TARGET: x86_64-unknown-linux-musl
       # What the release packages contain on top of the default features.
-      FEATURES: role-controller,ble,ble-proxy,thread-radio
+      FEATURES: role-controller,ble,host-wifi,ble-proxy,thread-radio
     steps:
       - uses: actions/checkout@v7
 

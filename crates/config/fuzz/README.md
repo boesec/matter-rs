@@ -9,6 +9,7 @@ libFuzzer (Linux or macOS; on Windows use WSL).
 | `config_parse` | Arbitrary bytes as a configuration file to the loader. Loading must return a configuration or a report for every input and never panic. |
 | `config_attestation` | Arbitrary text as the body of the `[controller.attestation]` table of an otherwise valid file, so that the fuzzer spends its time in the attestation policy, the trust directory and the ledger's refresh period. Loading must not panic. |
 | `config_node` | Arbitrary text as the `[node]` table of an otherwise valid file, so that the fuzzer spends its time in the identity, the passcode verifier and the attestation credentials, whose files all exist. Loading must not panic. |
+| `config_bluetooth` | Arbitrary text as the body of the `[bluetooth]` table of an otherwise valid file, so that the fuzzer spends its time in the adapter, the advertising, the Wi-Fi setup of the machine and the lent radio. Loading must not panic, and a file that loads sets up Wi-Fi only for a node that advertises. |
 | `config_redact` | Arbitrary bytes as a configuration file to the redaction of secrets and to their restoration, which the management API runs before it shows or accepts a file. Neither may panic, and redacting a redacted file again must change nothing. |
 
 ## Run it locally

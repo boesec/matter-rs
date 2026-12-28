@@ -48,7 +48,7 @@ described in [ARCHITECTURE.md](ARCHITECTURE.md).
 | Bridge | A commissionable Matter bridge with bridged devices over IP, fed through the MQTT adapter, configured by file, running as a systemd service or container on Linux and in the foreground on Linux and Windows. |
 | UI | An optional web UI for configuration that writes the same config file. |
 | Controller | Commission and control Matter devices and expose them through adapters such as MQTT. |
-| Later | Pairing the bridge itself over Bluetooth (the controller commissions devices over Bluetooth in a build with the feature `ble`), a microcontroller port, OTA updates, more device types and adapters. |
+| Later | A microcontroller port, OTA updates, more device types and adapters. |
 
 ### Not a goal
 
@@ -170,7 +170,9 @@ Every release tag `v*` publishes a GitHub Release with a `.deb` and a static tar
 architecture (`x86_64` and `aarch64`, musl, no dependencies on the system's libc) and a
 `SHA256SUMS` file. Replace `VERSION` by the release version.
 
-The packages contain the bridge with the MQTT adapter, the controller, Bluetooth, lent Bluetooth
+The packages contain the bridge with the MQTT adapter, the controller, Bluetooth, the setting up
+of the machine's Wi-Fi by the commissioner that pairs the node over Bluetooth
+([`doc/pairing-over-bluetooth.md`](doc/pairing-over-bluetooth.md)), lent Bluetooth
 radios and the management API they come in through, Thread networks and the support for a Thread
 radio of the machine ([release packages](doc/builds.md#release-packages)), not the web UI. They
 run as a bridge until the configuration says `mode = "controller"`, and the management API and the
@@ -187,7 +189,11 @@ sudo apt install ./matter-rs_VERSION_amd64.deb
 ```
 
 The package installs `/usr/bin/matter-rs` and the systemd unit, creates the system user and group
-`matter-rs`, and on the first install writes a starter configuration to `/etc/matter-rs/config.toml`
+`matter-rs`, lets that user talk to the Bluetooth service (a D-Bus policy) and set up Wi-Fi in
+NetworkManager (the polkit rule `/usr/share/polkit-1/rules.d/49-matter-rs-wifi.rules`, which the
+service uses only where its configuration asks for it; see
+[what the package may do](doc/pairing-over-bluetooth.md#what-the-package-may-do) for what it
+allows and how to take it away), and on the first install writes a starter configuration to `/etc/matter-rs/config.toml`
 (mode 0640, group `matter-rs`; it holds the setup passcode and is generated on the machine, never
 shipped). The first install enables the unit but does not start it: edit the configuration, check it
 with `matter-rs validate /etc/matter-rs/config.toml`, then `sudo systemctl start matter-rs`. An
@@ -205,7 +211,8 @@ installed, and is described in [`doc/otbr-package.md`](doc/otbr-package.md).
 
 **Tarball (any Linux).** It holds the binary, the systemd unit, the example drop-in
 `config-write.conf.example`, the D-Bus policy `matter-rs-bluetooth.conf` (needed for Bluetooth
-only), the licence and this README.
+only), the polkit rule `49-matter-rs-wifi.rules` (needed only where a commissioner sets up the
+Wi-Fi of the machine) with the example that takes its rights away, the licence and this README.
 Unpack it and follow the steps in the header of `matter-rs.service` to create the user and the
 configuration:
 

@@ -144,6 +144,14 @@ MATTER_RS_TEST_MODE=controller run_tests minimal-controller-test test -p matter-
 # builds before this one are the ones without Bluetooth.
 run controller-bluetooth-clippy clippy -p matter-rs -p matter-rs-config --no-default-features \
     --features role-controller,ble --all-targets -- -D warnings
+# The node that sets up the Wi-Fi of its machine, with nothing else optional but what the
+# feature brings (Bluetooth and the controller), is a build of its own: it is linted, and its
+# tests run in it. The build before this one is the one with Bluetooth that leaves the network
+# of the machine alone, and it refuses the key.
+run host-wifi-clippy clippy -p matter-rs -p matter-rs-config --no-default-features \
+    --features host-wifi --all-targets -- -D warnings
+MATTER_RS_TEST_MODE=controller run_tests host-wifi-test test -p matter-rs \
+    -p matter-rs-config --no-default-features --features host-wifi
 # The controller that is lent a radio by another machine and has none of its own is a build
 # without the Bluetooth of the system: it is linted, and its tests run in it, because some of
 # them are about what that build lacks.

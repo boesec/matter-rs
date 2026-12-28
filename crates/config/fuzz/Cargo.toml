@@ -11,7 +11,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-matter-rs-config = { path = "..", features = ["role-bridge", "role-controller", "adapter-mqtt", "adapter-process", "thread-radio"] }
+matter-rs-config = { path = "..", features = ["role-bridge", "role-controller", "adapter-mqtt", "adapter-process", "thread-radio", "host-wifi"] }
 
 # A workspace of its own: the fuzz crate needs a nightly toolchain and libFuzzer, so it stays
 # out of the main workspace (which also lists it under `exclude`).
@@ -42,6 +42,13 @@ bench = false
 [[bin]]
 name = "config_node"
 path = "fuzz_targets/config_node.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config_bluetooth"
+path = "fuzz_targets/config_bluetooth.rs"
 test = false
 doc = false
 bench = false
