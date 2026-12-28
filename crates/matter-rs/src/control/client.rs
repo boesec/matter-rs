@@ -766,6 +766,21 @@ impl Connection {
     /// on standard error as they happen, and Ctrl-C cancels it.
     async fn ask(&mut self, request: &Request, json: bool) -> Result<Value, Failure> {
         self.send(request).await?;
+        if matches!(request, Request::Discover { .. }) {
+            // The service says first how long it listens: only it knows whether it
+            // searches over Bluetooth.
+            loop {
+                match self.reply().await? {
+                    Reply::Ok(value) => return Ok(value),
+                    Reply::Error(failure) => return Err(failure),
+                    Reply::Event(event) => {
+                        if !json && let Some(line) = searching(&event) {
+                            eprintln!("{line}");
+                        }
+                    }
+                }
+            }
+        }
         if !matches!(request, Request::Commission { .. }) {
             return match self.reply().await? {
                 Reply::Ok(value) => Ok(value),
@@ -806,6 +821,15 @@ fn lost(error: &io::Error) -> Failure {
         ErrorCode::Stopping,
         format!("the connection to the service was lost: {error}"),
     )
+}
+
+/// What is said at the start of a discovery, from what the service announced; nothing when
+/// it names no time.
+fn searching(announcement: &Value) -> Option<String> {
+    let seconds = announcement["window_s"].as_u64()?;
+    Some(format!(
+        "looking for commissionable devices ({seconds} seconds) ..."
+    ))
 }
 
 /// Prints the steps of a commissioning that were not shown yet; returns how many are shown.
@@ -1831,11 +1855,13 @@ mod tests {
     use std::time::Duration;
 
     use serde_json::{Value, json};
+    use tokio::io::AsyncWriteExt as _;
+    use tokio::net::UnixStream;
 
     use super::{
-        explain, is_unsafe_to_show, is_yes, json_line, lines, password_line, read_limited, removal,
-        render, render_admins, render_discovered, render_node, render_nodes, render_state, shown,
-        table,
+        Connection, Lines, MAX_LINE, explain, is_unsafe_to_show, is_yes, json_line, lines,
+        password_line, read_limited, removal, render, render_admins, render_discovered,
+        render_node, render_nodes, render_state, searching, shown, table,
     };
     #[cfg(feature = "thread-radio")]
     use super::{form_question, leave_question, radio_is_free};
@@ -2013,6 +2039,58 @@ mod tests {
             "{off}"
         );
         assert!(!off.contains("wifi:"), "{off}");
+    }
+
+    #[test]
+    fn the_start_of_a_discovery_names_the_time_the_service_gave() {
+        for seconds in [5, 15, 42] {
+            assert_eq!(
+                searching(&json!({"window_s": seconds, "over": "both"})),
+                Some(format!(
+                    "looking for commissionable devices ({seconds} seconds) ..."
+                ))
+            );
+        }
+        // Without a time from the service none is guessed.
+        assert_eq!(searching(&json!({})), None);
+        assert_eq!(searching(&json!({"window_s": "soon"})), None);
+    }
+
+    /// The client takes the announcement before the answer, and an answer without one, as
+    /// a service that does not announce gives it.
+    #[tokio::test]
+    async fn a_discovery_is_answered_with_and_without_an_announcement() {
+        for lines in [
+            &[
+                r#"{"v":1,"event":{"window_s":15}}"#,
+                r#"{"v":1,"ok":{"n":1}}"#,
+            ][..],
+            &[r#"{"v":1,"ok":{"n":1}}"#][..],
+        ] {
+            let (ours, theirs) = UnixStream::pair().expect("a pair");
+            let (reader, writer) = ours.into_split();
+            let mut connection = Connection {
+                lines: Lines::new(reader, MAX_LINE),
+                writer,
+            };
+            let (service_reader, mut service) = theirs.into_split();
+            for line in lines {
+                service
+                    .write_all(format!("{line}\n").as_bytes())
+                    .await
+                    .expect("written");
+            }
+            let request = Request::Discover {
+                window: None,
+                discriminator: None,
+                vendor_id: None,
+                product_id: None,
+                over: None,
+                announce: true,
+            };
+            assert_eq!(connection.ask(&request, false).await, Ok(json!({"n": 1})));
+            drop(service_reader);
+        }
     }
 
     #[test]
