@@ -5,10 +5,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use matter_rs_engine::contract::{CASES, EngineUnderTest};
+use matter_rs_engine::contract::{AdvertisingFixture, AirUnderTest, CASES, EngineUnderTest};
 use matter_rs_engine::testing::FakeEngine;
 use matter_rs_engine::{
-    Attestation, AttributeId, AttributeValue, BoxFuture, Capabilities, ClusterId,
+    Attestation, AttributeId, AttributeValue, BluetoothFault, BoxFuture, Capabilities, ClusterId,
     CommissioningState, Correlation, EndpointDescription, EndpointId, Engine, Error, Event,
     EventId, FabricIndex, FabricInfo, NetworkConfig, NodeIdentity, NodeRole, PairingInfo, Response,
     Running, Storage, Value, Window,
@@ -49,6 +49,36 @@ impl EngineUnderTest for FakeUnderTest {
             .as_ref()
             .expect("an engine was handed out")
             .data_version(endpoint, cluster)
+    }
+
+    fn advertising(&self) -> Option<AdvertisingFixture> {
+        let fake = FakeEngine::new().advertising_over_bluetooth();
+        Some(AdvertisingFixture {
+            engine: Box::new(fake.clone()),
+            air: Box::new(FakeAir(fake)),
+        })
+    }
+}
+
+/// The radio of a fake engine: what the fake says it advertises.
+struct FakeAir(FakeEngine);
+
+impl AirUnderTest for FakeAir {
+    fn advertised(&self) -> Option<u16> {
+        self.0.advertised_over_bluetooth()
+    }
+
+    fn unplug(&self) {
+        self.0
+            .set_bluetooth_adapter(Some(BluetoothFault::NoAdapter));
+    }
+
+    fn plug(&self) {
+        self.0.set_bluetooth_adapter(None);
+    }
+
+    fn names_bluetooth(&self, qr_text: &str) -> bool {
+        FakeEngine::qr_names_bluetooth(qr_text)
     }
 }
 

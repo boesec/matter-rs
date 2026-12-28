@@ -181,6 +181,7 @@
 
 extern crate alloc;
 
+mod bluetooth;
 #[cfg(feature = "testing")]
 pub mod contract;
 #[cfg(feature = "controller")]
@@ -197,19 +198,19 @@ mod storage;
 pub mod testing;
 mod value;
 
+pub use bluetooth::{BluetoothAdvertising, BluetoothFault};
 #[cfg(feature = "controller")]
 pub use controller::{
     AttestationFinding, AttestationFindingKind, AttestationPolicy, AttestationTrust,
-    AttributeOutcome, AttributePath, AttributeReport, AttributeWrite, BluetoothFault,
-    BluetoothState, CommandPath, Commissionable, CommissionableFilter, CommissionedNode,
-    CommissioningOptions, CommissioningStep, ConcreteAttributePath, ConcreteEventPath,
-    ControllerCapabilities, ControllerEngine, ControllerEvent, ControllerFabricInfo,
-    ControllerIdentity, ControllerRunning, Discriminator, EventOutcome, EventPath, EventPriority,
-    EventRecord, EventReport, EventTimestamp, GROUP_KEY_LEN, GroupCommand, GroupKey, InvokeResult,
-    MAX_FABRIC_LABEL_LEN, MAX_THREAD_DATASET_LEN, MAX_WIFI_PASSWORD_LEN, MAX_WIFI_SSID_LEN,
-    MAX_WINDOW_TIMEOUT, MIN_WINDOW_TIMEOUT, Medium, NetworkCredentials, NetworkKind, NodeFabric,
-    OpenedWindow, PairingTarget, PeerStatus, SearchOver, SubscribeRequest, SubscriptionLossCause,
-    WriteResult,
+    AttributeOutcome, AttributePath, AttributeReport, AttributeWrite, BluetoothState, CommandPath,
+    Commissionable, CommissionableFilter, CommissionedNode, CommissioningOptions,
+    CommissioningStep, ConcreteAttributePath, ConcreteEventPath, ControllerCapabilities,
+    ControllerEngine, ControllerEvent, ControllerFabricInfo, ControllerIdentity, ControllerRunning,
+    Discriminator, EventOutcome, EventPath, EventPriority, EventRecord, EventReport,
+    EventTimestamp, GROUP_KEY_LEN, GroupCommand, GroupKey, InvokeResult, MAX_FABRIC_LABEL_LEN,
+    MAX_THREAD_DATASET_LEN, MAX_WIFI_PASSWORD_LEN, MAX_WIFI_SSID_LEN, MAX_WINDOW_TIMEOUT,
+    MIN_WINDOW_TIMEOUT, Medium, NetworkCredentials, NetworkKind, NodeFabric, OpenedWindow,
+    PairingTarget, PeerStatus, SearchOver, SubscribeRequest, SubscriptionLossCause, WriteResult,
 };
 pub use description::{ClusterDescription, DeviceType, EndpointDescription, SemanticTag};
 pub use engine::{

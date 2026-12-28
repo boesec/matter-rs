@@ -145,6 +145,7 @@ use core::fmt;
 use core::net::SocketAddr;
 use core::time::Duration;
 
+pub use crate::bluetooth::BluetoothFault;
 use crate::engine::{BoxFuture, StopReason, Window};
 use crate::error::Error;
 use crate::id::{
@@ -920,54 +921,6 @@ impl CommissioningOptions {
     /// [`Error::InvalidRequest`], see [`NetworkCredentials::check`].
     pub fn check(&self) -> Result<(), Error> {
         self.networks.iter().try_for_each(NetworkCredentials::check)
-    }
-}
-
-/// Why the controller cannot use Bluetooth.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum BluetoothFault {
-    /// The engine has no Bluetooth: it was built without it, or the product gave it no
-    /// radio.
-    NotSupported,
-    /// The machine has no Bluetooth adapter, or not the one that was named.
-    NoAdapter,
-    /// The Bluetooth service of the system does not answer.
-    ServiceUnreachable,
-    /// The system does not let this process use Bluetooth.
-    AccessDenied,
-    /// The radio is on another machine, which lends it over the network, and no such
-    /// machine is connected right now.
-    NoRemoteRadio,
-    /// The radio failed for another reason; the engine's log has the details.
-    Failed,
-}
-
-impl BluetoothFault {
-    /// A short, stable name for logs and messages.
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::NotSupported => "not-supported",
-            Self::NoAdapter => "no-adapter",
-            Self::ServiceUnreachable => "service-unreachable",
-            Self::AccessDenied => "access-denied",
-            Self::NoRemoteRadio => "no-remote-radio",
-            Self::Failed => "failed",
-        }
-    }
-}
-
-impl fmt::Display for BluetoothFault {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::NotSupported => "this controller has no Bluetooth",
-            Self::NoAdapter => "no Bluetooth adapter was found",
-            Self::ServiceUnreachable => "the Bluetooth service of the system does not answer",
-            Self::AccessDenied => "the system does not let this process use Bluetooth",
-            Self::NoRemoteRadio => "no machine that lends its Bluetooth radio is connected",
-            Self::Failed => "the Bluetooth radio failed",
-        })
     }
 }
 
