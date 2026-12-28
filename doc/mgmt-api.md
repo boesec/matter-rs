@@ -124,11 +124,11 @@ Every error has the same shape; `error` is a stable code, `message` is for peopl
 
 | Status | Codes |
 |---|---|
-| `400` | `bad_request` (the body is not UTF-8 text or cannot be read), `invalid_request` (an id in the path, the body or a member of it is unusable), `confirmation_missing` (the removal of an administrator without its vendor id and fabric id) |
+| `400` | `bad_request` (the body is not UTF-8 text or cannot be read), `invalid_request` (an id in the path, the body or a member of it is unusable), `confirmation_missing` (the removal of an administrator without its vendor id and fabric id, the deletion of a group, the forming or leaving of a Thread network, or forgetting the one the Thread radio is on, without `confirm`) |
 | `401` | `unauthorized` |
 | `403` | `token_required`, `not_local`, `host_not_allowed` |
 | `404`, `405` | `not_found`, `no_devices_file` (the configuration names none), `method_not_allowed`, `pairing_code_unknown`, `unknown_node`, `unknown_commissioning`, `unknown_admin`, `unknown_group`, `unknown_member` |
-| `409` | `radio_not_enabled` (no lent Bluetooth radios are accepted), `no_free_fabric` (no place for a further fabric), `reload_refused` (the reloaded file needs more endpoints than the node runs with), `not_controller_mode`, `commissioning_in_progress`, `too_many_nodes`, `window_already_open`, `no_window_open`, `own_fabric`, `admin_changed`, `topic_taken` (another node, or another group, has the topic name), `too_many_groups`, `group_full`, `groups_not_enabled` (the record of the groups cannot be read) |
+| `409` | `radio_not_enabled` (no lent Bluetooth radios are accepted), `no_free_fabric` (no place for a further fabric), `reload_refused` (the reloaded file needs more endpoints than the node runs with), `not_controller_mode`, `commissioning_in_progress`, `too_many_nodes`, `window_already_open`, `no_window_open`, `own_fabric`, `admin_changed`, `topic_taken` (another node, or another group, has the topic name), `too_many_groups`, `group_full`, `groups_not_enabled` (the record of the groups cannot be read), `thread_network_changed` (the Thread radio is on another network than the one that is to be left) |
 | `412` | `config_changed`, `devices_file_changed`, `exposure_changed` (the answer carries the current `ETag`) |
 | `413` | `body_too_large` |
 | `422` | `invalid_config`, `invalid_devices_file` (with `diagnostics`), `invalid_pairing_code`, `network_credentials_missing` (a device needs a network and none was given), `no_groups_cluster` (the endpoint serves no groups) |
@@ -385,7 +385,7 @@ build without the feature has no such routes (`404`).
 
 | Method and path | Answer |
 |---|---|
-| `GET /controller` | The controller's `state` (`running`, `failed` with a `reason`, `stopping`, `stopped`), its `fabric`, `max_nodes`, the `nodes` by state, the `commissioning` that runs or ended last, `bluetooth` (whether devices can be reached over Bluetooth right now, and the `reason` when not), the `attestation` policy and trust roots, what went wrong with its `storage`, and the `removals` that ended |
+| `GET /controller` | The controller's `state` (`running`, `failed` with a `reason`, `stopping`, `stopped`), its `fabric`, `max_nodes`, the `nodes` by state, the `commissioning` that runs or ended last, `bluetooth` (whether devices can be reached over Bluetooth right now, and the `reason` when not), `setup` (which of the optional parts are there, see below), the `attestation` policy and trust roots, what went wrong with its `storage`, and the `removals` that ended |
 | `GET /controller/nodes` | The nodes: `node` (the id), `label`, `state`, `freshness` (`current` or `last-known`), and how many `endpoints` and `attributes` the controller knows. Nothing a device reported |
 | `GET /controller/nodes/{node}` | One node with its endpoints, device types, clusters and the last value of every attribute, and its `exposure` (as the route below answers it). Always needs the token |
 | `PUT /controller/nodes/{node}/label` | Body: `{"label": <text or null>}`. Sets or clears the controller's own name for the node. Always needs the token |
@@ -396,7 +396,7 @@ build without the feature has no such routes (`404`).
 | `DELETE /controller/nodes/{node}/window` | Closes the window that is open on the device. Always needs the token |
 | `GET /controller/nodes/{node}/admins` | The administrators the device has now: `fabric_index`, `vendor_id`, `fabric_id`, `node_id`, `label`, `root_public_key`, and `ours` for the controller's own entry. Always needs the token |
 | `DELETE /controller/nodes/{node}/admins/{fabric_index}?vendor_id=..&fabric_id=..` | Removes another administrator from the device; the query repeats the entry's vendor id and fabric id as the confirmation. Always needs the token |
-| `POST /controller/discover` | Body (optional): `{"window_s": 5, "over": "network" \| "bluetooth" \| "both", "discriminator": ..., "vendor_id": ..., "product_id": ...}`. The commissionable devices that announced themselves within the window, each with its `medium` (`network` or `bluetooth`). `window_s` is 1 to 60; without it the service listens for 15 seconds when it searches over Bluetooth, alone or next to the network, and for 5 when it searches the network only (`"over": "network"`, or Bluetooth not built, not switched on or not usable right now). The answer's `window_s` says how long it listened, so a client should allow for that before it gives up. A window under 1.5 s asks the network only once and can miss a device that is there (see [Searching](controller.md#searching)). Always needs the token |
+| `POST /controller/discover` | Body (optional): `{"window_s": 5, "over": "network" \| "bluetooth" \| "both", "discriminator": ..., "vendor_id": ..., "product_id": ...}`. The commissionable devices that announced themselves within the window, each with its `medium` (`network` or `bluetooth`). `window_s` is 1 to 60; without it the service listens for 15 seconds when it searches over Bluetooth, alone or next to the network, and for 5 when it searches the network only (`"over": "network"`, or Bluetooth not built, not switched on or not usable right now). The answer's `window_s` says how long it listened, so a client should allow for that before it gives up. `over` says where it really looked and `not_searched` what it left out (see below). A window under 1.5 s asks the network only once and can miss a device that is there (see [Searching](controller.md#searching)). Always needs the token |
 | `POST /controller/commissioning` | Body: `{"code": <pairing code>, "label": <text, optional>, "exposure": <the body of the `PATCH` above, optional>, "over": <as for `discover`, optional>, "wifi": {"ssid": ..., "password": ...} (optional)}`. Starts a commissioning: `202` with the commissioning and a `Location` header. Always needs the token |
 | `GET /controller/commissioning/{id}` | The commissioning: `state` (`running`, `succeeded`, `failed`, `cancelled`), the `steps` so far, the attestation `findings`, and at the end the `error` or the device's ids. Always needs the token |
 | `DELETE /controller/commissioning/{id}` | Cancels it: `202` while it runs, `200` with its end when it had ended. Always needs the token |
@@ -441,6 +441,19 @@ build without the feature has no such routes (`404`).
   device is left commissionable.
 - **The pairing code** is a secret like the bridge's own: it is taken from the request body,
   handed to the engine, never logged and never part of an answer.
+- **Where a search looked.** `over` in the answer of `discover` is where the controller really
+  looked: a search over both places goes on over the network alone when Bluetooth cannot be
+  used, and then says `network`. `not_searched` is what was asked for and left out:
+  `{"over": "bluetooth", "reason": "no-adapter", "message": ...}`, with the reasons that
+  `bluetooth` has below, or `null` when nothing was. A request without `over` asks for Bluetooth only
+  while Bluetooth is switched on, so it has nothing to report otherwise. An older service does
+  not have `not_searched`.
+- **Which parts are there.** `setup` in `GET /controller` has `lent_radios` ([lent Bluetooth
+  radios](#a-lent-bluetooth-radio)), `thread` ([Thread networks](#thread-networks)) and
+  `thread_radio` ([Thread radio](#thread-radio)). Each is `not-built` (the build lacks the
+  Cargo feature), `not-configured` (the configuration has no section for it) or `present`.
+  `present` does not say that the part works right now: that is in `bluetooth` and `thread`.
+  An older service does not have `setup`.
 - **Bluetooth.** In a build with the feature `ble` and a `[bluetooth]` section the controller
   looks for devices over Bluetooth as well as on the network; `over` narrows that to one of
   the two. A device that is reached over Bluetooth has to be told its network: `wifi` in the
@@ -478,9 +491,17 @@ build without the feature has no such routes (`404`).
   otherwise, `404 unknown_admin` when the index is gone); an index alone is no name, since a
   device hands a freed index out again. The controller's own entry is refused
   (`409 own_fabric`): `DELETE /controller/nodes/{node}` takes the controller off a device.
-- **A controller that is not running** (`state` is `failed`) answers every other route
-  `503 controller_unavailable` with the reason. The bridge and the rest of the API are not
-  affected.
+- **A controller that did not start** (`state` is `failed`) still answers what does not need
+  its fabric or its nodes:
+  - `GET /controller`, with the `reason`;
+  - every route of the [Thread networks](#thread-networks) and of the
+    [Thread radio](#thread-radio), so that a network can be imported, formed or left;
+  - `POST` and `DELETE /controller/bluetooth/proxy` and its WebSocket: a radio can be lent,
+    and nothing uses it before the controller runs;
+  - `GET /controller/commissioning/{id}`: `404 unknown_commissioning`, since there was none.
+
+  Every other route is `503 controller_unavailable` with the reason, once the request itself is
+  understood (`400` otherwise). The bridge and the rest of the API are not affected.
 
 ### Groups
 
@@ -567,7 +588,7 @@ feature has none of these routes (`404`). All of them always need the token.
 | `GET /controller/thread/networks` | `networks` (each as below) and `default`, the name of the default network or `null` |
 | `POST /controller/thread/networks` | Body: `{"dataset": "<hexadecimal text>", "name": "garden", "default": false}`; `name` and `default` are optional. Takes the dataset in and answers the network as it is known now, with `replaced` |
 | `GET /controller/thread/networks/{name}` | One network: `name`, `default`, `network_name`, `channel`, `channel_page`, `pan_id`, `extended_pan_id`, `mesh_local_prefix`, `active_timestamp`, `has_network_key`, `has_pskc` |
-| `DELETE /controller/thread/networks/{name}` | Forgets the network; `default` is the default afterwards |
+| `DELETE /controller/thread/networks/{name}` | Forgets the network; `default` is the default afterwards. The network the Thread radio of this machine is on needs the query `confirm=true` (see below) |
 | `PUT /controller/thread/default` | Body: `{"name": "garden"}`. Makes the network the default |
 | `POST /controller/thread/border-routers` | Body (optional): `{"window_s": 3}` (1 to 30). Looks for border routers on the local network and answers `border_routers`, each with `instance`, `host`, `addresses`, `vendor`, `model`, `network_name`, `extended_pan_id`, `thread_version`, `thread_active`, `omr_prefix` and `known_as`, the name of the known network it is on |
 
@@ -577,6 +598,17 @@ feature has none of these routes (`404`). All of them always need the token.
   was asked for and by whom, never the body. What is shown of a network is what every border
   router of it announces anyway, and of its keys whether they are there (`has_network_key`,
   `has_pskc`).
+- **A name is no directory.** `.` and `..` are refused as the name of a network, at an import
+  and when a network is formed (`400 invalid_request`): a browser takes them for directories in
+  an address, so a page could never name the network again. That also holds for the name a
+  network would get from its dataset; give it another one with `name`. A network that got such a
+  name from an older service stays known and usable, and `matter-rs thread forget` removes it.
+- **Forgetting the network of the radio.** The Thread radio of this machine stays on a network
+  that is forgotten, but once it has left it, it cannot come back without a copy of the dataset.
+  So the network the radio is on is forgotten only with `?confirm=true`; without it the answer
+  is `400 confirmation_missing` with `kind` (`thread-network`), `thread_network` (its name) and
+  `in_use`: `true`, or `null` when a configured radio cannot be asked or is just changing its
+  network. Nothing was forgotten then. Every other network needs no confirmation.
 - **What a member is when the dataset or the border router does not say it** is `null`,
   never a default.
 - **`POST /controller/commissioning`** takes `thread`, the name of the network a device that
@@ -602,12 +634,17 @@ of them always need the token.
 | `POST /controller/thread/radio/survey` | Body (optional): `{"window_s": 3}`. Looks around and changes nothing: `radio`, `heard` (the IEEE 802.15.4 networks the radio hears, Thread or Zigbee, each with `channel`, `pan_id`, `rssi`, `lqi`, `extended_address`), `border_routers` as the search above (`null` when the local network could not be searched) |
 | `POST /controller/thread/radio/form` | Body: `{"confirm": true, "name": "house", "network_name": "matter-rs", "channel": 15}`; only `confirm` is required. Forms a new network, keeps it and makes it the default; answers the network as `GET /controller/thread/networks/{name}` does, with `formed` and `radio` |
 | `POST /controller/thread/radio/join` | Body (optional): `{"name": "garden"}`; the default network without it. Answers `name`, `joined` (false when the radio was on it already) and `radio` |
-| `POST /controller/thread/radio/leave` | Body: `{"confirm": true}`. The radio leaves and forgets its network; the controller keeps the network it knows. Answers `left` and `name` |
+| `POST /controller/thread/radio/leave` | Body: `{"confirm": true, "extended_pan_id": "1122334455667788", "name": "garden"}`; only `confirm` is required. The radio leaves and forgets its network; the controller keeps the network it knows. Answers `left` and `name` |
 
 - **Nothing is formed or left without `"confirm": true`** (`400 confirmation_missing`), and
   nothing is formed or joined by a radio that is on a network (`409 thread_radio_in_use`).
   In both cases nothing changed. Look at the survey first: the command line does the same
   before it asks.
+- **Leaving the network that was confirmed.** `extended_pan_id` and `name` say which network the
+  confirmation was for, as `extended_pan_id` and `known_as` of the radio have it; with both,
+  both have to fit. When the radio is on another network by then, it stays on it and the answer
+  is `409 thread_network_changed` with `thread_network` and `extended_pan_id` of the network it
+  is on now. Without the two the radio leaves whichever network it is on.
 - **A radio that cannot be asked** is an answer of the `GET` (`state` is `down`, `reason`
   names why: `agent-not-installed`, `agent-stopped`, `radio-missing`, `radio-silent`,
   `agent-failed` and others) and a `503 thread_radio_unavailable` with the same `reason` for
@@ -619,3 +656,19 @@ of them always need the token.
   (nothing to leave).
 - **`GET /controller`** has `thread.radio` in a build with the feature: the radio as above,
   or `{"configured": false}`.
+
+## Changes
+
+What a request that was valid before now gets another answer for. New members of requests and
+answers are optional and are described where they belong.
+
+- `DELETE /controller/thread/networks/{name}` for the network the Thread radio of this machine
+  is on, or while the radio cannot say which one that is, needs `?confirm=true`
+  (`400 confirmation_missing` without it). It was forgotten without a word before.
+- `POST /controller/thread/networks` and `POST /controller/thread/radio/form` refuse `.` and
+  `..` as the name of a network (`400 invalid_request`).
+- `POST /controller/thread/radio/leave` reads `extended_pan_id` and `name`, which were ignored
+  before: a value that is not usable is `400 invalid_request`, and another network than the one
+  the radio is on is `409 thread_network_changed`.
+- `over` in the answer of `POST /controller/discover` is `network` when a search over both
+  places had to go on without Bluetooth. It repeated the request before.

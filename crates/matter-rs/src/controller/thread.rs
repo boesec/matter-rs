@@ -56,7 +56,7 @@ use tokio::net::UdpSocket;
 use tracing::{info, warn};
 
 use super::Diagnosis;
-use crate::control::protocol::{ErrorCode, Failure};
+use crate::control::protocol::{ErrorCode, Failure, check_new_thread_name};
 
 #[cfg(feature = "thread-radio")]
 pub(crate) mod radio;
@@ -409,6 +409,23 @@ impl Part {
     ) -> Result<Value, Failure> {
         let dataset = Dataset::from_hex(dataset.expose())
             .map_err(|error| failure(&ThreadError::Dataset(error)))?;
+        // A network that is not known yet and is given no name gets the one of its dataset,
+        // which has to be a name a new network may have.
+        let derived = match name {
+            Some(_) => None,
+            None => self.with(|networks| {
+                let info = dataset.info();
+                let known = info
+                    .extended_pan_id
+                    .is_some_and(|id| networks.by_extended_pan_id(id).is_some());
+                Ok(info.network_name.clone().filter(|_| !known))
+            })?,
+        };
+        if let Some(name) = name.or(derived.as_deref())
+            && matches!(name, "." | "..")
+        {
+            check_new_thread_name(name)?;
+        }
         let answer = self.with(|networks| {
             let imported = networks.import(name, dataset, default)?;
             let network = networks.get(&imported.name)?;

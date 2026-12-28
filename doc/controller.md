@@ -93,7 +93,7 @@ The commands talk to the running service. Run them as the user of the service or
 
 | Command | What it does |
 |---|---|
-| `matter-rs nodes status` | The controller's state, its fabric, how many nodes it holds, the trust roots, and what went wrong |
+| `matter-rs nodes status` | The controller's state, its fabric, how many nodes it holds, the trust roots, what went wrong, and which optional parts (lent radios, Thread, the Thread radio) are not in the build or not configured |
 | `matter-rs nodes discover` | The commissionable devices that announce themselves within `--window` seconds (up to 60; without it 15 when Bluetooth is searched and 5 for the network alone, see [Searching](#searching)); `--discriminator`, `--vendor-id` and `--product-id` narrow the search; `--over network\|bluetooth\|both` says where to look ([Bluetooth](#bluetooth)) |
 | `matter-rs nodes commission` | Commissions a device with its pairing code; `--label` names the node; `--over` as for `discover`; `--wifi-ssid` and `--wifi-password-file` name the network a device reached over Bluetooth is to join, `--thread-network` the [Thread network](#thread-networks) (feature `thread`); `--topic`, `--no-mirror`, `--read-only` and `--bridge-all` say how it is [shown to the outside](#showing-nodes-to-the-outside) from the start |
 | `matter-rs nodes expose <node>` | Prints how the node is shown to the outside, or changes it: `--topic`, `--mirror on\|off`, `--set on\|off`, `--bridge all\|none\|<endpoints>` |
@@ -147,7 +147,8 @@ network, with an adapter of the machine or a radio that another machine lends: a
 advertises only about once a second is often missed within a shorter time. It is **5 seconds
 for the network alone**: with `--over network`, and where Bluetooth is not built, not switched
 on or cannot be used right now. A window that is given is used as it is. `discover` says at the
-start for how long it listens.
+start for how long it listens, and at the end, also when it found devices, that Bluetooth was
+not searched although it was to be, and why.
 
 ### Commissioning
 
@@ -530,11 +531,11 @@ list, and the service never gives it out again:
 
 | Command | What it does |
 |---|---|
-| `matter-rs thread import` | Takes a dataset in. It is asked for on the terminal without being shown; when standard input is no terminal it is read from there; `--file <path>` reads it from a file (`-` is standard input). `--name <name>` gives the network a name of your own (up to 32 bytes), otherwise it is known under the network name in its dataset; `--default` makes it the default |
+| `matter-rs thread import` | Takes a dataset in. It is asked for on the terminal without being shown; when standard input is no terminal it is read from there; `--file <path>` reads it from a file (`-` is standard input). `--name <name>` gives the network a name of your own (up to 32 bytes), otherwise it is known under the network name in its dataset; `--default` makes it the default. A network cannot be called `.` or `..`: a browser takes such a name for a directory, so the [web UI](ui.md) could not name it. One that got such a name from an older version stays usable and can be forgotten |
 | `matter-rs thread list` | The networks that are known: name, whether it is the default, network name, channel, PAN id, extended PAN id, and whether the network key is there |
 | `matter-rs thread show <name>` | One network: the same, with the mesh-local prefix, the active timestamp and whether the PSKc is there. **No key is ever printed**, only `present` or `missing` |
 | `matter-rs thread default <name>` | Makes a network the default: the one a device is given when its commissioning names none |
-| `matter-rs thread forget <name>` | Forgets a network. Devices that joined it stay on it |
+| `matter-rs thread forget <name>` | Forgets a network. Devices that joined it stay on it. When the [radio of this machine](#a-thread-radio-of-this-machine) is on it, or cannot say whether it is, the command asks first (`--yes` answers it): once the radio has left, it cannot come back without a copy of the dataset |
 | `matter-rs thread routers` | Looks for border routers on the local network, `--window` seconds long (3 by default, up to 30) |
 
 Like `matter-rs nodes`, the commands talk to the running service over its control socket,
@@ -659,7 +660,7 @@ matter-rs thread form                         # a new network, after a look arou
 | `matter-rs thread radio` | The state: whether the agent runs and why not, the role of the radio (`disabled`, `detached`, `child`, `router`, `leader`), the network it is on with its channel and under which name the controller knows it, the neighbours with their signal strength, and the versions of the radio's firmware and of the agent |
 | `matter-rs thread form` | Forms a new Thread network. It first shows what is around, the IEEE 802.15.4 networks the radio hears (Thread and Zigbee networks both are) and the border routers on the local network, and asks. `--network-name` (up to 16 bytes, `matter-rs` without it), `--name` (the name the controller keeps it under, the network name without it), `--channel` (11 to 26, the radio chooses without it), `--window` (how long to listen for border routers), `--yes` (do not look around, do not ask) |
 | `matter-rs thread join [<name>]` | Lets the radio join a network the controller knows, the default network without a name: this machine becomes one more border router of that network |
-| `matter-rs thread leave` | Takes the radio off its network, after a question (`--yes` answers it). The radio forgets the network; the controller keeps the network it knows, so `join` brings the radio back |
+| `matter-rs thread leave [<name>]` | Takes the radio off its network, after a question (`--yes` answers it). With a name it leaves only the network the controller knows under it; what is confirmed is the network the question showed. A radio that is on another one by then stays on it (`thread_network_changed`). The radio forgets the network; the controller keeps the network it knows, so `join` brings the radio back |
 
 - **Nothing is formed by itself.** Not at the start of the agent, not at the start of the
   service, not when a Thread device is commissioned and no network is known. Without a

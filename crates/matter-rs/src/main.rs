@@ -340,7 +340,7 @@ macro_rules! thread_about {
         concat!(
             "Keep the Thread networks of the controller of the running service.
 
-A Thread device joins a Thread network when it is commissioned: the controller hands it the dataset of that network over Bluetooth. These commands keep the datasets of the networks you have. `import` takes the dataset of a network as a border router gives it out, in hexadecimal (for example `ot-ctl dataset active -x`, or the app of the border router); `list` and `show` print what is known, `forget` drops a network, `default` chooses the network a device is given when its commissioning names none (the first one imported, until you choose). `routers` looks for the border routers that announce themselves on the local network and says which known network each one is on. `matter-rs nodes commission --thread-network <name>` gives a device a certain network.
+A Thread device joins a Thread network when it is commissioned: the controller hands it the dataset of that network over Bluetooth. These commands keep the datasets of the networks you have. `import` takes the dataset of a network as a border router gives it out, in hexadecimal (for example `ot-ctl dataset active -x`, or the app of the border router); `list` and `show` print what is known, `forget` drops a network (the one the radio of this machine is on only after a question, which `--yes` answers), `default` chooses the network a device is given when its commissioning names none (the first one imported, until you choose). `routers` looks for the border routers that announce themselves on the local network and says which known network each one is on. `matter-rs nodes commission --thread-network <name>` gives a device a certain network.
 
 The dataset holds the key of the network: whoever has it can join the network. It is never an argument, where every user of the machine could read it in the process list. `import` asks for it on the terminal without showing it; when standard input is no terminal it reads the dataset from there, and `--file` reads it from a file (`-` is standard input). The service keeps it in its state directory, readable by the user of the service only, and never gives it out again: `show` prints the names, the channel and the ids of a network, which every border router announces, and of its keys only whether they are there.
 
@@ -393,11 +393,15 @@ enum ThreadCommand {
         #[arg(long)]
         default: bool,
     },
-    /// Forget a Thread network. Devices that joined it stay on it.
+    /// Forget a Thread network. Devices that joined it stay on it. The network the radio of
+    /// this machine is on is forgotten only after a confirmation.
     Forget {
         /// The name of the network.
         #[arg(value_name = "NAME")]
         name: String,
+        /// Forget the network without asking, also the one the radio is on.
+        #[arg(long)]
+        yes: bool,
     },
     /// Make a Thread network the default: the one a device is given when its commissioning
     /// names none.
@@ -450,6 +454,10 @@ enum ThreadCommand {
     /// radio forgets the network; a network the controller knows stays known.
     #[cfg(feature = "thread-radio")]
     Leave {
+        /// The network to leave, as `list` prints it. A radio that is on another one stays
+        /// on it. Without it: the network the radio is on.
+        #[arg(value_name = "NAME")]
+        name: Option<String>,
         /// Leave without asking.
         #[arg(long)]
         yes: bool,
@@ -1046,16 +1054,19 @@ fn thread(
     use std::time::Duration;
 
     use control::client::Action;
-    use control::protocol::{Request, check_thread_name};
+    use control::protocol::{Failure, Request, check_new_thread_name, check_thread_name};
 
-    let checked = |name: String| {
-        if let Err(failure) = check_thread_name(&name) {
+    let check = |name: String, rule: fn(&str) -> Result<(), Failure>| {
+        if let Err(failure) = rule(&name) {
             Cli::command()
                 .error(ErrorKind::ValueValidation, failure.message)
                 .exit();
         }
         name
     };
+    // A name that a network may have, and one that a network can be given.
+    let checked = |name: String| check(name, check_thread_name);
+    let checked_new = |name: String| check(name, check_new_thread_name);
     #[cfg(feature = "thread-radio")]
     let command = match command {
         // Not a request to the service: the unit of the agent runs it.
@@ -1080,8 +1091,14 @@ fn thread(
                     .error(ErrorKind::ValueValidation, failure.message)
                     .exit();
             }
+            let name = name.map(checked_new);
+            // Without a name the network is known under its network name.
+            let network_name = match &name {
+                Some(_) => network_name,
+                None => checked_new(network_name),
+            };
             Action::ThreadForm {
-                name: name.map(checked),
+                name,
                 network_name: Some(network_name),
                 channel,
                 window: Duration::from_secs(window),
@@ -1093,7 +1110,10 @@ fn thread(
             name: name.map(checked),
         }),
         #[cfg(feature = "thread-radio")]
-        ThreadCommand::Leave { yes } => Action::ThreadLeave { yes },
+        ThreadCommand::Leave { name, yes } => Action::ThreadLeave {
+            name: name.map(checked),
+            yes,
+        },
         ThreadCommand::List => Action::Ask(Request::ThreadNetworks),
         ThreadCommand::Show { name } => Action::Ask(Request::ThreadNetwork(checked(name))),
         ThreadCommand::Import {
@@ -1102,10 +1122,13 @@ fn thread(
             default,
         } => Action::ThreadImport {
             file,
-            name: name.map(checked),
+            name: name.map(checked_new),
             default,
         },
-        ThreadCommand::Forget { name } => Action::Ask(Request::ThreadForget(checked(name))),
+        ThreadCommand::Forget { name, yes } => Action::ThreadForget {
+            name: checked(name),
+            yes,
+        },
         ThreadCommand::Default { name } => Action::Ask(Request::ThreadDefault(checked(name))),
         ThreadCommand::Routers { window } => Action::Ask(Request::ThreadRouters {
             window: Duration::from_secs(window),

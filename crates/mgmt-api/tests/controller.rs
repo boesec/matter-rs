@@ -186,6 +186,17 @@ fn controller_app(name: &str, with_token: bool) -> (Router, Asked) {
                 Err(failure("thread_name_taken"))
             }
             "thread_import" => Ok(json!({"network": thread_network(), "replaced": false})),
+            "thread_forget" if arguments.get("confirm") == Some(&json!(false)) => {
+                let mut failure = failure("confirmation_missing");
+                for (key, value) in [
+                    ("kind", json!("thread-network")),
+                    ("thread_network", json!("home")),
+                    ("in_use", json!(true)),
+                ] {
+                    failure.details.insert(String::from(key), value);
+                }
+                Err(failure)
+            }
             "thread_forget" => Ok(json!({"forgotten": "home", "default": null})),
             "thread_default" => Ok(json!({"default": "home"})),
             "thread_routers" if arguments.get("window_s") == Some(&json!(99)) => {
@@ -207,6 +218,13 @@ fn controller_app(name: &str, with_token: bool) -> (Router, Asked) {
                 Err(failure("thread_radio_unavailable"))
             }
             "thread_join" => Ok(json!({"name": "home", "joined": true, "radio": thread_radio()})),
+            "thread_leave" if arguments.get("name") == Some(&json!("garden")) => {
+                let mut failure = failure("thread_network_changed");
+                failure
+                    .details
+                    .insert(String::from("thread_network"), json!("home"));
+                Err(failure)
+            }
             "thread_leave" => Err(failure("thread_radio_idle")),
             "groups" => Ok(json!({"groups": [group()], "max_groups": 32, "max_members": 256})),
             op if op.starts_with("group") => group_answer(op, arguments),
@@ -1216,6 +1234,37 @@ async fn thread_networks_are_imported_listed_and_forgotten_without_their_dataset
         last(&asked),
         (String::from("thread_forget"), json!({"name": "home"}))
     );
+    // The confirmation is passed on as it is given, and nothing else of the query.
+    for (query, arguments) in [
+        ("confirm=true", json!({"name": "home", "confirm": true})),
+        ("a=b&confirm=true", json!({"name": "home", "confirm": true})),
+        ("confirm=1", json!({"name": "home", "confirm": "1"})),
+        ("confirmed=true", json!({"name": "home"})),
+        ("", json!({"name": "home"})),
+    ] {
+        let answer = call(
+            Method::DELETE,
+            &format!("/api/v1/controller/thread/networks/home?{query}"),
+        )
+        .authorized()
+        .send(&app)
+        .await;
+        assert_eq!(answer.status, StatusCode::OK, "{query}: {}", answer.text);
+        assert_eq!(last(&asked), (String::from("thread_forget"), arguments));
+    }
+    let answer = call(
+        Method::DELETE,
+        "/api/v1/controller/thread/networks/home?confirm=false",
+    )
+    .authorized()
+    .send(&app)
+    .await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{}", answer.text);
+    let refused = answer.json();
+    assert_eq!(refused["error"], "confirmation_missing");
+    assert_eq!(refused["kind"], "thread-network");
+    assert_eq!(refused["thread_network"], "home");
+    assert_eq!(refused["in_use"], true);
 
     // The refusals of an import keep the dataset to themselves as well.
     for (body, status, code) in [
@@ -1366,6 +1415,17 @@ async fn the_thread_radio_is_shown_and_changed_only_with_a_confirmation() {
         last(&asked),
         (String::from("thread_leave"), json!({"confirm": true}))
     );
+    // The network it was confirmed for is the controller's to compare.
+    let body = json!({"confirm": true, "extended_pan_id": "b182e6a17996cecc", "name": "garden"});
+    let answer = call(Method::POST, "/api/v1/controller/thread/radio/leave")
+        .authorized()
+        .body(body.to_string())
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.text);
+    assert_eq!(answer.json()["error"], "thread_network_changed");
+    assert_eq!(answer.json()["thread_network"], "home");
+    assert_eq!(last(&asked), (String::from("thread_leave"), body));
 
     // Who asked for a change is in the log.
     let records = log_records();

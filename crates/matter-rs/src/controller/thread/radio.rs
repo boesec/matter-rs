@@ -48,6 +48,21 @@ const LEAVE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often the state of the radio is looked at for the log.
 const WATCH_INTERVAL: Duration = Duration::from_secs(15);
 
+/// The network a request to leave was confirmed for, as far as the request names it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Confirmed {
+    /// Its extended PAN id.
+    pub(crate) id: Option<[u8; 8]>,
+    /// The name the controller knows it under.
+    pub(crate) name: Option<String>,
+}
+
+/// The network a radio is on.
+struct Membership {
+    /// The extended PAN id; `None` when neither the agent nor its dataset names it.
+    id: Option<[u8; 8]>,
+}
+
 /// The radio of this machine.
 pub(crate) struct Radio {
     agent: Arc<dyn Agent>,
@@ -92,6 +107,21 @@ impl Radio {
         }
     }
 
+    /// The network the radio that answered `running` is on, or would be on again with the
+    /// dataset its agent keeps; `None` for a radio without a network.
+    async fn membership(&self, running: &Running) -> Result<Option<Membership>, Failure> {
+        let dataset = Self::within(STATE_TIMEOUT, self.agent.dataset()).await?;
+        if running.role == Role::Disabled && dataset.is_none() {
+            return Ok(None);
+        }
+        // The dataset names the network the radio has; without one the agent does.
+        let id = dataset
+            .and_then(|dataset| Dataset::from_tlvs(dataset.expose()).ok())
+            .and_then(|dataset| dataset.info().extended_pan_id)
+            .or_else(|| running.network.as_ref()?.extended_pan_id);
+        Ok(Some(Membership { id }))
+    }
+
     /// Runs a call to the agent within `limit`.
     async fn within<T>(
         limit: Duration,
@@ -132,6 +162,53 @@ fn agent_failure(error: &AgentError) -> Failure {
     }
 }
 
+/// The failure for a radio that is on another network than the one that was confirmed: `id`
+/// and `known` are the ones of the network it is on now.
+fn other_network(id: Option<[u8; 8]>, known: Option<&str>) -> Failure {
+    let id = id.map(|id| hex(&id));
+    let now = match (known, &id) {
+        (Some(name), _) => format!("is on the network {name:?}"),
+        (None, Some(id)) => {
+            format!("is on a network the controller does not know (extended PAN id {id})")
+        }
+        (None, None) => String::from("does not name the network it is on"),
+    };
+    Failure::new(
+        ErrorCode::ThreadNetworkChanged,
+        format!(
+            "the Thread radio {now}, which is not the one that was confirmed: nothing was \
+                 changed"
+        ),
+    )
+    .with("thread_network", json!(known))
+    .with("extended_pan_id", json!(id))
+}
+
+/// The failure for a network that is forgotten only with a confirmation. `on` says that the
+/// radio is on it, or why that is not known.
+fn unconfirmed(name: &str, on: Result<(), &str>) -> Failure {
+    let why = match on {
+        Ok(()) => format!("the Thread radio of this machine is on the network {name:?}"),
+        Err(reason) => format!(
+            "it is not known whether the Thread radio of this machine is on the network \
+             {name:?} ({reason})"
+        ),
+    };
+    Failure::new(
+        ErrorCode::ConfirmationMissing,
+        format!(
+            "{why}: forgetting it needs a confirmation, nothing was changed. The radio stays \
+             on the network, but the controller has its key no longer: once the radio has \
+             left, no device and no radio joins the network again without its dataset. \
+             `matter-rs thread forget` asks, a request confirms with `confirm=true`"
+        ),
+    )
+    .with("kind", json!("thread-network"))
+    .with("thread_network", json!(name))
+    // `null` where it is not known.
+    .with("in_use", json!(on.is_ok().then_some(true)))
+}
+
 fn not_enabled() -> Failure {
     Failure::new(
         ErrorCode::ThreadRadioNotEnabled,
@@ -153,6 +230,44 @@ fn beacon_json(beacon: &Beacon) -> Value {
 impl Part {
     fn radio(&self) -> Result<&Radio, Failure> {
         self.radio.as_ref().ok_or_else(not_enabled)
+    }
+
+    /// Whether the configuration names a radio.
+    pub(crate) const fn has_radio(&self) -> bool {
+        self.radio.is_some()
+    }
+
+    /// Forgets a network, but the one the radio is on only with a confirmation: its key is
+    /// then kept by the radio alone, and with the radio's next network by nobody here. A
+    /// radio that cannot say which network it is on needs the confirmation as well.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::ConfirmationMissing`] as said above, and what
+    /// [`forget`](Self::forget) fails with. Nothing changed then.
+    pub(crate) async fn forget_unused(&self, name: &str, confirm: bool) -> Result<Value, Failure> {
+        let Some(radio) = self.radio.as_ref().filter(|_| !confirm) else {
+            return self.forget(name);
+        };
+        let id = self.with(|networks| Ok(networks.get(name)?.dataset.info().extended_pan_id))?;
+        // Held until the network is forgotten, so that the radio does not join it meanwhile.
+        let Ok(_changing) = radio.changing.try_lock() else {
+            return Err(unconfirmed(name, Err("its network is being changed")));
+        };
+        let on = match radio.running().await {
+            Ok(running) => radio.membership(&running).await,
+            Err(failure) => Err(failure),
+        };
+        match on {
+            Ok(None) => self.forget(name),
+            Ok(Some(Membership { id: Some(on) })) if Some(on) != id => self.forget(name),
+            Ok(Some(Membership { id: Some(_) })) => Err(unconfirmed(name, Ok(()))),
+            Ok(Some(Membership { id: None })) => Err(unconfirmed(
+                name,
+                Err("the border router agent does not name its network"),
+            )),
+            Err(failure) => Err(unconfirmed(name, Err(&failure.message))),
+        }
     }
 
     /// The name the network with this extended PAN id is known under.
@@ -266,16 +381,9 @@ impl Part {
 
     /// Whether the radio is on a network: the failure that says so, or nothing.
     async fn in_use(&self, radio: &Radio, running: &Running) -> Result<(), Failure> {
-        let has_dataset = Radio::within(STATE_TIMEOUT, radio.agent.dataset())
-            .await?
-            .is_some();
-        if running.role == Role::Disabled && !has_dataset {
+        let Some(Membership { id }) = radio.membership(running).await? else {
             return Ok(());
-        }
-        let id = running
-            .network
-            .as_ref()
-            .and_then(|network| network.extended_pan_id);
+        };
         let known = self.known_as(id);
         let which = match &known {
             Some(name) => format!("the network {name:?}"),
@@ -450,6 +558,8 @@ impl Part {
             }));
         }
         self.in_use(radio, &running).await?;
+        // Not a network that was forgotten since it was looked up.
+        self.with(|networks| networks.get(&name).map(|_| ()))?;
         Radio::within(ATTACH_TIMEOUT, radio.agent.join(&dataset)).await?;
         info!(
             network = name,
@@ -462,14 +572,21 @@ impl Part {
         }))
     }
 
-    /// Lets the radio leave its network and forget it. The store keeps the network.
+    /// Lets the radio leave its network and forget it. The store keeps the network. With a
+    /// network in `confirmed` it leaves that one and no other.
     ///
     /// # Errors
     ///
     /// [`ErrorCode::ConfirmationMissing`] without `confirm`,
+    /// [`ErrorCode::ThreadNetworkChanged`] for a radio that is on another network than the
+    /// confirmed one, or on one that cannot be told,
     /// [`ErrorCode::ThreadRadioIdle`] for a radio that is on no network,
     /// [`ErrorCode::ThreadRadioUnavailable`] for an agent that cannot be asked or refuses.
-    pub(crate) async fn leave(&self, confirm: bool) -> Result<Value, Failure> {
+    pub(crate) async fn leave(
+        &self,
+        confirm: bool,
+        confirmed: &Confirmed,
+    ) -> Result<Value, Failure> {
         let radio = self.radio()?;
         if !confirm {
             return Err(Failure::new(
@@ -487,21 +604,18 @@ impl Part {
             ));
         };
         let running = radio.running().await?;
-        let has_dataset = Radio::within(STATE_TIMEOUT, radio.agent.dataset())
-            .await?
-            .is_some();
-        if running.role == Role::Disabled && !has_dataset {
+        let Some(Membership { id }) = radio.membership(&running).await? else {
             return Err(Failure::new(
                 ErrorCode::ThreadRadioIdle,
                 "the Thread radio is on no network: nothing to leave",
             ));
+        };
+        let known = self.known_as(id);
+        if (confirmed.id.is_some() && confirmed.id != id)
+            || (confirmed.name.is_some() && confirmed.name != known)
+        {
+            return Err(other_network(id, known.as_deref()));
         }
-        let known = self.known_as(
-            running
-                .network
-                .as_ref()
-                .and_then(|network| network.extended_pan_id),
-        );
         Radio::within(LEAVE_TIMEOUT, radio.agent.leave()).await?;
         info!(
             network = known.as_deref().unwrap_or("(not known)"),

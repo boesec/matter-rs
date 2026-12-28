@@ -98,6 +98,17 @@ pub(crate) enum Action {
     /// The radio of this machine leaves its network; it is still to be confirmed.
     #[cfg(feature = "thread-radio")]
     ThreadLeave {
+        /// The network that is to be left; the one the radio is on without a name.
+        name: Option<String>,
+        /// Do not ask.
+        yes: bool,
+    },
+    /// A Thread network is forgotten; the one the radio of this machine is on is still to
+    /// be confirmed.
+    #[cfg(feature = "thread")]
+    ThreadForget {
+        /// The name of the network.
+        name: String,
         /// Do not ask.
         yes: bool,
     },
@@ -225,18 +236,53 @@ pub(crate) fn run(
                 request
             }
             #[cfg(feature = "thread-radio")]
-            Action::ThreadLeave { yes } => {
-                let request = Request::ThreadLeave { confirm: true };
+            Action::ThreadLeave { name, yes } => {
+                let mut request = Request::ThreadLeave {
+                    confirm: true,
+                    extended_pan_id: None,
+                    name,
+                };
                 if !yes {
                     let mut open = Connection::open(&state_dir).await?;
                     let radio = match open.ask(&Request::ThreadRadio, json).await {
                         Ok(radio) => radio,
                         Err(failure) => return Ok((Request::ThreadRadio, Err(failure))),
                     };
-                    match confirmed(&leave_question(&radio), LEAVE_UNASKED).await {
+                    // What is asked about is what is left, and no network the radio joins
+                    // while the question stands.
+                    let ask = names_shown_network(&mut request, &radio);
+                    if ask {
+                        match confirmed(&leave_question(&radio), LEAVE_UNASKED).await {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                return Err(String::from("the radio stays on its network"));
+                            }
+                            Err(failure) => return Ok((request, Err(failure))),
+                        }
+                    }
+                    connection = Some(open);
+                }
+                request
+            }
+            #[cfg(feature = "thread")]
+            Action::ThreadForget { name, yes } => {
+                let mut request = Request::ThreadForget { name, confirm: yes };
+                if !yes {
+                    // The service knows whether the radio of this machine is on the network,
+                    // and refuses then: only that is asked about.
+                    let mut open = Connection::open(&state_dir).await?;
+                    let refused = match open.ask(&request, json).await {
+                        Err(failure) if forget_question(&failure).is_some() => failure,
+                        answer => return Ok((request, answer)),
+                    };
+                    let question = forget_question(&refused).unwrap_or_default();
+                    match confirmed(&question, FORGET_UNASKED).await {
                         Ok(true) => {}
-                        Ok(false) => return Err(String::from("the radio stays on its network")),
+                        Ok(false) => return Err(String::from("nothing was forgotten")),
                         Err(failure) => return Ok((request, Err(failure))),
+                    }
+                    if let Request::ThreadForget { confirm, .. } = &mut request {
+                        *confirm = true;
                     }
                     connection = Some(open);
                 }
@@ -391,6 +437,9 @@ fn explain(failure: &Failure) -> String {
              is the unit `matter-rs-otbr.service`, whose log says more (`journalctl -u \
              matter-rs-otbr`). Devices on other networks are not concerned",
         ),
+        ErrorCode::ThreadNetworkChanged => {
+            text.push_str("\n`matter-rs thread radio` shows the network the radio is on");
+        }
         ErrorCode::UnknownGroup | ErrorCode::UnknownMember => {
             text.push_str("\n`matter-rs groups list` shows the groups and their members");
         }
@@ -403,6 +452,7 @@ fn explain(failure: &Failure) -> String {
         ),
         ErrorCode::ConfirmationMissing
             if failure.details.get("kind") == Some(&serde_json::json!("thread-radio"))
+                || failure.details.get("kind") == Some(&serde_json::json!("thread-network"))
                 || failure.details.get("kind") == Some(&serde_json::json!("group"))
                 || failure.details.contains_key("group") => {}
         ErrorCode::ConfirmationMissing | ErrorCode::AdminChanged => {
@@ -523,6 +573,13 @@ const LEAVE_UNASKED: &str = "leaving the Thread network needs a confirmation and
                              input is no terminal: nothing was changed. Give --yes to leave \
                              without being asked";
 
+/// What forgetting the network in use says when nobody can be asked.
+#[cfg(feature = "thread")]
+const FORGET_UNASKED: &str = "forgetting the Thread network the radio of this machine is on, or \
+                              may be on, needs a confirmation and standard input is no \
+                              terminal: nothing was changed. Give --yes to forget it without \
+                              being asked";
+
 /// Whether the radio a survey describes is on no network; otherwise the failure the service
 /// would answer a request to form one with, before anybody is asked to confirm it.
 #[cfg(feature = "thread-radio")]
@@ -589,6 +646,62 @@ fn leave_question(radio: &Value) -> String {
     )
 }
 
+/// Names in a request to leave the network `radio` is on: the one that is shown is the one
+/// that is confirmed. Whether there is something to ask: not when the command names another
+/// network, which the service then refuses.
+#[cfg(feature = "thread-radio")]
+fn names_shown_network(request: &mut Request, radio: &Value) -> bool {
+    let Request::ThreadLeave {
+        extended_pan_id,
+        name,
+        ..
+    } = request
+    else {
+        return true;
+    };
+    let network = &radio["network"];
+    *extended_pan_id = network["extended_pan_id"]
+        .as_str()
+        .and_then(|id| u64::from_str_radix(id, 16).ok());
+    let known = network["known_as"].as_str();
+    if let (Some(named), true) = (name.as_deref(), network.is_object())
+        && Some(named) != known
+    {
+        return false;
+    }
+    if name.is_none() {
+        *name = known.map(String::from);
+    }
+    true
+}
+
+/// The question before a network is forgotten that the radio of this machine is on or may be
+/// on, from the refusal of the service; `None` for any other failure.
+#[cfg(feature = "thread")]
+fn forget_question(failure: &Failure) -> Option<String> {
+    let detail = |key: &str| failure.details.get(key).unwrap_or(&Value::Null);
+    if failure.code != ErrorCode::ConfirmationMissing || *detail("kind") != "thread-network" {
+        return None;
+    }
+    let network = match detail("thread_network") {
+        Value::String(name) => format!("the Thread network {name:?}"),
+        _ => String::from("the Thread network"),
+    };
+    let which = if *detail("in_use") == true {
+        format!("Forget {network}, which the radio of this machine is on?")
+    } else {
+        format!(
+            "Forget {network}? It is not known whether the radio of this machine is on it, \
+             because the radio cannot be asked."
+        )
+    };
+    Some(format!(
+        "{which} The radio stays on its network, but the controller has the key of the \
+         forgotten one no longer: once the radio has left it, no device and no radio joins \
+         it again without its dataset. [y/N] "
+    ))
+}
+
 /// Whether an answer to a yes-or-no question is a yes.
 fn is_yes(answer: &str) -> bool {
     matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
@@ -607,6 +720,8 @@ async fn confirmed(question: &str, unasked: &str) -> Result<bool, Failure> {
                 REMOVAL_UNASKED => "admin",
                 #[cfg(feature = "groups")]
                 GROUP_DELETE_UNASKED => "group",
+                #[cfg(feature = "thread")]
+                FORGET_UNASKED => "thread-network",
                 _ => "thread-radio",
             }),
         ));
@@ -1087,7 +1202,7 @@ fn render(request: &Request, answer: &Value) -> String {
                 ""
             },
         ),
-        Request::ThreadForget(_) => match &answer["default"] {
+        Request::ThreadForget { .. } => match &answer["default"] {
             Value::Null => format!(
                 "Thread network {} forgotten; no network is known any more\n",
                 text(&answer["name"])
@@ -1715,6 +1830,21 @@ fn render_removal(answer: &Value) -> String {
     )
 }
 
+/// The line about an optional part the service does not have, by what its state says of the
+/// part; nothing for a part that is there, and for a service that does not say.
+fn missing_part(
+    state: &Value,
+    part: &str,
+    not_built: &'static str,
+    not_configured: &'static str,
+) -> &'static str {
+    match state["setup"][part].as_str() {
+        Some("not-built") => not_built,
+        Some("not-configured") => not_configured,
+        _ => "",
+    }
+}
+
 fn render_state(state: &Value) -> String {
     let mut out = format!("controller: {}\n", text(&state["state"]));
     if let Some(reason) = state["reason"].as_str() {
@@ -1764,6 +1894,12 @@ fn render_state(state: &Value) -> String {
                 lent["radios"], lent["max_radios"]
             ));
         }
+        out.push_str(missing_part(
+            state,
+            "lent_radios",
+            "lent radios: not in this build (Cargo feature `ble-proxy`)\n",
+            "lent radios: not configured (`[bluetooth.proxy]`)\n",
+        ));
         if bluetooth["enabled"] == true {
             out.push_str(if bluetooth["default_wifi"] == true {
                 "wifi: a default network is configured\n"
@@ -1807,6 +1943,13 @@ fn render_state(state: &Value) -> String {
         }
     } else if thread.is_object() {
         out.push_str("thread: not switched on (`[thread]`)\n");
+    } else {
+        out.push_str(missing_part(
+            state,
+            "thread",
+            "thread: not in this build (Cargo feature `thread`)\n",
+            "thread: not switched on (`[thread]`)\n",
+        ));
     }
     // Only a build with the radio of this machine says anything about it.
     let radio = &thread["radio"];
@@ -1824,6 +1967,14 @@ fn render_state(state: &Value) -> String {
                 text(&radio["reason"])
             ));
         }
+    } else if thread["enabled"] == true {
+        // Without Thread networks there is no radio to speak of.
+        out.push_str(missing_part(
+            state,
+            "thread_radio",
+            "thread radio: not in this build (Cargo feature `thread-radio`)\n",
+            "thread radio: not configured (`[thread.radio]`)\n",
+        ));
     }
     let commissioning = &state["commissioning"];
     if commissioning.is_object() {
@@ -1922,6 +2073,19 @@ fn render_nodes(answer: &Value) -> String {
 }
 
 fn render_discovered(answer: &Value) -> String {
+    let mut out = render_found(answer);
+    let missed = &answer["not_searched"];
+    if missed["over"] == "bluetooth" {
+        out.push_str(&format!(
+            "Bluetooth was not searched: {} ({})\n",
+            text(&missed["message"]),
+            text(&missed["reason"])
+        ));
+    }
+    out
+}
+
+fn render_found(answer: &Value) -> String {
     let devices = answer["devices"].as_array().map_or(&[][..], Vec::as_slice);
     if devices.is_empty() {
         let over = match answer["over"].as_str() {
@@ -2055,6 +2219,8 @@ mod tests {
     use tokio::io::AsyncWriteExt as _;
     use tokio::net::UnixStream;
 
+    #[cfg(feature = "thread")]
+    use super::forget_question;
     #[cfg(feature = "groups")]
     use super::group_delete_question;
     use super::{
@@ -2063,7 +2229,7 @@ mod tests {
         render_node, render_nodes, render_state, searching, shown, table,
     };
     #[cfg(feature = "thread-radio")]
-    use super::{form_question, leave_question, radio_is_free};
+    use super::{form_question, leave_question, names_shown_network, radio_is_free};
     use crate::control::protocol::{ErrorCode, Failure, GroupCommandArg, GroupRef, Request};
 
     #[test]
@@ -2322,6 +2488,26 @@ mod tests {
     }
 
     #[test]
+    fn a_discovery_says_that_bluetooth_was_not_searched() {
+        for devices in [
+            json!([]),
+            json!([{"discriminator": 1, "vendor_id": 1, "product_id": 1, "medium": "network",
+                    "window": "basic", "device_name": "lamp", "addresses": ["fe80::1"]}]),
+        ] {
+            let mut found = json!({"window_s": 5, "over": "network", "devices": devices,
+                "not_searched": {"over": "bluetooth", "reason": "no-adapter",
+                                 "message": "plug one in"}});
+            assert!(
+                render_discovered(&found)
+                    .ends_with("\nBluetooth was not searched: plug one in (no-adapter)\n"),
+                "{found}"
+            );
+            found["not_searched"] = Value::Null;
+            assert!(!render_discovered(&found).contains("Bluetooth"), "{found}");
+        }
+    }
+
+    #[test]
     fn groups_are_shown_with_where_every_member_stands() {
         let group = json!({
             "group": 1, "name": "Living room", "topic": "living_room", "set": true,
@@ -2491,7 +2677,10 @@ mod tests {
             ),
             "Thread network home updated with its new dataset\n"
         );
-        let forget = Request::ThreadForget(String::from("home"));
+        let forget = Request::ThreadForget {
+            name: String::from("home"),
+            confirm: false,
+        };
         assert_eq!(
             render(
                 &forget,
@@ -2767,7 +2956,11 @@ mod tests {
             )
             .starts_with("the Thread radio is on the network house already\n")
         );
-        let leave = Request::ThreadLeave { confirm: true };
+        let leave = Request::ThreadLeave {
+            confirm: true,
+            extended_pan_id: None,
+            name: None,
+        };
         assert_eq!(
             render(&leave, &json!({"left": true, "name": "house"})),
             "the Thread radio left the network house; the controller still knows it\n"
@@ -2830,10 +3023,121 @@ mod tests {
         assert!(
             leave_question(&theirs).contains("\"matter-rs\", which the controller does not know")
         );
+        // What the question shows is what the request is for.
+        let leave = |name: Option<&str>| Request::ThreadLeave {
+            confirm: true,
+            extended_pan_id: None,
+            name: name.map(String::from),
+        };
+        for (name, radio, asks, expected_id, expected_name) in [
+            (None, running_radio(), true, true, Some("house")),
+            (Some("house"), running_radio(), true, true, Some("house")),
+            (Some("garden"), running_radio(), false, true, Some("garden")),
+            (None, theirs.clone(), true, true, None),
+            (Some("house"), theirs.clone(), false, true, Some("house")),
+            (None, idle_radio(), true, false, None),
+        ] {
+            let mut request = leave(name);
+            assert_eq!(names_shown_network(&mut request, &radio), asks, "{name:?}");
+            assert_eq!(
+                request,
+                Request::ThreadLeave {
+                    confirm: true,
+                    extended_pan_id: expected_id.then_some(0xfa4e_0000_0000_0001),
+                    name: expected_name.map(String::from),
+                }
+            );
+        }
         // A name from elsewhere cannot rewrite the question.
         theirs["network"]["network_name"] = json!("x\u{1b}[2K\ryes");
         let hostile = lines(&leave_question(&theirs));
         assert_safe(&hostile);
+    }
+
+    #[cfg(feature = "thread")]
+    #[test]
+    fn forgetting_the_network_in_use_is_asked_about_and_nothing_else_is() {
+        let refused = |in_use: Value| {
+            Failure::new(ErrorCode::ConfirmationMissing, "needs a confirmation")
+                .with("kind", json!("thread-network"))
+                .with("thread_network", json!("house"))
+                .with("in_use", in_use)
+        };
+        let question = forget_question(&refused(json!(true))).expect("a question");
+        assert!(
+            question.starts_with(
+                "Forget the Thread network \"house\", which the radio of this machine is on?"
+            ),
+            "{question}"
+        );
+        assert!(question.ends_with("[y/N] "), "{question}");
+        let question = forget_question(&refused(Value::Null)).expect("a question");
+        assert!(question.contains("It is not known"), "{question}");
+        assert!(!explain(&refused(json!(true))).contains("admins"));
+        for other in [
+            Failure::new(ErrorCode::ConfirmationMissing, "needs a confirmation"),
+            Failure::new(ErrorCode::UnknownThreadNetwork, "no network")
+                .with("kind", json!("thread-network")),
+        ] {
+            assert_eq!(forget_question(&other), None);
+        }
+        let changed = Failure::new(ErrorCode::ThreadNetworkChanged, "another network");
+        assert!(explain(&changed).contains("matter-rs thread radio"));
+    }
+
+    #[test]
+    fn the_state_tells_a_part_that_is_not_built_from_one_that_is_not_configured() {
+        let state = |setup: Value, thread: Value| {
+            render(
+                &Request::State,
+                &json!({
+                    "mode": "controller", "state": "running", "reason": null, "max_nodes": 8,
+                    "nodes": {"count": 0, "subscribed": 0, "by_state": {}},
+                    "bluetooth": {"enabled": true, "available": true, "lent": null},
+                    "thread": thread, "setup": setup,
+                }),
+            )
+        };
+        let on = json!({"enabled": true, "networks": 0, "default": null, "error": null});
+        let bare = state(
+            json!({"lent_radios": "not-built", "thread": "not-built", "thread_radio": "not-built"}),
+            Value::Null,
+        );
+        assert!(
+            bare.contains("lent radios: not in this build (Cargo feature `ble-proxy`)\n"),
+            "{bare}"
+        );
+        assert!(
+            bare.contains("thread: not in this build (Cargo feature `thread`)\n"),
+            "{bare}"
+        );
+        assert!(!bare.contains("thread radio:"), "{bare}");
+        let missing = state(
+            json!({"lent_radios": "not-configured", "thread": "present",
+                   "thread_radio": "not-configured"}),
+            on.clone(),
+        );
+        assert!(
+            missing.contains("lent radios: not configured (`[bluetooth.proxy]`)\n"),
+            "{missing}"
+        );
+        assert!(
+            missing.contains("thread radio: not configured (`[thread.radio]`)\n"),
+            "{missing}"
+        );
+        let unbuilt = state(
+            json!({"lent_radios": "present", "thread": "present", "thread_radio": "not-built"}),
+            on.clone(),
+        );
+        assert!(
+            unbuilt.contains("thread radio: not in this build (Cargo feature `thread-radio`)\n"),
+            "{unbuilt}"
+        );
+        assert!(!unbuilt.contains("lent radios"), "{unbuilt}");
+        // A service that does not say is not guessed about.
+        let silent = state(Value::Null, on);
+        assert!(!silent.contains("lent radios"), "{silent}");
+        assert!(!silent.contains("thread radio"), "{silent}");
     }
 
     #[test]
