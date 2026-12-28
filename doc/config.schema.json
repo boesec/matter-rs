@@ -922,7 +922,7 @@
         },
         "host_wifi": {
           "$ref": "#/$defs/HostWifiBackend",
-          "description": "Whether the commissioner that pairs the node over Bluetooth sets up the Wi-Fi of this\nmachine, for a machine that is on no network yet. While the machine has no network,\nthe node then describes itself as a Wi-Fi device: the commissioner names a network\nand its password, as it does for any Wi-Fi device, and the node has the network\nservice of the machine join it. A commissioning that is not completed takes the\nnetwork back. `\"off\"`, the default, leaves the network of the machine alone.\n`\"network-manager\"` uses `NetworkManager`, and `\"auto\"` the network service that is\nfound on the machine, which is `NetworkManager` too for now: a machine whose Wi-Fi\n`wpa_supplicant` runs alone is not supported, and the service says so. The service\nmakes one connection of its own there, named `matter-rs-wifi`, and changes no\nother. The password goes to the network service and is kept nowhere else. Needs\n`advertise = true`, a build with the Cargo feature `host-wifi`, and the right to\nchange the network connections of the machine.",
+          "description": "Whether the commissioner that pairs the node over Bluetooth sets up the Wi-Fi of this\nmachine, for a machine that is on no network yet. While the machine has no network,\nthe node then describes itself as a Wi-Fi device: the commissioner names a network\nand its password, as it does for any Wi-Fi device, and the node has the network\nservice of the machine join it. A commissioning that is not completed takes the\nnetwork back. `\"off\"`, the default, leaves the network of the machine alone.\n`\"auto\"` uses the network service that runs the Wi-Fi of the machine:\n`NetworkManager` where it manages the Wi-Fi interface, `wpa_supplicant` otherwise,\nnever both. `\"network-manager\"` and `\"wpa-supplicant\"` name one of the two.\n`wpa_supplicant` is supported where it runs with its D-Bus interface and a\nconfiguration file it may write (`update_config=1`), and a DHCP client serves the\ninterface; `iwd` and `ConnMan` are not supported, and the service says so. The service\nmakes one network of its own there, marked `matter-rs-wifi`, and changes no\nother. The password goes to the network service, which keeps it in its own files,\nand is kept nowhere else. Needs `advertise = true`, a build with the Cargo feature\n`host-wifi`, and the right to change the network connections of the machine.",
           "default": "off"
         },
         "proxy": {
@@ -942,12 +942,17 @@
         {
           "type": "string",
           "const": "auto",
-          "description": "The network service that is found on the machine."
+          "description": "The network service that runs the Wi-Fi of the machine: `NetworkManager` where it\nmanages the Wi-Fi interface, `wpa_supplicant` otherwise."
         },
         {
           "type": "string",
           "const": "network-manager",
           "description": "`NetworkManager`."
+        },
+        {
+          "type": "string",
+          "const": "wpa-supplicant",
+          "description": "`wpa_supplicant`, on a machine without `NetworkManager` or whose `NetworkManager`\nleaves the Wi-Fi interface alone."
         }
       ],
       "description": "What sets up the Wi-Fi of the machine for a node that is paired over Bluetooth."

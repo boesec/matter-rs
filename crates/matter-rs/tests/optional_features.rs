@@ -656,7 +656,7 @@ fn the_wifi_of_the_machine_needs_the_feature() {
 #[cfg(feature = "host-wifi")]
 #[test]
 fn the_wifi_of_the_machine_is_accepted_with_the_feature() {
-    for backend in ["auto", "network-manager"] {
+    for backend in ["auto", "network-manager", "wpa-supplicant"] {
         let directory = scratch(&format!("host-wifi-{backend}"));
         let path = bluetooth_config(
             &directory,

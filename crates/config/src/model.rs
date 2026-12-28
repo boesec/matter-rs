@@ -217,13 +217,16 @@ pub struct BluetoothSection {
     /// and its password, as it does for any Wi-Fi device, and the node has the network
     /// service of the machine join it. A commissioning that is not completed takes the
     /// network back. `"off"`, the default, leaves the network of the machine alone.
-    /// `"network-manager"` uses `NetworkManager`, and `"auto"` the network service that is
-    /// found on the machine, which is `NetworkManager` too for now: a machine whose Wi-Fi
-    /// `wpa_supplicant` runs alone is not supported, and the service says so. The service
-    /// makes one connection of its own there, named `matter-rs-wifi`, and changes no
-    /// other. The password goes to the network service and is kept nowhere else. Needs
-    /// `advertise = true`, a build with the Cargo feature `host-wifi`, and the right to
-    /// change the network connections of the machine.
+    /// `"auto"` uses the network service that runs the Wi-Fi of the machine:
+    /// `NetworkManager` where it manages the Wi-Fi interface, `wpa_supplicant` otherwise,
+    /// never both. `"network-manager"` and `"wpa-supplicant"` name one of the two.
+    /// `wpa_supplicant` is supported where it runs with its D-Bus interface and a
+    /// configuration file it may write (`update_config=1`), and a DHCP client serves the
+    /// interface; `iwd` and `ConnMan` are not supported, and the service says so. The service
+    /// makes one network of its own there, marked `matter-rs-wifi`, and changes no
+    /// other. The password goes to the network service, which keeps it in its own files,
+    /// and is kept nowhere else. Needs `advertise = true`, a build with the Cargo feature
+    /// `host-wifi`, and the right to change the network connections of the machine.
     #[serde(default)]
     pub host_wifi: HostWifiBackend,
     /// A radio that another machine lends: a laptop or a small board next to the new device
@@ -244,10 +247,14 @@ pub enum HostWifiBackend {
     /// Nothing: the network of the machine is left alone.
     #[default]
     Off,
-    /// The network service that is found on the machine.
+    /// The network service that runs the Wi-Fi of the machine: `NetworkManager` where it
+    /// manages the Wi-Fi interface, `wpa_supplicant` otherwise.
     Auto,
     /// `NetworkManager`.
     NetworkManager,
+    /// `wpa_supplicant`, on a machine without `NetworkManager` or whose `NetworkManager`
+    /// leaves the Wi-Fi interface alone.
+    WpaSupplicant,
 }
 
 #[cfg(feature = "bluetooth")]
@@ -259,6 +266,7 @@ impl HostWifiBackend {
             Self::Off => "off",
             Self::Auto => "auto",
             Self::NetworkManager => "network-manager",
+            Self::WpaSupplicant => "wpa-supplicant",
         }
     }
 }
