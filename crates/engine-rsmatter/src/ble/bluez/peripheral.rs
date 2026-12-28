@@ -27,6 +27,13 @@
 //! is the business of whoever switched it off. The advertisement and the application are
 //! this process's own, and `BlueZ` removes both when the process leaves the bus.
 //!
+//! **What is registered has an owner from the first object on.** Putting the node on the air
+//! takes several calls, and the one who asked may give up at any of them: the window closed,
+//! the node ends. Taking it off the air takes several calls as well. Both are owned by an
+//! [`Owner`], which takes everything down in a task of its own as soon as it is asked to or
+//! dropped, whichever call was under way; a call whose answer nobody waited for counts as
+//! made.
+//!
 //! **Nothing here waits or fails for a commissioner.** The calls of `BlueZ` are answered at
 //! once from a queue of fixed size: a commissioner that writes faster than the node reads is
 //! told that the write failed. A second one that subscribes is refused.
@@ -36,8 +43,10 @@
 //! advertisement was registered with, end what is on the air with the reason.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::os::fd::OwnedFd as StdOwnedFd;
 use std::os::unix::net::UnixDatagram;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -91,6 +100,8 @@ enum Command {
 
 /// The commissioner that is subscribed, and the socket its indications are written to.
 struct Subscription {
+    /// The name `BlueZ` has for the commissioner.
+    central: String,
     socket: Arc<Async<UnixDatagram>>,
     /// Hears the end of the subscription; dropped with it.
     reader: Option<Task<(), Shared>>,
@@ -105,8 +116,11 @@ struct State {
     lost: Mutex<Option<RadioError>>,
     subscription: Mutex<Option<Subscription>>,
     commands: Queue<Command>,
-    /// Whether the advertisement is registered with `BlueZ` right now.
+    /// Whether the advertisement may be registered with `BlueZ` right now: set before
+    /// `BlueZ` is asked to register it, cleared after it was asked to forget it.
     advertised: AtomicBool,
+    /// The same for the application with the Matter service.
+    application: AtomicBool,
 }
 
 impl State {
@@ -144,7 +158,9 @@ impl State {
             if let Some(reader) = ended.reader.take() {
                 reader.detach();
             }
-            self.event(CentralEvent::Unsubscribed);
+            self.event(CentralEvent::Unsubscribed {
+                central: core::mem::take(&mut ended.central),
+            });
             self.commands.push(Command::Unsubscribed);
         }
     }
@@ -292,6 +308,7 @@ impl Indicated {
         })
         .ok_or_else(|| failed("no task"))?;
         *subscription = Some(Subscription {
+            central: central.clone(),
             socket,
             reader: Some(reader),
         });
@@ -402,10 +419,9 @@ fn refusal(error: &zbus::Error) -> RadioError {
 struct OnAir {
     connection: Connection,
     adapter: OwnedObjectPath,
-    paths: Arc<Paths>,
     state: Arc<State>,
-    /// Keeps the advertisement and watches the adapter; `None` once stopped.
-    keeper: Option<Task<(), Shared>>,
+    /// Takes the node off the air when this is stopped or dropped.
+    owner: Owner,
 }
 
 async fn advertising_manager(
@@ -420,19 +436,107 @@ async fn advertising_manager(
         .map_err(|error| bus_error(&error))
 }
 
+/// Makes the call that registers something with `BlueZ`. `registered` says so from before
+/// the call on: whoever gives up waiting for the answer, or gets none, cannot know whether
+/// `BlueZ` took it, and has to take it back.
+async fn registering<E>(
+    registered: &AtomicBool,
+    call: impl Future<Output = Result<(), E>>,
+) -> Result<(), E> {
+    registered.store(true, Ordering::SeqCst);
+    call.await
+}
+
+/// Makes the call that takes back what [`registering`] registered, if anything may be.
+/// `registered` says so until the call is over: one that is given up halfway is made again
+/// by the next who looks, and `BlueZ` answers a call for what it does not know with an
+/// error that harms nothing.
+async fn unregistering(registered: &AtomicBool, call: impl Future<Output = ()>) {
+    if registered.load(Ordering::SeqCst) {
+        call.await;
+        registered.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Owns what a node has on the bus, from the first object on: asked to, or dropped, it
+/// stops the task that keeps the advertisement and takes everything down in a task of its
+/// own, which runs to its end whoever stops waiting for it.
+struct Owner {
+    /// What takes everything down; `None` once that began.
+    take_down: Mutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>>,
+    /// Keeps the advertisement and watches the adapter, once the node is on the air.
+    keeper: Option<Task<(), Shared>>,
+    /// Ended when everything is down.
+    done: Arc<Queue<()>>,
+}
+
+impl Owner {
+    fn new(take_down: impl Future<Output = ()> + Send + 'static) -> Self {
+        Self {
+            take_down: Mutex::new(Some(Box::pin(take_down))),
+            keeper: None,
+            done: Arc::new(Queue::default()),
+        }
+    }
+
+    /// Begins to take everything down, once.
+    fn begin(&mut self) {
+        let Some(take_down) = lock(&self.take_down).take() else {
+            return;
+        };
+        let keeper = self.keeper.take();
+        let done = self.done.clone();
+        let task = spawn("matter-rs-ble-take-down", {
+            let done = done.clone();
+            async move {
+                // The keeper makes calls of its own: it is over before anything is taken
+                // back, so that nothing is registered behind the take-down.
+                if let Some(keeper) = keeper {
+                    keeper.cancel().await;
+                }
+                take_down.await;
+                done.end();
+            }
+        });
+        match task {
+            Some(task) => task.detach(),
+            // Nothing runs it; `BlueZ` forgets the rest when the process leaves the bus.
+            None => done.end(),
+        }
+    }
+
+    /// Takes everything down and returns what waits until it is. The waiting may be given
+    /// up; the take-down goes on.
+    fn finish(&mut self) -> impl Future<Output = ()> + Send + 'static {
+        self.begin();
+        let done = self.done.clone();
+        async move {
+            // Ended and never filled: over once everything is down.
+            let _ = done.next().await;
+        }
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        self.begin();
+    }
+}
+
 async fn register_advertisement(
     connection: &Connection,
     adapter: &OwnedObjectPath,
     paths: &Paths,
     state: &State,
 ) -> Result<(), RadioError> {
-    advertising_manager(connection, adapter)
-        .await?
-        .register_advertisement(&paths.advertisement, HashMap::new())
-        .await
-        .map_err(|error| refusal(&error))?;
-    state.advertised.store(true, Ordering::SeqCst);
-    Ok(())
+    registering(&state.advertised, async {
+        advertising_manager(connection, adapter)
+            .await?
+            .register_advertisement(&paths.advertisement, HashMap::new())
+            .await
+            .map_err(|error| refusal(&error))
+    })
+    .await
 }
 
 async fn unregister_advertisement(
@@ -441,19 +545,19 @@ async fn unregister_advertisement(
     paths: &Paths,
     state: &State,
 ) {
-    if !state.advertised.swap(false, Ordering::SeqCst) {
-        return;
-    }
-    let result = match advertising_manager(connection, adapter).await {
-        Ok(manager) => manager
-            .unregister_advertisement(&paths.advertisement)
-            .await
-            .map_err(|error| bus_error(&error)),
-        Err(error) => Err(error),
-    };
-    if let Err(error) = result {
-        log::debug!("the advertisement was not taken back: {error}");
-    }
+    unregistering(&state.advertised, async {
+        let result = match advertising_manager(connection, adapter).await {
+            Ok(manager) => manager
+                .unregister_advertisement(&paths.advertisement)
+                .await
+                .map_err(|error| bus_error(&error)),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            log::debug!("the advertisement was not taken back: {error}");
+        }
+    })
+    .await;
 }
 
 /// The process that is `BlueZ` on the bus right now.
@@ -566,17 +670,16 @@ async fn keep(
     }
 }
 
-/// Takes everything of the node off the bus again. Nothing of it fails: what `BlueZ` no
-/// longer knows is gone already.
+/// Takes everything of the node off the bus again, however far putting it there got. Nothing
+/// of it fails: what `BlueZ` no longer knows, or never knew, is gone already.
 async fn take_down(
     connection: Connection,
     adapter: OwnedObjectPath,
     paths: Arc<Paths>,
     state: Arc<State>,
-    application_registered: bool,
 ) {
     unregister_advertisement(&connection, &adapter, &paths, &state).await;
-    if application_registered {
+    unregistering(&state.application, async {
         let result = match GattManagerProxy::builder(&connection)
             .destination(BLUEZ)
             .path(adapter.clone())
@@ -589,7 +692,8 @@ async fn take_down(
         if let Err(error) = result {
             log::debug!("the Matter service was not taken back: {error}");
         }
-    }
+    })
+    .await;
     // The subscription goes with its socket: `BlueZ` sees the end of it.
     drop(lock(&state.subscription).take());
     let server = connection.object_server();
@@ -605,7 +709,7 @@ impl BluezRadio {
         let connection = self.connection().await?;
         let adapter = self.adapter_path(&connection).await?;
         check_adapter(&connection, &adapter).await?;
-        let owner = bluez_owner(&connection).await?;
+        let owner_of_bluez = bluez_owner(&connection).await?;
         let paths = Arc::new(Paths::new()?);
         let state = Arc::new(State {
             events: Queue::default(),
@@ -614,8 +718,16 @@ impl BluezRadio {
             subscription: Mutex::new(None),
             commands: Queue::default(),
             advertised: AtomicBool::new(false),
+            application: AtomicBool::new(false),
         });
-        let mut registered = false;
+        // From here on something may be on the bus: whoever drops this future, at whichever
+        // call, leaves the take-down to the owner.
+        let mut owner = Owner::new(take_down(
+            connection.clone(),
+            adapter.clone(),
+            paths.clone(),
+            state.clone(),
+        ));
         let result = async {
             let server = connection.object_server();
             let serve = |error: zbus::Error| bus_error(&error);
@@ -654,63 +766,47 @@ impl BluezRadio {
                 )
                 .await
                 .map_err(serve)?;
-            GattManagerProxy::builder(&connection)
-                .destination(BLUEZ)
-                .path(adapter.clone())
-                .build()
-                .await
-                .map_err(serve)?
-                .register_application(&paths.application, HashMap::new())
-                .await
-                .map_err(|error| refusal(&error))?;
-            registered = true;
+            registering(&state.application, async {
+                GattManagerProxy::builder(&connection)
+                    .destination(BLUEZ)
+                    .path(adapter.clone())
+                    .build()
+                    .await
+                    .map_err(serve)?
+                    .register_application(&paths.application, HashMap::new())
+                    .await
+                    .map_err(|error| refusal(&error))
+            })
+            .await?;
             register_advertisement(&connection, &adapter, &paths, &state).await
         }
         .await;
         if let Err(error) = result {
-            take_down(connection, adapter, paths, state, registered).await;
+            owner.finish().await;
             return Err(error);
         }
-        let keeper = spawn(
+        let Some(keeper) = spawn(
             "matter-rs-ble-advertisement",
             keep(
                 connection.clone(),
                 adapter.clone(),
-                paths.clone(),
+                paths,
                 state.clone(),
-                owner,
+                owner_of_bluez,
             ),
-        );
-        let mut on_air = OnAir {
-            connection,
-            adapter,
-            paths,
-            state,
-            keeper,
-        };
-        if on_air.keeper.is_none() {
-            on_air.take_down().await;
+        ) else {
+            owner.finish().await;
             return Err(RadioError::Failed(String::from(
                 "no task for the advertisement",
             )));
-        }
-        Ok(on_air)
-    }
-}
-
-impl OnAir {
-    async fn take_down(&mut self) {
-        if let Some(keeper) = self.keeper.take() {
-            drop(keeper);
-            take_down(
-                self.connection.clone(),
-                self.adapter.clone(),
-                self.paths.clone(),
-                self.state.clone(),
-                true,
-            )
-            .await;
-        }
+        };
+        owner.keeper = Some(keeper);
+        Ok(OnAir {
+            connection,
+            adapter,
+            state,
+            owner,
+        })
     }
 }
 
@@ -776,29 +872,153 @@ impl Announced for OnAir {
     }
 
     fn stop(mut self: Box<Self>) -> RadioFuture<'static, ()> {
+        // Begun here and not when the future is first polled, and finished whether or not
+        // the future is: the node may end before the answer of `BlueZ` is in.
+        let down = self.owner.finish();
         Box::pin(async move {
-            self.take_down().await;
+            down.await;
+            drop(self);
             Ok(())
         })
     }
 }
 
-impl Drop for OnAir {
-    fn drop(&mut self) {
-        // Dropped without a word, as when the node's thread ends: the bus is told in the
-        // background, and `BlueZ` forgets the rest when the process leaves the bus.
-        if let Some(keeper) = self.keeper.take() {
-            drop(keeper);
-            super::spawn_detached(
-                "matter-rs-ble-take-down",
-                take_down(
-                    self.connection.clone(),
-                    self.adapter.clone(),
-                    self.paths.clone(),
-                    self.state.clone(),
-                    true,
-                ),
-            );
+#[cfg(test)]
+mod tests {
+    use std::future::{pending, poll_fn};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::task::Poll;
+    use std::time::{Duration, Instant};
+
+    use async_io::Timer;
+
+    use super::{Owner, registering, unregistering};
+    use crate::ble::bluez::spawn;
+    use crate::node::block_on;
+
+    const WAIT: Duration = Duration::from_secs(20);
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let end = Instant::now() + WAIT;
+        while !done() {
+            assert!(Instant::now() < end, "never: {what}");
+            std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Polls `future` once and drops it: someone who asks and does not wait.
+    fn begin_and_give_up<T>(future: impl Future<Output = T>) {
+        let mut future = std::pin::pin!(future);
+        let polled = block_on(poll_fn(|cx| {
+            Poll::Ready(future.as_mut().poll(cx).is_ready())
+        }));
+        assert!(!polled, "it was over at once");
+    }
+
+    /// A take-down that takes its time and counts how often it ran to its end.
+    fn slow(done: &Arc<AtomicUsize>) -> impl Future<Output = ()> + Send + 'static {
+        let done = Arc::clone(done);
+        async move {
+            Timer::after(Duration::from_millis(100)).await;
+            done.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Whoever puts the node on the air and gives up halfway drops the owner and nothing
+    /// else: what was registered by then is taken down all the same.
+    #[test]
+    fn an_owner_that_is_dropped_takes_everything_down() {
+        let done = Arc::new(AtomicUsize::new(0));
+        drop(Owner::new(slow(&done)));
+        wait_until("the take-down ran", || done.load(Ordering::SeqCst) == 1);
+    }
+
+    /// Stopping is waited for, and happens once however often it is asked for.
+    #[test]
+    fn an_owner_that_is_finished_is_down_when_the_wait_is_over() {
+        let done = Arc::new(AtomicUsize::new(0));
+        let mut owner = Owner::new(slow(&done));
+        block_on(owner.finish());
+        assert_eq!(done.load(Ordering::SeqCst), 1);
+        block_on(owner.finish());
+        drop(owner);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(done.load(Ordering::SeqCst), 1);
+    }
+
+    /// A node that ends while its advertisement is taken back drops the wait: the take-down
+    /// goes on to its end, once.
+    #[test]
+    fn a_take_down_nobody_waits_for_runs_to_its_end() {
+        let done = Arc::new(AtomicUsize::new(0));
+        let mut owner = Owner::new(slow(&done));
+        begin_and_give_up(owner.finish());
+        assert_eq!(done.load(Ordering::SeqCst), 0, "nothing was given up");
+        drop(owner);
+        wait_until("the take-down ran", || done.load(Ordering::SeqCst) == 1);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(done.load(Ordering::SeqCst), 1);
+    }
+
+    /// The task that keeps the advertisement registers it again and again: it is over, with
+    /// everything it holds, before anything is taken down.
+    #[test]
+    fn the_keeper_is_over_before_anything_is_taken_down() {
+        let held = Arc::new(());
+        let keeper = spawn("a keeper of a test", {
+            let held = Arc::clone(&held);
+            async move {
+                let _held = held;
+                pending::<()>().await;
+            }
+        })
+        .expect("a task");
+        wait_until("the keeper runs", || Arc::strong_count(&held) == 2);
+        let kept = Arc::new(AtomicUsize::new(usize::MAX));
+        let mut owner = Owner::new({
+            let (held, kept) = (Arc::clone(&held), Arc::clone(&kept));
+            async move {
+                // This future's own share and the test's: none of the keeper.
+                kept.store(Arc::strong_count(&held), Ordering::SeqCst);
+            }
+        });
+        owner.keeper = Some(keeper);
+        block_on(owner.finish());
+        assert_eq!(kept.load(Ordering::SeqCst), 2);
+    }
+
+    /// A registration counts from before the call: one that is given up before the answer
+    /// may have reached the Bluetooth service, and is taken back.
+    #[test]
+    fn a_registration_that_is_given_up_counts_as_made() {
+        let registered = AtomicBool::new(false);
+        begin_and_give_up(registering(&registered, pending::<Result<(), ()>>()));
+        assert!(registered.load(Ordering::SeqCst));
+
+        let taken_back = AtomicUsize::new(0);
+        block_on(unregistering(&registered, async {
+            taken_back.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(taken_back.load(Ordering::SeqCst), 1);
+        assert!(!registered.load(Ordering::SeqCst));
+    }
+
+    /// Taking a registration back counts only once the call is over: one that is given up
+    /// halfway is made again, and one for nothing is not made at all.
+    #[test]
+    fn a_registration_is_taken_back_until_that_was_seen_through() {
+        let registered = AtomicBool::new(false);
+        block_on(registering(&registered, async { Ok::<(), ()>(()) })).unwrap();
+        begin_and_give_up(unregistering(&registered, pending::<()>()));
+        assert!(registered.load(Ordering::SeqCst), "forgotten halfway");
+
+        let taken_back = AtomicUsize::new(0);
+        let call = || async {
+            taken_back.fetch_add(1, Ordering::SeqCst);
+        };
+        block_on(unregistering(&registered, call()));
+        block_on(unregistering(&registered, call()));
+        assert_eq!(taken_back.load(Ordering::SeqCst), 1);
     }
 }

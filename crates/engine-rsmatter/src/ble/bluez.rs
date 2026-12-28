@@ -76,6 +76,7 @@ fn spawn(
 }
 
 /// Runs `future` in the background to its end.
+#[cfg(feature = "ble")]
 fn spawn_detached(name: &'static str, future: impl Future<Output = ()> + Send + 'static) {
     if let Some(task) = spawn(name, future) {
         task.detach();

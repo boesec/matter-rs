@@ -95,6 +95,8 @@ struct Spot {
     released: Mutex<Vec<String>>,
     /// Why the radio under it is gone, once it is.
     lost: Mutex<Option<RadioError>>,
+    /// The words of commissioners that are gone, while the radio is slow to pass them on.
+    held: Mutex<Option<Vec<CentralEvent>>>,
 }
 
 impl Spot {
@@ -110,7 +112,13 @@ impl Spot {
         if was.is_some() {
             self.indicated.clear();
             self.indicated.wake();
-            self.events.push(CentralEvent::Unsubscribed);
+            let goodbye = CentralEvent::Unsubscribed {
+                central: central.to_owned(),
+            };
+            match lock(&self.held).as_mut() {
+                Some(held) => held.push(goodbye),
+                None => self.events.push(goodbye),
+            }
         }
     }
 
@@ -217,6 +225,29 @@ impl FakeBeacon {
         self.sky.asked.load(Ordering::SeqCst)
     }
 
+    /// From now on the radio is slow: that a commissioner is gone is told to the node only
+    /// with [`FakeBeacon::pass_goodbyes`], as a radio does that reports it after the
+    /// connection ended.
+    pub(crate) fn hold_goodbyes(&self) {
+        if let Some(spot) = self.spot() {
+            lock(&spot.held).get_or_insert_with(Vec::new);
+        }
+    }
+
+    /// Tells the node what was held back, and nothing is held back any more.
+    pub(crate) fn pass_goodbyes(&self) {
+        if let Some(spot) = self.spot() {
+            for goodbye in lock(&spot.held).take().unwrap_or_default() {
+                spot.events.push(goodbye);
+            }
+        }
+    }
+
+    /// How many events of commissioners the node has not read yet.
+    pub(crate) fn unread(&self) -> usize {
+        self.spot().map_or(0, |spot| spot.events.len())
+    }
+
     /// A commissioner in range called `name`; `None` while the node is not on the air.
     pub(crate) fn central(&self, name: &str) -> Option<FakeCentral> {
         self.spot().map(|spot| FakeCentral {
@@ -247,6 +278,7 @@ impl Beacon for FakeBeacon {
                 subscribed: Mutex::new(None),
                 released: Mutex::new(Vec::new()),
                 lost: Mutex::new(None),
+                held: Mutex::new(None),
             });
             *current = Some(Arc::clone(&spot));
             drop(current);

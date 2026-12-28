@@ -296,6 +296,54 @@ fn a_commissioner_that_does_nothing_is_let_go_of() {
     block_on(node.stop()).unwrap();
 }
 
+/// A radio says that a commissioner is gone when its connection has ended, and that may be
+/// after the node let go of it and began to serve the next one. The late word is about the
+/// one that is gone: the next one keeps its link.
+#[test]
+fn a_late_goodbye_of_one_commissioner_does_not_end_the_next() {
+    let beacon = FakeBeacon::new();
+    // The first one is let go of for doing nothing; the second has the time of this test.
+    let engine = engine_with(
+        &beacon,
+        Patience {
+            session: embassy_time::Duration::from_secs(4),
+            ..quick_retry()
+        },
+    );
+    let node = start(&engine, Arc::new(MemoryStorage::new()));
+    wait_for_state(&*node, BluetoothAdvertising::Advertising);
+
+    let first = beacon.central("first").expect("the node is on the air");
+    first.write(HANDSHAKE_REQUEST.to_vec()).unwrap();
+    first.subscribe().unwrap();
+    let response = block_on_within(first.indication(), WAIT).expect("the handshake is answered");
+    assert!(is_handshake_response(&response), "{response:02x?}");
+    beacon.hold_goodbyes();
+    wait_until("the first commissioner is let go of", || {
+        first.was_released()
+    });
+    wait_for_state(&*node, BluetoothAdvertising::Advertising);
+
+    let second = beacon.central("second").expect("the node is on the air");
+    second.write(HANDSHAKE_REQUEST.to_vec()).unwrap();
+    second.subscribe().unwrap();
+    let response = block_on_within(second.indication(), WAIT).expect("the handshake is answered");
+    assert!(is_handshake_response(&response), "{response:02x?}");
+    wait_for_state(&*node, BluetoothAdvertising::Connected);
+
+    beacon.pass_goodbyes();
+    wait_until("the node heard that the first one is gone", || {
+        beacon.unread() == 0
+    });
+    assert_eq!(state(&*node), BluetoothAdvertising::Connected);
+    assert!(second.is_subscribed());
+    assert!(!second.was_released());
+    // Its own goodbye is heard.
+    second.disconnect();
+    wait_for_state(&*node, BluetoothAdvertising::Advertising);
+    block_on(node.stop()).unwrap();
+}
+
 /// While one commissioner is served, what another one writes is not heard: the first keeps
 /// its session, and the second gets no answer.
 #[test]
@@ -919,6 +967,53 @@ mod between_two_nodes {
                 format!("hci{id}")
             }
 
+            /// How many objects any process on the bus serves below `/matter_rs`, where a
+            /// node puts its Matter service and its advertisement.
+            fn objects_of_nodes(&self) -> usize {
+                block_on(async {
+                    let names: Vec<String> = self
+                        .0
+                        .call_method(
+                            Some("org.freedesktop.DBus"),
+                            "/org/freedesktop/DBus",
+                            Some("org.freedesktop.DBus"),
+                            "ListNames",
+                            &(),
+                        )
+                        .await
+                        .expect("the bus names who is on it")
+                        .body()
+                        .deserialize()
+                        .expect("names");
+                    let own = self.0.unique_name().map(ToString::to_string);
+                    let mut objects = 0;
+                    for name in names
+                        .iter()
+                        .filter(|name| name.starts_with(':') && Some(*name) != own.as_ref())
+                    {
+                        // A process that serves nothing there says so, or says nothing.
+                        let asked = self.0.call_method(
+                            Some(name.as_str()),
+                            "/matter_rs",
+                            Some("org.freedesktop.DBus.Introspectable"),
+                            "Introspect",
+                            &(),
+                        );
+                        let silence = async {
+                            async_io::Timer::after(Duration::from_secs(2)).await;
+                            None
+                        };
+                        let answered = async { asked.await.ok() };
+                        let Some(answer) = futures_lite::future::or(answered, silence).await else {
+                            continue;
+                        };
+                        let described: String = answer.body().deserialize().unwrap_or_default();
+                        objects += described.matches("<node name=").count();
+                    }
+                    objects
+                })
+            }
+
             fn unplug(&self, id: u8) {
                 block_on(self.0.call_method(
                     Some("org.bluez"),
@@ -1134,6 +1229,82 @@ mod between_two_nodes {
             });
             drop(light);
             eyes.unplug(4);
+        }
+
+        /// Runs `future` until it looked at its work `looks` times and gives it up then:
+        /// `None`, or what it returned when it was over before.
+        fn give_up_after<T>(future: impl Future<Output = T>, looks: usize) -> Option<T> {
+            let mut future = std::pin::pin!(future);
+            let mut left = looks;
+            block_on(std::future::poll_fn(|cx| {
+                if left == 0 {
+                    return std::task::Poll::Ready(None);
+                }
+                left -= 1;
+                future.as_mut().poll(cx).map(Some)
+            }))
+        }
+
+        /// The window may close, and the node may end, at any moment: while the node is
+        /// put on the air, which takes several calls to the Bluetooth service, and while it
+        /// is taken off again. Whichever call is given up, nothing of the node stays with
+        /// the service or on the bus.
+        #[test]
+        #[ignore = "needs bluezoo on a private bus, named in MATTER_RS_TEST_BLUEZ_BUS"]
+        fn giving_up_halfway_leaves_nothing_with_the_bluetooth_service() {
+            let _ = capture();
+            let eyes = Eyes::new();
+            let own = eyes.plug(6);
+            let radio = radio(&own);
+            let announced = Advertisement {
+                discriminator: 0x0A5A,
+                vendor_id: 0xFFF1,
+                product_id: 0x8001,
+            };
+            let nothing_is_left = |when: &str| {
+                wait_until(when, || {
+                    eyes.advertisements(&own) == 0 && eyes.objects_of_nodes() == 0
+                });
+            };
+            assert_eq!(eyes.objects_of_nodes(), 0);
+
+            // Given up while the node is put on the air, one look later every time.
+            let mut looks = 0;
+            let whole = loop {
+                looks += 1;
+                assert!(looks < 1000, "the node never gets on the air");
+                match give_up_after(radio.advertise(announced), looks) {
+                    Some(on_air) => break on_air.expect("the node is on the air"),
+                    None => {
+                        nothing_is_left(&format!("given up after {looks} looks, nothing is left"));
+                    }
+                }
+            };
+            assert!(looks > 3, "nothing was given up halfway: {looks}");
+            assert_eq!(eyes.advertisements(&own), 1);
+            assert!(eyes.objects_of_nodes() > 0);
+            // Dropped without a word.
+            drop(whole);
+            nothing_is_left("dropped, nothing is left");
+
+            // Given up while the node is taken off the air.
+            let mut looks = 0;
+            loop {
+                looks += 1;
+                assert!(looks < 1000, "the node never gets off the air");
+                let on_air = block_on_within(radio.advertise(announced), TIMEOUT)
+                    .expect("the node is on the air");
+                assert_eq!(eyes.advertisements(&own), 1);
+                let stopped = give_up_after(on_air.stop(), looks);
+                nothing_is_left(&format!(
+                    "stopping given up after {looks} looks, nothing is left"
+                ));
+                if stopped.is_some() {
+                    break;
+                }
+            }
+            assert!(looks > 1, "nothing was given up halfway: {looks}");
+            eyes.unplug(6);
         }
 
         /// What the adapter cannot do beside what it does already is refused with a named

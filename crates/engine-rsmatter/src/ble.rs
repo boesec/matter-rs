@@ -222,6 +222,13 @@ pub trait Beacon: Send + Sync {
     /// [`RadioError::Unavailable`] saying why the radio cannot advertise right now: no
     /// adapter, one that is switched off, a Bluetooth service that does not answer or
     /// refuses. Nothing is left registered after an error.
+    ///
+    /// # Giving up
+    ///
+    /// The future may be dropped at any point, and what it returns may be dropped instead
+    /// of stopped: the radio then takes back by itself, in the background, whatever it
+    /// had registered by then. Nothing stays on the air or with the Bluetooth service of
+    /// the system because nobody waited for it.
     fn advertise(&self, announced: Advertisement) -> RadioFuture<'_, Box<dyn Announced>>;
 }
 
@@ -250,7 +257,11 @@ pub enum CentralEvent {
     },
     /// The commissioner that was subscribed is gone: it unsubscribed, disconnected or was
     /// let go of. The node is advertised again.
-    Unsubscribed,
+    Unsubscribed {
+        /// The radio's name for the commissioner. It may be one the node let go of a while
+        /// ago and no longer serves.
+        central: String,
+    },
 }
 
 /// The node on the air: its advertisement and its Matter service, while this exists.
@@ -278,7 +289,8 @@ pub trait Announced: Send + Sync {
     /// end it. [`CentralEvent::Unsubscribed`] follows when it was subscribed.
     fn release(&self, central: &str) -> RadioFuture<'_, ()>;
 
-    /// Takes the advertisement and the service away and waits until they are gone.
+    /// Takes the advertisement and the service away and waits until they are gone. They
+    /// are taken away as well when the future is dropped before that.
     fn stop(self: Box<Self>) -> RadioFuture<'static, ()>;
 }
 

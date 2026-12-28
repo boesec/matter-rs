@@ -367,9 +367,17 @@ impl Advertiser {
                         self.set_state(BluetoothAdvertising::Connected);
                         turned.notify();
                     }
-                    CentralEvent::Unsubscribed => {
-                        log::info!("the commissioner on Bluetooth is gone");
-                        lost(&link);
+                    CentralEvent::Unsubscribed { central } => {
+                        // One that was let go of says so late, perhaps when the next one
+                        // is served already: that one stays.
+                        let served = link
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|link| link.central == central);
+                        if served {
+                            log::info!("the commissioner on Bluetooth is gone");
+                            lost(&link);
+                        }
                     }
                 }
             }

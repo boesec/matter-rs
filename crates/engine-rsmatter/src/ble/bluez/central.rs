@@ -556,6 +556,7 @@ mod tests {
         assert_eq!(matter_service_data(&properties), None);
     }
 
+    /// A bus nobody listens on stands for a machine without the Bluetooth service. The
     /// machine's own bus and adapter are never touched by a test.
     #[test]
     fn a_bus_that_is_not_there_is_named() {
