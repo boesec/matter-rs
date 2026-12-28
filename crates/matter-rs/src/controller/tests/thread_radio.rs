@@ -599,7 +599,7 @@ async fn a_network_is_not_forgotten_unasked_while_the_radio_changes_its_network(
         .await
         .expect("imported");
     // The agent takes its time to join: the radio is on no network yet, but will be.
-    bus.world().agent.as_mut().expect("an agent").silent_on = Some(String::from("Join"));
+    bus.world().agent.as_mut().expect("an agent").silent_on = Some(String::from("Attach"));
     let joining = tokio::spawn({
         let service = service.clone();
         async move { service.call(join(Some("garden"))).await }
