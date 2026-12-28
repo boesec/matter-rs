@@ -1,0 +1,12 @@
+# The machine of the Thread radio scenario with a Matter device on it: on top of the image of
+# Containerfile, the Bluetooth mock connectedhomeip tests with, an MQTT broker with its clients
+# and the shared libraries the device is linked against.
+ARG BASE
+FROM ${BASE}
+ARG BLUEZOO_VERSION
+RUN apt-get update -qq \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+        libglib2.0-0t64 libssl3t64 mosquitto mosquitto-clients python3 python3-venv \
+    && rm -rf /var/lib/apt/lists/* \
+    && python3 -m venv /opt/bluezoo \
+    && /opt/bluezoo/bin/pip install --quiet --no-cache-dir "bluezoo==${BLUEZOO_VERSION}"
