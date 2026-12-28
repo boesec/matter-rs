@@ -67,6 +67,11 @@ host-wifi = []
 # same connection code the Bluetooth features use. Linux only: elsewhere it adds no backend.
 # Off by default, so that a build without it links no D-Bus code.
 host-wifi-nm = ["host-wifi", "rs-matter/zbus", "dep:futures-lite", "dep:zruntime"]
+# The backend for hosts whose Wi-Fi is run by wpa_supplicant without NetworkManager, over
+# the D-Bus interface of wpa_supplicant, with the same connection code. Linux only. With
+# `host-wifi-nm` as well, the build also has the backend that takes whichever of the two
+# runs the Wi-Fi interface. Off by default.
+host-wifi-wpa = ["host-wifi", "rs-matter/zbus", "dep:futures-lite", "dep:zruntime"]
 
 [dependencies]
 matter-rs-engine = { workspace = true, features = ["std"] }
@@ -120,7 +125,7 @@ test = true
 # else.
 [[example]]
 name = "host_wifi_lab"
-required-features = ["host-wifi-nm"]
+required-features = ["host-wifi-nm", "host-wifi-wpa"]
 
 # Sends a command for a group to a node that listens on the Matter port, which only one node
 # of a network of its own can: a test binary of its own.

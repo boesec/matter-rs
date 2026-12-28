@@ -1,17 +1,25 @@
-//! Runs the contract suite of the Wi-Fi backends against the real `NetworkManager` of a lab
-//! machine, and a few cases only a real network service can answer (WPA3, hidden and open
-//! networks, a restart of the service, a service that does not answer).
+//! Runs the contract suite of the Wi-Fi backends against the real network service of a lab
+//! machine, `NetworkManager` or `wpa_supplicant`, and a few cases only a real network
+//! service can answer (WPA3, hidden and open networks, a restart of the service, a service
+//! that does not answer, what is written to disk and when).
 //!
 //! **Only in a virtual machine that is there for tests.** The cases delete every Wi-Fi
-//! connection `NetworkManager` knows, restart it and switch its Wi-Fi off and on. The
-//! program refuses to run unless it is told `--lab` with the lab script and every Wi-Fi
-//! radio of the machine is a simulated one (`mac80211_hwsim`), which is what
+//! network the service knows, rewrite its configuration, restart it and switch its Wi-Fi
+//! off and on. The program refuses to run unless it is told `--lab` with the lab script and
+//! every Wi-Fi radio of the machine is a simulated one (`mac80211_hwsim`), which is what
 //! `scripts/vm/host-wifi-lab.sh up` makes.
 //!
 //! ```text
-//! host_wifi_lab --lab /path/to/host-wifi-lab.sh [--rule /path/to/49-matter-rs-wifi.rules]
+//! host_wifi_lab --lab /path/to/host-wifi-lab.sh [--service network-manager|wpa-supplicant]
+//!               [--rule /path/to/49-matter-rs-wifi.rules | /path/to/matter-rs-wifi.conf]
 //!               [--only PART-OF-A-NAME]... [--list]
 //! ```
+//!
+//! `--service` says which network service runs the Wi-Fi interface of the machine;
+//! `NetworkManager` without it. With `wpa-supplicant` the machine runs
+//! `wpa_supplicant@INTERFACE.service` with its D-Bus interface (`-u`) and the file
+//! `/etc/wpa_supplicant/wpa_supplicant-INTERFACE.conf`, which the cases rewrite, and a DHCP
+//! client serves the interface.
 //!
 //! What a reboot of the machine does is asked in two runs with a reboot between them:
 //! `--before-reboot` leaves a committed network and a trial of another one, and
@@ -19,9 +27,10 @@
 //! the host joins the committed network by itself.
 //!
 //! Run as root, the backend has every right and the case about missing rights is skipped.
-//! Run as the user the polkit rule names (`--rule`), with `sudo -n` allowed for what the lab
-//! needs, the backend has exactly the rights the package gives, and the case about missing
-//! rights takes the rule away and puts it back.
+//! Run as the user the rule of the package names (`--rule`: the polkit rule for
+//! `NetworkManager`, the bus policy for `wpa_supplicant`), with `sudo -n` allowed for what
+//! the lab needs, the backend has exactly the rights the package gives, and the case about
+//! missing rights takes the rule away and puts it back.
 
 #![forbid(unsafe_code)]
 
@@ -48,7 +57,7 @@ mod lab {
     use matter_rs_engine::contract::block_on_within;
     use matter_rs_engine::contract::host_wifi::{CASES, HostUnderTest, SimulatedHost};
     use matter_rs_engine::{HostWifi, JoinedWifi, WifiCredentials, WifiFault};
-    use matter_rs_engine_rsmatter::NetworkManagerWifi;
+    use matter_rs_engine_rsmatter::{NetworkManagerWifi, WpaSupplicantWifi};
 
     /// How long a case waits for the backend or the host.
     const WAIT: Duration = Duration::from_secs(150);
@@ -59,6 +68,26 @@ mod lab {
     const LAB_STATE: &str = "/run/mrs-wifi-lab";
     /// Where a polkit rule of the machine's administrator goes.
     const RULES: &str = "/etc/polkit-1/rules.d";
+    /// Where a bus policy of the machine's administrator goes.
+    const POLICIES: &str = "/etc/dbus-1/system.d";
+    /// What `wpa_supplicant` is called on the bus.
+    const WPA: &str = "fi.w1.wpa_supplicant1";
+    const WPA_PATH: &str = "/fi/w1/wpa_supplicant1";
+
+    /// The network service that runs the Wi-Fi interface of the lab.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Service {
+        NetworkManager,
+        WpaSupplicant,
+    }
+
+    /// A network as `wpa_supplicant` has it in memory.
+    struct Remembered {
+        ssid: Vec<u8>,
+        /// Its `id_str`, without the quotes; empty when it has none.
+        mark: String,
+        disabled: bool,
+    }
 
     const SSID: &[u8] = b"lab-network";
     const PASSWORD: &[u8] = b"lab-network-password";
@@ -71,6 +100,7 @@ mod lab {
     /// The lab: the script that runs the access points, and what is on the air.
     struct Lab {
         script: String,
+        service: Service,
         rule: Option<PathBuf>,
         station: String,
         root: bool,
@@ -156,11 +186,7 @@ mod lab {
                 // A scan that began before the access point was there cannot have heard it:
                 // the case goes on once the network service has.
                 wait_until("the network service hears the access point", || {
-                    let (_, list) = self.as_root(
-                        "nmcli",
-                        &["-t", "-f", "SSID", "dev", "wifi", "list", "--rescan", "yes"],
-                    );
-                    list.lines().any(|line| line == name)
+                    self.heard().contains(&name)
                 });
             }
         }
@@ -172,10 +198,105 @@ mod lab {
                 .map(|at| (at + 1).to_string())
         }
 
+        /// The names of the networks the service hears, after a scan.
+        fn heard(&self) -> Vec<String> {
+            match self.service {
+                Service::NetworkManager => {
+                    let (_, list) = self.as_root(
+                        "nmcli",
+                        &["-t", "-f", "SSID", "dev", "wifi", "list", "--rescan", "yes"],
+                    );
+                    list.lines()
+                        .filter(|line| !line.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                }
+                Service::WpaSupplicant => {
+                    self.cli(&["scan"]);
+                    thread::sleep(Duration::from_secs(1));
+                    let (_, list) = self.cli(&["scan_results"]);
+                    list.lines()
+                        .skip(1)
+                        .filter_map(|line| line.split('\t').nth(4))
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                }
+            }
+        }
+
+        /// `wpa_cli` for the Wi-Fi interface, as root.
+        fn cli(&self, args: &[&str]) -> (bool, String) {
+            let mut all = vec!["-i", self.station.as_str()];
+            all.extend_from_slice(args);
+            let (ok, text) = self.as_root("wpa_cli", &all);
+            (ok && !text.lines().any(|line| line == "FAIL"), text)
+        }
+
+        #[track_caller]
+        fn must_cli(&self, args: &[&str]) -> String {
+            let (ok, text) = self.cli(args);
+            assert!(ok, "wpa_cli {} failed: {text}", args.first().unwrap_or(&""));
+            text.trim().to_owned()
+        }
+
+        /// The unit that runs `wpa_supplicant` for the Wi-Fi interface.
+        fn wpa_unit(&self) -> String {
+            format!("wpa_supplicant@{}.service", self.station)
+        }
+
+        /// The configuration file of that `wpa_supplicant`.
+        fn wpa_file(&self) -> String {
+            format!("/etc/wpa_supplicant/wpa_supplicant-{}.conf", self.station)
+        }
+
+        /// Writes the configuration file of `wpa_supplicant`, readable by root only.
+        fn write_wpa_file(&self, content: &str) {
+            let file = self.wpa_file();
+            let script = format!("umask 077; printf '%s' \"$1\" > '{file}'");
+            self.must("sh", &["-c", &script, "sh", content]);
+        }
+
+        /// The configuration file as it is, and its mode and owner.
+        fn read_wpa_file(&self) -> (String, String) {
+            let file = self.wpa_file();
+            let (_, content) = self.as_root("cat", &[&file]);
+            let (_, mode) = self.as_root("stat", &["-c", "%a %U", &file]);
+            (content, mode.trim().to_owned())
+        }
+
+        /// The networks `wpa_supplicant` has in memory.
+        fn remembered(&self) -> Vec<Remembered> {
+            let (_, list) = self.cli(&["list_networks"]);
+            list.lines()
+                .skip(1)
+                .filter_map(|line| line.split('\t').next())
+                .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+                .map(|id| {
+                    let setting = |name: &str| {
+                        let (ok, value) = self.cli(&["get_network", id, name]);
+                        if ok {
+                            value.trim().to_owned()
+                        } else {
+                            String::new()
+                        }
+                    };
+                    Remembered {
+                        ssid: setting("ssid").trim_matches('"').as_bytes().to_vec(),
+                        mark: setting("id_str").trim_matches('"').to_owned(),
+                        disabled: setting("disabled") == "1",
+                    }
+                })
+                .collect()
+        }
+
         fn installed_rule(&self) -> Option<String> {
             let rule = self.rule.as_ref()?;
             let name = rule.file_name()?.to_str()?;
-            Some(format!("{RULES}/{name}"))
+            Some(match self.service {
+                Service::NetworkManager => format!("{RULES}/{name}"),
+                Service::WpaSupplicant => format!("{POLICIES}/{name}"),
+            })
         }
 
         fn install_rule(&self, installed: bool) {
@@ -193,14 +314,39 @@ mod lab {
                     let staged = format!("{at}.new");
                     self.must("install", &["-m", "644", rule, &staged]);
                     self.must("mv", &[&staged, &at]);
+                    self.reload_the_bus();
                 }
-            } else {
+            } else if self.as_root("test", &["-e", &at]).0 {
                 self.must("rm", &["-f", &at]);
+                self.reload_the_bus();
+            }
+        }
+
+        /// The bus reads its policies when it is told to; polkit sees its rules by itself.
+        fn reload_the_bus(&self) {
+            if self.service == Service::WpaSupplicant {
+                self.must("systemctl", &["reload", "dbus"]);
             }
         }
 
         /// Whether this user may make a connection for the whole system.
         fn granted(&self) -> bool {
+            if self.service == Service::WpaSupplicant {
+                return run(
+                    "busctl",
+                    &[
+                        "--system",
+                        "call",
+                        WPA,
+                        WPA_PATH,
+                        WPA,
+                        "GetInterface",
+                        "s",
+                        &self.station,
+                    ],
+                )
+                .0;
+            }
             let (_, text) = run(
                 "nmcli",
                 &["-t", "-f", "PERMISSION,VALUE", "general", "permissions"],
@@ -241,17 +387,66 @@ mod lab {
                 .unwrap_or(0)
         }
 
-        /// Waits until `NetworkManager` runs and has the Wi-Fi interface ready.
+        /// Waits until the network service runs and has the Wi-Fi interface ready.
         #[track_caller]
         fn wait_for_the_service(&self) {
-            wait_until("NetworkManager has the Wi-Fi interface ready", || {
-                self.device_state() >= 30
+            wait_until(
+                "the network service has the Wi-Fi interface ready",
+                || match self.service {
+                    Service::NetworkManager => self.device_state() >= 30,
+                    Service::WpaSupplicant => {
+                        self.cli(&["status"]).1.contains("wpa_state=")
+                            && self
+                                .as_root(
+                                    "busctl",
+                                    &[
+                                        "--system",
+                                        "call",
+                                        WPA,
+                                        WPA_PATH,
+                                        WPA,
+                                        "GetInterface",
+                                        "s",
+                                        &self.station,
+                                    ],
+                                )
+                                .0
+                    }
+                },
+            );
+        }
+
+        /// The host as a case finds it, with `wpa_supplicant`: no network in its file or
+        /// its memory, nothing on the air, the policy of the package in place.
+        fn fresh_wpa(&self) {
+            self.must("pkill", &["-CONT", "-x", "wpa_supplicant"]);
+            self.as_root("rfkill", &["unblock", "wifi"]);
+            self.must("systemctl", &["stop", &self.wpa_unit()]);
+            for number in 1..=ACCESS_POINTS {
+                self.script(&["ap-off", &number.to_string()]);
+            }
+            locked(&self.aps).clear();
+            self.write_wpa_file("ctrl_interface=/run/wpa_supplicant\nupdate_config=1\n");
+            self.install_rule(true);
+            self.must("systemctl", &["start", &self.wpa_unit()]);
+            self.wait_for_the_service();
+            // The file in the words of `wpa_supplicant`, so that what a case finds in it
+            // later differs only by what the case did.
+            self.must_cli(&["save_config"]);
+            if !self.root && self.rule.is_some() {
+                wait_until("the bus grants what the policy says", || self.granted());
+            }
+            wait_until("the access points of the case before are forgotten", || {
+                self.heard().is_empty()
             });
         }
 
         /// The host as a case finds it: no Wi-Fi connection, nothing on the air, nothing the
         /// network service remembers of an earlier case, the rule of the package in place.
         fn fresh(&self) {
+            if self.service == Service::WpaSupplicant {
+                return self.fresh_wpa();
+            }
             self.must("pkill", &["-CONT", "-x", "NetworkManager"]);
             for profile in self.wifi_profiles() {
                 self.must("nmcli", &["con", "delete", "uuid", &profile.uuid]);
@@ -282,11 +477,26 @@ mod lab {
         }
 
         fn backend(&self) -> Arc<dyn HostWifi> {
-            Arc::new(NetworkManagerWifi::new().with_interface(self.station.clone()))
+            match self.service {
+                Service::NetworkManager => {
+                    Arc::new(NetworkManagerWifi::new().with_interface(self.station.clone()))
+                }
+                Service::WpaSupplicant => {
+                    Arc::new(WpaSupplicantWifi::new().with_interface(self.station.clone()))
+                }
+            }
         }
 
         fn joined(&self) -> Option<Vec<u8>> {
-            if self.device_state() != 100 {
+            let on = match self.service {
+                Service::NetworkManager => self.device_state() == 100,
+                Service::WpaSupplicant => self
+                    .cli(&["status"])
+                    .1
+                    .lines()
+                    .any(|line| line == "wpa_state=COMPLETED"),
+            };
+            if !on {
                 return None;
             }
             let (_, text) = run("iw", &["dev", &self.station, "link"]);
@@ -295,7 +505,42 @@ mod lab {
                 .map(|ssid| ssid.as_bytes().to_vec())
         }
 
+        /// The networks in the file of `wpa_supplicant`: each with whether it carries the
+        /// mark of the backend, its name and its text.
+        fn saved(&self) -> Vec<(bool, Vec<u8>, String)> {
+            let (content, _) = self.read_wpa_file();
+            let mark = format!("id_str=\"{}\"", WpaSupplicantWifi::NETWORK_MARK);
+            content
+                .split("network={")
+                .skip(1)
+                .map(|block| {
+                    let block = block.split('}').next().unwrap_or_default();
+                    let lines: Vec<&str> = block.lines().map(str::trim).collect();
+                    let ssid = lines
+                        .iter()
+                        .find_map(|line| line.strip_prefix("ssid="))
+                        .map(|ssid| ssid.trim_matches('"').as_bytes().to_vec())
+                        .unwrap_or_default();
+                    (lines.contains(&mark.as_str()), ssid, lines.join("\n"))
+                })
+                .collect()
+        }
+
         fn own(&self) -> Vec<(Vec<u8>, bool)> {
+            if self.service == Service::WpaSupplicant {
+                let saved = self.saved();
+                return self
+                    .remembered()
+                    .into_iter()
+                    .filter(|network| network.mark == WpaSupplicantWifi::NETWORK_MARK)
+                    .map(|network| {
+                        let kept = saved
+                            .iter()
+                            .any(|(own, ssid, _)| *own && *ssid == network.ssid);
+                        (network.ssid, kept)
+                    })
+                    .collect();
+            }
             self.wifi_profiles()
                 .into_iter()
                 .filter(|profile| profile.name == NetworkManagerWifi::PROFILE_NAME)
@@ -315,13 +560,38 @@ mod lab {
         /// Restarts the network service without restarting the host: what it keeps in
         /// memory only is still there afterwards.
         fn restart_the_service(&self) {
-            self.must("systemctl", &["restart", "NetworkManager"]);
+            match self.service {
+                Service::NetworkManager => self.must("systemctl", &["restart", "NetworkManager"]),
+                Service::WpaSupplicant => self.must("systemctl", &["restart", &self.wpa_unit()]),
+            };
             self.wait_for_the_service();
+        }
+
+        /// The process of the network service.
+        fn process(&self) -> &'static str {
+            match self.service {
+                Service::NetworkManager => "NetworkManager",
+                Service::WpaSupplicant => "wpa_supplicant",
+            }
+        }
+
+        /// Switches the Wi-Fi radio of the host.
+        fn radio(&self, on: bool) {
+            match (self.service, on) {
+                (Service::NetworkManager, true) => self.must("nmcli", &["radio", "wifi", "on"]),
+                (Service::NetworkManager, false) => self.must("nmcli", &["radio", "wifi", "off"]),
+                (Service::WpaSupplicant, true) => self.must("rfkill", &["unblock", "wifi"]),
+                (Service::WpaSupplicant, false) => self.must("rfkill", &["block", "wifi"]),
+            };
         }
 
         /// What a restart of the host does to the network service: it starts again, and
         /// what it kept in memory only (under `/run`) is gone.
         fn restart(&self) {
+            if self.service == Service::WpaSupplicant {
+                // All `wpa_supplicant` has beside its file is its memory.
+                return self.restart_the_service();
+            }
             self.must("systemctl", &["stop", "NetworkManager"]);
             self.must(
                 "sh",
@@ -396,6 +666,34 @@ mod lab {
         fn add_foreign(&self, ssid: &[u8], password: Option<&[u8]>, join: bool) {
             let lab = &self.0;
             let name = String::from_utf8(ssid.to_vec()).expect("a text name");
+            if lab.service == Service::WpaSupplicant {
+                // As somebody does it by hand: added, enabled or not, and saved. Never
+                // selected, which would switch the other networks off.
+                let id = lab.must_cli(&["add_network"]);
+                lab.must_cli(&["set_network", &id, "ssid", &format!("\"{name}\"")]);
+                match password {
+                    Some(password) => {
+                        let password = String::from_utf8(password.to_vec()).expect("text");
+                        lab.must_cli(&["set_network", &id, "psk", &format!("\"{password}\"")]);
+                    }
+                    None => {
+                        lab.must_cli(&["set_network", &id, "key_mgmt", "NONE"]);
+                    }
+                }
+                if join {
+                    lab.must_cli(&["enable_network", &id]);
+                }
+                lab.must_cli(&["save_config"]);
+                if join {
+                    let end = Instant::now() + WAIT;
+                    while lab.joined().as_deref() != Some(ssid) {
+                        assert!(Instant::now() < end, "the host never joined {name}");
+                        lab.cli(&["scan"]);
+                        thread::sleep(Duration::from_secs(1));
+                    }
+                }
+                return;
+            }
             let profile = format!("lab-foreign-{name}");
             let mut args = vec![
                 "con",
@@ -442,6 +740,32 @@ mod lab {
         }
 
         fn foreign(&self) -> String {
+            if self.0.service == Service::WpaSupplicant {
+                // What the file holds beside the networks of the backend, its mode, and
+                // what is in memory beside them and their marker.
+                let (content, mode) = self.0.read_wpa_file();
+                let head = content.split("network={").next().unwrap_or_default().trim();
+                let mut all = format!("{mode}\n{head}\n");
+                for (own, _, block) in self.0.saved() {
+                    if !own {
+                        all.push_str(&format!("in the file:\n{block}\n"));
+                    }
+                }
+                let marker = format!("{}-trial", WpaSupplicantWifi::NETWORK_MARK);
+                for network in self.0.remembered() {
+                    if network.mark != WpaSupplicantWifi::NETWORK_MARK
+                        && !network.mark.starts_with(&marker)
+                    {
+                        all.push_str(&format!(
+                            "in memory: {} {:?} disabled={}\n",
+                            String::from_utf8_lossy(&network.ssid),
+                            network.mark,
+                            network.disabled
+                        ));
+                    }
+                }
+                return all;
+            }
             let mut all: Vec<String> = self
                 .0
                 .wifi_profiles()
@@ -478,7 +802,7 @@ mod lab {
                 "needs --rule and a user that is not root"
             );
             lab.install_rule(!denied);
-            wait_until("polkit took the change of the rule", || {
+            wait_until("the change of the rule is in force", || {
                 lab.granted() != denied
             });
         }
@@ -531,7 +855,22 @@ mod lab {
             "lab_a_service_that_does_not_answer",
             a_service_that_does_not_answer,
         ),
+        (
+            "lab_wpa_a_key_of_64_digits_is_taken_as_the_key",
+            a_key_of_64_digits,
+        ),
+        (
+            "lab_wpa_a_host_that_cannot_be_set_up_is_left_alone",
+            a_host_that_cannot_be_set_up,
+        ),
+        (
+            "lab_wpa_what_the_first_save_does_to_a_file_written_by_hand",
+            a_file_written_by_hand,
+        ),
     ];
+
+    /// The cases that are about `wpa_supplicant` only.
+    const ONLY_WPA: &str = "lab_wpa_";
 
     fn credentials() -> WifiCredentials {
         WifiCredentials::new(SSID, PASSWORD)
@@ -610,6 +949,9 @@ mod lab {
     /// A trial is a profile the service keeps in memory and shows as unsaved; the commit
     /// writes the same profile to disk as it is, with its password, readable by root only.
     fn a_trial_and_a_commit_as_the_service_shows_them(lab: &Lab) {
+        if lab.service == Service::WpaSupplicant {
+            return a_trial_and_a_commit_as_wpa_supplicant_shows_them(lab);
+        }
         lab.fresh();
         lab.air(SSID, "wpa2", PASSWORD, false, -40);
         let backend = lab.backend();
@@ -645,6 +987,240 @@ mod lab {
             Some(SSID),
             "the commit took the host off"
         );
+    }
+
+    /// With `wpa_supplicant` a trial is in its memory only: the file holds nothing of it,
+    /// not its marker either. The commit writes the network with its password, the file
+    /// stays readable by root only, and what the file held of other networks is what it
+    /// holds afterwards, the one that was switched off still switched off.
+    fn a_trial_and_a_commit_as_wpa_supplicant_shows_them(lab: &Lab) {
+        lab.fresh();
+        lab.air(SSID, "wpa2", PASSWORD, false, -40);
+        let host = Host(Arc::new(Lab {
+            script: lab.script.clone(),
+            service: lab.service,
+            rule: lab.rule.clone(),
+            station: lab.station.clone(),
+            root: lab.root,
+            aps: Mutex::new(Vec::new()),
+        }));
+        host.add_foreign(b"lab-of-somebody", Some(b"lab-of-somebody-password"), true);
+        host.add_foreign(b"lab-switched-off", None, false);
+        let foreign = host.foreign();
+        let (before, mode) = lab.read_wpa_file();
+        assert_eq!(mode, "600 root");
+        let mark = WpaSupplicantWifi::NETWORK_MARK;
+
+        let backend = lab.backend();
+        assert_eq!(wait(backend.connect(credentials())), Ok(()));
+        let (on_trial, mode) = lab.read_wpa_file();
+        println!(
+            "    on trial: the file is unchanged: {}, mode and owner {mode}, networks in \
+             memory: {}",
+            on_trial == before,
+            lab.remembered().len()
+        );
+        assert_eq!(on_trial, before, "a trial reached the file");
+        assert_eq!(mode, "600 root");
+        assert_eq!(host.foreign(), foreign);
+        // Somebody else saves while the trial is there: the marker stays out of the
+        // file, and the trial is still known as one.
+        lab.must_cli(&["save_config"]);
+        let (saved_by_another, _) = lab.read_wpa_file();
+        assert!(
+            !saved_by_another.contains(&format!("{mark}-trial")),
+            "the marker of a trial is in the file"
+        );
+        assert_eq!(
+            wait(lab.backend().joined()),
+            Ok(Some(JoinedWifi {
+                ssid: SSID.to_vec(),
+                trial: true,
+            }))
+        );
+
+        assert_eq!(wait(backend.commit()), Ok(()));
+        let (committed, mode) = lab.read_wpa_file();
+        let own: Vec<_> = lab.saved().into_iter().filter(|(own, ..)| *own).collect();
+        println!(
+            "    committed: {} network of the backend in the file, password in it: {}, mode \
+             and owner {mode}",
+            own.len(),
+            own.iter().any(|(_, _, block)| block.contains("psk="))
+        );
+        assert_eq!(own.len(), 1, "the commit did not write the network");
+        assert_eq!(own[0].1, SSID);
+        assert!(
+            own[0].2.contains("psk="),
+            "the commit did not keep the password"
+        );
+        assert!(
+            !own[0].2.contains("disabled=1"),
+            "the network is switched off"
+        );
+        assert!(
+            !committed.contains(&format!("{mark}-trial")),
+            "a marker is in the file"
+        );
+        assert_eq!(mode, "600 root", "the commit widened the file");
+        assert_eq!(
+            host.foreign(),
+            foreign,
+            "the commit changed another network"
+        );
+        assert_eq!(
+            lab.joined().as_deref(),
+            Some(SSID),
+            "the commit took the host off"
+        );
+
+        assert_eq!(wait(backend.forget()), Ok(()));
+        let (forgotten, mode) = lab.read_wpa_file();
+        assert_eq!(forgotten, before, "forgetting left something in the file");
+        assert_eq!(mode, "600 root");
+        assert_eq!(host.foreign(), foreign);
+    }
+
+    /// A password of 64 hexadecimal digits is the key itself, and is handed over as that.
+    fn a_key_of_64_digits(lab: &Lab) {
+        lab.fresh();
+        lab.air(SSID, "wpa2", PASSWORD, false, -40);
+        let (ok, derived) = run("wpa_passphrase", &["lab-network", "lab-network-password"]);
+        let key = derived
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("psk="))
+            .find(|key| key.len() == 64)
+            .map(str::to_owned);
+        let Some(key) = key.filter(|_| ok) else {
+            panic!("wpa_passphrase gave no key");
+        };
+        let backend = lab.backend();
+        let wrong = "0".repeat(64);
+        assert_eq!(
+            wait(backend.connect(WifiCredentials::new(SSID, wrong.as_bytes()))),
+            Err(WifiFault::AuthFailed)
+        );
+        assert_eq!(lab.own(), Vec::new());
+        join_commit_restart(lab, &*backend, WifiCredentials::new(SSID, key.as_bytes()));
+    }
+
+    /// The setups the backend does not set up are named, and nothing is changed there:
+    /// a `wpa_supplicant` that may not write its file, one without its D-Bus interface,
+    /// and an interface it does not have.
+    fn a_host_that_cannot_be_set_up(lab: &Lab) {
+        lab.fresh();
+        lab.air(SSID, "wpa2", PASSWORD, false, -40);
+        let unit = lab.wpa_unit();
+
+        // An interface `wpa_supplicant` does not have.
+        let other = Arc::new(WpaSupplicantWifi::new().with_interface("wlan-nowhere"));
+        assert_eq!(wait(other.probe()), Err(WifiFault::NoInterface));
+        assert_eq!(
+            wait(other.connect(credentials())),
+            Err(WifiFault::NoInterface)
+        );
+
+        // No `update_config=1`.
+        lab.must("systemctl", &["stop", &unit]);
+        lab.write_wpa_file("ctrl_interface=/run/wpa_supplicant\n");
+        let (before, _) = lab.read_wpa_file();
+        lab.must("systemctl", &["start", &unit]);
+        lab.wait_for_the_service();
+        let backend = lab.backend();
+        assert_eq!(wait(backend.probe()), Err(WifiFault::NotSupported));
+        assert_eq!(
+            wait(backend.connect(credentials())),
+            Err(WifiFault::NotSupported)
+        );
+        assert_eq!(lab.remembered().len(), 0, "a network was added");
+        assert_eq!(lab.read_wpa_file().0, before);
+        drop(backend);
+
+        // No D-Bus interface: the control socket only.
+        lab.must("systemctl", &["stop", &unit]);
+        lab.write_wpa_file("ctrl_interface=/run/wpa_supplicant\nupdate_config=1\n");
+        let (before, _) = lab.read_wpa_file();
+        let pid = format!("{LAB_STATE}/wpa-without-bus.pid");
+        lab.must(
+            "wpa_supplicant",
+            &["-B", "-P", &pid, "-i", &lab.station, "-c", &lab.wpa_file()],
+        );
+        wait_until("wpa_supplicant runs without the bus", || {
+            lab.cli(&["status"]).1.contains("wpa_state=")
+        });
+        let backend = lab.backend();
+        let probe = wait(backend.probe());
+        let join = wait(backend.connect(credentials()));
+        let networks = lab.remembered().len();
+        let after = lab.read_wpa_file().0;
+        lab.must("sh", &["-c", &format!("kill \"$(cat '{pid}')\"")]);
+        thread::sleep(Duration::from_secs(1));
+        lab.must("systemctl", &["start", &unit]);
+        assert_eq!(probe, Err(WifiFault::NotSupported));
+        assert_eq!(join, Err(WifiFault::NotSupported));
+        assert_eq!(networks, 0, "a network was added");
+        assert_eq!(after, before);
+        // With the bus again, the same backend works.
+        lab.wait_for_the_service();
+        wait_until("the backend works again", || wait(backend.probe()).is_ok());
+    }
+
+    /// The first time `wpa_supplicant` writes a file somebody wrote by hand, it writes it
+    /// in its own words: comments are gone, and what it adds to every network is added.
+    /// Every network is still there with its name, its password, its priority and
+    /// whether it is switched off. The mode of the file stays.
+    fn a_file_written_by_hand(lab: &Lab) {
+        lab.fresh();
+        lab.air(SSID, "wpa2", PASSWORD, false, -40);
+        lab.must("systemctl", &["stop", &lab.wpa_unit()]);
+        lab.write_wpa_file(
+            "# written by hand\nctrl_interface=/run/wpa_supplicant\nupdate_config=1\n\n\
+             network={\n\t# the first\n\tssid=\"lab-by-hand\"\n\tpsk=\"lab-by-hand-password\"\n\
+             \tpriority=7\n}\n\nnetwork={\n\tssid=\"lab-by-hand-off\"\n\tkey_mgmt=NONE\n\
+             \tdisabled=1\n}\n",
+        );
+        lab.must("systemctl", &["start", &lab.wpa_unit()]);
+        lab.wait_for_the_service();
+        let (before, _) = lab.read_wpa_file();
+        let backend = lab.backend();
+        assert_eq!(wait(backend.connect(credentials())), Ok(()));
+        assert_eq!(lab.read_wpa_file().0, before, "a trial reached the file");
+        assert_eq!(wait(backend.commit()), Ok(()));
+        let (after, mode) = lab.read_wpa_file();
+        assert_eq!(mode, "600 root");
+        let saved = lab.saved();
+        let foreign: Vec<_> = saved.iter().filter(|(own, ..)| !own).collect();
+        let added: Vec<&str> = after
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !before.lines().any(|old| old.trim() == *line))
+            .filter(|line| {
+                !saved
+                    .iter()
+                    .any(|(own, _, block)| *own && block.contains(line))
+            })
+            .collect();
+        println!(
+            "    comments kept: {}; lines the first save added to the networks of others: \
+             {added:?}",
+            after.contains('#')
+        );
+        assert_eq!(foreign.len(), 2, "{} networks of others", foreign.len());
+        for wanted in [
+            "ssid=\"lab-by-hand\"",
+            "psk=\"lab-by-hand-password\"",
+            "priority=7",
+        ] {
+            assert!(foreign[0].2.contains(wanted), "lost: {wanted}");
+        }
+        for wanted in ["ssid=\"lab-by-hand-off\"", "key_mgmt=NONE", "disabled=1"] {
+            assert!(foreign[1].2.contains(wanted), "lost: {wanted}");
+        }
+        assert!(
+            !foreign[0].2.contains("disabled=1"),
+            "a network was switched off"
+        );
+        assert_eq!(wait(backend.forget()), Ok(()));
     }
 
     const KEPT: &[u8] = b"lab-kept";
@@ -815,6 +1391,16 @@ mod lab {
         drop(backend);
 
         lab.restart_the_service();
+        if lab.service == Service::WpaSupplicant {
+            // The memory of `wpa_supplicant` is where the trial was: it is gone with it.
+            assert_eq!(lab.own(), Vec::new(), "a trial outlived its service");
+            let later = lab.backend();
+            assert_eq!(wait(later.joined()), Ok(None));
+            assert_eq!(wait(later.revert()), Ok(()));
+            thread::sleep(Duration::from_secs(10));
+            assert_eq!(lab.joined(), None, "the host is on the trial again");
+            return;
+        }
         assert_eq!(
             lab.own(),
             [(SSID.to_vec(), false)],
@@ -848,11 +1434,11 @@ mod lab {
         lab.fresh();
         lab.air(SSID, "wpa2", PASSWORD, false, -40);
         let backend = lab.backend();
-        lab.must("nmcli", &["radio", "wifi", "off"]);
+        lab.radio(false);
         thread::sleep(Duration::from_secs(2));
         let probe = wait(backend.probe());
         let join = wait(backend.connect(credentials()));
-        lab.must("nmcli", &["radio", "wifi", "on"]);
+        lab.radio(true);
         assert_eq!(probe, Err(WifiFault::RadioOff));
         assert_eq!(join, Err(WifiFault::RadioOff));
         assert_eq!(lab.own(), Vec::new());
@@ -872,14 +1458,14 @@ mod lab {
         let backend = lab.backend();
         assert_eq!(wait(backend.probe()), Ok(()));
 
-        lab.must("pkill", &["-STOP", "-x", "NetworkManager"]);
+        lab.must("pkill", &["-STOP", "-x", lab.process()]);
         let begun = Instant::now();
         let probe = wait(backend.probe());
         let probe_took = begun.elapsed();
         let begun = Instant::now();
         let join = wait(backend.connect(credentials()));
         let join_took = begun.elapsed();
-        lab.must("pkill", &["-CONT", "-x", "NetworkManager"]);
+        lab.must("pkill", &["-CONT", "-x", lab.process()]);
         println!(
             "    probe: {} after {} s; join: {} after {} s",
             probe.map_or_else(WifiFault::name, |()| "ok"),
@@ -934,6 +1520,7 @@ mod lab {
 
     pub fn main() {
         let mut script = None;
+        let mut service = Service::NetworkManager;
         let mut rule = None;
         let mut only: Vec<String> = Vec::new();
         let mut list = false;
@@ -942,6 +1529,13 @@ mod lab {
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--lab" => script = args.next(),
+                "--service" => {
+                    service = match args.next().as_deref() {
+                        Some("network-manager") => Service::NetworkManager,
+                        Some("wpa-supplicant") => Service::WpaSupplicant,
+                        _ => refuse("--service takes network-manager or wpa-supplicant"),
+                    };
+                }
                 "--rule" => rule = args.next().map(PathBuf::from),
                 "--only" => only.extend(args.next()),
                 "--list" => list = true,
@@ -984,13 +1578,15 @@ mod lab {
         };
         let lab = Arc::new(Lab {
             script,
+            service,
             rule,
             station,
             root,
             aps: Mutex::new(Vec::new()),
         });
         println!(
-            "host_wifi_lab: interface {}, as {}",
+            "host_wifi_lab: {}, interface {}, as {}",
+            lab.backend().name(),
             lab.station,
             if root { "root" } else { "an unprivileged user" }
         );
@@ -1033,7 +1629,9 @@ mod lab {
             report(name, begun, result.map_err(|panic| message(&*panic)));
         }
         for (name, case) in LAB_CASES {
-            if !wanted(name) {
+            if !wanted(name)
+                || (name.starts_with(ONLY_WPA) && lab.service != Service::WpaSupplicant)
+            {
                 continue;
             }
             let begun = Instant::now();

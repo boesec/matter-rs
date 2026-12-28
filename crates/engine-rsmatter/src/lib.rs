@@ -1179,6 +1179,20 @@
 //! reported as a wrong password, and together with rs-matter's Wi-Fi list the password
 //! would be written to the store of the node.
 //!
+//! **`wpa_supplicant`** (feature `host-wifi-wpa`, Linux): [`WpaSupplicantWifi`] is the
+//! backend for hosts whose Wi-Fi `wpa_supplicant` runs by itself, over its D-Bus
+//! interface. Its networks carry a mark of their own (`id_str="matter-rs-wifi"`), and no
+//! other network is changed or removed. A trial lives in the memory of `wpa_supplicant`
+//! only; its configuration file is written when a commissioning completed. It assigns no
+//! address: the DHCP client that serves the interface does. Hosts it cannot set up
+//! soundly are named and left alone: a `wpa_supplicant` without D-Bus interface, without
+//! a configuration file it may write, or one that does not have the interface, and hosts
+//! run by `iwd` or `ConnMan`.
+//!
+//! **Both** (the two features together): [`AutoWifi`] works through `NetworkManager`
+//! where that manages the Wi-Fi interface and through `wpa_supplicant` otherwise, and
+//! never through both.
+//!
 //! **What it costs** (the example `onoff_node`, x86-64, `release-small`): 2 975 952 bytes
 //! without the features, 3 200 more than before the node could start without a network;
 //! 3 114 576 with `host-wifi` and no backend; 4 121 280 with `host-wifi-nm`, most of it the
@@ -1474,6 +1488,17 @@ mod handshakes_on_rsmatter;
 mod hold;
 #[cfg(feature = "host-wifi")]
 mod host_wifi;
+#[cfg(all(
+    feature = "host-wifi-nm",
+    feature = "host-wifi-wpa",
+    target_os = "linux"
+))]
+mod host_wifi_auto;
+#[cfg(all(
+    any(feature = "host-wifi-nm", feature = "host-wifi-wpa"),
+    target_os = "linux"
+))]
+mod host_wifi_dbus;
 #[cfg(all(feature = "host-wifi-nm", target_os = "linux"))]
 mod host_wifi_nm;
 #[cfg(all(
@@ -1483,6 +1508,8 @@ mod host_wifi_nm;
     feature = "ble-transport"
 ))]
 mod host_wifi_on_rsmatter;
+#[cfg(all(feature = "host-wifi-wpa", target_os = "linux"))]
+mod host_wifi_wpa;
 #[cfg(any(feature = "ble-advertise", feature = "host-wifi"))]
 mod hostnet;
 mod matter;
@@ -1521,8 +1548,16 @@ pub use controller::attestation::{
 };
 pub use engine::{DEFAULT_ENDPOINT_CAPACITY, DEFAULT_RESPONSE_TIMEOUT, RsMatterEngine};
 pub use error::{Error, RsMatterError};
+#[cfg(all(
+    feature = "host-wifi-nm",
+    feature = "host-wifi-wpa",
+    target_os = "linux"
+))]
+pub use host_wifi_auto::AutoWifi;
 #[cfg(all(feature = "host-wifi-nm", target_os = "linux"))]
 pub use host_wifi_nm::NetworkManagerWifi;
+#[cfg(all(feature = "host-wifi-wpa", target_os = "linux"))]
+pub use host_wifi_wpa::WpaSupplicantWifi;
 #[doc(hidden)]
 pub use node::fuzz_stored_subscriptions;
 #[cfg(feature = "ble-advertise")]

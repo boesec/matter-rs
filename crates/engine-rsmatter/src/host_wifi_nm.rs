@@ -68,19 +68,18 @@
 //!
 //! A host without `NetworkManager` whose Wi-Fi is run by `wpa_supplicant` alone is named
 //! as such ([`WifiFault::NotSupported`]), where a `NetworkManager` that is not there yet is
-//! "service unreachable" and asked again.
+//! "service unreachable" and asked again. Such a host is set up by the backend for
+//! `wpa_supplicant`, and the backend that chooses between the two takes it by itself.
 //!
 //! Limits: a password that is not UTF-8 cannot be handed to `NetworkManager` and is
 //! refused as unsupported security, as are WEP and enterprise networks; a password for a
 //! network that takes none is refused instead of joining an open network of that name; the
 //! Wi-Fi radio is not switched on.
 
-use std::collections::{HashMap, VecDeque};
-use std::future::{Future, poll_fn};
+use std::collections::HashMap;
+use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::{Context, Poll, Waker};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_io::Timer;
@@ -94,10 +93,15 @@ use rs_matter::utils::zbus::message::Type;
 use rs_matter::utils::zbus::{
     self, Connection, MatchRule, Message, MessageStream, OwnedObjectPath, OwnedVariant, Variant,
 };
-use zruntime::SharedRuntime;
 
 #[cfg(test)]
-mod fake;
+use crate::host_wifi_dbus::whole_seconds;
+use crate::host_wifi_dbus::{
+    self as dbus, Job, Queued, Shared, Slot, Times, band_and_channel, error_name, lock, within,
+};
+
+#[cfg(test)]
+pub(crate) mod fake;
 #[cfg(test)]
 mod tests;
 
@@ -158,48 +162,6 @@ const CAP_FREQ_2GHZ: u32 = 0x400;
 const CAP_FREQ_5GHZ: u32 = 0x800;
 const CAP_FREQ_6GHZ: u32 = 0x1000;
 
-/// How long the backend waits, and how often it looks.
-#[derive(Debug, Clone, Copy)]
-struct Times {
-    /// For the answer to one call.
-    call: Duration,
-    /// For a join, from the call of the node to the address on the network.
-    /// `NetworkManager` itself waits 45 seconds for an address.
-    join: Duration,
-    /// For a scan.
-    scan: Duration,
-    /// How often the state of a join and the end of a scan are looked up.
-    look: Duration,
-}
-
-impl Times {
-    const DEFAULT: Self = Self {
-        call: Duration::from_secs(10),
-        join: Duration::from_secs(80),
-        scan: Duration::from_secs(20),
-        look: Duration::from_millis(500),
-    };
-
-    /// What a commissioner is told: the join and the calls around it.
-    fn limits(&self, bands: Vec<WifiBand>) -> WifiLimits {
-        WifiLimits {
-            connect_time: whole_seconds(self.join + self.call),
-            scan_time: whole_seconds(self.scan + self.call),
-            bands,
-        }
-    }
-}
-
-/// `time` in whole seconds, rounded up, at least 1 and at most 255.
-fn whole_seconds(time: Duration) -> Duration {
-    let seconds = time.as_secs() + u64::from(time.subsec_nanos() > 0);
-    Duration::from_secs(seconds.clamp(1, 255))
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 /// What went wrong with a call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Trouble {
@@ -221,17 +183,6 @@ impl From<Trouble> for WifiFault {
 impl From<WifiFault> for Trouble {
     fn from(fault: WifiFault) -> Self {
         Self::Fault(fault)
-    }
-}
-
-/// The name of a D-Bus error, or what kind of error it is: what is logged of it. The text
-/// of an error is left out, because `NetworkManager` may quote a setting in it.
-fn error_name(error: &zbus::Error) -> String {
-    match error {
-        zbus::Error::MethodError(name, _, _) => name.to_string(),
-        zbus::Error::InputOutput(_) => String::from("input/output"),
-        zbus::Error::Failure(_) => String::from("failure"),
-        _ => String::from("other"),
     }
 }
 
@@ -330,21 +281,6 @@ fn rssi_of(strength: u8) -> i8 {
     i8::try_from(dbm).unwrap_or(i8::MIN)
 }
 
-/// The band and the channel of a frequency in MHz; channel 0 for one that is no Wi-Fi
-/// channel.
-fn band_and_channel(frequency: u32) -> (WifiBand, u16) {
-    let channel = |first: u32| u16::try_from((frequency - first) / 5).unwrap_or(0);
-    match frequency {
-        2484 => (WifiBand::Band2G4, 14),
-        2412..=2472 => (WifiBand::Band2G4, channel(2407)),
-        5160..=5885 => (WifiBand::Band5G, channel(5000)),
-        5955..=7115 => (WifiBand::Band6G, channel(5950)),
-        4000..=5924 => (WifiBand::Band5G, 0),
-        5925.. => (WifiBand::Band6G, 0),
-        _ => (WifiBand::Band2G4, 0),
-    }
-}
-
 fn bssid_of(text: &str) -> [u8; 6] {
     let mut bssid = [0; 6];
     for (byte, part) in bssid.iter_mut().zip(text.split(':')) {
@@ -393,96 +329,6 @@ struct Own {
     ssid: Vec<u8>,
 }
 
-/// One-shot answer of the worker to a caller.
-struct Slot<T> {
-    state: Mutex<(Option<T>, Option<Waker>)>,
-    /// The caller does not wait any more.
-    given_up: AtomicBool,
-}
-
-impl<T> Slot<T> {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            state: Mutex::new((None, None)),
-            given_up: AtomicBool::new(false),
-        })
-    }
-
-    fn answer(&self, answer: T) {
-        let mut state = lock(&self.state);
-        state.0 = Some(answer);
-        let waiter = state.1.take();
-        drop(state);
-        if let Some(waiter) = waiter {
-            waiter.wake();
-        }
-    }
-
-    fn given_up(&self) -> bool {
-        self.given_up.load(Ordering::SeqCst)
-    }
-}
-
-type Done = Arc<Slot<Result<(), WifiFault>>>;
-
-enum Job {
-    Probe(Done),
-    Rights(Arc<Slot<Vec<String>>>),
-    Scan(
-        Option<Vec<u8>>,
-        Arc<Slot<Result<Vec<WifiNetwork>, WifiFault>>>,
-    ),
-    Connect(WifiCredentials, Done),
-    Commit(Done),
-    Revert(Done),
-    Forget(Done),
-    Joined(Arc<Slot<Result<Option<JoinedWifi>, WifiFault>>>),
-}
-
-#[derive(Default)]
-struct Jobs {
-    queue: VecDeque<Job>,
-    waiter: Option<Waker>,
-    ended: bool,
-}
-
-/// What the backend and its worker share.
-struct Shared {
-    jobs: Mutex<Jobs>,
-    /// Whether the worker runs.
-    running: Mutex<bool>,
-    /// The bands of the Wi-Fi device, as the last probe found them.
-    bands: Mutex<Vec<WifiBand>>,
-}
-
-impl Shared {
-    fn push(&self, job: Job) {
-        let mut jobs = lock(&self.jobs);
-        jobs.queue.push_back(job);
-        let waiter = jobs.waiter.take();
-        drop(jobs);
-        if let Some(waiter) = waiter {
-            waiter.wake();
-        }
-    }
-
-    /// The next job; `None` once the backend is gone and everything it asked for is done.
-    async fn next(&self) -> Option<Job> {
-        poll_fn(|context| {
-            let mut jobs = lock(&self.jobs);
-            if let Some(job) = jobs.queue.pop_front() {
-                return Poll::Ready(Some(job));
-            }
-            if jobs.ended {
-                return Poll::Ready(None);
-            }
-            jobs.waiter = Some(context.waker().clone());
-            Poll::Pending
-        })
-        .await
-    }
-}
-
 /// Where the backend finds `NetworkManager`, and what it uses there.
 #[derive(Clone)]
 struct Setup {
@@ -521,11 +367,7 @@ impl NetworkManagerWifi {
                 interface: None,
                 times: Times::DEFAULT,
             },
-            shared: Arc::new(Shared {
-                jobs: Mutex::new(Jobs::default()),
-                running: Mutex::new(false),
-                bands: Mutex::new(vec![WifiBand::Band2G4]),
-            }),
+            shared: Shared::new(),
         }
     }
 
@@ -542,7 +384,7 @@ impl NetworkManagerWifi {
     pub fn on_bus(mut self, address: impl Into<String>) -> Self {
         let address = address.into();
         #[cfg(test)]
-        only_a_bus_of_a_test(&address);
+        dbus::only_a_bus_of_a_test(&address);
         self.setup.bus = Some(address);
         self
     }
@@ -553,125 +395,38 @@ impl NetworkManagerWifi {
         self.setup.times = times;
         self
     }
-
-    /// Hands `job` to the worker, which is started when it is first needed. `false` when
-    /// there is no worker to be had.
-    fn submit(&self, job: Job) -> bool {
-        let mut running = lock(&self.shared.running);
-        if !*running {
-            let worker = Worker {
-                setup: self.setup.clone(),
-                shared: Arc::clone(&self.shared),
-                connection: None,
-                previous: None,
-                told_supplicant: false,
-            };
-            match SharedRuntime::current() {
-                Ok(runtime) => {
-                    runtime.spawn("matter-rs-host-wifi", worker.run()).detach();
-                    *running = true;
-                }
-                Err(error) => {
-                    log::warn!("cannot run the task that sets up the Wi-Fi of the host: {error}");
-                    return false;
-                }
-            }
-        }
-        drop(running);
-        self.shared.push(job);
-        true
-    }
-
-    /// Asks the worker for something. `failed` is the answer when there is no worker.
-    fn ask<T: Send + 'static>(
-        &self,
-        failed: T,
-        job: impl FnOnce(Arc<Slot<T>>) -> Job,
-    ) -> Asked<'_, T> {
-        let slot = Slot::new();
-        Asked {
-            backend: self,
-            job: Some(job(Arc::clone(&slot))),
-            slot,
-            failed: Some(failed),
-            done: false,
-            take_back: false,
-        }
-    }
 }
 
 impl Drop for NetworkManagerWifi {
     /// The worker ends once it has done what was asked.
     fn drop(&mut self) {
-        let mut jobs = lock(&self.shared.jobs);
-        jobs.ended = true;
-        let waiter = jobs.waiter.take();
-        drop(jobs);
-        if let Some(waiter) = waiter {
-            waiter.wake();
-        }
+        dbus::end(&self.shared);
     }
 }
 
-/// A call that waits for the worker. The worker does what was asked whether or not this
-/// is waited for, once it was polled.
-struct Asked<'a, T> {
-    backend: &'a NetworkManagerWifi,
-    slot: Arc<Slot<T>>,
-    /// The job, until it is handed to the worker.
-    job: Option<Job>,
-    failed: Option<T>,
-    /// Whether the caller has its answer.
-    done: bool,
-    /// Whether a call that is given up is taken back.
-    take_back: bool,
-}
+impl Queued for NetworkManagerWifi {
+    fn shared(&self) -> &Arc<Shared> {
+        &self.shared
+    }
 
-impl<T> Asked<'_, T> {
-    fn taken_back_when_given_up(mut self) -> Self {
-        self.take_back = true;
-        self
+    fn worker(&self) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        let worker = Worker {
+            setup: self.setup.clone(),
+            shared: Arc::clone(&self.shared),
+            connection: None,
+            previous: None,
+            told_supplicant: false,
+        };
+        Box::pin(worker.run())
     }
 }
 
-// Nothing in it is pinned: the answer is moved out of the slot.
-impl<T> Unpin for Asked<'_, T> {}
-
-impl<T> Future for Asked<'_, T> {
-    type Output = T;
-
-    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<T> {
-        let asked = &mut *self;
-        if let Some(job) = asked.job.take()
-            && !asked.backend.submit(job)
-        {
-            asked.done = true;
-            if let Some(failed) = asked.failed.take() {
-                return Poll::Ready(failed);
-            }
-        }
-        let mut state = lock(&asked.slot.state);
-        if let Some(answer) = state.0.take() {
-            drop(state);
-            asked.done = true;
-            return Poll::Ready(answer);
-        }
-        state.1 = Some(context.waker().clone());
-        Poll::Pending
-    }
-}
-
-impl<T> Drop for Asked<'_, T> {
-    /// A call nobody waits for any more: the worker is told, and a join is taken back
-    /// whether the worker was still at it or had just answered.
-    fn drop(&mut self) {
-        if self.done || self.job.is_some() {
-            return;
-        }
-        self.slot.given_up.store(true, Ordering::SeqCst);
-        if self.take_back {
-            self.backend.shared.push(Job::Revert(Slot::new()));
-        }
+impl NetworkManagerWifi {
+    /// Whether `NetworkManager` is there and manages the Wi-Fi interface: `Ok(false)` when
+    /// it leaves the interface to somebody else or has none.
+    #[cfg_attr(not(feature = "host-wifi-wpa"), allow(dead_code))]
+    pub(crate) fn runs(&self) -> BoxFuture<'_, Result<bool, WifiFault>> {
+        Box::pin(dbus::ask(self, Err(WifiFault::Failed), Job::Runs))
     }
 }
 
@@ -685,20 +440,22 @@ impl HostWifi for NetworkManagerWifi {
     }
 
     fn probe(&self) -> BoxFuture<'_, Result<(), WifiFault>> {
-        Box::pin(self.ask(Err(WifiFault::Failed), Job::Probe))
+        Box::pin(dbus::ask(self, Err(WifiFault::Failed), Job::Probe))
     }
 
     fn missing_rights(&self) -> BoxFuture<'_, Vec<String>> {
-        Box::pin(self.ask(Vec::new(), Job::Rights))
+        Box::pin(dbus::ask(self, Vec::new(), Job::Rights))
     }
 
     fn scan(&self, ssid: Option<Vec<u8>>) -> BoxFuture<'_, Result<Vec<WifiNetwork>, WifiFault>> {
-        Box::pin(self.ask(Err(WifiFault::Failed), |slot| Job::Scan(ssid, slot)))
+        Box::pin(dbus::ask(self, Err(WifiFault::Failed), |slot| {
+            Job::Scan(ssid, slot)
+        }))
     }
 
     fn connect(&self, credentials: WifiCredentials) -> BoxFuture<'_, Result<(), WifiFault>> {
         Box::pin(
-            self.ask(Err(WifiFault::Failed), |slot| {
+            dbus::ask(self, Err(WifiFault::Failed), |slot| {
                 Job::Connect(credentials, slot)
             })
             .taken_back_when_given_up(),
@@ -706,48 +463,20 @@ impl HostWifi for NetworkManagerWifi {
     }
 
     fn commit(&self) -> BoxFuture<'_, Result<(), WifiFault>> {
-        Box::pin(self.ask(Err(WifiFault::Failed), Job::Commit))
+        Box::pin(dbus::ask(self, Err(WifiFault::Failed), Job::Commit))
     }
 
     fn revert(&self) -> BoxFuture<'_, Result<(), WifiFault>> {
-        Box::pin(self.ask(Err(WifiFault::Failed), Job::Revert))
+        Box::pin(dbus::ask(self, Err(WifiFault::Failed), Job::Revert))
     }
 
     fn forget(&self) -> BoxFuture<'_, Result<(), WifiFault>> {
-        Box::pin(self.ask(Err(WifiFault::Failed), Job::Forget))
+        Box::pin(dbus::ask(self, Err(WifiFault::Failed), Job::Forget))
     }
 
     fn joined(&self) -> BoxFuture<'_, Result<Option<JoinedWifi>, WifiFault>> {
-        Box::pin(self.ask(Err(WifiFault::Failed), Job::Joined))
+        Box::pin(dbus::ask(self, Err(WifiFault::Failed), Job::Joined))
     }
-}
-
-/// In the tests of this crate a bus is a socket a test made in the temporary directory,
-/// and nothing else.
-#[cfg(test)]
-fn only_a_bus_of_a_test(address: &str) {
-    let own = format!("unix:path={}/mrs-nm-", std::env::temp_dir().display());
-    assert!(
-        address.starts_with(&own),
-        "a test names a bus that is not its own"
-    );
-}
-
-/// The system bus.
-#[cfg(not(test))]
-async fn system_bus() -> zbus::Result<Connection> {
-    Connection::system().await
-}
-
-/// The tests of this crate have no way to the system bus: the network service of the
-/// machine they run on is somebody's network. A backend that was given no bus of a test
-/// finds no service.
-#[cfg(test)]
-#[allow(clippy::unused_async)]
-async fn system_bus() -> zbus::Result<Connection> {
-    Err(zbus::Error::Failure(String::from(
-        "org.freedesktop.DBus.Error.ServiceUnknown: tests do not use the system bus",
-    )))
 }
 
 /// The task that does what the backend is asked for, one call after the other.
@@ -778,9 +507,9 @@ impl Worker {
                 Job::Revert(slot) => slot.answer(self.revert().await),
                 Job::Forget(slot) => slot.answer(self.forget().await),
                 Job::Joined(slot) => slot.answer(self.joined().await),
+                Job::Runs(slot) => slot.answer(self.runs().await),
             }
         }
-        *lock(&self.shared.running) = false;
     }
 
     /// `NetworkManager` on the bus; the connection is made when it is first needed and
@@ -794,17 +523,7 @@ impl Worker {
                 times: self.setup.times,
             });
         }
-        let connecting = async {
-            match &self.setup.bus {
-                None => system_bus().await,
-                Some(address) => {
-                    zbus::connection::Builder::address(address.as_str())
-                        .build()
-                        .await
-                }
-            }
-        };
-        let connection = within(self.setup.times.call, connecting)
+        let connection = dbus::connect(self.setup.bus.as_deref(), self.setup.times.call)
             .await
             .ok_or(WifiFault::ServiceUnreachable)?
             .map_err(|error| {
@@ -832,8 +551,8 @@ impl Worker {
                     if !core::mem::replace(&mut self.told_supplicant, true) {
                         log::warn!(
                             "the Wi-Fi of this host is run by wpa_supplicant without \
-                             NetworkManager; this build sets up Wi-Fi through NetworkManager \
-                             only"
+                             NetworkManager; the backend for NetworkManager cannot set it up, \
+                             the one for wpa_supplicant can"
                         );
                     }
                     WifiFault::NotSupported
@@ -849,6 +568,19 @@ impl Worker {
             *lock(&self.shared.bands) = bands;
         }
         Ok(())
+    }
+
+    /// Whether `NetworkManager` manages the Wi-Fi interface.
+    async fn runs(&mut self) -> Result<bool, WifiFault> {
+        let nm = self.nm().await?;
+        match nm.device(self.setup.interface.as_deref()).await {
+            Ok(device) => {
+                let managed = nm.property(device.as_str(), DEVICE, "Managed").await?;
+                Ok(bool::try_from(managed).unwrap_or(true))
+            }
+            Err(Trouble::Fault(WifiFault::NoInterface)) => Ok(false),
+            Err(trouble) => Err(trouble.into()),
+        }
     }
 
     async fn missing_rights(&mut self) -> Vec<String> {
@@ -1147,15 +879,6 @@ async fn why(states: &mut MessageStream, heard: Option<u32>) -> WifiFault {
         }
     }
     reason.map_or(WifiFault::Failed, reason_fault)
-}
-
-/// `future`, or `None` when it takes longer than `time`.
-async fn within<T>(time: Duration, future: impl Future<Output = T>) -> Option<T> {
-    or(async { Some(future.await) }, async {
-        Timer::after(time).await;
-        None
-    })
-    .await
 }
 
 /// Calls a method of `NetworkManager` and waits for the answer, for as long as a call may
