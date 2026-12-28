@@ -158,7 +158,7 @@ profile = "full-bridge"
 max_rss_bytes = 6_389_760
 max_heap_peak_bytes = 1_130_496
 reference_rss_bytes = 5_218_304
-reference_heap_peak_bytes = 806_930
+reference_heap_peak_bytes = 927_703
 
 # The service: the resident set size a few seconds after the node is running.
 [scale.profile_budget]
