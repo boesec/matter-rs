@@ -37,6 +37,9 @@
 //! - **Other administrators** ([`admin`]): what removing another administrator from a device
 //!   needs before the device is told: a confirmation that names the entry by more than its
 //!   index, a list read just now, and that the entry is not the controller's own.
+//! - **Groups** ([`groups`], Cargo feature `groups`): groups of endpoints of the
+//!   controller's nodes that one message switches: what every member device is to have
+//!   against what it was given, the steps that give and take it, and the record of both.
 //! - **Thread networks** ([`thread`], Cargo feature `thread`): the datasets of the Thread
 //!   networks the operator imported, kept as secrets, the border routers that announce
 //!   themselves, and why a device that joined a Thread network is not reached.
@@ -82,6 +85,8 @@ pub mod admin;
 pub mod attestation;
 pub mod backoff;
 mod error;
+#[cfg(feature = "groups")]
+pub mod groups;
 mod node_id;
 pub mod registry;
 pub mod subscription;

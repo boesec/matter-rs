@@ -16,6 +16,9 @@ std = ["matter-rs-engine/std", "thiserror/std"]
 # imported, the reader of the border routers' announcements and the reasons a device on a
 # Thread network is not reached. Off by default; without it nothing of it is compiled.
 thread = []
+# Groups of commissioned devices: their list with what each member device is to have and
+# was given, and the steps on a device. Off by default; without it nothing of it is compiled.
+groups = []
 
 [dependencies]
 # The controller contract of the facade is a feature of the facade, off by default.
@@ -31,3 +34,7 @@ proptest = { workspace = true }
 
 [lints]
 workspace = true
+
+[[test]]
+name = "groups"
+required-features = ["groups"]

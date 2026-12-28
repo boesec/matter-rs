@@ -1,6 +1,6 @@
 [package]
 name = "matter-rs-controller-fuzz"
-description = "Fuzz targets of the readers of the node registry's stored records, run with cargo-fuzz."
+description = "Fuzz targets of the readers of the controller's stored records, run with cargo-fuzz."
 version = "0.0.0"
 edition = "2024"
 license = "Apache-2.0"
@@ -11,7 +11,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-matter-rs-controller = { path = "..", features = ["thread"] }
+matter-rs-controller = { path = "..", features = ["thread", "groups"] }
 
 # A workspace of its own: the fuzz crate needs a nightly toolchain and libFuzzer, so it stays
 # out of the main workspace (which also lists it under `exclude`). See
@@ -29,6 +29,13 @@ bench = false
 [[bin]]
 name = "thread_readers"
 path = "fuzz_targets/thread_readers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "group_records"
+path = "fuzz_targets/group_records.rs"
 test = false
 doc = false
 bench = false
