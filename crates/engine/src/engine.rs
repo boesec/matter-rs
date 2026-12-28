@@ -93,9 +93,12 @@
 //!   commissioner that is connected over Bluetooth when the host gets its network is
 //!   served to the end of its connection. A host that loses its network while a window is
 //!   open is advertised again. "Has a network" is said of the interface the node was told
-//!   to use, or of any when it was told none. The text of the QR code names Bluetooth
-//!   beside the network exactly on a node that was told to advertise; the manual code is
-//!   the same on every node. Bluetooth is never needed: an adapter that is missing,
+//!   to use, or of any that can be the network of a host when it was told none. The text
+//!   of the QR code names Bluetooth beside the network exactly while the node would be
+//!   advertised there: on a node that was told to advertise and whose host has no
+//!   network. A commissioner that reads Bluetooth in a code looks there first, and a node
+//!   on a network is not there. The code a node gives therefore follows the network of
+//!   its host; the manual code is the same on every node. Bluetooth is never needed: an adapter that is missing,
 //!   switched off or lost while the window is open changes nothing about the window or
 //!   about pairing over the network, [`Running::bluetooth_advertising`] says why nothing is
 //!   advertised, and the engine looks again by itself until the adapter is back. A node
@@ -374,7 +377,8 @@ pub trait Running: Send + Sync {
     /// The pairing information a commissioner needs: QR code text and manual pairing code.
     ///
     /// Both are secrets (they encode the passcode). Where they are shown is a deliberate
-    /// `expose()` at that one place.
+    /// `expose()` at that one place. The text of the QR code names Bluetooth only while the
+    /// node would be advertised there, so it is asked for when it is shown, not kept.
     ///
     /// # Errors
     ///

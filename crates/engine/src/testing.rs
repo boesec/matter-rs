@@ -1273,7 +1273,7 @@ impl State {
                 .to_string(),
         };
         let discriminator = identity.discriminator;
-        let bluetooth = if self.advertise {
+        let bluetooth = if self.advertise && !self.host_has_network() {
             FAKE_BLUETOOTH_MARK
         } else {
             ""

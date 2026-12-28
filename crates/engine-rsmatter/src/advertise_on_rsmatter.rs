@@ -149,6 +149,16 @@ fn the_qr_code_names_bluetooth_only_where_the_node_advertises() {
     assert_eq!(said.qr_text.expose(), plain.qr_text.expose());
     assert_eq!(state(&*node), BluetoothAdvertising::Off);
     block_on(node.stop()).unwrap();
+
+    // A node that was told to advertise and whose host has a network is not on the air,
+    // and its code does not send a commissioner there.
+    let engine = crate::contract_on_rsmatter::engine()
+        .with_beacon(FakeBeacon::new() as Arc<dyn crate::ble::Beacon>)
+        .with_host_network(Arc::new(|| true));
+    let node = start(&engine, Arc::new(MemoryStorage::new()));
+    let said = block_on(node.pairing_info()).unwrap();
+    assert_eq!(said.qr_text.expose(), plain.qr_text.expose());
+    block_on(node.stop()).unwrap();
 }
 
 /// A node that was asked to advertise and has nothing to advertise with says why, such as

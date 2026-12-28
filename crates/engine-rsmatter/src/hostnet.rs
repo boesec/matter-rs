@@ -3,8 +3,10 @@
 //! Two things go by it: a node is advertised over Bluetooth only while its host has no
 //! network, and a node that sets up the Wi-Fi of its host offers that only then. The host
 //! has a network when the interface the node is told to use has an address of an enabled
-//! IP family, or any interface but the loopback when it is told none: exactly when the
-//! node would find an interface to announce itself on.
+//! IP family, or, when it is told none, any interface that can be the network of a host:
+//! a piece of hardware or something built on one, or the interface a default route leads
+//! through. The bridges of container and virtual-machine runtimes, which have addresses on
+//! every host that runs them, are no network.
 //!
 //! The answer is read when the node starts and then at an interval: the one the node
 //! reads its addresses at while the host has a network, a shorter one while it has none,
@@ -20,7 +22,7 @@ use rs_matter::utils::futures::select;
 use rs_matter::utils::sync::blocking::raw::NoopRawMutex;
 
 use crate::addresses::Interfaces;
-use crate::network::choose_interface;
+use crate::network::has_network;
 
 /// Wakes a job of the engine thread, which is the only thread that uses it.
 type Notification = rs_matter::utils::sync::Notification<NoopRawMutex>;
@@ -51,7 +53,7 @@ impl HostNetwork {
             Arc::new(move || {
                 // A list that cannot be read says nothing; the node then goes on as a
                 // node on a network, which is what it was before it looked.
-                source().map_or(true, |list| choose_interface(&config, &list).is_ok())
+                source().map_or(true, |list| has_network(&config, &list))
             })
         });
         let millis = |time: std::time::Duration| {
@@ -148,8 +150,8 @@ mod tests {
         }
     }
 
-    /// A host has a network when any interface but the loopback has an address, for a
-    /// node that is told none; a list that cannot be read changes nothing.
+    /// A host has a network when an interface that can be its network has an address,
+    /// for a node that is told none; a list that cannot be read changes nothing.
     #[test]
     fn any_interface_with_an_address_is_a_network() {
         let list = Arc::new(Mutex::new(Some(vec![interface("lo", true)])));
@@ -167,6 +169,18 @@ mod tests {
         *list.lock().unwrap() = Some(Vec::new());
         host.look();
         assert!(!host.online());
+
+        // The bridge of a container runtime is no network, with or without the loopback.
+        let bridge = SystemInterface {
+            dead_end: true,
+            ..interface("docker0", false)
+        };
+        *list.lock().unwrap() = Some(vec![interface("lo", true), bridge.clone()]);
+        host.look();
+        assert!(!host.online(), "a bridge without a way out is a network");
+        *list.lock().unwrap() = Some(vec![bridge, interface("wlan0", false)]);
+        host.look();
+        assert!(host.online());
     }
 
     /// For a node that is told an interface, only that one counts.

@@ -252,7 +252,8 @@ pub fn bluetooth_adapter_that_is_lost_is_named_and_comes_back(eut: &dyn EngineUn
 /// host", the network: a node whose host has a network is not advertised and says why,
 /// and its window is open as ever; when the host loses the network the node is advertised,
 /// and when the network is back it is taken off the air. Without a window the network of
-/// the host changes nothing.
+/// the host changes nothing. The text of the QR code names Bluetooth while the host has
+/// no network, and only then.
 pub fn bluetooth_advertising_follows_the_network_of_the_host(eut: &dyn EngineUnderTest) {
     let Some(fixture) = eut.advertising() else {
         return;
@@ -270,6 +271,14 @@ pub fn bluetooth_advertising_follows_the_network_of_the_host(eut: &dyn EngineUnd
     expect_state(eut, &*node, BluetoothAdvertising::NotNeeded);
     assert_eq!(air.advertised(), None);
     assert_eq!(run(eut, node.commissioning_state()), Ok(window_open));
+    let names_bluetooth = || {
+        let code = run(eut, node.pairing_info()).expect("pairing data");
+        air.names_bluetooth(code.qr_text.expose())
+    };
+    assert!(
+        !names_bluetooth(),
+        "the QR code of a node on a network names Bluetooth, where nothing is advertised"
+    );
 
     // The network goes and comes back while the window is open.
     air.set_host_network(false);
@@ -277,11 +286,16 @@ pub fn bluetooth_advertising_follows_the_network_of_the_host(eut: &dyn EngineUnd
     expect_air(eut, air, "the host lost its network", |seen| {
         seen == Some(own)
     });
+    assert!(
+        names_bluetooth(),
+        "the QR code of a node that is advertised does not name Bluetooth"
+    );
     air.set_host_network(true);
     expect_state(eut, &*node, BluetoothAdvertising::NotNeeded);
     expect_air(eut, air, "the host has a network again", |seen| {
         seen.is_none()
     });
+    assert!(!names_bluetooth(), "the QR code still names Bluetooth");
     assert_eq!(run(eut, node.commissioning_state()), Ok(window_open));
 
     // An adapter nobody uses is nobody's business.

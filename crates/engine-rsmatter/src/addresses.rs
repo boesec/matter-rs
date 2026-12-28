@@ -81,6 +81,21 @@ impl Default for Interfaces {
 }
 
 impl Interfaces {
+    /// The same interfaces without those that cannot be the network of the host: what a
+    /// node chooses from that waits for its host to be given a network, and must not
+    /// settle on the bridge of a container runtime meanwhile.
+    #[cfg_attr(not(feature = "host-wifi"), allow(dead_code))]
+    pub(crate) fn uplinks_only(mut self) -> Self {
+        let all = self.source;
+        self.source = Arc::new(move || {
+            all().map(|mut list| {
+                list.retain(|interface| interface.loopback || interface.is_uplink());
+                list
+            })
+        });
+        self
+    }
+
     /// Picks the interface for `config` as the node starts.
     pub(crate) fn select(&self, config: &NetworkConfig) -> Result<InterfaceAddresses, Error> {
         let interfaces = (self.source)().map_err(|error| Error::InvalidIdentity {
@@ -281,6 +296,31 @@ mod tests {
 
     fn other() -> SystemInterface {
         interface("other", &[Ipv4Addr::new(198, 51, 100, 1)], &[LINK_LOCAL])
+    }
+
+    /// A node that waits for its host to be given a network chooses among the interfaces
+    /// that can be that network: the bridge of a container runtime is not there for it,
+    /// before or after the network came. Without the restriction the choice is the old one.
+    #[test]
+    fn a_node_that_waits_for_a_network_does_not_settle_on_a_dead_end() {
+        let bridge = SystemInterface {
+            dead_end: true,
+            ..interface("docker0", &[Ipv4Addr::new(172, 17, 0, 1)], &[LINK_LOCAL])
+        };
+        let list = Arc::new(Mutex::new(vec![bridge.clone()]));
+        let read = Arc::clone(&list);
+        let all = Interfaces {
+            source: Arc::new(move || Ok(read.lock().unwrap().clone())),
+            ..Interfaces::default()
+        };
+        let config = NetworkConfig::default();
+        let uplinks = all.clone().uplinks_only();
+        assert_eq!(all.select(&config).unwrap().name, "docker0");
+        assert!(uplinks.select(&config).is_err(), "a dead end was chosen");
+
+        *list.lock().unwrap() = vec![bridge, lan(&[LINK_LOCAL])];
+        assert_eq!(all.select(&config).unwrap().name, "docker0");
+        assert_eq!(uplinks.select(&config).unwrap().name, "lan");
     }
 
     /// A watch on a list the test changes, with a clock the test moves.

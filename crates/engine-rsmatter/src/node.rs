@@ -250,14 +250,16 @@ fn advertising((): &OnAir) -> matter_rs_engine::BluetoothAdvertising {
     matter_rs_engine::BluetoothAdvertising::Off
 }
 
-/// The pairing information of the node: its QR code names Bluetooth where the node
-/// advertises there.
+/// The pairing information of the node: its QR code names Bluetooth while the node would
+/// be advertised there, which is while its host has no network. A commissioner that reads
+/// Bluetooth in a code looks there first, and finds nothing of a node on a network.
 #[cfg(feature = "ble-advertise")]
 fn pairing_info(
     identity: &NodeIdentity,
     air: &OnAir,
+    host: &HostSide,
 ) -> Result<matter_rs_engine::PairingInfo, crate::Error> {
-    if air.is_on() {
+    if air.is_on() && !host.network.online() {
         pairing::pairing_info_with_bluetooth(identity)
     } else {
         pairing::pairing_info_for(identity)
@@ -268,6 +270,7 @@ fn pairing_info(
 fn pairing_info(
     identity: &NodeIdentity,
     (): &OnAir,
+    _host: &HostSide,
 ) -> Result<matter_rs_engine::PairingInfo, crate::Error> {
     pairing::pairing_info_for(identity)
 }
@@ -376,6 +379,15 @@ fn run_node(
     let may_wait = host_wifi.is_some();
     #[cfg(not(feature = "host-wifi"))]
     let may_wait = false;
+    // Such a node, when it is told no interface, chooses among those that can be the
+    // network of its host: the bridge of a container runtime, which has an address
+    // before the host has a network, is not where it is looked for later. Every other
+    // node chooses as it always did.
+    let interfaces = if may_wait && network.interface.is_none() {
+        interfaces.uplinks_only()
+    } else {
+        interfaces
+    };
     let interface = match interfaces.select(&network) {
         Ok(interface) => Some(interface),
         Err(_) if may_wait => None,
@@ -1315,10 +1327,12 @@ async fn handle_request<C, B, T, K, R, S, const NS: usize, const NE: usize>(
             });
         }
         Request::PairingInfo(reply) => {
-            reply.complete(pairing_info(identity, air).map_err(|error| match error {
-                crate::Error::Engine(inner) => inner,
-                other => Error::Engine(other.to_string()),
-            }));
+            reply.complete(
+                pairing_info(identity, air, host).map_err(|error| match error {
+                    crate::Error::Engine(inner) => inner,
+                    other => Error::Engine(other.to_string()),
+                }),
+            );
         }
         Request::BluetoothAdvertising(reply) => reply.complete(Ok(advertising(air))),
         Request::HostWifi(reply) => reply.complete(Ok(host.wifi_state())),

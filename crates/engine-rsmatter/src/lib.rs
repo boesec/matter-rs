@@ -1038,8 +1038,13 @@
 //!
 //! **The node stays a node on Ethernet.** Its Network Commissioning cluster is the one for
 //! Ethernet as before, so a commissioner has no network to hand over. The QR code names
-//! Bluetooth beside the IP network ([`pairing_info_with_bluetooth`]); the manual code has no
-//! room for that. The passcode session runs over Bluetooth when the commissioner chooses
+//! Bluetooth beside the IP network ([`pairing_info_with_bluetooth`]) while the host has no
+//! network, which is while the node is advertised: a commissioner built on the SDK goes
+//! by what the code names and looks over Bluetooth first, where a node on a network is not
+//! to be found. So the code [`Running::pairing_info`](matter_rs_engine::Running::pairing_info)
+//! gives follows the network of the host, and a code that was read before the host got its
+//! network still pairs, over the network, with a commissioner that looks there as well. The
+//! manual code has no room for any of that. The passcode session runs over Bluetooth when the commissioner chooses
 //! that; rs-matter answers every message on the transport it came in on, so the
 //! commissioner decides when to go on over the network.
 //!
