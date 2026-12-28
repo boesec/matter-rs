@@ -1126,6 +1126,54 @@
 //! contains none of it: no D-Bus client is linked and no name of the Bluetooth service is
 //! in the binary.
 //!
+//! # The Wi-Fi of the host
+//!
+//! A node whose host is on no network is found by nobody over DNS-SD. With the feature
+//! `host-wifi` and a backend for the network service of the host
+//! ([`RsMatterEngine::with_host_wifi`], the contract is
+//! [`HostWifi`](matter_rs_engine::HostWifi)) such a node starts all the same, is found by
+//! radio (feature `ble-advertise`) and is handed a Wi-Fi network by the commissioner that
+//! pairs it, as any Wi-Fi device is. Off by default; a build without the feature has
+//! rs-matter's Ethernet handlers on its root endpoint, and a node that is given no backend
+//! is a node on Ethernet in a build with it, attribute for attribute.
+//!
+//! **What the node is follows the network of the host.** The node describes itself as a
+//! node on Wi-Fi (Network Commissioning with the Wi-Fi feature, no Ethernet diagnostics)
+//! exactly when it has a backend that can do its work and the host has no network, is on
+//! a trial, or is on a network a commissioner gave it. Otherwise it is a node on Ethernet.
+//! Whether the host has a network is judged by the interfaces the node may use
+//! (`[network]`), looked at every ten seconds, every two while there is none, and at once
+//! after the backend did something. A change of kind is told to subscribers as a change
+//! of the root endpoint. The node advertises over Bluetooth only while a commissioning
+//! window is open and the host has no network; a commissioner that is being served keeps
+//! its link when the network arrives.
+//!
+//! **One network, and the password stays out of rs-matter.** The node holds one network.
+//! What `AddOrUpdateWiFiNetwork` carries is decoded into a
+//! [`WifiCredentials`](matter_rs_engine::WifiCredentials), whose password is a secret, and
+//! kept in the memory of the engine until the fail-safe ends; rs-matter's own list is
+//! handed a placeholder. The store holds the name of the network only, and only once a
+//! commissioning completed. `ConnectNetwork` is one attempt of the backend: rs-matter's
+//! retries of a join that failed are answered with the result of the first.
+//!
+//! **The fail-safe decides.** A join is a trial of the backend. When the commissioning
+//! completes, the trial is committed; when the fail-safe runs out or the commissioner
+//! disarms it, the trial is taken back and the host is on what it was on before. What the
+//! fail-safe asks for is queued and done before the next command is looked at, so calls of
+//! the backend never overlap. When the last fabric is removed, the list of the node is
+//! emptied and the connection of the host stays: the host would otherwise be cut off from
+//! whoever administers it.
+//!
+//! **`NetworkManager`** (feature `host-wifi-nm`, Linux): [`NetworkManagerWifi`] is the
+//! backend for hosts whose network is run by `NetworkManager`, over D-Bus. It makes one
+//! connection profile of its own, recognised by a fixed identifier and the name
+//! `matter-rs-wifi`, and changes no other. rs-matter's own `NetworkManager` code
+//! (`rs-matter-dm/src/networks/wifi/nm.rs`) is not used: its profile has a random
+//! identifier and is removed when the object is dropped, it is written to disk before the
+//! join is known to work, the connection the host was on is not restored, every failure is
+//! reported as a wrong password, and together with rs-matter's Wi-Fi list the password
+//! would be written to the store of the node.
+//!
 //! # Session starts
 //!
 //! rs-matter answers every exchange a peer opens with one of a fixed number of handlers, and
@@ -1415,6 +1463,8 @@ mod handshakes_on_rsmatter;
 mod hold;
 #[cfg(feature = "host-wifi")]
 mod host_wifi;
+#[cfg(all(feature = "host-wifi-nm", target_os = "linux"))]
+mod host_wifi_nm;
 #[cfg(all(
     test,
     feature = "host-wifi",
@@ -1460,6 +1510,8 @@ pub use controller::attestation::{
 };
 pub use engine::{DEFAULT_ENDPOINT_CAPACITY, DEFAULT_RESPONSE_TIMEOUT, RsMatterEngine};
 pub use error::{Error, RsMatterError};
+#[cfg(all(feature = "host-wifi-nm", target_os = "linux"))]
+pub use host_wifi_nm::NetworkManagerWifi;
 #[doc(hidden)]
 pub use node::fuzz_stored_subscriptions;
 #[cfg(feature = "ble-advertise")]
