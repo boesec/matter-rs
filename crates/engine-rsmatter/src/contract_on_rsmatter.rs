@@ -145,6 +145,15 @@ impl EngineUnderTest for RsMatterUnderTest {
             .expect("an engine was handed out")
             .read_attribute(endpoint, cluster, attribute)
     }
+
+    fn data_version(&self, endpoint: EndpointId, cluster: ClusterId) -> Option<u32> {
+        self.last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .expect("an engine was handed out")
+            .data_version(endpoint, cluster)
+    }
 }
 
 matter_rs_engine::contract_tests!(RsMatterUnderTest::default());
@@ -222,6 +231,10 @@ mod with_controller {
             attribute: AttributeId,
         ) -> Option<Value> {
             self.0.read_attribute(endpoint, cluster, attribute)
+        }
+
+        fn data_version(&self, endpoint: EndpointId, cluster: ClusterId) -> Option<u32> {
+            self.0.data_version(endpoint, cluster)
         }
     }
 

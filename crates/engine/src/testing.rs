@@ -5,8 +5,9 @@
 //! [`FakeEngine::invoke`] and [`FakeEngine::write`] inject a command or a write and wait for the
 //! product's response, [`FakeEngine::read`] looks at the value the engine would report,
 //! [`FakeEngine::add_fabric`] and [`FakeEngine::set_commissioning_state`] simulate
-//! commissioning, and [`FakeEngine::attribute_log`] and [`FakeEngine::event_log`] record every
-//! attribute change and every emitted event, and [`FakeEngine::join_group`] with
+//! commissioning, [`FakeEngine::attribute_log`] and [`FakeEngine::event_log`] record every
+//! attribute value set and every emitted event, [`FakeEngine::data_version`] shows whether a
+//! value would be reported to subscribers, and [`FakeEngine::join_group`] with
 //! [`FakeEngine::invoke_group`] play a controller that forms a group and sends it a command.
 //! Capacity limits are configurable so that the error
 //! paths of a product can be tested.
@@ -157,6 +158,8 @@ struct State {
 struct Endpoint {
     description: EndpointDescription,
     values: BTreeMap<(ClusterId, AttributeId), Value>,
+    /// How often something was reported, per cluster with such a report.
+    data_versions: BTreeMap<ClusterId, u32>,
 }
 
 #[derive(Debug)]
@@ -490,6 +493,17 @@ impl FakeEngine {
         e.values.get(&(cluster, attribute)).cloned()
     }
 
+    /// The data version of a cluster the product described, or `None` when the node has no such
+    /// endpoint or cluster. It moves whenever subscribers would be told of a value of the
+    /// cluster, and is 0 when the endpoint is added.
+    #[must_use]
+    pub fn data_version(&self, endpoint: EndpointId, cluster: ClusterId) -> Option<u32> {
+        let state = self.shared.lock();
+        let endpoint = state.endpoints.get(&endpoint)?;
+        endpoint.description.cluster(cluster)?;
+        Some(endpoint.data_versions.get(&cluster).copied().unwrap_or(0))
+    }
+
     /// The endpoints the product has added, in id order.
     #[must_use]
     pub fn endpoints(&self) -> Vec<EndpointDescription> {
@@ -545,8 +559,9 @@ impl FakeEngine {
         Ok(())
     }
 
-    /// Every attribute change so far, in order: initial values are not logged, values set by
-    /// the product and accepted writes are.
+    /// Every attribute value set so far, in order: initial values are not logged, values set by
+    /// the product and accepted writes are, also those the attribute had already. Whether a
+    /// value is reported to subscribers shows in [`FakeEngine::data_version`].
     #[must_use]
     pub fn attribute_log(&self) -> Vec<AttributeValue> {
         self.shared.lock().attribute_log.clone()
@@ -788,6 +803,7 @@ impl State {
             Endpoint {
                 description,
                 values,
+                data_versions: BTreeMap::new(),
             },
         );
         Ok(())
@@ -846,12 +862,45 @@ impl State {
         }
     }
 
-    fn store_value(&mut self, value: AttributeValue) {
-        if let Some(e) = self.endpoints.get_mut(&value.endpoint) {
+    /// Stores a value and returns the one it replaces.
+    fn store_value(&mut self, value: AttributeValue) -> Option<Value> {
+        let replaced = self.endpoints.get_mut(&value.endpoint).and_then(|e| {
             e.values
-                .insert((value.cluster, value.attribute), value.value.clone());
-        }
+                .insert((value.cluster, value.attribute), value.value.clone())
+        });
         self.attribute_log.push(value);
+        replaced
+    }
+
+    /// Reports an attribute to the subscribers, of whom the data version is all there is.
+    fn report(&mut self, endpoint: EndpointId, cluster: ClusterId) {
+        if let Some(e) = self.endpoints.get_mut(&endpoint) {
+            *e.data_versions.entry(cluster).or_default() += 1;
+        }
+    }
+
+    /// Stores values the paths of which were checked and reports those that changed.
+    fn store_values(&mut self, values: Vec<AttributeValue>) {
+        // What a path had before the batch, which may name it more than once.
+        let mut before = BTreeMap::new();
+        for value in values {
+            let path = (value.endpoint, value.cluster, value.attribute);
+            let replaced = self.store_value(value);
+            before.entry(path).or_insert(replaced);
+        }
+        for ((endpoint, cluster, attribute), before) in before {
+            let now = self
+                .endpoints
+                .get(&endpoint)
+                .and_then(|e| e.values.get(&(cluster, attribute)));
+            let same = match (&before, now) {
+                (Some(before), Some(now)) => before.is_same_as(now),
+                _ => false,
+            };
+            if !same {
+                self.report(endpoint, cluster);
+            }
+        }
     }
 
     fn set_attributes(&mut self, values: Vec<AttributeValue>) -> Result<(), Error> {
@@ -859,9 +908,7 @@ impl State {
         for v in &values {
             self.check_settable(v.endpoint, v.cluster, v.attribute)?;
         }
-        for v in values {
-            self.store_value(v);
-        }
+        self.store_values(values);
         Ok(())
     }
 
@@ -904,12 +951,12 @@ impl State {
             bridged_device::CLUSTER,
             bridged_device::REACHABLE_CHANGED,
         )?;
-        self.store_value(AttributeValue {
+        self.store_values(vec![AttributeValue {
             endpoint,
             cluster: bridged_device::CLUSTER,
             attribute: bridged_device::REACHABLE,
             value: Value::Bool(reachable),
-        });
+        }]);
         self.event_log.push(EmittedEvent {
             endpoint,
             cluster: bridged_device::CLUSTER,
@@ -952,6 +999,8 @@ impl State {
         };
         pending.response = Some(Ok(response));
         if let Some(value) = accepted_write {
+            // An accepted write is reported whatever the value was.
+            self.report(value.endpoint, value.cluster);
             self.store_value(value);
         }
         if let Some(waker) = waker {

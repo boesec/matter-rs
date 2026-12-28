@@ -25,10 +25,10 @@ use crate::controller_on_rsmatter::{
 use crate::table::DESCRIPTOR;
 
 /// How long one step of a test may take.
-const STEP_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const STEP_TIMEOUT: Duration = Duration::from_secs(120);
 
-const PLUG: EndpointId = EndpointId::new(3);
-const NODE: NodeId = NodeId::new(0x0E1E_0001);
+pub(crate) const PLUG: EndpointId = EndpointId::new(3);
+pub(crate) const NODE: NodeId = NodeId::new(0x0E1E_0001);
 
 const DEVICE_TYPE_LIST: AttributeId = AttributeId::new(0x0000);
 const SERVER_LIST: AttributeId = AttributeId::new(0x0001);
@@ -158,16 +158,22 @@ fn measuring_plug() -> EndpointDescription {
     }
 }
 
-/// A controller with a node it has commissioned, which carries the measuring plug.
-struct World {
-    plug: Light,
-    controller: Box<dyn ControllerRunning>,
+/// A controller with a node it has commissioned, which carries the measuring plug or whatever
+/// else a test puts in its place.
+pub(crate) struct World {
+    pub(crate) plug: Light,
+    pub(crate) controller: Box<dyn ControllerRunning>,
     node: Box<dyn Running>,
     _fixture: Fixture,
 }
 
 impl World {
     fn new() -> Self {
+        Self::with(measuring_plug())
+    }
+
+    /// A world whose node carries `endpoint`, which has the id [`PLUG`].
+    pub(crate) fn with(endpoint: EndpointDescription) -> Self {
         let fixture = Fixture::new();
         let node = fixture.start(Arc::new(MemoryStorage::new()));
         let controller = block_on_within(
@@ -177,7 +183,7 @@ impl World {
         )
         .expect("the controller starts");
         let plug = Light::new();
-        block_on(plug.node().add_endpoint(measuring_plug())).expect("the plug is added");
+        block_on(plug.node().add_endpoint(endpoint)).expect("the plug is added");
         block_on_within(
             controller.commission(plug.pairing_target(), NODE, accepting()),
             STEP_TIMEOUT,
@@ -205,14 +211,19 @@ impl World {
 
     /// Subscribes to everything the sensor's two measuring clusters have.
     fn subscribe(&self) -> SubscriptionId {
+        self.subscribe_to(&[POWER, ENERGY])
+    }
+
+    /// Subscribes to all attributes of these clusters of the plug, and to all events.
+    pub(crate) fn subscribe_to(&self, clusters: &[ClusterId]) -> SubscriptionId {
         block_on_within(
             self.controller.subscribe(
                 NODE,
                 SubscribeRequest {
-                    attributes: vec![
-                        AttributePath::cluster(PLUG, POWER),
-                        AttributePath::cluster(PLUG, ENERGY),
-                    ],
+                    attributes: clusters
+                        .iter()
+                        .map(|cluster| AttributePath::cluster(PLUG, *cluster))
+                        .collect(),
                     events: vec![EventPath::ALL],
                     min_interval: Duration::ZERO,
                     max_interval: Duration::from_secs(600),
@@ -243,7 +254,11 @@ impl World {
 
     /// What `subscription` reports until `done` says of everything collected that it is
     /// enough: the values by attribute and the fields of the events, in the order they came.
-    fn reported(&self, subscription: SubscriptionId, done: impl Fn(&Reported) -> bool) -> Reported {
+    pub(crate) fn reported(
+        &self,
+        subscription: SubscriptionId,
+        done: impl Fn(&Reported) -> bool,
+    ) -> Reported {
         let deadline = Instant::now() + STEP_TIMEOUT;
         let mut reported = Reported::default();
         while !done(&reported) {
@@ -267,7 +282,7 @@ impl World {
         }
     }
 
-    fn end(self) {
+    pub(crate) fn end(self) {
         let _ = block_on_within(self.controller.stop(), STEP_TIMEOUT);
         let _ = block_on_within(self.node.stop(), STEP_TIMEOUT);
     }
@@ -275,7 +290,7 @@ impl World {
 
 /// The value with every integer in its widest form. An integer travels in as few octets as
 /// hold it, so a reader finds the number that was given, not the width it was given in.
-fn widened(value: Value) -> Value {
+pub(crate) fn widened(value: Value) -> Value {
     match value {
         Value::U8(v) => Value::U64(u64::from(v)),
         Value::U16(v) => Value::U64(u64::from(v)),
@@ -296,8 +311,8 @@ fn widened(value: Value) -> Value {
 
 /// What a subscription reported, every integer in its widest form.
 #[derive(Debug, Default)]
-struct Reported {
-    values: Vec<(ClusterId, AttributeId, Value)>,
+pub(crate) struct Reported {
+    pub(crate) values: Vec<(ClusterId, AttributeId, Value)>,
     events: Vec<(ClusterId, EventId, Value)>,
 }
 
@@ -346,7 +361,7 @@ impl Reported {
         }
     }
 
-    fn value(&self, cluster: ClusterId, attribute: AttributeId) -> Option<&Value> {
+    pub(crate) fn value(&self, cluster: ClusterId, attribute: AttributeId) -> Option<&Value> {
         self.values
             .iter()
             .rev()

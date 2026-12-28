@@ -545,6 +545,158 @@ pub fn set_attributes_is_atomic(eut: &dyn EngineUnderTest) {
     stop(eut, &*node);
 }
 
+/// The attribute the cases about unchanged values set, one per endpoint they add.
+const ANY_VALUE: AttributeId = AttributeId::new(0x0000);
+/// A cluster of the test vendor, whose attribute can hold a value of any kind.
+const VENDOR_CLUSTER: ClusterId = ClusterId::new(0xFFF1_FC01);
+
+/// Rule: a value is reported when it changes. Setting an attribute to the value it has leaves
+/// the data version of its cluster alone; another value moves it, and so does the way back,
+/// also to and from null. What counts is the value a client reads: the width of an integer is
+/// not part of it, every NaN is the same, lists and structures are compared by their content.
+pub fn unchanged_value_is_not_reported(eut: &dyn EngineUnderTest) {
+    let text = |text: &str| Value::from(text);
+    let fields = |number: Value, inner: Value| {
+        Value::Struct(vec![(0, number), (1, Value::Struct(vec![(7, inner)]))])
+    };
+    // A value, the same value again, and another one.
+    let values = [
+        (Value::Bool(true), Value::Bool(true), Value::Bool(false)),
+        (Value::Null, Value::Null, Value::U8(0)),
+        (Value::U16(5), Value::U8(5), Value::U16(6)),
+        (Value::U64(300), Value::U16(300), Value::U64(301)),
+        (Value::I64(-5), Value::I8(-5), Value::I64(5)),
+        (Value::F32(1.5), Value::F32(1.5), Value::F32(1.25)),
+        (Value::F32(f32::NAN), Value::F32(-f32::NAN), Value::F32(0.0)),
+        (Value::F64(f64::NAN), Value::F64(f64::NAN), Value::F64(1.0)),
+        (text("Kitchen"), text("Kitchen"), text("kitchen")),
+        (
+            Value::Octets(vec![1, 2]),
+            Value::Octets(vec![1, 2]),
+            Value::Octets(vec![1, 2, 0]),
+        ),
+        (
+            Value::List(vec![Value::U16(1), Value::U16(2)]),
+            Value::List(vec![Value::U8(1), Value::U8(2)]),
+            Value::List(vec![Value::U16(2), Value::U16(1)]),
+        ),
+        (
+            fields(Value::U32(1), Value::F64(f64::NAN)),
+            fields(Value::U8(1), Value::F64(f64::NAN)),
+            fields(Value::U32(1), Value::Null),
+        ),
+    ];
+
+    let engine = eut.engine();
+    let node = start_on(eut, &*engine, eut.storage());
+    for (value, again, other) in values {
+        let mut endpoint = light(LIGHT);
+        endpoint.clusters.push(ClusterDescription {
+            id: VENDOR_CLUSTER,
+            attributes: vec![ANY_VALUE],
+            ..level_cluster()
+        });
+        endpoint
+            .initial_values
+            .push((VENDOR_CLUSTER, ANY_VALUE, value.clone()));
+        run(eut, node.add_endpoint(endpoint)).unwrap();
+        let version = || {
+            eut.data_version(LIGHT, VENDOR_CLUSTER)
+                .expect("the cluster has a data version")
+        };
+        let set = |value: &Value| {
+            run(
+                eut,
+                node.set_attribute(LIGHT, VENDOR_CLUSTER, ANY_VALUE, value.clone()),
+            )
+            .unwrap();
+            let served = eut
+                .read_attribute(LIGHT, VENDOR_CLUSTER, ANY_VALUE)
+                .expect("the attribute has a value");
+            assert!(served.is_same_as(value), "{served:?} in place of {value:?}");
+        };
+
+        let initial = version();
+        set(&value);
+        assert_eq!(version(), initial, "{value:?} is the initial value");
+        set(&again);
+        assert_eq!(version(), initial, "{again:?} after {value:?}");
+        set(&other);
+        let changed = version();
+        assert_ne!(changed, initial, "{other:?} after {again:?}");
+        set(&other);
+        assert_eq!(version(), changed, "{other:?} once more");
+        set(&value);
+        assert_ne!(version(), changed, "{value:?} after {other:?}");
+        run(eut, node.remove_endpoint(LIGHT)).unwrap();
+    }
+    stop(eut, &*node);
+}
+
+/// Rule: of a batch, the values that change are reported and the others are not. What counts
+/// for a path the batch names more than once is the value before the batch and the one after
+/// it. A refused batch reports nothing. The rule holds for
+/// [`Running::set_reachable`](crate::Running::set_reachable) as well.
+pub fn unchanged_values_of_a_batch_are_not_reported(eut: &dyn EngineUnderTest) {
+    let engine = eut.engine();
+    let node = start_on(eut, &*engine, eut.storage());
+    let mut endpoint = light(LIGHT);
+    endpoint.clusters.push(bridged_device_cluster(true));
+    endpoint.initial_values.extend([
+        (bridged_device::CLUSTER, NODE_LABEL, Value::from("Kitchen")),
+        (
+            bridged_device::CLUSTER,
+            bridged_device::REACHABLE,
+            Value::Bool(true),
+        ),
+    ]);
+    run(eut, node.add_endpoint(endpoint)).unwrap();
+    let version = |cluster| {
+        eut.data_version(LIGHT, cluster)
+            .expect("the cluster has a data version")
+    };
+    let on = |value| AttributeValue {
+        endpoint: LIGHT,
+        cluster: ON_OFF,
+        attribute: ON_OFF_ATTRIBUTE,
+        value: Value::Bool(value),
+    };
+    let level = |value| AttributeValue {
+        endpoint: LIGHT,
+        cluster: LEVEL,
+        attribute: CURRENT_LEVEL,
+        value: Value::U8(value),
+    };
+    let set = |values| run(eut, node.set_attributes(values));
+
+    // The light is off at level 0.
+    let (on_off, levels) = (version(ON_OFF), version(LEVEL));
+    set(vec![on(false), level(0)]).unwrap();
+    assert_eq!((version(ON_OFF), version(LEVEL)), (on_off, levels));
+
+    set(vec![on(false), level(100)]).unwrap();
+    assert_eq!(version(ON_OFF), on_off, "On/Off did not change");
+    let changed = version(LEVEL);
+    assert_ne!(changed, levels, "the level changed");
+
+    set(vec![level(7), on(true), level(100)]).unwrap();
+    assert_eq!(version(LEVEL), changed, "the level is what it was");
+    assert_ne!(version(ON_OFF), on_off, "On/Off changed");
+
+    let (on_off, levels) = (version(ON_OFF), version(LEVEL));
+    let mut unknown = level(1);
+    unknown.attribute = AttributeId::new(0x4000);
+    set(vec![on(false), unknown]).unwrap_err();
+    assert_eq!((version(ON_OFF), version(LEVEL)), (on_off, levels));
+
+    let reachable = version(bridged_device::CLUSTER);
+    run(eut, node.set_reachable(LIGHT, true)).unwrap();
+    assert_eq!(version(bridged_device::CLUSTER), reachable);
+    run(eut, node.set_reachable(LIGHT, false)).unwrap();
+    assert_ne!(version(bridged_device::CLUSTER), reachable);
+    stop(eut, &*node);
+}
+
 /// Rule: capacity is reported, not hidden. [`Engine::capabilities`](crate::Engine::capabilities) and
 /// [`Running::capabilities`](crate::Running::capabilities) agree; an endpoint beyond
 /// `max_endpoints` is [`Error::CapacityExceeded`] and changes nothing; an enhanced window is

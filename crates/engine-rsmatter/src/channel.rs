@@ -171,6 +171,13 @@ pub(crate) enum Request {
         attribute: matter_rs_engine::AttributeId,
         reply: Reply<Result<Option<Value>, Error>>,
     },
+    /// The data version of a cluster, from the table; the in-process view of the tests.
+    #[cfg(test)]
+    DataVersion {
+        endpoint: EndpointId,
+        cluster: ClusterId,
+        reply: Reply<Result<Option<u32>, Error>>,
+    },
 }
 
 impl Request {
@@ -197,6 +204,8 @@ impl Request {
             Self::Controller(command) => command.fail(error),
             #[cfg(test)]
             Self::Read { reply, .. } => reply.complete(Err(error)),
+            #[cfg(test)]
+            Self::DataVersion { reply, .. } => reply.complete(Err(error)),
         }
     }
 }

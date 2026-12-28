@@ -368,6 +368,9 @@ fn event_metadata(known: Option<&Cluster<'static>>, id: u32) -> Event {
     Event::new(id, Access::RV)
 }
 
+/// An attribute of an endpoint of the node.
+pub(crate) type ValuePath = (EndpointId, ClusterId, AttributeId);
+
 /// An endpoint the product added.
 pub(crate) struct ProductEndpoint {
     /// The description as the product gave it, without its initial values: those live in
@@ -762,37 +765,55 @@ impl Table {
         }
     }
 
-    /// Sets attribute values, all or none.
+    /// Sets attribute values, all or none, and returns the attributes that have another value
+    /// than before: those are the ones to report. A value that is the same for a client is
+    /// stored as well, in the form the product gave it.
     ///
     /// # Errors
     ///
     /// As [`matter_rs_engine::Running::set_attributes`].
-    pub(crate) fn set_values(&mut self, values: &[AttributeValue]) -> Result<(), Error> {
-        for value in values {
+    pub(crate) fn set_values(
+        &mut self,
+        values: Vec<AttributeValue>,
+    ) -> Result<Vec<ValuePath>, Error> {
+        for value in &values {
             self.check_attribute(value.endpoint, value.cluster, value.attribute)?;
         }
+        // What a path had before the batch, which may name it more than once.
+        let mut before = BTreeMap::new();
         for value in values {
-            self.store(
-                value.endpoint,
-                value.cluster,
-                value.attribute,
-                value.value.clone(),
-            );
+            let path = (value.endpoint, value.cluster, value.attribute);
+            let replaced = self.store(path.0, path.1, path.2, value.value);
+            before.entry(path).or_insert(replaced);
         }
-        Ok(())
+        Ok(before
+            .into_iter()
+            .filter(|((endpoint, cluster, attribute), before)| {
+                let now = self
+                    .product
+                    .get(endpoint)
+                    .and_then(|e| e.values.get(&(*cluster, *attribute)));
+                match (before, now) {
+                    (Some(before), Some(now)) => !before.is_same_as(now),
+                    _ => true,
+                }
+            })
+            .map(|(path, _)| path)
+            .collect())
     }
 
-    /// Stores a value the path of which was checked already.
+    /// Stores a value the path of which was checked already and returns the one it replaces.
     pub(crate) fn store(
         &mut self,
         endpoint: EndpointId,
         cluster: ClusterId,
         attribute: AttributeId,
         value: Value,
-    ) {
-        if let Some(e) = self.product.get_mut(&endpoint) {
-            e.values.insert((cluster, attribute), value);
-        }
+    ) -> Option<Value> {
+        self.product
+            .get_mut(&endpoint)?
+            .values
+            .insert((cluster, attribute), value)
     }
 
     /// The data version of a cluster on an endpoint the engine serves (aggregator or product).
@@ -1020,8 +1041,9 @@ impl Table {
 #[cfg(test)]
 mod tests {
     use matter_rs_engine::{
-        AttributeId, ClusterDescription, ClusterId, CommandId, DeviceType, DeviceTypeId,
-        EndpointDescription, EndpointId, Error, EventId, SemanticTag, Value, bridged_device,
+        AttributeId, AttributeValue, ClusterDescription, ClusterId, CommandId, DeviceType,
+        DeviceTypeId, EndpointDescription, EndpointId, Error, EventId, SemanticTag, Value,
+        bridged_device,
     };
     use rs_matter::dm::Metadata as _;
     use rs_matter::dm::{Access, Privilege};
@@ -1526,6 +1548,35 @@ mod tests {
             descriptor_before.wrapping_add(1)
         );
         assert_eq!(table.dataver(9, 0), Err(PathError::Endpoint));
+    }
+
+    /// Only what changed is named, once and by the value after the batch; a value of another
+    /// width is the same and still kept as it was given.
+    #[test]
+    fn set_values_names_what_changed_and_stores_everything() {
+        let mut table = Table::new(AGGREGATOR, 4);
+        table.add(light(LIGHT)).unwrap();
+        let any = |value| AttributeValue {
+            endpoint: LIGHT,
+            cluster: ON_OFF,
+            attribute: ON_OFF_ATTRIBUTE,
+            value,
+        };
+        let path = (LIGHT, ON_OFF, ON_OFF_ATTRIBUTE);
+
+        assert_eq!(table.set_values(vec![any(Value::U8(1))]), Ok(vec![path]));
+        assert_eq!(table.set_values(vec![any(Value::U16(1))]), Ok(vec![]));
+        assert_eq!(table.read(2, ON_OFF.raw(), 0), Ok(Value::U16(1)));
+        assert_eq!(
+            table.set_values(vec![any(Value::U16(1)), any(Value::U16(2))]),
+            Ok(vec![path])
+        );
+        assert_eq!(
+            table.set_values(vec![any(Value::Null), any(Value::U16(2))]),
+            Ok(vec![])
+        );
+        assert_eq!(table.set_values(vec![any(Value::Null)]), Ok(vec![path]));
+        assert_eq!(table.read(2, ON_OFF.raw(), 0), Ok(Value::Null));
     }
 
     #[test]

@@ -266,6 +266,47 @@ mod tests {
         );
     }
 
+    /// What the facade calls the same value is what a client receives as the same octets. (Two
+    /// NaN with different payloads are the one exception; they are not among these.)
+    #[test]
+    fn the_same_value_is_the_same_on_the_wire() {
+        let field = |tag, value| Value::Struct(vec![(tag, value)]);
+        let values = [
+            Value::Null,
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::U8(7),
+            Value::U16(7),
+            Value::U64(7),
+            Value::U32(700),
+            Value::U64(700),
+            Value::I8(7),
+            Value::I64(7),
+            Value::I16(-7),
+            Value::I32(-7),
+            Value::F32(0.0),
+            Value::F32(-0.0),
+            Value::F32(1.5),
+            Value::F64(1.5),
+            Value::F32(f32::NAN),
+            Value::F64(f64::NAN),
+            Value::Utf8("7".into()),
+            Value::Octets(b"7".to_vec()),
+            Value::List(vec![]),
+            Value::List(vec![Value::U8(7)]),
+            Value::List(vec![Value::U32(7)]),
+            Value::List(vec![Value::U8(7), Value::Null]),
+            field(0, Value::U8(7)),
+            field(0, Value::U16(7)),
+            field(1, Value::U8(7)),
+        ];
+        for a in &values {
+            for b in &values {
+                assert_eq!(a.is_same_as(b), encode(a) == encode(b), "{a:?} and {b:?}");
+            }
+        }
+    }
+
     #[test]
     fn tags_map_both_ways() {
         assert_eq!(tag_from_raw(3), TLVTag::Context(3));

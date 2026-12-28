@@ -81,7 +81,7 @@ use crate::pairing;
 use crate::receive::SocketReceive;
 use crate::respond::{Door, RESPONDERS};
 use crate::store::{FacadeKvStore, KeyIndex};
-use crate::table::{Changed, DESCRIPTOR, PARTS_LIST, Table};
+use crate::table::{Changed, DESCRIPTOR, PARTS_LIST, Table, ValuePath};
 #[cfg(feature = "controller")]
 use crate::tasks::LocalTasks;
 use crate::tlv::write_event_fields;
@@ -947,8 +947,8 @@ async fn handle_request<C, B, T, K, R, S, const NS: usize, const NE: usize>(
             }));
         }
         Request::SetAttributes(values, reply) => {
-            let result = table.borrow_mut().set_values(&values);
-            reply.complete(result.map(|()| notify_values(im, &values)));
+            let result = table.borrow_mut().set_values(values);
+            reply.complete(result.map(|changed| notify_values(im, &changed)));
         }
         Request::EmitEvent {
             endpoint,
@@ -978,9 +978,9 @@ async fn handle_request<C, B, T, K, R, S, const NS: usize, const NE: usize>(
                 bridged_device::REACHABLE_CHANGED,
             );
             let result = checked
-                .and_then(|()| table.borrow_mut().set_values(std::slice::from_ref(&value)))
-                .and_then(|()| {
-                    notify_values(im, std::slice::from_ref(&value));
+                .and_then(|()| table.borrow_mut().set_values(vec![value]))
+                .and_then(|changed| {
+                    notify_values(im, &changed);
                     emit(
                         im,
                         endpoint,
@@ -1067,6 +1067,15 @@ async fn handle_request<C, B, T, K, R, S, const NS: usize, const NE: usize>(
             attribute,
             reply,
         } => reply.complete(Ok(table.borrow().reported(endpoint, cluster, attribute))),
+        #[cfg(test)]
+        Request::DataVersion {
+            endpoint,
+            cluster,
+            reply,
+        } => reply.complete(Ok(table
+            .borrow()
+            .dataver(endpoint.raw(), cluster.raw())
+            .ok())),
     }
     let _ = shared;
 }
@@ -1109,13 +1118,11 @@ fn notify_endpoints(notifier: &dyn AttrChangeNotifier, changed: &Changed) {
     }
 }
 
-fn notify_values(notifier: &dyn AttrChangeNotifier, values: &[AttributeValue]) {
-    for value in values {
-        notifier.notify_attr_changed(
-            value.endpoint.raw(),
-            value.cluster.raw(),
-            value.attribute.raw(),
-        );
+/// Tells the interaction model which attributes have another value. It takes every call for a
+/// change: it moves the data version and reports, without a look at the value.
+fn notify_values(notifier: &dyn AttrChangeNotifier, changed: &[ValuePath]) {
+    for (endpoint, cluster, attribute) in changed {
+        notifier.notify_attr_changed(endpoint.raw(), cluster.raw(), attribute.raw());
     }
 }
 

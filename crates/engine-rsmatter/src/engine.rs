@@ -208,6 +208,28 @@ impl RsMatterEngine {
             .flatten()
     }
 
+    /// The data version of a cluster of the running node, from the engine thread's table;
+    /// `None` when there is none or no node runs. For in-process tests.
+    #[cfg(test)]
+    pub(crate) fn data_version(
+        &self,
+        endpoint: matter_rs_engine::EndpointId,
+        cluster: matter_rs_engine::ClusterId,
+    ) -> Option<u32> {
+        let shared = self.lock().shared.clone()?;
+        let (reply, future) = Reply::new();
+        shared
+            .enqueue(Request::DataVersion {
+                endpoint,
+                cluster,
+                reply,
+            })
+            .ok()?;
+        matter_rs_engine::testing::block_on(future)
+            .and_then(Result::ok)
+            .flatten()
+    }
+
     /// Ends the running node the way a killed process ends: no shut-down event, no word to
     /// any peer. For the in-process tests of a restart after a crash.
     #[cfg(all(test, feature = "controller"))]
