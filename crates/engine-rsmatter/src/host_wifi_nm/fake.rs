@@ -24,7 +24,7 @@ use rs_matter::utils::zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
 use super::{
     ACCESS_POINT, ACTIVE, BUS, DEVICE, NM, NM_PATH, NetworkManagerWifi, PROFILE, PROPERTIES,
-    RIGHTS, SETTINGS, SLOTS, Times, WIRELESS, lock,
+    RIGHTS, SETTINGS, SLOTS, SUPPLICANT, Times, WIRELESS, lock,
 };
 
 const DEVICE_PATH: &str = "/org/freedesktop/NetworkManager/Devices/1";
@@ -738,8 +738,20 @@ fn answer(shared: &Shared, call: &Message) -> Message {
     let answer = match (interface, member) {
         (BUS, "Hello") => done.build(&format!(":1.{}", 100 + state.clients.len())),
         (BUS, "GetNameOwner") => done.build(&OWNER),
-        (BUS, "NameHasOwner") => done.build(&state.supplicant_alone),
+        // `wpa_supplicant` is on the bus beside a `NetworkManager` too: it is its tool.
+        (BUS, "NameHasOwner") => {
+            let has = match body.deserialize::<(String,)>() {
+                Ok((name,)) if name == NM => !state.supplicant_alone,
+                Ok((name,)) => name == SUPPLICANT,
+                Err(_) => false,
+            };
+            done.build(&has)
+        }
         (NM | SETTINGS | PROPERTIES | DEVICE | WIRELESS, _) if state.supplicant_alone => {
+            // The bus would start a `NetworkManager` that is installed and stopped.
+            state
+                .violations
+                .push(format!("{member} was called and nobody has the name"));
             return refused("org.freedesktop.DBus.Error.ServiceUnknown");
         }
         (BUS, _) => done.build(&()),

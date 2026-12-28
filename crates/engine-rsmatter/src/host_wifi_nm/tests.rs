@@ -756,9 +756,28 @@ fn a_host_run_by_wpa_supplicant_alone_is_named() {
     let backend = nm.backend();
     nm.supplicant_alone(true);
     assert_eq!(run(backend.probe()), Err(WifiFault::NotSupported));
-    assert!(run(backend.connect(home())).is_err());
+    assert_eq!(run(backend.connect(home())), Err(WifiFault::NotSupported));
+    // Nothing was asked of a name nobody has: the bus would start what is installed.
+    assert_eq!(nm.violations(), Vec::<String>::new());
     nm.supplicant_alone(false);
     assert_untouched(&nm, &foreign);
+    assert_eq!(run(backend.probe()), Ok(()));
+}
+
+/// A `NetworkManager` that is there and does not answer is unreachable, not a host run by
+/// `wpa_supplicant` alone, although `wpa_supplicant` is on the bus beside it.
+#[test]
+fn a_network_manager_that_does_not_answer_is_not_taken_for_none() {
+    let nm = furnished();
+    let backend = nm.backend_with(Times {
+        call: Duration::from_millis(200),
+        join: Duration::from_secs(5),
+        scan: Duration::from_secs(1),
+        look: Duration::from_millis(20),
+    });
+    nm.hold_call("GetPermissions");
+    assert_eq!(run(backend.probe()), Err(WifiFault::ServiceUnreachable));
+    nm.release();
     assert_eq!(run(backend.probe()), Ok(()));
 }
 

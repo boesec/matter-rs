@@ -1490,11 +1490,9 @@ mod lab {
             join_took.as_secs()
         );
         assert!(probe.is_err() && join.is_err());
-        if lab.service == Service::WpaSupplicant {
-            // It is there and silent: not one that runs without its D-Bus interface.
-            assert_eq!(probe, Err(WifiFault::ServiceUnreachable));
-            assert_eq!(join, Err(WifiFault::ServiceUnreachable));
-        }
+        // It is there and silent: not a host that is run in another way.
+        assert_eq!(probe, Err(WifiFault::ServiceUnreachable));
+        assert_eq!(join, Err(WifiFault::ServiceUnreachable));
 
         wait_until("the backend works again", || wait(backend.probe()).is_ok());
         assert_eq!(wait(backend.revert()), Ok(()));

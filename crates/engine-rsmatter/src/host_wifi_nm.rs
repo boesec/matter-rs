@@ -514,54 +514,61 @@ impl Worker {
 
     /// `NetworkManager` on the bus; the connection is made when it is first needed and
     /// again when the bus closed it.
+    ///
+    /// Who has the name of `NetworkManager` is asked before anything is asked of it: the
+    /// bus starts a `NetworkManager` that is installed and stopped for whoever calls its
+    /// name, and a host is left as it is. It also tells a `NetworkManager` that is not
+    /// there from one that does not answer.
     async fn nm(&mut self) -> Result<Nm, WifiFault> {
-        if let Some(connection) = &self.connection
-            && !connection.is_closed()
-        {
-            return Ok(Nm {
-                connection: connection.clone(),
-                times: self.setup.times,
-            });
-        }
-        let connection = dbus::connect(self.setup.bus.as_deref(), self.setup.times.call)
-            .await
-            .ok_or(WifiFault::ServiceUnreachable)?
-            .map_err(|error| {
-                log::debug!(
-                    "no connection to the bus of the network service: {}",
-                    error_name(&error)
-                );
-                WifiFault::ServiceUnreachable
-            })?;
-        self.connection = Some(connection.clone());
-        Ok(Nm {
+        let connection = match &self.connection {
+            Some(connection) if !connection.is_closed() => connection.clone(),
+            _ => {
+                let connection = dbus::connect(self.setup.bus.as_deref(), self.setup.times.call)
+                    .await
+                    .ok_or(WifiFault::ServiceUnreachable)?
+                    .map_err(|error| {
+                        log::debug!(
+                            "no connection to the bus of the network service: {}",
+                            error_name(&error)
+                        );
+                        WifiFault::ServiceUnreachable
+                    })?;
+                self.connection = Some(connection.clone());
+                connection
+            }
+        };
+        let nm = Nm {
             connection,
             times: self.setup.times,
+        };
+        if nm.has_name(NM).await? {
+            return Ok(nm);
+        }
+        // No `NetworkManager`. A host whose Wi-Fi is run by `wpa_supplicant` alone is one
+        // this backend cannot set up, which is another thing than a network service that
+        // has not started yet.
+        Err(if nm.has_name(SUPPLICANT).await? {
+            WifiFault::NotSupported
+        } else {
+            WifiFault::ServiceUnreachable
         })
     }
 
     async fn probe(&mut self) -> Result<(), WifiFault> {
-        let nm = self.nm().await?;
-        match nm.allowed().await {
-            // No `NetworkManager`. A host whose Wi-Fi is run by `wpa_supplicant` alone is
-            // one this backend cannot set up, which is another thing than a network
-            // service that has not started yet.
-            Err(Trouble::Fault(WifiFault::ServiceUnreachable)) => {
-                return Err(if nm.has_name(SUPPLICANT).await {
-                    if !core::mem::replace(&mut self.told_supplicant, true) {
-                        log::warn!(
-                            "the Wi-Fi of this host is run by wpa_supplicant without \
-                             NetworkManager; the backend for NetworkManager cannot set it up, \
-                             the one for wpa_supplicant can"
-                        );
-                    }
-                    WifiFault::NotSupported
-                } else {
-                    WifiFault::ServiceUnreachable
-                });
+        let nm = match self.nm().await {
+            Err(WifiFault::NotSupported) => {
+                if !core::mem::replace(&mut self.told_supplicant, true) {
+                    log::warn!(
+                        "the Wi-Fi of this host is run by wpa_supplicant without \
+                         NetworkManager; the backend for NetworkManager cannot set it up, \
+                         the one for wpa_supplicant can"
+                    );
+                }
+                return Err(WifiFault::NotSupported);
             }
             other => other?,
-        }
+        };
+        nm.allowed().await?;
         let device = nm.device(self.setup.interface.as_deref()).await?;
         nm.radio_on().await?;
         if let Ok(bands) = nm.bands(&device).await {
@@ -1236,15 +1243,13 @@ impl Nm {
     }
 
     /// Whether somebody has the name `name` on the bus.
-    async fn has_name(&self, name: &str) -> bool {
+    async fn has_name(&self, name: &str) -> Result<bool, Trouble> {
         let body = (name,);
         let call =
             self.connection
                 .call_method(Some(BUS), BUS_PATH, Some(BUS), "NameHasOwner", &body);
-        match self.answered("NameHasOwner", call).await {
-            Ok(answer) => answer.body().deserialize::<bool>().unwrap_or(false),
-            Err(_) => false,
-        }
+        let answer = self.answered("NameHasOwner", call).await?;
+        read!(answer, bool)
     }
 
     /// The name `NetworkManager` has on the bus right now: what its signals come from.
