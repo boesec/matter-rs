@@ -1004,3 +1004,62 @@ fn extended_key_usage_is_accepted() {
         "{found:?}"
     );
 }
+
+/// A device may send a number of an answer in a wider encoding than it needs.
+mod wide_answers {
+    use rs_matter::dm::clusters::decl::general_commissioning::{
+        ArmFailSafeResponse, CommissioningErrorEnum,
+    };
+    use rs_matter::dm::clusters::decl::operational_credentials::{
+        NOCResponse, NodeOperationalCertStatusEnum,
+    };
+    use rs_matter::tlv::{FromTLV, TLVElement};
+
+    /// The control octets of an unsigned integer with a context tag, by width.
+    const UNSIGNED: [(u8, usize); 4] = [(0x24, 1), (0x25, 2), (0x26, 4), (0x27, 8)];
+
+    /// An anonymous structure with the given fields, each as tag, encoding and number.
+    fn structure(fields: &[(u8, (u8, usize), u64)]) -> Vec<u8> {
+        let mut bytes = vec![0x15];
+        for &(tag, (control, width), number) in fields {
+            bytes.extend([control, tag]);
+            bytes.extend(&number.to_le_bytes()[..width]);
+        }
+        bytes.push(0x18);
+        bytes
+    }
+
+    #[test]
+    fn the_answer_to_arm_fail_safe_is_read_in_any_width() {
+        for width in UNSIGNED {
+            let bytes = structure(&[(0, width, 0)]);
+            let answer = ArmFailSafeResponse::from_tlv(&TLVElement::new(&bytes)).unwrap();
+            assert_eq!(answer.error_code().unwrap(), CommissioningErrorEnum::OK);
+        }
+    }
+
+    #[test]
+    fn the_answer_to_add_noc_is_read_in_any_width() {
+        for width in UNSIGNED {
+            let bytes = structure(&[(0, width, 0), (1, width, 2)]);
+            let answer = NOCResponse::from_tlv(&TLVElement::new(&bytes)).unwrap();
+            assert_eq!(
+                answer.status_code().unwrap(),
+                NodeOperationalCertStatusEnum::OK
+            );
+            assert_eq!(answer.fabric_index().unwrap(), Some(2));
+        }
+    }
+
+    #[test]
+    fn a_number_that_does_not_fit_stays_an_error() {
+        let bytes = structure(&[(0, UNSIGNED[1], 256), (1, UNSIGNED[1], 256)]);
+        let answer = NOCResponse::from_tlv(&TLVElement::new(&bytes)).unwrap();
+        assert!(answer.status_code().is_err());
+        assert!(answer.fabric_index().is_err());
+        // A signed integer is no unsigned one.
+        let bytes = structure(&[(0, (0x20, 1), 0)]);
+        let answer = ArmFailSafeResponse::from_tlv(&TLVElement::new(&bytes)).unwrap();
+        assert!(answer.error_code().is_err());
+    }
+}

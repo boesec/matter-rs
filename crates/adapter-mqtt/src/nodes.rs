@@ -110,6 +110,7 @@ pub fn json_of(item: &MappableAttribute, value: &Value) -> Option<Json> {
             Value::U8(n) => Some(u64::from(*n)),
             Value::U16(n) => Some(u64::from(*n)),
             Value::U32(n) => Some(u64::from(*n)),
+            Value::U64(n) => Some(*n),
             _ => None,
         }
     };
