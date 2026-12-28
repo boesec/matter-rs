@@ -49,18 +49,18 @@ cargo build --profile release-small -p matter-rs                             # n
 cargo build --profile release-small -p matter-rs --features role-controller  # controller, no web UI
 ```
 
-What it costs, measured on 2026-12-26 on `x86_64-unknown-linux-gnu` with the first command above
+What it costs, measured on 2026-12-28 on `x86_64-unknown-linux-gnu` with the first command above
 (the default features, stripped) and the features named here added with `--features`:
 
 | Build | Binary |
 |---|---|
-| without `ui` | 6,025,344 bytes |
-| with `mgmt-api`, without `ui` | 6,583,936 bytes |
-| with `ui` (implies `mgmt-api`) | 7,745,792 bytes |
+| without `ui` | 6,392,576 bytes |
+| with `mgmt-api`, without `ui` | 6,967,040 bytes |
+| with `ui` (implies `mgmt-api`) | 8,439,168 bytes |
 
-The feature adds 1,720,448 bytes (about 1.7 MB) to the binary, of which 1,161,856 bytes are the web
+The feature adds 2,046,592 bytes (about 2.0 MB) to the binary, of which 1,472,128 bytes are the web
 UI and the rest the management API it needs. Most of that UI share is the embedded
-[bundle](#the-bundle), 1,153,080 bytes of files (1,105,515 of them the WebAssembly module). If the
+[bundle](#the-bundle), 1,455,323 bytes of files (1,405,627 of them the WebAssembly module). If the
 management API is wanted without the pages, build with `--features mgmt-api`. The figures are
 those of one revision and change with the code.
 
@@ -74,7 +74,7 @@ The UI follows the rules of the management API (see
 | Where the service may listen | loopback addresses only | any address |
 | Loading the page | browsers on the same machine, addressed as `localhost` or by a loopback address | anyone who reaches the address; the page holds no secret |
 | Status, devices, pairing data, the state of the controller and the list of its nodes, reading and validating the configuration and the devices file, the forms | open in that browser | after entering the token |
-| Pairing QR code and manual code, opening and closing the commissioning window, saving the configuration or the devices file, reloading the service; on the controller page looking at a node, finding, commissioning, labelling, sharing and removing devices, and how they are shown to the outside | closed (`403 token_required`); the UI says so | after entering the token |
+| Pairing QR code and manual code, opening and closing the commissioning window, saving the configuration or the devices file, reloading the service; on the controller page looking at a node, finding, commissioning, labelling, sharing and removing devices, how they are shown to the outside, lending a Bluetooth radio, and everything about Thread networks and the Thread radio but their state | closed (`403 token_required`); the UI says so | after entering the token |
 
 - While the token is missing or wrong, every page says so where its content would be, and
   what to do about it; the page then stops asking until a token is entered.
@@ -84,8 +84,9 @@ The UI follows the rules of the management API (see
 - The token is sent to the service the page came from as an `Authorization: Bearer` header and
   to nobody else. There is no cookie, so another web page cannot make the browser act on the
   service in your name.
-- The UI never writes the token or a pairing code to the browser's console, its storage (but
-  for the token as said above) or the address of the page.
+- The UI never writes the token, a pairing code, the password of a Wi-Fi network, the dataset
+  of a Thread network or the address for lending a radio to the browser's console, its storage
+  (but for the token as said above) or the address of the page.
 - The API has no TLS. Outside the loopback interface the token and the pairing codes travel in
   clear text unless a reverse proxy in front of the service adds TLS; use one on any network
   you do not trust. The UI addresses the API relative to its own address, so it also works
@@ -264,16 +265,67 @@ entered and whenever a page is opened.
   the new node or the reason why there is none. It can be cancelled. It goes on when the page is
   closed, and a page that is opened or loaded again finds it, also one that was started on the
   command line.
-- **Find devices** lists the devices in pairing mode that announce themselves on the network,
-  with the discriminator, vendor and product they announce.
+  - **Where to look** ("On this network and over Bluetooth", "On this network only", "Over
+    Bluetooth only") is a choice only while the service can use Bluetooth. Otherwise the page
+    says that the device is looked for on the network only, and why.
+  - **The network the device is to join** matters only to a device that is found over Bluetooth
+    and is on no network yet. The page says what the service hands out when nothing is chosen
+    (its default Thread network, the Wi-Fi network of its configuration, or nothing). A Wi-Fi
+    network is typed in with name and password, the password in a masked field; both fields are
+    emptied when they are sent, and the page keeps no copy. A Thread network is chosen from those
+    of this controller.
+- **Find devices in pairing mode** lists the devices that announce themselves, with the
+  discriminator, vendor and product they announce and whether they were found on the network or
+  over Bluetooth. The place to look in is chosen as above. "The usual time" leaves the time to
+  the service, which listens longer when Bluetooth is searched too. When nothing was found the
+  page says where it looked.
+- **Bluetooth:** whether the service can use it and, if not, why and what to do.
+  - **Lending a radio.** A computer nearer to the device can lend its Bluetooth (see [the
+    controller guide](controller.md#bluetooth)). "Open the way in" lets such computers in for the
+    time chosen, 15 minutes unless another is chosen, and shows the command to run there. The
+    command contains a secret address, which the service gives out once: it is shown until its
+    time is up, the way in is closed, the page is left or loaded again, or the token is
+    forgotten, and nothing brings it back. Opening again makes a new one and ends the old.
+  - When the configuration names no address for lending machines, the page puts its own into the
+    command and says that it has to be reachable from there. Opened as `localhost`, it leaves a
+    gap to fill in.
+  - "Close it and disconnect lent radios" ends both at once.
+- **Thread networks** this controller can hand to devices, with their channel and ids, which one
+  is the default, and whether the key is there; the key itself is never shown.
+  - **Import:** the dataset of an existing network goes into a masked field that is emptied when
+    it is sent, also when the service refuses it.
+  - "Make it the default" chooses the network a device gets when none is named. "Remove" asks
+    first and says what is lost: the dataset with the key is deleted here, so that no further
+    device can be added to the network from here. Devices in the network stay in it. See [the
+    controller guide](controller.md#thread-networks).
+  - "Look for border routers" lists the border routers that announce themselves on the network.
+- **Thread radio of this machine** (see [the controller
+  guide](controller.md#a-thread-radio-of-this-machine)): its state, the network it is on, and the
+  devices it hears. When it is down the page gives the reason; when it is not part of the build
+  or not set up, the page says so and offers nothing.
+  - **Form a network:** "Look around and form a new network" first shows the Thread networks and
+    border routers around, because an existing network is often the better choice. Then name and
+    channel are typed in, and a question says what forming means before anything is formed.
+  - **Join** puts the radio on one of the networks of this controller.
+  - **Leave** asks first and says what is lost: the devices of the network are no longer reached
+    through this machine. A network this controller knows stays known here; for one it does not
+    know the page says that there is no way back without a copy of the dataset. If the radio is
+    on another network by the time of the answer, nothing is sent and the page asks again.
+  - The service refuses to form or join while the radio is on a network; the page offers it only
+    when it is on none.
+
+Bluetooth, lent radios, Thread and the Thread radio are parts a build or a configuration can
+lack. What is missing is not offered, and the page says which Cargo feature or which section of
+the configuration it needs. A service that does not report one of them at all is not said to have
+it switched off: it is an older one or a build without it, and the page says that.
 
 What a later service adds (a state, a step, a finding, an error code) is shown by its name, and
 what a service does not say is shown as unknown.
 
-Names and labels on this page can come from a device or from another administrator, who may
-choose any text. They are shown as text only, and a character that does not show as itself (a
-control character, one that changes the direction of the text, one without a width) is written
-as a visible escape such as `\u{202e}`, as the command line does. A label can therefore not hide
+Names and labels on this page can come from a device, a border router or another administrator,
+who may choose any text. They are shown as text only, and a character that does not show as
+itself (a control character, one that changes the direction of the text, one without a width) is
+written as a visible escape such as `\u{202e}`, as the command line does. A label can therefore not hide
 or rearrange what stands beside it.
 
 ## What the browser is allowed to do
