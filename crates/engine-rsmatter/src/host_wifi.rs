@@ -31,6 +31,20 @@
 //! commit: nothing says the host could be on it. When the last fabric is removed the list
 //! is emptied and the connection of the host stays: the host keeps its network.
 //!
+//! **A commit is owed until it is made.** rs-matter records the committed network when the
+//! commissioning completes, whatever the network service of the host says to the commit.
+//! A commit the backend could not make is therefore tried again while the node runs, and
+//! nothing takes the trial back in the meantime: not a fail-safe that expires later, and
+//! not a new attempt to join, which is refused until the commit is made. A node that starts
+//! decides by its record: a trial the host is on for the network the record names is the
+//! commit that was never made (the process ended between the two), and is committed; any
+//! other trial is one nobody completed, and is taken back.
+//!
+//! **What the node is changes when the work is done.** While a command for the backend is
+//! posted and not carried out, the node stays what it is: a host that is being taken off a
+//! trial has a network for a moment longer, and would make a node on Ethernet of it for
+//! that moment.
+//!
 //! **The password stays here.** rs-matter's store of networks would keep the password in
 //! the node's storage and hand it to a manager that reconnects by itself; both are the
 //! business of the network service of the host. So the password lives in this module's
@@ -86,6 +100,9 @@ const WAY_BACK: u64 = 10;
 /// network.
 const PROBE_AGAIN: Duration = Duration::from_secs(30);
 
+/// How often a commit the backend could not make is tried again.
+const COMMIT_AGAIN: Duration = Duration::from_secs(15);
+
 /// How often somebody who waits for the backend looks whether it is free.
 const LOOK_AGAIN: Duration = Duration::from_millis(50);
 
@@ -110,6 +127,17 @@ enum Command {
     Revert,
     /// Remove the connection of the node from the host.
     Forget,
+    /// The node starts with a record: a trial for the network of the record is committed,
+    /// any other is taken back.
+    Recover,
+}
+
+/// What a command comes to for the backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Commit,
+    Revert,
+    Forget,
 }
 
 struct Inner {
@@ -130,6 +158,9 @@ struct Inner {
     last: Option<(NetworkCommissioningStatusEnum, Vec<u8>)>,
     /// Whether the node's storage has a record of the networks.
     recorded: bool,
+    /// The command the backend could not carry out and that is tried again: a commit, or
+    /// the decision of a start.
+    owed: Option<Command>,
 }
 
 impl Inner {
@@ -155,6 +186,9 @@ pub(crate) struct WifiSetup {
     inner: RefCell<Inner>,
     commands: RefCell<VecDeque<Command>>,
     posted: Notification,
+    /// Whether the record of the node's storage was looked at: the first time is the
+    /// start of the node, every later one a fail-safe that expired.
+    started: Cell<bool>,
     /// Whether somebody talks to the backend right now.
     busy: Cell<bool>,
     freed: Notification,
@@ -196,9 +230,11 @@ impl WifiSetup {
                 answered: None,
                 last: None,
                 recorded: false,
+                owed: None,
             }),
             commands: RefCell::new(VecDeque::new()),
             posted: Notification::new(),
+            started: Cell::new(false),
             busy: Cell::new(false),
             freed: Notification::new(),
         }
@@ -222,7 +258,13 @@ impl WifiSetup {
     /// Looks at what the node is, and returns whether that changed: a node on Wi-Fi while
     /// the backend can do its work and the host has no network or the node holds a
     /// network a commissioner gave it, a node on Ethernet at every other time.
+    ///
+    /// While a command for the backend waits to be carried out, nothing changes: the host
+    /// is about to be another one.
     pub(crate) fn settle(&self, host: &HostNetwork) -> bool {
+        if !self.commands.borrow().is_empty() {
+            return false;
+        }
         let mut inner = self.inner.borrow_mut();
         let on_wifi = self.usable_backend
             && inner.usable
@@ -265,6 +307,10 @@ impl WifiSetup {
     }
 
     fn post(&self, command: Command) {
+        // Without a backend nobody carries a command out, and nothing waits for one.
+        if self.backend.is_none() {
+            return;
+        }
         self.commands.borrow_mut().push_back(command);
         self.posted.notify();
     }
@@ -281,9 +327,10 @@ impl WifiSetup {
         Turn(self)
     }
 
-    /// Carries out what the hooks of the fail-safe posted, one after the other, and asks a
-    /// backend that could not do its work again while the host has no network. Never
-    /// returns: the job ends when it is dropped with the node.
+    /// Carries out what the hooks of the fail-safe posted, one after the other, tries a
+    /// commit that is owed again, and asks a backend that could not do its work again
+    /// while the host has no network. Never returns: the job ends when it is dropped with
+    /// the node.
     pub(crate) async fn run(&self, host: &HostNetwork) -> Result<(), RsError> {
         let Some(backend) = &self.backend else {
             return core::future::pending().await;
@@ -293,9 +340,21 @@ impl WifiSetup {
             // an empty queue.
             let command = self.commands.borrow().front().copied();
             let Some(command) = command else {
-                select(self.posted.wait(), Timer::after(PROBE_AGAIN)).await;
+                let pause = if self.inner.borrow().owed.is_some() {
+                    COMMIT_AGAIN
+                } else {
+                    PROBE_AGAIN
+                };
+                select(self.posted.wait(), Timer::after(pause)).await;
+                if !self.commands.borrow().is_empty() {
+                    continue;
+                }
+                if self.pay(backend).await {
+                    host.kick();
+                    continue;
+                }
                 let ask = !self.inner.borrow().usable && !host.online();
-                if ask && self.commands.borrow().is_empty() {
+                if ask {
                     let _turn = self.turn(false).await;
                     let probed = backend.probe().await;
                     let mut inner = self.inner.borrow_mut();
@@ -307,32 +366,87 @@ impl WifiSetup {
                 }
                 continue;
             };
-            let turn = self.turn(false).await;
-            let done = match command {
-                Command::Commit => backend.commit().await,
-                Command::Revert => backend.revert().await,
-                Command::Forget => backend.forget().await,
-            };
-            match (command, done) {
-                (Command::Commit, Ok(())) => {
-                    log::info!("the Wi-Fi the commissioner gave the host is permanent now");
-                }
-                (_, Ok(())) => {}
-                (_, Err(fault)) => {
-                    log::warn!(
-                        "the Wi-Fi of the host was not {}: {fault}",
-                        match command {
-                            Command::Commit => "made permanent",
-                            Command::Revert => "put back as it was",
-                            Command::Forget => "removed",
+            self.carry_out(backend, command).await;
+            self.commands.borrow_mut().pop_front();
+            host.kick();
+        }
+    }
+
+    /// Tries what is owed again, and returns whether something was.
+    async fn pay(&self, backend: &Arc<dyn HostWifi>) -> bool {
+        let owed = self.inner.borrow().owed;
+        let Some(owed) = owed else {
+            return false;
+        };
+        self.carry_out(backend, owed).await;
+        true
+    }
+
+    /// Carries out one command with the backend.
+    async fn carry_out(&self, backend: &Arc<dyn HostWifi>, command: Command) {
+        let _turn = self.turn(false).await;
+        let owed = self.inner.borrow().owed;
+        let step = match (command, owed) {
+            (Command::Forget, _) => Step::Forget,
+            // While a commit is owed there is no newer trial that could be taken back:
+            // the trial on the host is the network of the record.
+            (Command::Commit, _) | (Command::Revert, Some(Command::Commit)) => Step::Commit,
+            (Command::Recover, _) | (Command::Revert, Some(Command::Recover)) => {
+                let committed = self.inner.borrow().committed.clone();
+                match backend.joined().await {
+                    Ok(Some(on)) if on.trial && Some(&on.ssid) == committed.as_ref() => {
+                        Step::Commit
+                    }
+                    Ok(_) => Step::Revert,
+                    Err(fault) => {
+                        if owed.is_none() {
+                            log::warn!(
+                                "the network service of the host could not be asked for                                  the Wi-Fi it is on: {fault}; it is asked again"
+                            );
                         }
-                    );
-                    self.inner.borrow_mut().fault = Some(fault);
+                        let mut inner = self.inner.borrow_mut();
+                        inner.owed = Some(Command::Recover);
+                        inner.fault = Some(fault);
+                        return;
+                    }
                 }
             }
-            self.commands.borrow_mut().pop_front();
-            drop(turn);
-            host.kick();
+            (Command::Revert, _) => Step::Revert,
+        };
+        let done = match step {
+            Step::Commit => backend.commit().await,
+            Step::Revert => backend.revert().await,
+            Step::Forget => backend.forget().await,
+        };
+        let mut inner = self.inner.borrow_mut();
+        match (step, done) {
+            (Step::Commit, Ok(())) => {
+                log::info!("the Wi-Fi the commissioner gave the host is permanent now");
+                inner.owed = None;
+                inner.fault = None;
+            }
+            (Step::Commit, Err(fault)) => {
+                if owed.is_none() {
+                    log::warn!(
+                        "the Wi-Fi of the host was not made permanent: {fault}; it is                          tried again"
+                    );
+                }
+                inner.owed = Some(Command::Commit);
+                inner.fault = Some(fault);
+            }
+            (_, Ok(())) => inner.owed = None,
+            (_, Err(fault)) => {
+                log::warn!(
+                    "the Wi-Fi of the host was not {}: {fault}",
+                    if step == Step::Forget {
+                        "removed"
+                    } else {
+                        "put back as it was"
+                    }
+                );
+                inner.owed = None;
+                inner.fault = Some(fault);
+            }
         }
     }
 
@@ -376,7 +490,19 @@ impl WifiSetup {
             };
         };
         let ssid = credentials.ssid.clone();
-        let joined = {
+        // A join begins with taking back the trial before it, and a commit that is owed
+        // is such a trial: it is made first, or the join is refused.
+        while !self.commands.borrow().is_empty() {
+            select(self.freed.wait(), Timer::after(LOOK_AGAIN)).await;
+        }
+        self.pay(backend).await;
+        let owed = {
+            let inner = self.inner.borrow();
+            inner.owed.map(|_| inner.fault.unwrap_or(WifiFault::Failed))
+        };
+        let joined = if let Some(fault) = owed {
+            Err(fault)
+        } else {
             let _turn = self.turn(true).await;
             log::info!("joining the Wi-Fi a commissioner gave the host, on trial");
             backend.connect(credentials).await
@@ -609,12 +735,15 @@ impl Networks for HostNetworks<'_> {
         inner.trial = false;
         inner.answered = None;
         inner.recorded = false;
+        drop(inner);
+        self.0.started.set(true);
         self.0.post(Command::Revert);
         Ok(())
     }
 
     /// The record of the node's storage: at the start, and when the fail-safe expires.
-    /// What is staged goes and a trial is taken back.
+    /// What is staged goes. When the fail-safe expires a trial is taken back; at the start
+    /// the record decides what becomes of a trial that is found.
     fn load(&mut self, data: &[u8]) -> Result<(), NetworksError> {
         let mut inner = self.0.inner.borrow_mut();
         inner.committed = recorded(data);
@@ -622,7 +751,13 @@ impl Networks for HostNetworks<'_> {
         inner.trial = false;
         inner.answered = None;
         inner.recorded = true;
-        self.0.post(Command::Revert);
+        drop(inner);
+        let start = !self.0.started.replace(true);
+        self.0.post(if start {
+            Command::Recover
+        } else {
+            Command::Revert
+        });
         Ok(())
     }
 
@@ -790,7 +925,7 @@ mod tests {
     use std::sync::Arc;
 
     use matter_rs_engine::testing::FakeHost;
-    use matter_rs_engine::{HostWifiSetup, WifiFault};
+    use matter_rs_engine::{HostWifi as _, HostWifiSetup, WifiFault};
     use rs_matter::dm::clusters::net_comm::{
         NetCtl as _, NetCtlStatus as _, NetworkCommissioningStatusEnum, NetworkType, Networks as _,
         NetworksErrorCode, WirelessCreds,
@@ -818,19 +953,15 @@ mod tests {
         (network, setup)
     }
 
-    /// Does what the job would do with what was posted.
+    /// Does what the job does with what was posted.
     fn work(setup: &WifiSetup) {
         let backend = setup.backend.as_ref().expect("a backend");
         loop {
-            let Some(command) = setup.commands.borrow_mut().pop_front() else {
+            let Some(command) = setup.commands.borrow().front().copied() else {
                 return;
             };
-            match command {
-                super::Command::Commit => block_on(backend.commit()),
-                super::Command::Revert => block_on(backend.revert()),
-                super::Command::Forget => block_on(backend.forget()),
-            }
-            .expect("the fake host does as it is told");
+            block_on(setup.carry_out(backend, command));
+            setup.commands.borrow_mut().pop_front();
         }
     }
 
@@ -995,6 +1126,207 @@ mod tests {
         assert_eq!(listed(&again), [HOME.to_vec()]);
         assert_eq!(again.state(&network).setup, HostWifiSetup::Joined);
         assert_eq!(host.own(), [(HOME.to_vec(), true)]);
+    }
+
+    /// Joins `HOME` on trial through the views of `setup`.
+    fn join(setup: &WifiSetup, network: &HostNetwork) {
+        let mut networks = setup.networks();
+        assert_eq!(networks.add_or_update(&wifi(HOME, PASSWORD)).unwrap(), 0);
+        networks.creds(HOME, &mut |_| {}).unwrap();
+        block_on(setup.controller(network).connect(&wifi(PLACEHOLDER, &[])))
+            .expect("the host joins");
+    }
+
+    /// A commit the backend cannot make is owed: it is tried again until it is made, a
+    /// fail-safe that expires in the meantime takes nothing back, and a new join is
+    /// refused while the network of the record is not safe.
+    #[test]
+    fn a_commit_that_fails_is_owed_until_it_is_made() {
+        let host = FakeHost::new();
+        host.put_on_air(HOME, Some(PASSWORD), -40);
+        host.put_on_air(b"unit-attic", Some(PASSWORD), -50);
+        let (network, setup) = bench(&host);
+        setup.settle(&network);
+        let backend = setup.backend.clone().expect("a backend");
+        let mut networks = setup.networks();
+        networks.reset().unwrap();
+        work(&setup);
+        join(&setup, &network);
+
+        host.set_fault(Some(WifiFault::ServiceUnreachable));
+        networks.set_managed(true).unwrap();
+        let mut buf = [0u8; 64];
+        let len = networks.save(&mut buf).unwrap().expect("a record");
+        work(&setup);
+        assert_eq!(recorded(&buf[..len]), Some(HOME.to_vec()));
+        assert_eq!(
+            host.own(),
+            [(HOME.to_vec(), false)],
+            "nothing was committed"
+        );
+        assert_eq!(
+            setup.state(&network).fault,
+            Some(WifiFault::ServiceUnreachable)
+        );
+
+        // Tried again in vain: still owed.
+        assert!(block_on(setup.pay(&backend)));
+        assert_eq!(host.own(), [(HOME.to_vec(), false)]);
+
+        // The fail-safe of a later session expires: the record is loaded again, and
+        // the trial, which is the network of the record, stays.
+        host.set_fault(None);
+        networks.load(&buf[..len]).unwrap();
+        host.set_fault(Some(WifiFault::ServiceUnreachable));
+        work(&setup);
+        host.set_fault(None);
+        assert_eq!(
+            host.own(),
+            [(HOME.to_vec(), false)],
+            "the trial was taken back"
+        );
+
+        // A join of another network would begin with taking the trial back: refused.
+        host.set_fault(Some(WifiFault::ServiceUnreachable));
+        networks.remove(HOME).unwrap();
+        assert_eq!(
+            networks
+                .add_or_update(&wifi(b"unit-attic", PASSWORD))
+                .unwrap(),
+            0
+        );
+        networks.creds(b"unit-attic", &mut |_| {}).unwrap();
+        assert!(block_on(setup.controller(&network).connect(&wifi(PLACEHOLDER, &[]))).is_err());
+        host.set_fault(None);
+        assert_eq!(host.own(), [(HOME.to_vec(), false)]);
+
+        // The backend works again: what would take a trial back makes the commit that
+        // is owed, and nothing is owed any more.
+        networks.load(&buf[..len]).unwrap();
+        work(&setup);
+        assert_eq!(host.own(), [(HOME.to_vec(), true)]);
+        assert_eq!(setup.state(&network).fault, None);
+        assert!(!block_on(setup.pay(&backend)), "something is still owed");
+        assert_eq!(setup.state(&network).setup, HostWifiSetup::Joined);
+    }
+
+    /// A node that starts decides by its record what becomes of a trial an earlier run
+    /// left: the trial for the network of the record is the commit that was never made,
+    /// any other trial is taken back.
+    #[test]
+    fn at_a_start_the_record_decides_about_a_trial() {
+        let mut buf = [0u8; 64];
+        let len = record(Some(HOME), &mut buf).unwrap();
+        let trial = |ssid: &[u8]| {
+            let host = FakeHost::new();
+            host.put_on_air(HOME, Some(PASSWORD), -40);
+            host.put_on_air(b"unit-attic", Some(PASSWORD), -50);
+            let earlier = host.backend();
+            block_on(earlier.connect(matter_rs_engine::WifiCredentials::new(ssid, PASSWORD)))
+                .expect("a trial");
+            host
+        };
+
+        // The process ended between the record and the commit.
+        let host = trial(HOME);
+        let (network, setup) = bench(&host);
+        setup.networks().load(&buf[..len]).unwrap();
+        work(&setup);
+        assert_eq!(host.own(), [(HOME.to_vec(), true)]);
+        assert_eq!(setup.state(&network).setup, HostWifiSetup::Joined);
+
+        // A trial for another network than the one of the record.
+        let host = trial(b"unit-attic");
+        let (_network, setup) = bench(&host);
+        setup.networks().load(&buf[..len]).unwrap();
+        work(&setup);
+        assert_eq!(host.own(), Vec::new());
+
+        // A trial and no record at all.
+        let host = trial(HOME);
+        let (_network, setup) = bench(&host);
+        setup.networks().reset().unwrap();
+        work(&setup);
+        assert_eq!(host.own(), Vec::new());
+
+        // A network service that cannot be asked at the start is asked again, and the
+        // trial is neither lost nor kept by chance.
+        let host = trial(HOME);
+        let (_network, setup) = bench(&host);
+        let backend = setup.backend.clone().expect("a backend");
+        host.set_fault(Some(WifiFault::ServiceUnreachable));
+        setup.networks().load(&buf[..len]).unwrap();
+        work(&setup);
+        host.set_fault(None);
+        assert_eq!(host.own(), [(HOME.to_vec(), false)]);
+        assert!(block_on(setup.pay(&backend)));
+        assert_eq!(host.own(), [(HOME.to_vec(), true)]);
+
+        // The second time the record is loaded is a fail-safe that expired: a trial of
+        // this run is taken back even when it is for the network of the record.
+        let host = FakeHost::new();
+        host.put_on_air(HOME, Some(PASSWORD), -40);
+        let (network, setup) = bench(&host);
+        setup.networks().load(&buf[..len]).unwrap();
+        work(&setup);
+        setup.settle(&network);
+        join(&setup, &network);
+        assert_eq!(host.own(), [(HOME.to_vec(), false)]);
+        setup.networks().load(&buf[..len]).unwrap();
+        work(&setup);
+        assert_eq!(host.own(), Vec::new());
+    }
+
+    /// While the backend still takes a trial back, the node stays what it is: the host
+    /// has the network of the trial for a moment longer, and a node that looked at it
+    /// then would be one on Ethernet for that moment.
+    #[test]
+    fn the_node_stays_what_it_is_until_a_trial_is_taken_back() {
+        let host = FakeHost::new();
+        host.put_on_air(HOME, Some(PASSWORD), -40);
+        let (network, setup) = bench(&host);
+        setup.settle(&network);
+        let mut networks = setup.networks();
+        networks.reset().unwrap();
+        work(&setup);
+        join(&setup, &network);
+        network.kick();
+        assert!(host.has_network());
+        assert!(!setup.settle(&network));
+        assert!(setup.is_on_wifi());
+
+        // The fail-safe expires: the trial is not the node's any more, and the host is
+        // still on it.
+        networks.reset().unwrap();
+        assert!(
+            host.has_network(),
+            "the trial is gone before it was taken back"
+        );
+        assert!(
+            !setup.settle(&network),
+            "the node changed while the host is changed"
+        );
+        assert!(setup.is_on_wifi());
+        work(&setup);
+        assert!(!host.has_network());
+        assert!(!setup.settle(&network));
+        assert!(setup.is_on_wifi());
+        assert_eq!(setup.state(&network).setup, HostWifiSetup::Offered);
+    }
+
+    /// A node that was given no backend has nobody to carry out what the hooks of the
+    /// fail-safe post: nothing is posted, and the node is settled as one on Ethernet.
+    #[test]
+    fn without_a_backend_nothing_waits_to_be_carried_out() {
+        let host = FakeHost::new();
+        host.set_wired(true);
+        let (network, _) = bench(&host);
+        let setup = WifiSetup::new(None, Ok(()));
+        setup.networks().reset().unwrap();
+        setup.networks().load(&[]).unwrap();
+        assert!(setup.commands.borrow().is_empty());
+        assert!(setup.settle(&network), "the node did not settle");
+        assert!(!setup.is_on_wifi());
     }
 
     /// A join that fails is named, answered once for the whole command, and leaves
