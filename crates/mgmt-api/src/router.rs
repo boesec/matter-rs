@@ -285,6 +285,59 @@ fn table() -> Vec<Entry> {
             post(controller::thread::routers),
         ),
     ]);
+    // The groups of the controller: what they are, and the commands for them. All of it
+    // changes devices or says which devices there are, so all of it needs the token.
+    #[cfg(feature = "groups")]
+    table.extend([
+        entry(
+            "/controller/groups",
+            Method::GET,
+            Access::Token,
+            get(controller::groups::list),
+        ),
+        entry(
+            "/controller/groups",
+            Method::POST,
+            Access::Token,
+            post(controller::groups::create),
+        ),
+        entry(
+            "/controller/groups/{group}",
+            Method::GET,
+            Access::Token,
+            get(controller::groups::show),
+        ),
+        entry(
+            "/controller/groups/{group}",
+            Method::PATCH,
+            Access::Token,
+            axum::routing::patch(controller::groups::change),
+        ),
+        entry(
+            "/controller/groups/{group}",
+            Method::DELETE,
+            Access::Token,
+            axum::routing::delete(controller::groups::delete),
+        ),
+        entry(
+            "/controller/groups/{group}/members",
+            Method::POST,
+            Access::Token,
+            post(controller::groups::add),
+        ),
+        entry(
+            "/controller/groups/{group}/members/{node}",
+            Method::DELETE,
+            Access::Token,
+            axum::routing::delete(controller::groups::remove),
+        ),
+        entry(
+            "/controller/groups/{group}/send",
+            Method::POST,
+            Access::Token,
+            post(controller::groups::send),
+        ),
+    ]);
     // The Thread radio of this machine: its state, what is around it, and the three requests
     // that change its network.
     #[cfg(feature = "thread-radio")]
@@ -1147,6 +1200,7 @@ mod tests {
                 14
             } + if cfg!(feature = "thread") { 6 } else { 0 }
                 + if cfg!(feature = "thread-radio") { 5 } else { 0 }
+                + if cfg!(feature = "groups") { 8 } else { 0 }
         );
         for route in &routes {
             assert!(route.path.starts_with(API_PREFIX), "{route:?}");

@@ -44,9 +44,12 @@ pub fn status_of(code: &str) -> StatusCode {
         }
         "forbidden" => StatusCode::FORBIDDEN,
         "body_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
-        "unknown_node" | "unknown_commissioning" | "unknown_admin" | "unknown_thread_network" => {
-            StatusCode::NOT_FOUND
-        }
+        "unknown_node"
+        | "unknown_commissioning"
+        | "unknown_admin"
+        | "unknown_thread_network"
+        | "unknown_group"
+        | "unknown_member" => StatusCode::NOT_FOUND,
         "not_controller_mode"
         | "commissioning_in_progress"
         | "too_many_nodes"
@@ -60,14 +63,19 @@ pub fn status_of(code: &str) -> StatusCode {
         | "thread_name_taken"
         | "thread_radio_not_enabled"
         | "thread_radio_in_use"
-        | "thread_radio_idle" => StatusCode::CONFLICT,
+        | "thread_radio_idle"
+        | "groups_not_enabled"
+        | "too_many_groups"
+        | "group_full" => StatusCode::CONFLICT,
         "exposure_changed" => StatusCode::PRECONDITION_FAILED,
         // The request is well formed and cannot be carried out as it is: a pairing code that
         // is none, a device that needs a network the request did not name.
         // Or a dataset that is none, or one no device can join a network with.
-        "invalid_pairing_code" | "network_credentials_missing" | "invalid_dataset" => {
-            StatusCode::UNPROCESSABLE_ENTITY
-        }
+        // Or an endpoint that serves no groups.
+        "invalid_pairing_code"
+        | "network_credentials_missing"
+        | "invalid_dataset"
+        | "no_groups_cluster" => StatusCode::UNPROCESSABLE_ENTITY,
         // A device of the controller answered and refused.
         "device_refused" | "network_refused" => StatusCode::BAD_GATEWAY,
         // Bluetooth can come back without a restart, like the controller itself.
@@ -76,7 +84,8 @@ pub fn status_of(code: &str) -> StatusCode {
         | "stopping"
         | "busy"
         | "bluetooth_unavailable"
-        | "thread_radio_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
+        | "thread_radio_unavailable"
+        | "network_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
         // The controller, or a device of it, did not answer.
         "timeout" | "node_unreachable" | "device_not_found" => StatusCode::GATEWAY_TIMEOUT,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
@@ -492,6 +501,152 @@ pub(super) async fn remove_admin(
     answer(result.await)
 }
 
+/// The groups of the controller (Cargo feature `groups`), under `/controller/groups`.
+///
+/// A group is named in the path by its id or by its topic name. The key of a group is in
+/// no request and no answer.
+#[cfg(feature = "groups")]
+pub(super) mod groups {
+    use super::{
+        Bytes, BytesRejection, ControllerFailure, Map, Path, Response, State, Uri, Value, answer,
+        arguments, call, id, invalid, json,
+    };
+    use crate::router::AppState;
+
+    /// The group a path names: a decimal number is its id, anything else its topic name.
+    fn group(text: &str) -> Value {
+        match text.parse::<u16>() {
+            Ok(id) if id.to_string() == text => json!(id),
+            _ => json!(text),
+        }
+    }
+
+    fn named(name: &str) -> Map<String, Value> {
+        let mut arguments = Map::new();
+        arguments.insert(String::from("group"), group(name));
+        arguments
+    }
+
+    /// The query of a request that has no body: `confirm`, `endpoint` and `wait_s`, each
+    /// where `allowed` names it.
+    fn query(
+        uri: &Uri,
+        allowed: &[&str],
+        arguments: &mut Map<String, Value>,
+    ) -> Result<(), ControllerFailure> {
+        for pair in uri.query().unwrap_or("").split('&') {
+            match pair.split_once('=') {
+                Some((name, value)) if allowed.contains(&name) => {
+                    let value = match (name, value) {
+                        ("confirm", "true") => json!(true),
+                        ("confirm", "false") => json!(false),
+                        ("confirm", _) => {
+                            return Err(invalid("`confirm` must be `true` or `false`"));
+                        }
+                        _ => id(value, &format!("`{name}`"))?,
+                    };
+                    arguments.insert(String::from(name), value);
+                }
+                _ if pair.is_empty() => {}
+                _ => {
+                    return Err(invalid(&format!(
+                        "the query parameters are: {}",
+                        allowed.join(", ")
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::router) async fn list(State(state): State<AppState>) -> Response {
+        answer(call(&state, "groups", Map::new()).await)
+    }
+
+    pub(in crate::router) async fn create(
+        State(state): State<AppState>,
+        body: Result<Bytes, BytesRejection>,
+    ) -> Response {
+        let result = async { call(&state, "group_create", arguments(body)?).await };
+        answer(result.await)
+    }
+
+    pub(in crate::router) async fn show(
+        State(state): State<AppState>,
+        Path(name): Path<String>,
+    ) -> Response {
+        answer(call(&state, "group", named(&name)).await)
+    }
+
+    pub(in crate::router) async fn change(
+        State(state): State<AppState>,
+        Path(name): Path<String>,
+        body: Result<Bytes, BytesRejection>,
+    ) -> Response {
+        let result = async {
+            let mut arguments = arguments(body)?;
+            arguments.insert(String::from("group"), group(&name));
+            call(&state, "group_change", arguments).await
+        };
+        answer(result.await)
+    }
+
+    /// Deletes a group. The query carries the confirmation, `confirm=true`: the source
+    /// refuses a deletion without it.
+    pub(in crate::router) async fn delete(
+        State(state): State<AppState>,
+        Path(name): Path<String>,
+        uri: Uri,
+    ) -> Response {
+        let result = async {
+            let mut arguments = named(&name);
+            query(&uri, &["confirm", "wait_s"], &mut arguments)?;
+            call(&state, "group_delete", arguments).await
+        };
+        answer(result.await)
+    }
+
+    pub(in crate::router) async fn add(
+        State(state): State<AppState>,
+        Path(name): Path<String>,
+        body: Result<Bytes, BytesRejection>,
+    ) -> Response {
+        let result = async {
+            let mut arguments = arguments(body)?;
+            arguments.insert(String::from("group"), group(&name));
+            call(&state, "group_add", arguments).await
+        };
+        answer(result.await)
+    }
+
+    pub(in crate::router) async fn remove(
+        State(state): State<AppState>,
+        Path((name, node)): Path<(String, String)>,
+        uri: Uri,
+    ) -> Response {
+        let result = async {
+            let mut arguments = named(&name);
+            arguments.insert(String::from("node"), id(&node, "the node id")?);
+            query(&uri, &["endpoint", "wait_s"], &mut arguments)?;
+            call(&state, "group_remove", arguments).await
+        };
+        answer(result.await)
+    }
+
+    pub(in crate::router) async fn send(
+        State(state): State<AppState>,
+        Path(name): Path<String>,
+        body: Result<Bytes, BytesRejection>,
+    ) -> Response {
+        let result = async {
+            let mut arguments = arguments(body)?;
+            arguments.insert(String::from("group"), group(&name));
+            call(&state, "group_send", arguments).await
+        };
+        answer(result.await)
+    }
+}
+
 /// The Thread networks of the controller (Cargo feature `thread`), under
 /// `/controller/thread`.
 ///
@@ -674,6 +829,13 @@ mod tests {
             ("thread_radio_in_use", StatusCode::CONFLICT),
             ("thread_radio_idle", StatusCode::CONFLICT),
             ("thread_radio_unavailable", StatusCode::SERVICE_UNAVAILABLE),
+            ("groups_not_enabled", StatusCode::CONFLICT),
+            ("unknown_group", StatusCode::NOT_FOUND),
+            ("unknown_member", StatusCode::NOT_FOUND),
+            ("too_many_groups", StatusCode::CONFLICT),
+            ("group_full", StatusCode::CONFLICT),
+            ("no_groups_cluster", StatusCode::UNPROCESSABLE_ENTITY),
+            ("network_unavailable", StatusCode::SERVICE_UNAVAILABLE),
             (
                 "a code of a later version",
                 StatusCode::INTERNAL_SERVER_ERROR,

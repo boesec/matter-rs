@@ -713,6 +713,31 @@ impl Groups {
         })
     }
 
+    /// The devices that still have to drop `group`, with the endpoints that left it: of a
+    /// group that was deleted, or of members that were removed.
+    #[must_use]
+    pub fn leaving(&self, group: GroupId) -> Vec<(NodeId, Vec<EndpointId>)> {
+        self.cleanups
+            .iter()
+            .filter(|cleanup| cleanup.group == group)
+            .map(|cleanup| (cleanup.node, cleanup.endpoints.clone()))
+            .collect()
+    }
+
+    /// The nodes that have members or still have to drop a group.
+    #[must_use]
+    pub fn nodes(&self) -> BTreeSet<NodeId> {
+        self.cleanups
+            .iter()
+            .map(|cleanup| cleanup.node)
+            .chain(
+                self.groups
+                    .values()
+                    .flat_map(|group| group.members.keys().map(|member| member.node)),
+            )
+            .collect()
+    }
+
     /// The nodes something is due on.
     #[must_use]
     pub fn due_nodes(&self) -> BTreeSet<NodeId> {

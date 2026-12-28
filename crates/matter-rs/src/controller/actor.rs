@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
+use super::groups;
 use super::outward::Outward;
 use super::{
     COMMISSION_TIMEOUT, CancelReason, Commissioning, Diagnosis, Found, OWN_NODE, Op, Progress,
@@ -54,10 +55,12 @@ pub(super) struct Parts {
     pub(super) commissioning: watch::Sender<Option<Arc<Commissioning>>>,
     pub(super) stop: oneshot::Receiver<()>,
     pub(super) outward: super::Outward,
+    /// Where commands for groups leave from.
+    pub(super) groups: Arc<groups::Sender>,
 }
 
 /// An error with what caused it, in one line.
-fn chain(error: &dyn std::error::Error) -> String {
+pub(super) fn chain(error: &dyn std::error::Error) -> String {
     let mut text = error.to_string();
     let mut source = error.source();
     while let Some(cause) = source {
@@ -179,6 +182,11 @@ pub(super) fn engine_failure(error: &EngineError) -> Failure {
         )
         .with("node", json!(node.raw()))
         .with("kind", json!(kind.name())),
+        EngineError::NetworkUnavailable => Failure::new(
+            ErrorCode::NetworkUnavailable,
+            "the node has no network that reaches a group: a group is reached by IPv6 multicast, \
+             and the interface of the node has no IPv6 or lets nothing out",
+        ),
         EngineError::OwnFabric(node) => Failure::new(
             ErrorCode::OwnFabric,
             format!(
@@ -380,9 +388,11 @@ struct Actor {
     removals: BTreeMap<NodeId, Vec<oneshot::Sender<Value>>>,
     /// The nodes as the adapters see them.
     outward: Outward,
+    /// The groups of the controller; nothing in a build without them.
+    groups: groups::Part,
 }
 
-type Nodes<'a> = Registry<'a, fn() -> u32>;
+pub(super) type Nodes<'a> = Registry<'a, fn() -> u32>;
 
 /// The resubscription schedule needs spread, not secrecy; without entropy it has none.
 fn random() -> u32 {
@@ -425,6 +435,7 @@ impl Actor {
                     "node state changed"
                 );
                 self.outward.state(node, state);
+                self.groups.node_state(node, state, registry);
             }
             RegistryEvent::StructureChanged {
                 node,
@@ -461,6 +472,7 @@ impl Actor {
             }
             RegistryEvent::Removed { node, fabric } => {
                 self.outward.removed(node);
+                self.groups.node_removed(node, registry);
                 self.removed(node, &fabric);
             }
             RegistryEvent::StorageFailed { node, error } => {
@@ -530,6 +542,8 @@ impl Actor {
                      subscribed again"
                 );
                 self.shared.health().fabric_problem = None;
+                // The keys of the groups went with the fabric.
+                self.groups.fabric_restored();
             }
             // By its kind only: a report carries attribute values.
             RegistryEvent::Engine(event) => {
@@ -693,6 +707,8 @@ impl Actor {
                 };
                 let _ = reply.send(result);
             }
+            #[cfg(feature = "groups")]
+            Op::Group(op) => self.groups.op(op, registry),
         }
     }
 
@@ -1003,12 +1019,14 @@ pub(super) async fn run(parts: Parts) {
         commissioning,
         mut stop,
         outward,
+        groups: group_sender,
     } = parts;
     let outward = Outward::new(
         outward.hub,
         Arc::clone(&controller),
         outward.own_unique_id,
         outward.outcomes,
+        Arc::clone(&group_sender),
     );
     let timer = TokioTimer {
         start: tokio::time::Instant::now(),
@@ -1021,7 +1039,7 @@ pub(super) async fn run(parts: Parts) {
         &*controller,
         &timer,
         random as fn() -> u32,
-        storage,
+        Arc::clone(&storage),
         OWN_NODE,
         config,
     ) {
@@ -1071,6 +1089,14 @@ pub(super) async fn run(parts: Parts) {
     }
     outward.ready();
 
+    let (mut groups, mut group_events) = groups::Part::load(
+        storage,
+        Arc::clone(&controller),
+        group_sender,
+        Arc::clone(&shared),
+    );
+    groups.start(&registry);
+
     let (done, mut finished) = mpsc::channel(4);
     let mut actor = Actor {
         controller: Arc::clone(&controller),
@@ -1081,6 +1107,7 @@ pub(super) async fn run(parts: Parts) {
         done,
         removals: BTreeMap::new(),
         outward,
+        groups,
     };
 
     loop {
@@ -1099,6 +1126,7 @@ pub(super) async fn run(parts: Parts) {
                 }
             },
             Some(done) = finished.recv() => actor.finish(done, &mut registry),
+            event = group_events.next() => actor.groups.event(event, &registry),
             op = ops.recv() => match op {
                 Some(op) => actor.op(op, &mut registry),
                 // Every handle is gone: nothing can ask any more.

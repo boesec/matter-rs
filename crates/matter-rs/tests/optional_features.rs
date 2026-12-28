@@ -695,6 +695,64 @@ fn thread_networks_are_accepted_with_the_feature() {
     let _ = fs::remove_dir_all(&directory);
 }
 
+/// The command for the groups of the controller is there with both features, and says what a
+/// group is and what its members' states mean.
+#[cfg(all(feature = "role-controller", feature = "groups"))]
+#[test]
+fn the_groups_command_is_in_a_build_with_groups() {
+    let help = run(matter_rs().args(["groups", "--help"]));
+    assert_eq!(help.status.code(), Some(0), "{}", describe(&help));
+    let help = text(&help.stdout);
+    for said in [
+        "list",
+        "show",
+        "create",
+        "change",
+        "delete",
+        "add",
+        "remove",
+        "on",
+        "off",
+        "toggle",
+        "level",
+        "`pending`",
+        "`refused`",
+        "new key",
+        "/api/v1/controller/groups",
+    ] {
+        assert!(help.contains(said), "{said}: {help}");
+    }
+    // What is no group, no level and no name is refused before anything is asked.
+    #[cfg(unix)]
+    for arguments in [
+        &["groups", "level", "1", "0"][..],
+        &["groups", "level", "1", "255"],
+        &["groups", "show", "0"],
+        &["groups", "show", "a/b"],
+        &["groups", "create", ""],
+        &["groups", "create", "x", "--topic", "a#"],
+        &["groups", "add", "1", "0x10"],
+    ] {
+        let output = run(matter_rs().args(arguments));
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{arguments:?}: {}",
+            describe(&output)
+        );
+    }
+}
+
+/// A build without groups has nothing of the command.
+#[cfg(not(all(feature = "role-controller", feature = "groups")))]
+#[test]
+fn a_build_without_groups_has_no_groups_command() {
+    let output = run(matter_rs().args(["groups", "list"]));
+    assert_eq!(output.status.code(), Some(2), "{}", describe(&output));
+    let help = text(&run(matter_rs().arg("--help")).stdout);
+    assert!(!help.contains("groups  "), "{help}");
+}
+
 /// Where to look and which network to give are options of every build with the controller;
 /// the password of the network is never one of them.
 #[cfg(all(feature = "role-controller", unix))]

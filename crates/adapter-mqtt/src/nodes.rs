@@ -255,6 +255,24 @@ pub fn set_of(part: &ControlledPart, item: &str, bytes: &[u8]) -> Result<Control
     let Some(item) = item_of(part, item) else {
         return Err(String::from("the part has no such item"));
     };
+    let value = value_of(item, bytes)?;
+    let Some(attribute) = item.attribute else {
+        // The `command` of a window covering.
+        return Ok(match u8::try_from(value) {
+            Ok(attributes::COMMAND_OPEN) => ControlledSet::Open,
+            Ok(attributes::COMMAND_CLOSE) => ControlledSet::Close,
+            _ => ControlledSet::Stop,
+        });
+    };
+    Ok(ControlledSet::Value { attribute, value })
+}
+
+/// The value a `set` payload carries for `item`.
+///
+/// # Errors
+///
+/// Why the payload is no value of the item; the reason never repeats the payload.
+pub(crate) fn value_of(item: &MappableAttribute, bytes: &[u8]) -> Result<Value, String> {
     let Some(json) = payload::parse(bytes).map(payload::unwrap_val) else {
         return Err(String::from("the payload is empty"));
     };
@@ -272,18 +290,9 @@ pub fn set_of(part: &ControlledPart, item: &str, bytes: &[u8]) -> Result<Control
             return Err(format!("the value is not within {min} to {max}"));
         }
     }
-    let value = Transform::default()
+    Transform::default()
         .inbound(item.value_type, Some(json))
-        .map_err(|rejected| rejected.to_string())?;
-    let Some(attribute) = item.attribute else {
-        // The `command` of a window covering.
-        return Ok(match u8::try_from(value) {
-            Ok(attributes::COMMAND_OPEN) => ControlledSet::Open,
-            Ok(attributes::COMMAND_CLOSE) => ControlledSet::Close,
-            _ => ControlledSet::Stop,
-        });
-    };
-    Ok(ControlledSet::Value { attribute, value })
+        .map_err(|rejected| rejected.to_string())
 }
 
 /// Feeds arbitrary bytes to the readers of this module; for the fuzz target. `part` is a

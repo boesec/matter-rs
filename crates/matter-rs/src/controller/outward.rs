@@ -108,8 +108,10 @@ impl Outward {
         controller: Arc<dyn ControllerRunning>,
         own_unique_id: String,
         outcomes: Arc<Outcomes>,
+        groups: Arc<super::groups::Sender>,
     ) -> Self {
         let requests = Arc::new(Requests {
+            groups,
             controller,
             runtime: tokio::runtime::Handle::current(),
             queues: Mutex::new(HashMap::new()),
@@ -400,6 +402,9 @@ struct Job {
 
 /// Carries out what the consumers ask the devices for; see the [module documentation](self).
 pub(super) struct Requests {
+    /// Where commands for groups leave from.
+    #[cfg_attr(not(feature = "groups"), allow(dead_code, reason = "used with groups"))]
+    groups: Arc<super::groups::Sender>,
     controller: Arc<dyn ControllerRunning>,
     runtime: tokio::runtime::Handle,
     queues: Mutex<HashMap<NodeId, mpsc::Sender<Job>>>,
@@ -494,6 +499,40 @@ async fn work(controller: Arc<dyn ControllerRunning>, node: NodeId, mut jobs: mp
 }
 
 impl ControlledHost for Requests {
+    #[cfg(feature = "groups")]
+    fn group_set(
+        &self,
+        group: &str,
+        set: matter_rs_adapter_api::controlled::GroupSet,
+    ) -> BoxFuture<'static, Result<(), SetError>> {
+        use matter_rs_adapter_api::controlled::GroupSet;
+        use matter_rs_controller::groups::GroupAction;
+
+        use super::groups::SendError;
+        let id = match self.groups.by_topic(group) {
+            None => return Box::pin(async { Err(SetError::UnknownGroup) }),
+            // The operator has switched control from the adapters off for this group.
+            Some((_, false)) => return Box::pin(async { Err(SetError::ReadOnly) }),
+            Some((id, true)) => id,
+        };
+        let action = match set {
+            GroupSet::OnOff(true) => GroupAction::On,
+            GroupSet::OnOff(false) => GroupAction::Off,
+            GroupSet::Toggle => GroupAction::Toggle,
+            GroupSet::Level(level) => GroupAction::Level(level),
+        };
+        let sender = Arc::clone(&self.groups);
+        Box::pin(async move {
+            sender.send(id, action).await.map_err(|error| match error {
+                SendError::Busy => SetError::Busy,
+                SendError::Timeout => {
+                    SetError::Failed(String::from("the controller did not send in time"))
+                }
+                SendError::Engine(error) => engine_error(&error),
+            })
+        })
+    }
+
     fn request(
         &self,
         node: NodeId,

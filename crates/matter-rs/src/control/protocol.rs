@@ -44,6 +44,14 @@
 //! | `thread_form` | `confirm` (must be `true`), `name`, `network_name`, `channel` (all optional) | the new network as it is known now; it is the default |
 //! | `thread_join` | `name` (optional: the default network) | the network the radio joined |
 //! | `thread_leave` | `confirm` (must be `true`) | the network the radio left; it stays known |
+//! | `groups` | – | the groups of the controller with their members and where each member stands |
+//! | `group` | `group` | one group |
+//! | `group_create` | `name`, `topic` (optional), `set` (optional) | the new group |
+//! | `group_change` | `group`, `name`, `topic`, `set` (all optional: what to change) | the group after the change |
+//! | `group_delete` | `group`, `confirm` (must be `true`), `wait_s` (optional) | which devices dropped the group and which still have to |
+//! | `group_add` | `group`, `node`, `endpoint` (optional: every endpoint of the node that serves groups), `wait_s` (optional) | the group, with where the new member stands |
+//! | `group_remove` | `group`, `node`, `endpoint` (optional: every member endpoint of the node), `wait_s` (optional) | the group, which has a new key that its other members are given |
+//! | `group_send` | `group`, `command` (`on`, `off`, `toggle`, `level`), `level` (1 to 254, with `level`) | that the command was sent, and the members that are not ready to hear it |
 //! | `expose` | `node`, `topic`, `mirrored`, `set`, `bridged` (all optional: what to change), `expected` (optional: an object with the same members, the settings the change was made for) | the same after the change; refused when the settings are not the expected ones |
 //!
 //! An answer is `{"v":1,"ok":<value>}` or `{"v":1,"error":{"code":..,"message":..,..}}`; a
@@ -77,6 +85,9 @@
 //! lends its Bluetooth radio connects to ends in a secret that is made for this opening and
 //! is worth nothing when its time is over, when the way in is closed or opened again, and
 //! when the service stops.
+//!
+//! `group` names a group by its id (a number) or by its topic name (a string). The key of
+//! a group appears in no request and in no answer.
 //!
 //! `admin_remove` takes the vendor id and the fabric id of the administrator next to its
 //! index as the confirmation of the removal: the index alone names whatever the device has
@@ -167,6 +178,76 @@ pub const DEFAULT_ROUTERS_WINDOW: Duration = Duration::from_secs(3);
 
 /// The longest time a search for border routers listens.
 pub const MAX_ROUTERS_WINDOW: Duration = Duration::from_secs(30);
+
+/// The longest name of a group, in characters.
+pub const MAX_GROUP_NAME_CHARS: usize = 64;
+
+/// The default time a change of a group waits for the devices it concerns before it
+/// answers with where they stand.
+pub const DEFAULT_GROUP_WAIT: Duration = Duration::from_secs(15);
+
+/// The longest time a change of a group waits for its devices.
+pub const MAX_GROUP_WAIT: Duration = Duration::from_secs(120);
+
+/// A group as a request names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupRef {
+    /// By its group id.
+    Id(u16),
+    /// By its topic name.
+    Topic(String),
+}
+
+impl GroupRef {
+    /// The group as a member of a request or an answer.
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        match self {
+            Self::Id(id) => json!(id),
+            Self::Topic(topic) => json!(topic),
+        }
+    }
+
+    /// The group a word of a command line names: a number is an id, anything else a
+    /// topic name.
+    #[cfg_attr(
+        not(all(feature = "groups", unix)),
+        allow(dead_code, reason = "for the command line of a build with groups")
+    )]
+    #[must_use]
+    pub fn from_word(word: &str) -> Self {
+        match word.parse::<u16>() {
+            Ok(id) if id.to_string() == word => Self::Id(id),
+            _ => Self::Topic(word.to_owned()),
+        }
+    }
+}
+
+/// What a group is told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupCommandArg {
+    /// Switch on.
+    On,
+    /// Switch off.
+    Off,
+    /// Switch to the other state.
+    Toggle,
+    /// Go to this level, 1 to 254; a member that is off switches on.
+    Level(u8),
+}
+
+impl GroupCommandArg {
+    /// The command as requests spell it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+            Self::Toggle => "toggle",
+            Self::Level(_) => "level",
+        }
+    }
+}
 
 /// Which parts of a node are bridged on, as a request says it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -579,6 +660,68 @@ pub enum Request {
         /// node still has them.
         expected: Option<ExposureArgs>,
     },
+    /// The groups of the controller.
+    Groups,
+    /// One group.
+    Group(GroupRef),
+    /// Create a group without members.
+    GroupCreate {
+        /// Its name.
+        name: String,
+        /// Its topic name; made from the name without it.
+        topic: Option<String>,
+        /// Whether the adapters may switch it; they may without it.
+        set: Option<bool>,
+    },
+    /// Change the settings of a group.
+    GroupChange {
+        /// The group.
+        group: GroupRef,
+        /// The new name.
+        name: Option<String>,
+        /// The new topic name.
+        topic: Option<String>,
+        /// Whether the adapters may switch it.
+        set: Option<bool>,
+    },
+    /// Delete a group; its devices drop it.
+    GroupDelete {
+        /// The group.
+        group: GroupRef,
+        /// The confirmation. Without it nothing is deleted.
+        confirm: bool,
+        /// How long to wait for the devices before answering where they stand.
+        wait: Duration,
+    },
+    /// Make endpoints of a node members of a group.
+    GroupAdd {
+        /// The group.
+        group: GroupRef,
+        /// The node.
+        node: u64,
+        /// The endpoint; without it every endpoint of the node that serves groups.
+        endpoint: Option<u16>,
+        /// How long to wait for the device before answering where it stands.
+        wait: Duration,
+    },
+    /// Take endpoints of a node out of a group.
+    GroupRemove {
+        /// The group.
+        group: GroupRef,
+        /// The node.
+        node: u64,
+        /// The endpoint; without it every member endpoint of the node.
+        endpoint: Option<u16>,
+        /// How long to wait for the devices before answering where they stand.
+        wait: Duration,
+    },
+    /// Send a command to a group.
+    GroupSend {
+        /// The group.
+        group: GroupRef,
+        /// The command.
+        command: GroupCommandArg,
+    },
 }
 
 /// Why a request failed, as a stable name for scripts.
@@ -675,13 +818,28 @@ pub enum ErrorCode {
     ThreadRadioInUse,
     /// The radio is on no Thread network.
     ThreadRadioIdle,
+    /// The build has no groups, or the groups of the controller cannot be used; the
+    /// message says which.
+    GroupsNotEnabled,
+    /// The controller has no such group.
+    UnknownGroup,
+    /// The endpoint is no member of the group.
+    UnknownMember,
+    /// The controller keeps no more groups, or its engine no more keys.
+    TooManyGroups,
+    /// The group takes no more members.
+    GroupFull,
+    /// The endpoint serves no groups: it has no Groups cluster.
+    NoGroupsCluster,
+    /// The node has no network that reaches a group: a group is reached by IPv6 multicast.
+    NetworkUnavailable,
     /// Anything else; the message says what.
     Internal,
 }
 
 impl ErrorCode {
     /// Every code.
-    pub const ALL: [ErrorCode; 41] = [
+    pub const ALL: [ErrorCode; 48] = [
         Self::InvalidRequest,
         Self::UnsupportedVersion,
         Self::Forbidden,
@@ -722,6 +880,13 @@ impl ErrorCode {
         Self::ThreadRadioUnavailable,
         Self::ThreadRadioInUse,
         Self::ThreadRadioIdle,
+        Self::GroupsNotEnabled,
+        Self::UnknownGroup,
+        Self::UnknownMember,
+        Self::TooManyGroups,
+        Self::GroupFull,
+        Self::NoGroupsCluster,
+        Self::NetworkUnavailable,
         Self::Internal,
     ];
 
@@ -769,6 +934,13 @@ impl ErrorCode {
             Self::ThreadRadioUnavailable => "thread_radio_unavailable",
             Self::ThreadRadioInUse => "thread_radio_in_use",
             Self::ThreadRadioIdle => "thread_radio_idle",
+            Self::GroupsNotEnabled => "groups_not_enabled",
+            Self::UnknownGroup => "unknown_group",
+            Self::UnknownMember => "unknown_member",
+            Self::TooManyGroups => "too_many_groups",
+            Self::GroupFull => "group_full",
+            Self::NoGroupsCluster => "no_groups_cluster",
+            Self::NetworkUnavailable => "network_unavailable",
             Self::Internal => "internal",
         }
     }
@@ -1094,6 +1266,88 @@ fn required_thread_name(object: &Map<String, Value>) -> Result<String, Failure> 
     thread_name(object, "name", true).map(Option::unwrap_or_default)
 }
 
+/// Checks the name of a group: 1 to [`MAX_GROUP_NAME_CHARS`] characters, none of them a
+/// control character.
+///
+/// # Errors
+///
+/// The reason the text is no name.
+pub fn check_group_name(name: &str) -> Result<(), Failure> {
+    let chars = name.chars().count();
+    if chars == 0 || chars > MAX_GROUP_NAME_CHARS {
+        return Err(invalid(format!(
+            "the name of a group has 1 to {MAX_GROUP_NAME_CHARS} characters"
+        )));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(invalid("the name of a group has no control characters"));
+    }
+    Ok(())
+}
+
+/// The group a request names: its id as a number or its topic name as a string.
+fn group_ref(object: &Map<String, Value>) -> Result<GroupRef, Failure> {
+    match object.get("group") {
+        None | Some(Value::Null) => Err(invalid("`group` is missing")),
+        Some(Value::String(topic)) => check_topic(topic).map(|()| GroupRef::Topic(topic.clone())),
+        Some(value) => value
+            .as_u64()
+            .and_then(|id| u16::try_from(id).ok())
+            .filter(|id| *id != 0)
+            .map(GroupRef::Id)
+            .ok_or_else(|| {
+                invalid("`group` must be the id of a group (1 to 65535) or its topic name")
+            }),
+    }
+}
+
+/// An optional name of a group.
+fn group_name(object: &Map<String, Value>) -> Result<Option<String>, Failure> {
+    match object.get("name") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(name)) => check_group_name(name).map(|()| Some(name.clone())),
+        Some(_) => Err(invalid("`name` must be a string")),
+    }
+}
+
+/// An optional topic name.
+fn optional_topic(object: &Map<String, Value>) -> Result<Option<String>, Failure> {
+    match object.get("topic") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(topic)) => check_topic(topic).map(|()| Some(topic.clone())),
+        Some(_) => Err(invalid("`topic` must be a string")),
+    }
+}
+
+fn group_wait(object: &Map<String, Value>) -> Result<Duration, Failure> {
+    seconds(object, "wait_s", DEFAULT_GROUP_WAIT, 0, MAX_GROUP_WAIT)
+}
+
+/// The command of a `group_send` request.
+fn group_command(object: &Map<String, Value>) -> Result<GroupCommandArg, Failure> {
+    let command = match object.get("command") {
+        Some(Value::String(command)) => command.as_str(),
+        Some(_) => return Err(invalid("`command` must be a string")),
+        None => return Err(invalid("`command` is missing")),
+    };
+    let level = optional_number(object, "level", 254)?;
+    match (command, level) {
+        ("on", None) => Ok(GroupCommandArg::On),
+        ("off", None) => Ok(GroupCommandArg::Off),
+        ("toggle", None) => Ok(GroupCommandArg::Toggle),
+        ("level", Some(level @ 1..=254)) => u8::try_from(level)
+            .map(GroupCommandArg::Level)
+            .map_err(|_| invalid("`level` must be a whole number from 1 to 254")),
+        ("level", _) => Err(invalid("`level` must be a whole number from 1 to 254")),
+        ("on" | "off" | "toggle", Some(_)) => {
+            Err(invalid("`level` goes with the command `level` only"))
+        }
+        _ => Err(invalid(
+            "`command` must be `on`, `off`, `toggle` or `level`",
+        )),
+    }
+}
+
 /// Builds a request from an operation and the object that carries its arguments. The
 /// management API uses it for a request body, the socket for a line.
 ///
@@ -1277,6 +1531,40 @@ pub fn request_from(op: &str, arguments: &Map<String, Value>) -> Result<Request,
                 Some(Value::Object(expected)) => Some(exposure_args(expected)?),
                 Some(_) => return Err(invalid("`expected` must be an object")),
             },
+        }),
+        "groups" => Ok(Request::Groups),
+        "group" => group_ref(arguments).map(Request::Group),
+        "group_create" => Ok(Request::GroupCreate {
+            name: group_name(arguments)?.ok_or_else(|| invalid("`name` is missing"))?,
+            topic: optional_topic(arguments)?,
+            set: optional_bool(arguments, "set")?,
+        }),
+        "group_change" => Ok(Request::GroupChange {
+            group: group_ref(arguments)?,
+            name: group_name(arguments)?,
+            topic: optional_topic(arguments)?,
+            set: optional_bool(arguments, "set")?,
+        }),
+        "group_delete" => Ok(Request::GroupDelete {
+            group: group_ref(arguments)?,
+            confirm: optional_bool(arguments, "confirm")?.unwrap_or(false),
+            wait: group_wait(arguments)?,
+        }),
+        "group_add" => Ok(Request::GroupAdd {
+            group: group_ref(arguments)?,
+            node: node(arguments)?,
+            endpoint: optional_u16(arguments, "endpoint", u64::from(u16::MAX))?,
+            wait: group_wait(arguments)?,
+        }),
+        "group_remove" => Ok(Request::GroupRemove {
+            group: group_ref(arguments)?,
+            node: node(arguments)?,
+            endpoint: optional_u16(arguments, "endpoint", u64::from(u16::MAX))?,
+            wait: group_wait(arguments)?,
+        }),
+        "group_send" => Ok(Request::GroupSend {
+            group: group_ref(arguments)?,
+            command: group_command(arguments)?,
         }),
         other => {
             // The name of an operation is short; what a client sent instead is not echoed
@@ -1497,6 +1785,71 @@ pub fn request_line(request: &Request) -> String {
         Request::Exposure(node) => {
             put("op", json!("exposure"));
             put("node", json!(node));
+        }
+        Request::Groups => put("op", json!("groups")),
+        Request::Group(group) => {
+            put("op", json!("group"));
+            put("group", group.to_json());
+        }
+        Request::GroupCreate { name, topic, set } => {
+            put("op", json!("group_create"));
+            put("name", json!(name));
+            put("topic", json!(topic));
+            put("set", json!(set));
+        }
+        Request::GroupChange {
+            group,
+            name,
+            topic,
+            set,
+        } => {
+            put("op", json!("group_change"));
+            put("group", group.to_json());
+            put("name", json!(name));
+            put("topic", json!(topic));
+            put("set", json!(set));
+        }
+        Request::GroupDelete {
+            group,
+            confirm,
+            wait,
+        } => {
+            put("op", json!("group_delete"));
+            put("group", group.to_json());
+            put("confirm", json!(confirm));
+            put("wait_s", json!(wait.as_secs()));
+        }
+        Request::GroupAdd {
+            group,
+            node,
+            endpoint,
+            wait,
+        } => {
+            put("op", json!("group_add"));
+            put("group", group.to_json());
+            put("node", json!(node));
+            put("endpoint", json!(endpoint));
+            put("wait_s", json!(wait.as_secs()));
+        }
+        Request::GroupRemove {
+            group,
+            node,
+            endpoint,
+            wait,
+        } => {
+            put("op", json!("group_remove"));
+            put("group", group.to_json());
+            put("node", json!(node));
+            put("endpoint", json!(endpoint));
+            put("wait_s", json!(wait.as_secs()));
+        }
+        Request::GroupSend { group, command } => {
+            put("op", json!("group_send"));
+            put("group", group.to_json());
+            put("command", json!(command.name()));
+            if let GroupCommandArg::Level(level) = command {
+                put("level", json!(level));
+            }
         }
         Request::Expose {
             node,
@@ -1768,12 +2121,136 @@ mod tests {
                 vendor_id: None,
                 fabric_id: None,
             },
+            Request::Groups,
+            Request::Group(GroupRef::Id(3)),
+            Request::Group(GroupRef::Topic(String::from("living_room"))),
+            Request::GroupCreate {
+                name: String::from("Living room"),
+                topic: None,
+                set: None,
+            },
+            Request::GroupCreate {
+                name: "x".repeat(MAX_GROUP_NAME_CHARS),
+                topic: Some(String::from("stube")),
+                set: Some(false),
+            },
+            Request::GroupChange {
+                group: GroupRef::Id(u16::MAX),
+                name: Some(String::from("Stube")),
+                topic: Some(String::from("stube")),
+                set: Some(true),
+            },
+            Request::GroupChange {
+                group: GroupRef::Topic(String::from("stube")),
+                name: None,
+                topic: None,
+                set: None,
+            },
+            Request::GroupDelete {
+                group: GroupRef::Id(1),
+                confirm: true,
+                wait: Duration::ZERO,
+            },
+            Request::GroupAdd {
+                group: GroupRef::Id(1),
+                node: 17,
+                endpoint: None,
+                wait: DEFAULT_GROUP_WAIT,
+            },
+            Request::GroupAdd {
+                group: GroupRef::Topic(String::from("stube")),
+                node: u64::MAX,
+                endpoint: Some(u16::MAX),
+                wait: MAX_GROUP_WAIT,
+            },
+            Request::GroupRemove {
+                group: GroupRef::Id(1),
+                node: 17,
+                endpoint: Some(0),
+                wait: DEFAULT_GROUP_WAIT,
+            },
+            Request::GroupSend {
+                group: GroupRef::Id(1),
+                command: GroupCommandArg::On,
+            },
+            Request::GroupSend {
+                group: GroupRef::Id(1),
+                command: GroupCommandArg::Off,
+            },
+            Request::GroupSend {
+                group: GroupRef::Topic(String::from("stube")),
+                command: GroupCommandArg::Toggle,
+            },
+            Request::GroupSend {
+                group: GroupRef::Id(1),
+                command: GroupCommandArg::Level(254),
+            },
         ];
         for request in requests {
             let line = request_line(&request);
             assert!(!line.contains('\n'), "{line}");
             assert_eq!(parse(&line), Ok(request), "{line}");
         }
+    }
+
+    #[test]
+    fn group_requests_are_checked() {
+        for line in [
+            // No group, or none a group can be.
+            r#"{"v":1,"op":"group"}"#,
+            r#"{"v":1,"op":"group","group":0}"#,
+            r#"{"v":1,"op":"group","group":65536}"#,
+            r#"{"v":1,"op":"group","group":1.5}"#,
+            r#"{"v":1,"op":"group","group":"a/b"}"#,
+            r#"{"v":1,"op":"group","group":""}"#,
+            r#"{"v":1,"op":"group","group":true}"#,
+            // Names and topics.
+            r#"{"v":1,"op":"group_create"}"#,
+            r#"{"v":1,"op":"group_create","name":""}"#,
+            r#"{"v":1,"op":"group_create","name":7}"#,
+            r#"{"v":1,"op":"group_create","name":"a\nb"}"#,
+            r#"{"v":1,"op":"group_create","name":"a","topic":"x#"}"#,
+            r#"{"v":1,"op":"group_create","name":"a","set":"yes"}"#,
+            // Members.
+            r#"{"v":1,"op":"group_add","group":1}"#,
+            r#"{"v":1,"op":"group_add","group":1,"node":0}"#,
+            r#"{"v":1,"op":"group_add","group":1,"node":2,"endpoint":65536}"#,
+            r#"{"v":1,"op":"group_add","group":1,"node":2,"wait_s":121}"#,
+            r#"{"v":1,"op":"group_remove","group":1,"node":2,"endpoint":-1}"#,
+            // Commands.
+            r#"{"v":1,"op":"group_send","group":1}"#,
+            r#"{"v":1,"op":"group_send","group":1,"command":"dim"}"#,
+            r#"{"v":1,"op":"group_send","group":1,"command":7}"#,
+            r#"{"v":1,"op":"group_send","group":1,"command":"level"}"#,
+            r#"{"v":1,"op":"group_send","group":1,"command":"level","level":0}"#,
+            r#"{"v":1,"op":"group_send","group":1,"command":"level","level":255}"#,
+            r#"{"v":1,"op":"group_send","group":1,"command":"on","level":3}"#,
+        ] {
+            assert_eq!(code_of(line), ErrorCode::InvalidRequest, "{line}");
+        }
+        let name = "x".repeat(MAX_GROUP_NAME_CHARS + 1);
+        assert_eq!(
+            code_of(&format!(r#"{{"v":1,"op":"group_create","name":"{name}"}}"#)),
+            ErrorCode::InvalidRequest
+        );
+        // A deletion that is not confirmed is a request; the service refuses it.
+        assert_eq!(
+            parse(r#"{"v":1,"op":"group_delete","group":"stube"}"#),
+            Ok(Request::GroupDelete {
+                group: GroupRef::Topic(String::from("stube")),
+                confirm: false,
+                wait: DEFAULT_GROUP_WAIT,
+            })
+        );
+        assert_eq!(GroupRef::from_word("12"), GroupRef::Id(12));
+        assert_eq!(
+            GroupRef::from_word("012"),
+            GroupRef::Topic(String::from("012"))
+        );
+        assert_eq!(
+            GroupRef::from_word("stube"),
+            GroupRef::Topic(String::from("stube"))
+        );
     }
 
     #[test]

@@ -263,6 +263,9 @@ pub enum SetError {
     /// The device has no part on that endpoint.
     #[error("the device has no part on endpoint {0}")]
     UnknownPart(EndpointId),
+    /// The controller has no group with that topic name.
+    #[error("there is no such group")]
+    UnknownGroup,
     /// The operator has switched control from the adapters off for this device.
     #[error("the device is read-only")]
     ReadOnly,
@@ -289,8 +292,27 @@ pub enum SetError {
     Failed(String),
 }
 
+/// What a group of controlled devices is told from the adapter's side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupSet {
+    /// Switch every member on (`true`) or off.
+    OnOff(bool),
+    /// Switch every member to the other state.
+    Toggle,
+    /// Every member goes to this level, 1 to 254; a member that is off switches on.
+    Level(u8),
+}
+
 /// The host of the controlled devices: it carries out what the consumers ask for.
 pub trait ControlledHost: Send + Sync {
+    /// Sends `set` to the group with the topic name `group`: one message for all its
+    /// members, which nobody answers. `Ok` says that it was sent; what the members did
+    /// arrives as the values they report. A host without groups refuses.
+    fn group_set(&self, group: &str, set: GroupSet) -> BoxFuture<'static, Result<(), SetError>> {
+        let _ = (group, set);
+        Box::pin(core::future::ready(Err(SetError::Unsupported("groups"))))
+    }
+
     /// Asks the device of `node` for `requests`, in order; the first one that fails ends
     /// it. The requests of one device are carried out one after the other in the order of
     /// the calls, so the call itself queues them, before the returned future is polled.
@@ -739,6 +761,25 @@ impl ControlledDevices {
             // The host queues the requests in this call, in the order of the calls.
             Ok((host, requests)) => host.request(node, requests),
             Err(error) => Box::pin(core::future::ready(Err(error))),
+        }
+    }
+
+    /// Tells the group with the topic name `group` something from the adapter's side. The
+    /// future resolves when the message for the group was sent, or with why it was not;
+    /// nobody answers such a message, so what the members did arrives as
+    /// [`ControlledChange::Values`] of each of them.
+    ///
+    /// The future's errors: [`SetError::NotRunning`], [`SetError::UnknownGroup`],
+    /// [`SetError::ReadOnly`] when the operator does not let the adapters switch the
+    /// group, [`SetError::Unsupported`] by a host without groups, [`SetError::Failed`].
+    pub fn group_set(
+        &self,
+        group: &str,
+        set: GroupSet,
+    ) -> BoxFuture<'static, Result<(), SetError>> {
+        match self.hub.state.with(|state| state.host.clone()) {
+            Some(host) => host.group_set(group, set),
+            None => Box::pin(core::future::ready(Err(SetError::NotRunning))),
         }
     }
 

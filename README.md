@@ -369,7 +369,9 @@ The parsers we write have fuzz targets that run in a separate workflow, briefly 
 for longer every night; see [crates/config/fuzz](crates/config/fuzz/README.md). The lines of the
 controller's control socket are fuzzed from `crates/matter-rs/fuzz` (target `control_lines`), the
 structures of its devices and the `set` messages for them from `crates/adapter-mqtt/fuzz`
-(target `mqtt_nodes`), the lines of a program of the process adapter from
+(target `mqtt_nodes`), the `set` messages for its groups from the same crate (target
+`mqtt_groups`), the stored record of its groups from `crates/controller/fuzz` (target
+`group_records`), the lines of a program of the process adapter from
 `crates/adapter-process/fuzz` (target `process_line`).
 
 ```sh

@@ -65,7 +65,13 @@ role-controller = [
 # for the group arrives by multicast. On by default, because the device library makes the
 # cluster mandatory for lights and plugs; without it the bridge leaves the cluster out, as it
 # did before, and nothing of group messaging is built.
-groups = ["role-bridge", "matter-rs-engine-rsmatter/groups"]
+groups = [
+    "role-bridge",
+    "matter-rs-engine-rsmatter/groups",
+    "matter-rs-controller?/groups",
+    "matter-rs-mgmt-api?/groups",
+    "matter-rs-adapter-mqtt?/groups",
+]
 # Bluetooth LE for the controller: devices that are not on a network yet are found and
 # commissioned over Bluetooth and handed their Wi-Fi network (`[bluetooth]`,
 # `[controller.wifi]`, `matter-rs nodes commission --over bluetooth`). Off by default. On Linux

@@ -208,6 +208,8 @@ fn controller_app(name: &str, with_token: bool) -> (Router, Asked) {
             }
             "thread_join" => Ok(json!({"name": "home", "joined": true, "radio": thread_radio()})),
             "thread_leave" => Err(failure("thread_radio_idle")),
+            "groups" => Ok(json!({"groups": [group()], "max_groups": 32, "max_members": 256})),
+            op if op.starts_with("group") => group_answer(op, arguments),
             other => panic!("unknown operation {other}"),
         }
     });
@@ -217,6 +219,51 @@ fn controller_app(name: &str, with_token: bool) -> (Router, Asked) {
     };
     let token = with_token.then(|| Secret::new(String::from(TOKEN)));
     (router(Arc::new(source), token), asked)
+}
+
+/// What the fake controller answers to a request about a group.
+fn group_answer(op: &str, arguments: &Map<String, Value>) -> Result<Value, ControllerFailure> {
+    let failure = |code: &str| ControllerFailure {
+        code: String::from(code),
+        message: format!("refused with {code}"),
+        details: Map::new(),
+    };
+    let known =
+        arguments.get("group") == Some(&json!(1)) || arguments.get("group") == Some(&json!("hall"));
+    let node = arguments.get("node").and_then(Value::as_u64);
+    let refused = match op {
+        "group_create" => {
+            (arguments.get("name") == Some(&json!("full"))).then_some("too_many_groups")
+        }
+        "group_delete" if arguments.get("confirm") != Some(&json!(true)) => {
+            Some("confirmation_missing")
+        }
+        _ if !known => Some("unknown_group"),
+        "group_add" if node == Some(9) => Some("no_groups_cluster"),
+        "group_add" if node == Some(8) => Some("group_full"),
+        "group_remove" if node == Some(9) => Some("unknown_member"),
+        "group_send" if arguments.get("command") == Some(&json!("off")) => {
+            Some("network_unavailable")
+        }
+        _ => None,
+    };
+    if let Some(code) = refused {
+        return Err(failure(code));
+    }
+    Ok(match op {
+        "group_delete" => json!({"group": 1, "deleted": true, "leaving": []}),
+        "group_send" => json!({"group": 1, "command": arguments["command"],
+                               "result": "sent", "not_ready": []}),
+        "group" | "group_create" | "group_change" | "group_add" | "group_remove" => group(),
+        other => panic!("unknown operation {other}"),
+    })
+}
+
+/// A group as the fake controller shows it.
+fn group() -> Value {
+    json!({"group": 1, "name": "Hall", "topic": "hall", "set": true,
+           "members": [{"node": 2, "endpoint": 1, "state": "done", "reason": null}],
+           "done": 1, "pending": 0, "refused": 0, "leaving": []})
 }
 
 /// A Thread network as the fake controller shows it.
@@ -1368,5 +1415,238 @@ async fn a_build_without_the_thread_radio_has_none_of_its_routes() {
             .iter()
             .all(|route| !route.path.contains("/thread/radio")),
         "no route of the Thread radio"
+    );
+}
+
+/// The groups: what each route asks the controller for, how a group is named in a path, and
+/// the status of every failure.
+#[cfg(feature = "groups")]
+#[tokio::test]
+async fn groups_are_kept_and_switched_through_their_routes() {
+    let (app, asked) = controller_app("controller-groups", true);
+
+    let answer = get("/api/v1/controller/groups")
+        .authorized()
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    assert_eq!(last(&asked), (String::from("groups"), json!({})));
+    assert_eq!(answer.json()["groups"][0]["topic"], "hall");
+
+    let body = json!({"name": "Hall", "topic": "hall", "set": true});
+    let answer = call(Method::POST, "/api/v1/controller/groups")
+        .authorized()
+        .body(body.to_string())
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    assert_eq!(last(&asked), (String::from("group_create"), body));
+    let answer = call(Method::POST, "/api/v1/controller/groups")
+        .authorized()
+        .body(json!({"name": "full"}).to_string())
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::CONFLICT);
+    assert_eq!(answer.json()["error"], "too_many_groups");
+
+    // A group is named by its id or by its topic name.
+    let answer = get("/api/v1/controller/groups/1")
+        .authorized()
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    assert_eq!(last(&asked), (String::from("group"), json!({"group": 1})));
+    let answer = get("/api/v1/controller/groups/hall")
+        .authorized()
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    assert_eq!(
+        last(&asked),
+        (String::from("group"), json!({"group": "hall"}))
+    );
+    let answer = get("/api/v1/controller/groups/attic")
+        .authorized()
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::NOT_FOUND);
+    assert_eq!(answer.json()["error"], "unknown_group");
+
+    let answer = call(Method::PATCH, "/api/v1/controller/groups/1")
+        .authorized()
+        .body(json!({"name": "Stairs", "group": 7}).to_string())
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    // The group of the path, whatever the body says.
+    assert_eq!(
+        last(&asked),
+        (
+            String::from("group_change"),
+            json!({"name": "Stairs", "group": 1})
+        )
+    );
+
+    let body = json!({"node": 2, "endpoint": 1, "wait_s": 5});
+    let answer = call(Method::POST, "/api/v1/controller/groups/hall/members")
+        .authorized()
+        .body(body.to_string())
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    assert_eq!(
+        last(&asked),
+        (
+            String::from("group_add"),
+            json!({"node": 2, "endpoint": 1, "wait_s": 5, "group": "hall"})
+        )
+    );
+    for (node, status, error) in [
+        (9, StatusCode::UNPROCESSABLE_ENTITY, "no_groups_cluster"),
+        (8, StatusCode::CONFLICT, "group_full"),
+    ] {
+        let answer = call(Method::POST, "/api/v1/controller/groups/1/members")
+            .authorized()
+            .body(json!({"node": node}).to_string())
+            .send(&app)
+            .await;
+        assert_eq!(answer.status, status, "{}", answer.text);
+        assert_eq!(answer.json()["error"], error);
+    }
+
+    let answer = call(
+        Method::DELETE,
+        "/api/v1/controller/groups/1/members/2?endpoint=1&wait_s=0",
+    )
+    .authorized()
+    .send(&app)
+    .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    assert_eq!(
+        last(&asked),
+        (
+            String::from("group_remove"),
+            json!({"group": 1, "node": 2, "endpoint": 1, "wait_s": 0})
+        )
+    );
+    let answer = call(Method::DELETE, "/api/v1/controller/groups/1/members/9")
+        .authorized()
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::NOT_FOUND);
+    assert_eq!(answer.json()["error"], "unknown_member");
+    let before = count(&asked);
+    for path in [
+        "/api/v1/controller/groups/1/members/two",
+        "/api/v1/controller/groups/1/members/2?confirm=true",
+        "/api/v1/controller/groups/1/members/2?endpoint=x",
+    ] {
+        let answer = call(Method::DELETE, path).authorized().send(&app).await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{path}");
+    }
+    assert_eq!(count(&asked), before);
+
+    let answer = call(Method::POST, "/api/v1/controller/groups/1/send")
+        .authorized()
+        .body(json!({"command": "level", "level": 100}).to_string())
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    assert_eq!(answer.json()["result"], "sent");
+    assert_eq!(
+        last(&asked),
+        (
+            String::from("group_send"),
+            json!({"command": "level", "level": 100, "group": 1})
+        )
+    );
+    let answer = call(Method::POST, "/api/v1/controller/groups/1/send")
+        .authorized()
+        .body(json!({"command": "off"}).to_string())
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(answer.json()["error"], "network_unavailable");
+
+    // A deletion passes the confirmation on as it was given.
+    let answer = call(Method::DELETE, "/api/v1/controller/groups/1")
+        .authorized()
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    assert_eq!(answer.json()["error"], "confirmation_missing");
+    assert_eq!(
+        last(&asked),
+        (String::from("group_delete"), json!({"group": 1}))
+    );
+    let answer = call(Method::DELETE, "/api/v1/controller/groups/1?confirm=maybe")
+        .authorized()
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    let answer = call(
+        Method::DELETE,
+        "/api/v1/controller/groups/1?confirm=true&wait_s=3",
+    )
+    .authorized()
+    .send(&app)
+    .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    assert_eq!(
+        last(&asked),
+        (
+            String::from("group_delete"),
+            json!({"group": 1, "confirm": true, "wait_s": 3})
+        )
+    );
+    assert_eq!(answer.json()["deleted"], true);
+}
+
+/// Every route of the groups needs the token, also on loopback and for reading.
+#[cfg(feature = "groups")]
+#[tokio::test]
+async fn the_groups_are_not_served_without_the_token() {
+    let (app, asked) = controller_app("controller-groups-token", true);
+    for (method, path) in [
+        (Method::GET, "/api/v1/controller/groups"),
+        (Method::POST, "/api/v1/controller/groups"),
+        (Method::GET, "/api/v1/controller/groups/1"),
+        (Method::PATCH, "/api/v1/controller/groups/1"),
+        (Method::DELETE, "/api/v1/controller/groups/1?confirm=true"),
+        (Method::POST, "/api/v1/controller/groups/1/members"),
+        (Method::DELETE, "/api/v1/controller/groups/1/members/2"),
+        (Method::POST, "/api/v1/controller/groups/1/send"),
+    ] {
+        let answer = call(method.clone(), path).send(&app).await;
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{method} {path}");
+    }
+    assert_eq!(count(&asked), 0);
+    assert!(
+        routes()
+            .iter()
+            .filter(|route| route.path.contains("/groups"))
+            .all(|route| route.access == Access::Token),
+        "every route of the groups needs the token"
+    );
+}
+
+/// A build without the feature has none of the routes.
+#[cfg(not(feature = "groups"))]
+#[tokio::test]
+async fn a_build_without_groups_has_none_of_its_routes() {
+    let (app, asked) = controller_app("controller-no-groups", true);
+    for (method, path) in [
+        (Method::GET, "/api/v1/controller/groups"),
+        (Method::POST, "/api/v1/controller/groups"),
+        (Method::GET, "/api/v1/controller/groups/1"),
+        (Method::POST, "/api/v1/controller/groups/1/send"),
+    ] {
+        let answer = call(method.clone(), path).authorized().send(&app).await;
+        assert_eq!(answer.status, StatusCode::NOT_FOUND, "{method} {path}");
+    }
+    assert_eq!(count(&asked), 0);
+    assert!(
+        routes().iter().all(|route| !route.path.contains("/groups")),
+        "no route of groups"
     );
 }

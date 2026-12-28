@@ -16,6 +16,10 @@ role-bridge = ["dep:matter-rs-bridge", "matter-rs-adapter-api/role-bridge"]
 # Mirrors the devices a controller commissioned (`nodes`, `discovery`). Selected by the
 # binary's `role-controller` feature.
 role-controller = ["role-bridge", "matter-rs-adapter-api/role-controller"]
+# Commands for the groups of the controller under `<name>/set/groups/`. Selected by the
+# binary's `groups` feature; it does something in a build that mirrors the nodes of a
+# controller. Without it the topics are not subscribed.
+groups = []
 # `mqtts://` and `tls_ca`: TLS to the broker through rustls (ring provider). Selected by the
 # binary's `mqtt-tls` feature. Without it both are refused by the configuration checks, never
 # replaced by plain MQTT.

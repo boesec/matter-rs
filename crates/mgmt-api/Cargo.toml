@@ -19,6 +19,9 @@ controller = []
 # The routes of the controller's Thread networks under `/controller/thread`. Selected by the
 # binary's `thread` feature; without it none of them is compiled and the paths answer 404.
 thread = ["controller"]
+# The routes of the controller's groups under `/controller/groups`. Selected by the binary's
+# `groups` feature; without it none of them is compiled and the paths answer 404.
+groups = ["controller"]
 # The routes of the Thread radio of the machine under `/controller/thread/radio`. Selected by
 # the binary's `thread-radio` feature; without it none of them is compiled and the paths answer
 # 404.
