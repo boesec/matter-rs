@@ -49,7 +49,7 @@ const CURRENT_FABRIC_INDEX: AttributeId = AttributeId::new(0x0005);
 const UPDATE_FABRIC_LABEL: CommandId = CommandId::new(0x09);
 const REMOVE_FABRIC: CommandId = CommandId::new(0x0A);
 /// `NodeOperationalCertStatusEnum`: the command was carried out.
-const NOC_OK: u64 = 0;
+pub(super) const NOC_OK: u64 = 0;
 /// `NodeOperationalCertStatusEnum`: another fabric of the device has the label.
 const NOC_LABEL_CONFLICT: u64 = 10;
 /// `NodeOperationalCertStatusEnum`: the device has no fabric with the index.
@@ -293,7 +293,7 @@ fn unsigned(value: &Value) -> Option<u64> {
 }
 
 /// A fabric index a device can have: `None` for anything else.
-fn fabric_index(value: &Value) -> Option<FabricIndex> {
+pub(super) fn fabric_index(value: &Value) -> Option<FabricIndex> {
     unsigned(value)
         .filter(|index| (1..=MAX_FABRIC_INDEX).contains(index))
         .and_then(|index| u8::try_from(index).ok())
@@ -470,7 +470,7 @@ pub(crate) async fn remove_fabric<C: Crypto>(
 }
 
 /// The status of a `NOCResponse`, its field 0.
-fn noc_status(fields: &Value) -> Option<u64> {
+pub(super) fn noc_status(fields: &Value) -> Option<u64> {
     match fields {
         Value::Struct(fields) => fields
             .iter()

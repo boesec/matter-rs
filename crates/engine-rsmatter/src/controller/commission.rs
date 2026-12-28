@@ -61,8 +61,8 @@ use embassy_time::{Duration, Instant, Timer};
 use matter_rs_engine::{
     AttestationFinding, AttestationFindingKind, AttestationPolicy, AttributeId, AttributePath,
     ClusterId, CommandId, CommandPath, CommissionedNode, CommissioningOptions, CommissioningStep,
-    ConcreteAttributePath, ControllerEvent, Discriminator, EndpointId, Error, InvokeResult, NodeId,
-    PairingTarget, ProductId, SearchOver, Secret, Value, VendorId,
+    ConcreteAttributePath, ControllerEvent, Discriminator, EndpointId, Error, FabricIndex,
+    InvokeResult, NodeId, PairingTarget, ProductId, SearchOver, Secret, Value, VendorId,
 };
 #[cfg(feature = "ble-transport")]
 use rs_matter::Matter;
@@ -77,6 +77,7 @@ use rs_matter::transport::exchange::Exchange;
 use rs_matter::transport::network::Address;
 use rs_matter::utils::futures::{Either, select};
 
+use super::admin;
 use super::attestation::{self, DeviceIds, TrustRoots};
 #[cfg(feature = "ble-transport")]
 use super::bluetooth::Hunt;
@@ -1235,45 +1236,21 @@ pub(crate) async fn decommission<C: Crypto>(link: Link<'_, C>, node: NodeId) -> 
     let path =
         ConcreteAttributePath::new(ROOT_ENDPOINT, OPERATIONAL_CREDENTIALS, CURRENT_FABRIC_INDEX);
     let reports = link.read(node, &[AttributePath::from(path)]).await?;
-    let index = reports
+    let reported = reports
         .iter()
         .find(|report| report.path == path)
-        .and_then(|report| report.value())
-        .and_then(|value| match value {
-            Value::U8(index) => Some(*index),
-            _ => None,
-        })
-        .ok_or_else(|| {
-            Error::Engine(format!(
-                "node {node} did not say which of its fabrics is the controller's"
-            ))
-        })?;
+        .and_then(|report| report.value());
+    let index = removal_index(node, reported)?;
     let result = link
         .invoke(
             node,
             CommandPath::new(ROOT_ENDPOINT, OPERATIONAL_CREDENTIALS, REMOVE_FABRIC),
-            &Value::Struct(vec![(0, Value::U8(index))]),
+            &Value::Struct(vec![(0, Value::U8(index.raw()))]),
             None,
         )
         .await;
     match result {
-        // NOCResponse: field 0 is the status, 0 for success.
-        Ok(InvokeResult::Response { fields, .. }) => {
-            let status = match &fields {
-                Value::Struct(fields) => fields
-                    .iter()
-                    .find(|(tag, _)| *tag == 0)
-                    .map(|(_, value)| value.clone()),
-                _ => None,
-            };
-            match status {
-                Some(Value::U8(0)) => Ok(()),
-                other => Err(Error::Engine(format!(
-                    "node {node} did not remove the fabric: {other:?}"
-                ))),
-            }
-        }
-        Ok(InvokeResult::Status(status)) => Err(Error::InteractionRefused { node, status }),
+        Ok(answer) => removal_outcome(node, answer),
         // The node drops the session it was asked on with the fabric: an answer that did not
         // arrive any more after the request was acknowledged is no failure to remove it.
         Err(Error::NodeUnreachable(_)) => {
@@ -1284,11 +1261,149 @@ pub(crate) async fn decommission<C: Crypto>(link: Link<'_, C>, node: NodeId) -> 
     }
 }
 
+/// The index of the controller's fabric on `node`, from what the node reported as its
+/// `CurrentFabricIndex`.
+fn removal_index(node: NodeId, reported: Option<&Value>) -> Result<FabricIndex, Error> {
+    reported.and_then(admin::fabric_index).ok_or_else(|| {
+        Error::Engine(format!(
+            "node {node} did not say which of its fabrics is the controller's"
+        ))
+    })
+}
+
+/// What the answer to `RemoveFabric` means.
+fn removal_outcome(node: NodeId, answer: InvokeResult) -> Result<(), Error> {
+    match answer {
+        InvokeResult::Response { fields, .. } => match admin::noc_status(&fields) {
+            Some(admin::NOC_OK) => Ok(()),
+            Some(status) => Err(Error::Engine(format!(
+                "node {node} did not remove the fabric: status {status}"
+            ))),
+            None => Err(Error::Engine(format!(
+                "node {node} answered the removal without a status"
+            ))),
+        },
+        InvokeResult::Status(status) => Err(Error::InteractionRefused { node, status }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use matter_rs_engine::{Discriminator, Error, PairingTarget, Secret};
+    use matter_rs_engine::{
+        CommandId, Discriminator, Error, InvokeResult, NodeId, PairingTarget, PeerStatus, Secret,
+        Value,
+    };
 
-    use super::{Pairing, Place};
+    use super::{Pairing, Place, removal_index, removal_outcome};
+
+    const NODE: NodeId = NodeId::new(7);
+
+    /// `number` in every width that holds it.
+    fn widths(number: u64) -> Vec<Value> {
+        let mut widths = vec![Value::U64(number)];
+        if let Ok(number) = u32::try_from(number) {
+            widths.push(Value::U32(number));
+        }
+        if let Ok(number) = u16::try_from(number) {
+            widths.push(Value::U16(number));
+        }
+        if let Ok(number) = u8::try_from(number) {
+            widths.push(Value::U8(number));
+        }
+        widths
+    }
+
+    fn noc_response(fields: Value) -> InvokeResult {
+        InvokeResult::Response {
+            command: CommandId::new(8),
+            fields,
+        }
+    }
+
+    fn message(error: Error) -> String {
+        match error {
+            Error::Engine(message) => message,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_fabric_index_is_read_in_any_width() {
+        for index in [1, 2, 254] {
+            for value in widths(index) {
+                let read = removal_index(NODE, Some(&value)).map(|read| u64::from(read.raw()));
+                assert_eq!(read, Ok(index), "{value:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_fabric_index_no_device_can_have_is_refused() {
+        let mut values: Vec<Value> = [0, 255, 256, 0x1_0001, u64::MAX]
+            .into_iter()
+            .flat_map(widths)
+            .collect();
+        values.extend([
+            Value::I8(1),
+            Value::Utf8(String::from("1")),
+            Value::Bool(true),
+            Value::Null,
+        ]);
+        for value in values.iter().map(Some).chain([None]) {
+            let text = message(removal_index(NODE, value).map(|_| ()).expect_err("refused"));
+            assert!(
+                text.contains("did not say which of its fabrics"),
+                "{value:?}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn success_is_read_in_any_width() {
+        for status in widths(0) {
+            let answer = noc_response(Value::Struct(vec![(0, status.clone())]));
+            assert_eq!(removal_outcome(NODE, answer), Ok(()), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn another_status_is_no_removal() {
+        for number in [11, 256] {
+            for status in widths(number) {
+                let answer = noc_response(Value::Struct(vec![(0, status)]));
+                let text = message(removal_outcome(NODE, answer).expect_err("not removed"));
+                assert!(
+                    text.ends_with(&format!("did not remove the fabric: status {number}")),
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_answer_without_a_status_is_no_removal() {
+        for fields in [
+            Value::Struct(Vec::new()),
+            Value::Struct(vec![(1, Value::U8(0))]),
+            Value::Struct(vec![(0, Value::Utf8(String::from("0")))]),
+            Value::Struct(vec![(0, Value::I8(0))]),
+            Value::Struct(vec![(0, Value::Null)]),
+            Value::U8(0),
+        ] {
+            let answer = noc_response(fields.clone());
+            let text = message(removal_outcome(NODE, answer).expect_err("not removed"));
+            assert!(text.ends_with("without a status"), "{fields:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_status_in_place_of_a_response_is_a_refusal() {
+        let status = PeerStatus::SUCCESS;
+        assert_eq!(
+            removal_outcome(NODE, InvokeResult::Status(status)),
+            Err(Error::InteractionRefused { node: NODE, status })
+        );
+    }
 
     fn code(text: &str) -> PairingTarget {
         PairingTarget::Code(Secret::new(String::from(text)))
