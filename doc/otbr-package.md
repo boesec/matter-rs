@@ -6,7 +6,8 @@ without it, Thread devices are reached through any border router that is already
 
 Installing the package changes nothing on its own. The unit is neither enabled nor started, and the
 agent never forms or joins a Thread network unless it is told to over D-Bus. matter-rs configures
-and drives the agent in a build with the Cargo feature `thread-radio`: the radio is named in the
+and drives the agent in a build with the Cargo feature `thread-radio`, which the
+[release packages](builds.md#release-packages) have: the radio is named in the
 `[thread.radio]` table of matter-rs' configuration file and nowhere else, and
 `matter-rs thread form`, `join` and `leave` tell the agent what to do. The
 [controller guide](controller.md#a-thread-radio-of-this-machine) describes that side.

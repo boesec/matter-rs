@@ -57,8 +57,8 @@ env:
   CARGO_ZIGBUILD_VERSION: 0.23.4
   TARGET: x86_64-unknown-linux-musl
   # The service as the job `thread-radio` of the workflow Interop builds it, so the two share
-  # their build cache: what the release packages contain on top of the default features, and
-  # the radio. The MQTT adapter is a default feature.
+  # their build cache: what the release packages contain on top of the default features.
+  # The MQTT adapter is a default feature.
   FEATURES: role-controller,ble,ble-proxy,thread-radio
   # The machine of the scenario: Debian 13, by digest.
   SCENARIO_BASE: docker.io/library/debian:trixie@sha256:a6a49c76a9f57125e5351d1fabd20e68b6ee5a0d4a2346dc95e793f240f081c9

@@ -23,7 +23,7 @@ Bluetooth goes with either controller build (`--features role-controller,ble`): 
 then also finds new Wi-Fi devices over the Bluetooth service of Linux and gives them their
 network, see [Bluetooth](controller.md#bluetooth). It and the Thread radio are the only parts that bring D-Bus code,
 1.0 to 1.3 MB of binary depending on the target; the [release packages](#release-packages) have
-it, and a lent radio too. A controller that runs where there is no Bluetooth, in a container for example, borrows the
+both, and a lent radio too. A controller that runs where there is no Bluetooth, in a container for example, borrows the
 radio of a machine next to the new device instead (`--features role-controller,ble-proxy`,
 see [A radio on another machine](controller.md#a-radio-on-another-machine)); that feature
 brings the management API with WebSockets and no D-Bus code, and goes together with `ble`.
@@ -31,14 +31,15 @@ Thread networks go with a controller build that has Bluetooth
 (`--features role-controller,ble,thread`): the controller then keeps the datasets of Thread
 networks and gives them to devices that join one, see
 [Thread networks](controller.md#thread-networks). The feature brings no radio, no Thread stack
-and no dependency the controller does not have already; the release packages do not have it.
+and no dependency the controller does not have already; the release packages have it, as part
+of the Thread radio below.
 A Thread radio of the machine itself goes on top of that
 (`--features role-controller,ble,thread-radio`, which brings `thread`): with a radio stick and
 the border router agent of the package [`matter-rs-otbr`](otbr-package.md) beside the
 service, the controller forms a Thread network of its own or joins one, see
 [A Thread radio of this machine](controller.md#a-thread-radio-of-this-machine). It brings the
-D-Bus client that `ble` brings and no further dependency; the release packages do not have
-it.
+D-Bus client that `ble` brings and no further dependency; the release packages have it, and
+it does nothing without a `[thread]` and a `[thread.radio]` table.
 The process adapter is left out on purpose: with it, the configuration can name a program for the
 service to start. The sizes of the builds are kept within the budgets
 of [`footprint.toml`](../footprint.toml).
@@ -46,19 +47,23 @@ of [`footprint.toml`](../footprint.toml).
 ## Release packages
 
 The `.deb`, the tarball and the [container image](../packaging/container/Dockerfile) are built
-with the default features and `role-controller,ble,ble-proxy`:
+with the default features and `role-controller,ble,ble-proxy,thread-radio`:
 
 ```sh
-cargo build --release --features role-controller,ble,ble-proxy
+cargo build --release --features role-controller,ble,ble-proxy,thread-radio
 ```
 
 So a package contains the full bridge, the controller, Bluetooth, lent Bluetooth radios and the
-management API they come in through; it does not contain the web UI or the process adapter. An
+management API they come in through, Thread networks and the support for a Thread radio of the
+machine; it does not contain the web UI or the process adapter. An
 installation runs as a bridge until its configuration says `mode = "controller"`, and Bluetooth
 is used only with a `[bluetooth]` section. The management API is off until there is a
 `[management]` section with `enabled = true` (see [mgmt-api.md](mgmt-api.md)), and no machine
 can lend its radio without a `[bluetooth.proxy]` table and `matter-rs nodes radio open`
-([A radio on another machine](controller.md#a-radio-on-another-machine)). They are built with the Cargo profile `release`, which prefers speed to size, and the
+([A radio on another machine](controller.md#a-radio-on-another-machine)). Thread networks are
+kept only with a `[thread]` section ([Thread networks](controller.md#thread-networks)), and the
+service asks a border router agent only with a `[thread.radio]` table. Installing or updating a
+package starts no agent, enables no further unit and needs no further package. They are built with the Cargo profile `release`, which prefers speed to size, and the
 release workflow refuses a binary of more than 30,000,000 bytes.
 
 What the system has to provide:
@@ -70,6 +75,19 @@ What the system has to provide:
   carries. Inside a container no adapter is visible, see [Bluetooth](controller.md#bluetooth);
   the controller there uses a [lent radio](controller.md#a-radio-on-another-machine), which
   needs none of this.
+- **A Thread radio**, only for a radio stick of the machine itself: the package
+  [`matter-rs-otbr`](otbr-package.md) with the border router agent, its unit and the D-Bus
+  policy for it. It is installed by itself where it is wanted; `matter-rs` neither requires nor
+  recommends it. See
+  [A Thread radio of this machine](controller.md#a-thread-radio-of-this-machine).
+
+**Not in the container: a Thread radio.** The image has the feature, but no border router agent,
+no system D-Bus, no access to a serial device and none of the rights an agent needs, and it is
+not given them. A configuration with `[thread.radio]` starts there as everywhere and reports
+the radio as unusable (`bus-unreachable`); everything else runs. In a container, reach Thread
+devices through a border router that is already there
+([Thread networks](controller.md#thread-networks) keeps the dataset that new devices are
+given), or install the packages on the machine that has the stick.
 
 ## Groups
 
