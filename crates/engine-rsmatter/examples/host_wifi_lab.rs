@@ -419,7 +419,8 @@ mod lab {
         /// The host as a case finds it, with `wpa_supplicant`: no network in its file or
         /// its memory, nothing on the air, the policy of the package in place.
         fn fresh_wpa(&self) {
-            self.must("pkill", &["-CONT", "-x", "wpa_supplicant"]);
+            // Neither of the two has anything to do on a host that is as it should be.
+            self.as_root("pkill", &["-CONT", "-x", "wpa_supplicant"]);
             self.as_root("rfkill", &["unblock", "wifi"]);
             self.must("systemctl", &["stop", &self.wpa_unit()]);
             for number in 1..=ACCESS_POINTS {
@@ -490,11 +491,12 @@ mod lab {
         fn joined(&self) -> Option<Vec<u8>> {
             let on = match self.service {
                 Service::NetworkManager => self.device_state() == 100,
-                Service::WpaSupplicant => self
-                    .cli(&["status"])
-                    .1
-                    .lines()
-                    .any(|line| line == "wpa_state=COMPLETED"),
+                // On the network and with an address, as `NetworkManager` counts it.
+                Service::WpaSupplicant => {
+                    let status = self.cli(&["status"]).1;
+                    status.lines().any(|line| line == "wpa_state=COMPLETED")
+                        && status.lines().any(|line| line.starts_with("ip_address="))
+                }
             };
             if !on {
                 return None;
@@ -1004,8 +1006,11 @@ mod lab {
             root: lab.root,
             aps: Mutex::new(Vec::new()),
         }));
-        host.add_foreign(b"lab-of-somebody", Some(b"lab-of-somebody-password"), true);
+        host.add_foreign(b"lab-of-somebody", Some(b"lab-of-somebody-password"), false);
         host.add_foreign(b"lab-switched-off", None, false);
+        // The first is switched on, and out of range: a fresh host numbers from nought.
+        lab.must_cli(&["enable_network", "0"]);
+        lab.must_cli(&["save_config"]);
         let foreign = host.foreign();
         let (before, mode) = lab.read_wpa_file();
         assert_eq!(mode, "600 root");
