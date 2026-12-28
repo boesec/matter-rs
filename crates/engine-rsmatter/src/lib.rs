@@ -130,6 +130,7 @@
 //! | `feat/group-table-100-endpoints` | A command or a write for a group reaches every member, however many there are; the Cargo features `max-group-endpoints-per-fabric-8` to `-128` |
 //! | `feat/group-send-privacy` (on `feat/group-message-privacy`) | A group message the node sends has header privacy, as those of the Matter SDK and matter.js have; `Exchange::initiate_group_with` has the choice |
 //! | `fix/fabric-record-does-not-fit` | A change to a fabric that makes its record outgrow the storage buffer is refused and taken back, instead of answered with success and lost at the next restart |
+//! | `feat/group-keys-per-fabric-32` | The Cargo features `max-group-keys-per-fabric-8` to `-32` |
 //! | `fix/fail-safe-of-another-fabric` | Only the fabric that armed the fail-safe ends it, the commands that need it answer `FAILSAFE_REQUIRED` to the others, and `CSRRequest` can be repeated until a certificate is added |
 //! | `fix/certificate-domain-component` | A certificate with a domain component in a name verifies |
 //! | `fix/root-certificate-validity` | A new root certificate is taken outside its validity period |
@@ -153,7 +154,7 @@
 //!    revision and merge them into a new collecting branch; no pinned commit is ever
 //!    rewritten. As soon as upstream has all of them, change the URL of both crates and of
 //!    `allow-git` in `deny.toml` back to upstream and delete "Why a fork".
-//! 2. Change the `rev` of both crates in the workspace manifest and run `cargo update -p
+//! 2. Change the `rev` of the three crates in the workspace manifest and run `cargo update -p
 //!    rs-matter -p rs-matter-macros`: the lockfile entries of the micro crates follow (or
 //!    delete every `rs-matter*` lockfile entry and let cargo resolve).
 //! 3. Run the quality gate (`scripts/check.ps1` or `scripts/check.sh`): the unit tests of this
@@ -707,21 +708,29 @@
 //!   time an endpoint is not there, and comes back with the endpoint. A fabric record written
 //!   by a build without the feature loads with empty tables.
 //! - **Limits.** They are Cargo features of rs-matter, and this crate selects the largest
-//!   there are: 32 groups and 5 group key sets for a fabric, and **128 endpoints in one group**.
+//!   there are for the groups: 32 for a fabric, and **128 endpoints in one group**.
 //!   [`Capabilities::groups`](matter_rs_engine::Capabilities::groups) names the first and the last; an `AddGroup` beyond one of them
-//!   answers `ResourceExhausted`. The table of a fabric takes 12 KB of the node's memory
-//!   whether it is used or not, 193 KB for the 16 fabrics. rs-matter stores a fabric as one
-//!   record, which is up to 16 KB with every group full; the feature selects
-//!   `kv-blob-store-32768` as the buffer for it, because rs-matter answers `AddGroup` with
-//!   success and stores nothing when the record does not fit. A test fills every group of a
-//!   fabric and restarts the node.
+//!   answers `ResourceExhausted`. A fabric keeps five group key sets, and **32 with
+//!   `controller`** as well: the controller gives every group a key of its own, so its
+//!   groups end where the key sets do (`CONTROLLER_GROUPS`). The number is one for the
+//!   node, so the fabrics of the ecosystems have it too. The table of a fabric takes 12 KB of
+//!   the node's memory whether it is used or not, 193 KB for the 16 fabrics; with
+//!   `controller` 14 KB and 231 KB. rs-matter stores a fabric as one record. Its groups take
+//!   up to 14 KB of it, 17 KB with `controller`, and the feature selects `kv-blob-store-32768`
+//!   as the buffer for it. A test fills every table of a fabric and restarts the node.
+//! - **Back to a build with five key sets.** Such a build reads a fabric with up to five of
+//!   them. It leaves the record of one with more alone and starts without that fabric, which
+//!   is there again after the next update. The controller sets its own fabric up once more
+//!   then, from its certificate authority: its devices stay, and its first five groups work
+//!   (`tests/vectors/state-five-groups.txt` is a state of such a build, which this one reads).
 //! - **Header privacy.** The controllers built on the Matter SDK and matter.js send every
 //!   group message with the privacy flag: the message counter and the node ids of the header
 //!   are obfuscated with a key derived from the group key. rs-matter uncovers them with
 //!   every group key the node has until one fits, which costs two key derivations for a key
 //!   that does not fit, about 2 microseconds on a desktop processor, and 0.4 milliseconds
-//!   for a message that fits none of the 240 keys a full node can have. Such a message is
-//!   dropped like any other that cannot be read.
+//!   for a message that fits none of the 240 keys a full node can have; with `controller` a
+//!   node with every table full has 1536, for which that computes to 2.6 milliseconds. Such a
+//!   message is dropped like any other that cannot be read.
 //! - **Sending.** With `controller` as well, the node sends commands to the groups of the
 //!   controller's fabric ([`matter_rs_engine::ControllerRunning::invoke_group`]). The key of a
 //!   group is given once ([`matter_rs_engine::ControllerRunning::set_group_key`]) and lives
@@ -1307,7 +1316,7 @@
 //!   yet. Beyond that, subscribers get whole clusters or endpoints, and at last everything,
 //!   once (see the upgrade to `399761c`).
 //! - With the feature `groups`, a group has at most 128 endpoints of this node and a fabric
-//!   at most 32 groups and 5 group key sets: rs-matter's largest tables (see "Groups").
+//!   at most 32 groups and 5 group key sets, 32 with `controller` as well (see "Groups").
 //! - 16 fabrics and 48 subscriptions are compile-time limits, and so are 64 sessions and one
 //!   DNS-SD lookup of an operational node at a time, or 256 and 16 with the feature
 //!   `controller` (see "Fabrics" below). The endpoint capacity is a run-time number ([`RsMatterEngine::with_endpoint_capacity`],
@@ -1548,6 +1557,8 @@ pub use controller::admin::fuzz_fabrics_list;
 pub use controller::attestation::{
     KEY_ID_LEN, NotATrustRoot, fuzz_attestation_response, paa_key_id,
 };
+#[cfg(all(feature = "controller", feature = "groups"))]
+pub use controller::groups::CONTROLLER_GROUPS;
 pub use engine::{DEFAULT_ENDPOINT_CAPACITY, DEFAULT_RESPONSE_TIMEOUT, RsMatterEngine};
 pub use error::{Error, RsMatterError};
 #[cfg(all(

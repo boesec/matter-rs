@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use matter_rs_controller::groups::record::KEY as GROUPS_KEY;
+use matter_rs_controller::groups::{MAX_GROUPS, MAX_MEMBERS};
 use matter_rs_engine::testing::{FakeAttribute, FakeCluster, FakeCommand, FakeDevice, light};
 use matter_rs_engine::{
     AttributeId, ClusterId, CommandId, GroupId, GroupKey, InvokeResult, PeerStatus, Secret,
@@ -584,6 +585,7 @@ async fn groups_are_named_changed_limited_and_deleted_after_a_confirmation() {
     };
     assert_eq!(full.code, ErrorCode::TooManyGroups);
     assert_eq!(made, 32);
+    assert_eq!(full.details["max_groups"], 32);
 
     // Deleting needs the confirmation, and takes the group off its devices.
     service.call(add(group, node)).await.expect("added");
@@ -919,4 +921,49 @@ async fn the_adapters_switch_a_group_by_its_topic_name_unless_it_takes_no_set() 
         adapters.group_set("flur", GroupSet::OnOff(true)).await,
         Err(SetError::NotRunning)
     );
+}
+
+/// What the documents say about the number of groups and members is what the controller
+/// keeps: a number that is changed in the code alone fails here.
+#[test]
+fn the_documents_name_the_limits_of_the_code() {
+    let document = |name: &str| {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../doc")
+            .join(name);
+        std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+    };
+    for (name, said) in [
+        (
+            "controller.md",
+            format!("The controller keeps {MAX_GROUPS} groups with {MAX_MEMBERS} members each."),
+        ),
+        (
+            "mgmt-api.md",
+            format!("`max_groups` ({MAX_GROUPS}, how many the controller keeps at most)"),
+        ),
+        (
+            "mgmt-api.md",
+            format!("`max_members` ({MAX_MEMBERS}, how many members a group has at most)"),
+        ),
+    ] {
+        assert!(
+            document(name).contains(&said),
+            "{name} does not say: {said}"
+        );
+    }
+    // The schema of the list: the property, its type, its description, its example.
+    let schema = document("mgmt-api.openapi.yaml");
+    let schema: Vec<&str> = schema.lines().map(str::trim).collect();
+    for (property, limit) in [("max_groups:", MAX_GROUPS), ("max_members:", MAX_MEMBERS)] {
+        let at = schema
+            .iter()
+            .position(|line| *line == property)
+            .unwrap_or_else(|| panic!("no {property} in the schema"));
+        assert!(
+            schema[at..at + 4].contains(&format!("example: {limit}").as_str()),
+            "{property} {:?}",
+            &schema[at..at + 4]
+        );
+    }
 }

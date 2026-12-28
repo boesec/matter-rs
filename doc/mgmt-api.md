@@ -522,7 +522,7 @@ needs the token.** A build without the feature has no such routes (`404`).
 
 | Method and path | Answer |
 |---|---|
-| `GET /controller/groups` | `groups` (each as below), `max_groups` and `max_members` |
+| `GET /controller/groups` | `groups` (each as below), `max_groups` (32, how many the controller keeps at most) and `max_members` (256, how many members a group has at most) |
 | `POST /controller/groups` | Body: `{"name": <text, up to 64 characters>, "topic": <name, optional>, "set": <bool, optional>}`. Creates a group without members and answers it |
 | `GET /controller/groups/{group}` | One group: `group` (the id), `name`, `topic`, `set`, its `members` (`node`, `endpoint`, `state`, `reason`, and `kind` for a refused one), how many are `done`, `pending` and `refused`, and the devices that still have to drop it (`leaving`: `node`, `endpoints`) |
 | `PATCH /controller/groups/{group}` | Body: any of `{"name": <text>, "topic": <name>, "set": <bool>}`; what is absent stays. No device is concerned. Answers the group |

@@ -52,6 +52,14 @@ use super::actor::{self, Nodes};
 use super::{ControllerService, Op, Shared};
 use crate::control::protocol::{ErrorCode, Failure, GroupCommandArg, GroupRef, Request};
 
+// The number the answers name is the number that is possible: the engine has room for a key of
+// every group the controller keeps. Checked by every build with groups, because the size of
+// the engine's table comes from a Cargo feature.
+const _: () = assert!(
+    MAX_GROUPS <= matter_rs_engine_rsmatter::CONTROLLER_GROUPS,
+    "the engine has not the room for the keys of all groups the controller keeps"
+);
+
 /// How long everything that is due on one device may take in one go.
 const JOB_TIMEOUT: Duration = Duration::from_secs(90);
 

@@ -23,7 +23,7 @@
 use rs_matter::Matter;
 use rs_matter::dm::clusters::basic_info::BasicInfoConfig;
 use rs_matter::dm::clusters::dev_att::DeviceAttestation;
-use rs_matter::fabric::MAX_FABRICS;
+use rs_matter::fabric::{MAX_FABRICS, MAX_GROUP_KEYS_PER_FABRIC};
 use rs_matter::pairing::DevCommData;
 use rs_matter::transport::network::mdns::MAX_MDNS_RESOLVES;
 use rs_matter::transport::session::{MAX_EXCHANGES, MAX_SESSIONS};
@@ -52,6 +52,21 @@ const _: () = assert!(
 const _: () = assert!(
     MAX_EXCHANGES == 16,
     "rs-matter has not the number of exchanges for a session this build needs"
+);
+
+/// How many group key sets every fabric of a node of this build has room for, besides the
+/// fabric's own key. The controller has a key set for each of its groups; a bridge keeps the
+/// ones its administrators write, and pays for no more.
+const GROUP_KEY_CAPACITY: usize = match (cfg!(feature = "groups"), cfg!(feature = "controller")) {
+    (false, _) => 1,
+    (true, false) => 5,
+    (true, true) => 32,
+};
+
+// As above.
+const _: () = assert!(
+    MAX_GROUP_KEYS_PER_FABRIC == GROUP_KEY_CAPACITY,
+    "rs-matter has not the number of group key sets for a fabric this build needs"
 );
 
 /// How many DNS-SD lookups of operational nodes a node of this build has in progress at once.

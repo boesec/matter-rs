@@ -47,9 +47,10 @@ use rs_matter::dm::endpoints::{EthSysHandlerBuilder, ROOT_ENDPOINT_ID};
 use rs_matter::dm::networks::SysNetifs;
 use rs_matter::error::Error;
 use rs_matter::fabric::{
-    FabricPersist, GROUP_ENDPOINTS_PER_FABRIC, GroupKeyMapping, MAX_GROUPS_PER_FABRIC,
+    FabricPersist, GROUP_ENDPOINTS_PER_FABRIC, GroupKeyMapping, MAX_GROUP_KEYS_PER_FABRIC,
+    MAX_GROUPS_PER_FABRIC,
 };
-use rs_matter::group_keys::{GroupEpochKeyEntry, GroupKeySet};
+use rs_matter::group_keys::{GROUP_MAX_EPOCH_KEYS, GroupEpochKeyEntry, GroupKeySet};
 use rs_matter::im::{CmdDataTag, CmdPath, ImClient as _, ImStatusCode};
 use rs_matter::im::{InteractionModel, InteractionModelState};
 use rs_matter::onboard::cac::RcacGenerator;
@@ -945,6 +946,81 @@ fn every_group_full_is_kept_over_a_restart() {
     );
 }
 
+/// The largest record a fabric can have because of its groups is stored and read again: every
+/// key set with all its epoch keys, every group mapped, full and named. rs-matter has one
+/// buffer for a record, and the rest of a fabric (certificates, access control entries) has
+/// to fit next to this. The test prints the size.
+#[test]
+fn a_fabric_with_all_its_group_tables_full_fits_its_record() {
+    const NAME: &str = "0123456789abcdef";
+    /// What a fabric needs besides its groups at the most: four certificates of 400 bytes
+    /// and its access control entries.
+    const REST: usize = 8 * 1024;
+
+    let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+    let index = || Arc::new(KeyIndex::load(Arc::clone(&storage)).unwrap());
+    let node = || new_matter(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, 5540);
+    let record = || storage.load("engine/rsmatter/1").unwrap().unwrap().len();
+    load_stored_fabric(&*storage);
+    let before = record();
+
+    let full = node();
+    let kv = full.kv(FacadeKvStore::new(Arc::clone(&storage), index()));
+    full.startup(&kv).unwrap();
+    full.with_state(|state| {
+        let groups = state.fabrics.fabric_mut(FABRIC).unwrap().groups_mut();
+        for n in 0..u16::try_from(MAX_GROUP_KEYS_PER_FABRIC).unwrap() {
+            let mut key_set = GroupKeySet {
+                group_key_set_id: 0x0F00 + n,
+                ..Default::default()
+            };
+            for _ in 0..GROUP_MAX_EPOCH_KEYS {
+                let mut key = GroupEpochKeyEntry {
+                    epoch_key: Default::default(),
+                    epoch_start_time: u64::MAX,
+                };
+                key.epoch_key.try_load_from_slice(&EPOCH_KEY).unwrap();
+                key_set.epoch_keys.push(key).unwrap();
+            }
+            groups.key_set_add(key_set).unwrap();
+        }
+        for n in 0..u16::try_from(MAX_GROUPS_PER_FABRIC).unwrap() {
+            let key_set = 0x0F00 + n % u16::try_from(MAX_GROUP_KEYS_PER_FABRIC).unwrap();
+            groups.key_map_set_group(0x0F00 + n, key_set).unwrap();
+            for endpoint in 0..u16::try_from(GROUP_ENDPOINTS_PER_FABRIC).unwrap() {
+                groups.add(0x0F00 + endpoint, 0x0F00 + n, NAME).unwrap();
+            }
+        }
+        let mut persist = FabricPersist::strict(&kv);
+        persist.store_changed(state.fabrics, FABRIC).unwrap();
+        persist.run().unwrap();
+    });
+    let of_groups = record() - before;
+    println!(
+        "{of_groups} bytes for the groups of a fabric, a fabric takes {} bytes of memory",
+        size_of::<rs_matter::fabric::Fabric>()
+    );
+    assert!(
+        of_groups + REST <= rs_matter::persist::KV_BUF_SIZE,
+        "{of_groups} bytes for the groups of a fabric"
+    );
+
+    let again = node();
+    let kv = again.kv(FacadeKvStore::new(Arc::clone(&storage), index()));
+    again.startup(&kv).unwrap();
+    again.with_state(|state| {
+        let groups = state.fabrics.fabric(FABRIC).unwrap().groups();
+        assert_eq!(groups.key_set_iter().count(), MAX_GROUP_KEYS_PER_FABRIC);
+        assert_eq!(groups.key_map_iter().count(), MAX_GROUPS_PER_FABRIC);
+        assert_eq!(groups.iter().count(), MAX_GROUPS_PER_FABRIC);
+        assert!(
+            groups
+                .iter()
+                .all(|group| group.endpoints.len() == GROUP_ENDPOINTS_PER_FABRIC)
+        );
+    });
+}
+
 /// A command of the Groups cluster that arrives for a group is carried out on its members:
 /// a controller that may manage the group adds its members to a second group with one
 /// message. The product hears nothing of it.
@@ -1148,14 +1224,11 @@ fn an_update_that_adds_groups_is_announced() {
     );
 }
 
-/// A node that was commissioned before it had groups keeps its fabrics: the record a build
-/// without the feature stored loads, with no group, no key set and no key map, and takes
-/// them from then on.
-#[test]
-fn a_fabric_stored_without_groups_still_loads() {
+/// Puts the state of a node with one fabric into `storage`, as a build without the feature
+/// stored it.
+fn load_stored_fabric(storage: &dyn Storage) {
     const STORED: &str = include_str!("../tests/vectors/fabric-stored-without-groups.txt");
 
-    let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
     for line in STORED.lines().filter(|line| !line.starts_with('#')) {
         let (key, hex) = line.split_once(' ').unwrap();
         let value: Vec<u8> = (0..hex.len())
@@ -1164,6 +1237,15 @@ fn a_fabric_stored_without_groups_still_loads() {
             .collect();
         storage.store(key, &value).unwrap();
     }
+}
+
+/// A node that was commissioned before it had groups keeps its fabrics: the record a build
+/// without the feature stored loads, with no group, no key set and no key map, and takes
+/// them from then on.
+#[test]
+fn a_fabric_stored_without_groups_still_loads() {
+    let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+    load_stored_fabric(&*storage);
 
     // One life of the node on the storage: what it finds there, and what it does with it.
     let life = |script: &dyn Fn(&Matter<'_>, &MatterKvBlobStoreAccess<'_, FacadeKvStore>)| {
