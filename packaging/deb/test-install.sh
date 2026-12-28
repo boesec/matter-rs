@@ -3,7 +3,9 @@
 # service starts as a bridge and as a controller, that the installed configuration opens no TCP
 # port while a configured management API and lent radios work, that the support for a Thread
 # radio stays idle without `[thread.radio]` (no agent, no further unit or package, nothing asked
-# of the system), and the install, upgrade, remove and purge behaviour. Runs the same way in CI and locally.
+# of the system), that polkit gives the service user the three rights in NetworkManager the rule
+# of the package names and nobody anything else, and the install, upgrade, remove and purge
+# behaviour. Runs the same way in CI and locally.
 #
 # Usage: packaging/deb/test-install.sh DEB [IMAGE]
 #   IMAGE defaults to debian:stable. The container engine is podman, or docker when there is no
@@ -45,7 +47,7 @@ dpkg-query -W -f='${Conffiles}' matter-rs | grep -q . && fail "package has conff
 step "the package contains the controller, Bluetooth and lent radios"
 features="$(matter-rs features)"
 echo "$features"
-for feature in role-bridge role-controller ble ble-proxy mgmt-api adapter-mqtt mqtt-tls \
+for feature in role-bridge role-controller ble host-wifi ble-proxy mgmt-api adapter-mqtt mqtt-tls \
     thread thread-radio; do
     grep -qx "$feature" <<<"$features" || fail "the binary has no feature $feature"
 done
@@ -263,6 +265,81 @@ bus_calls '[thread.radio]\ndevice = "/dev/ttyACM-test"\n'
 asked_for_radio >/dev/null || fail "with [thread.radio] the monitor saw no question for the agent"
 grep -Eq '"configured": ?true' /tmp/radio.log || fail "a radio with a table: $(cat /tmp/radio.log)"
 rm -rf "$radio_cfg" /var/lib/matter-rs
+
+step "the service user, and nobody else, may set up Wi-Fi through NetworkManager"
+# polkit as a Debian has it, with the actions of NetworkManager (its package is installed for
+# their definitions only; it does not run). What is asked is polkit itself, for a process of
+# each user, so what is tested is the rule of the package as the daemon reads it.
+rule=/usr/share/polkit-1/rules.d/49-matter-rs-wifi.rules
+[ "$(stat -c '%a %U %G' "$rule")" = "644 root root" ] || fail "the polkit rule: $(stat -c '%a %U %G' "$rule")"
+rules="$(dpkg -L matter-rs | grep '/polkit-1/rules.d/.')"
+[ "$rules" = "$rule" ] || fail "the package has other polkit rules: $rules"
+if dpkg -L matter-rs | grep -q '/polkit-1/actions/'; then fail "the package defines polkit actions"; fi
+apt-get install -y -qq --no-install-recommends polkitd network-manager >/dev/null
+# The bus read the policies of the two packages before their users existed; it reads them again.
+dbus-send --system --type=method_call --dest=org.freedesktop.DBus / \
+    org.freedesktop.DBus.ReloadConfig
+runuser -u polkitd -- /usr/lib/polkit-1/polkitd --no-debug >/tmp/polkitd.log 2>&1 &
+polkitd=$!
+for _ in $(seq 100); do
+    if dbus-send --system --print-reply --dest=org.freedesktop.DBus / \
+        org.freedesktop.DBus.NameHasOwner string:org.freedesktop.PolicyKit1 2>/dev/null |
+        grep -q "boolean true"; then break; fi
+    kill -0 "$polkitd" 2>/dev/null || { cat /tmp/polkitd.log >&2; fail "polkit ended"; }
+    sleep 0.1
+done
+# Whether polkit lets a process of USER do ACTION without asking anybody.
+may() { # USER ACTION
+    setpriv --reuid "$1" --regid "$1" --clear-groups sleep 30 &
+    local process=$! status=0
+    pkcheck --action-id "$2" --process "$process" >/dev/null 2>&1 || status=$?
+    kill "$process"
+    wait "$process" 2>/dev/null || true
+    return "$status"
+}
+# polkit reads a rule when its file appears or goes; this waits until it has.
+until_it() { # may|may_not USER ACTION
+    for _ in $(seq 100); do
+        if [ "$1" = may ] && may "$2" "$3"; then return 0; fi
+        if [ "$1" = may_not ] && ! may "$2" "$3"; then return 0; fi
+        sleep 0.1
+    done
+    return 1
+}
+wifi_rights="org.freedesktop.NetworkManager.wifi.scan
+org.freedesktop.NetworkManager.settings.modify.system
+org.freedesktop.NetworkManager.network-control"
+for right in $wifi_rights; do
+    grep -q "\"$right\"" "$rule" || fail "the rule does not name $right"
+    until_it may matter-rs "$right" || fail "the service user may not: $right"
+    if may nobody "$right"; then fail "another user may: $right"; fi
+done
+# Nothing beyond the three: neither another right in NetworkManager nor one elsewhere.
+for right in org.freedesktop.NetworkManager.settings.modify.hostname \
+    org.freedesktop.NetworkManager.settings.modify.global-dns \
+    org.freedesktop.NetworkManager.reload \
+    org.freedesktop.policykit.exec; do
+    if may matter-rs "$right"; then fail "the service user may: $right"; fi
+done
+# The example that takes the rights away does, and gives them back when it is removed.
+install -m 0644 /usr/share/doc/matter-rs/examples/48-matter-rs-wifi-off.rules.example \
+    /etc/polkit-1/rules.d/48-matter-rs-wifi-off.rules
+for right in $wifi_rights; do
+    until_it may_not matter-rs "$right" || fail "the rule that takes the rights away leaves: $right"
+done
+rm /etc/polkit-1/rules.d/48-matter-rs-wifi-off.rules
+for right in $wifi_rights; do
+    until_it may matter-rs "$right" || fail "removing the rule that takes the rights away did not give back: $right"
+done
+# Without the rule of the package the user has none of them: this is what a removal leaves.
+mv "$rule" /tmp/49-matter-rs-wifi.rules
+for right in $wifi_rights; do
+    until_it may_not matter-rs "$right" || fail "without the rule the service user may: $right"
+done
+install -m 0644 /tmp/49-matter-rs-wifi.rules "$rule.new"
+mv "$rule.new" "$rule"
+kill "$polkitd"
+wait "$polkitd" 2>/dev/null || true
 kill "$standin"
 wait "$standin" 2>/dev/null || true
 kill "$(cat /run/dbus/pid)"
@@ -305,6 +382,7 @@ mkdir -p /var/lib/matter-rs
 echo state >/var/lib/matter-rs/marker
 apt-get remove -y -qq matter-rs >/dev/null
 [ ! -e /usr/bin/matter-rs ] || fail "binary still there after remove"
+[ ! -e /usr/share/polkit-1/rules.d/49-matter-rs-wifi.rules ] || fail "the polkit rule is still there after remove"
 [ -f "$cfg" ] || fail "configuration gone after remove"
 [ -f /var/lib/matter-rs/marker ] || fail "state gone after remove"
 

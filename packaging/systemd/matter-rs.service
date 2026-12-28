@@ -10,6 +10,8 @@
 #   chgrp matter-rs /etc/matter-rs/config.toml && chmod 0640 /etc/matter-rs/config.toml
 #   install -m 0644 matter-rs.service /etc/systemd/system/
 #   install -m 0644 matter-rs-bluetooth.conf /usr/share/dbus-1/system.d/   (only for Bluetooth)
+#   install -m 0644 49-matter-rs-wifi.rules /etc/polkit-1/rules.d/   (only where a commissioner
+#                                             sets up the Wi-Fi of the machine)
 #   systemctl daemon-reload && systemctl enable --now matter-rs
 #
 # The state (fabrics, keys, counters, endpoint numbers) lives in /var/lib/matter-rs, which
@@ -59,6 +61,17 @@ RestartSec=5
 # bus too. What lets the user `matter-rs` talk to BlueZ is the D-Bus policy
 # matter-rs-bluetooth.conf: the package installs it in /usr/share/dbus-1/system.d/, the
 # tarball has it next to this unit.
+#
+# The Wi-Fi of the machine (`bluetooth.host_wifi`, a build with the feature `host-wifi`) needs
+# nothing more here either: the service asks NetworkManager over the same system bus, and
+# what lets the user `matter-rs` make and switch a connection there is the polkit rule
+# 49-matter-rs-wifi.rules: the package installs it in /usr/share/polkit-1/rules.d/, the
+# tarball has it next to this unit. network-online.target below does not keep the service
+# from starting on a machine without a network: with NetworkManager it is reached as soon as
+# NetworkManager has looked at its connections and found none to bring up (four seconds on
+# the machine it was measured on), and the service starts and is paired over Bluetooth. Where
+# systemd-networkd runs beside it and has an interface configured that gets no link, its
+# systemd-networkd-wait-online holds the target, and with it this unit, for up to two minutes.
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=

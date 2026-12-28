@@ -33,6 +33,14 @@ install -D -m 0644 "$root/packaging/systemd/config-write.conf.example" \
 # The service user may talk to the Bluetooth service of the system, and to nothing else there.
 install -D -m 0644 "$root/packaging/dbus/matter-rs-bluetooth.conf" \
     "$stage/usr/share/dbus-1/system.d/matter-rs-bluetooth.conf"
+# The service user may set up the Wi-Fi of the machine through NetworkManager, where the
+# configuration asks for it (`bluetooth.host_wifi`): polkit reads the rule from here, and dpkg
+# puts the file in place in one step, which is what polkit needs to notice it. How to take the
+# rights away again is an example beside the others.
+install -D -m 0644 "$root/packaging/polkit/49-matter-rs-wifi.rules" \
+    "$stage/usr/share/polkit-1/rules.d/49-matter-rs-wifi.rules"
+install -D -m 0644 "$root/packaging/polkit/48-matter-rs-wifi-off.rules.example" \
+    "$stage/usr/share/doc/matter-rs/examples/48-matter-rs-wifi-off.rules.example"
 install -D -m 0644 "$root/LICENSE" "$stage/usr/share/doc/matter-rs/copyright"
 install -D -m 0644 "$root/README.md" "$stage/usr/share/doc/matter-rs/README.md"
 
