@@ -22,9 +22,9 @@ use matter_rs_engine::{
     BluetoothState, BoxFuture, CommandPath, Commissionable, CommissionableFilter, CommissionedNode,
     CommissioningOptions, ConcreteAttributePath, ControllerCapabilities, ControllerEngine,
     ControllerEvent, ControllerFabricInfo, ControllerIdentity, ControllerRunning, EndpointId,
-    Error, FabricIndex, InvokeResult, MIN_WINDOW_TIMEOUT, NetworkCredentials, NetworkKind,
-    NodeFabric, NodeId, OpenedWindow, PairingTarget, SearchOver, Storage, SubscribeRequest,
-    SubscriptionId, Value, VendorId, WriteResult,
+    Error, FabricIndex, GroupCommand, GroupId, GroupKey, InvokeResult, MIN_WINDOW_TIMEOUT,
+    NetworkCredentials, NetworkKind, NodeFabric, NodeId, OpenedWindow, PairingTarget, SearchOver,
+    Storage, SubscribeRequest, SubscriptionId, Value, VendorId, WriteResult,
 };
 
 /// The findings the fake's lights have by default: what a device with the test certificates of
@@ -70,6 +70,8 @@ enum Fault {
     LeaksTheNetwork,
     /// Says that a device it did not find over Bluetooth failed to answer.
     BlursTheSearch,
+    /// Says that a command for a group it has no key for was sent.
+    SendsWithoutTheKey,
 }
 
 /// The fake controller engine as the suite sees it. The limits are small so that the capacity
@@ -79,6 +81,8 @@ struct FakeUnderTest {
     findings: &'static [AttestationFindingKind],
     fault: Fault,
     timeout: Duration,
+    /// Whether the fixture's network carries messages for groups.
+    group_network: bool,
 }
 
 impl FakeUnderTest {
@@ -89,6 +93,7 @@ impl FakeUnderTest {
             fault: Fault::None,
             // Nothing in the fake takes real time; a case that waits this long is stuck.
             timeout: Duration::from_secs(10),
+            group_network: true,
         }
     }
 }
@@ -100,6 +105,7 @@ impl ControllerUnderTest for FakeUnderTest {
             max_subscriptions: Some(3),
             max_paths_per_request: Some(8),
         });
+        fake.set_group_network(self.group_network);
         Box::new(FakeFixture {
             engine: FaultyEngine {
                 inner: fake.clone(),
@@ -110,6 +116,7 @@ impl ControllerUnderTest for FakeUnderTest {
             findings: self.findings,
             next_discriminator: Cell::new(0xF00),
             devices: Rc::new(RefCell::new(Vec::new())),
+            group_network: self.group_network,
         })
     }
 
@@ -139,6 +146,7 @@ struct FakeFixture {
     next_discriminator: Cell<u16>,
     /// Every device of this world, for the other administrator to find one by its code.
     devices: Rc<RefCell<Vec<FakeDevice>>>,
+    group_network: bool,
 }
 
 impl FakeFixture {
@@ -188,6 +196,10 @@ impl ControllerFixture for FakeFixture {
         let light = self.add_light();
         light.device.set_step_delay(Duration::from_secs(1));
         Box::new(light)
+    }
+
+    fn carries_group_messages(&self) -> bool {
+        self.group_network
     }
 
     fn other_admin(&self) -> Box<dyn OtherAdmin> {
@@ -397,6 +409,22 @@ impl DeviceUnderControl for FakeLight {
     fn restart(&self) {
         self.device.restart();
     }
+
+    fn join_group(
+        &self,
+        _eut: &dyn ControllerUnderTest,
+        _controller: &dyn ControllerRunning,
+        _node: NodeId,
+        group: GroupId,
+        key: &GroupKey,
+    ) {
+        // The fake's lights have no clusters for it: the device is told directly, and is a
+        // member of this one group afterwards, as over the wire.
+        for other in self.device.groups() {
+            self.device.leave_group(light::ENDPOINT, other);
+        }
+        self.device.join_group(light::ENDPOINT, group, key.clone());
+    }
 }
 
 matter_rs_engine::controller_contract_tests!(FakeUnderTest::new());
@@ -432,6 +460,18 @@ fn suite_passes_with_devices_without_findings() {
     assert_eq!(failing_cases(&under_test), Vec::<&str>::new());
 }
 
+/// The suite holds on a fixture whose network carries no message for a group: the engine
+/// says "no usable network" where it would send, and the suite takes that there and nowhere
+/// else.
+#[test]
+fn suite_passes_on_a_network_without_groups() {
+    let under_test = FakeUnderTest {
+        group_network: false,
+        ..FakeUnderTest::new()
+    };
+    assert_eq!(failing_cases(&under_test), Vec::<&str>::new());
+}
+
 /// The suite must stay engine-agnostic: its source names nothing of the fake engines.
 #[test]
 fn controller_contract_uses_only_the_facade() {
@@ -451,7 +491,15 @@ fn controller_contract_uses_only_the_facade() {
 /// rule, and the cases about other rules still pass.
 #[test]
 fn broken_engines_fail_the_suite() {
-    let expectations: [(Fault, &[&str], &[&str]); 10] = [
+    let expectations: [(Fault, &[&str], &[&str]); 11] = [
+        (
+            Fault::SendsWithoutTheKey,
+            &[
+                "group_command_needs_the_key_of_the_group",
+                "group_keys_go_with_the_fabric",
+            ],
+            &["group_command_reaches_the_members_and_nobody_else"],
+        ),
         (
             Fault::InventsTheNetwork,
             &["missing_network_credentials_are_refused_before_the_fabric"],
@@ -752,6 +800,24 @@ impl ControllerRunning for FaultyRunning {
         timed: Option<Duration>,
     ) -> BoxFuture<'_, Result<InvokeResult, Error>> {
         self.inner.invoke(node, command, fields, timed)
+    }
+
+    fn set_group_key(&self, group: GroupId, key: GroupKey) -> BoxFuture<'_, Result<(), Error>> {
+        self.inner.set_group_key(group, key)
+    }
+
+    fn invoke_group(
+        &self,
+        group: GroupId,
+        command: GroupCommand,
+        fields: Value,
+    ) -> BoxFuture<'_, Result<(), Error>> {
+        Box::pin(async move {
+            match self.inner.invoke_group(group, command, fields).await {
+                Err(Error::UnknownGroup(_)) if self.fault == Fault::SendsWithoutTheKey => Ok(()),
+                other => other,
+            }
+        })
     }
 
     fn subscribe(

@@ -13,7 +13,7 @@ use crate::controller::{
 use crate::engine::Correlation;
 use crate::id::{AttributeId, ClusterId, EndpointId, EventId, FabricIndex};
 #[cfg(feature = "controller")]
-use crate::id::{NodeId, SubscriptionId};
+use crate::id::{GroupId, NodeId, SubscriptionId};
 use crate::storage::StorageError;
 
 /// Error of the engine facade.
@@ -24,7 +24,7 @@ use crate::storage::StorageError;
 /// instead of re-exporting it.
 ///
 /// The variants of the controller contract (from `InvalidRequest` to
-/// `UnknownSubscription`) exist with the feature `controller` only.
+/// `NetworkUnavailable`) exist with the feature `controller` only.
 ///
 /// The variants grow with the facade. New variants are not a breaking change for callers because
 /// the enum is non-exhaustive. Messages never contain attribute values or secrets, only ids.
@@ -227,6 +227,17 @@ pub enum Error {
     #[cfg(feature = "controller")]
     #[error("unknown subscription {0}")]
     UnknownSubscription(SubscriptionId),
+    /// The controller has no key for this group, so it cannot send to it:
+    /// [`ControllerRunning::set_group_key`](crate::ControllerRunning::set_group_key) was
+    /// never called for the group, or the key went with the controller's fabric.
+    #[cfg(feature = "controller")]
+    #[error("the controller has no key for group {0}")]
+    UnknownGroup(GroupId),
+    /// The node has no network a message for a group can leave on: a group is reached by
+    /// IPv6 multicast, and the node's interface has no IPv6 or lets nothing out.
+    #[cfg(feature = "controller")]
+    #[error("the node has no network that reaches a group")]
+    NetworkUnavailable,
     /// The storage failed.
     #[error("storage error")]
     Storage(#[from] StorageError),
@@ -246,7 +257,7 @@ mod tests {
     use crate::engine::Correlation;
     use crate::id::{AttributeId, ClusterId, EndpointId, FabricIndex};
     #[cfg(feature = "controller")]
-    use crate::id::{NodeId, SubscriptionId};
+    use crate::id::{GroupId, NodeId, SubscriptionId};
     #[cfg(feature = "controller")]
     use crate::status::Status;
     use crate::storage::StorageError;
@@ -384,6 +395,14 @@ mod tests {
         assert_eq!(
             Error::UnknownSubscription(SubscriptionId::new(4)).to_string(),
             "unknown subscription 4"
+        );
+        assert_eq!(
+            Error::UnknownGroup(GroupId::new(0x0102)).to_string(),
+            "the controller has no key for group 0x0102"
+        );
+        assert_eq!(
+            Error::NetworkUnavailable.to_string(),
+            "the node has no network that reaches a group"
         );
         assert_eq!(
             Error::InvalidPairingCode.to_string(),

@@ -283,6 +283,12 @@ impl Discovery {
         self.ipv6_scope.set(ipv6_scope);
     }
 
+    /// The interface the node uses, when it has IPv6: where a message for a group leaves.
+    #[cfg(feature = "groups")]
+    pub(crate) fn ipv6_scope(&self) -> Option<u32> {
+        self.ipv6_scope.get()
+    }
+
     pub(crate) fn start_looking_for(&self, node: NodeId) {
         self.looking
             .borrow_mut()

@@ -70,7 +70,7 @@
 //! # The rs-matter pin and how to upgrade it
 //!
 //! The workspace manifest pins `rs-matter` and `rs-matter-macros` to one git revision of the
-//! fork <https://github.com/boesec/rs-matter>: `55615b12303364d5ce39c7a2cf1af3d1ba5cd8be`, the
+//! fork <https://github.com/boesec/rs-matter>: `157922dab0da5cd9bf86d256f23b8a409edaa058`, the
 //! head of its branch `matter-rs`. That is `a6785099f09055d57bb6185b69c4f67f34b3daf3` of
 //! 2026-12-22 of <https://github.com/project-chip/rs-matter>, 0.5.1 plus the unreleased changes
 //! up to that commit, with the fork's own changes merged on top. "Why a fork" below lists
@@ -128,6 +128,8 @@
 //! | `fix/mdns-frees-receive-buffer` | An mDNS query during an announcement no longer holds up the receiving of Matter messages until the announcement is over |
 //! | `feat/group-message-privacy` | Group messages with header privacy (the P flag) are read: the Matter SDK and matter.js send every group message that way |
 //! | `feat/group-table-100-endpoints` | A command or a write for a group reaches every member, however many there are; the Cargo features `max-group-endpoints-per-fabric-8` to `-128` |
+//! | `feat/group-send-privacy` (on `feat/group-message-privacy`) | A group message the node sends has header privacy, as those of the Matter SDK and matter.js have; `Exchange::initiate_group_with` has the choice |
+//! | `fix/fabric-record-does-not-fit` | A change to a fabric that makes its record outgrow the storage buffer is refused and taken back, instead of answered with success and lost at the next restart |
 //! | `fix/fail-safe-of-another-fabric` | Only the fabric that armed the fail-safe ends it, the commands that need it answer `FAILSAFE_REQUIRED` to the others, and `CSRRequest` can be repeated until a certificate is added |
 //! | `fix/certificate-domain-component` | A certificate with a domain component in a name verifies |
 //! | `fix/root-certificate-validity` | A new root certificate is taken outside its validity period |
@@ -719,7 +721,20 @@
 //!   every group key the node has until one fits, which costs two key derivations for a key
 //!   that does not fit, about 2 microseconds on a desktop processor, and 0.4 milliseconds
 //!   for a message that fits none of the 240 keys a full node can have. Such a message is
-//!   dropped like any other that cannot be read. The node itself sends no group messages.
+//!   dropped like any other that cannot be read.
+//! - **Sending.** With `controller` as well, the node sends commands to the groups of the
+//!   controller's fabric ([`matter_rs_engine::ControllerRunning::invoke_group`]). The key of a
+//!   group is given once ([`matter_rs_engine::ControllerRunning::set_group_key`]) and lives
+//!   where every group key of a fabric lives, in the fabric's record: it is there after a
+//!   restart and gone with the fabric. A key the record has no room for is refused and leaves
+//!   everything as it was. The message goes out with header privacy, to the group's multicast
+//!   address and port 5540, on the interface the node serves (`IPV6_MULTICAST_IF` on the
+//!   Matter socket, which is what chooses the interface of a multicast of site scope on
+//!   Linux), with the node's own group counter, which rs-matter stores ahead so that a
+//!   receiver takes the first message after a restart. "Sent" means handed to the node's
+//!   network side: a group message has no answer, and rs-matter only logs a datagram the
+//!   system refuses. A node without an IPv6 interface answers `NetworkUnavailable` before
+//!   anything is sent. Sending needs no membership: the node joins no address for it.
 //! - **Multicast.** A group has an IPv6 multicast address made of the fabric id and the group
 //!   id. rs-matter tells the module `multicast` which addresses the node's groups have; it
 //!   joins them on the Matter socket, on the interface the node serves, and joins them again
@@ -744,6 +759,9 @@
 //!
 //! The tests of the module `groups_on_rsmatter` run all of this in one process, with a second
 //! rs-matter node as the controller and real group messages over an in-memory network.
+//! Sending is tested over the network: the controller suite with several lights on ports of
+//! their own, to which a relay on port 5540 hands every group message (one host has that port
+//! once), and the test `group_command` with one light on port 5540 and nothing in between.
 //!
 //! # Dynamic endpoints at this revision
 //!
@@ -1269,6 +1287,8 @@ mod fabrics_on_rsmatter;
 mod flood;
 #[cfg(test)]
 mod flood_on_rsmatter;
+#[cfg(all(test, feature = "controller", feature = "groups"))]
+mod group_send_on_rsmatter;
 #[cfg(all(test, feature = "groups"))]
 mod groups_on_rsmatter;
 mod handler;

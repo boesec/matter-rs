@@ -96,5 +96,11 @@ name = "controller_probe"
 required-features = ["controller"]
 test = true
 
+# Sends a command for a group to a node that listens on the Matter port, which only one node
+# of a network of its own can: a test binary of its own.
+[[test]]
+name = "group_command"
+required-features = ["controller", "groups"]
+
 [lints]
 workspace = true

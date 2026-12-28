@@ -205,10 +205,11 @@ pub use controller::{
     CommissioningOptions, CommissioningStep, ConcreteAttributePath, ConcreteEventPath,
     ControllerCapabilities, ControllerEngine, ControllerEvent, ControllerFabricInfo,
     ControllerIdentity, ControllerRunning, Discriminator, EventOutcome, EventPath, EventPriority,
-    EventRecord, EventReport, EventTimestamp, InvokeResult, MAX_FABRIC_LABEL_LEN,
-    MAX_THREAD_DATASET_LEN, MAX_WIFI_PASSWORD_LEN, MAX_WIFI_SSID_LEN, MAX_WINDOW_TIMEOUT,
-    MIN_WINDOW_TIMEOUT, Medium, NetworkCredentials, NetworkKind, NodeFabric, OpenedWindow,
-    PairingTarget, PeerStatus, SearchOver, SubscribeRequest, SubscriptionLossCause, WriteResult,
+    EventRecord, EventReport, EventTimestamp, GROUP_KEY_LEN, GroupCommand, GroupKey, InvokeResult,
+    MAX_FABRIC_LABEL_LEN, MAX_THREAD_DATASET_LEN, MAX_WIFI_PASSWORD_LEN, MAX_WIFI_SSID_LEN,
+    MAX_WINDOW_TIMEOUT, MIN_WINDOW_TIMEOUT, Medium, NetworkCredentials, NetworkKind, NodeFabric,
+    OpenedWindow, PairingTarget, PeerStatus, SearchOver, SubscribeRequest, SubscriptionLossCause,
+    WriteResult,
 };
 pub use description::{ClusterDescription, DeviceType, EndpointDescription, SemanticTag};
 pub use engine::{
@@ -222,7 +223,7 @@ pub use id::{
     ROOT_ENDPOINT, VendorId,
 };
 #[cfg(feature = "controller")]
-pub use id::{NodeId, SubscriptionId};
+pub use id::{GroupId, NodeId, SubscriptionId};
 pub use identity::{
     Attestation, INVALID_PASSCODES, MATTER_PORT, MAX_DISCRIMINATOR, MAX_PASSCODE,
     MAX_VERIFIER_ITERATIONS, MAX_VERIFIER_SALT_LEN, MIN_VERIFIER_ITERATIONS, MIN_VERIFIER_SALT_LEN,
