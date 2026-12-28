@@ -1059,6 +1059,33 @@ fn pairing_info_matches_the_offline_computation() {
     stop(&*node);
 }
 
+/// The text of the QR code of [`identity`]: the standard flow, found on the IP network and
+/// nowhere else. A node that is not told to advertise over Bluetooth shows exactly this, in
+/// every build.
+const QR_TEXT: &str = "MT:-24J0AFN00KA0648G00";
+
+/// What a commissioner is given of a node that does not advertise over Bluetooth is pinned
+/// byte for byte: the text of the QR code, the manual code and the discriminator, from the
+/// running node and from the computation without one.
+#[test]
+fn pairing_data_without_bluetooth_is_pinned() {
+    let engine = engine();
+    let node = start(&engine, Arc::new(MemoryStorage::new()));
+    let info = block_on(node.pairing_info()).unwrap();
+    assert_eq!(info.qr_text.expose(), QR_TEXT);
+    assert_eq!(info.manual_code.expose(), MANUAL_CODE);
+    assert_eq!(info.discriminator, 3840);
+    assert_eq!(crate::pairing_info_for(&identity()).unwrap(), info);
+    assert_eq!(
+        block_on(node.commissioning_state()).unwrap(),
+        CommissioningState {
+            commissioned: false,
+            window: Some(Window::Basic),
+        }
+    );
+    stop(&*node);
+}
+
 /// A network configuration naming an interface the host does not have is refused before the
 /// node starts, and the engine is free afterwards.
 #[test]
