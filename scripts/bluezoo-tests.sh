@@ -61,7 +61,7 @@ done
 [ -S "$directory/bus" ] || { echo "the private bus did not appear" >&2; exit 1; }
 
 # The mock serves on what it takes for the system bus: the variable makes that the private one.
-DBUS_SYSTEM_BUS_ADDRESS="$address" "$bluezoo" --auto-enable --scan-interval=1 \
+DBUS_SYSTEM_BUS_ADDRESS="$address" "$bluezoo" --verbose --auto-enable --scan-interval=1 \
     --adapter=00:00:00:11:11:11 --adapter=00:00:00:22:22:22 >"$directory/bluezoo.log" 2>&1 &
 mock=$!
 served() {
@@ -76,7 +76,7 @@ done
 served || { echo "bluezoo did not appear on the private bus" >&2; exit 1; }
 
 if [ "$#" = 0 ]; then
-    set -- on_the_bluetooth_service_of_linux
+    set -- ::on_the_bluetooth_service_of_linux::
 fi
 # One after the other: the tests share the two adapters.
 MATTER_RS_TEST_BLUEZ_BUS="$address" "${engine[@]}" --ignored --test-threads=1 "$@"
