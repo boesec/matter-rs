@@ -14,7 +14,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use common::{TOKEN, scratch};
-use controller::{ControllerService, DATASET, DEVICE_CODE, SSID, WIFI_PASSWORD, radio};
+use controller::{ControllerService, DATASET, DEVICE_CODE, SSID, WIFI_PASSWORD};
 use matter_rs_engine::Secret;
 use matter_rs_mgmt_api::router;
 use matter_rs_ui_core::api::{Dataset, DeviceCode, Failure, Request, Response, Token};
@@ -277,9 +277,9 @@ async fn the_thread_radio_forms_joins_and_leaves() {
 mod page {
     use super::{
         Arc, ControllerService, DATASET, DEVICE_CODE, SSID, TOKEN, Value, WIFI_PASSWORD, json,
-        radio, scratch,
+        scratch,
     };
-    use crate::controller::LENDING_SECRET;
+    use crate::controller::{LENDING_SECRET, radio};
     use crate::firefox::{Browser, serve, wait};
 
     /// The controller page of the fake service, with the token entered.
