@@ -336,6 +336,8 @@ mod lab {
                     "busctl",
                     &[
                         "--system",
+                        // The bus must not start a `wpa_supplicant` to answer.
+                        "--auto-start=no",
                         "call",
                         WPA,
                         WPA_PATH,
@@ -401,6 +403,8 @@ mod lab {
                                     "busctl",
                                     &[
                                         "--system",
+                                        // The bus must not start one to answer.
+                                        "--auto-start=no",
                                         "call",
                                         WPA,
                                         WPA_PATH,

@@ -102,7 +102,10 @@ nothing else. That works where all of this holds:
    sudo systemctl enable --now wpa_supplicant@wlan0.service
    ```
 
-   The service does not do this itself: it changes no unit of another program.
+   The service does not do this itself: it changes no unit of another program. Nor does it
+   ever have one started: the system bus starts the `wpa_supplicant` without an interface
+   for whoever calls `wpa_supplicant` by its name while none is on the bus, and the service
+   asks first who has the name and talks to that process only.
 2. **Its configuration file exists and `wpa_supplicant` may write it**: the file
    (`/etc/wpa_supplicant/wpa_supplicant-wlan0.conf` for that unit) has the line
    `update_config=1`. A minimal file is that line alone.
