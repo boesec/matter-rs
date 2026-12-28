@@ -15,15 +15,21 @@ themselves are described in [ARCHITECTURE.md](../ARCHITECTURE.md#9-cargo-feature
 | Controller | `--features role-controller` | The full bridge and the controller | A controller whose devices are also shown on MQTT |
 | Minimal controller | `--no-default-features --features role-controller` | The bridge and the controller: no MQTT, no adapter, no journal or JSON logging, no schema export | A controller for devices on the IP network that needs no broker |
 
-The management API (`mgmt-api`), the web UI (`ui`), Bluetooth (`ble`), a lent Bluetooth radio
-(`ble-proxy`), Thread networks (`thread`), a Thread radio of the machine (`thread-radio`) and
+The management API (`mgmt-api`), the web UI (`ui`), Bluetooth (`ble`), the Wi-Fi of the
+machine (`host-wifi`), a lent Bluetooth radio (`ble-proxy`), Thread networks (`thread`), a Thread radio of the machine (`thread-radio`) and
 the process adapter (`adapter-process`)
 are part of no other build; add them to the feature list of any build that needs them.
 Bluetooth goes with either controller build (`--features role-controller,ble`): the controller
 then also finds new Wi-Fi devices over the Bluetooth service of Linux and gives them their
 network, see [Bluetooth](controller.md#bluetooth). It and the Thread radio are the only parts that bring D-Bus code,
 1.0 to 1.3 MB of binary depending on the target; the [release packages](#release-packages) have
-both, and a lent radio too. A controller that runs where there is no Bluetooth, in a container for example, borrows the
+both, and a lent radio too. With Bluetooth the node can also advertise itself while its machine has no network
+(`bluetooth.advertise`), and with `host-wifi` on top (`--features host-wifi`, which brings `ble`)
+the commissioner that pairs it there sets up the Wi-Fi of the machine through NetworkManager, see
+[A machine without a network](pairing-over-bluetooth.md). That feature brings
+no dependency `ble` does not have; the release packages have it, and it does nothing without
+`host_wifi` in the `[bluetooth]` section.
+A controller that runs where there is no Bluetooth, in a container for example, borrows the
 radio of a machine next to the new device instead (`--features role-controller,ble-proxy`,
 see [A radio on another machine](controller.md#a-radio-on-another-machine)); that feature
 brings the management API with WebSockets and no D-Bus code, and goes together with `ble`.
@@ -47,17 +53,19 @@ of [`footprint.toml`](../footprint.toml).
 ## Release packages
 
 The `.deb`, the tarball and the [container image](../packaging/container/Dockerfile) are built
-with the default features and `role-controller,ble,ble-proxy,thread-radio`:
+with the default features and `role-controller,ble,host-wifi,ble-proxy,thread-radio`:
 
 ```sh
-cargo build --release --features role-controller,ble,ble-proxy,thread-radio
+cargo build --release --features role-controller,ble,host-wifi,ble-proxy,thread-radio
 ```
 
-So a package contains the full bridge, the controller, Bluetooth, lent Bluetooth radios and the
+So a package contains the full bridge, the controller, Bluetooth, the setting up of the
+machine's Wi-Fi by a commissioner, lent Bluetooth radios and the
 management API they come in through, Thread networks and the support for a Thread radio of the
 machine; it does not contain the web UI or the process adapter. An
 installation runs as a bridge until its configuration says `mode = "controller"`, and Bluetooth
-is used only with a `[bluetooth]` section. The management API is off until there is a
+is used only with a `[bluetooth]` section; the network of the machine is looked at and changed
+only with `host_wifi` in it. The management API is off until there is a
 `[management]` section with `enabled = true` (see [mgmt-api.md](mgmt-api.md)), and no machine
 can lend its radio without a `[bluetooth.proxy]` table and `matter-rs nodes radio open`
 ([A radio on another machine](controller.md#a-radio-on-another-machine)). Thread networks are
@@ -75,6 +83,13 @@ What the system has to provide:
   carries. Inside a container no adapter is visible, see [Bluetooth](controller.md#bluetooth);
   the controller there uses a [lent radio](controller.md#a-radio-on-another-machine), which
   needs none of this.
+- **NetworkManager and polkit**, only for a machine whose Wi-Fi a commissioner sets up
+  (`bluetooth.host_wifi`): the `.deb` installs the polkit rule
+  `/usr/share/polkit-1/rules.d/49-matter-rs-wifi.rules`, which lets the service user, and nobody
+  else, scan for Wi-Fi networks and make and switch connections in NetworkManager; the tarball
+  carries the file. The rule is on every machine the package is installed on, and the service
+  uses it only where its configuration asks for it. How to take the rights away is described
+  under [A machine without a network](pairing-over-bluetooth.md).
 - **A Thread radio**, only for a radio stick of the machine itself: the package
   [`matter-rs-otbr`](otbr-package.md) with the border router agent, its unit and the D-Bus
   policy for it. It is installed by itself where it is wanted; `matter-rs` neither requires nor

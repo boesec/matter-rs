@@ -177,7 +177,13 @@ fn built_features(file: &str, variable: Option<&str>) -> Vec<String> {
 
 #[test]
 fn packages_and_image_are_built_with_the_controller_and_both_radios() {
-    let expected = ["role-controller", "ble", "ble-proxy", "thread-radio"];
+    let expected = [
+        "role-controller",
+        "ble",
+        "host-wifi",
+        "ble-proxy",
+        "thread-radio",
+    ];
     assert_eq!(
         built_features(".github/workflows/release.yml", Some("FEATURES")),
         expected
