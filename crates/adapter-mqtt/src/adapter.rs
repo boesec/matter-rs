@@ -59,6 +59,7 @@ use crate::instance;
 use crate::mapping::{self, DeviceDefinition, Mapping, ResolvedDevice};
 use crate::payload;
 use crate::stats::{self, Statistics};
+use crate::subscriptions::Subscriptions;
 
 /// The kind the configuration selects this adapter with.
 pub const KIND: &str = "mqtt";
@@ -379,6 +380,11 @@ enum Net {
         reason: String,
         retry_in: Duration,
         tls: bool,
+        /// The subscription requests the client sent without having reported it yet; the
+        /// reports follow after the reconnect.
+        unreported_subscriptions: usize,
+        /// The subscription requests the client had not sent and drops.
+        discarded_subscriptions: usize,
     },
 }
 
@@ -604,6 +610,8 @@ struct Runner {
     /// take stays here and is tried again with the next network event.
     to_subscribe: Vec<String>,
     to_unsubscribe: VecDeque<String>,
+    /// The subscription requests the broker has not answered yet.
+    subscriptions: Subscriptions,
     /// The last value and `lc` of every status item the instance published.
     published: HashMap<String, (Json, u64)>,
     /// The devices still to ask for their state, by slot, in the order they are asked.
@@ -683,6 +691,7 @@ impl Runner {
             replay: HashMap::new(),
             to_subscribe: Vec::new(),
             to_unsubscribe: VecDeque::new(),
+            subscriptions: Subscriptions::default(),
             published: HashMap::new(),
             queries: VecDeque::new(),
             query_at: Instant::now(),
@@ -1172,8 +1181,53 @@ impl Runner {
                 );
                 return;
             }
-            log::info!("{}: subscribed to {count} topics", self.ctx.instance());
-            self.to_subscribe.clear();
+            self.subscriptions
+                .queued(std::mem::take(&mut self.to_subscribe));
+        }
+    }
+
+    /// Says what the broker granted, and warns about what it refused. The adapter goes on
+    /// with what it was granted; it asks again at the next connection only.
+    fn on_suback(&mut self, ack: &rumqttc::SubAck) {
+        let Some(answer) = self.subscriptions.answered(ack.pkid, &ack.return_codes) else {
+            log::debug!(
+                "{}: an answer to a subscription that is not waited for",
+                self.ctx.instance()
+            );
+            return;
+        };
+        if answer.unanswered > 0 {
+            log::warn!(
+                "{}: the broker's answer says nothing about {} of the topics",
+                self.ctx.instance(),
+                answer.unanswered
+            );
+        }
+        if answer.refused == 0 {
+            log::info!(
+                "{}: subscribed to {} topics",
+                self.ctx.instance(),
+                answer.granted
+            );
+        } else {
+            log::info!(
+                "{}: subscribed to {} topics, {} refused",
+                self.ctx.instance(),
+                answer.granted,
+                answer.refused
+            );
+        }
+        let warning = self.subscriptions.warning();
+        self.warn_refused(warning);
+    }
+
+    fn warn_refused(&self, topics: Option<String>) {
+        if let Some(topics) = topics {
+            log::warn!(
+                "{}: the broker's access rules refuse to subscribe: {topics}; what arrives \
+                 on these topics does not reach the adapter",
+                self.ctx.instance()
+            );
         }
     }
 
@@ -1208,7 +1262,17 @@ impl Runner {
                         return Err(Error::Internal(String::from("the MQTT network task ended")));
                     }
                     Some(Net::Event(event)) => self.on_event(event).await,
-                    Some(Net::Lost { reason, retry_in, tls }) => {
+                    Some(Net::Lost {
+                        reason,
+                        retry_in,
+                        tls,
+                        unreported_subscriptions,
+                        discarded_subscriptions,
+                    }) => {
+                        let warning = self
+                            .subscriptions
+                            .lost(unreported_subscriptions, discarded_subscriptions);
+                        self.warn_refused(warning);
                         self.on_lost(&reason, retry_in, tls).await;
                     }
                 },
@@ -1373,6 +1437,8 @@ impl Runner {
                 self.on_message(&publish.topic, &publish.payload, publish.retain)
                     .await;
             }
+            Event::Outgoing(Outgoing::Subscribe(pkid)) => self.subscriptions.sent(pkid),
+            Event::Incoming(Incoming::SubAck(ack)) => self.on_suback(&ack),
             Event::Incoming(Incoming::Disconnect) => {
                 log::info!("{}: the broker closed the connection", self.ctx.instance());
             }
@@ -1398,6 +1464,7 @@ impl Runner {
         // retained message it sends now is for every route of its topic.
         self.replay.clear();
         self.to_unsubscribe.clear();
+        self.subscriptions.connected();
         self.to_subscribe = self.routes.keys().map(|topic| topic.to_string()).collect();
         self.flush_subscriptions();
         if let Some(mirror) = &mut self.mirror {
@@ -2248,6 +2315,8 @@ async fn network_task(
     reconnect: Reconnect,
 ) {
     let mut attempt: u32 = 0;
+    // Whether the current connection stands: only then does a failure cost requests.
+    let mut connected = false;
     loop {
         let polled = tokio::select! {
             _ = stop.changed() => return,
@@ -2257,6 +2326,7 @@ async fn network_task(
             Ok(event) => {
                 if matches!(event, Event::Incoming(Incoming::ConnAck(_))) {
                     attempt = 0;
+                    connected = true;
                 }
                 if events.send(Net::Event(event)).await.is_err() {
                     return;
@@ -2265,10 +2335,30 @@ async fn network_task(
             Err(error) => {
                 let retry_in = backoff(attempt, &reconnect);
                 attempt = attempt.saturating_add(1);
+                // The event loop has just moved the queued requests to `pending`, which it
+                // clears at the next connection (a clean session).
+                let (unreported, discarded) = if std::mem::take(&mut connected) {
+                    let unreported = eventloop
+                        .state
+                        .events
+                        .iter()
+                        .filter(|event| matches!(event, Event::Outgoing(Outgoing::Subscribe(_))))
+                        .count();
+                    let discarded = eventloop
+                        .pending
+                        .iter()
+                        .filter(|request| matches!(request, rumqttc::Request::Subscribe(_)))
+                        .count();
+                    (unreported, discarded)
+                } else {
+                    (0, 0)
+                };
                 let lost = Net::Lost {
                     reason: error.to_string(),
                     retry_in,
                     tls: is_tls_failure(&error),
+                    unreported_subscriptions: unreported,
+                    discarded_subscriptions: discarded,
                 };
                 if events.send(lost).await.is_err() {
                     return;
