@@ -1014,6 +1014,108 @@
 //! (<https://github.com/project-chip/rs-matter/issues/721>). The node has more for another
 //! reason, see "Session starts" and "Many requests of one peer" below.
 //!
+//! # The node on Bluetooth
+//!
+//! A node of this engine is on the network before anybody commissions it, and a
+//! commissioner finds it there by DNS-SD. With the feature `ble-advertise` and a beacon
+//! ([`RsMatterEngine::with_beacon`], see [`ble`]) it is also found by radio: while a
+//! commissioning window is open the node advertises the Matter service over Bluetooth LE and
+//! serves a commissioner over rs-matter's Bluetooth Transport Protocol in the peripheral
+//! role. Off by default, and a node that is given no beacon is what it is without the
+//! feature, byte for byte in its pairing codes.
+//!
+//! **Advertising follows the window.** After every poll of the node's jobs the engine
+//! thread compares the commissioning window with the one it saw before, the same look that
+//! reports [`Event::CommissioningChanged`](matter_rs_engine::Event). Whatever opened or
+//! closed the window is seen there: the product, the start of a node that is on no fabric,
+//! another administrator over Matter (whose window has a discriminator of its own, which
+//! is the one advertised), the timeout, a commissioning that completed, and rs-matter
+//! closing the window after twenty passcode handshakes that failed. When the node stops,
+//! it takes itself off the air before it says goodbye on the network.
+//! [`Running::bluetooth_advertising`](matter_rs_engine::Running::bluetooth_advertising) says
+//! what the node does: `Off`, `Idle` (no window), `Advertising`, `Connected` or
+//! `Unavailable` with the reason.
+//!
+//! **The node stays a node on Ethernet.** Its Network Commissioning cluster is the one for
+//! Ethernet as before, so a commissioner has no network to hand over. The QR code names
+//! Bluetooth beside the IP network ([`pairing_info_with_bluetooth`]); the manual code has no
+//! room for that. The passcode session runs over Bluetooth when the commissioner chooses
+//! that; rs-matter answers every message on the transport it came in on, so the
+//! commissioner decides when to go on over the network.
+//!
+//! **What commissioners do with a node on Ethernet they met over Bluetooth**, read in their
+//! sources on 2026-12-28:
+//!
+//! - The controller of this crate asks the node for its networks, sees Ethernet, gives it
+//!   none, finds it by DNS-SD and completes over the network. Tested between two nodes of
+//!   this crate, in memory and through the Bluetooth service of Linux.
+//! - matter.js does the same: its network steps run only when the passcode session is on
+//!   Bluetooth, are satisfied by an Ethernet interface without credentials, and are
+//!   followed by a reconnect over the network, where the commissioning is completed
+//!   ([`ControllerCommissioningFlow.ts`](https://github.com/matter-js/matter.js/blob/60174f9c1b596022081ebac96f426913ea25595e/packages/protocol/src/peer/ControllerCommissioningFlow.ts),
+//!   `#validateNetwork` and `#reconnectWithDevice`).
+//! - The commissioner of the Matter SDK (connectedhomeip) does **not**. It decides from the
+//!   transport alone that a device met over Bluetooth needs a network
+//!   ([`AutoCommissioner.cpp`](https://github.com/project-chip/connectedhomeip/blob/7d9f8b4f6f545453845355e50f747ef0d9fa2531/src/controller/AutoCommissioner.cpp),
+//!   `mNeedsNetworkSetup = mNeedsNetworkSetup || (transportType == Transport::Type::kBle)`),
+//!   and when the device then has neither a Wi-Fi nor a Thread endpoint, it logs "Network
+//!   setup is needed, but commissionee does not support any network types we know about"
+//!   and ends the commissioning with `CHIP_ERROR_INCORRECT_STATE` after the node has got
+//!   its operational certificate (`GetNextCommissioningStageNetworkSetup` in the same
+//!   file); it does not try again over the network. Its setup-code pairing looks over
+//!   Bluetooth and over DNS-SD at the same time when the code names both and prefers what
+//!   it hears over Bluetooth
+//!   ([`SetUpCodePairer.cpp`](https://github.com/project-chip/connectedhomeip/blob/7d9f8b4f6f545453845355e50f747ef0d9fa2531/src/controller/SetUpCodePairer.cpp)). chip-tool's
+//!   `pairing code` without network credentials looks on the network only
+//!   ([`PairingCommand.cpp`](https://github.com/project-chip/connectedhomeip/blob/7d9f8b4f6f545453845355e50f747ef0d9fa2531/examples/chip-tool/commands/pairing/PairingCommand.cpp)),
+//!   so it is not affected; `pairing code-wifi` and `ble-wifi` are. The SDK has no test of
+//!   an Ethernet device over Bluetooth.
+//!
+//! So a commissioner built on that SDK that hears the node over Bluetooth first may fail
+//! where it would have succeeded on the network, and whether the ecosystems' commissioners
+//! behave like the SDK's cannot be read from its repository. That is why the setting is off
+//! by default and a decision for each installation.
+//!
+//! **Guessing and idling.** The passcode is protected by rs-matter's count of handshakes
+//! that failed, which belongs to the window and not to a transport: attempts over Bluetooth
+//! and over the network add up to the twenty after which the window is closed, and one
+//! handshake runs at a time, whatever it came over. A handshake that is abandoned is
+//! counted when rs-matter gives up waiting for its end. The Bluetooth side serves one
+//! commissioner at a time. It disconnects one that has set up no transport session after
+//! 30 seconds, one whose transport session stopped acknowledging (rs-matter's 30 seconds),
+//! and one that has no Matter session a minute after it subscribed. Nothing of what a
+//! commissioner sends is logged, and the node logs neither its passcode nor a pairing code.
+//!
+//! **A radio that is not there.** A beacon that cannot advertise is named in the state
+//! (`no-adapter`, `adapter-off`, `adapter-busy`, `service-unreachable`, `access-denied`,
+//! `not-supported`, `failed`), logged once for each reason and asked again every ten seconds
+//! while the window is open; one that goes away while the node advertises ends what is on
+//! the air and is treated the same. Nothing else of the node waits for it. A radio lent by
+//! another machine does not advertise; the name for that is
+//! [`BluetoothFault::RemoteRadio`](matter_rs_engine::BluetoothFault). A product whose only
+//! radio is a lent one tells the engine so ([`RsMatterEngine::without_beacon`]), and the
+//! node's state then reads `Unavailable` with that reason instead of `Off`.
+//!
+//! **One adapter for both sides.** [`ble::BluezRadio`] is the controller's radio and the
+//! node's beacon at once, on one connection to the Bluetooth service. The service is asked
+//! for each thing as it is needed and decides what the adapter can do at once: with the
+//! mock of the test suite a node advertises while its controller scans with the same
+//! adapter and commissions a device through it. What the service refuses is named
+//! (`adapter-busy` for an adapter that advertises as much as it can) and leaves nothing
+//! registered. The beacon changes nothing of the adapter: it registers its own service and
+//! advertisement and removes exactly those. The controller's scan still switches the
+//! adapter on when it finds it off, as before.
+//!
+//! **Limits.** A commissioner that connects to the adapter and never touches the Matter
+//! service is the Bluetooth service's business and not seen here. The Matter sessions of a
+//! commissioner that was disconnected are left to rs-matter's own expiry. rs-matter's
+//! transport holds one Bluetooth session for each side, so the node serves one commissioner
+//! over Bluetooth while its controller commissions one device over it. The advertisement
+//! goes out at the interval the Bluetooth service chooses; the faster interval the
+//! specification asks for during the first 30 seconds is not requested.
+//!
+//! **Cost.** FOOTPRINT
+//!
 //! # Session starts
 //!
 //! rs-matter answers every exchange a peer opens with one of a fixed number of handlers, and

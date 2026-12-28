@@ -78,6 +78,8 @@ pub struct RsMatterEngine {
     #[cfg(feature = "ble-advertise")]
     beacon: Option<Arc<dyn crate::ble::Beacon>>,
     #[cfg(feature = "ble-advertise")]
+    no_beacon: Option<matter_rs_engine::BluetoothFault>,
+    #[cfg(feature = "ble-advertise")]
     patience: crate::advertise::Patience,
     inner: Mutex<Inner>,
 }
@@ -115,6 +117,8 @@ impl RsMatterEngine {
             bluetooth_scan_time: None,
             #[cfg(feature = "ble-advertise")]
             beacon: None,
+            #[cfg(feature = "ble-advertise")]
+            no_beacon: None,
             #[cfg(feature = "ble-advertise")]
             patience: crate::advertise::Patience::default(),
             inner: Mutex::new(Inner {
@@ -168,6 +172,23 @@ impl RsMatterEngine {
     #[must_use]
     pub fn with_beacon(mut self, beacon: Arc<dyn crate::ble::Beacon>) -> Self {
         self.beacon = Some(beacon);
+        self.no_beacon = None;
+        self
+    }
+
+    /// Says why the node does not advertise over Bluetooth although its product was asked
+    /// to make it: there is nothing to advertise with, for the reason `why`, such as
+    /// [`BluetoothFault::RemoteRadio`](matter_rs_engine::BluetoothFault) for a machine whose
+    /// only radio is lent by another one, or
+    /// [`BluetoothFault::NotSupported`](matter_rs_engine::BluetoothFault) for a platform
+    /// without a beacon. The node is what it is without a beacon, pairing codes included,
+    /// and [`Running::bluetooth_advertising`] reports `Unavailable` with that reason instead
+    /// of `Off`, so that whoever switched advertising on reads why nothing is advertised.
+    #[cfg(feature = "ble-advertise")]
+    #[must_use]
+    pub fn without_beacon(mut self, why: matter_rs_engine::BluetoothFault) -> Self {
+        self.beacon = None;
+        self.no_beacon = Some(why);
         self
     }
 
@@ -368,6 +389,8 @@ impl Engine for RsMatterEngine {
                     bluetooth_scan_time: self.bluetooth_scan_time,
                     #[cfg(feature = "ble-advertise")]
                     beacon: self.beacon.clone(),
+                    #[cfg(feature = "ble-advertise")]
+                    no_beacon: self.no_beacon,
                     #[cfg(feature = "ble-advertise")]
                     patience: self.patience,
                 };

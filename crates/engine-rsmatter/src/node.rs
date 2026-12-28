@@ -176,6 +176,9 @@ pub(crate) struct NodeConfig {
     /// something.
     #[cfg(feature = "ble-advertise")]
     pub(crate) beacon: Option<Arc<dyn crate::ble::Beacon>>,
+    /// Why the node has nothing to advertise with although it was asked to.
+    #[cfg(feature = "ble-advertise")]
+    pub(crate) no_beacon: Option<matter_rs_engine::BluetoothFault>,
     /// The times of the advertising job.
     #[cfg(feature = "ble-advertise")]
     pub(crate) patience: crate::advertise::Patience,
@@ -303,6 +306,8 @@ fn run_node(
         bluetooth_scan_time,
         #[cfg(feature = "ble-advertise")]
         beacon,
+        #[cfg(feature = "ble-advertise")]
+        no_beacon,
         #[cfg(feature = "ble-advertise")]
         patience,
     } = config;
@@ -432,6 +437,7 @@ fn run_node(
     #[cfg(feature = "ble-advertise")]
     let air = Advertiser::new(
         beacon,
+        no_beacon,
         identity.vendor_id.raw(),
         identity.product_id.raw(),
         patience,

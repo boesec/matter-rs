@@ -144,6 +144,24 @@ fn the_qr_code_names_bluetooth_only_where_the_node_advertises() {
     block_on(node.stop()).unwrap();
 }
 
+/// A node that was asked to advertise and has nothing to advertise with says why, such as
+/// a radio that is only lent, and is otherwise the node without Bluetooth.
+#[test]
+fn a_node_without_a_beacon_says_why_it_does_not_advertise() {
+    let plain = pairing_info_for(&identity()).unwrap();
+    for why in [BluetoothFault::RemoteRadio, BluetoothFault::NotSupported] {
+        let engine = crate::contract_on_rsmatter::engine().without_beacon(why);
+        let node = start(&engine, Arc::new(MemoryStorage::new()));
+        assert_eq!(state(&*node), BluetoothAdvertising::Unavailable(why));
+        let said = block_on(node.pairing_info()).unwrap();
+        assert_eq!(said.qr_text.expose(), plain.qr_text.expose());
+        block_on(node.close_commissioning_window()).unwrap();
+        assert_eq!(state(&*node), BluetoothAdvertising::Unavailable(why));
+        block_on(node.stop()).unwrap();
+    }
+    assert_eq!(BluetoothFault::RemoteRadio.name(), "remote-radio");
+}
+
 /// What the node advertises is what the specification asks of a commissionable device: its
 /// discriminator, its vendor and its product.
 #[test]
@@ -795,7 +813,8 @@ mod between_two_nodes {
     }
 
     /// The tests below talk to a `BlueZ` over D-Bus: the mock `bluezoo` with two virtual
-    /// adapters (`hci0`, `hci1`) on a bus of its own, named in the environment. No Bluetooth
+    /// adapters (`hci0`, `hci1`) on a bus of its own, named in the environment; they plug
+    /// further adapters in for themselves. No Bluetooth
     /// hardware and no Bluetooth of the machine is touched: they never fall back to the
     /// system bus.
     #[cfg(all(feature = "ble", target_os = "linux"))]
@@ -880,25 +899,29 @@ mod between_two_nodes {
                 .expect("the adapter says")
             }
 
-            /// Plugs a third adapter in, `hci2`.
-            fn plug_third(&self) {
+            /// Plugs one more adapter in, `hci<id>`, with an address of its own. A test that
+            /// is connected to brings its own adapter: the mock keeps what a scanner saw of
+            /// an address, services included, and hands a later test the characteristics of
+            /// a node that is long gone.
+            fn plug(&self, id: u8) -> String {
                 block_on(self.0.call_method(
                     Some("org.bluez"),
                     "/org/bluezoo",
                     Some("org.bluezoo.Manager1"),
                     "AddAdapter",
-                    &(2_u8, "00:00:00:33:33:33"),
+                    &(id, format!("00:00:00:33:33:{id:02X}")),
                 ))
                 .expect("the adapter is added");
+                format!("hci{id}")
             }
 
-            fn unplug_third(&self) {
+            fn unplug(&self, id: u8) {
                 block_on(self.0.call_method(
                     Some("org.bluez"),
                     "/org/bluezoo",
                     Some("org.bluezoo.Manager1"),
                     "RemoveAdapter",
-                    &(2_u8,),
+                    &(id,),
                 ))
                 .expect("the adapter is removed");
             }
@@ -922,17 +945,18 @@ mod between_two_nodes {
             const NODE: NodeId = NodeId::new(0x6A);
             let _ = capture();
             let eyes = Eyes::new();
-            let before = eyes.advertisements("hci0");
+            let own = eyes.plug(3);
+            let before = eyes.advertisements(&own);
             let fixture = Fixture::on_radio(radio("hci1"));
             let (node, controller) = started(&fixture, Arc::new(MemoryStorage::new()));
             assert_eq!(
                 block_on_within(controller.bluetooth(), TIMEOUT),
                 Ok(BluetoothState::Ready)
             );
-            let light = Light::on_air(radio("hci0"), patience());
+            let light = Light::on_air(radio(&own), patience());
             let running = light.running();
             wait_for_state(&*running, BluetoothAdvertising::Advertising);
-            assert_eq!(eyes.advertisements("hci0"), before + 1);
+            assert_eq!(eyes.advertisements(&own), before + 1);
 
             let commissioned = block_on_within(
                 controller.commission_with(
@@ -966,11 +990,13 @@ mod between_two_nodes {
             }
             wait_for_state(&*running, BluetoothAdvertising::Idle);
             wait_until("the advertisement is taken back", || {
-                eyes.advertisements("hci0") == before
+                eyes.advertisements(&own) == before
             });
             assert_eq!(on_off(&*controller, NODE), Value::Bool(false));
-            assert!(eyes.powered("hci0") && eyes.powered("hci1"));
+            assert!(eyes.powered(&own) && eyes.powered("hci1"));
             stop(&*node);
+            drop(light);
+            eyes.unplug(3);
         }
 
         /// An adapter that is switched off is named as that and left switched off; one
@@ -989,7 +1015,7 @@ mod between_two_nodes {
                 &*running,
                 BluetoothAdvertising::Unavailable(BluetoothFault::NoAdapter),
             );
-            eyes.plug_third();
+            eyes.plug(2);
             wait_for_state(&*running, BluetoothAdvertising::Advertising);
             assert_eq!(eyes.advertisements("hci2"), 1);
 
@@ -1012,7 +1038,7 @@ mod between_two_nodes {
             assert_eq!(eyes.advertisements("hci2"), 1);
 
             // Pulled under the node.
-            eyes.unplug_third();
+            eyes.unplug(2);
             wait_for_state(
                 &*running,
                 BluetoothAdvertising::Unavailable(BluetoothFault::NoAdapter),
@@ -1021,7 +1047,7 @@ mod between_two_nodes {
                 block_on(running.commissioning_state()).unwrap().window,
                 Some(matter_rs_engine::Window::Basic)
             );
-            eyes.plug_third();
+            eyes.plug(2);
             wait_for_state(&*running, BluetoothAdvertising::Advertising);
 
             // A window that closes takes the advertisement back.
@@ -1030,7 +1056,7 @@ mod between_two_nodes {
                 eyes.advertisements("hci2") == 0
             });
             drop(light);
-            eyes.unplug_third();
+            eyes.unplug(2);
         }
 
         /// One adapter for both sides of one node: the node advertises on it while its
@@ -1076,7 +1102,8 @@ mod between_two_nodes {
             assert_eq!(eyes.advertisements("hci1"), before);
 
             // And commissions a node on the other adapter through it, still advertising.
-            let light = Light::on_air(radio("hci0"), patience());
+            let own = eyes.plug(4);
+            let light = Light::on_air(radio(&own), patience());
             let running = light.running();
             wait_for_state(&*running, BluetoothAdvertising::Advertising);
             block_on_within(
@@ -1101,6 +1128,8 @@ mod between_two_nodes {
             wait_until("the advertisement is taken back", || {
                 eyes.advertisements("hci1") == before - 1
             });
+            drop(light);
+            eyes.unplug(4);
         }
 
         /// What the adapter cannot do beside what it does already is refused with a named
@@ -1111,8 +1140,8 @@ mod between_two_nodes {
         fn an_adapter_that_advertises_all_it_can_is_named_as_busy() {
             let _ = capture();
             let eyes = Eyes::new();
-            eyes.plug_third();
-            let radio = radio("hci2");
+            let own = eyes.plug(5);
+            let radio = radio(&own);
             let advertise = |discriminator: u16| {
                 block_on_within(
                     radio.advertise(Advertisement {
@@ -1136,7 +1165,7 @@ mod between_two_nodes {
                 refused,
                 RadioError::Unavailable(BluetoothFault::AdapterBusy)
             );
-            let full = eyes.advertisements("hci2");
+            let full = eyes.advertisements(&own);
             assert_eq!(usize::from(full), others.len());
 
             let light = Light::on_air(Arc::clone(&radio) as Arc<dyn Beacon>, patience());
@@ -1147,20 +1176,20 @@ mod between_two_nodes {
             );
             std::thread::sleep(Duration::from_secs(2));
             // Refused again and again, and nothing of the attempts is left.
-            assert_eq!(eyes.advertisements("hci2"), full);
+            assert_eq!(eyes.advertisements(&own), full);
 
             let one = others.pop().expect("at least one");
             block_on_within(one.stop(), TIMEOUT).unwrap();
             wait_for_state(&*running, BluetoothAdvertising::Advertising);
-            assert_eq!(eyes.advertisements("hci2"), full);
+            assert_eq!(eyes.advertisements(&own), full);
             drop(light);
             for other in others {
                 block_on_within(other.stop(), TIMEOUT).unwrap();
             }
             wait_until("every advertisement is taken back", || {
-                eyes.advertisements("hci2") == 0
+                eyes.advertisements(&own) == 0
             });
-            eyes.unplug_third();
+            eyes.unplug(5);
         }
     }
 }

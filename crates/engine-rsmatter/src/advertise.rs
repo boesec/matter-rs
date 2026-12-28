@@ -144,14 +144,16 @@ pub(crate) struct Advertiser {
 impl Advertiser {
     pub(crate) fn new(
         beacon: Option<Arc<dyn Beacon>>,
+        no_beacon: Option<BluetoothFault>,
         vendor_id: u16,
         product_id: u16,
         patience: Patience,
     ) -> Self {
-        let state = if beacon.is_some() {
-            BluetoothAdvertising::Idle
-        } else {
-            BluetoothAdvertising::Off
+        let state = match (&beacon, no_beacon) {
+            (Some(_), _) => BluetoothAdvertising::Idle,
+            // Nothing to advertise with, and somebody asked for it: said for good.
+            (None, Some(why)) => BluetoothAdvertising::Unavailable(why),
+            (None, None) => BluetoothAdvertising::Off,
         };
         Self {
             beacon,
@@ -296,8 +298,7 @@ impl Advertiser {
             if logged.replace(fault) != Some(fault) {
                 log::warn!(
                     "the node cannot advertise over Bluetooth ({failed}); pairing over the \
-                     network goes on, and Bluetooth is tried again every {} s",
-                    self.patience.retry.as_secs()
+                     network goes on, and Bluetooth is tried again while the window is open"
                 );
             }
             self.set_state(BluetoothAdvertising::Unavailable(fault));

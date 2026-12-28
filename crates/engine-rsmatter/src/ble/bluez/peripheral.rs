@@ -302,6 +302,12 @@ impl Indicated {
         // gets the smallest one of Bluetooth LE.
         Ok((OwnedFd::from(StdOwnedFd::from(theirs)), mtu.unwrap_or(23)))
     }
+
+    /// What a `BlueZ` before 5.80 calls when the commissioner confirmed an indication;
+    /// later ones write a byte to the socket. The transport protocol has acknowledgements
+    /// of its own, so neither is waited for.
+    #[allow(clippy::unused_self)]
+    fn confirm(&self) {}
 }
 
 /// What the node advertises.
