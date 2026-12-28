@@ -60,7 +60,7 @@ What it costs, measured on 2026-12-28 on `x86_64-unknown-linux-gnu` with the fir
 
 The feature adds 2,046,592 bytes (about 2.0 MB) to the binary, of which 1,472,128 bytes are the web
 UI and the rest the management API it needs. Most of that UI share is the embedded
-[bundle](#the-bundle), 1,455,323 bytes of files (1,405,627 of them the WebAssembly module). If the
+[bundle](#the-bundle), 1,455,342 bytes of files (1,405,627 of them the WebAssembly module). If the
 management API is wanted without the pages, build with `--features mgmt-api`. The figures are
 those of one revision and change with the code.
 

@@ -657,6 +657,17 @@ mod page {
             assert!(!page.has(id), "{id}");
         }
 
+        // The reason has a line of its own and does not come between a label and its field.
+        let row = page.browser.script(
+            "const middle = (element) => {
+                 const box = element.getBoundingClientRect();
+                 return box.top + box.height / 2;
+             };
+             const field = document.getElementById('discover-window');
+             return Math.abs(middle(field) - middle(field.labels[0]));",
+        );
+        assert!(row.as_f64().is_some_and(|apart| apart < 5.0), "{row}");
+
         // Built, and not switched on.
         page.source.world().thread = json!({"enabled": false, "networks": null,
                                             "default": null, "error": null});

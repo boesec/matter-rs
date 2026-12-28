@@ -406,6 +406,7 @@ h5 {
 /* A line of its own in a row of controls. */
 form.actions > .wide {
   flex-basis: 100%;
+  max-width: none;
 }
 
 td .actions {
