@@ -154,6 +154,48 @@ impl EngineUnderTest for RsMatterUnderTest {
             .expect("an engine was handed out")
             .data_version(endpoint, cluster)
     }
+
+    #[cfg(feature = "ble-advertise")]
+    fn advertising(&self) -> Option<matter_rs_engine::contract::AdvertisingFixture> {
+        let beacon = crate::beacon_fake::FakeBeacon::new();
+        let engine = Arc::new(
+            engine()
+                .with_endpoint_capacity(8)
+                .with_beacon(Arc::clone(&beacon) as Arc<dyn crate::ble::Beacon>)
+                .with_advertising_patience(crate::advertise_on_rsmatter::short_patience()),
+        );
+        *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&engine));
+        Some(matter_rs_engine::contract::AdvertisingFixture {
+            engine: Box::new(SharedEngine(engine)),
+            air: Box::new(OnAir(beacon)),
+        })
+    }
+}
+
+/// The fake beacon as the suite looks at it.
+#[cfg(feature = "ble-advertise")]
+struct OnAir(Arc<crate::beacon_fake::FakeBeacon>);
+
+#[cfg(feature = "ble-advertise")]
+impl matter_rs_engine::contract::AirUnderTest for OnAir {
+    fn advertised(&self) -> Option<u16> {
+        self.0
+            .advertised()
+            .map(|advertised| advertised.discriminator)
+    }
+
+    fn unplug(&self) {
+        self.0.unplug();
+    }
+
+    fn plug(&self) {
+        self.0.plug();
+    }
+
+    fn names_bluetooth(&self, qr_text: &str) -> bool {
+        crate::advertise_on_rsmatter::found_over(qr_text)
+            .contains(rs_matter::pairing::DiscoveryCapabilities::BLE)
+    }
 }
 
 matter_rs_engine::contract_tests!(RsMatterUnderTest::default());
@@ -235,6 +277,16 @@ mod with_controller {
 
         fn data_version(&self, endpoint: EndpointId, cluster: ClusterId) -> Option<u32> {
             self.0.data_version(endpoint, cluster)
+        }
+
+        #[cfg(feature = "ble-advertise")]
+        fn advertising(&self) -> Option<matter_rs_engine::contract::AdvertisingFixture> {
+            self.0
+                .advertising()
+                .map(|fixture| matter_rs_engine::contract::AdvertisingFixture {
+                    engine: Box::new(WithController(fixture.engine)),
+                    air: fixture.air,
+                })
         }
     }
 
@@ -1055,6 +1107,33 @@ fn pairing_info_matches_the_offline_computation() {
     assert_eq!(
         crate::pairing_info_for(&identity()).unwrap().qr_text,
         info.qr_text
+    );
+    stop(&*node);
+}
+
+/// The text of the QR code of [`identity`]: the standard flow, found on the IP network and
+/// nowhere else. A node that is not told to advertise over Bluetooth shows exactly this, in
+/// every build.
+const QR_TEXT: &str = "MT:-24J0AFN00KA0648G00";
+
+/// What a commissioner is given of a node that does not advertise over Bluetooth is pinned
+/// byte for byte: the text of the QR code, the manual code and the discriminator, from the
+/// running node and from the computation without one.
+#[test]
+fn pairing_data_without_bluetooth_is_pinned() {
+    let engine = engine();
+    let node = start(&engine, Arc::new(MemoryStorage::new()));
+    let info = block_on(node.pairing_info()).unwrap();
+    assert_eq!(info.qr_text.expose(), QR_TEXT);
+    assert_eq!(info.manual_code.expose(), MANUAL_CODE);
+    assert_eq!(info.discriminator, 3840);
+    assert_eq!(crate::pairing_info_for(&identity()).unwrap(), info);
+    assert_eq!(
+        block_on(node.commissioning_state()).unwrap(),
+        CommissioningState {
+            commissioned: false,
+            window: Some(Window::Basic),
+        }
     );
     stop(&*node);
 }

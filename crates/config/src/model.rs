@@ -94,7 +94,8 @@ pub struct ConfigFile {
     #[serde(default)]
     pub controller: Option<ControllerSection>,
     /// Bluetooth LE: the radio the controller finds and commissions devices with that are not
-    /// on a network yet. The section's presence switches Bluetooth on. The radio is the one of
+    /// on a network yet, and the node itself advertises with where `advertise` says so. The
+    /// section's presence switches Bluetooth on. The radio is the one of
     /// the machine itself, one that another machine lends (`[bluetooth.proxy]`), or both. The
     /// machine's own radio needs a build with the Cargo feature `ble` and, on Linux, the
     /// Bluetooth service of the system (`bluetoothd`), which the service talks to over D-Bus;
@@ -197,6 +198,16 @@ pub struct BluetoothSection {
     #[serde(default)]
     #[schemars(length(min = 1, max = 32))]
     pub adapter: Option<String>,
+    /// Whether the node itself advertises over Bluetooth while its commissioning window is
+    /// open, so that a commissioner in radio range finds it there as well as on the network;
+    /// the QR code then names Bluetooth too. For the bridge and the controller alike. The
+    /// node stays a device on Ethernet: it is given no network over Bluetooth, and
+    /// everything after the passcode goes over the network. It advertises with the radio of
+    /// this machine (`adapter`), never with one that is lent, and a radio that is missing or
+    /// switched off only leaves the node to the network. `false`, the default, is a node
+    /// that is found on the network only. Needs a build with the Cargo feature `ble`.
+    #[serde(default)]
+    pub advertise: bool,
     /// A radio that another machine lends: a laptop or a small board next to the new device
     /// runs the program `matter-ble-proxy` and connects to the management API, and the
     /// controller scans and commissions through that machine's Bluetooth. The table's

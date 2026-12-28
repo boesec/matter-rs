@@ -56,6 +56,7 @@
 //! node at a time is fine because the cases of one process may run in parallel only when each
 //! case has its own engine, which [`EngineUnderTest::engine`] guarantees.
 
+mod bluetooth_cases;
 mod cases;
 pub mod controller;
 mod controller_cases;
@@ -74,6 +75,10 @@ use std::task::{Wake, Waker};
 use std::thread::{self, Thread};
 use std::time::Instant;
 
+pub use bluetooth_cases::{
+    bluetooth_adapter_that_is_lost_is_named_and_comes_back,
+    bluetooth_advertising_follows_the_window, bluetooth_advertising_is_off_unless_asked_for,
+};
 pub use cases::{
     a_verifier_in_place_of_the_passcode, basic_window_open_close_are_events,
     capacity_matches_capabilities, commissioning_state_readable, duplicate_endpoint_rejected,
@@ -224,6 +229,44 @@ pub trait EngineUnderTest: Sync {
              {endpoint}, cluster {cluster}; implement EngineUnderTest::data_version"
         )
     }
+
+    /// A fresh engine that advertises over Bluetooth on a simulated radio, for the cases
+    /// about that; `None`, the default, for an engine that has no Bluetooth. Those cases
+    /// then only check that the engine says so.
+    fn advertising(&self) -> Option<AdvertisingFixture> {
+        None
+    }
+}
+
+/// An engine that was told to advertise over Bluetooth, with the radio it advertises on as
+/// the suite sees it.
+pub struct AdvertisingFixture {
+    /// A fresh engine whose node advertises over Bluetooth while its commissioning window
+    /// is open.
+    pub engine: Box<dyn Engine>,
+    /// What a commissioner in radio range of that engine sees, and the switch of its
+    /// adapter.
+    pub air: Box<dyn AirUnderTest>,
+}
+
+/// The radio an engine under test advertises on, as the suite sees it: a simulated one, so
+/// that no case needs Bluetooth hardware.
+pub trait AirUnderTest {
+    /// The discriminator a commissioner in radio range sees the node advertise right now,
+    /// or `None` when the node advertises nothing.
+    fn advertised(&self) -> Option<u16>;
+
+    /// Takes the adapter away: from now on the engine finds none
+    /// ([`BluetoothFault::NoAdapter`](crate::BluetoothFault::NoAdapter)), and what it
+    /// advertised is off the air.
+    fn unplug(&self);
+
+    /// Gives the adapter back.
+    fn plug(&self);
+
+    /// Whether `qr_text`, the text of a QR code of this engine, names Bluetooth as a way to
+    /// find the node.
+    fn names_bluetooth(&self, qr_text: &str) -> bool;
 }
 
 /// One case of the suite: a function that panics when the engine breaks the rule it pins.
@@ -317,6 +360,18 @@ pub const CASES: &[(&str, Case)] = &[
         "groups_cluster_in_list_rejected",
         groups_cluster_in_list_rejected,
     ),
+    (
+        "bluetooth_advertising_is_off_unless_asked_for",
+        bluetooth_advertising_is_off_unless_asked_for,
+    ),
+    (
+        "bluetooth_advertising_follows_the_window",
+        bluetooth_advertising_follows_the_window,
+    ),
+    (
+        "bluetooth_adapter_that_is_lost_is_named_and_comes_back",
+        bluetooth_adapter_that_is_lost_is_named_and_comes_back,
+    ),
 ];
 
 /// Expands to one `#[test]` function per case of the engine contract suite.
@@ -361,6 +416,9 @@ macro_rules! contract_tests {
             tags_are_served_on_the_descriptor,
             groups_are_served_where_asked_or_refused,
             groups_cluster_in_list_rejected,
+            bluetooth_advertising_is_off_unless_asked_for,
+            bluetooth_advertising_follows_the_window,
+            bluetooth_adapter_that_is_lost_is_named_and_comes_back,
         }
     };
     (@cases $eut:expr; $($case:ident),* $(,)?) => {
@@ -696,7 +754,7 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), CASES.len(), "every case is listed once");
-        assert_eq!(CASES.len(), 28);
+        assert_eq!(CASES.len(), 31);
     }
 
     #[test]

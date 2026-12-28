@@ -27,6 +27,12 @@
 //! fake that is started again still has them. Until the product has called
 //! [`Running::endpoints_ready`] on such a node, the fake answers clients [`Status::Busy`]; a test
 //! sees with [`FakeEngine::is_held_back`] whether that is so.
+//!
+//! Bluetooth is a switch: a fake built with [`FakeEngine::advertising_over_bluetooth`]
+//! advertises while a window is open, [`FakeEngine::advertised_over_bluetooth`] is what a
+//! commissioner in radio range would see, and [`FakeEngine::set_bluetooth_adapter`] takes the
+//! adapter away and gives it back. An enhanced window of the fake has the discriminator of
+//! the identity, where a real engine draws one.
 
 mod controller;
 
@@ -37,6 +43,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 use std::time::Duration;
 
+use crate::bluetooth::{BluetoothAdvertising, BluetoothFault};
 use crate::contract::block_on_within;
 use crate::description::EndpointDescription;
 use crate::engine::{
@@ -152,7 +159,14 @@ struct State {
     event_log: Vec<EmittedEvent>,
     /// The members of every group, by endpoint id; kept while an endpoint is absent.
     groups: BTreeMap<u16, BTreeSet<EndpointId>>,
+    /// Whether the node advertises over Bluetooth while a window is open.
+    advertise: bool,
+    /// Why the Bluetooth adapter cannot be used right now, if it cannot.
+    adapter_fault: Option<BluetoothFault>,
 }
+
+/// What marks the placeholder QR text of a fake that advertises over Bluetooth.
+const FAKE_BLUETOOTH_MARK: &str = "-BLE";
 
 #[derive(Debug)]
 struct Endpoint {
@@ -217,9 +231,48 @@ impl FakeEngine {
                     attribute_log: Vec::new(),
                     event_log: Vec::new(),
                     groups: BTreeMap::new(),
+                    advertise: false,
+                    adapter_fault: None,
                 }),
             }),
         }
+    }
+
+    /// Makes the node of this engine advertise over Bluetooth while a commissioning window
+    /// is open. The fake has an adapter that works until
+    /// [`set_bluetooth_adapter`](Self::set_bluetooth_adapter) says otherwise.
+    #[must_use]
+    pub fn advertising_over_bluetooth(self) -> Self {
+        self.shared.lock().advertise = true;
+        self
+    }
+
+    /// Takes the Bluetooth adapter away for the reason `fault`, or gives it back with
+    /// `None`.
+    pub fn set_bluetooth_adapter(&self, fault: Option<BluetoothFault>) {
+        self.shared.lock().adapter_fault = fault;
+    }
+
+    /// The discriminator a commissioner in radio range sees the node advertise, or `None`
+    /// when nothing is advertised.
+    #[must_use]
+    pub fn advertised_over_bluetooth(&self) -> Option<u16> {
+        let state = self.shared.lock();
+        (state.bluetooth_advertising() == BluetoothAdvertising::Advertising)
+            .then(|| {
+                state
+                    .identity
+                    .as_ref()
+                    .map(|identity| identity.discriminator)
+            })
+            .flatten()
+    }
+
+    /// Whether `qr_text`, the placeholder QR text of a fake engine, names Bluetooth as a
+    /// way to find the node.
+    #[must_use]
+    pub fn qr_names_bluetooth(qr_text: &str) -> bool {
+        qr_text.ends_with(FAKE_BLUETOOTH_MARK)
     }
 
     /// Whether a node is running.
@@ -604,6 +657,19 @@ impl State {
         CommissioningState {
             commissioned: self.commissioned,
             window: self.window,
+        }
+    }
+
+    /// What the node does about Bluetooth, running or not.
+    fn bluetooth_advertising(&self) -> BluetoothAdvertising {
+        if !self.advertise {
+            BluetoothAdvertising::Off
+        } else if !self.running || self.window.is_none() {
+            BluetoothAdvertising::Idle
+        } else if let Some(fault) = self.adapter_fault {
+            BluetoothAdvertising::Unavailable(fault)
+        } else {
+            BluetoothAdvertising::Advertising
         }
     }
 
@@ -1059,8 +1125,13 @@ impl State {
                 .to_string(),
         };
         let discriminator = identity.discriminator;
+        let bluetooth = if self.advertise {
+            FAKE_BLUETOOTH_MARK
+        } else {
+            ""
+        };
         Ok(PairingInfo {
-            qr_text: Secret::new(format!("MT:FAKE-{discriminator}-{passcode}")),
+            qr_text: Secret::new(format!("MT:FAKE-{discriminator}-{passcode}{bluetooth}")),
             manual_code: Secret::new(format!("FAKE-{passcode}")),
             discriminator,
         })
@@ -1289,6 +1360,14 @@ impl Running for FakeRunning {
 
     fn factory_reset(&self) -> BoxFuture<'_, Result<(), Error>> {
         Box::pin(async move { self.shared.lock().factory_reset() })
+    }
+
+    fn bluetooth_advertising(&self) -> BoxFuture<'_, Result<BluetoothAdvertising, Error>> {
+        Box::pin(async move {
+            let state = self.shared.lock();
+            state.require_running()?;
+            Ok(state.bluetooth_advertising())
+        })
     }
 
     fn capabilities(&self) -> Capabilities {

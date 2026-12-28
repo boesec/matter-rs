@@ -46,8 +46,8 @@ them changed says that a restart is required and names it:
 `state.dir`, `log.engine_level`, `log.format`, `log.journald`, `bridge.enabled`,
 `management.enabled`, `management.listen`, `management.token`, `controller.max_nodes`,
 `controller.report_interval`, `controller.fabric_label`, `controller.attestation`,
-`controller.wifi`, `bluetooth.enabled`, `bluetooth.adapter`, `bluetooth.proxy`, `thread.enabled`,
-`thread.radio`.
+`controller.wifi`, `bluetooth.enabled`, `bluetooth.adapter`, `bluetooth.advertise`,
+`bluetooth.proxy`, `thread.enabled`, `thread.radio`.
 
 ## Top-level keys
 
@@ -442,7 +442,7 @@ The Distributed Compliance Ledger (DCL) of the Connectivity Standards Alliance. 
 
 ## `[bluetooth]`
 
-Bluetooth LE: the radio the controller finds and commissions devices with that are not on a network yet. The section's presence switches Bluetooth on. The radio is the one of the machine itself, one that another machine lends (`[bluetooth.proxy]`), or both. The machine's own radio needs a build with the Cargo feature `ble` and, on Linux, the Bluetooth service of the system (`bluetoothd`), which the service talks to over D-Bus; a lent radio needs a build with the Cargo feature `ble-proxy`. The service starts and runs without a usable radio: `matter-rs nodes status` and the management API say why Bluetooth is not available, and a radio that appears later is used without a restart. In bridge mode the section has no effect and the validation says so. Changing it takes a restart.
+Bluetooth LE: the radio the controller finds and commissions devices with that are not on a network yet, and the node itself advertises with where `advertise` says so. The section's presence switches Bluetooth on. The radio is the one of the machine itself, one that another machine lends (`[bluetooth.proxy]`), or both. The machine's own radio needs a build with the Cargo feature `ble` and, on Linux, the Bluetooth service of the system (`bluetoothd`), which the service talks to over D-Bus; a lent radio needs a build with the Cargo feature `ble-proxy`. The service starts and runs without a usable radio: `matter-rs nodes status` and the management API say why Bluetooth is not available, and a radio that appears later is used without a restart. In bridge mode the section has no effect and the validation says so. Changing it takes a restart.
 
 This section is optional.
 
@@ -450,6 +450,7 @@ This section is optional.
 |---|---|---|---|
 | `enabled` | boolean | `true` | Whether Bluetooth is used. `false` keeps the section and switches Bluetooth off. |
 | `adapter` | string, 1 to 32 characters | – | The Bluetooth adapter to use, by the name the system gives it, such as `"hci0"` (`bluetoothctl list` and `hciconfig` show the adapters). Without it the first adapter the Bluetooth service has is used. Needs a build with the Cargo feature `ble`. |
+| `advertise` | boolean | `false` | Whether the node itself advertises over Bluetooth while its commissioning window is open, so that a commissioner in radio range finds it there as well as on the network; the QR code then names Bluetooth too. For the bridge and the controller alike. The node stays a device on Ethernet: it is given no network over Bluetooth, and everything after the passcode goes over the network. It advertises with the radio of this machine (`adapter`), never with one that is lent, and a radio that is missing or switched off only leaves the node to the network. `false`, the default, is a node that is found on the network only. Needs a build with the Cargo feature `ble`. |
 | `proxy` | a table | – | A radio that another machine lends: a laptop or a small board next to the new device runs the program `matter-ble-proxy` and connects to the management API, and the controller scans and commissions through that machine's Bluetooth. The table's presence allows it; nobody can connect until the operator opens the way in for a limited time (`matter-rs nodes radio open`). Needs a build with the Cargo feature `ble-proxy` and a served management API (`[management]`). |
 
 ## `[thread]`

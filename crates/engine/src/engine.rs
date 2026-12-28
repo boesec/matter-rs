@@ -84,6 +84,18 @@
 //!   answer to a group command, so the engine does not either: the events of all members are
 //!   queued at once, and a member whose answer is late holds up nothing. The product answers
 //!   each of them like any other command; the engine takes the answer and drops it.
+//! - **Advertising over Bluetooth follows the commissioning window.** A node whose engine
+//!   was told to advertise over Bluetooth does so while a commissioning window is open, and
+//!   only then: whoever opened the window, the product or an administrator over Matter, with
+//!   the discriminator of that window. It stops when the window closes, by a call, by its
+//!   timeout or because a commissioning completed, and when the node stops. The text of the
+//!   QR code names Bluetooth beside the network exactly on such a node; the manual code is
+//!   the same on every node. Bluetooth is never needed: an adapter that is missing, switched
+//!   off or lost while the window is open changes nothing about the window or about pairing
+//!   over the network, [`Running::bluetooth_advertising`] says why nothing is advertised,
+//!   and the engine looks again by itself until the adapter is back. A node that was not
+//!   told to advertise says [`BluetoothAdvertising::Off`] and is in every respect the node
+//!   it was before engines knew of Bluetooth.
 //!
 //! [`EndpointDescription::initial_values`]: crate::EndpointDescription::initial_values
 //! [`EndpointDescription::groups`]: crate::EndpointDescription::groups
@@ -99,6 +111,7 @@ use core::future::Future;
 use core::pin::Pin;
 use core::time::Duration;
 
+use crate::bluetooth::BluetoothAdvertising;
 #[cfg(feature = "controller")]
 use crate::controller::ControllerEngine;
 use crate::description::EndpointDescription;
@@ -348,6 +361,18 @@ pub trait Running: Send + Sync {
     /// [`Error::Storage`] when the persisted state cannot be removed, [`Error::NotRunning`]
     /// after `stop`.
     fn factory_reset(&self) -> BoxFuture<'_, Result<(), Error>>;
+
+    /// What the node does about announcing itself over Bluetooth.
+    ///
+    /// The default is [`BluetoothAdvertising::Off`]: an engine without Bluetooth needs no
+    /// change, and neither does a product that never asks.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotRunning`] after `stop`.
+    fn bluetooth_advertising(&self) -> BoxFuture<'_, Result<BluetoothAdvertising, Error>> {
+        Box::pin(async { Ok(BluetoothAdvertising::Off) })
+    }
 
     /// The limits of the engine; the same as [`Engine::capabilities`].
     fn capabilities(&self) -> Capabilities;

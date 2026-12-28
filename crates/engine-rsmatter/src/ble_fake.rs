@@ -211,6 +211,9 @@ pub(crate) struct Air {
     scans: AtomicUsize,
     links: AtomicUsize,
     antennas: Mutex<Vec<Arc<Antenna>>>,
+    /// The nodes of this crate in range that advertise themselves.
+    #[cfg(feature = "ble-advertise")]
+    beacons: Mutex<Vec<Arc<crate::beacon_fake::FakeBeacon>>>,
     wifi: (Vec<u8>, Vec<u8>),
     dataset: Vec<u8>,
 }
@@ -231,6 +234,8 @@ impl Air {
             scans: AtomicUsize::new(0),
             links: AtomicUsize::new(0),
             antennas: Mutex::new(Vec::new()),
+            #[cfg(feature = "ble-advertise")]
+            beacons: Mutex::new(Vec::new()),
             wifi: (
                 b"world-of-the-test".to_vec(),
                 b"wifi-password-2718".to_vec(),
@@ -265,6 +270,12 @@ impl Air {
                 "not-the-password-1618",
             ),
         }
+    }
+
+    /// Puts a node that advertises through `beacon` into the range of the radio.
+    #[cfg(feature = "ble-advertise")]
+    pub(crate) fn hear(&self, beacon: Arc<crate::beacon_fake::FakeBeacon>) {
+        lock(&self.beacons).push(beacon);
     }
 
     pub(crate) fn unplug(&self) {
@@ -387,6 +398,15 @@ impl Radio for FakeRadio {
                 0,
                 "the engine connects while it scans"
             );
+            #[cfg(feature = "ble-advertise")]
+            {
+                let link = lock(&self.air.beacons)
+                    .iter()
+                    .find_map(|beacon| beacon.link(&peripheral));
+                if let Some(link) = link {
+                    return Ok(link);
+                }
+            }
             let antenna = lock(&self.air.antennas)
                 .iter()
                 .find(|antenna| antenna.name == peripheral)
@@ -450,6 +470,17 @@ impl RadioScan for FakeScan {
                         peripheral: antenna.name.clone(),
                         service_data: antenna.service_data.clone(),
                     });
+                }
+                #[cfg(feature = "ble-advertise")]
+                {
+                    let seen = lock(&self.air.beacons)
+                        .iter()
+                        .filter_map(|beacon| beacon.sighting())
+                        .find(|sighting| !self.reported.contains(&sighting.peripheral));
+                    if let Some(sighting) = seen {
+                        self.reported.push(sighting.peripheral.clone());
+                        return Ok(sighting);
+                    }
                 }
                 Timer::after(TICK).await;
             }

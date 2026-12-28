@@ -11,10 +11,10 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use matter_rs_engine::{
-    Attestation, AttributeId, AttributeValue, BoxFuture, Capabilities, ClusterId,
-    CommissioningState, Correlation, EndpointDescription, EndpointId, Engine, Error, Event,
-    EventId, FabricIndex, FabricInfo, NetworkConfig, NodeIdentity, NodeRole, PairingInfo, Response,
-    Running, Storage, Value, Window,
+    Attestation, AttributeId, AttributeValue, BluetoothAdvertising, BoxFuture, Capabilities,
+    ClusterId, CommissioningState, Correlation, EndpointDescription, EndpointId, Engine, Error,
+    Event, EventId, FabricIndex, FabricInfo, NetworkConfig, NodeIdentity, NodeRole, PairingInfo,
+    Response, Running, Storage, Value, Window,
 };
 #[cfg(feature = "controller")]
 use matter_rs_engine::{
@@ -75,6 +75,12 @@ pub struct RsMatterEngine {
     radio: Option<Arc<dyn crate::ble::Radio>>,
     #[cfg(feature = "ble-transport")]
     bluetooth_scan_time: Option<Duration>,
+    #[cfg(feature = "ble-advertise")]
+    beacon: Option<Arc<dyn crate::ble::Beacon>>,
+    #[cfg(feature = "ble-advertise")]
+    no_beacon: Option<matter_rs_engine::BluetoothFault>,
+    #[cfg(feature = "ble-advertise")]
+    patience: crate::advertise::Patience,
     inner: Mutex<Inner>,
 }
 
@@ -109,6 +115,12 @@ impl RsMatterEngine {
             radio: None,
             #[cfg(feature = "ble-transport")]
             bluetooth_scan_time: None,
+            #[cfg(feature = "ble-advertise")]
+            beacon: None,
+            #[cfg(feature = "ble-advertise")]
+            no_beacon: None,
+            #[cfg(feature = "ble-advertise")]
+            patience: crate::advertise::Patience::default(),
             inner: Mutex::new(Inner {
                 shared: None,
                 thread: None,
@@ -147,6 +159,47 @@ impl RsMatterEngine {
     #[must_use]
     pub fn with_radio(mut self, radio: Arc<dyn crate::ble::Radio>) -> Self {
         self.radio = Some(radio);
+        self
+    }
+
+    /// Makes the node advertise over Bluetooth while a commissioning window is open, and
+    /// only then, through `beacon`: a commissioner in radio range finds the node there as
+    /// well as on the network and may set up its passcode session over Bluetooth. The text
+    /// of the node's QR code then names Bluetooth beside the network. Without a beacon the
+    /// node is what it is without the feature. See [`crate::ble`] and
+    /// [`Running::bluetooth_advertising`].
+    #[cfg(feature = "ble-advertise")]
+    #[must_use]
+    pub fn with_beacon(mut self, beacon: Arc<dyn crate::ble::Beacon>) -> Self {
+        self.beacon = Some(beacon);
+        self.no_beacon = None;
+        self
+    }
+
+    /// Says why the node does not advertise over Bluetooth although its product was asked
+    /// to make it: there is nothing to advertise with, for the reason `why`, such as
+    /// [`BluetoothFault::RemoteRadio`](matter_rs_engine::BluetoothFault) for a machine whose
+    /// only radio is lent by another one, or
+    /// [`BluetoothFault::NotSupported`](matter_rs_engine::BluetoothFault) for a platform
+    /// without a beacon. The node is what it is without a beacon, pairing codes included,
+    /// and [`Running::bluetooth_advertising`] reports `Unavailable` with that reason instead
+    /// of `Off`, so that whoever switched advertising on reads why nothing is advertised.
+    #[cfg(feature = "ble-advertise")]
+    #[must_use]
+    pub fn without_beacon(mut self, why: matter_rs_engine::BluetoothFault) -> Self {
+        self.beacon = None;
+        self.no_beacon = Some(why);
+        self
+    }
+
+    /// Sets the times of the advertising job. For in-process tests, where a radio that is
+    /// gone should not be waited for for ten seconds.
+    #[cfg(all(test, feature = "ble-advertise"))]
+    pub(crate) fn with_advertising_patience(
+        mut self,
+        patience: crate::advertise::Patience,
+    ) -> Self {
+        self.patience = patience;
         self
     }
 
@@ -334,6 +387,12 @@ impl Engine for RsMatterEngine {
                     radio: self.radio.clone(),
                     #[cfg(feature = "ble-transport")]
                     bluetooth_scan_time: self.bluetooth_scan_time,
+                    #[cfg(feature = "ble-advertise")]
+                    beacon: self.beacon.clone(),
+                    #[cfg(feature = "ble-advertise")]
+                    no_beacon: self.no_beacon,
+                    #[cfg(feature = "ble-advertise")]
+                    patience: self.patience,
                 };
                 let thread_shared = Arc::clone(&shared);
                 let thread = thread::Builder::new()
@@ -565,6 +624,10 @@ impl Running for RunningNode {
 
     fn pairing_info(&self) -> BoxFuture<'_, Result<PairingInfo, Error>> {
         self.request(Request::PairingInfo)
+    }
+
+    fn bluetooth_advertising(&self) -> BoxFuture<'_, Result<BluetoothAdvertising, Error>> {
+        self.request(Request::BluetoothAdvertising)
     }
 
     fn factory_reset(&self) -> BoxFuture<'_, Result<(), Error>> {

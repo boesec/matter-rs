@@ -109,6 +109,32 @@ pub(crate) fn validate_identity(identity: &NodeIdentity) -> Result<(), matter_rs
 /// when the identity has only the verifier of the passcode, [`Error::RsMatter`] when rs-matter cannot render the
 /// payload.
 pub fn pairing_info_for(identity: &NodeIdentity) -> Result<PairingInfo, Error> {
+    pairing_info(identity, DiscoveryCapabilities::IP)
+}
+
+/// The pairing information of a node that advertises over Bluetooth while its commissioning
+/// window is open ([`RsMatterEngine::with_beacon`](crate::RsMatterEngine::with_beacon)),
+/// without a running node.
+///
+/// As [`pairing_info_for`], but the QR code text names Bluetooth beside the IP network as a
+/// way to find the node, so that a commissioner looks there as well. The manual code has no
+/// room for that and is the same.
+///
+/// # Errors
+///
+/// As [`pairing_info_for`].
+#[cfg(feature = "ble-advertise")]
+pub fn pairing_info_with_bluetooth(identity: &NodeIdentity) -> Result<PairingInfo, Error> {
+    pairing_info(
+        identity,
+        DiscoveryCapabilities::IP | DiscoveryCapabilities::BLE,
+    )
+}
+
+fn pairing_info(
+    identity: &NodeIdentity,
+    found_over: DiscoveryCapabilities,
+) -> Result<PairingInfo, Error> {
     validate_identity(identity)?;
     let passcode = identity
         .setup
@@ -118,7 +144,7 @@ pub fn pairing_info_for(identity: &NodeIdentity) -> Result<PairingInfo, Error> {
     let manual_code = commissioning.compute_pairing_code();
     let serial_number = identity.serial_number.as_deref().unwrap_or("");
     let payload = QrPayload::new(
-        DiscoveryCapabilities::IP,
+        found_over,
         CommFlowType::Standard,
         commissioning,
         identity.vendor_id.raw(),

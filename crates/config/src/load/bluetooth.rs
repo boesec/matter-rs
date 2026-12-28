@@ -15,6 +15,9 @@ pub struct BluetoothConfig {
     /// The adapter to use, by the name the system gives it; the first one the Bluetooth
     /// service has when none is named.
     pub adapter: Option<String>,
+    /// Whether the node itself advertises over Bluetooth while its commissioning window is
+    /// open. Never `true` while `enabled` is not.
+    pub advertise: bool,
     /// Radios that other machines lend; `None` when none are accepted.
     pub proxy: Option<BluetoothProxyConfig>,
 }
@@ -82,6 +85,19 @@ pub(super) fn resolve_bluetooth(
         );
     }
 
+    // Asked for, whether or not the section is switched on: a build that cannot do it says
+    // so before somebody switches it on.
+    let advertises = bool_at(document, &["bluetooth", "advertise"], false) == Some(true);
+    if advertises && !build.ble {
+        usable = false;
+        out.error(
+            &span_at(document, &["bluetooth", "advertise"]),
+            "`bluetooth.advertise` advertises with a radio of this machine, which needs the \
+             Cargo feature `ble`, not compiled into this build; a radio another machine lends \
+             (`[bluetooth.proxy]`) does not advertise",
+        );
+    }
+
     let lends = value_at(document, &["bluetooth", "proxy"]).is_some();
     let lending =
         lends && bool_at(document, &["bluetooth", "proxy", "enabled"], true) == Some(true);
@@ -120,11 +136,22 @@ pub(super) fn resolve_bluetooth(
 
     let file = file?;
     let section = file.bluetooth.as_ref()?;
-    if section.enabled && str_at(document, &["mode"]) != Some("controller") {
+    if section.enabled && !section.advertise && str_at(document, &["mode"]) != Some("controller") {
         out.warning(
             &span_at(document, &["bluetooth"]),
             "the `[bluetooth]` section has no effect in bridge mode: Bluetooth is used by the \
-             controller (`mode = \"controller\"`)",
+             controller (`mode = \"controller\"`), and by the node itself only with \
+             `advertise = true`",
+        );
+    } else if section.enabled
+        && section.advertise
+        && lending
+        && str_at(document, &["mode"]) != Some("controller")
+    {
+        out.warning(
+            &span_at(document, &["bluetooth", "proxy"]),
+            "`[bluetooth.proxy]` has no effect in bridge mode: a lent radio is used by the \
+             controller (`mode = \"controller\"`) and does not advertise",
         );
     } else if section.enabled && !build.ble && !lending {
         out.warning(
@@ -139,6 +166,7 @@ pub(super) fn resolve_bluetooth(
     Some(Some(BluetoothConfig {
         enabled: section.enabled,
         adapter: section.adapter.clone(),
+        advertise: section.enabled && section.advertise,
         proxy: section
             .proxy
             .as_ref()
