@@ -486,7 +486,7 @@ impl FakeWpa {
 
     /// Where the control sockets of this host would be: nowhere, unless
     /// [`without_dbus`](Self::without_dbus) made the place.
-    fn control_sockets(&self) -> PathBuf {
+    pub(crate) fn control_sockets(&self) -> PathBuf {
         self.directory.join("control")
     }
 
@@ -1039,7 +1039,14 @@ fn answer(shared: &Shared, call: &Message) -> Message {
     let body = call.body();
     let mut state = lock(shared);
 
+    // Whoever calls the name while nobody has it would have the bus start a
+    // `wpa_supplicant`: the backend must call the connection that has it.
     if destination.as_deref() == Some(WPA) {
+        state
+            .violations
+            .push(format!("{member} was sent to the name of wpa_supplicant"));
+    }
+    if destination.as_deref() == Some(OWNER) {
         if !state.on_bus {
             return refused("org.freedesktop.DBus.Error.ServiceUnknown");
         }

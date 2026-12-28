@@ -663,6 +663,27 @@ fn a_call_that_is_not_answered_ends() {
     assert_eq!(wpa.own(), Vec::new());
 }
 
+/// A `wpa_supplicant` that has its name on the bus and does not answer is unreachable,
+/// not one that runs without its D-Bus interface, whatever lies in the place of the
+/// control sockets. No call goes to the name itself, which the bus would answer by
+/// starting a second `wpa_supplicant`.
+#[test]
+fn a_wpa_supplicant_that_does_not_answer_is_not_taken_for_one_without_dbus() {
+    let wpa = furnished();
+    std::fs::create_dir_all(wpa.control_sockets()).expect("the place of the sockets");
+    let backend = wpa
+        .backend_with(
+            times(Duration::from_millis(200), Duration::from_secs(5)),
+            Duration::from_millis(200),
+        )
+        .with_interface("wlan0");
+    wpa.hold_call("GetInterface");
+    assert_eq!(run(backend.probe()), Err(WifiFault::ServiceUnreachable));
+    wpa.release();
+    assert_eq!(run(backend.probe()), Ok(()));
+    assert_eq!(wpa.violations(), Vec::<String>::new());
+}
+
 /// How a network is secured decides how it is joined, and what cannot be joined is named.
 #[test]
 fn the_security_of_the_network_decides_how_it_is_joined() {

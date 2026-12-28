@@ -1158,11 +1158,18 @@ mod lab {
         let join = wait(backend.connect(credentials()));
         let networks = lab.remembered().len();
         let after = lab.read_wpa_file().0;
+        // Asking must not have had the bus start a second `wpa_supplicant`.
+        let running = lab.as_root("pgrep", &["-c", "-x", "wpa_supplicant"]).1;
+        let started = lab
+            .as_root("systemctl", &["is-active", "wpa_supplicant.service"])
+            .1;
         lab.must("sh", &["-c", &format!("kill \"$(cat '{pid}')\"")]);
         thread::sleep(Duration::from_secs(1));
         lab.must("systemctl", &["start", &unit]);
         assert_eq!(probe, Err(WifiFault::NotSupported));
         assert_eq!(join, Err(WifiFault::NotSupported));
+        assert_eq!(running.trim(), "1", "a wpa_supplicant was started");
+        assert_ne!(started.trim(), "active", "a wpa_supplicant was started");
         assert_eq!(networks, 0, "a network was added");
         assert_eq!(after, before);
         // With the bus again, the same backend works.
@@ -1479,6 +1486,11 @@ mod lab {
             join_took.as_secs()
         );
         assert!(probe.is_err() && join.is_err());
+        if lab.service == Service::WpaSupplicant {
+            // It is there and silent: not one that runs without its D-Bus interface.
+            assert_eq!(probe, Err(WifiFault::ServiceUnreachable));
+            assert_eq!(join, Err(WifiFault::ServiceUnreachable));
+        }
 
         wait_until("the backend works again", || wait(backend.probe()).is_ok());
         assert_eq!(wait(backend.revert()), Ok(()));

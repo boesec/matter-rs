@@ -641,29 +641,51 @@ impl Worker {
 
     /// `wpa_supplicant` on the bus; the connection is made when it is first needed and
     /// again when the bus closed it.
+    ///
+    /// Every call goes to the connection that has the name of `wpa_supplicant` right now,
+    /// by the name of that connection, never to the name itself: the bus starts a
+    /// `wpa_supplicant` for whoever calls the name while nobody has it, and that one would
+    /// have no interface and would keep the one that has from taking the name later. A
+    /// host on which nobody has the name is left as it is.
     async fn wpa(&mut self) -> Result<Wpa, WifiFault> {
-        if let Some(connection) = &self.connection
-            && !connection.is_closed()
-        {
-            return Ok(Wpa {
-                connection: connection.clone(),
-                times: self.setup.times,
-            });
-        }
-        let connection = dbus::connect(self.setup.bus.as_deref(), self.setup.times.call)
-            .await
-            .ok_or(WifiFault::ServiceUnreachable)?
-            .map_err(|error| {
-                log::debug!(
-                    "no connection to the bus of wpa_supplicant: {}",
-                    error_name(&error)
-                );
-                WifiFault::ServiceUnreachable
-            })?;
-        self.connection = Some(connection.clone());
-        Ok(Wpa {
+        let connection = match &self.connection {
+            Some(connection) if !connection.is_closed() => connection.clone(),
+            _ => {
+                let connection = dbus::connect(self.setup.bus.as_deref(), self.setup.times.call)
+                    .await
+                    .ok_or(WifiFault::ServiceUnreachable)?
+                    .map_err(|error| {
+                        log::debug!(
+                            "no connection to the bus of wpa_supplicant: {}",
+                            error_name(&error)
+                        );
+                        WifiFault::ServiceUnreachable
+                    })?;
+                self.connection = Some(connection.clone());
+                connection
+            }
+        };
+        let mut wpa = Wpa {
             connection,
             times: self.setup.times,
+            peer: String::new(),
+        };
+        if wpa.has_name(WPA).await? {
+            wpa.peer = wpa.owner().await?;
+            return Ok(wpa);
+        }
+        // No `wpa_supplicant` on the bus. Who runs the Wi-Fi instead says whether that
+        // may change.
+        Err(if wpa.has_name(IWD).await? {
+            self.not_supported("the Wi-Fi is run by iwd")
+        } else if wpa.has_name(CONNMAN).await? {
+            self.not_supported("the Wi-Fi is run by ConnMan")
+        } else if self.setup.control_sockets.exists() {
+            self.not_supported(
+                "wpa_supplicant runs without its D-Bus interface (it was not started with -u)",
+            )
+        } else {
+            WifiFault::ServiceUnreachable
         })
     }
 
@@ -681,26 +703,7 @@ impl Worker {
             Some(name) => wpa.interface_named(name).await,
             None => wpa.first_interface().await,
         };
-        let path = match found {
-            Ok(path) => path,
-            // No `wpa_supplicant` on the bus. Who runs the Wi-Fi instead says whether that
-            // may change.
-            Err(Trouble::Fault(WifiFault::ServiceUnreachable)) => {
-                return Err(if wpa.has_name(IWD).await {
-                    self.not_supported("the Wi-Fi is run by iwd")
-                } else if wpa.has_name(CONNMAN).await {
-                    self.not_supported("the Wi-Fi is run by ConnMan")
-                } else if self.setup.control_sockets.exists() {
-                    self.not_supported(
-                        "wpa_supplicant runs without its D-Bus interface (it was not started \
-                         with -u)",
-                    )
-                } else {
-                    WifiFault::ServiceUnreachable
-                });
-            }
-            Err(trouble) => return Err(trouble.into()),
-        };
+        let path = found?;
         let name = match &self.setup.interface {
             Some(name) => name.clone(),
             None => wpa.text(path.as_str(), INTERFACE, "Ifname").await?,
@@ -866,8 +869,7 @@ impl Worker {
             .filter_map(|network| network.id)
             .collect();
         let priority = sorted.priority_above_all();
-        let owner = wpa.owner().await?;
-        let mut changes = wpa.changes(interface, &owner).await?;
+        let mut changes = wpa.changes(interface, &wpa.peer).await?;
         let before = Seen {
             reason: wpa.code(interface, "DisconnectReason").await,
             auth: wpa.code(interface, "AuthStatusCode").await,
@@ -1092,8 +1094,13 @@ macro_rules! call {
     ($wpa:expr, $path:expr, $interface:expr, $member:expr, $body:expr) => {
         $wpa.answered(
             $member,
-            $wpa.connection
-                .call_method(Some(WPA), $path, Some($interface), $member, $body),
+            $wpa.connection.call_method(
+                Some($wpa.peer.as_str()),
+                $path,
+                Some($interface),
+                $member,
+                $body,
+            ),
         )
         .await
     };
@@ -1115,6 +1122,9 @@ type Properties = HashMap<String, OwnedVariant>;
 struct Wpa {
     connection: Connection,
     times: Times,
+    /// The name of the connection of `wpa_supplicant` on the bus, such as `:1.7`: where
+    /// every call goes, and what its signals come from.
+    peer: String,
 }
 
 impl Wpa {
@@ -1200,19 +1210,17 @@ impl Wpa {
             .filter(|path| path.as_str() != "/"))
     }
 
-    /// Whether somebody has the name `name` on the bus.
-    async fn has_name(&self, name: &str) -> bool {
+    /// Whether somebody has the name `name` on the bus. Asking starts nobody.
+    async fn has_name(&self, name: &str) -> Result<bool, Trouble> {
         let body = (name,);
         let call =
             self.connection
                 .call_method(Some(BUS), BUS_PATH, Some(BUS), "NameHasOwner", &body);
-        match self.answered("NameHasOwner", call).await {
-            Ok(answer) => answer.body().deserialize::<bool>().unwrap_or(false),
-            Err(_) => false,
-        }
+        let answer = self.answered("NameHasOwner", call).await?;
+        read!(answer, bool)
     }
 
-    /// The name `wpa_supplicant` has on the bus right now: what its signals come from.
+    /// The connection that has the name of `wpa_supplicant` right now.
     async fn owner(&self) -> Result<String, Trouble> {
         let call =
             self.connection
@@ -1281,10 +1289,7 @@ impl Wpa {
     /// what there is.
     async fn look_around(&self, interface: &Interface, ssid: Option<&[u8]>) {
         let end = Instant::now() + self.times.scan;
-        let Ok(owner) = self.owner().await else {
-            return;
-        };
-        let Ok(mut done) = self.signals(interface, &owner, "ScanDone").await else {
+        let Ok(mut done) = self.signals(interface, &self.peer, "ScanDone").await else {
             return;
         };
         let mut asked = false;
