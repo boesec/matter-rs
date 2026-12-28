@@ -15,8 +15,8 @@ use leptos::task::spawn_local;
 use matter_rs_ui_core::api::{Dataset, Failure, Request};
 use matter_rs_ui_core::controller::{
     Bluetooth, Board, BorderRouter, BorderRouters, CHANNELS, DEFAULT_LENDING_MINUTES,
-    DEFAULT_NETWORK_NAME, Desk, LENDING_MINUTES, Lending, Networks, Over, PageAddress, Plan, Step,
-    Survey, Thread, ThreadNetwork, ThreadNetworks, ThreadRadio, words,
+    DEFAULT_NETWORK_NAME, Desk, LENDING_MINUTES, Lending, Networks, Over, PageAddress, Plan, Setup,
+    Step, Survey, Thread, ThreadNetwork, ThreadNetworks, ThreadRadio, check_new_name, words,
 };
 use matter_rs_ui_core::text::{Tone, visible, yes_no};
 use serde::de::IgnoredAny;
@@ -35,6 +35,8 @@ pub(super) struct Radios {
     pub(super) bluetooth: Memo<Option<Bluetooth>>,
     /// Its Thread networks and radio.
     pub(super) thread: Memo<Option<Thread>>,
+    /// Which of these parts the service has, as far as it says so.
+    setup: Memo<Option<Setup>>,
     /// The list of the Thread networks.
     networks: RwSignal<Networks>,
     /// Counts what may have changed that list.
@@ -48,11 +50,12 @@ impl Radios {
         let of = move |board: &Board| board.controller().cloned().unwrap_or_default();
         let bluetooth = Memo::new(move |_| board.with(of).bluetooth);
         let thread = Memo::new(move |_| board.with(of).thread);
+        let setup = Memo::new(move |_| board.with(of).setup);
         let networks = RwSignal::new(Networks::default());
         let changed = RwSignal::new(0_u32);
         let told = Memo::new(move |_| {
             thread.with(|thread| {
-                words::no_thread(thread.as_ref()).is_none().then(|| {
+                words::no_thread(thread.as_ref(), None).is_none().then(|| {
                     thread
                         .as_ref()
                         .map(|thread| (thread.networks, thread.default.clone()))
@@ -79,6 +82,7 @@ impl Radios {
         Self {
             bluetooth,
             thread,
+            setup,
             networks,
             changed,
         }
@@ -191,7 +195,9 @@ pub(super) fn BluetoothView(
             } else {
                 view! {
                     <h4>"Radio of another computer"</h4>
-                    <p class="muted">{words::NOT_LENT}</p>
+                    <p class="muted">
+                        {move || radios.setup.with(|setup| words::not_lent(setup.as_ref()))}
+                    </p>
                 }
                     .into_any()
             })}
@@ -355,12 +361,16 @@ pub(super) fn ThreadView(
     on_change: Callback<()>,
 ) -> impl IntoView {
     let missing = Memo::new(move |_| {
+        let setup = radios.setup.get();
         radios
             .thread
-            .with(|thread| words::no_thread(thread.as_ref()))
+            .with(|thread| words::no_thread(thread.as_ref(), setup.as_ref()))
     });
     let radio = Memo::new(move |_| radios.thread.with(|thread| thread.as_ref()?.radio.clone()));
-    let no_radio = Memo::new(move |_| radio.with(|radio| words::no_radio(radio.as_ref())));
+    let no_radio = Memo::new(move |_| {
+        let setup = radios.setup.get();
+        radio.with(|radio| words::no_radio(radio.as_ref(), setup.as_ref()))
+    });
     let switched_on = Memo::new(move |_| {
         radios.thread.with(|thread| {
             thread
@@ -408,6 +418,11 @@ fn NetworksView(radios: Radios, has_token: Memo<bool>, on_change: Callback<()>) 
         let (Some(name), Some(default)) = (name.get_untracked(), default.get_untracked()) else {
             return;
         };
+        // Before the dataset is taken from its field: with another name it can be sent.
+        if let Err(problem) = check_new_name(&name.value()) {
+            networks.update(|networks| networks.say(problem));
+            return;
+        }
         let Some(dataset) = take(dataset).as_deref().and_then(Dataset::new) else {
             networks.update(|networks| networks.say(words::DATASET_MISSING));
             return;
@@ -436,7 +451,8 @@ fn NetworksView(radios: Radios, has_token: Memo<bool>, on_change: Callback<()>) 
     });
     let remove = move |_| {
         let mut request = None;
-        networks.update(|networks| request = networks.confirmed());
+        let thread = radios.thread.get_untracked();
+        networks.update(|networks| request = networks.confirmed(thread.as_ref()));
         let Some(request) = request else {
             return;
         };
@@ -452,11 +468,11 @@ fn NetworksView(radios: Radios, has_token: Memo<bool>, on_change: Callback<()>) 
     let notice = Memo::new(move |_| networks.with(|networks| networks.notice().cloned()));
     let question = Memo::new(move |_| {
         networks.with(|networks| {
-            let name = networks.confirming()?;
+            let removing = networks.confirming()?;
             Some(
                 radios
                     .thread
-                    .with(|thread| words::network_removal(name, thread.as_ref())),
+                    .with(|thread| words::network_removal(removing, thread.as_ref())),
             )
         })
     });

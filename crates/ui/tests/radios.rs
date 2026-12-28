@@ -217,13 +217,34 @@ async fn thread_networks_are_imported_chosen_and_removed() {
 
     // The name comes through the address as it is.
     networks.confirm("a/b garden");
-    let request = networks.confirmed().unwrap();
+    let request = networks.confirmed(None).unwrap();
     networks.removed(service.call::<IgnoredAny>(request).await);
     assert_eq!(
         service.asked(),
         operation("thread_forget", json!({"name": "a/b garden"}))
     );
     assert_eq!(service.source.world().networks.len(), 1);
+
+    // The radio is on the network, which the page has not heard of yet: the service refuses,
+    // the user is told and confirms that too.
+    service.source.world().radio = controller::radio(Some("house"));
+    networks.confirm("house");
+    let request = networks.confirmed(None).unwrap();
+    networks.removed(service.call::<IgnoredAny>(request).await);
+    assert_eq!(
+        service.asked(),
+        operation("thread_forget", json!({"name": "house"}))
+    );
+    let question = words::network_removal(networks.confirming().unwrap(), None).join(" ");
+    assert!(question.contains("radio of this machine is on this network"));
+    let request = networks.confirmed(None).unwrap();
+    networks.removed(service.call::<IgnoredAny>(request).await);
+    assert_eq!(
+        service.asked(),
+        operation("thread_forget", json!({"name": "house", "confirm": true}))
+    );
+    assert_eq!(networks.notice().unwrap().0, words::NETWORK_REMOVED);
+    assert!(service.source.world().networks.is_empty());
 
     let routers: BorderRouters = service.call(Request::border_routers()).await.unwrap();
     assert_eq!(service.asked(), operation("thread_routers", json!({})));
@@ -255,13 +276,21 @@ async fn the_thread_radio_forms_joins_and_leaves() {
 
     let on = radio().await;
     assert!(desk.can_leave(&on) && !desk.can_start(&on));
+    let named = json!({"confirm": true, "extended_pan_id": "1122334455667788",
+                       "name": "My home"});
+    // The radio is on another network than the page knows: the service refuses it.
+    service.source.world().radio = controller::radio(Some("house"));
     desk.leave(Some(&on));
     let request = desk.leaving(Some(&on)).unwrap();
     desk.left(service.call::<RadioChange>(request).await);
-    assert_eq!(
-        service.asked(),
-        operation("thread_leave", json!({"confirm": true}))
-    );
+    assert_eq!(service.asked(), operation("thread_leave", named.clone()));
+    assert_eq!(desk.notice().unwrap().0, words::LEFT_NOTHING);
+
+    service.source.world().radio = controller::radio(Some("My home"));
+    desk.leave(Some(&on));
+    let request = desk.leaving(Some(&on)).unwrap();
+    desk.left(service.call::<RadioChange>(request).await);
+    assert_eq!(service.asked(), operation("thread_leave", named));
     assert!(desk.notice().unwrap().0.contains("“My home”"));
 
     assert!(desk.can_start(&radio().await));
@@ -473,9 +502,11 @@ mod page {
         for id in ["discover-over", "commission-over", "device-network"] {
             assert!(!page.has(id), "{id}");
         }
+        // An older service does not say what it left out: the page goes by its state.
+        page.source.world().older = true;
         page.browser.click("Find devices in pairing mode");
         assert_eq!(page.asked("discover"), json!({"window_s": 60}));
-        page.shows("Bluetooth was not searched.");
+        page.shows("answered on this network within 60 seconds. Bluetooth was not searched.");
     }
 
     #[test]
@@ -627,12 +658,67 @@ mod page {
         page.browser.click("Join this network");
         assert_eq!(page.asked("thread_join"), json!({"name": "house"}));
         page.shows("The radio joined the Thread network “house”.");
+        // What is confirmed names the network the question was about.
+        page.browser.click("Leave the network");
+        page.browser.click("Leave the network");
+        assert_eq!(
+            page.asked("thread_leave"),
+            json!({"confirm": true, "extended_pan_id": "1122334455667788", "name": "house"})
+        );
+        page.shows("The radio left the Thread network “house”");
+    }
+
+    #[test]
+    fn the_page_goes_by_what_the_service_says_of_itself() {
+        let Some(mut page) = page("ui-radios-page-setup", |source| {
+            let mut world = source.world();
+            world.bluetooth["lent"] = Value::Null;
+            world.radio = Value::Null;
+            world.setup = json!({"lent_radios": "not-configured", "thread": "present",
+                                 "thread_radio": "not-built"});
+            world.missed = json!({"over": "bluetooth", "reason": "no-adapter",
+                                  "message": "no adapter answered"});
+        }) else {
+            return;
+        };
+        page.shows("This service accepts no Bluetooth radios of other computers");
+        page.shows("This build of the service drives no Thread radio of its own");
+        // The state says that Bluetooth is there and the answer that it was not searched,
+        // which is said also beside the devices that were found.
+        page.browser.click("Find devices in pairing mode");
+        page.asked("discover");
+        page.shows("Bluetooth was not searched. No adapter answered.");
+        page.shows("0011223344556677");
+
+        // A name no address can carry is refused before the dataset leaves its field.
+        page.browser
+            .type_into("//input[@id='thread-dataset']", DATASET);
+        page.browser.type_into("//input[@id='thread-name']", "..");
+        page.browser.click("Import the network");
+        page.shows("A Thread network cannot be called `.` or `..`");
+        page.nothing_asked();
+        assert_eq!(page.value("thread-dataset"), DATASET);
+
+        // The question names the radio, and only then the removal is confirmed for it.
+        page.source.world().radio = radio(Some("house"));
+        page.shows("“house”, channel 15");
+        page.browser.script(
+            "document.querySelector('[aria-label=\"Remove house\"]').click(); return null;",
+        );
+        page.shows("The Thread radio of this machine is on this network.");
+        page.browser.click("Remove the network");
+        assert_eq!(
+            page.asked("thread_forget"),
+            json!({"name": "house", "confirm": true})
+        );
+        page.shows("The Thread network and its key were deleted here.");
     }
 
     #[test]
     fn what_the_service_does_not_have_is_not_offered_and_the_page_says_why() {
         let Some(mut page) = page("ui-radios-page-without", |source| {
             let mut world = source.world();
+            world.older = true;
             world.bluetooth = json!({"enabled": false, "available": false,
                 "reason": "not-built", "message": "this build has no Bluetooth",
                 "default_wifi": false, "lent": null});

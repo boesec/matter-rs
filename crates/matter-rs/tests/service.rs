@@ -4719,7 +4719,7 @@ mod controller {
             assert_eq!(networks.joinable(), [name]);
             networks.confirm(name);
             let request = networks
-                .confirmed()
+                .confirmed(state().thread.as_ref())
                 .expect("the request that was confirmed");
             parse::<serde_json::Value>(&call(request)).expect("removed");
             assert_eq!(state().thread.expect("Thread").networks, Some(0));

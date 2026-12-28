@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 
-use crate::controller::{JoinNetwork, NewNode, Over, Plan};
+use crate::controller::{JoinNetwork, NewNode, Over, Plan, RadioNetwork};
 
 /// What every page says when the service asks for the management token and none was sent.
 pub const TOKEN_MISSING: &str = "This service answers with its management token only. Enter \
@@ -446,13 +446,16 @@ impl Request {
     }
 
     /// `DELETE /controller/thread/networks/{name}`: forgets a network, which
-    /// [`Networks::confirmed`] has asked the user about. `None` for a name that is no segment
+    /// [`Networks::confirmed`] has asked the user about. `confirm` says that the user was also
+    /// told that the Thread radio is on the network. `None` for a name that is no segment
     /// of an address: a browser takes `.` and `..` for directories, also when they are escaped.
+    /// The service gives no network such a name any more; an older one did.
     ///
     /// [`Networks::confirmed`]: crate::controller::Networks::confirmed
-    pub(crate) fn forget_network(name: &str) -> Option<Self> {
+    pub(crate) fn forget_network(name: &str, confirm: bool) -> Option<Self> {
         let segment = segment(name)?;
-        let path = format!("/controller/thread/networks/{segment}");
+        let query = if confirm { "?confirm=true" } else { "" };
+        let path = format!("/controller/thread/networks/{segment}{query}");
         Some(Self::new(Method::Delete, &path))
     }
 
@@ -499,12 +502,21 @@ impl Request {
     }
 
     /// `POST /controller/thread/radio/leave`: lets the radio leave the network the user
-    /// confirmed; [`Desk::leaving`] makes it.
+    /// confirmed, and no other one; [`Desk::leaving`] makes it. An older service does not read
+    /// which one it was.
     ///
     /// [`Desk::leaving`]: crate::controller::Desk::leaving
-    pub(crate) fn leave_network() -> Self {
-        Self::new(Method::Post, "/controller/thread/radio/leave")
-            .with_json(&json!({ "confirm": true }))
+    pub(crate) fn leave_network(confirmed: Option<&RadioNetwork>) -> Self {
+        let mut body = json!({ "confirm": true });
+        if let Some(network) = confirmed {
+            if let Some(id) = &network.extended_pan_id {
+                body["extended_pan_id"] = json!(id);
+            }
+            if let Some(name) = &network.known_as {
+                body["name"] = json!(name);
+            }
+        }
+        Self::new(Method::Post, "/controller/thread/radio/leave").with_json(&body)
     }
 
     /// `DELETE /controller/commissioning/{id}`: cancels it.
@@ -624,6 +636,9 @@ pub struct Failure {
     pub node: Option<u64>,
     /// The endpoint the refusal is about, where the API names one.
     pub endpoint: Option<u64>,
+    /// Whether the Thread radio is on the network the refusal is about; `None` where the API
+    /// does not say, also because it does not know.
+    pub in_use: Option<bool>,
 }
 
 impl Failure {
@@ -637,6 +652,7 @@ impl Failure {
             diagnostics: Vec::new(),
             node: None,
             endpoint: None,
+            in_use: None,
         }
     }
 
@@ -651,6 +667,7 @@ impl Failure {
             diagnostics: Vec::new(),
             node: None,
             endpoint: None,
+            in_use: None,
         }
     }
 
@@ -718,6 +735,8 @@ struct Problem {
     node: serde_json::Value,
     #[serde(default)]
     endpoint: serde_json::Value,
+    #[serde(default)]
+    in_use: serde_json::Value,
 }
 
 /// Reads an answer: the value of a successful one, the [`Failure`] of any other.
@@ -738,6 +757,7 @@ pub fn parse<T: DeserializeOwned>(response: &Response) -> Result<T, Failure> {
             diagnostics: problem.diagnostics,
             node: problem.node.as_u64(),
             endpoint: problem.endpoint.as_u64(),
+            in_use: problem.in_use.as_bool(),
         }),
         Err(_) => Err(Failure::unexpected(response.status)),
     }
@@ -1327,13 +1347,15 @@ mod tests {
 
     #[test]
     fn the_name_of_a_thread_network_is_one_segment_of_the_address() {
-        let path = |name: &str| Request::forget_network(name).map(|request| request.path);
+        let path = |name: &str| Request::forget_network(name, false).map(|request| request.path);
         let base = "/api/v1/controller/thread/networks/";
         assert_eq!(path("house").unwrap(), format!("{base}house"));
         assert_eq!(
             path("a/b?c#d e%ü").unwrap(),
             format!("{base}a%2Fb%3Fc%23d%20e%25%C3%BC")
         );
+        let confirmed = Request::forget_network("a?b", true).unwrap();
+        assert_eq!(confirmed.path, format!("{base}a%3Fb?confirm=true"));
         // A browser would take these for a directory, and the request for another one.
         for name in [".", "..", ""] {
             assert_eq!(path(name), None);

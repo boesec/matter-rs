@@ -174,16 +174,18 @@ fn radios(response: &Response) {
     assert!(!words::bluetooth_state(bluetooth).0.is_empty());
     said.extend(words::bluetooth_reason(bluetooth));
     said.extend(words::only_network(bluetooth));
-    said.extend(words::no_thread(thread));
+    let setup = controller.as_ref().and_then(|c| c.setup.as_ref());
+    said.push(String::from(words::not_lent(setup)));
+    said.extend(words::no_thread(thread, setup));
+    said.extend(words::no_radio(radio, setup).map(String::from));
     said.extend(words::leaving(network));
-    said.extend(words::network_removal("attic", thread));
-    let _ = words::no_radio(radio);
     if let Some(radio) = radio {
         said.push(words::radio_state(radio).0);
         said.extend(words::radio_reason(radio));
     }
     if let Ok(found) = parse::<Discovery>(response) {
         said.push(words::nothing_found(&found, Some(Over::Both), bluetooth));
+        said.extend(words::not_searched(&found));
         for device in found.devices.iter().flatten() {
             said.push(words::medium(device.medium.as_deref()));
         }
@@ -215,6 +217,22 @@ fn radios(response: &Response) {
     let _ = networks.joinable();
     networks.imported(parse::<ThreadNetwork>(response));
     said.extend(networks.notice().map(|(text, _)| text.clone()));
+    // A removal is sent, or refused until the user has heard of the radio: then it is asked
+    // about once more, and never two things are said at once.
+    networks.confirm("attic");
+    for _ in 0..2 {
+        let removing = networks.confirming();
+        said.extend(
+            removing
+                .iter()
+                .flat_map(|r| words::network_removal(r, thread)),
+        );
+        if networks.confirmed(thread).is_some() {
+            networks.removed(parse::<ThreadNetwork>(response));
+        }
+        assert!(networks.confirming().is_none() || networks.notice().is_none());
+        said.extend(networks.notice().map(|(text, _)| text.clone()));
+    }
     if let Ok(routers) = parse::<BorderRouters>(response) {
         let routers = routers.border_routers.iter().flatten();
         said.extend(routers.map(words::border_router));

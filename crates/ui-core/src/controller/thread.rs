@@ -308,6 +308,25 @@ impl Read for RadioChange {
     }
 }
 
+/// The network the user is asked about before it is removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Removing {
+    /// The name the controller keeps it under.
+    pub name: String,
+    /// What the service answered to a removal that was not confirmed for a radio that is on
+    /// the network; `None` before anything was sent.
+    pub asked_back: Option<RadioOn>,
+}
+
+/// Whether the Thread radio is on a network, as the refusal of its removal says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RadioOn {
+    /// It is.
+    Yes,
+    /// The service cannot tell.
+    NotKnown,
+}
+
 /// The Thread networks of the controller as the page shows them.
 ///
 /// Like the questions of [`Board`](super::Board), each question for the list has a number, and
@@ -317,7 +336,9 @@ pub struct Networks {
     asked: u64,
     known: u64,
     list: Option<Result<ThreadNetworks, Failure>>,
-    confirming: Option<String>,
+    confirming: Option<Removing>,
+    /// The network whose removal was sent and not answered yet.
+    removing: Option<String>,
     notice: Option<(String, Tone)>,
 }
 
@@ -349,7 +370,10 @@ impl Networks {
     /// Asks the user about removing the network `name`.
     pub fn confirm(&mut self, name: &str) {
         self.notice = None;
-        self.confirming = Some(name.to_owned());
+        self.confirming = Some(Removing {
+            name: name.to_owned(),
+            asked_back: None,
+        });
     }
 
     /// The user keeps the network.
@@ -358,12 +382,17 @@ impl Networks {
     }
 
     /// The user confirmed: the request for the network that was asked about, which is then no
-    /// longer asked about. `None` for a name no address can carry, which is said.
-    pub fn confirmed(&mut self) -> Option<Request> {
-        let name = self.confirming.take()?;
-        let request = Request::forget_network(&name);
+    /// longer asked about. `thread` is the state the question was put with: the request is
+    /// confirmed for the network of the radio when the question said that it is that one.
+    /// `None` for a name no address can carry, which is said.
+    pub fn confirmed(&mut self, thread: Option<&Thread>) -> Option<Request> {
+        let removing = self.confirming.take()?;
+        let told = words::removal_names_the_radio(&removing, thread);
+        let request = Request::forget_network(&removing.name, told);
         if request.is_none() {
             self.say(words::NAME_WITHOUT_ADDRESS);
+        } else {
+            self.removing = Some(removing.name);
         }
         request
     }
@@ -373,8 +402,23 @@ impl Networks {
         self.changed(answer.map(|network| words::imported(&network)));
     }
 
-    /// Takes the answer to the removal of a network.
+    /// Takes the answer to the removal of a network. When the service wants to know that the
+    /// user has heard of the radio on the network, the user is asked again and told.
     pub fn removed<T>(&mut self, answer: Result<T, Failure>) {
+        let name = self.removing.take();
+        if let (Err(failure), Some(name)) = (&answer, name)
+            && failure.code == "confirmation_missing"
+        {
+            self.confirming = Some(Removing {
+                name,
+                asked_back: Some(if failure.in_use == Some(true) {
+                    RadioOn::Yes
+                } else {
+                    RadioOn::NotKnown
+                }),
+            });
+            return;
+        }
         self.changed(answer.map(|_| (String::from(words::NETWORK_REMOVED), Tone::Good)));
     }
 
@@ -395,6 +439,7 @@ impl Networks {
         self.known = self.asked;
         self.list = None;
         self.confirming = None;
+        self.removing = None;
         self.notice = None;
     }
 
@@ -420,8 +465,8 @@ impl Networks {
 
     /// The network the user is asked about.
     #[must_use]
-    pub fn confirming(&self) -> Option<&str> {
-        self.confirming.as_deref()
+    pub const fn confirming(&self) -> Option<&Removing> {
+        self.confirming.as_ref()
     }
 
     /// What came of the last request.
@@ -442,6 +487,19 @@ const MAX_NETWORK_NAME: usize = 16;
 
 /// The longest name of a network in the controller, in bytes.
 const MAX_NAME: usize = 32;
+
+/// Checks the name a network is to get in the controller: a browser takes `.` and `..` for
+/// directories, so the page could never name the network to the service again.
+///
+/// # Errors
+///
+/// What is wrong with it, in words.
+pub fn check_new_name(name: &str) -> Result<(), &'static str> {
+    if matches!(name.trim(), "." | "..") {
+        return Err(words::NAME_OF_A_DIRECTORY);
+    }
+    Ok(())
+}
 
 /// A network that is to be formed, as the user described it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -475,6 +533,7 @@ impl Plan {
         if bad(&name, MAX_NAME) {
             return Err(words::BAD_NAME);
         }
+        check_new_name(&name)?;
         Ok(Self {
             network_name,
             name,
@@ -584,7 +643,9 @@ impl Desk {
     }
 
     /// The user confirmed. `radio` is what the radio is now: when it is on another network than
-    /// the one that was asked about, nothing is sent and the question is asked again.
+    /// the one that was asked about, nothing is sent and the question is asked again. The
+    /// request names the network, so that the service refuses it for one the page has not heard
+    /// of yet; an older service does not, and is asked only after this look.
     pub fn leaving(&mut self, radio: Option<&ThreadRadio>) -> Option<Request> {
         let Step::Leaving(asked) = &self.step else {
             return None;
@@ -599,8 +660,9 @@ impl Desk {
             self.notice = Some((String::from(words::LEAVING_CHANGED), Tone::Warning));
             return None;
         }
+        let request = Request::leave_network(asked.as_ref());
         self.stop();
-        Some(Request::leave_network())
+        Some(request)
     }
 
     /// Takes the answer to leaving the network.
@@ -677,10 +739,10 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        BorderRouters, Desk, Networks, Plan, RadioChange, Step, Survey, Thread, ThreadNetwork,
-        ThreadNetworks, ThreadRadio,
+        BorderRouters, Desk, Networks, Plan, RadioChange, RadioOn, Step, Survey, Thread,
+        ThreadNetwork, ThreadNetworks, ThreadRadio, check_new_name,
     };
-    use crate::api::{Failure, Response, parse};
+    use crate::api::{Failure, Request, Response, parse};
     use crate::controller::{Controller, words};
     use crate::text::Tone;
 
@@ -832,7 +894,29 @@ mod tests {
         desk.leave(Some(&home));
         let request = desk.leaving(Some(&home)).unwrap();
         assert_eq!(request.path, "/api/v1/controller/thread/radio/leave");
-        assert_eq!(request.body.as_deref(), Some(r#"{"confirm":true}"#));
+        let body = |request: &Request| -> Value {
+            serde_json::from_str(request.body.as_deref().unwrap()).unwrap()
+        };
+        assert_eq!(
+            body(&request),
+            json!({"confirm": true, "extended_pan_id": "01", "name": "house"})
+        );
+        // What the radio does not say is not made up.
+        for (radio, sent) in [
+            (
+                on_network("01", None),
+                json!({"confirm": true, "extended_pan_id": "01"}),
+            ),
+            (free(), json!({"confirm": true})),
+        ] {
+            let mut desk = Desk::default();
+            desk.leave(Some(&radio));
+            assert_eq!(body(&desk.leaving(Some(&radio)).unwrap()), sent);
+        }
+        // The service found the radio on another network: nothing was changed.
+        desk.left(Err(refused(409, "thread_network_changed")));
+        assert_eq!(desk.step(), &Step::Idle);
+        assert_eq!(desk.notice().unwrap().0, words::LEFT_NOTHING);
         desk.left(Ok(read(&json!({"left": true, "name": "house"}))));
         assert_eq!(desk.notice().unwrap().1, Tone::Good);
 
@@ -878,26 +962,79 @@ mod tests {
         );
         assert_eq!(Plan::new("a", &"ü".repeat(17), None), Err(words::BAD_NAME));
         assert_eq!(Plan::new("a", "b\u{7}c", None), Err(words::BAD_NAME));
+        for (network_name, name) in [("a", "."), ("a", " .. "), (".", ""), ("..", "")] {
+            assert_eq!(
+                Plan::new(network_name, name, None),
+                Err(words::NAME_OF_A_DIRECTORY)
+            );
+        }
+        // On the air the network may be called so.
+        assert_eq!(Plan::new(".", "dot", None).unwrap().network_name, ".");
+        assert_eq!(check_new_name(""), Ok(()));
+        assert_eq!(check_new_name("..."), Ok(()));
     }
 
     #[test]
     fn a_network_is_removed_after_a_confirmation_only() {
         let mut networks = Networks::default();
-        assert_eq!(networks.confirmed(), None);
+        assert_eq!(networks.confirmed(None), None);
         networks.confirm("house");
         networks.keep();
-        assert_eq!(networks.confirmed(), None);
+        assert_eq!(networks.confirmed(None), None);
         networks.confirm("my house");
-        assert_eq!(networks.confirming(), Some("my house"));
-        let request = networks.confirmed().unwrap();
+        assert_eq!(networks.confirming().unwrap().name, "my house");
+        let request = networks.confirmed(None).unwrap();
         assert_eq!(
             request.path,
             "/api/v1/controller/thread/networks/my%20house"
         );
         assert_eq!(networks.confirming(), None);
         networks.confirm("..");
-        assert_eq!(networks.confirmed(), None);
+        assert_eq!(networks.confirmed(None), None);
         assert_eq!(networks.notice().unwrap().0, words::NAME_WITHOUT_ADDRESS);
+    }
+
+    #[test]
+    fn the_network_of_the_radio_is_removed_only_by_who_was_told() {
+        let on = |known_as| {
+            thread(&radio(
+                &json!({"network_name": "home", "extended_pan_id": "01",
+                                  "known_as": known_as}),
+            ))
+        };
+        let path = "/api/v1/controller/thread/networks/house";
+        // The question said that the radio is on it.
+        let mut networks = Networks::default();
+        networks.confirm("house");
+        let request = networks.confirmed(Some(&on("house"))).unwrap();
+        assert_eq!(request.path, format!("{path}?confirm=true"));
+        // It did not, and the service asks back: the user is asked again and told.
+        for (answer, asked_back) in [
+            (json!({"in_use": true}), RadioOn::Yes),
+            (json!({"in_use": null}), RadioOn::NotKnown),
+            (json!({}), RadioOn::NotKnown),
+        ] {
+            let mut body = answer;
+            body["error"] = json!("confirmation_missing");
+            let failure = parse::<Value>(&Response {
+                status: 400,
+                body: body.to_string(),
+            })
+            .unwrap_err();
+            networks.confirm("house");
+            let request = networks.confirmed(Some(&on("garden"))).unwrap();
+            assert_eq!(request.path, path);
+            networks.removed(Err::<Value, _>(failure));
+            assert_eq!(networks.notice(), None);
+            let removing = networks.confirming().unwrap();
+            assert_eq!(removing.name, "house");
+            assert_eq!(removing.asked_back, Some(asked_back));
+            let request = networks.confirmed(Some(&on("garden"))).unwrap();
+            assert_eq!(request.path, format!("{path}?confirm=true"));
+            networks.removed(Ok(json!({})));
+            assert_eq!(networks.confirming(), None);
+            assert_eq!(networks.notice().unwrap().0, words::NETWORK_REMOVED);
+        }
     }
 
     #[test]
