@@ -818,3 +818,104 @@ fn the_key_follows_the_access_points() {
     assert!(key(&[open, wpa2], b"") == Ok(Key::Open));
     assert!(wep.security().wep && !wep.security().takes_password());
 }
+
+/// The backend under a node: a commissioner that pairs the node over Bluetooth gives the
+/// host its Wi-Fi through the `NetworkManager` of the test. The interfaces of this host
+/// are there for the node exactly while that `NetworkManager` is on a network.
+#[cfg(all(feature = "ble-advertise", feature = "ble-transport"))]
+mod under_a_node {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use matter_rs_engine::contract::block_on_within;
+    use matter_rs_engine::{
+        BluetoothAdvertising, HostWifiSetup, HostWifiState, MemoryStorage, Running, WifiFault,
+    };
+
+    use super::{FakeNm, HOME, HOME_PASSWORD};
+    use crate::addresses::Interfaces;
+    use crate::advertise_on_rsmatter::{quick_retry, wait_for_state, wait_until};
+    use crate::beacon_fake::FakeBeacon;
+    use crate::contract_on_rsmatter::{engine, start, stop};
+    use crate::controller_on_rsmatter::COMMISSION_TIMEOUT;
+    use crate::host_wifi_on_rsmatter::Commissioner;
+
+    fn wifi_state(node: &dyn Running) -> HostWifiState {
+        block_on_within(node.host_wifi(), COMMISSION_TIMEOUT).expect("the node says it")
+    }
+
+    fn code(node: &dyn Running) -> matter_rs_engine::Secret<String> {
+        block_on_within(node.pairing_info(), COMMISSION_TIMEOUT)
+            .expect("pairing data")
+            .qr_text
+    }
+
+    #[test]
+    fn a_commissioner_gives_the_host_its_wifi_through_network_manager() {
+        let nm = Arc::new(FakeNm::start());
+        nm.put_on_air(HOME, Some(HOME_PASSWORD), -40);
+        let beacon = FakeBeacon::new();
+        let real = Interfaces::default().source;
+        let interfaces = Interfaces {
+            source: Arc::new({
+                let nm = Arc::clone(&nm);
+                move || {
+                    if nm.joined().is_some() {
+                        real()
+                    } else {
+                        Ok(Vec::new())
+                    }
+                }
+            }),
+            interval: Duration::from_millis(100),
+            offline_interval: Duration::from_millis(100),
+            settle: Duration::from_millis(50),
+            ..Interfaces::default()
+        };
+        let engine = engine()
+            .with_endpoint_capacity(8)
+            .with_beacon(Arc::clone(&beacon) as Arc<dyn crate::ble::Beacon>)
+            .with_advertising_patience(quick_retry())
+            .with_host_wifi(Arc::new(nm.backend()))
+            .with_interfaces(interfaces);
+        let node = start(&engine, Arc::new(MemoryStorage::new()));
+        wait_for_state(&*node, BluetoothAdvertising::Advertising);
+        assert_eq!(
+            wifi_state(&*node),
+            HostWifiState {
+                setup: HostWifiSetup::Offered,
+                fault: None,
+            }
+        );
+        let commissioner = Commissioner::hearing(&beacon);
+
+        // A wrong password: the host is as it was, and the node says why.
+        commissioner
+            .commission_as(code(&*node), HOME, b"not-the-password")
+            .expect_err("a wrong password");
+        wait_until("the fault is named", || {
+            wifi_state(&*node).fault == Some(WifiFault::AuthFailed)
+        });
+        wait_until("the trial is taken back", || nm.own().is_empty());
+        assert_eq!(nm.joined(), None);
+        wait_for_state(&*node, BluetoothAdvertising::Advertising);
+
+        commissioner
+            .commission_as(code(&*node), HOME, HOME_PASSWORD)
+            .expect("the node is commissioned");
+        wait_until("the Wi-Fi is permanent", || {
+            nm.own() == [(HOME.to_vec(), true)]
+        });
+        assert_eq!(nm.joined().as_deref(), Some(HOME));
+        wait_until("the node says that it is set up", || {
+            wifi_state(&*node)
+                == HostWifiState {
+                    setup: HostWifiSetup::Joined,
+                    fault: None,
+                }
+        });
+        stop(&*node);
+        assert_eq!(nm.own(), [(HOME.to_vec(), true)]);
+        assert_eq!(nm.violations(), Vec::<String>::new());
+    }
+}

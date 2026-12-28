@@ -14,6 +14,7 @@
 //!            [--passcode N] [--ipv4-only] [--print-pairing] [--no-initial-device]
 //!            [--endpoint-capacity N] [--heap-stats] [--controller]
 //!            [--bluetooth-advertise BUS] [--bluetooth-adapter NAME]
+//!            [--host-wifi BUS]
 //! ```
 //!
 //! Unless `--no-initial-device` is given, the node starts with one on/off light at endpoint 2,
@@ -38,10 +39,17 @@
 //! otherwise.
 //!
 //! `--bluetooth-advertise` makes the node advertise over Bluetooth while its commissioning
-//! window is open and its host has no network, through the Bluetooth service (`BlueZ`) on the D-Bus at the address `BUS`,
-//! or on the system bus for the word `system`; `--bluetooth-adapter` names the adapter, the
-//! first one otherwise. The pairing codes then name Bluetooth. Both need a build for Linux
-//! with the feature `ble-advertise` and are refused otherwise.
+//! window is open and its host has no network, through the Bluetooth service (`BlueZ`) on
+//! the D-Bus at the address `BUS`, or on the system bus for the word `system`;
+//! `--bluetooth-adapter` names the adapter, the first one otherwise. The pairing codes then
+//! name Bluetooth. Both need a build for Linux with the feature `ble-advertise` and are
+//! refused otherwise.
+//!
+//! `--host-wifi` lets the commissioner that pairs the node over Bluetooth set up the Wi-Fi
+//! of the host, through `NetworkManager` on the D-Bus at the address `BUS`, or on the system
+//! bus for the word `system`. It changes the network of the machine it runs on: the node
+//! then starts without a network, and joins the Wi-Fi it is given. It needs a build for
+//! Linux with the feature `host-wifi-nm` and is refused otherwise.
 //!
 //! # Line protocol on standard input
 //!
@@ -185,6 +193,7 @@ struct Options {
     /// system bus.
     bluetooth_bus: Option<String>,
     bluetooth_adapter: Option<String>,
+    host_wifi_bus: Option<String>,
 }
 
 /// Whether this build can advertise the node over Bluetooth.
@@ -209,6 +218,28 @@ fn on_air(engine: RsMatterEngine, options: &Options) -> RsMatterEngine {
 
 #[cfg(not(all(feature = "ble-advertise", target_os = "linux")))]
 fn on_air(engine: RsMatterEngine, _options: &Options) -> RsMatterEngine {
+    engine
+}
+
+/// Whether this build can set up the Wi-Fi of its host.
+const CAN_SET_UP_WIFI: bool = cfg!(all(feature = "host-wifi-nm", target_os = "linux"));
+
+/// The engine with the backend for the Wi-Fi of the host the options ask for.
+#[cfg(all(feature = "host-wifi-nm", target_os = "linux"))]
+fn with_wifi_setup(engine: RsMatterEngine, options: &Options) -> RsMatterEngine {
+    use matter_rs_engine_rsmatter::NetworkManagerWifi;
+    let Some(bus) = &options.host_wifi_bus else {
+        return engine;
+    };
+    let mut backend = NetworkManagerWifi::new();
+    if bus != "system" {
+        backend = backend.on_bus(bus.as_str());
+    }
+    engine.with_host_wifi(Arc::new(backend))
+}
+
+#[cfg(not(all(feature = "host-wifi-nm", target_os = "linux")))]
+fn with_wifi_setup(engine: RsMatterEngine, _options: &Options) -> RsMatterEngine {
     engine
 }
 
@@ -241,6 +272,7 @@ fn parse_options() -> Result<Options, String> {
         controller: false,
         bluetooth_bus: None,
         bluetooth_adapter: None,
+        host_wifi_bus: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -286,6 +318,14 @@ fn parse_options() -> Result<Options, String> {
                 return Err(format!(
                     "{arg} needs a build for Linux with the feature `ble-advertise`"
                 ));
+            }
+            "--host-wifi" if !CAN_SET_UP_WIFI => {
+                return Err(format!(
+                    "{arg} needs a build for Linux with the feature `host-wifi-nm`"
+                ));
+            }
+            "--host-wifi" => {
+                options.host_wifi_bus = Some(value("--host-wifi")?);
             }
             "--bluetooth-advertise" => {
                 options.bluetooth_bus = Some(value("--bluetooth-advertise")?);
@@ -1196,6 +1236,7 @@ fn run(options: Options) -> Result<(), String> {
         None => RsMatterEngine::new(),
     };
     let engine = on_air(engine, &options);
+    let engine = with_wifi_setup(engine, &options);
     let node = block_on(engine.start(
         identity.clone(),
         network,
