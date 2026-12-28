@@ -25,7 +25,8 @@ network, see [Bluetooth](controller.md#bluetooth). It and the Thread radio are t
 1.0 to 1.3 MB of binary depending on the target; the [release packages](#release-packages) have
 both, and a lent radio too. With Bluetooth the node can also advertise itself while its machine has no network
 (`bluetooth.advertise`), and with `host-wifi` on top (`--features host-wifi`, which brings `ble`)
-the commissioner that pairs it there sets up the Wi-Fi of the machine through NetworkManager, see
+the commissioner that pairs it there sets up the Wi-Fi of the machine through NetworkManager or
+`wpa_supplicant`, see
 [A machine without a network](pairing-over-bluetooth.md). That feature brings
 no dependency `ble` does not have; the release packages have it, and it does nothing without
 `host_wifi` in the `[bluetooth]` section.
@@ -90,6 +91,13 @@ What the system has to provide:
   carries the file. The rule is on every machine the package is installed on, and the service
   uses it only where its configuration asks for it. How to take the rights away is described
   under [A machine without a network](pairing-over-bluetooth.md).
+- **`wpa_supplicant` with its D-Bus interface**, for the same on a machine without
+  NetworkManager: the `.deb` installs the bus policy
+  `/usr/share/dbus-1/system.d/matter-rs-wifi.conf`, which lets the service user, and nobody
+  else, make the seven calls to `wpa_supplicant` the service makes; the tarball carries the
+  file, the example that takes the right away, and a drop-in that gives Debian's
+  `wpa_supplicant@.service` its D-Bus interface. What the policy allows beyond what the
+  service does is listed in the same place.
 - **A Thread radio**, only for a radio stick of the machine itself: the package
   [`matter-rs-otbr`](otbr-package.md) with the border router agent, its unit and the D-Bus
   policy for it. It is installed by itself where it is wanted; `matter-rs` neither requires nor

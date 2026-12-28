@@ -1,0 +1,21 @@
+# Gives the wpa_supplicant of one interface its D-Bus interface, which is how matter-rs sets up
+# the Wi-Fi of a machine without NetworkManager (`[bluetooth] host_wifi`).
+#
+# Debian's unit wpa_supplicant@INTERFACE.service starts wpa_supplicant for one interface with
+# the file /etc/wpa_supplicant/wpa_supplicant-INTERFACE.conf and without `-u`, so it is reached
+# over its control socket only, and matter-rs reports the machine as `not-supported`. With
+# this drop-in the same wpa_supplicant is on the system bus as well; nothing else changes.
+#
+# For the interface wlan0:
+#
+#   install -D -m 0644 wpa-supplicant-dbus.conf.example \
+#       /etc/systemd/system/wpa_supplicant@wlan0.service.d/dbus.conf
+#   systemctl disable --now wpa_supplicant.service      (the one without an interface, which
+#                                                        would hold the name on the bus)
+#   systemctl daemon-reload && systemctl restart wpa_supplicant@wlan0.service
+#
+# The file /etc/wpa_supplicant/wpa_supplicant-wlan0.conf has to allow wpa_supplicant to write
+# it, with the line `update_config=1`; matter-rs changes nothing where it is missing.
+[Service]
+ExecStart=
+ExecStart=/usr/sbin/wpa_supplicant -u -c/etc/wpa_supplicant/wpa_supplicant-%I.conf -i%I

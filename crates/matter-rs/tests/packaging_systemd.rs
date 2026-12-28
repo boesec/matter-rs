@@ -134,7 +134,12 @@ fn the_unit_and_the_documentation_say_where_the_example_is() {
 /// The elements of the D-Bus policy the packages ship, as `(name, attributes)`, without
 /// comments, the document type and closing tags.
 fn policy_elements() -> Vec<(String, Vec<(String, String)>)> {
-    let text = read(&workspace_root().join("packaging/dbus/matter-rs-bluetooth.conf"));
+    policy_elements_of("matter-rs-bluetooth.conf")
+}
+
+/// The elements of one of the D-Bus policies in `packaging/dbus`.
+fn policy_elements_of(file: &str) -> Vec<(String, Vec<(String, String)>)> {
+    let text = read(&workspace_root().join("packaging/dbus").join(file));
     let mut rest = text.as_str();
     let mut elements = Vec::new();
     while let Some(start) = rest.find('<') {
@@ -159,7 +164,7 @@ fn policy_elements() -> Vec<(String, Vec<(String, String)>)> {
             let (key, value) = attributes.split_once("=\"").expect("an attribute");
             let (value, after) = value.split_once('"').expect("a quoted value");
             pairs.push((key.trim().to_owned(), value.to_owned()));
-            attributes = after.trim();
+            attributes = after.trim().trim_end_matches('/').trim();
         }
         elements.push((name.to_owned(), pairs));
     }
@@ -371,4 +376,175 @@ fn both_packages_carry_the_bus_policy() {
     let created = postinst.find("useradd").expect("the user is created");
     let reloaded = postinst.find("ReloadConfig").expect("the bus is told");
     assert!(created < reloaded);
+}
+
+/// The calls the policy for `wpa_supplicant` allows, as `(interface, member)`.
+const WPA_CALLS: [(&str, &str); 7] = [
+    ("fi.w1.wpa_supplicant1", "GetInterface"),
+    ("org.freedesktop.DBus.Properties", "Get"),
+    ("org.freedesktop.DBus.Properties", "GetAll"),
+    ("fi.w1.wpa_supplicant1.Interface", "Scan"),
+    ("fi.w1.wpa_supplicant1.Interface", "AddNetwork"),
+    ("fi.w1.wpa_supplicant1.Interface", "RemoveNetwork"),
+    ("fi.w1.wpa_supplicant1.Interface", "SaveConfig"),
+];
+
+/// The service user may make the seven calls to `wpa_supplicant` the backend makes and
+/// hear the signals of its interface, and nothing else: every rule names the member, no
+/// rule is for an interface as a whole, for another destination, another user or a group.
+#[test]
+fn the_bus_policy_gives_the_service_user_seven_calls_to_wpa_supplicant_and_nothing_else() {
+    let pair = |key: &str, value: &str| (key.to_owned(), value.to_owned());
+    let elements = policy_elements_of("matter-rs-wifi.conf");
+    let names: Vec<&str> = elements.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names[..2], ["busconfig", "policy"], "{names:?}");
+    assert!(names[2..].iter().all(|name| *name == "allow"), "{names:?}");
+    assert_eq!(
+        elements[1].1,
+        [pair("user", "matter-rs")],
+        "the policy is for the service user alone"
+    );
+    #[cfg(all(feature = "host-wifi", target_os = "linux"))]
+    assert_eq!(
+        matter_rs_engine_rsmatter::WpaSupplicantWifi::BUS_NAME,
+        "fi.w1.wpa_supplicant1",
+        "the policy and the backend name the same service"
+    );
+
+    let mut expected: Vec<Vec<(String, String)>> = WPA_CALLS
+        .iter()
+        .map(|(interface, member)| {
+            vec![
+                pair("send_destination", "fi.w1.wpa_supplicant1"),
+                pair("send_interface", interface),
+                pair("send_member", member),
+            ]
+        })
+        .collect();
+    expected.push(vec![
+        pair("receive_sender", "fi.w1.wpa_supplicant1"),
+        pair("receive_interface", "fi.w1.wpa_supplicant1.Interface"),
+        pair("receive_type", "signal"),
+    ]);
+    let allowed: Vec<Vec<(String, String)>> = elements[2..]
+        .iter()
+        .map(|(_, attributes)| attributes.clone())
+        .collect();
+    assert_eq!(allowed, expected);
+
+    // The backend makes these calls, and none of those that change what is not its own.
+    let backend = read(&workspace_root().join("crates/engine-rsmatter/src/host_wifi_wpa.rs"));
+    for (_, member) in WPA_CALLS {
+        assert!(
+            backend.contains(&format!("\"{member}\"")),
+            "the backend does not call {member}"
+        );
+    }
+    for other in [
+        "SelectNetwork",
+        "EnableNetwork",
+        "DisableNetwork",
+        "RemoveAllNetworks",
+        "Disconnect",
+        "Reassociate",
+        "Reattach",
+        "Reconnect",
+        "CreateInterface",
+        "RemoveInterface",
+        "Set",
+    ] {
+        assert!(
+            !backend.contains(&format!("\"{other}\"")),
+            "the backend calls {other}"
+        );
+    }
+
+    // The example that takes the right away denies the same user, and only denies.
+    let off = policy_elements_of("matter-rs-wifi-off.conf.example");
+    let names: Vec<&str> = off.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["busconfig", "policy", "deny", "deny"]);
+    assert_eq!(off[1].1, [pair("user", "matter-rs")]);
+    assert_eq!(
+        off[2].1,
+        [pair("send_destination", "fi.w1.wpa_supplicant1")]
+    );
+    assert_eq!(off[3].1, [pair("receive_sender", "fi.w1.wpa_supplicant1")]);
+}
+
+/// The policy for `wpa_supplicant` is in both packages, at the place the bus reads and dpkg
+/// removes with the package, never below `/etc`; the scripts that check and test the
+/// package look at it, and the documents say that it is there and how to take it away.
+#[test]
+fn both_packages_carry_the_bus_policy_for_wpa_supplicant() {
+    let sources = [
+        "packaging/dbus/matter-rs-wifi.conf",
+        "packaging/dbus/matter-rs-wifi-off.conf.example",
+        "packaging/systemd/wpa-supplicant-dbus.conf.example",
+    ];
+    for path in [
+        "packaging/deb/build-deb.sh",
+        ".github/workflows/release.yml",
+    ] {
+        let text = read(&workspace_root().join(path));
+        for source in sources {
+            assert!(text.contains(source), "{path} does not pack {source}");
+        }
+    }
+    let installed = "usr/share/dbus-1/system.d/matter-rs-wifi.conf";
+    for path in [
+        "packaging/deb/build-deb.sh",
+        "packaging/deb/check-package.sh",
+        "packaging/deb/test-install.sh",
+        "doc/pairing-over-bluetooth.md",
+        "doc/builds.md",
+        "README.md",
+    ] {
+        let text = read(&workspace_root().join(path));
+        assert!(text.contains(installed), "{path} does not name {installed}");
+    }
+    let unit = read(&workspace_root().join("packaging/systemd/matter-rs.service"));
+    assert!(
+        unit.contains("matter-rs-wifi.conf"),
+        "the unit does not name the policy"
+    );
+    let guide = read(&workspace_root().join("doc/pairing-over-bluetooth.md"));
+    for named in [
+        "matter-rs-wifi-off.conf.example",
+        "/etc/dbus-1/system.d/matter-rs-wifi-off.conf",
+        "wpa-supplicant-dbus.conf.example",
+        "update_config=1",
+    ] {
+        assert!(guide.contains(named), "the guide does not name {named}");
+    }
+    // The install test asks the bus itself, as the service user and as somebody else, and
+    // looks after a removal.
+    let test = read(&workspace_root().join("packaging/deb/test-install.sh"));
+    for (_, member) in WPA_CALLS {
+        assert!(
+            test.contains(member),
+            "the install test does not call {member}"
+        );
+    }
+    assert!(test.contains("calls may_not nobody"));
+    assert!(test.contains("the bus policy for wpa_supplicant is still there after remove"));
+}
+
+/// The example drop-in for the unit of `wpa_supplicant` changes its command line and
+/// nothing else: the same file and interface, with the D-Bus interface switched on.
+#[test]
+fn the_drop_in_for_wpa_supplicant_only_adds_its_bus_interface() {
+    let drop_in = directives("wpa-supplicant-dbus.conf.example");
+    let expected = [
+        ("Service", "ExecStart", ""),
+        (
+            "Service",
+            "ExecStart",
+            "/usr/sbin/wpa_supplicant -u -c/etc/wpa_supplicant/wpa_supplicant-%I.conf -i%I",
+        ),
+    ];
+    let found: Vec<(&str, &str, &str)> = drop_in
+        .iter()
+        .map(|(section, key, value)| (section.as_str(), key.as_str(), value.as_str()))
+        .collect();
+    assert_eq!(found, expected);
 }

@@ -18,7 +18,7 @@ host_wifi = "auto"   # the commissioner sets up the Wi-Fi of the machine
 | Key | What it does |
 |---|---|
 | `advertise` | While the commissioning window is open and the machine has no network, the node advertises over Bluetooth, and the QR code names Bluetooth. While the machine has a network the node does not advertise: it is found there |
-| `host_wifi` | `"off"` (default) leaves the network of the machine alone. `"network-manager"` sets up the Wi-Fi through NetworkManager. `"auto"` uses the network service that is found on the machine, which is NetworkManager for now |
+| `host_wifi` | `"off"` (default) leaves the network of the machine alone. `"auto"` uses the network service that runs the Wi-Fi of the machine: NetworkManager where it manages the Wi-Fi interface, `wpa_supplicant` otherwise, never both. `"network-manager"` and `"wpa-supplicant"` name one of the two |
 
 `advertise` without `host_wifi` is accepted with a warning: the node is found by radio and
 offers no network to set up, and a commissioner then looks for it on its own network and
@@ -31,10 +31,15 @@ paired.
   [release packages](builds.md#release-packages) have it.
 - A Bluetooth adapter of the machine and BlueZ (`apt install bluez`). A
   [lent radio](controller.md#a-radio-on-another-machine) does not advertise.
-- **NetworkManager**, running and in charge of the Wi-Fi interface (`nmcli device` shows it as
-  anything but `unmanaged`). See [What is not supported](#what-is-not-supported) for the
-  others.
-- polkit and the rule of the package, see [What the package may do](#what-the-package-may-do).
+- A network service that runs the Wi-Fi interface, one of two:
+  - **NetworkManager**, running and in charge of the Wi-Fi interface (`nmcli device` shows it
+    as anything but `unmanaged`), with polkit; or
+  - **`wpa_supplicant`** in the setup described under
+    [A machine with wpa_supplicant](#a-machine-with-wpa_supplicant), with a DHCP client for
+    the interface.
+
+  See [What is not supported](#what-is-not-supported) for the others.
+- The rights the package brings, see [What the package may do](#what-the-package-may-do).
 
 ## A fresh machine, step by step
 
@@ -54,7 +59,8 @@ paired.
 6. Pair it in the app of the ecosystem with the code of step 3, as a new device. The app asks
    for the Wi-Fi network, or gives the one of the phone.
 
-What happens on the machine:
+What happens on a machine with NetworkManager (for `wpa_supplicant` see
+[below](#a-machine-with-wpa_supplicant)):
 
 - The commissioner asks for the networks in range, names one with its password, and tells the
   node to connect. The service makes **one** connection in NetworkManager, named
@@ -74,7 +80,67 @@ What happens on the machine:
 Once the machine has a network, the node is an ordinary node on that network: it does not
 advertise, and a further ecosystem is paired over the network. Removing the node from every
 ecosystem leaves the Wi-Fi of the machine as it is. To give the machine another Wi-Fi later,
-change it in NetworkManager yourself (`nmcli device wifi connect`).
+change it in the network service yourself (`nmcli device wifi connect`, or the file of
+`wpa_supplicant`).
+
+## A machine with wpa_supplicant
+
+A machine without NetworkManager, or whose NetworkManager leaves the Wi-Fi interface alone,
+usually has `wpa_supplicant` join the Wi-Fi and something else ask for an address. The
+service sets up such a machine through the D-Bus interface of `wpa_supplicant`, and through
+nothing else. That works where all of this holds:
+
+1. **`wpa_supplicant` runs for the Wi-Fi interface with its D-Bus interface** (the option
+   `-u`). Debian's unit `wpa_supplicant@wlan0.service` starts it without: it is reached over
+   its control socket only. The package has a drop-in that adds the option:
+
+   ```sh
+   sudo install -D -m 0644 /usr/share/doc/matter-rs/examples/wpa-supplicant-dbus.conf.example \
+       /etc/systemd/system/wpa_supplicant@wlan0.service.d/dbus.conf
+   sudo systemctl disable --now wpa_supplicant.service   # the one without an interface
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now wpa_supplicant@wlan0.service
+   ```
+
+   The service does not do this itself: it changes no unit of another program.
+2. **Its configuration file exists and `wpa_supplicant` may write it**: the file
+   (`/etc/wpa_supplicant/wpa_supplicant-wlan0.conf` for that unit) has the line
+   `update_config=1`. A minimal file is that line alone.
+3. **A DHCP client serves the interface**: `systemd-networkd` with a `.network` file for the
+   interface (`DHCP=yes`), `dhcpcd`, or `ifupdown`. The service assigns no address. It waits
+   30 seconds for one after the Wi-Fi is joined and reports `no-address` otherwise, which is
+   also what a machine without a DHCP client gets: the service cannot tell the two apart.
+
+What happens there:
+
+- The service adds **one** network to `wpa_supplicant`, marked `id_str="matter-rs-wifi"`, with
+  a priority above the networks that are there, and joins it **on trial**: the network
+  exists in the memory of `wpa_supplicant` only. Nothing is selected and no other network
+  is switched off; `wpa_supplicant` moves to the new network because of its priority.
+- When the commissioning completes, the service has `wpa_supplicant` write its
+  configuration file. **The password is in that file from then on**, as `wpa_supplicant`
+  keeps every password, readable by root only (the mode of the file is not changed), and
+  nowhere else.
+- When the commissioning does not complete, the network is removed from memory again; the
+  file was never touched.
+- Only networks with the mark are ever changed or removed.
+
+Three things to know:
+
+- **`wpa_supplicant` writes the whole file, in its own words.** The first time it does,
+  comments in a file written by hand are gone, and it may add settings of its own to every
+  network (Debian's build adds `mesh_fwding=1`). Names, passwords, priorities and switched-off
+  networks stay as they were.
+- **It writes what it has in memory.** A change somebody made to `wpa_supplicant` at run time
+  without saving it (`wpa_cli` without `save_config`) is written when the service commits
+  its network. The service itself never changes a network of somebody else, so it adds
+  nothing of the kind.
+- **A restart of `wpa_supplicant` or of the machine in the middle of a commissioning loses
+  the trial**, since it was in memory only. The node advertises again; pair again.
+
+With `host_wifi = "auto"` the service uses `wpa_supplicant` only where NetworkManager is not
+running or does not manage the Wi-Fi interface. On a machine with NetworkManager,
+`wpa_supplicant` is its tool and is never spoken to.
 
 ## Seeing where it stands
 
@@ -100,27 +166,38 @@ change it in NetworkManager yourself (`nmcli device wifi connect`).
 
 | `host_wifi_fault` | What it means, and what to do |
 |---|---|
-| `not-supported` | The Wi-Fi of the machine is not run by NetworkManager (`wpa_supplicant` alone, for example). Give the machine its network yourself |
-| `service-unreachable` | NetworkManager is not installed or not running. It is asked again while the machine has no network |
-| `access-denied` | The system does not let the service change connections: the polkit rule is missing or was taken away. `missing_rights` names the rights |
-| `no-interface` | The machine has no Wi-Fi interface that NetworkManager manages |
-| `radio-off` | The Wi-Fi is switched off: `nmcli radio wifi on` |
+| `not-supported` | The Wi-Fi of the machine is run in a way the service cannot set up: iwd, ConnMan, or a `wpa_supplicant` without its D-Bus interface, without a configuration file or without `update_config=1` (see [A machine with wpa_supplicant](#a-machine-with-wpa_supplicant)). Nothing is changed. Give the machine its network yourself |
+| `service-unreachable` | Neither NetworkManager nor `wpa_supplicant` answers on the system bus (of the two, the one `host_wifi` names): not installed or not running. It is asked again while the machine has no network |
+| `access-denied` | The system does not let the service set up the Wi-Fi: the polkit rule or the bus policy of the package is missing or was taken away. `missing_rights` names the rights in NetworkManager, or the bus name of `wpa_supplicant` |
+| `no-interface` | The machine has no Wi-Fi interface that NetworkManager manages or that the `wpa_supplicant` on the system bus runs (one that `dhcpcd` or `ifupdown` started for the interface is another process, and not on the bus) |
+| `radio-off` | The Wi-Fi is switched off: `nmcli radio wifi on`, or `rfkill unblock wifi` |
 | `network-not-found` | The network the commissioner named was not in range |
 | `auth-failed` | The network refused the password |
 | `unsupported-security` | WEP, an enterprise login, or a password for an open network |
-| `no-address` | The machine joined the network and was given no address (no DHCP answer) |
+| `no-address` | The machine joined the network and was given no address: no DHCP answer, or, with `wpa_supplicant`, no DHCP client that serves the interface |
 | `timed-out` | Joining took too long |
 | `failed` | Anything else; the log of the service has the details |
 
 The name of a network is in none of these answers, and in no log line at the level `info` or
-above.
+above. A fault of the network service itself (`radio-off`, `service-unreachable`,
+`access-denied`, ...) is looked for every 30 seconds while the machine has no network and no
+commissioning is under way: it shows without a restart of the service and goes away by
+itself. What the last attempt to join came to (`auth-failed`, ...) stays until the next
+attempt.
 
 ## What the package may do
 
-The service runs as the user `matter-rs` without any privilege. To set up a Wi-Fi it needs
-three rights in NetworkManager, which polkit gives. The `.deb` installs the rule
-`/usr/share/polkit-1/rules.d/49-matter-rs-wifi.rules` for that, **on every machine it is
-installed on**, whether Bluetooth is used there or not. The rule says: the user `matter-rs`,
+The service runs as the user `matter-rs` without any privilege, and in no group. To set up a
+Wi-Fi it needs rights at the network service, and the `.deb` installs two files that give
+them, **on every machine it is installed on**, whether Bluetooth is used there or not: a
+polkit rule for NetworkManager and a bus policy for `wpa_supplicant`. Each is read only where
+that service exists, and with `host_wifi = "off"`, the default, the service talks to neither.
+
+### NetworkManager
+
+To set up a Wi-Fi through NetworkManager the service needs
+three rights, which polkit gives. The `.deb` installs the rule
+`/usr/share/polkit-1/rules.d/49-matter-rs-wifi.rules` for that. The rule says: the user `matter-rs`,
 and nobody else, may
 
 | Right | What it allows |
@@ -138,9 +215,51 @@ The rule is removed with the package (`apt remove matter-rs`). The tarball carri
 copy it to `/etc/polkit-1/rules.d/` in one step (`install`, not an editor: polkit reads a rule
 when the file appears).
 
+### wpa_supplicant
+
+The system bus decides who may talk to `wpa_supplicant`: root, and on Debian the group
+`netdev`. The `.deb` installs the bus policy
+`/usr/share/dbus-1/system.d/matter-rs-wifi.conf`, which lets the user `matter-rs`, and nobody
+else, make these calls and no others:
+
+| Call | What the service uses it for |
+|---|---|
+| `GetInterface` | Find the Wi-Fi interface `wpa_supplicant` runs |
+| `Properties.Get`, `Properties.GetAll` | Read its state, the access points in range and the networks it knows |
+| `Interface.Scan` | Ask for a scan |
+| `Interface.AddNetwork` | Add its own network |
+| `Interface.RemoveNetwork` | Remove its own network |
+| `Interface.SaveConfig` | Have the configuration file written when a commissioning completed |
+
+and hear the signals of the interface (state changes, the end of a scan). The user may not
+create or remove an interface, set a property, select, enable or disable a network, or
+disconnect; that is less than the group `netdev` gives, which is why the user is not in it.
+
+The bus cannot look into a call, so the policy allows more than the service does with it:
+
+- **Reading**: the settings of every network `wpa_supplicant` knows, without their
+  passwords (it does not hand those out), and the access points in range.
+- **`RemoveNetwork`** would remove any network, not only the one of the service. The service
+  removes only networks that carry its mark.
+- **`AddNetwork`** has no limit on how many.
+- **`SaveConfig`** writes the file whenever it is called, with everything in memory.
+
+A machine without `wpa_supplicant` is not concerned: the bus has nobody to deliver to. The
+policy is removed with the package. The tarball carries the file; copy it to
+`/usr/share/dbus-1/system.d/` and reload the bus configuration (`systemctl reload dbus`).
+
 ### Taking the rights away
 
-To keep the package and take the rights away, put a rule in front of the package's that says
+To keep the package and take the right at `wpa_supplicant` away, copy the example policy that
+denies it and reload the bus configuration:
+
+```sh
+sudo install -m 0644 /usr/share/doc/matter-rs/examples/matter-rs-wifi-off.conf.example \
+    /etc/dbus-1/system.d/matter-rs-wifi-off.conf
+sudo systemctl reload dbus
+```
+
+For NetworkManager, put a rule in front of the package's that says
 no. The package has it as an example:
 
 ```sh
@@ -148,18 +267,26 @@ sudo install -m 0644 /usr/share/doc/matter-rs/examples/48-matter-rs-wifi-off.rul
     /etc/polkit-1/rules.d/48-matter-rs-wifi-off.rules
 ```
 
-It stays over upgrades. With it, a service that is asked to set up the Wi-Fi says
-`access-denied` and names the rights it lacks; everything else works as before. Remove the
-file to give the rights back.
+Both stay over upgrades. With them, a service that is asked to set up the Wi-Fi says
+`access-denied` and names what it lacks; everything else works as before. Remove the file
+(and reload the bus configuration) to give the rights back.
 
 ## What is not supported
 
-- **Machines whose Wi-Fi is not run by NetworkManager**: `wpa_supplicant` alone (with
-  `ifupdown`, `dhcpcd` or `systemd-networkd`), `iwd`, ConnMan. The service says
-  `not-supported` and changes nothing. Raspberry Pi OS since version 12 and the desktop
-  editions of Debian, Ubuntu and Fedora use NetworkManager; Debian without a desktop and
-  Ubuntu Server (netplan with `systemd-networkd`) do not unless it is installed and given the
-  interface.
+- **Machines whose Wi-Fi is run by `iwd` or ConnMan.** The service says `not-supported` and
+  changes nothing.
+- **A `wpa_supplicant` that is reached over its control socket only**, which is how
+  `ifupdown` (`wpa-ssid`, `wpa-conf` in `/etc/network/interfaces`) and the hook of `dhcpcd`
+  start it, and Debian's `wpa_supplicant@.service` without the drop-in above; one without a
+  configuration file, or without `update_config=1` in it, which includes netplan, whose
+  `wpa_supplicant` reads a file netplan generates. The service
+  says `not-supported`, or `no-interface` where another `wpa_supplicant` without an interface
+  holds the name on the bus, and changes nothing. There is no second way in through the
+  control socket.
+- Raspberry Pi OS since version 12 and the desktop editions of Debian, Ubuntu and Fedora use
+  NetworkManager and need nothing more. Debian without a desktop and Ubuntu Server do not
+  have it unless it is installed and given the interface; there the setup of
+  [A machine with wpa_supplicant](#a-machine-with-wpa_supplicant) is needed.
 - **WEP and enterprise networks** (802.1X, a login with a user name). Open networks, WPA2 and
   WPA3 with a password are supported, and hidden networks too.
 - **Containers**: no Bluetooth adapter and no network service are visible in one.

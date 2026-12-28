@@ -148,6 +148,9 @@ jobs:
           install -m 0644 packaging/systemd/matter-rs.service \
             packaging/systemd/config-write.conf.example \
             packaging/dbus/matter-rs-bluetooth.conf \
+            packaging/dbus/matter-rs-wifi.conf \
+            packaging/dbus/matter-rs-wifi-off.conf.example \
+            packaging/systemd/wpa-supplicant-dbus.conf.example \
             packaging/polkit/49-matter-rs-wifi.rules \
             packaging/polkit/48-matter-rs-wifi-off.rules.example LICENSE README.md "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
@@ -155,6 +158,9 @@ jobs:
           grep -qx "$name/config-write.conf.example" <<<"$contents"
           grep -qx "$name/matter-rs-bluetooth.conf" <<<"$contents"
           grep -qx "$name/49-matter-rs-wifi.rules" <<<"$contents"
+          grep -qx "$name/matter-rs-wifi.conf" <<<"$contents"
+          grep -qx "$name/matter-rs-wifi-off.conf.example" <<<"$contents"
+          grep -qx "$name/wpa-supplicant-dbus.conf.example" <<<"$contents"
           if grep -qE "^$name/etc(/|$)" <<<"$contents"; then
             echo "::error::the tarball must not ship anything below etc"
             exit 1
