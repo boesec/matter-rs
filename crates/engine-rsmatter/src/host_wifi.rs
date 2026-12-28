@@ -96,8 +96,8 @@ const RECORD_VERSION: u8 = 1;
 /// `ConnectNetwork`: the time a failed attempt takes to be taken back.
 const WAY_BACK: u64 = 10;
 
-/// How often a backend that could not do its work is asked again while the host has no
-/// network.
+/// How often the backend is asked whether it can do its work while the host has no
+/// network and nothing is under way.
 const PROBE_AGAIN: Duration = Duration::from_secs(30);
 
 /// How often a commit the backend could not make is tried again.
@@ -141,8 +141,9 @@ enum Step {
 }
 
 struct Inner {
-    /// Whether the backend said it can do its work.
-    usable: bool,
+    /// Why the backend cannot do its work, as it said when it was last asked; `None`
+    /// while it can.
+    unusable: Option<WifiFault>,
     /// Whether the node is one on Wi-Fi right now.
     on_wifi: bool,
     /// The name of the network a commissioner gave the node and committed.
@@ -150,7 +151,8 @@ struct Inner {
     staged: Staged,
     /// Whether the host is on a network on trial.
     trial: bool,
-    /// Why the backend cannot do its work, or why the last attempt to join failed.
+    /// Why the last attempt to join, or what followed it, failed. It stays until the next
+    /// attempt, whatever the backend says about itself meanwhile.
     fault: Option<WifiFault>,
     /// The answer of the attempt of the `ConnectNetwork` that is being handled.
     answered: Option<Result<(), WifiFault>>,
@@ -221,12 +223,12 @@ impl WifiSetup {
             backend,
             limits,
             inner: RefCell::new(Inner {
-                usable: probed.is_ok(),
+                unusable: probed.err(),
                 on_wifi: true,
                 committed: None,
                 staged: Staged::Unchanged,
                 trial: false,
-                fault: probed.err(),
+                fault: None,
                 answered: None,
                 last: None,
                 recorded: false,
@@ -267,7 +269,7 @@ impl WifiSetup {
         }
         let mut inner = self.inner.borrow_mut();
         let on_wifi = self.usable_backend
-            && inner.usable
+            && inner.unusable.is_none()
             && (inner.trial || inner.listed().is_some() || !host.online());
         let changed = inner.on_wifi != on_wifi;
         inner.on_wifi = on_wifi;
@@ -302,7 +304,9 @@ impl WifiSetup {
         };
         HostWifiState {
             setup,
-            fault: inner.fault,
+            // What keeps the backend from working now comes before what went wrong
+            // the last time it worked.
+            fault: inner.unusable.or(inner.fault),
         }
     }
 
@@ -353,23 +357,65 @@ impl WifiSetup {
                     host.kick();
                     continue;
                 }
-                let ask = !self.inner.borrow().usable && !host.online();
-                if ask {
-                    let _turn = self.turn(false).await;
-                    let probed = backend.probe().await;
-                    let mut inner = self.inner.borrow_mut();
-                    if probed.is_ok() && !inner.usable {
-                        log::info!("the network service of the host can be used now");
-                    }
-                    inner.usable = probed.is_ok();
-                    inner.fault = probed.err();
-                }
+                self.ask_again(backend, host).await;
                 continue;
             };
             self.carry_out(backend, command).await;
             self.commands.borrow_mut().pop_front();
             host.kick();
         }
+    }
+
+    /// Whether the host has no network and nothing is under way with the backend: no
+    /// trial, no network a commissioner named and has not committed, no command. That is
+    /// when the backend is asked whether it can do its work, also one that could: a radio
+    /// that is switched off, a network service that stopped or a right that was taken
+    /// away shows, and goes away again, without a restart of the node.
+    fn idle_without_network(&self, host: &HostNetwork) -> bool {
+        let inner = self.inner.borrow();
+        !host.online()
+            && !inner.trial
+            && inner.owed.is_none()
+            && matches!(inner.staged, Staged::Unchanged)
+            && self.commands.borrow().is_empty()
+    }
+
+    /// Asks the backend whether it can do its work, while the host has no network and
+    /// nothing is under way. `None` when it was not asked, otherwise whether its answer
+    /// is another one than the last, which is when it is logged.
+    async fn ask_again(&self, backend: &Arc<dyn HostWifi>, host: &HostNetwork) -> Option<bool> {
+        if !self.idle_without_network(host) {
+            return None;
+        }
+        let _turn = self.turn(false).await;
+        // Whoever had the backend meanwhile may have begun something.
+        if !self.idle_without_network(host) {
+            return None;
+        }
+        let changed = self.heard(backend.probe().await);
+        if changed {
+            host.kick();
+        }
+        Some(changed)
+    }
+
+    /// Takes what the backend said about itself, and says it once when it changed. What
+    /// the last attempt to join came to is not touched. Returns whether it changed.
+    fn heard(&self, probed: Result<(), WifiFault>) -> bool {
+        let mut inner = self.inner.borrow_mut();
+        let now = probed.err();
+        if now == inner.unusable {
+            return false;
+        }
+        match now {
+            None => log::info!("the network service of the host can be used now"),
+            Some(fault) => log::warn!(
+                "the network service of the host cannot set up the Wi-Fi now: {fault}; it is \
+                 asked again"
+            ),
+        }
+        inner.unusable = now;
+        true
     }
 
     /// Tries what is owed again, and returns whether something was.
@@ -1137,6 +1183,137 @@ mod tests {
         networks.creds(HOME, &mut |_| {}).unwrap();
         block_on(setup.controller(network).connect(&wifi(PLACEHOLDER, &[])))
             .expect("the host joins");
+    }
+
+    /// A backend that could do its work is asked again while the host has no network and
+    /// nothing is under way: what keeps it from working shows without a restart of the
+    /// node and goes away by itself, each said once. What the last attempt to join came
+    /// to stays until the next attempt.
+    fn a_backend_is_asked_again(
+        backend: Arc<dyn matter_rs_engine::HostWifi>,
+        online: Arc<dyn Fn() -> bool + Send + Sync>,
+        break_it: &dyn Fn(bool),
+        broken: WifiFault,
+    ) {
+        let network = HostNetwork::new(
+            &Interfaces::default(),
+            &crate::contract_on_rsmatter::network(),
+            Some(online),
+        );
+        let setup = WifiSetup::new(Some(Arc::clone(&backend)), Ok(()));
+        setup.settle(&network);
+        assert!(setup.is_on_wifi());
+        let ask = || block_on(setup.ask_again(&backend, &network));
+        let fault = || setup.state(&network).fault;
+        assert_eq!(ask(), Some(false), "a backend that works is news");
+        assert_eq!(fault(), None);
+
+        // It stops working: named once, and the node is no node on Wi-Fi meanwhile.
+        break_it(true);
+        assert_eq!(ask(), Some(true));
+        assert_eq!(ask(), Some(false), "the same fault is said again");
+        assert_eq!(fault(), Some(broken));
+        assert_eq!(setup.state(&network).setup, HostWifiSetup::Offered);
+        setup.settle(&network);
+        assert!(!setup.is_on_wifi());
+        break_it(false);
+        assert_eq!(ask(), Some(true));
+        assert_eq!(ask(), Some(false));
+        assert_eq!(fault(), None);
+        setup.settle(&network);
+        assert!(setup.is_on_wifi());
+
+        // A join that failed is remembered over every answer of the backend.
+        let mut networks = setup.networks();
+        networks.reset().unwrap();
+        work(&setup);
+        assert_eq!(
+            networks
+                .add_or_update(&wifi(HOME, b"not-the-password"))
+                .unwrap(),
+            0
+        );
+        networks.creds(HOME, &mut |_| {}).unwrap();
+        assert!(block_on(setup.controller(&network).connect(&wifi(PLACEHOLDER, &[]))).is_err());
+        assert_eq!(fault(), Some(WifiFault::AuthFailed));
+        // While a commissioner has named a network, the backend is left alone.
+        break_it(true);
+        assert_eq!(ask(), None);
+        assert_eq!(fault(), Some(WifiFault::AuthFailed));
+        break_it(false);
+        networks.reset().unwrap();
+        work(&setup);
+        assert_eq!(ask(), Some(false));
+        assert_eq!(fault(), Some(WifiFault::AuthFailed), "a probe wiped it");
+        break_it(true);
+        assert_eq!(ask(), Some(true));
+        assert_eq!(fault(), Some(broken));
+        break_it(false);
+        assert_eq!(ask(), Some(true));
+        assert_eq!(fault(), Some(WifiFault::AuthFailed));
+
+        // A trial: the backend is not asked, whatever it would say.
+        join(&setup, &network);
+        assert_eq!(fault(), None, "the next attempt did not clear the last");
+        assert_eq!(setup.state(&network).setup, HostWifiSetup::Trial);
+        break_it(true);
+        assert_eq!(ask(), None, "asked in the middle of a trial");
+        assert_eq!(fault(), None);
+        break_it(false);
+        networks.reset().unwrap();
+        work(&setup);
+    }
+
+    #[test]
+    fn a_backend_that_stops_working_is_named_and_comes_back() {
+        let host = FakeHost::new();
+        host.put_on_air(HOME, Some(PASSWORD), -40);
+        let judge = host.clone();
+        a_backend_is_asked_again(
+            host.backend(),
+            Arc::new(move || judge.has_network()),
+            &|broken| host.set_fault(broken.then_some(WifiFault::ServiceUnreachable)),
+            WifiFault::ServiceUnreachable,
+        );
+
+        // A host with a network is not asked.
+        let host = FakeHost::new();
+        host.set_wired(true);
+        let (network, setup) = bench(&host);
+        let backend = setup.backend.clone().expect("a backend");
+        host.set_fault(Some(WifiFault::ServiceUnreachable));
+        assert_eq!(block_on(setup.ask_again(&backend, &network)), None);
+        assert_eq!(setup.state(&network).fault, None);
+    }
+
+    /// The same with the backend for `NetworkManager`, whose Wi-Fi is switched off.
+    #[cfg(all(feature = "host-wifi-nm", target_os = "linux"))]
+    #[test]
+    fn a_radio_network_manager_switched_off_is_named_and_comes_back() {
+        let nm = Arc::new(crate::host_wifi_nm::fake::FakeNm::start());
+        nm.put_on_air(HOME, Some(PASSWORD), -40);
+        let judge = Arc::clone(&nm);
+        a_backend_is_asked_again(
+            Arc::new(nm.backend()),
+            Arc::new(move || judge.joined().is_some()),
+            &|broken| nm.switch_radio(!broken),
+            WifiFault::RadioOff,
+        );
+    }
+
+    /// The same with the backend for `wpa_supplicant`, whose radio is blocked.
+    #[cfg(all(feature = "host-wifi-wpa", target_os = "linux"))]
+    #[test]
+    fn a_radio_that_is_blocked_under_wpa_supplicant_is_named_and_comes_back() {
+        let wpa = Arc::new(crate::host_wifi_wpa::fake::FakeWpa::start());
+        wpa.put_on_air(HOME, Some(PASSWORD), -40);
+        let judge = Arc::clone(&wpa);
+        a_backend_is_asked_again(
+            Arc::new(wpa.backend()),
+            Arc::new(move || judge.joined().is_some()),
+            &|broken| wpa.switch_radio(!broken),
+            WifiFault::RadioOff,
+        );
     }
 
     /// A commit the backend cannot make is owed: it is tried again until it is made, a

@@ -90,13 +90,14 @@ ble = [
 # The Wi-Fi of the machine, set up by the commissioner that pairs the node over Bluetooth
 # (`bluetooth.host_wifi`): for a machine that is on no network yet. Off by default. While the
 # machine has no network the node describes itself as a Wi-Fi device, and what the
-# commissioner names goes to the network service of the machine, NetworkManager, over D-Bus
-# (the client `ble` brings already). The service then also starts on a machine without a
+# commissioner names goes to the network service of the machine, NetworkManager or
+# wpa_supplicant, over D-Bus (the client `ble` brings already). The service then also starts on a machine without a
 # network. A build without it refuses the key, naming the feature; with it and without the
 # key nothing of the machine's network is looked at or changed.
 host-wifi = [
     "ble",
     "matter-rs-engine-rsmatter/host-wifi-nm",
+    "matter-rs-engine-rsmatter/host-wifi-wpa",
     "matter-rs-config/host-wifi",
 ]
 # A Bluetooth radio lent by another machine: a laptop or a small board next to the new device

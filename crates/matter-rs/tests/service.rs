@@ -1803,7 +1803,10 @@ mod management {
         service.wait_for(READY, START_TIMEOUT);
         let said = service.wait_for("the Wi-Fi of this machine cannot be set up", START_TIMEOUT);
         assert!(said.contains("service-unreachable"), "{said}");
-        assert!(said.contains("NetworkManager does not answer"), "{said}");
+        assert!(
+            said.contains("neither NetworkManager nor wpa_supplicant answers"),
+            "{said}"
+        );
         let status = running_status(address, None);
         let pairing = &status["bluetooth_pairing"];
         let setup = pairing["host_wifi"].as_str().unwrap_or_default();

@@ -4,7 +4,9 @@
 # port while a configured management API and lent radios work, that the support for a Thread
 # radio stays idle without `[thread.radio]` (no agent, no further unit or package, nothing asked
 # of the system), that polkit gives the service user the three rights in NetworkManager the rule
-# of the package names and nobody anything else, and the install, upgrade, remove and purge
+# of the package names and nobody anything else, that the system bus lets the service user make
+# the calls to wpa_supplicant the policy of the package names and no others, and nobody else
+# any, and the install, upgrade, remove and purge
 # behaviour. Runs the same way in CI and locally.
 #
 # Usage: packaging/deb/test-install.sh DEB [IMAGE]
@@ -60,8 +62,8 @@ if dpkg-query -W -f='${db:Status-Status}' matter-rs-otbr 2>/dev/null | grep -qx 
 fi
 units="$(dpkg -L matter-rs | grep -E '\.(service|socket|timer|path)$')"
 [ "$units" = /lib/systemd/system/matter-rs.service ] || fail "the package has other units: $units"
-policies="$(dpkg -L matter-rs | grep '/dbus-1/.*\.conf$')"
-[ "$policies" = /usr/share/dbus-1/system.d/matter-rs-bluetooth.conf ] ||
+policies="$(dpkg -L matter-rs | grep '/dbus-1/.*\.conf$' | sort | tr '\n' ' ')"
+[ "$policies" = "/usr/share/dbus-1/system.d/matter-rs-bluetooth.conf /usr/share/dbus-1/system.d/matter-rs-wifi.conf " ] ||
     fail "the package has other bus policies: $policies"
 links="$(find /etc/systemd/system -name '*matter-rs*' -printf '%f\n')"
 [ "$links" = matter-rs.service ] || fail "other units are enabled: $links"
@@ -290,8 +292,21 @@ for _ in $(seq 100); do
 done
 # Whether polkit lets a process of USER do ACTION without asking anybody.
 may() { # USER ACTION
-    setpriv --reuid "$1" --regid "$1" --clear-groups sleep 30 &
-    local process=$! status=0
+    # The group by its number: a user's group need not have the user's name.
+    local user group process status=0
+    user="$(id -u "$1")"
+    group="$(id -g "$1")"
+    setpriv --reuid "$user" --regid "$group" --clear-groups sleep 30 &
+    process=$!
+    # polkit judges a process by the user it runs as when it is asked: until setpriv has
+    # changed the user and started the program, that is still root.
+    for _ in $(seq 100); do
+        if [ "$(cat "/proc/$process/comm" 2>/dev/null)" = sleep ] &&
+            [ "$(stat -c %u "/proc/$process")" = "$user" ]; then break; fi
+        sleep 0.05
+    done
+    [ "$(stat -c %u "/proc/$process" 2>/dev/null)" = "$user" ] ||
+        fail "no process of the user $1 to ask polkit about"
     pkcheck --action-id "$2" --process "$process" >/dev/null 2>&1 || status=$?
     kill "$process"
     wait "$process" 2>/dev/null || true
@@ -340,6 +355,213 @@ install -m 0644 /tmp/49-matter-rs-wifi.rules "$rule.new"
 mv "$rule.new" "$rule"
 kill "$polkitd"
 wait "$polkitd" 2>/dev/null || true
+
+step "the service user, and nobody else, may ask wpa_supplicant for what the service asks of it"
+# The bus as a Debian has it with wpa_supplicant installed (for its bus policy only; it does not
+# run): root and the group netdev may talk to it, nobody else. A stand-in owns the name and has
+# the methods; what is tested is the policy of the package as the bus applies it.
+wifi_policy=/usr/share/dbus-1/system.d/matter-rs-wifi.conf
+[ "$(stat -c '%a %U %G' "$wifi_policy")" = "644 root root" ] ||
+    fail "the bus policy for wpa_supplicant: $(stat -c '%a %U %G' "$wifi_policy")"
+apt-get install -y -qq --no-install-recommends wpasupplicant >/dev/null
+[ -f /usr/share/dbus-1/system.d/wpa_supplicant.conf ] || fail "wpa_supplicant brought no bus policy"
+if id -nG matter-rs | grep -qw netdev; then fail "the service user is in the group netdev"; fi
+reload_bus() {
+    dbus-send --system --type=method_call --dest=org.freedesktop.DBus / \
+        org.freedesktop.DBus.ReloadConfig
+}
+reload_bus
+python3 - <<'STANDIN' &
+import dbus
+import dbus.mainloop.glib
+import dbus.service
+from gi.repository import GLib
+
+dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+bus = dbus.SystemBus()
+name = dbus.service.BusName("fi.w1.wpa_supplicant1", bus)
+ROOT = "fi.w1.wpa_supplicant1"
+INTERFACE = "fi.w1.wpa_supplicant1.Interface"
+PROPERTIES = "org.freedesktop.DBus.Properties"
+
+
+class Supplicant(dbus.service.Object):
+    @dbus.service.method(ROOT, in_signature="s", out_signature="o")
+    def GetInterface(self, name):
+        return dbus.ObjectPath("/fi/w1/wpa_supplicant1/Interfaces/0")
+
+    @dbus.service.method(ROOT, in_signature="a{ss}", out_signature="o")
+    def CreateInterface(self, arguments):
+        return dbus.ObjectPath("/fi/w1/wpa_supplicant1/Interfaces/1")
+
+    @dbus.service.method(ROOT, in_signature="o")
+    def RemoveInterface(self, path):
+        pass
+
+    @dbus.service.method(PROPERTIES, in_signature="ss", out_signature="v")
+    def Get(self, interface, name):
+        return "value"
+
+    @dbus.service.method(PROPERTIES, in_signature="s", out_signature="a{sv}")
+    def GetAll(self, interface):
+        return {"name": "value"}
+
+    @dbus.service.method(PROPERTIES, in_signature="ssv")
+    def Set(self, interface, name, value):
+        pass
+
+    @dbus.service.method(INTERFACE, in_signature="a{ss}")
+    def Scan(self, arguments):
+        self.ScanDone(True)
+
+    @dbus.service.signal(INTERFACE, signature="b")
+    def ScanDone(self, success):
+        pass
+
+    @dbus.service.method(INTERFACE, in_signature="a{ss}", out_signature="o")
+    def AddNetwork(self, arguments):
+        return dbus.ObjectPath("/fi/w1/wpa_supplicant1/Interfaces/0/Networks/0")
+
+    @dbus.service.method(INTERFACE, in_signature="o")
+    def RemoveNetwork(self, path):
+        pass
+
+    @dbus.service.method(INTERFACE)
+    def SaveConfig(self):
+        pass
+
+    @dbus.service.method(INTERFACE, in_signature="o")
+    def SelectNetwork(self, path):
+        pass
+
+    @dbus.service.method(INTERFACE, in_signature="o")
+    def EnableNetwork(self, path):
+        pass
+
+    @dbus.service.method(INTERFACE)
+    def RemoveAllNetworks(self):
+        pass
+
+    @dbus.service.method(INTERFACE)
+    def Disconnect(self):
+        pass
+
+    @dbus.service.method(INTERFACE, in_signature="sv")
+    def AddBlob(self, name, data):
+        pass
+
+
+Supplicant(bus, "/fi/w1/wpa_supplicant1")
+Supplicant(bus, "/fi/w1/wpa_supplicant1/Interfaces/0")
+GLib.MainLoop().run()
+STANDIN
+supplicant=$!
+supplicant_owned() {
+    dbus-send --system --print-reply --dest=org.freedesktop.DBus / \
+        org.freedesktop.DBus.NameHasOwner string:fi.w1.wpa_supplicant1 2>/dev/null |
+        grep -q "boolean true"
+}
+for _ in $(seq 100); do
+    if supplicant_owned; then break; fi
+    kill -0 "$supplicant" 2>/dev/null || fail "the stand-in for wpa_supplicant ended"
+    sleep 0.1
+done
+supplicant_owned || fail "the stand-in for wpa_supplicant did not appear on the bus"
+wpa_root=/fi/w1/wpa_supplicant1
+wpa_interface=/fi/w1/wpa_supplicant1/Interfaces/0
+network=objpath:/fi/w1/wpa_supplicant1/Interfaces/0/Networks/0
+ask_wpa() { # USER PATH INTERFACE.METHOD [ARGUMENT...]
+    local user="$1" path="$2" method="$3"
+    shift 3
+    runuser -u "$user" -- dbus-send --system --print-reply --dest=fi.w1.wpa_supplicant1 \
+        "$path" "$method" "$@" 2>&1
+}
+# Every call below, one a line: the path, the method and its arguments.
+allowed_calls="$wpa_root fi.w1.wpa_supplicant1.GetInterface string:wlan0
+$wpa_interface org.freedesktop.DBus.Properties.Get string:fi.w1.wpa_supplicant1.Interface string:State
+$wpa_interface org.freedesktop.DBus.Properties.GetAll string:fi.w1.wpa_supplicant1.BSS
+$wpa_interface fi.w1.wpa_supplicant1.Interface.Scan dict:string:string:Type,active
+$wpa_interface fi.w1.wpa_supplicant1.Interface.AddNetwork dict:string:string:id_str,test
+$wpa_interface fi.w1.wpa_supplicant1.Interface.RemoveNetwork $network
+$wpa_interface fi.w1.wpa_supplicant1.Interface.SaveConfig"
+refused_calls="$wpa_root fi.w1.wpa_supplicant1.CreateInterface dict:string:string:Ifname,wlan1
+$wpa_root fi.w1.wpa_supplicant1.RemoveInterface objpath:$wpa_interface
+$wpa_interface org.freedesktop.DBus.Properties.Set string:fi.w1.wpa_supplicant1.Interface string:Country variant:string:XX
+$wpa_interface fi.w1.wpa_supplicant1.Interface.SelectNetwork $network
+$wpa_interface fi.w1.wpa_supplicant1.Interface.EnableNetwork $network
+$wpa_interface fi.w1.wpa_supplicant1.Interface.RemoveAllNetworks
+$wpa_interface fi.w1.wpa_supplicant1.Interface.Disconnect
+$wpa_interface fi.w1.wpa_supplicant1.Interface.AddBlob string:name variant:string:data
+$wpa_root org.freedesktop.DBus.Introspectable.Introspect"
+# Whether every call of the list is answered (may) or refused by the bus (may_not) for USER.
+calls() { # may|may_not USER LIST
+    local expected="$1" user="$2" call answer
+    while IFS= read -r call; do
+        # shellcheck disable=SC2086 # the words of a call are its arguments
+        answer="$(ask_wpa "$user" $call || true)"
+        if [ "$expected" = may ]; then
+            if grep -q "Error" <<<"$answer"; then echo "$user may not: $call: $answer"; return 1; fi
+        elif ! grep -q "AccessDenied" <<<"$answer"; then
+            echo "$user may: $call: $answer"
+            return 1
+        fi
+    done <<<"$3"
+}
+calls may root "$allowed_calls
+$refused_calls" || fail "the stand-in does not answer root"
+calls may matter-rs "$allowed_calls" || fail "the service user may not do what the service does"
+calls may_not matter-rs "$refused_calls" || fail "the service user may do more than the service does"
+calls may_not nobody "$allowed_calls" || fail "somebody else may talk to wpa_supplicant"
+# The signals of the interface arrive at the service user, and at nobody else: a listener of
+# each waits while root has the stand-in send one.
+hears() { # USER
+    runuser -u "$1" -- python3 - <<'LISTENER' &
+import sys
+import dbus
+import dbus.mainloop.glib
+from gi.repository import GLib
+
+dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+loop = GLib.MainLoop()
+heard = []
+dbus.SystemBus().add_signal_receiver(
+    lambda *arguments: (heard.append(True), loop.quit()),
+    signal_name="ScanDone",
+    dbus_interface="fi.w1.wpa_supplicant1.Interface",
+)
+GLib.timeout_add(3000, loop.quit)
+loop.run()
+sys.exit(0 if heard else 1)
+LISTENER
+    local listener=$! status=0
+    for _ in 1 2 3 4 5; do
+        sleep 0.5
+        ask_wpa root "$wpa_interface" fi.w1.wpa_supplicant1.Interface.Scan \
+            dict:string:string:Type,active >/dev/null
+    done
+    wait "$listener" || status=$?
+    return "$status"
+}
+hears matter-rs || fail "the signals of wpa_supplicant do not reach the service user"
+if hears nobody; then fail "the signals of wpa_supplicant reach somebody else"; fi
+# The example that takes the right away does, and gives it back when it is removed.
+install -m 0644 /usr/share/doc/matter-rs/examples/matter-rs-wifi-off.conf.example \
+    /etc/dbus-1/system.d/matter-rs-wifi-off.conf
+reload_bus
+calls may_not matter-rs "$allowed_calls" || fail "the policy that takes the right away leaves some"
+if hears matter-rs; then fail "the policy that takes the right away leaves the signals"; fi
+rm /etc/dbus-1/system.d/matter-rs-wifi-off.conf
+reload_bus
+calls may matter-rs "$allowed_calls" || fail "removing the policy that takes the right away did not give it back"
+# Without the policy of the package the user has none of it: this is what a removal leaves.
+mv "$wifi_policy" /tmp/matter-rs-wifi.conf
+reload_bus
+calls may_not matter-rs "$allowed_calls" || fail "without the policy the service user may talk to wpa_supplicant"
+install -m 0644 /tmp/matter-rs-wifi.conf "$wifi_policy"
+reload_bus
+calls may matter-rs "$allowed_calls" || fail "the policy of the package is not back"
+kill "$supplicant"
+wait "$supplicant" 2>/dev/null || true
 kill "$standin"
 wait "$standin" 2>/dev/null || true
 kill "$(cat /run/dbus/pid)"
@@ -383,6 +605,7 @@ echo state >/var/lib/matter-rs/marker
 apt-get remove -y -qq matter-rs >/dev/null
 [ ! -e /usr/bin/matter-rs ] || fail "binary still there after remove"
 [ ! -e /usr/share/polkit-1/rules.d/49-matter-rs-wifi.rules ] || fail "the polkit rule is still there after remove"
+[ ! -e /usr/share/dbus-1/system.d/matter-rs-wifi.conf ] || fail "the bus policy for wpa_supplicant is still there after remove"
 [ -f "$cfg" ] || fail "configuration gone after remove"
 [ -f /var/lib/matter-rs/marker ] || fail "state gone after remove"
 

@@ -190,8 +190,9 @@ sudo apt install ./matter-rs_VERSION_amd64.deb
 
 The package installs `/usr/bin/matter-rs` and the systemd unit, creates the system user and group
 `matter-rs`, lets that user talk to the Bluetooth service (a D-Bus policy) and set up Wi-Fi in
-NetworkManager (the polkit rule `/usr/share/polkit-1/rules.d/49-matter-rs-wifi.rules`, which the
-service uses only where its configuration asks for it; see
+NetworkManager (the polkit rule `/usr/share/polkit-1/rules.d/49-matter-rs-wifi.rules`) or in
+`wpa_supplicant` (the D-Bus policy `/usr/share/dbus-1/system.d/matter-rs-wifi.conf`), both of
+which the service uses only where its configuration asks for it (see
 [what the package may do](doc/pairing-over-bluetooth.md#what-the-package-may-do) for what it
 allows and how to take it away), and on the first install writes a starter configuration to `/etc/matter-rs/config.toml`
 (mode 0640, group `matter-rs`; it holds the setup passcode and is generated on the machine, never

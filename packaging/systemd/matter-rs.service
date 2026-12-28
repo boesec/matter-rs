@@ -12,6 +12,8 @@
 #   install -m 0644 matter-rs-bluetooth.conf /usr/share/dbus-1/system.d/   (only for Bluetooth)
 #   install -m 0644 49-matter-rs-wifi.rules /etc/polkit-1/rules.d/   (only where a commissioner
 #                                             sets up the Wi-Fi of the machine)
+#   install -m 0644 matter-rs-wifi.conf /usr/share/dbus-1/system.d/   (the same, where
+#                                             wpa_supplicant runs the Wi-Fi without NetworkManager)
 #   systemctl daemon-reload && systemctl enable --now matter-rs
 #
 # The state (fabrics, keys, counters, endpoint numbers) lives in /var/lib/matter-rs, which
@@ -66,7 +68,10 @@ RestartSec=5
 # nothing more here either: the service asks NetworkManager over the same system bus, and
 # what lets the user `matter-rs` make and switch a connection there is the polkit rule
 # 49-matter-rs-wifi.rules: the package installs it in /usr/share/polkit-1/rules.d/, the
-# tarball has it next to this unit. network-online.target below does not keep the service
+# tarball has it next to this unit. Where wpa_supplicant runs the Wi-Fi without NetworkManager,
+# the service asks wpa_supplicant instead, and what lets the user do that is the D-Bus policy
+# matter-rs-wifi.conf, in /usr/share/dbus-1/system.d/ too. The user is in no group for either.
+# network-online.target below does not keep the service
 # from starting on a machine without a network: with NetworkManager it is reached as soon as
 # NetworkManager has looked at its connections and found none to bring up (four seconds on
 # the machine it was measured on), and the service starts and is paired over Bluetooth. Where

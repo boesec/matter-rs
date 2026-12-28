@@ -3562,6 +3562,7 @@ mod bluetooth {
                     ("off", HostWifiBackend::Off),
                     ("auto", HostWifiBackend::Auto),
                     ("network-manager", HostWifiBackend::NetworkManager),
+                    ("wpa-supplicant", HostWifiBackend::WpaSupplicant),
                 ] {
                     assert_eq!(
                         host_wifi(&format!("{section}host_wifi = \"{value}\"\n")),
@@ -3663,7 +3664,7 @@ mod bluetooth {
             let errors = errors(&format!(
                 "{CONTROLLER}[bluetooth]\nadvertise = true\nhost_wifi = \"wpa\"\n"
             ));
-            for backend in ["off", "auto", "network-manager"] {
+            for backend in ["off", "auto", "network-manager", "wpa-supplicant"] {
                 assert!(errors[0].message.contains(backend), "{}", errors[0]);
             }
         }
@@ -3676,7 +3677,12 @@ mod bluetooth {
                 host_wifi: false,
                 ..build()
             };
-            for (advertise, value) in [(true, "auto"), (true, "network-manager"), (false, "auto")] {
+            for (advertise, value) in [
+                (true, "auto"),
+                (true, "network-manager"),
+                (true, "wpa-supplicant"),
+                (false, "auto"),
+            ] {
                 let text = format!(
                     "{CONTROLLER}[bluetooth]\nadvertise = {advertise}\nhost_wifi = \"{value}\"\n"
                 );

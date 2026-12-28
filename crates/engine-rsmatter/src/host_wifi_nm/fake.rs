@@ -24,7 +24,7 @@ use rs_matter::utils::zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
 use super::{
     ACCESS_POINT, ACTIVE, BUS, DEVICE, NM, NM_PATH, NetworkManagerWifi, PROFILE, PROPERTIES,
-    RIGHTS, SETTINGS, SLOTS, Times, WIRELESS, lock,
+    RIGHTS, SETTINGS, SLOTS, SUPPLICANT, Times, WIRELESS, lock,
 };
 
 const DEVICE_PATH: &str = "/org/freedesktop/NetworkManager/Devices/1";
@@ -53,20 +53,20 @@ struct Air {
 
 /// A connection profile, as far as the fake looks at it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Profile {
-    pub(super) number: u32,
-    pub(super) uuid: String,
-    pub(super) name: String,
-    pub(super) interface: Option<String>,
-    pub(super) ssid: Vec<u8>,
-    pub(super) hidden: bool,
-    pub(super) key_management: Option<String>,
-    pub(super) password: Option<String>,
-    pub(super) saved: bool,
+pub(crate) struct Profile {
+    pub(crate) number: u32,
+    pub(crate) uuid: String,
+    pub(crate) name: String,
+    pub(crate) interface: Option<String>,
+    pub(crate) ssid: Vec<u8>,
+    pub(crate) hidden: bool,
+    pub(crate) key_management: Option<String>,
+    pub(crate) password: Option<String>,
+    pub(crate) saved: bool,
     /// When the device was last on it; 0 for never.
     stamp: u64,
     /// Whether the host does not join it by itself.
-    pub(super) blocked: bool,
+    pub(crate) blocked: bool,
 }
 
 struct Active {
@@ -99,6 +99,8 @@ struct State {
     scanning: bool,
     /// The host has no `NetworkManager`, and `wpa_supplicant` runs its Wi-Fi.
     supplicant_alone: bool,
+    /// `NetworkManager` leaves the Wi-Fi interface to somebody else.
+    unmanaged: bool,
     /// The names a scan that waits for the one under way looks for, and when it ends.
     queued: Option<(Vec<Vec<u8>>, Instant)>,
     /// The method whose calls wait, and whether one does.
@@ -282,14 +284,14 @@ fn join(shared: &Shared, generation: u64, profile: u32) {
 }
 
 /// A `NetworkManager` with one Wi-Fi device, on a bus of its own.
-pub(super) struct FakeNm {
+pub(crate) struct FakeNm {
     shared: Shared,
     directory: PathBuf,
     listener: Option<JoinHandle<()>>,
 }
 
 impl FakeNm {
-    pub(super) fn start() -> Self {
+    pub(crate) fn start() -> Self {
         let number = DIRECTORIES.fetch_add(1, Ordering::SeqCst);
         // Short: the path of a Unix socket has little room.
         let directory =
@@ -315,6 +317,7 @@ impl FakeNm {
             revealed: Vec::new(),
             scanning: false,
             supplicant_alone: false,
+            unmanaged: false,
             queued: None,
             hold: None,
             hold_at: None,
@@ -346,12 +349,12 @@ impl FakeNm {
     }
 
     /// The address of the bus.
-    pub(super) fn address(&self) -> String {
+    pub(crate) fn address(&self) -> String {
         format!("unix:path={}", self.directory.join("bus").display())
     }
 
     /// A backend on this host that does not wait as long as one on a real host.
-    pub(super) fn backend(&self) -> NetworkManagerWifi {
+    pub(crate) fn backend(&self) -> NetworkManagerWifi {
         self.backend_with(Times {
             call: Duration::from_secs(10),
             join: Duration::from_secs(20),
@@ -360,13 +363,13 @@ impl FakeNm {
         })
     }
 
-    pub(super) fn backend_with(&self, times: Times) -> NetworkManagerWifi {
+    pub(crate) fn backend_with(&self, times: Times) -> NetworkManagerWifi {
         NetworkManagerWifi::new()
             .on_bus(self.address())
             .with_times(times)
     }
 
-    pub(super) fn put_on_air(&self, ssid: &[u8], password: Option<&[u8]>, rssi: i8) {
+    pub(crate) fn put_on_air(&self, ssid: &[u8], password: Option<&[u8]>, rssi: i8) {
         let mut state = lock(&self.shared);
         state.air.retain(|air| air.ssid != ssid);
         let number = state.number();
@@ -382,7 +385,7 @@ impl FakeNm {
         });
     }
 
-    pub(super) fn take_off_air(&self, ssid: &[u8]) {
+    pub(crate) fn take_off_air(&self, ssid: &[u8]) {
         lock(&self.shared).air.retain(|air| air.ssid != ssid);
     }
 
@@ -397,33 +400,39 @@ impl FakeNm {
         );
     }
 
-    pub(super) fn give_no_address(&self, ssid: &[u8]) {
+    pub(crate) fn give_no_address(&self, ssid: &[u8]) {
         self.change(ssid, |air| air.no_address = true);
     }
 
     /// Makes a network in range hide its name: only a scan for it lists it.
-    pub(super) fn hide(&self, ssid: &[u8]) {
+    pub(crate) fn hide(&self, ssid: &[u8]) {
         self.change(ssid, |air| air.hidden = true);
     }
 
     /// Takes `NetworkManager` off the host and leaves `wpa_supplicant` on the bus, or
     /// puts things back.
-    pub(super) fn supplicant_alone(&self, alone: bool) {
+    pub(crate) fn supplicant_alone(&self, alone: bool) {
         lock(&self.shared).supplicant_alone = alone;
     }
 
+    /// Has `NetworkManager` leave the Wi-Fi interface to somebody else, or take it back.
+    #[cfg_attr(not(feature = "host-wifi-wpa"), allow(dead_code))]
+    pub(crate) fn leave_unmanaged(&self, unmanaged: bool) {
+        lock(&self.shared).unmanaged = unmanaged;
+    }
+
     /// Lets a scan of the host's own be under way when the backend next asks for one.
-    pub(super) fn scan_by_itself(&self) {
+    pub(crate) fn scan_by_itself(&self) {
         lock(&self.shared).scanning = true;
     }
 
     /// Sets what the access point says about its security.
-    pub(super) fn secure(&self, ssid: &[u8], flags: u32, wpa: u32, rsn: u32) {
+    pub(crate) fn secure(&self, ssid: &[u8], flags: u32, wpa: u32, rsn: u32) {
         self.change(ssid, |air| air.flags = (flags, wpa, rsn));
     }
 
     /// Adds a profile as it is, whoever it belongs to.
-    pub(super) fn add_profile(&self, uuid: &str, ssid: &[u8], password: Option<&[u8]>) -> u32 {
+    pub(crate) fn add_profile(&self, uuid: &str, ssid: &[u8], password: Option<&[u8]>) -> u32 {
         let mut state = lock(&self.shared);
         let number = state.number();
         state.profiles.push(Profile {
@@ -442,7 +451,7 @@ impl FakeNm {
         number
     }
 
-    pub(super) fn add_foreign(&self, ssid: &[u8], password: Option<&[u8]>, join: bool) {
+    pub(crate) fn add_foreign(&self, ssid: &[u8], password: Option<&[u8]>, join: bool) {
         let uuid = {
             let state = lock(&self.shared);
             format!("f0000000-0000-4000-8000-{:012}", state.numbers + 1)
@@ -453,11 +462,11 @@ impl FakeNm {
         }
     }
 
-    pub(super) fn profiles(&self) -> Vec<Profile> {
+    pub(crate) fn profiles(&self) -> Vec<Profile> {
         lock(&self.shared).profiles.clone()
     }
 
-    pub(super) fn foreign(&self) -> String {
+    pub(crate) fn foreign(&self) -> String {
         let state = lock(&self.shared);
         let mut foreign: Vec<String> = state
             .profiles
@@ -480,7 +489,7 @@ impl FakeNm {
         foreign.join("\n")
     }
 
-    pub(super) fn joined(&self) -> Option<Vec<u8>> {
+    pub(crate) fn joined(&self) -> Option<Vec<u8>> {
         let state = lock(&self.shared);
         let active = state.active.as_ref().filter(|active| active.activated)?;
         state
@@ -491,7 +500,7 @@ impl FakeNm {
     }
 
     /// The name of the network the device is joining and is not on yet.
-    pub(super) fn joining(&self) -> Option<Vec<u8>> {
+    pub(crate) fn joining(&self) -> Option<Vec<u8>> {
         let state = lock(&self.shared);
         let active = state.active.as_ref().filter(|active| !active.activated)?;
         // Only once the device said so.
@@ -505,7 +514,7 @@ impl FakeNm {
             .map(|profile| profile.ssid.clone())
     }
 
-    pub(super) fn own(&self) -> Vec<(Vec<u8>, bool)> {
+    pub(crate) fn own(&self) -> Vec<(Vec<u8>, bool)> {
         lock(&self.shared)
             .profiles
             .iter()
@@ -514,7 +523,7 @@ impl FakeNm {
             .collect()
     }
 
-    pub(super) fn restart(&self) {
+    pub(crate) fn restart(&self) {
         let mut state = lock(&self.shared);
         state.profiles.retain(|profile| profile.saved);
         for profile in &mut state.profiles {
@@ -527,57 +536,57 @@ impl FakeNm {
         autoconnect(&self.shared, &mut state);
     }
 
-    pub(super) fn deny(&self, denied: bool) {
+    pub(crate) fn deny(&self, denied: bool) {
         lock(&self.shared).denied = denied;
     }
 
-    pub(super) fn hold_joins(&self, held: bool) {
+    pub(crate) fn hold_joins(&self, held: bool) {
         lock(&self.shared).held = held;
     }
 
     /// Lets the device say nothing about its state any more.
-    pub(super) fn be_silent(&self) {
+    pub(crate) fn be_silent(&self) {
         lock(&self.shared).silent = true;
     }
 
-    pub(super) fn switch_radio(&self, on: bool) {
+    pub(crate) fn switch_radio(&self, on: bool) {
         lock(&self.shared).radio = on;
     }
 
     /// Names the Wi-Fi interface, or takes it away.
-    pub(super) fn set_device(&self, interface: Option<&str>) {
+    pub(crate) fn set_device(&self, interface: Option<&str>) {
         lock(&self.shared).device = interface.map(str::to_owned);
     }
 
     /// Makes the calls of `method` wait before they are done, until
     /// [`release`](Self::release).
-    pub(super) fn hold_call(&self, method: &str) {
+    pub(crate) fn hold_call(&self, method: &str) {
         lock(&self.shared).hold = Some(method.to_owned());
     }
 
     /// Whether a call waits.
-    pub(super) fn waiting(&self) -> bool {
+    pub(crate) fn waiting(&self) -> bool {
         lock(&self.shared).waiting
     }
 
     /// Makes the call that comes after `calls` others wait before it is done.
-    pub(super) fn hold_at(&self, calls: usize) {
+    pub(crate) fn hold_at(&self, calls: usize) {
         lock(&self.shared).hold_at = Some(calls);
     }
 
-    pub(super) fn release(&self) {
+    pub(crate) fn release(&self) {
         let mut state = lock(&self.shared);
         state.hold = None;
         state.hold_at = None;
     }
 
     /// The methods that were called, in their order.
-    pub(super) fn calls(&self) -> Vec<String> {
+    pub(crate) fn calls(&self) -> Vec<String> {
         lock(&self.shared).calls.clone()
     }
 
     /// What was done to profiles the backend did not make.
-    pub(super) fn violations(&self) -> Vec<String> {
+    pub(crate) fn violations(&self) -> Vec<String> {
         lock(&self.shared).violations.clone()
     }
 }
@@ -729,8 +738,20 @@ fn answer(shared: &Shared, call: &Message) -> Message {
     let answer = match (interface, member) {
         (BUS, "Hello") => done.build(&format!(":1.{}", 100 + state.clients.len())),
         (BUS, "GetNameOwner") => done.build(&OWNER),
-        (BUS, "NameHasOwner") => done.build(&state.supplicant_alone),
+        // `wpa_supplicant` is on the bus beside a `NetworkManager` too: it is its tool.
+        (BUS, "NameHasOwner") => {
+            let has = match body.deserialize::<(String,)>() {
+                Ok((name,)) if name == NM => !state.supplicant_alone,
+                Ok((name,)) => name == SUPPLICANT,
+                Err(_) => false,
+            };
+            done.build(&has)
+        }
         (NM | SETTINGS | PROPERTIES | DEVICE | WIRELESS, _) if state.supplicant_alone => {
+            // The bus would start a `NetworkManager` that is installed and stopped.
+            state
+                .violations
+                .push(format!("{member} was called and nobody has the name"));
             return refused("org.freedesktop.DBus.Error.ServiceUnknown");
         }
         (BUS, _) => done.build(&()),
@@ -782,6 +803,7 @@ fn answer(shared: &Shared, call: &Message) -> Message {
                 (DEVICE, "Interface") if path == DEVICE_PATH => {
                     Variant::from(state.device.clone().unwrap_or_default())
                 }
+                (DEVICE, "Managed") if path == DEVICE_PATH => Variant::from(!state.unmanaged),
                 (DEVICE, "State") if path == DEVICE_PATH => Variant::from(state.device_state),
                 (DEVICE, "ActiveConnection") if path == DEVICE_PATH => {
                     Variant::from(path_of(state.active.as_ref().map_or_else(

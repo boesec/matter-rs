@@ -41,6 +41,16 @@ install -D -m 0644 "$root/packaging/polkit/49-matter-rs-wifi.rules" \
     "$stage/usr/share/polkit-1/rules.d/49-matter-rs-wifi.rules"
 install -D -m 0644 "$root/packaging/polkit/48-matter-rs-wifi-off.rules.example" \
     "$stage/usr/share/doc/matter-rs/examples/48-matter-rs-wifi-off.rules.example"
+# The same for a machine whose Wi-Fi wpa_supplicant runs without NetworkManager: there the
+# system bus decides who may talk to wpa_supplicant, and this policy lets the service user make
+# the calls the service makes. The example beside the others takes it away again.
+install -D -m 0644 "$root/packaging/dbus/matter-rs-wifi.conf" \
+    "$stage/usr/share/dbus-1/system.d/matter-rs-wifi.conf"
+install -D -m 0644 "$root/packaging/dbus/matter-rs-wifi-off.conf.example" \
+    "$stage/usr/share/doc/matter-rs/examples/matter-rs-wifi-off.conf.example"
+# A drop-in for the unit of wpa_supplicant that gives it its D-Bus interface, as an example.
+install -D -m 0644 "$root/packaging/systemd/wpa-supplicant-dbus.conf.example" \
+    "$stage/usr/share/doc/matter-rs/examples/wpa-supplicant-dbus.conf.example"
 install -D -m 0644 "$root/LICENSE" "$stage/usr/share/doc/matter-rs/copyright"
 install -D -m 0644 "$root/README.md" "$stage/usr/share/doc/matter-rs/README.md"
 

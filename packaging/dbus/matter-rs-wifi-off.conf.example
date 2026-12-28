@@ -1,0 +1,19 @@
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<!--
+  Takes away what the bus policy matter-rs-wifi.conf of the package matter-rs gives: with
+  this file the user `matter-rs` may not talk to wpa_supplicant at all, so the service cannot
+  set up the Wi-Fi of this machine through it (`[bluetooth] host_wifi`), whatever its
+  configuration says. The service then reports `access-denied`.
+
+  Copy it to /etc/dbus-1/system.d/matter-rs-wifi-off.conf and reload the bus configuration
+  (`systemctl reload dbus`). The bus reads /etc/dbus-1/system.d after the files of the
+  packages, and of two rules for one user the later one decides. The copy stays over upgrades
+  of the package; remove it and reload to give the right back.
+-->
+<busconfig>
+  <policy user="matter-rs">
+    <deny send_destination="fi.w1.wpa_supplicant1"/>
+    <deny receive_sender="fi.w1.wpa_supplicant1"/>
+  </policy>
+</busconfig>
