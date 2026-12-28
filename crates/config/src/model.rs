@@ -199,15 +199,29 @@ pub struct BluetoothSection {
     #[schemars(length(min = 1, max = 32))]
     pub adapter: Option<String>,
     /// Whether the node itself advertises over Bluetooth while its commissioning window is
-    /// open, so that a commissioner in radio range finds it there as well as on the network;
-    /// the QR code then names Bluetooth too. For the bridge and the controller alike. The
-    /// node stays a device on Ethernet: it is given no network over Bluetooth, and
-    /// everything after the passcode goes over the network. It advertises with the radio of
-    /// this machine (`adapter`), never with one that is lent, and a radio that is missing or
+    /// open and the machine has no network, so that a commissioner in radio range finds a
+    /// node that cannot be found on a network; the QR code then names Bluetooth too. For the
+    /// bridge and the controller alike. While the machine has a network the node does not
+    /// advertise: it is found there, as a device on Ethernet. What a commissioner does with
+    /// a node it found by radio is set by `host_wifi`. It advertises with the radio of this
+    /// machine (`adapter`), never with one that is lent, and a radio that is missing or
     /// switched off only leaves the node to the network. `false`, the default, is a node
     /// that is found on the network only. Needs a build with the Cargo feature `ble`.
     #[serde(default)]
     pub advertise: bool,
+    /// Whether the commissioner that pairs the node over Bluetooth sets up the Wi-Fi of this
+    /// machine, for a machine that is on no network yet. While the machine has no network,
+    /// the node then describes itself as a Wi-Fi device: the commissioner names a network
+    /// and its password, as it does for any Wi-Fi device, and the node has the network
+    /// service of the machine join it. A commissioning that is not completed takes the
+    /// network back. `"off"`, the default, leaves the network of the machine alone.
+    /// `"network-manager"` uses `NetworkManager`, and `"auto"` the network service that is
+    /// found on the machine. The service makes one connection of its own there, named
+    /// `matter-rs-wifi`, and changes no other. The password goes to the network service
+    /// and is kept nowhere else. Needs `advertise = true`, a build with the Cargo feature
+    /// `host-wifi`, and the right to change the network connections of the machine.
+    #[serde(default)]
+    pub host_wifi: HostWifiBackend,
     /// A radio that another machine lends: a laptop or a small board next to the new device
     /// runs the program `matter-ble-proxy` and connects to the management API, and the
     /// controller scans and commissions through that machine's Bluetooth. The table's
@@ -216,6 +230,33 @@ pub struct BluetoothSection {
     /// `ble-proxy` and a served management API (`[management]`).
     #[serde(default)]
     pub proxy: Option<BluetoothProxySection>,
+}
+
+/// What sets up the Wi-Fi of the machine for a node that is paired over Bluetooth.
+#[cfg(feature = "bluetooth")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum HostWifiBackend {
+    /// Nothing: the network of the machine is left alone.
+    #[default]
+    Off,
+    /// The network service that is found on the machine.
+    Auto,
+    /// `NetworkManager`.
+    NetworkManager,
+}
+
+#[cfg(feature = "bluetooth")]
+impl HostWifiBackend {
+    /// The value as the configuration file writes it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Auto => "auto",
+            Self::NetworkManager => "network-manager",
+        }
+    }
 }
 
 /// A Bluetooth radio lent by another machine.

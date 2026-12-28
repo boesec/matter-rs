@@ -30,6 +30,11 @@ bluetooth = ["role-controller"]
 # The radio of the machine itself: `bluetooth.adapter`. Selected by the binary's `ble` feature.
 # Without it the validation refuses the key, naming the feature.
 ble = ["bluetooth"]
+# The node sets up the Wi-Fi of its machine: `bluetooth.host_wifi`. Selected by the binary's
+# feature of that name. Without it the validation refuses every value but `"off"`, naming the
+# feature. The commissioner reaches the node over the radio of the machine, so the feature
+# brings that with it.
+host-wifi = ["ble"]
 # The radio another machine lends: `[bluetooth.proxy]`. Selected by the binary's `ble-proxy`
 # feature. Without it the validation refuses the table, naming the feature. The lent radio
 # comes in over the management API, so the feature brings that section with it.

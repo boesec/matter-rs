@@ -88,7 +88,7 @@ pub use model::{
     DEFAULT_MAX_NODES, DEFAULT_REPORT_INTERVAL, DclSection, MAX_FABRIC_LABEL_LEN,
 };
 #[cfg(feature = "bluetooth")]
-pub use model::{BluetoothProxySection, BluetoothSection, WifiSection};
+pub use model::{BluetoothProxySection, BluetoothSection, HostWifiBackend, WifiSection};
 pub use model::{
     BridgeSection, ConfigFile, DEFAULT_MANAGEMENT_LISTEN, DEFAULT_PORT, DEFAULT_PRODUCT_ID,
     DEFAULT_VENDOR_ID, DeviceLayout, DeviceSection, LogFormat, LogLevel, LogSection,

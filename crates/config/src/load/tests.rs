@@ -34,6 +34,7 @@ fn build() -> Build {
         // Both radios whenever the build knows the section, whichever feature brought it.
         ble: cfg!(feature = "bluetooth"),
         ble_proxy: cfg!(feature = "bluetooth"),
+        host_wifi: cfg!(feature = "bluetooth"),
         thread: cfg!(feature = "thread"),
         thread_radio: cfg!(feature = "thread-radio"),
     }
@@ -3413,7 +3414,7 @@ mod bluetooth {
     #[cfg(feature = "bluetooth")]
     mod with_the_feature {
         use super::*;
-        use crate::{BluetoothConfig, BluetoothProxyConfig, WifiConfig};
+        use crate::{BluetoothConfig, BluetoothProxyConfig, HostWifiBackend, WifiConfig};
 
         const CONTROLLER: &str = "mode = \"controller\"\n[node]\npasscode = 13572468\n\
                                   discriminator = 3840\n[bridge]\n";
@@ -3434,6 +3435,7 @@ mod bluetooth {
                     enabled: true,
                     adapter: None,
                     advertise: false,
+                    host_wifi: HostWifiBackend::Off,
                     proxy: None,
                 })
             );
@@ -3452,6 +3454,7 @@ mod bluetooth {
                     enabled: false,
                     adapter: Some(String::from("hci1")),
                     advertise: false,
+                    host_wifi: HostWifiBackend::Off,
                     proxy: None,
                 })
             );
@@ -3525,6 +3528,127 @@ mod bluetooth {
             let warnings = warnings(&loaded);
             assert_eq!(warnings.len(), 1, "{warnings:?}");
             assert!(warnings[0].contains("advertise = true"), "{warnings:?}");
+        }
+
+        /// The Wi-Fi of the machine is set up where the file says so and the node
+        /// advertises, with the backend it names, and by default it is left alone.
+        #[test]
+        fn the_wifi_of_the_machine_is_left_alone_unless_the_file_asks_for_it() {
+            let host_wifi = |text: &str| {
+                let loaded = loaded(text);
+                assert!(warnings(&loaded).is_empty(), "{:?}", warnings(&loaded));
+                loaded
+                    .config
+                    .bluetooth
+                    .expect("the section is present")
+                    .host_wifi
+            };
+            for mode in [MINIMAL, CONTROLLER] {
+                let section = format!("{mode}[bluetooth]\nadvertise = true\n");
+                assert_eq!(host_wifi(&section), HostWifiBackend::Off);
+                for (value, backend) in [
+                    ("off", HostWifiBackend::Off),
+                    ("auto", HostWifiBackend::Auto),
+                    ("network-manager", HostWifiBackend::NetworkManager),
+                ] {
+                    assert_eq!(
+                        host_wifi(&format!("{section}host_wifi = \"{value}\"\n")),
+                        backend
+                    );
+                    assert_eq!(backend.name(), value);
+                }
+                // Switched off as a whole, nothing is set up, and nothing is said.
+                assert_eq!(
+                    host_wifi(&format!(
+                        "{mode}[bluetooth]\nenabled = false\nadvertise = true\n\
+                         host_wifi = \"auto\"\n"
+                    )),
+                    HostWifiBackend::Off
+                );
+            }
+        }
+
+        /// A node that does not advertise is reached by no commissioner that could name a
+        /// network: the setting does nothing, and the file is told.
+        #[test]
+        fn setting_up_wifi_without_advertising_is_a_warning() {
+            let loaded = loaded(&format!(
+                "{CONTROLLER}[bluetooth]\nhost_wifi = \"network-manager\"\n"
+            ));
+            let warnings = warnings(&loaded);
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(
+                warnings[0]
+                    .contains("`bluetooth.host_wifi` has no effect without `advertise = true`"),
+                "{warnings:?}"
+            );
+            assert_eq!(
+                loaded.config.bluetooth.expect("the section").host_wifi,
+                HostWifiBackend::Off
+            );
+            // Asked not to, there is nothing to say.
+            let quiet = super::loaded(&format!("{CONTROLLER}[bluetooth]\nhost_wifi = \"off\"\n"));
+            assert!(super::warnings(&quiet).is_empty());
+        }
+
+        /// What is no backend is refused with the backends there are, and so is a value
+        /// that is no text.
+        #[test]
+        fn a_backend_is_one_of_those_there_are() {
+            for bad in [
+                "\"\"",
+                "\"wpa\"",
+                "\"Auto\"",
+                "\"network_manager\"",
+                "true",
+                "1",
+            ] {
+                let errors = errors(&format!(
+                    "{CONTROLLER}[bluetooth]\nadvertise = true\nhost_wifi = {bad}\n"
+                ));
+                assert_eq!(errors.len(), 1, "{bad}: {errors:#?}");
+                assert_eq!(errors[0].location, at(8, 13), "{bad}");
+                assert!(
+                    errors[0].message.contains("host_wifi"),
+                    "{bad}: {}",
+                    errors[0]
+                );
+            }
+            let errors = errors(&format!(
+                "{CONTROLLER}[bluetooth]\nadvertise = true\nhost_wifi = \"wpa\"\n"
+            ));
+            for backend in ["off", "auto", "network-manager"] {
+                assert!(errors[0].message.contains(backend), "{}", errors[0]);
+            }
+        }
+
+        /// A build that cannot set up Wi-Fi says so for every backend, whether or not the
+        /// node advertises, and takes `"off"`.
+        #[test]
+        fn setting_up_wifi_without_the_feature_is_refused_by_its_name() {
+            let without = Build {
+                host_wifi: false,
+                ..build()
+            };
+            for (advertise, value) in [(true, "auto"), (true, "network-manager"), (false, "auto")] {
+                let text = format!(
+                    "{CONTROLLER}[bluetooth]\nadvertise = {advertise}\nhost_wifi = \"{value}\"\n"
+                );
+                let errors = errors_with(&text, &environment(), &without);
+                assert_eq!(errors.len(), 1, "{errors:#?}");
+                assert_eq!(errors[0].location, at(8, 13));
+                assert_eq!(
+                    errors[0].message,
+                    "`bluetooth.host_wifi` sets up the Wi-Fi of this machine, which needs the \
+                     Cargo feature `host-wifi`, not compiled into this build"
+                );
+            }
+            let text = format!("{CONTROLLER}[bluetooth]\nadvertise = true\nhost_wifi = \"off\"\n");
+            let loaded = load_with_build(&source(&text), &environment(), &without).unwrap();
+            assert_eq!(
+                loaded.config.bluetooth.expect("the section").host_wifi,
+                HostWifiBackend::Off
+            );
         }
 
         /// A lent radio serves the controller only: beside a node that advertises in bridge
