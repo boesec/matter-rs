@@ -835,7 +835,8 @@ impl Table {
         self.product
             .get(&EndpointId::new(endpoint))
             .and_then(|endpoint| endpoint.values.get(&IDENTIFY_TIME))
-            .is_some_and(|time| !matches!(time, Value::U16(0) | Value::Null))
+            // By number: a written value keeps the width it travelled in, the smallest one.
+            .is_some_and(|time| !time.is_null() && !time.is_same_as(&Value::U16(0)))
     }
 
     pub(crate) fn dataver(&self, endpoint: u16, cluster: u32) -> Result<u32, PathError> {
@@ -1764,10 +1765,232 @@ mod tests {
         assert!(table.add(light(LIGHT)).is_ok(), "nothing was added");
     }
 
+    /// Zero is zero in every width: a controller's write arrives in the smallest one, a
+    /// product may set any.
+    #[cfg(feature = "groups")]
+    #[test]
+    fn identify_time_zero_of_any_width_is_not_identifying() {
+        const IDENTIFY: ClusterId = ClusterId::new(0x0003);
+        const IDENTIFY_TIME: AttributeId = AttributeId::new(0);
+        let mut description = light(LIGHT);
+        description.clusters.push(ClusterDescription {
+            id: IDENTIFY,
+            revision: 4,
+            feature_map: 0,
+            attributes: vec![IDENTIFY_TIME],
+            accepted_commands: vec![],
+            generated_commands: vec![],
+            events: vec![],
+            manage_writes: vec![],
+        });
+        description
+            .initial_values
+            .push((IDENTIFY, IDENTIFY_TIME, Value::U16(0)));
+        let mut table = Table::new(AGGREGATOR, 4);
+        table.add(description).expect("the light is added");
+
+        let not = [
+            Value::U8(0),
+            Value::U16(0),
+            Value::U32(0),
+            Value::U64(0),
+            Value::Null,
+        ];
+        let is = [
+            Value::U8(1),
+            Value::U16(1),
+            Value::U16(u16::MAX),
+            Value::U32(1),
+            Value::U64(1),
+        ];
+        let cases = not.map(|time| (time, false));
+        for (time, identifying) in cases.into_iter().chain(is.map(|time| (time, true))) {
+            table.store(LIGHT, IDENTIFY, IDENTIFY_TIME, time.clone());
+            assert_eq!(table.identifying(LIGHT.raw()), identifying, "{time:?}");
+        }
+        assert!(!table.identifying(ROOT_ID.raw()), "no Identify cluster");
+    }
+
     #[test]
     fn known_clusters_carry_rs_matters_response_ids() {
         assert!(known_cluster(ON_OFF).is_some());
         assert!(known_cluster(bridged_device::CLUSTER).is_some());
         assert!(known_cluster(VENDOR).is_none());
+    }
+}
+
+/// `IdentifyTime` as a controller writes it, between two nodes of this engine over real
+/// sockets, and what `AddGroupIfIdentifying` makes of it.
+#[cfg(all(test, feature = "controller", feature = "groups"))]
+mod identify_over_the_wire {
+    use matter_rs_engine::contract::block_on_within;
+    use matter_rs_engine::{
+        AttributeId, AttributeWrite, ClusterDescription, ClusterId, CommandId, CommandPath,
+        ConcreteAttributePath, DeviceType, DeviceTypeId, EndpointDescription, EndpointId,
+        InvokeResult, PeerStatus, Value,
+    };
+
+    use crate::controller_on_rsmatter::AGGREGATOR;
+    use crate::electrical_on_rsmatter::{NODE, PLUG, STEP_TIMEOUT, World};
+
+    const ROOT: EndpointId = EndpointId::new(0);
+    const IDENTIFY: ClusterId = ClusterId::new(0x0003);
+    const IDENTIFY_TIME: AttributeId = AttributeId::new(0x0000);
+    const GROUPS: ClusterId = ClusterId::new(0x0004);
+    const VIEW_GROUP: CommandId = CommandId::new(0x01);
+    const ADD_GROUP_IF_IDENTIFYING: CommandId = CommandId::new(0x05);
+    const GROUP_KEY_MANAGEMENT: ClusterId = ClusterId::new(0x003F);
+    const KEY_SET_WRITE: CommandId = CommandId::new(0x00);
+    const GROUP_KEY_MAP: AttributeId = AttributeId::new(0x0000);
+    const KEY_SET: u16 = 0x01A1;
+    const FIRST: u16 = 0x0101;
+    const SECOND: u16 = 0x0102;
+    const SUCCESS: u64 = 0x00;
+    const NOT_FOUND: u64 = 0x8B;
+
+    fn endpoint() -> EndpointDescription {
+        EndpointDescription {
+            id: PLUG,
+            device_types: vec![DeviceType {
+                id: DeviceTypeId::new(0x010A),
+                revision: 4,
+            }],
+            clusters: vec![ClusterDescription {
+                id: IDENTIFY,
+                revision: 4,
+                feature_map: 0,
+                attributes: vec![IDENTIFY_TIME],
+                accepted_commands: vec![],
+                generated_commands: vec![],
+                events: vec![],
+                manage_writes: vec![],
+            }],
+            parent: Some(AGGREGATOR),
+            initial_values: vec![(IDENTIFY, IDENTIFY_TIME, Value::U16(0))],
+            tags: vec![],
+            groups: true,
+        }
+    }
+
+    fn invoke(
+        world: &World,
+        endpoint: EndpointId,
+        cluster: ClusterId,
+        command: CommandId,
+        fields: Vec<(u64, Value)>,
+    ) -> InvokeResult {
+        block_on_within(
+            world.controller.invoke(
+                NODE,
+                CommandPath::new(endpoint, cluster, command),
+                Value::Struct(fields),
+                None,
+            ),
+            STEP_TIMEOUT,
+        )
+        .expect("the node answers the command")
+    }
+
+    fn write(world: &World, path: ConcreteAttributePath, value: Value) {
+        let results = block_on_within(
+            world
+                .controller
+                .write(NODE, vec![AttributeWrite::new(path, value)], None),
+            STEP_TIMEOUT,
+        )
+        .expect("the node answers the write");
+        assert!(!results.is_empty());
+        for result in results {
+            assert_eq!(result.status, PeerStatus::SUCCESS, "{:?}", result.path);
+        }
+    }
+
+    /// Writes a key set and maps the two groups of the test to it, as an administrator does:
+    /// without a key no endpoint joins a group.
+    fn provision(world: &World) {
+        let key_set = Value::Struct(vec![
+            (0, Value::U16(KEY_SET)),
+            (1, Value::U8(0)),
+            (2, Value::Octets(vec![0xA5; 16])),
+            (3, Value::U64(1)),
+            (4, Value::Null),
+            (5, Value::Null),
+            (6, Value::Null),
+            (7, Value::Null),
+            (8, Value::U8(0)),
+        ]);
+        let result = invoke(
+            world,
+            ROOT,
+            GROUP_KEY_MANAGEMENT,
+            KEY_SET_WRITE,
+            vec![(0, key_set)],
+        );
+        assert!(result.is_success(), "{result:?}");
+        let entries = [FIRST, SECOND]
+            .map(|group| Value::Struct(vec![(1, Value::U16(group)), (2, Value::U16(KEY_SET))]));
+        write(
+            world,
+            ConcreteAttributePath {
+                endpoint: ROOT,
+                cluster: GROUP_KEY_MANAGEMENT,
+                attribute: GROUP_KEY_MAP,
+            },
+            Value::List(entries.to_vec()),
+        );
+    }
+
+    fn set_identify_time(world: &World, seconds: u16) {
+        write(
+            world,
+            ConcreteAttributePath {
+                endpoint: PLUG,
+                cluster: IDENTIFY,
+                attribute: IDENTIFY_TIME,
+            },
+            Value::U16(seconds),
+        );
+    }
+
+    fn add_group_if_identifying(world: &World, group: u16) {
+        let fields = vec![(0, Value::U16(group)), (1, Value::Utf8(String::new()))];
+        let result = invoke(world, PLUG, GROUPS, ADD_GROUP_IF_IDENTIFYING, fields);
+        assert!(result.is_success(), "{result:?}");
+    }
+
+    /// The status `ViewGroup` answers: whether the endpoint is in `group`.
+    fn view_group(world: &World, group: u16) -> u64 {
+        let result = invoke(
+            world,
+            PLUG,
+            GROUPS,
+            VIEW_GROUP,
+            vec![(0, Value::U16(group))],
+        );
+        let InvokeResult::Response {
+            fields: Value::Struct(fields),
+            ..
+        } = result
+        else {
+            panic!("a response expected: {result:?}");
+        };
+        let status = fields.into_iter().find(|(tag, _)| *tag == 0);
+        u64::try_from(status.expect("a status").1).expect("a number")
+    }
+
+    #[test]
+    fn an_endpoint_whose_identify_time_was_written_to_zero_is_not_added() {
+        let world = World::with(endpoint());
+        provision(&world);
+
+        // While it identifies itself it is added, so the command does what it says.
+        set_identify_time(&world, 60);
+        add_group_if_identifying(&world, FIRST);
+        assert_eq!(view_group(&world, FIRST), SUCCESS);
+
+        set_identify_time(&world, 0);
+        add_group_if_identifying(&world, SECOND);
+        assert_eq!(view_group(&world, SECOND), NOT_FOUND);
+        world.end();
     }
 }

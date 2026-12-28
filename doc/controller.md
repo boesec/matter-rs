@@ -94,7 +94,7 @@ The commands talk to the running service. Run them as the user of the service or
 | Command | What it does |
 |---|---|
 | `matter-rs nodes status` | The controller's state, its fabric, how many nodes it holds, the trust roots, and what went wrong |
-| `matter-rs nodes discover` | The commissionable devices that announce themselves within `--window` seconds (default 5, up to 60); `--discriminator`, `--vendor-id` and `--product-id` narrow the search; `--over network\|bluetooth\|both` says where to look ([Bluetooth](#bluetooth)) |
+| `matter-rs nodes discover` | The commissionable devices that announce themselves within `--window` seconds (up to 60; without it 15 when Bluetooth is searched and 5 for the network alone, see [Searching](#searching)); `--discriminator`, `--vendor-id` and `--product-id` narrow the search; `--over network\|bluetooth\|both` says where to look ([Bluetooth](#bluetooth)) |
 | `matter-rs nodes commission` | Commissions a device with its pairing code; `--label` names the node; `--over` as for `discover`; `--wifi-ssid` and `--wifi-password-file` name the network a device reached over Bluetooth is to join, `--thread-network` the [Thread network](#thread-networks) (feature `thread`); `--topic`, `--no-mirror`, `--read-only` and `--bridge-all` say how it is [shown to the outside](#showing-nodes-to-the-outside) from the start |
 | `matter-rs nodes expose <node>` | Prints how the node is shown to the outside, or changes it: `--topic`, `--mirror on\|off`, `--set on\|off`, `--bridge all\|none\|<endpoints>` |
 | `matter-rs nodes list` | The nodes: id, label, state, and whether what is known of them is current |
@@ -138,8 +138,16 @@ matter-rs nodes remove 2
 until its window ends. It asks more than once because a device does not repeat an answer within
 a second: one that has just answered somebody else says nothing to the first question. A window
 shorter than 1.5 seconds has room for one question only (`--window 1`, or `window_s` 1 in the
-management API) and can therefore miss a device that is there; so can a lost packet. The
-default of 5 seconds asks three times.
+management API) and can therefore miss a device that is there; so can a lost packet. Five
+seconds are enough for three questions.
+
+Without `--window` (`window_s` in the management API) the time depends on what the service
+searches. It is **15 seconds when Bluetooth is part of the search**, alone or next to the
+network, with an adapter of the machine or a radio that another machine lends: a device that
+advertises only about once a second is often missed within a shorter time. It is **5 seconds
+for the network alone**: with `--over network`, and where Bluetooth is not built, not switched
+on or cannot be used right now. A window that is given is used as it is. `discover` says at the
+start for how long it listens.
 
 ### Commissioning
 
@@ -271,7 +279,8 @@ device for about 30 seconds after it was last heard, and a search lists it at on
 has just started remembers none, so the device has to be heard within the window. One that was
 just put into pairing mode advertises many times a second and is heard at once. One that has
 been waiting for a while may advertise only about once a second, and the radio does not catch
-every time: search longer then (`--window 15`), or put the device into pairing mode again.
+every time: search again or longer then (`--window 30`), or put the device into pairing mode
+again.
 
 **The rights of the service.** The service opens no Bluetooth socket and no device itself, so
 the hardened unit needs nothing more for it. It needs the right to talk to BlueZ over the

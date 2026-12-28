@@ -77,13 +77,13 @@ use matter_rs_engine::{
     SearchOver, Secret, Storage, VendorId,
 };
 use serde_json::{Value, json};
-use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, SemaphorePermit, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use crate::control::protocol::{
-    ErrorCode, ExposureArgs, Failure, MAX_WINDOW_MINUTES, MIN_WINDOW_MINUTES, Over, Request,
-    WifiArgs,
+    DEFAULT_BLUETOOTH_DISCOVER_WINDOW, DEFAULT_DISCOVER_WINDOW, ErrorCode, ExposureArgs, Failure,
+    MAX_WINDOW_MINUTES, MIN_WINDOW_MINUTES, Over, Request, WifiArgs,
 };
 
 mod actor;
@@ -611,6 +611,71 @@ enum Op {
     },
 }
 
+/// Which commissionable devices a request asks for.
+pub(crate) fn discovery_filter(
+    discriminator: Option<u16>,
+    vendor_id: Option<u16>,
+    product_id: Option<u16>,
+) -> CommissionableFilter {
+    CommissionableFilter {
+        discriminator: discriminator.map(Discriminator::Long),
+        vendor_id: vendor_id.map(VendorId::new),
+        product_id: product_id.map(ProductId::new),
+    }
+}
+
+/// A discovery that is settled and has not listened yet. It holds its place among the
+/// discoveries that run at the same time until it is run or dropped.
+pub(crate) struct Discovery<'a> {
+    controller: &'a Arc<dyn ControllerRunning>,
+    _permit: SemaphorePermit<'a>,
+    filter: CommissionableFilter,
+    window: Duration,
+    search: SearchOver,
+}
+
+impl Discovery<'_> {
+    /// What is known before the answer: for how long it listens, and where it looks.
+    #[cfg_attr(
+        not(unix),
+        allow(dead_code, reason = "for the control socket, which is Unix only")
+    )]
+    pub(crate) fn announcement(&self) -> Value {
+        json!({ "window_s": self.window.as_secs(), "over": self.search.name() })
+    }
+
+    /// Listens for the window and answers with what was found.
+    ///
+    /// # Errors
+    ///
+    /// What the engine says, and [`ErrorCode::Timeout`] when it does not end in time.
+    pub(crate) async fn run(self) -> Result<Value, Failure> {
+        // Given up by dropping it: a discovery that still waits for its turn in the engine
+        // is then never carried out.
+        match tokio::time::timeout(
+            self.window + DISCOVER_MARGIN,
+            self.controller
+                .discover_over(self.filter, self.window, self.search),
+        )
+        .await
+        {
+            Ok(Ok(found)) => {
+                let devices: Vec<Value> = found.iter().map(view::commissionable).collect();
+                Ok(json!({
+                    "window_s": self.window.as_secs(),
+                    "over": self.search.name(),
+                    "devices": devices,
+                }))
+            }
+            Ok(Err(error)) => Err(actor::engine_failure(&error)),
+            Err(_) => Err(Failure::new(
+                ErrorCode::Timeout,
+                "the discovery did not finish in time; the controller is busy",
+            )),
+        }
+    }
+}
+
 /// The one interface to the running controller. Cheap to clone.
 #[derive(Clone)]
 pub(crate) struct ControllerService {
@@ -675,13 +740,14 @@ impl ControllerService {
                 vendor_id,
                 product_id,
                 over,
+                // For a caller that can be told something before the answer: the socket.
+                announce: _,
             } => {
-                let filter = CommissionableFilter {
-                    discriminator: discriminator.map(Discriminator::Long),
-                    vendor_id: vendor_id.map(VendorId::new),
-                    product_id: product_id.map(ProductId::new),
-                };
-                self.discover(filter, window, over).await
+                let filter = discovery_filter(discriminator, vendor_id, product_id);
+                self.prepare_discovery(filter, window, over)
+                    .await?
+                    .run()
+                    .await
             }
             Request::Commission {
                 code,
@@ -1164,12 +1230,22 @@ impl ControllerService {
         self.ask(|reply| Op::Cancel { id, reason, reply }).await?
     }
 
-    async fn discover(
+    /// Everything about a discovery that is settled before it listens: that it may run,
+    /// where it looks and for how long. A window that is given is used as it is; without
+    /// one it is longer when Bluetooth is searched.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::Busy`] while [`DISCOVERIES`] run already,
+    /// [`ErrorCode::BluetoothUnavailable`] for Bluetooth alone where it is not built, not
+    /// switched on or cannot be used right now, and the reason a controller that does not
+    /// run gives. Nothing was searched then.
+    pub(crate) async fn prepare_discovery(
         &self,
         filter: CommissionableFilter,
-        window: Duration,
+        window: Option<Duration>,
         over: Option<Over>,
-    ) -> Result<Value, Failure> {
+    ) -> Result<Discovery<'_>, Failure> {
         if let Some(refusal) = self.shared.refusal() {
             return Err(refusal);
         }
@@ -1177,7 +1253,7 @@ impl ControllerService {
         let Some(controller) = &self.controller else {
             return Err(stopping());
         };
-        let Ok(_permit) = self.discoveries.try_acquire() else {
+        let Ok(permit) = self.discoveries.try_acquire() else {
             return Err(Failure::new(
                 ErrorCode::Busy,
                 format!(
@@ -1185,28 +1261,28 @@ impl ControllerService {
                 ),
             ));
         };
-        // Given up by dropping it: a discovery that still waits for its turn in the engine
-        // is then never carried out.
-        match tokio::time::timeout(
-            window + DISCOVER_MARGIN,
-            controller.discover_over(filter, window, search),
-        )
-        .await
-        {
-            Ok(Ok(found)) => {
-                let devices: Vec<Value> = found.iter().map(view::commissionable).collect();
-                Ok(json!({
-                    "window_s": window.as_secs(),
-                    "over": search.name(),
-                    "devices": devices,
-                }))
-            }
-            Ok(Err(error)) => Err(actor::engine_failure(&error)),
-            Err(_) => Err(Failure::new(
-                ErrorCode::Timeout,
-                "the discovery did not finish in time; the controller is busy",
-            )),
+        // The radio is asked only where the answer changes something.
+        let only_bluetooth = matches!(search, SearchOver::Bluetooth);
+        let radio = if only_bluetooth || (window.is_none() && search.bluetooth()) {
+            self.radio_unavailable().await
+        } else {
+            None
+        };
+        if only_bluetooth && let Some((reason, message)) = radio {
+            return Err(bluetooth_unavailable(reason, message));
         }
+        let window = window.unwrap_or(if search.bluetooth() && radio.is_none() {
+            DEFAULT_BLUETOOTH_DISCOVER_WINDOW
+        } else {
+            DEFAULT_DISCOVER_WINDOW
+        });
+        Ok(Discovery {
+            controller,
+            _permit: permit,
+            filter,
+            window,
+            search,
+        })
     }
 
     /// Why Bluetooth cannot be used right now, as a reason and what to do about it; `None`

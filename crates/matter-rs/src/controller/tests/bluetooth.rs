@@ -11,7 +11,7 @@ use matter_rs_engine::{
 use serde_json::{Value, json};
 
 use super::{Lines, World, code_of, ended, settings, subscribed, until};
-use crate::control::protocol::{ErrorCode, ExposureArgs, Over, Request, WifiArgs};
+use crate::control::protocol::{ErrorCode, ExposureArgs, Over, Request, WifiArgs, request_from};
 use crate::controller::{ControllerService, Order, Radio, Settings};
 
 const SSID: &str = "home-of-the-test";
@@ -48,11 +48,79 @@ impl World {
 
 fn discover(over: Option<Over>) -> Request {
     Request::Discover {
-        window: Duration::from_secs(1),
+        window: Some(Duration::from_secs(1)),
         discriminator: None,
         vendor_id: None,
         product_id: None,
         over,
+        announce: false,
+    }
+}
+
+/// The request the management API makes of a body of `POST /controller/discover`, served;
+/// the seconds the answer says it listened.
+async fn listened(service: &ControllerService, body: Value) -> Value {
+    let Value::Object(arguments) = body else {
+        panic!("a body is an object");
+    };
+    let request = request_from("discover", &arguments).expect("a request");
+    let found = service.call(request).await.expect("a discovery");
+    found["window_s"].clone()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_search_without_a_window_is_longer_when_it_includes_bluetooth() {
+    let world = World::new();
+    let host = world.start_with(with_radio(false)).await;
+    let service = host.service();
+    for (body, seconds) in [
+        (json!({}), 15),
+        (json!({"over": "both"}), 15),
+        (json!({"over": "bluetooth"}), 15),
+        (json!({"over": "network"}), 5),
+        (json!({"window_s": null}), 15),
+    ] {
+        assert_eq!(listened(&service, body.clone()).await, seconds, "{body}");
+    }
+    // A window that is given is used as it is, shorter or longer than either default.
+    for over in ["network", "bluetooth", "both"] {
+        for seconds in [2, 5, 15, 30] {
+            let body = json!({"over": over, "window_s": seconds});
+            assert_eq!(listened(&service, body.clone()).await, seconds, "{body}");
+        }
+    }
+    // Switched on, but no radio right now: only the network is searched.
+    world
+        .fake
+        .set_bluetooth(BluetoothState::Unavailable(BluetoothFault::NoRemoteRadio));
+    assert_eq!(listened(&service, json!({})).await, 5);
+    assert_eq!(listened(&service, json!({"over": "both"})).await, 5);
+    // A radio that comes, as a lent one does, is searched at once, and as long.
+    world.fake.set_bluetooth(BluetoothState::Ready);
+    assert_eq!(listened(&service, json!({})).await, 15);
+    host.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_search_without_bluetooth_keeps_the_short_window() {
+    let world = World::new();
+    for radio in [Radio::NotBuilt, Radio::Disabled] {
+        let host = world
+            .start_with(Settings {
+                radio,
+                ..settings(8, AttestationPolicy::strict())
+            })
+            .await;
+        let service = host.service();
+        for body in [
+            json!({}),
+            json!({"over": "both"}),
+            json!({"over": "network"}),
+        ] {
+            assert_eq!(listened(&service, body.clone()).await, 5, "{body}");
+        }
+        assert_eq!(listened(&service, json!({"window_s": 20})).await, 20);
+        host.stop().await;
     }
 }
 

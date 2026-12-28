@@ -41,7 +41,7 @@ use super::lines::{Line, Lines};
 use super::protocol::{
     ErrorCode, Failure, MAX_REQUEST_LINE, Reply, Request, parse_request, reply_line,
 };
-use crate::controller::{CancelReason, ControllerService, Order};
+use crate::controller::{CancelReason, ControllerService, Order, discovery_filter};
 
 /// The name of the socket in the state directory.
 pub(crate) const SOCKET_NAME: &str = "control.sock";
@@ -286,6 +286,24 @@ async fn serve(
                     return Ok(());
                 }
             }
+            Ok(Request::Discover {
+                window,
+                discriminator,
+                vendor_id,
+                product_id,
+                over,
+                announce: true,
+            }) => {
+                let filter = discovery_filter(discriminator, vendor_id, product_id);
+                let result = match service.prepare_discovery(filter, window, over).await {
+                    Ok(discovery) => {
+                        send(&mut writer, &Reply::Event(discovery.announcement())).await?;
+                        discovery.run().await
+                    }
+                    Err(failure) => Err(failure),
+                };
+                send(&mut writer, &answer(result)).await?;
+            }
             Ok(request) => send(&mut writer, &answer(service.call(request).await)).await?,
         }
     }
@@ -394,6 +412,10 @@ mod tests {
 
     impl World {
         async fn start(name: &str) -> Self {
+            Self::start_with(name, crate::controller::Radio::Disabled).await
+        }
+
+        async fn start_with(name: &str, radio: crate::controller::Radio) -> Self {
             let dir = std::env::temp_dir()
                 .join(format!("matter-rs-socket-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
@@ -424,7 +446,7 @@ mod tests {
                     report_interval: Duration::from_secs(60),
                     fabric_label: String::from("matter-rs"),
                     policy: AttestationPolicy::strict(),
-                    radio: crate::controller::Radio::Disabled,
+                    radio,
                     wifi: None,
                     #[cfg(feature = "ble-proxy")]
                     lent: None,
@@ -659,6 +681,59 @@ mod tests {
                 other => panic!("the commissioning ended: {other:?}"),
             }
         }
+    }
+
+    /// What `matter-rs nodes discover` asks: the service says first for how long it
+    /// listens, which is longer where it has Bluetooth, and a window that is given stays.
+    #[tokio::test]
+    async fn a_discovery_that_asks_for_it_is_told_first_how_long_it_listens() {
+        for (name, radio, over, default) in [
+            (
+                "announced-network",
+                crate::controller::Radio::Disabled,
+                "network",
+                5,
+            ),
+            (
+                "announced-bluetooth",
+                crate::controller::Radio::Enabled { adapter: None },
+                "both",
+                15,
+            ),
+        ] {
+            let world = World::start_with(name, radio).await;
+            let mut client = world.connect().await;
+            for (window, seconds) in [(json!(null), default), (json!(7), 7)] {
+                let request =
+                    json!({"v": 1, "op": "discover", "window_s": window, "announce": true});
+                let Reply::Event(event) = client.ask(&request).await else {
+                    panic!("no announcement");
+                };
+                assert_eq!(event, json!({"window_s": seconds, "over": over}));
+                let Reply::Ok(found) = client.reply().await else {
+                    panic!("no answer");
+                };
+                assert_eq!(found["window_s"], seconds, "{found}");
+            }
+            // Who does not ask for it gets the answer alone.
+            let Reply::Ok(found) = client.ask(&json!({"v": 1, "op": "discover"})).await else {
+                panic!("no answer");
+            };
+            assert_eq!(found["window_s"], default, "{found}");
+            world.stop().await;
+        }
+    }
+
+    /// A discovery that is refused announces no time.
+    #[tokio::test]
+    async fn a_refused_discovery_announces_nothing() {
+        let world = World::start("refused-discovery").await;
+        let mut client = world.connect().await;
+        client
+            .send(br#"{"v":1,"op":"discover","over":"bluetooth","announce":true}"#)
+            .await;
+        assert_eq!(client.refusal().await, "bluetooth_unavailable");
+        world.stop().await;
     }
 
     #[tokio::test]

@@ -20,7 +20,7 @@
 //! | `state` | – | the controller's state and capacity |
 //! | `nodes` | – | the list of nodes |
 //! | `node` | `node` | one node with its structure and values |
-//! | `discover` | `window_s`, `discriminator`, `vendor_id`, `product_id`, `over` (all optional) | the commissionable devices found |
+//! | `discover` | `window_s`, `discriminator`, `vendor_id`, `product_id`, `over`, `announce` (all optional) | the commissionable devices found |
 //! | `commission` | `code`, `label` (optional), `exposure` (optional: the members of `expose`), `over` (optional), `wifi` (optional: `ssid`, `password`), `thread` (optional: the name of a Thread network) | `event` lines while it runs, then its end |
 //! | `commissioning` | `id` | the state of a commissioning |
 //! | `cancel` | `id` (optional: the commissioning this connection started) | the state after the request |
@@ -47,7 +47,9 @@
 //! | `expose` | `node`, `topic`, `mirrored`, `set`, `bridged` (all optional: what to change), `expected` (optional: an object with the same members, the settings the change was made for) | the same after the change; refused when the settings are not the expected ones |
 //!
 //! An answer is `{"v":1,"ok":<value>}` or `{"v":1,"error":{"code":..,"message":..,..}}`; a
-//! commissioning in progress sends `{"v":1,"event":<its state>}` lines before its answer.
+//! commissioning in progress sends `{"v":1,"event":<its state>}` lines before its answer. A
+//! discovery with `announce` sends one such line, `{"window_s":..,"over":..}`, before it
+//! listens.
 //!
 //! Nothing here panics on any input: [`parse_request`] and [`parse_reply`] return an error
 //! for every line they cannot use, and a fuzz target feeds both arbitrary bytes. This file
@@ -102,8 +104,13 @@ pub const MAX_CODE_LEN: usize = 256;
 /// The longest label of a node, in characters.
 pub const MAX_LABEL_CHARS: usize = 64;
 
-/// The default time a discovery listens.
+/// The time a discovery listens when the request names none and it searches the network only.
 pub const DEFAULT_DISCOVER_WINDOW: Duration = Duration::from_secs(5);
+
+/// The time a discovery listens when the request names none and it searches over Bluetooth,
+/// alone or next to the network: a device that advertises about once a second is often missed
+/// within the shorter one.
+pub const DEFAULT_BLUETOOTH_DISCOVER_WINDOW: Duration = Duration::from_secs(15);
 
 /// The longest time a discovery listens.
 pub const MAX_DISCOVER_WINDOW: Duration = Duration::from_secs(60);
@@ -424,8 +431,9 @@ pub enum Request {
     Node(u64),
     /// Look for commissionable devices.
     Discover {
-        /// How long to listen.
-        window: Duration,
+        /// How long to listen; the service's default without it, which depends on whether
+        /// it searches over Bluetooth.
+        window: Option<Duration>,
         /// Only devices with this 12-bit discriminator.
         discriminator: Option<u16>,
         /// Only devices of this vendor.
@@ -434,6 +442,9 @@ pub enum Request {
         product_id: Option<u16>,
         /// Where to look; the service's default without it.
         over: Option<Over>,
+        /// Whether the socket says in an event line, before it listens, for how long it
+        /// does.
+        announce: bool,
     },
     /// Commission the device with this pairing code.
     Commission {
@@ -894,13 +905,22 @@ fn seconds(
     min: u64,
     max: Duration,
 ) -> Result<Duration, Failure> {
+    Ok(optional_seconds(object, key, min, max)?.unwrap_or(default))
+}
+
+/// A number of seconds in `min..=max`; `None` when the member is absent or null.
+fn optional_seconds(
+    object: &Map<String, Value>,
+    key: &str,
+    min: u64,
+    max: Duration,
+) -> Result<Option<Duration>, Failure> {
     match optional_number(object, key, max.as_secs())? {
-        None => Ok(default),
         Some(seconds) if seconds < min => Err(invalid(format!(
             "`{key}` must be a whole number from {min} to {}",
             max.as_secs()
         ))),
-        Some(seconds) => Ok(Duration::from_secs(seconds)),
+        seconds => Ok(seconds.map(Duration::from_secs)),
     }
 }
 
@@ -1088,17 +1108,12 @@ pub fn request_from(op: &str, arguments: &Map<String, Value>) -> Result<Request,
         "nodes" => Ok(Request::Nodes),
         "node" => node(arguments).map(Request::Node),
         "discover" => Ok(Request::Discover {
-            window: seconds(
-                arguments,
-                "window_s",
-                DEFAULT_DISCOVER_WINDOW,
-                1,
-                MAX_DISCOVER_WINDOW,
-            )?,
+            window: optional_seconds(arguments, "window_s", 1, MAX_DISCOVER_WINDOW)?,
             discriminator: optional_u16(arguments, "discriminator", MAX_DISCRIMINATOR)?,
             vendor_id: optional_u16(arguments, "vendor_id", u64::from(u16::MAX))?,
             product_id: optional_u16(arguments, "product_id", u64::from(u16::MAX))?,
             over: over(arguments)?,
+            announce: optional_bool(arguments, "announce")?.unwrap_or(false),
         }),
         "commission" => {
             let code = match arguments.get("code") {
@@ -1342,13 +1357,17 @@ pub fn request_line(request: &Request) -> String {
             vendor_id,
             product_id,
             over,
+            announce,
         } => {
             put("op", json!("discover"));
-            put("window_s", json!(window.as_secs()));
+            put("window_s", json!(window.map(|window| window.as_secs())));
             put("discriminator", json!(discriminator));
             put("vendor_id", json!(vendor_id));
             put("product_id", json!(product_id));
             put("over", json!(over.map(Over::name)));
+            if *announce {
+                put("announce", json!(true));
+            }
         }
         Request::Commission {
             code,
@@ -1611,18 +1630,20 @@ mod tests {
             Request::Nodes,
             Request::Node(17),
             Request::Discover {
-                window: Duration::from_secs(5),
+                window: None,
                 discriminator: None,
                 vendor_id: None,
                 product_id: None,
                 over: None,
+                announce: false,
             },
             Request::Discover {
-                window: Duration::from_secs(60),
+                window: Some(Duration::from_secs(60)),
                 discriminator: Some(3840),
                 vendor_id: Some(0xFFF1),
                 product_id: Some(0x8001),
                 over: None,
+                announce: true,
             },
             Request::Commission {
                 code: Secret::new(String::from("34970112332")),
@@ -1696,11 +1717,12 @@ mod tests {
                 wait: Duration::from_secs(240),
             },
             Request::Discover {
-                window: Duration::from_secs(5),
+                window: Some(Duration::from_secs(5)),
                 discriminator: None,
                 vendor_id: None,
                 product_id: None,
                 over: Some(Over::Bluetooth),
+                announce: false,
             },
             Request::Commission {
                 code: Secret::new(String::from("34970112332")),
@@ -1759,13 +1781,26 @@ mod tests {
         assert_eq!(
             parse(r#"{"v":1,"op":"discover"}"#),
             Ok(Request::Discover {
-                window: DEFAULT_DISCOVER_WINDOW,
+                window: None,
                 discriminator: None,
                 vendor_id: None,
                 product_id: None,
                 over: None,
+                announce: false,
             })
         );
+        // A window that is given stays as it is, whatever it is.
+        for seconds in [1, 5, 15, 60] {
+            let line = format!(r#"{{"v":1,"op":"discover","window_s":{seconds}}}"#);
+            assert!(
+                matches!(
+                    parse(&line),
+                    Ok(Request::Discover { window: Some(window), .. })
+                        if window == Duration::from_secs(seconds)
+                ),
+                "{line}"
+            );
+        }
         assert_eq!(
             parse(r#"{"v":1,"op":"remove","node":4}"#),
             Ok(Request::Remove {
