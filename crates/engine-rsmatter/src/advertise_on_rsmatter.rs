@@ -53,9 +53,16 @@ fn engine_with(beacon: &Arc<FakeBeacon>, patience: Patience) -> RsMatterEngine {
     crate::contract_on_rsmatter::engine()
         .with_beacon(Arc::clone(beacon) as Arc<dyn crate::ble::Beacon>)
         .with_advertising_patience(patience)
+        .with_host_network(without_a_network())
 }
 
 #[track_caller]
+/// What says that the host has no network, for a node that is to advertise although the
+/// host of this test run is on one, which the tests need.
+pub(crate) fn without_a_network() -> crate::hostnet::Judge {
+    Arc::new(|| false)
+}
+
 pub(crate) fn wait_until(what: &str, holds: impl Fn() -> bool) {
     let end = Instant::now() + WAIT;
     while !holds() {
@@ -1172,7 +1179,8 @@ mod between_two_nodes {
             let engine = crate::engine::RsMatterEngine::new()
                 .with_radio(Arc::clone(&shared) as Arc<dyn crate::ble::Radio>)
                 .with_beacon(Arc::clone(&shared) as Arc<dyn Beacon>)
-                .with_advertising_patience(patience());
+                .with_advertising_patience(patience())
+                .with_host_network(super::super::without_a_network());
             let fixture = Fixture::around(engine);
             let (node, controller) = started(&fixture, Arc::new(MemoryStorage::new()));
             wait_for_state(&*node, BluetoothAdvertising::Advertising);

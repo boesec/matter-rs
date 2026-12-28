@@ -156,6 +156,8 @@ pub(crate) enum Request {
     PairingInfo(Reply<Result<PairingInfo, Error>>),
     /// What the node does about advertising over Bluetooth.
     BluetoothAdvertising(Reply<Result<BluetoothAdvertising, Error>>),
+    /// What the node says about the Wi-Fi of its host.
+    HostWifi(Reply<Result<matter_rs_engine::HostWifiState, Error>>),
     FactoryReset(Reply<Result<(), Error>>),
     Stop(Reply<Result<(), Error>>),
     /// Ends the node at once and without a word to anybody, as a killed process ends: what a
@@ -203,6 +205,7 @@ impl Request {
             Self::Fabrics(reply) => reply.complete(Err(error)),
             Self::PairingInfo(reply) => reply.complete(Err(error)),
             Self::BluetoothAdvertising(reply) => reply.complete(Err(error)),
+            Self::HostWifi(reply) => reply.complete(Err(error)),
             #[cfg(feature = "controller")]
             Self::Controller(command) => command.fail(error),
             #[cfg(test)]

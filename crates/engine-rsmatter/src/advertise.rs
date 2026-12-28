@@ -7,10 +7,17 @@
 //! Bluetooth Transport Protocol (BTP) in the peripheral role. Everything after that is the
 //! commissioner's choice of transport; the node answers on whichever a message came in.
 //!
-//! **The window decides.** After every poll of the node's jobs the engine thread looks at
+//! **The window and the network of the host decide.** A node whose host has a network is
+//! found there, and is not advertised: the engine thread tells this job with the window
+//! whether the host has one. A commissioner that is connected when the host gets its
+//! network, because it just gave the host that network, is served until it lets go; only
+//! then the node leaves the air.
+//!
+//! After every poll of the node's jobs the engine thread looks at
 //! the commissioning window ([`Advertiser::observe`]) and tells this job when it changed:
 //! opened, closed, or replaced by one with another discriminator, whoever did it. The job
-//! advertises exactly while a window is open, with that window's discriminator, and takes
+//! advertises exactly while a window is open and the host has no network, with that
+//! window's discriminator, and takes
 //! everything off the air when it closes: by a call, by its timeout, because a
 //! commissioning completed or because too many passcodes were wrong. When the node stops,
 //! the job is dropped and what it had on the air goes with it.
@@ -114,7 +121,7 @@ struct Link {
 
 /// Why the node is no longer served on the air as it was.
 enum Ended {
-    /// The window closed, or another one is open now.
+    /// The window closed, another one is open now, or the host has a network.
     Window,
     /// The radio failed.
     Radio(RadioError),
@@ -134,6 +141,8 @@ pub(crate) struct Advertiser {
     links: Cell<u32>,
     /// What the open window makes the node advertise; `None` while no window is open.
     window: Cell<Option<Advertisement>>,
+    /// Whether the host has a network, so that the node is found there.
+    online: Cell<bool>,
     changed: Notification,
     state: Cell<BluetoothAdvertising>,
     /// Set when the node stops: no window is followed any more.
@@ -165,6 +174,7 @@ impl Advertiser {
             peer: Cell::new(None),
             links: Cell::new(0),
             window: Cell::new(None),
+            online: Cell::new(false),
             changed: Notification::new(),
             state: Cell::new(state),
             shut: Cell::new(false),
@@ -193,9 +203,11 @@ impl Advertiser {
         self.peer.get() == Some(address)
     }
 
-    /// Takes note of the commissioning window: `discriminator` is that of the window that
-    /// is open, `None` when none is. Called whenever the node's state may have changed.
-    pub(crate) fn observe(&self, discriminator: Option<u16>) {
+    /// Takes note of the commissioning window and of the network of the host:
+    /// `discriminator` is that of the window that is open, `None` when none is, and
+    /// `online` says whether the host has a network. Called whenever the node's state may
+    /// have changed.
+    pub(crate) fn observe(&self, discriminator: Option<u16>, online: bool) {
         if self.beacon.is_none() || self.shut.get() {
             return;
         }
@@ -204,27 +216,41 @@ impl Advertiser {
             vendor_id: self.vendor_id,
             product_id: self.product_id,
         });
-        if self.window.replace(window) != window {
+        let window_changed = self.window.replace(window) != window;
+        let network_changed = self.online.replace(online) != online;
+        if window_changed || network_changed {
+            // Said at once, not when the job gets to it: a product that asks right after
+            // it closed the window, or after the host got its network, is told that
+            // nothing is advertised.
             if window.is_none() {
-                // Said at once, not when the job gets to it: a product that asks right
-                // after it closed the window is told that nothing is advertised.
                 self.state.set(BluetoothAdvertising::Idle);
+            } else if online && self.peer.get().is_none() {
+                self.state.set(BluetoothAdvertising::NotNeeded);
             }
             self.changed.notify();
         }
+    }
+
+    /// Whether the node is to be on the air with `advertised`: that window is open, and
+    /// the host has no network or a commissioner is being served.
+    fn wanted(&self, advertised: Advertisement) -> bool {
+        self.window.get() == Some(advertised) && (!self.online.get() || self.peer.get().is_some())
     }
 
     /// Takes the node off the air for good, because it stops. The job takes back what it
     /// advertised while the node says goodbye on the network; what is left when the job is
     /// dropped, the radio takes back itself.
     pub(crate) fn shut(&self) {
-        self.observe(None);
+        self.observe(None, self.online.get());
         self.shut.set(true);
     }
 
     fn set_state(&self, state: BluetoothAdvertising) {
-        // A window that closed meanwhile has the last word until the job gets to it.
-        if self.window.get().is_some() || state == BluetoothAdvertising::Idle {
+        // A window that closed meanwhile, or a network the host got meanwhile, has the
+        // last word until the job gets to it.
+        let unwanted =
+            self.window.get().is_none() || (self.online.get() && self.peer.get().is_none());
+        if !unwanted || state == BluetoothAdvertising::Idle {
             self.state.set(state);
         }
     }
@@ -262,6 +288,12 @@ impl Advertiser {
                 self.changed.wait().await;
                 continue;
             };
+            if self.online.get() {
+                // The node is found on the network of its host.
+                self.state.set(BluetoothAdvertising::NotNeeded);
+                self.changed.wait().await;
+                continue;
+            }
             // A window that closes while the radio is asked ends the asking: the future is
             // dropped, and a radio leaves nothing behind then.
             let announced =
@@ -308,9 +340,9 @@ impl Advertiser {
         }
     }
 
-    /// Returns once the window is no longer the one `advertised` is for.
+    /// Returns once the node is no longer to be on the air with `advertised`.
     async fn wait_change(&self, advertised: Advertisement) {
-        while self.window.get() == Some(advertised) {
+        while self.wanted(advertised) {
             self.changed.wait().await;
         }
     }
@@ -333,6 +365,8 @@ impl Advertiser {
                 self.forget_peer();
                 self.set_state(BluetoothAdvertising::Advertising);
                 turned.notify();
+                // Without a commissioner the network of the host has its word again.
+                self.changed.notify();
             }
         };
 
@@ -439,7 +473,7 @@ impl Advertiser {
             loop {
                 match select(Timer::after(self.patience.check), self.changed.wait()).await {
                     Either::Second(()) => {
-                        if self.window.get() != Some(advertised) {
+                        if !self.wanted(advertised) {
                             return Ended::Window;
                         }
                     }

@@ -135,6 +135,39 @@ fn root_clusters_without(attributes: &[AttributeId]) -> &'static [Cluster<'stati
     clusters
 }
 
+/// The clusters of the root endpoint of a node on Wi-Fi, made from `ethernet`, those of the
+/// same node on Ethernet: Network Commissioning is the one for a Wi-Fi interface, in the
+/// same place, and the Ethernet diagnostics are gone. The Wi-Fi diagnostics, which the Root
+/// Node device type leaves to the node, are not served: what they report is the business of
+/// the network service of the host. Built once for each list and kept, as the lists
+/// themselves are.
+#[cfg(feature = "host-wifi")]
+fn root_clusters_on_wifi(ethernet: &'static [Cluster<'static>]) -> &'static [Cluster<'static>] {
+    use rs_matter::dm::clusters::net_comm;
+    use rs_matter::dm::clusters::net_comm::NetworkType;
+
+    static BUILT: Mutex<BTreeMap<usize, &'static [Cluster<'static>]>> = Mutex::new(BTreeMap::new());
+
+    let mut built = BUILT.lock().unwrap_or_else(PoisonError::into_inner);
+    built.entry(ethernet.as_ptr() as usize).or_insert_with(|| {
+        let on_ethernet = net_comm::cluster(NetworkType::Ethernet).id;
+        let diagnostics = decl::ethernet_network_diagnostics::FULL_CLUSTER.id;
+        let clusters: Vec<Cluster<'static>> = ethernet
+            .iter()
+            .filter(|cluster| cluster.id != diagnostics)
+            .cloned()
+            .map(|cluster| {
+                if cluster.id == on_ethernet {
+                    net_comm::cluster(NetworkType::Wifi)
+                } else {
+                    cluster
+                }
+            })
+            .collect();
+        clusters.leak()
+    })
+}
+
 /// The device types of the aggregator endpoint.
 const AGGREGATOR_DEVICE_TYPES: &[DeviceType] = &[DEV_TYPE_AGGREGATOR];
 
@@ -393,6 +426,9 @@ pub(crate) struct Table {
     product: BTreeMap<EndpointId, ProductEndpoint>,
     aggregator_dataver: Dataver,
     shapes: ShapeCache,
+    /// The clusters of the root endpoint while the node is one on Ethernet.
+    #[cfg(feature = "host-wifi")]
+    root_on_ethernet: &'static [Cluster<'static>],
 }
 
 fn new_dataver() -> Dataver {
@@ -418,7 +454,30 @@ impl Table {
             product: BTreeMap::new(),
             aggregator_dataver: new_dataver(),
             shapes: ShapeCache::default(),
+            #[cfg(feature = "host-wifi")]
+            root_on_ethernet: ROOT.clusters,
         }
+    }
+
+    /// Makes the root endpoint that of a node on Wi-Fi, or of a node on Ethernet again.
+    /// Returns whether that changed it.
+    #[cfg(feature = "host-wifi")]
+    pub(crate) fn set_on_wifi(&mut self, wifi: bool) -> bool {
+        let clusters = if wifi {
+            root_clusters_on_wifi(self.root_on_ethernet)
+        } else {
+            self.root_on_ethernet
+        };
+        let Some(root) = self
+            .endpoints
+            .iter_mut()
+            .find(|endpoint| endpoint.id == ROOT.id)
+        else {
+            return false;
+        };
+        let changed = !core::ptr::eq(root.clusters, clusters);
+        root.clusters = clusters;
+        changed
     }
 
     /// The table with these attributes of Basic Information left out of the root endpoint's
@@ -430,6 +489,10 @@ impl Table {
             .find(|endpoint| endpoint.id == ROOT.id)
         {
             root.clusters = root_clusters_without(attributes);
+            #[cfg(feature = "host-wifi")]
+            {
+                self.root_on_ethernet = root.clusters;
+            }
         }
         self
     }

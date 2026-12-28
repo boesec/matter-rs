@@ -1413,6 +1413,17 @@ mod handler;
 #[cfg(all(test, feature = "controller"))]
 mod handshakes_on_rsmatter;
 mod hold;
+#[cfg(feature = "host-wifi")]
+mod host_wifi;
+#[cfg(all(
+    test,
+    feature = "host-wifi",
+    feature = "ble-advertise",
+    feature = "ble-transport"
+))]
+mod host_wifi_on_rsmatter;
+#[cfg(any(feature = "ble-advertise", feature = "host-wifi"))]
+mod hostnet;
 mod matter;
 #[cfg(feature = "groups")]
 mod multicast;

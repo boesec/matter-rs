@@ -38,7 +38,7 @@
 //! otherwise.
 //!
 //! `--bluetooth-advertise` makes the node advertise over Bluetooth while its commissioning
-//! window is open, through the Bluetooth service (`BlueZ`) on the D-Bus at the address `BUS`,
+//! window is open and its host has no network, through the Bluetooth service (`BlueZ`) on the D-Bus at the address `BUS`,
 //! or on the system bus for the word `system`; `--bluetooth-adapter` names the adapter, the
 //! first one otherwise. The pairing codes then name Bluetooth. Both need a build for Linux
 //! with the feature `ble-advertise` and are refused otherwise.

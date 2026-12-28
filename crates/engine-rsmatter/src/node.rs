@@ -182,6 +182,55 @@ pub(crate) struct NodeConfig {
     /// The times of the advertising job.
     #[cfg(feature = "ble-advertise")]
     pub(crate) patience: crate::advertise::Patience,
+    /// What the node sets up the Wi-Fi of its host through, when the product gave it
+    /// something.
+    #[cfg(feature = "host-wifi")]
+    pub(crate) host_wifi: Option<Arc<dyn matter_rs_engine::HostWifi>>,
+    /// What says whether the host has a network, in place of its interfaces.
+    #[cfg(all(test, any(feature = "ble-advertise", feature = "host-wifi")))]
+    pub(crate) host_network: Option<crate::hostnet::Judge>,
+}
+
+/// What the node knows about the network of its host, and what it does about the Wi-Fi of
+/// that host; nothing in a build that has neither.
+struct HostSide {
+    #[cfg(any(feature = "ble-advertise", feature = "host-wifi"))]
+    network: crate::hostnet::HostNetwork,
+    #[cfg(feature = "host-wifi")]
+    wifi: crate::host_wifi::WifiSetup,
+}
+
+impl HostSide {
+    /// What the node says about the Wi-Fi of its host.
+    fn wifi_state(&self) -> matter_rs_engine::HostWifiState {
+        #[cfg(feature = "host-wifi")]
+        {
+            self.wifi.state(&self.network)
+        }
+        #[cfg(not(feature = "host-wifi"))]
+        {
+            matter_rs_engine::HostWifiState::OFF
+        }
+    }
+
+    /// Keeps what the node knows current and does what was asked of the Wi-Fi of the host.
+    /// Never returns.
+    async fn run(&self) -> Result<(), rs_matter::error::Error> {
+        #[cfg(feature = "host-wifi")]
+        {
+            select(self.network.run(), self.wifi.run(&self.network))
+                .coalesce()
+                .await
+        }
+        #[cfg(all(feature = "ble-advertise", not(feature = "host-wifi")))]
+        {
+            self.network.run().await
+        }
+        #[cfg(not(any(feature = "ble-advertise", feature = "host-wifi")))]
+        {
+            core::future::pending().await
+        }
+    }
 }
 
 /// The advertising side of the node; nothing in a build without it.
@@ -310,6 +359,10 @@ fn run_node(
         no_beacon,
         #[cfg(feature = "ble-advertise")]
         patience,
+        #[cfg(feature = "host-wifi")]
+        host_wifi,
+        #[cfg(all(test, any(feature = "ble-advertise", feature = "host-wifi")))]
+        host_network,
     } = config;
     let NodeRole::Bridge { aggregator } = role else {
         return Err(Error::Unsupported {
@@ -317,7 +370,41 @@ fn run_node(
         });
     };
     let attestation = NodeAttestation::from_facade(attestation)?;
-    let interface = interfaces.select(&network)?;
+    // A node that can give its host a network starts on a host without one, and waits
+    // for the interface it will announce itself on.
+    #[cfg(feature = "host-wifi")]
+    let may_wait = host_wifi.is_some();
+    #[cfg(not(feature = "host-wifi"))]
+    let may_wait = false;
+    let interface = match interfaces.select(&network) {
+        Ok(interface) => Some(interface),
+        Err(_) if may_wait => None,
+        Err(error) => return Err(error),
+    };
+    #[cfg(all(test, any(feature = "ble-advertise", feature = "host-wifi")))]
+    let judge = host_network;
+    #[cfg(all(not(test), any(feature = "ble-advertise", feature = "host-wifi")))]
+    let judge = None;
+    let host = HostSide {
+        #[cfg(any(feature = "ble-advertise", feature = "host-wifi"))]
+        network: crate::hostnet::HostNetwork::new(&interfaces, &network, judge),
+        #[cfg(feature = "host-wifi")]
+        wifi: {
+            // Asked once before the node exists: what the backend says decides what the
+            // node is to a commissioner.
+            let probed = host_wifi
+                .as_ref()
+                .map_or(Ok(()), |backend| block_on(backend.probe()));
+            if let (Some(backend), Err(fault)) = (&host_wifi, probed) {
+                log::warn!(
+                    "the Wi-Fi of the host cannot be set up through {}: {fault}",
+                    backend.name()
+                );
+            }
+            crate::host_wifi::WifiSetup::new(host_wifi, probed)
+        },
+    };
+    let host = &host;
 
     // What the product does not say is empty here, and the table takes the attribute off
     // Basic Information where Matter allows that.
@@ -387,24 +474,56 @@ fn run_node(
         matter,
     );
     let rand = crypto.rand().map_err(|e| facade_error(&e.into()))?;
+    #[cfg(not(feature = "host-wifi"))]
+    let system = EthSysHandlerBuilder::new()
+        .netif_diag(&SysNetifs)
+        .build(matter, rand);
+    // The same clusters with the same settings, in rs-matter's chain for a node whose kind
+    // of network is known only while it runs: Network Commissioning works on the Wi-Fi
+    // setup, which answers as rs-matter's Ethernet types do while the node is one on
+    // Ethernet.
+    #[cfg(feature = "host-wifi")]
+    let net_ctl = host.wifi.controller(&host.network);
+    #[cfg(feature = "host-wifi")]
+    let system = rs_matter::dm::endpoints::any_net_handler(
+        matter,
+        &true,
+        &(),
+        &SysNetifs,
+        &(),
+        &net_ctl,
+        &(),
+        host.wifi.networks(),
+        &net_ctl,
+        rs_matter::dm::Async(rs_matter::dm::endpoints::root_handler(
+            matter,
+            &(),
+            crypto.rand().map_err(|e| facade_error(&e.into()))?,
+        )),
+        rand,
+    );
     let data_model = (
         TableMetadata(Rc::clone(&table)),
-        EthSysHandlerBuilder::new()
-            .netif_diag(&SysNetifs)
-            .build(matter, rand)
-            .chain(|endpoint, _| endpoint != ROOT_ENDPOINT_ID, handler),
+        system.chain(|endpoint, _| endpoint != ROOT_ENDPOINT_ID, handler),
     );
-    let (mdns_socket, ipv6_joined) = network::bind_mdns_socket(&network, &interface)
-        .map_err(|e| io_error("binding the mDNS socket", &e))?;
+    let mdns_start = match &interface {
+        Some(interface) => Some(
+            network::bind_mdns_socket(&network, interface)
+                .map_err(|e| io_error("binding the mDNS socket", &e))?,
+        ),
+        None => None,
+    };
+    // The interface the node sends its multicasts on, when it has one and joined there.
+    #[cfg(any(feature = "controller", feature = "groups"))]
+    let scope_at_start = interface
+        .as_ref()
+        .filter(|_| mdns_start.as_ref().is_some_and(|(_, joined)| *joined))
+        .map(|interface| interface.index);
     // The controller's state exists with the node, started or not: it knows which fabric of
     // the table is the controller's, and it takes the reports devices send.
     #[cfg(feature = "controller")]
-    let controller = Controller::new(
-        matter,
-        Arc::clone(&storage),
-        ipv6_joined.then_some(interface.index),
-    )
-    .with_busy_retry(busy_retry);
+    let controller =
+        Controller::new(matter, Arc::clone(&storage), scope_at_start).with_busy_retry(busy_retry);
     #[cfg(feature = "controller")]
     let im = InteractionModel::new_with_reports(
         matter,
@@ -418,6 +537,12 @@ fn run_node(
     #[cfg(not(feature = "controller"))]
     let im = InteractionModel::new(matter, &crypto, &buffers, data_model, &kv, &im_state);
     block_on(im.startup()).map_err(|e| facade_error(&e))?;
+    // What the node is to a commissioner, now that it knows what it holds.
+    #[cfg(feature = "host-wifi")]
+    {
+        host.wifi.settle(&host.network);
+        table.borrow_mut().set_on_wifi(host.wifi.is_on_wifi());
+    }
     // rs-matter's handlers of the Interaction Model and the Secure Channel, behind the door
     // that keeps session starts from taking every responder.
     let handlers = DefaultResponder::new(&im);
@@ -430,8 +555,13 @@ fn run_node(
 
     let matter_socket: Async<UdpSocket> = network::register(matter_socket)
         .map_err(|e| io_error("registering the Matter socket", &e))?;
-    let mdns_socket: Async<UdpSocket> =
-        network::register(mdns_socket).map_err(|e| io_error("registering the mDNS socket", &e))?;
+    let mdns_start = match mdns_start {
+        Some((socket, joined)) => Some((
+            network::register(socket).map_err(|e| io_error("registering the mDNS socket", &e))?,
+            joined,
+        )),
+        None => None,
+    };
     #[cfg(feature = "ble-transport")]
     let bluetooth = Bluetooth::new(radio, bluetooth_scan_time);
     #[cfg(feature = "ble-advertise")]
@@ -474,7 +604,11 @@ fn run_node(
     // them. Nobody knows those of any other node.
     let hold = Hold::new(own_fabrics(matter, side.hidden_fabric()) > 0);
     log::info!(
-        "node started on {interface}, port {}, {} fabric(s)",
+        "node started on {}, port {}, {} fabric(s)",
+        interface.as_ref().map_or_else(
+            || String::from("a host without a network"),
+            ToString::to_string
+        ),
         port,
         own_fabrics(matter, side.hidden_fabric()),
     );
@@ -522,16 +656,26 @@ fn run_node(
     // The addresses of the node's groups are joined on the interface the node announces
     // itself on, and move with it. A build without groups joins none: rs-matter never asks.
     #[cfg(feature = "groups")]
-    let group_addresses =
-        GroupAddresses::new(&matter_socket, port, ipv6_joined.then_some(interface.index));
+    let group_addresses = GroupAddresses::new(&matter_socket, port, scope_at_start);
     #[cfg(feature = "groups")]
     let multicast = &group_addresses;
     #[cfg(not(feature = "groups"))]
     let multicast = &matter_socket;
     let mut transport = pin!(matter.run(&crypto, matter_send, matter_receive, multicast));
     let mdns_job = async {
-        let mut watch = AddressWatch::new(network.clone(), interfaces, interface);
-        let (mut socket, mut ipv6_joined) = (mdns_socket, ipv6_joined);
+        let (mut watch, mut socket, mut ipv6_joined) = match (interface, mdns_start) {
+            (Some(interface), Some((socket, joined))) => (
+                AddressWatch::new(network.clone(), interfaces, interface),
+                socket,
+                joined,
+            ),
+            // A host without a network: nothing is announced until it has one.
+            _ => {
+                let mut watch = AddressWatch::waiting(network.clone(), interfaces);
+                let (socket, joined) = address_change(&network, &mut watch).await;
+                (watch, socket, joined)
+            }
+        };
         // The responder borrows the addresses it announces, so it ends with them and another
         // one takes over: it announces everything at once, and rs-matter gives it the lookups
         // the last one was asked for. Sessions and subscriptions are none of its business;
@@ -595,21 +739,34 @@ fn run_node(
         let hidden = side.hidden_fabric();
         keep.check(&im, matter, hidden);
         let (snapshot, _discriminator) = snapshot(matter, hidden);
-        // The node is on the air exactly while a window is open, whoever opened it.
+        // A host that got or lost its network makes another node of this one, when it
+        // can be given a Wi-Fi: every client is told that the root endpoint changed.
+        #[cfg(feature = "host-wifi")]
+        if host.wifi.settle(&host.network) && table.borrow_mut().set_on_wifi(host.wifi.is_on_wifi())
+        {
+            im.notify_endpoint_changed(ROOT_ENDPOINT_ID);
+            if let Err(error) = im.bump_configuration_version() {
+                log::warn!("configuration version not bumped: {error:?}");
+            }
+        }
+        // The node is on the air exactly while a window is open, whoever opened it, and
+        // its host has no network.
         #[cfg(feature = "ble-advertise")]
-        air.observe(_discriminator);
+        air.observe(_discriminator, host.network.online());
         snapshot
     });
     let mut service = pin!(service_loop(
         shared, &im, matter, &crypto, &kv, &table, &index, &identity, &hold, &changes, &side, &air,
-        stop_reply
+        host, stop_reply
     ));
     #[cfg(not(feature = "ble-advertise"))]
-    let mut side_jobs = pin!(side.run(&kv));
+    let side_only = side.run(&kv);
     // The advertising runs beside the controller's jobs: it is no part of what the node
     // is held back from, because nobody is answered over it before the transport runs.
     #[cfg(feature = "ble-advertise")]
-    let mut side_jobs = pin!(select(side.run(&kv), air.run(matter)).coalesce());
+    let side_only = select(side.run(&kv), air.run(matter)).coalesce();
+    // So does what the node knows and does about the network of its host.
+    let mut side_jobs = pin!(select(side_only, host.run()).coalesce());
     // While the node is held back none of rs-matter's jobs runs: it announces nothing, resumes
     // no subscription and takes no datagram. What a controller sends meanwhile waits in the
     // socket and is answered as soon as the node is released. The requests of the product are
@@ -925,6 +1082,7 @@ async fn service_loop<C, G, B, T, K, R, O, S, const NS: usize, const NE: usize>(
     changes: &ChangeWatch<'_, O>,
     side: &S,
     air: &OnAir,
+    host: &HostSide,
     stop_reply: &mut Option<Reply<Result<(), Error>>>,
 ) -> Result<(), rs_matter::error::Error>
 where
@@ -962,7 +1120,7 @@ where
             }
             other => {
                 handle_request(
-                    other, shared, im, matter, kv, table, index, identity, side, air,
+                    other, shared, im, matter, kv, table, index, identity, side, air, host,
                 )
                 .await;
             }
@@ -1042,6 +1200,7 @@ async fn handle_request<C, B, T, K, R, S, const NS: usize, const NE: usize>(
     identity: &NodeIdentity,
     side: &S,
     air: &OnAir,
+    host: &HostSide,
 ) where
     C: Crypto,
     B: ByteBuffers,
@@ -1162,6 +1321,7 @@ async fn handle_request<C, B, T, K, R, S, const NS: usize, const NE: usize>(
             }));
         }
         Request::BluetoothAdvertising(reply) => reply.complete(Ok(advertising(air))),
+        Request::HostWifi(reply) => reply.complete(Ok(host.wifi_state())),
         Request::FactoryReset(reply) => {
             log::info!("factory reset");
             let result = matter

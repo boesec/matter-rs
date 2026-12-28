@@ -97,7 +97,7 @@ struct RsMatterUnderTest {
 
 /// An engine shared between the suite, which owns it as a `Box<dyn Engine>`, and the
 /// [`RsMatterUnderTest`] that reads through it.
-struct SharedEngine(Arc<RsMatterEngine>);
+pub(crate) struct SharedEngine(pub(crate) Arc<RsMatterEngine>);
 
 impl Engine for SharedEngine {
     fn start(
@@ -155,26 +155,59 @@ impl EngineUnderTest for RsMatterUnderTest {
             .data_version(endpoint, cluster)
     }
 
+    #[cfg(all(
+        feature = "host-wifi",
+        feature = "ble-advertise",
+        feature = "ble-transport"
+    ))]
+    fn host_wifi(&self) -> Option<matter_rs_engine::contract::HostWifiFixture> {
+        Some(crate::host_wifi_on_rsmatter::fixture(|engine| {
+            *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(engine));
+        }))
+    }
+
     #[cfg(feature = "ble-advertise")]
     fn advertising(&self) -> Option<matter_rs_engine::contract::AdvertisingFixture> {
         let beacon = crate::beacon_fake::FakeBeacon::new();
+        // The host of the fixture has no network until the suite gives it one; the host of
+        // the test run has one all along.
+        let connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let judge = Arc::clone(&connected);
         let engine = Arc::new(
             engine()
                 .with_endpoint_capacity(8)
                 .with_beacon(Arc::clone(&beacon) as Arc<dyn crate::ble::Beacon>)
-                .with_advertising_patience(crate::advertise_on_rsmatter::short_patience()),
+                .with_advertising_patience(crate::advertise_on_rsmatter::short_patience())
+                .with_interfaces(quick_looks())
+                .with_host_network(Arc::new(move || {
+                    judge.load(std::sync::atomic::Ordering::SeqCst)
+                })),
         );
         *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&engine));
         Some(matter_rs_engine::contract::AdvertisingFixture {
             engine: Box::new(SharedEngine(engine)),
-            air: Box::new(OnAir(beacon)),
+            air: Box::new(OnAir(beacon, connected)),
         })
     }
 }
 
 /// The fake beacon as the suite looks at it.
 #[cfg(feature = "ble-advertise")]
-struct OnAir(Arc<crate::beacon_fake::FakeBeacon>);
+struct OnAir(
+    Arc<crate::beacon_fake::FakeBeacon>,
+    Arc<std::sync::atomic::AtomicBool>,
+);
+
+/// The interfaces of this host, looked at often enough for a test that changes what the
+/// host says about its network.
+#[cfg(feature = "ble-advertise")]
+pub(crate) fn quick_looks() -> crate::addresses::Interfaces {
+    crate::addresses::Interfaces {
+        interval: Duration::from_millis(100),
+        offline_interval: Duration::from_millis(100),
+        ..crate::addresses::Interfaces::default()
+    }
+}
 
 #[cfg(feature = "ble-advertise")]
 impl matter_rs_engine::contract::AirUnderTest for OnAir {
@@ -192,7 +225,9 @@ impl matter_rs_engine::contract::AirUnderTest for OnAir {
         self.0.plug();
     }
 
-    fn set_host_network(&self, _connected: bool) {}
+    fn set_host_network(&self, connected: bool) {
+        self.1.store(connected, std::sync::atomic::Ordering::SeqCst);
+    }
 
     fn names_bluetooth(&self, qr_text: &str) -> bool {
         crate::advertise_on_rsmatter::found_over(qr_text)

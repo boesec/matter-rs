@@ -56,6 +56,17 @@ ble = ["ble-transport", "rs-matter/zbus", "dep:futures-lite", "dep:zruntime"]
 # same connection the feature `ble` uses for the controller's radio. Off by default: a build
 # without it contains nothing of it, and a node that is given no beacon is what it was.
 ble-advertise = ["rs-matter/zbus", "dep:futures-lite", "dep:zruntime"]
+# The node sets up the Wi-Fi of its host: while the host has no network, the node describes
+# itself as a node on Wi-Fi, and what a commissioner that reached it over Bluetooth hands it
+# goes to the backend the product gave the engine (`matter_rs_engine::HostWifi`). It brings
+# no backend and no new dependency. Off by default: a build without it has rs-matter's own
+# Ethernet handlers on its root endpoint, as ever, and a node that is given no backend is a
+# node on Ethernet in a build with it.
+host-wifi = []
+# The backend for hosts whose network is run by NetworkManager, over D-Bus with `zbus`, the
+# same connection code the Bluetooth features use. Linux only: elsewhere it adds no backend.
+# Off by default, so that a build without it links no D-Bus code.
+host-wifi-nm = ["host-wifi", "rs-matter/zbus", "dep:futures-lite", "dep:zruntime"]
 
 [dependencies]
 matter-rs-engine = { workspace = true, features = ["std"] }

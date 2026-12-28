@@ -344,7 +344,8 @@ impl Light {
         Self::built_on(
             RsMatterEngine::new()
                 .with_beacon(beacon)
-                .with_advertising_patience(patience),
+                .with_advertising_patience(patience)
+                .with_host_network(crate::advertise_on_rsmatter::without_a_network()),
             identity("light"),
             Arc::new(MemoryStorage::new()),
             false,

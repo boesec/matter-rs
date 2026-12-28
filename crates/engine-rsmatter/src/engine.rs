@@ -81,6 +81,10 @@ pub struct RsMatterEngine {
     no_beacon: Option<matter_rs_engine::BluetoothFault>,
     #[cfg(feature = "ble-advertise")]
     patience: crate::advertise::Patience,
+    #[cfg(feature = "host-wifi")]
+    host_wifi: Option<Arc<dyn matter_rs_engine::HostWifi>>,
+    #[cfg(all(test, any(feature = "ble-advertise", feature = "host-wifi")))]
+    host_network: Option<crate::hostnet::Judge>,
     inner: Mutex<Inner>,
 }
 
@@ -121,6 +125,10 @@ impl RsMatterEngine {
             no_beacon: None,
             #[cfg(feature = "ble-advertise")]
             patience: crate::advertise::Patience::default(),
+            #[cfg(feature = "host-wifi")]
+            host_wifi: None,
+            #[cfg(all(test, any(feature = "ble-advertise", feature = "host-wifi")))]
+            host_network: None,
             inner: Mutex::new(Inner {
                 shared: None,
                 thread: None,
@@ -189,6 +197,28 @@ impl RsMatterEngine {
     pub fn without_beacon(mut self, why: matter_rs_engine::BluetoothFault) -> Self {
         self.beacon = None;
         self.no_beacon = Some(why);
+        self
+    }
+
+    /// Makes the node set up the Wi-Fi of its host through `backend`: while the host has no
+    /// network, the node describes itself as a node on Wi-Fi without a network and starts
+    /// even when there is no interface to announce itself on, and a commissioner that
+    /// reaches it over Bluetooth can scan, hand it a network and have the host join. While
+    /// the host has a network that no commissioner gave it, and without a backend, the
+    /// node is the node on Ethernet it always was. See
+    /// [`HostWifi`](matter_rs_engine::HostWifi) and [`Running::host_wifi`].
+    #[cfg(feature = "host-wifi")]
+    #[must_use]
+    pub fn with_host_wifi(mut self, backend: Arc<dyn matter_rs_engine::HostWifi>) -> Self {
+        self.host_wifi = Some(backend);
+        self
+    }
+
+    /// Lets `judge` say whether the host has a network, in place of its interfaces. For
+    /// in-process tests, whose host is on a network that they need.
+    #[cfg(all(test, feature = "ble-advertise"))]
+    pub(crate) fn with_host_network(mut self, judge: crate::hostnet::Judge) -> Self {
+        self.host_network = Some(judge);
         self
     }
 
@@ -393,6 +423,10 @@ impl Engine for RsMatterEngine {
                     no_beacon: self.no_beacon,
                     #[cfg(feature = "ble-advertise")]
                     patience: self.patience,
+                    #[cfg(feature = "host-wifi")]
+                    host_wifi: self.host_wifi.clone(),
+                    #[cfg(all(test, any(feature = "ble-advertise", feature = "host-wifi")))]
+                    host_network: self.host_network.clone(),
                 };
                 let thread_shared = Arc::clone(&shared);
                 let thread = thread::Builder::new()
@@ -628,6 +662,10 @@ impl Running for RunningNode {
 
     fn bluetooth_advertising(&self) -> BoxFuture<'_, Result<BluetoothAdvertising, Error>> {
         self.request(Request::BluetoothAdvertising)
+    }
+
+    fn host_wifi(&self) -> BoxFuture<'_, Result<matter_rs_engine::HostWifiState, Error>> {
+        self.request(Request::HostWifi)
     }
 
     fn factory_reset(&self) -> BoxFuture<'_, Result<(), Error>> {
