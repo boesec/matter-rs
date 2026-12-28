@@ -127,15 +127,15 @@ Every error has the same shape; `error` is a stable code, `message` is for peopl
 | `400` | `bad_request` (the body is not UTF-8 text or cannot be read), `invalid_request` (an id in the path, the body or a member of it is unusable), `confirmation_missing` (the removal of an administrator without its vendor id and fabric id) |
 | `401` | `unauthorized` |
 | `403` | `token_required`, `not_local`, `host_not_allowed` |
-| `404`, `405` | `not_found`, `no_devices_file` (the configuration names none), `method_not_allowed`, `pairing_code_unknown`, `unknown_node`, `unknown_commissioning`, `unknown_admin` |
-| `409` | `radio_not_enabled` (no lent Bluetooth radios are accepted), `no_free_fabric` (no place for a further fabric), `reload_refused` (the reloaded file needs more endpoints than the node runs with), `not_controller_mode`, `commissioning_in_progress`, `too_many_nodes`, `window_already_open`, `no_window_open`, `own_fabric`, `admin_changed`, `topic_taken` (another node has the topic name) |
+| `404`, `405` | `not_found`, `no_devices_file` (the configuration names none), `method_not_allowed`, `pairing_code_unknown`, `unknown_node`, `unknown_commissioning`, `unknown_admin`, `unknown_group`, `unknown_member` |
+| `409` | `radio_not_enabled` (no lent Bluetooth radios are accepted), `no_free_fabric` (no place for a further fabric), `reload_refused` (the reloaded file needs more endpoints than the node runs with), `not_controller_mode`, `commissioning_in_progress`, `too_many_nodes`, `window_already_open`, `no_window_open`, `own_fabric`, `admin_changed`, `topic_taken` (another node, or another group, has the topic name), `too_many_groups`, `group_full`, `groups_not_enabled` (the record of the groups cannot be read) |
 | `412` | `config_changed`, `devices_file_changed`, `exposure_changed` (the answer carries the current `ETag`) |
 | `413` | `body_too_large` |
-| `422` | `invalid_config`, `invalid_devices_file` (with `diagnostics`), `invalid_pairing_code`, `network_credentials_missing` (a device needs a network and none was given) |
+| `422` | `invalid_config`, `invalid_devices_file` (with `diagnostics`), `invalid_pairing_code`, `network_credentials_missing` (a device needs a network and none was given), `no_groups_cluster` (the endpoint serves no groups) |
 | `428` | `if_match_required` |
 | `500` | `config_unreadable`, `config_not_shown`, `config_not_written`, `devices_file_unreadable`, `devices_file_not_shown`, `devices_file_not_written`, `internal`, `storage` (the controller could not write its state) |
 | `502` | `device_refused` (a device of the controller answered and refused), `network_refused` (a device could not join the network it was given) |
-| `503` | `pairing_code_unavailable`, `window_unavailable`, `reload_unavailable`, `controller_unavailable`, `stopping`, `busy`, `bluetooth_unavailable` (with `reason`: Bluetooth was asked for alone and cannot be used), `too_many_radios` (as many machines as may lend their Bluetooth radio are connected) |
+| `503` | `pairing_code_unavailable`, `window_unavailable`, `reload_unavailable`, `controller_unavailable`, `stopping`, `busy`, `bluetooth_unavailable` (with `reason`: Bluetooth was asked for alone and cannot be used), `too_many_radios` (as many machines as may lend their Bluetooth radio are connected), `network_unavailable` (no interface to send a group message on) |
 | `504` | `timeout` (the controller did not answer in time), `node_unreachable` (a device of the controller did not answer), `device_not_found` (no device with the pairing code's discriminator answered) |
 
 Error messages and diagnostics never contain a secret.
@@ -481,6 +481,42 @@ build without the feature has no such routes (`404`).
 - **A controller that is not running** (`state` is `failed`) answers every other route
   `503 controller_unavailable` with the reason. The bridge and the rest of the API are not
   affected.
+
+### Groups
+
+A build with the Cargo feature `groups` (in the default build) also serves the
+[groups of the controller](controller.md#groups) under `/controller/groups`: the same
+operations as `matter-rs groups`, carried out by the same code. **Every one of these routes
+needs the token.** A build without the feature has no such routes (`404`).
+
+| Method and path | Answer |
+|---|---|
+| `GET /controller/groups` | `groups` (each as below), `max_groups` and `max_members` |
+| `POST /controller/groups` | Body: `{"name": <text, up to 64 characters>, "topic": <name, optional>, "set": <bool, optional>}`. Creates a group without members and answers it |
+| `GET /controller/groups/{group}` | One group: `group` (the id), `name`, `topic`, `set`, its `members` (`node`, `endpoint`, `state`, `reason`, and `kind` for a refused one), how many are `done`, `pending` and `refused`, and the devices that still have to drop it (`leaving`: `node`, `endpoints`) |
+| `PATCH /controller/groups/{group}` | Body: any of `{"name": <text>, "topic": <name>, "set": <bool>}`; what is absent stays. No device is concerned. Answers the group |
+| `DELETE /controller/groups/{group}?confirm=true` | Deletes the group: every member device drops it. Without `confirm=true` nothing happens (`400 confirmation_missing`). `wait_s` as below. Answers `group`, `deleted` and `leaving` |
+| `POST /controller/groups/{group}/members` | Body: `{"node": <id>, "endpoint": <number, optional>, "wait_s": <seconds, optional>}`. Makes the endpoint a member; without `endpoint` every endpoint of the node that serves the Groups cluster. Answers the group |
+| `DELETE /controller/groups/{group}/members/{node}` | Query `endpoint` (optional) and `wait_s`. Takes the endpoint, or every member endpoint of the node, out of the group; the group gets a new key. Answers the group |
+| `POST /controller/groups/{group}/send` | Body: `{"command": "on" \| "off" \| "toggle"}` or `{"command": "level", "level": <1 to 254>}`. Sends the command to the group: `group`, `command`, `result` (always `"sent"`) and `not_ready`, the members that do not have the group now |
+
+- `{group}` is the id of the group or its topic name.
+- **`wait_s`** (default 15, 0 to 120) is how many seconds the answer may wait for the devices to
+  be asked. The answer carries the state reached by then; a member whose device is off, or
+  slower than that, is `pending` with the `reason`, and the controller goes on by itself. See
+  [Done, pending, refused](controller.md#done-pending-refused).
+- **A member's `state`** is `done`, `pending` or `refused`; a refused one has a `kind`:
+  `no-groups`, `no-room` or `refused`. An endpoint that is known to have no Groups cluster is
+  refused at the request (`422 no_groups_cluster`) and the group is not changed.
+- **`sent` is all a command can say**: nobody answers a message for a group. What the devices
+  did is in their nodes (`GET /controller/nodes/{node}`) once they report it.
+- **The keys of the groups** are in no answer, no error and no log line.
+- Errors of these routes: `404 unknown_group`, `404 unknown_member` (a removal of what is no
+  member), `404 unknown_node`, `409 too_many_groups`, `409 group_full`, `409 topic_taken`
+  (another group has the topic name), `409 groups_not_enabled` (the record of the groups cannot
+  be read; `message` says why), `422 no_groups_cluster`, `503 network_unavailable` (the
+  controller has no interface to send a group message on), `503 busy` (more than 16 commands
+  for groups wait).
 
 ### A lent Bluetooth radio
 
