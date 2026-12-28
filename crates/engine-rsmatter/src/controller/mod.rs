@@ -37,6 +37,9 @@ use matter_rs_engine::{
     WriteResult,
 };
 
+#[cfg(feature = "groups")]
+use matter_rs_engine::{GroupCommand, GroupId, GroupKey};
+
 use crate::channel::{Reply, Request, Shared};
 
 pub(crate) mod admin;
@@ -47,6 +50,8 @@ pub(crate) mod commission;
 pub(crate) mod discovery;
 pub(crate) mod fabric;
 pub(crate) mod gate;
+#[cfg(feature = "groups")]
+pub(crate) mod groups;
 pub(crate) mod interact;
 #[cfg(feature = "ble-transport")]
 pub(crate) mod network_setup;
@@ -418,6 +423,21 @@ pub(crate) enum Command {
         reply: Reply<Result<SubscriptionId, Error>>,
     },
     Unsubscribe(SubscriptionId, Reply<Result<(), Error>>),
+    /// Keeps the key of a group with the controller's fabric.
+    #[cfg(feature = "groups")]
+    SetGroupKey {
+        group: GroupId,
+        key: GroupKey,
+        reply: Reply<Result<(), Error>>,
+    },
+    /// Sends a command to a group.
+    #[cfg(feature = "groups")]
+    InvokeGroup {
+        group: GroupId,
+        command: GroupCommand,
+        fields: Value,
+        reply: Reply<Result<(), Error>>,
+    },
     Stop(Reply<Result<(), Error>>),
 }
 
@@ -446,6 +466,10 @@ impl Command {
             Self::Write { reply, .. } => reply.complete(Err(error)),
             Self::Invoke { reply, .. } => reply.complete(Err(error)),
             Self::Subscribe { reply, .. } => reply.complete(Err(error)),
+            #[cfg(feature = "groups")]
+            Self::SetGroupKey { reply, .. } | Self::InvokeGroup { reply, .. } => {
+                reply.complete(Err(error));
+            }
         }
     }
 }
@@ -615,6 +639,26 @@ impl ControllerRunning for ControllerHandle {
             command,
             fields,
             timed,
+            reply,
+        })
+    }
+
+    #[cfg(feature = "groups")]
+    fn set_group_key(&self, group: GroupId, key: GroupKey) -> BoxFuture<'_, Result<(), Error>> {
+        self.command(|reply| Command::SetGroupKey { group, key, reply })
+    }
+
+    #[cfg(feature = "groups")]
+    fn invoke_group(
+        &self,
+        group: GroupId,
+        command: GroupCommand,
+        fields: Value,
+    ) -> BoxFuture<'_, Result<(), Error>> {
+        self.command(|reply| Command::InvokeGroup {
+            group,
+            command,
+            fields,
             reply,
         })
     }

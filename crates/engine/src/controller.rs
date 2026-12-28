@@ -115,6 +115,23 @@
 //!   [`ControllerRunning::remove_fabric`] takes another administrator's fabric off the node;
 //!   the controller's own is refused with [`Error::OwnFabric`], because leaving a node is
 //!   [`ControllerRunning::decommission`].
+//! - **A command for a group is sent, not answered.** [`ControllerRunning::invoke_group`]
+//!   sends one command to every member of a group of the controller's fabric, in one message
+//!   that goes out by IPv6 multicast on the interface the node uses. Nobody answers a
+//!   message for a group, so `Ok` says that the message was given to the node's network side
+//!   and nothing else: not that a device received it, and not that a device carried the
+//!   command out. A
+//!   product that needs to know reads or subscribes to the devices. A node without a network
+//!   that reaches a group is [`Error::NetworkUnavailable`].
+//! - **The key of a group is given once, and never shown.** The controller can send to a
+//!   group only with the group's key, which [`ControllerRunning::set_group_key`] gives it.
+//!   The key is kept with the controller's fabric in the node's storage: it survives a
+//!   restart, and it goes with the fabric when that is lost. A group without a key is
+//!   [`Error::UnknownGroup`]. The key travels as a [`Secret`]; no engine logs it or hands it
+//!   back. Giving the key to the devices of the group, and making their endpoints members,
+//!   is the product's part, done with [`ControllerRunning::invoke`] and
+//!   [`ControllerRunning::write`] on the devices' Group Key Management, Groups and Access
+//!   Control clusters.
 //! - **The controller names only its own fabric.**
 //!   [`ControllerRunning::update_fabric_label`] sets the label the node keeps for the
 //!   controller's fabric, which other administrators see; a node that refuses it keeps the
@@ -131,8 +148,8 @@ use core::time::Duration;
 use crate::engine::{BoxFuture, StopReason, Window};
 use crate::error::Error;
 use crate::id::{
-    AttributeId, ClusterId, CommandId, DeviceTypeId, EndpointId, EventId, FabricIndex, NodeId,
-    ProductId, SubscriptionId, VendorId,
+    AttributeId, ClusterId, CommandId, DeviceTypeId, EndpointId, EventId, FabricIndex, GroupId,
+    NodeId, ProductId, SubscriptionId, VendorId,
 };
 use crate::secret::Secret;
 use crate::status::Status;
@@ -408,6 +425,58 @@ pub trait ControllerRunning: Send + Sync {
         fields: Value,
         timed: Option<Duration>,
     ) -> BoxFuture<'_, Result<InvokeResult, Error>>;
+
+    /// Gives the controller the key of `group`, so that it can send to the group. The key is
+    /// kept with the controller's fabric in the node's storage and replaces the one the
+    /// group had; giving the same key again changes nothing. The devices of the group are
+    /// not told: they get the key from the product.
+    ///
+    /// The default is an engine that sends to no group.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] by an engine that sends to no group,
+    /// [`Error::InvalidRequest`] for group 0 or key set 0 (which is the fabric's own key),
+    /// [`Error::CapacityExceeded`] when the fabric has no room for one more group or key set,
+    /// or cannot be stored with it (then nothing changed), [`Error::FabricMissing`] while the
+    /// controller's fabric is missing on its node, [`Error::NotRunning`] after `stop`.
+    fn set_group_key(&self, group: GroupId, key: GroupKey) -> BoxFuture<'_, Result<(), Error>> {
+        let _ = (group, key);
+        Box::pin(async {
+            Err(Error::Unsupported {
+                operation: "commands for groups",
+            })
+        })
+    }
+
+    /// Sends `command` with `fields` as its fields ([`Value::Null`] when it has none) to
+    /// every member of `group`: one message by IPv6 multicast, on the interface the node
+    /// uses. It resolves when the message was given to the node's network side; what goes
+    /// wrong after that is logged, not reported. No device answers a command for a group, so
+    /// `Ok` never says that a device received it or carried it out.
+    ///
+    /// The default is an engine that sends to no group.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] by an engine that sends to no group, [`Error::UnknownGroup`]
+    /// when the controller has no key for the group
+    /// ([`set_group_key`](ControllerRunning::set_group_key)), [`Error::NetworkUnavailable`]
+    /// when the node has no network that reaches a group, [`Error::FabricMissing`] while the
+    /// controller's fabric is missing on its node, [`Error::NotRunning`] after `stop`.
+    fn invoke_group(
+        &self,
+        group: GroupId,
+        command: GroupCommand,
+        fields: Value,
+    ) -> BoxFuture<'_, Result<(), Error>> {
+        let _ = (group, command, fields);
+        Box::pin(async {
+            Err(Error::Unsupported {
+                operation: "commands for groups",
+            })
+        })
+    }
 
     /// Subscribes to attributes and events of `node`: one attempt, no retry.
     ///
@@ -1462,6 +1531,46 @@ impl CommandPath {
     }
 }
 
+/// A command for a group: the cluster and the command. A group names the endpoints, so the
+/// command names none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GroupCommand {
+    /// The cluster.
+    pub cluster: ClusterId,
+    /// The command in the cluster.
+    pub command: CommandId,
+}
+
+impl GroupCommand {
+    /// A command for a group.
+    #[must_use]
+    pub const fn new(cluster: ClusterId, command: CommandId) -> Self {
+        Self { cluster, command }
+    }
+}
+
+/// The length of the key of a group, in bytes.
+pub const GROUP_KEY_LEN: usize = 16;
+
+/// The key of a group: one epoch key of a group key set, as the Group Key Management cluster
+/// of the group's devices has it. The messages for the group are encrypted with a key derived
+/// from it, so the controller and the devices must hold the same one.
+///
+/// The key is a [`Secret`]: the `Debug` output of this type does not show it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupKey {
+    /// The id of the group key set the key belongs to; never 0, which is the fabric's own
+    /// key set. Groups that name the same key set share its key: the last key given for a
+    /// key set is the key of all of them.
+    pub key_set: u16,
+    /// The epoch key.
+    pub epoch_key: Secret<[u8; GROUP_KEY_LEN]>,
+    /// When the key becomes valid, in microseconds since the Matter epoch, as the devices
+    /// were told. A controller has one key per key set, so it sends with this key whatever
+    /// the time is.
+    pub epoch_start: u64,
+}
+
 /// What a device reported for one attribute.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AttributeReport {
@@ -1704,7 +1813,8 @@ pub enum ControllerEvent {
         error: Error,
     },
     /// The controller's fabric is in the fabric table of its node again, the same fabric as
-    /// before: its nodes are reached again. Subscribing again is the product's part.
+    /// before: its nodes are reached again. Subscribing again is the product's part, and so
+    /// is giving the keys of its groups again ([`ControllerRunning::set_group_key`]).
     FabricRestored,
     /// The controller stopped; no further event follows.
     Stopped(StopReason),
@@ -1736,8 +1846,9 @@ mod tests {
     use super::{
         AttestationFinding, AttestationFindingKind, AttestationPolicy, AttributePath,
         Commissionable, CommissionableFilter, CommissioningStep, ConcreteAttributePath,
-        ConcreteEventPath, ControllerCapabilities, Discriminator, EventPath, InvokeResult,
-        MAX_WINDOW_TIMEOUT, MIN_WINDOW_TIMEOUT, Medium, OpenedWindow, PairingTarget, PeerStatus,
+        ConcreteEventPath, ControllerCapabilities, Discriminator, EventPath, GROUP_KEY_LEN,
+        GroupKey, InvokeResult, MAX_WINDOW_TIMEOUT, MIN_WINDOW_TIMEOUT, Medium, OpenedWindow,
+        PairingTarget, PeerStatus,
     };
     use super::{
         BluetoothFault, BluetoothState, CommissioningOptions, MAX_THREAD_DATASET_LEN,
@@ -2065,6 +2176,20 @@ mod tests {
             !by_product.fits(&device),
             "a device without a product id fits no product filter"
         );
+    }
+
+    #[test]
+    fn group_key_debug_does_not_show_the_key() {
+        let key = GroupKey {
+            key_set: 0x01A5,
+            epoch_key: Secret::new([0xD7; GROUP_KEY_LEN]),
+            epoch_start: 1,
+        };
+        let shown = format!("{key:?} {key:#?}");
+        assert!(shown.contains(crate::REDACTED), "{shown}");
+        for rendering in ["d7", "D7", "215"] {
+            assert!(!shown.contains(rendering), "{shown}");
+        }
     }
 
     #[test]

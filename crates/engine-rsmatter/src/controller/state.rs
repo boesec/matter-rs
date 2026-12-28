@@ -1535,6 +1535,33 @@ where
                 Err(Error::UnknownSubscription(id))
             });
         }
+        #[cfg(feature = "groups")]
+        Command::SetGroupKey { group, key, reply } => {
+            let set = controller
+                .fabric_index()
+                .and_then(|fabric| super::groups::set_key(link.matter, kv, fabric, group, &key));
+            reply.complete(set);
+        }
+        #[cfg(feature = "groups")]
+        Command::InvokeGroup {
+            group,
+            command,
+            fields,
+            reply,
+        } => {
+            // The exchange is opened here, where the storage is at hand; the message is
+            // sent by a task, because it may wait for the node's send buffer.
+            let opened = controller
+                .fabric_index()
+                .and_then(|fabric| super::groups::open(link, kv, fabric, group));
+            match opened {
+                Err(error) => reply.complete(Err(error)),
+                Ok(exchange) => ctx.tasks.spawn(0, async move {
+                    let sent = super::groups::send(exchange, command, &fields).await;
+                    reply.complete(sent);
+                }),
+            }
+        }
         Command::Stop(reply) => controller.begin_stop(reply),
     }
 }

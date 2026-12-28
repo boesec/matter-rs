@@ -185,7 +185,11 @@ fn event_path(path: &EventPath) -> rs_matter::im::EventPath {
 
 /// Writes the fields of a command: a structure as it is, no fields as the empty structure
 /// every command carries, anything else as the one field 0 of a structure.
-fn write_fields<W: TLVWrite>(fields: &Value, tag: &TLVTag, writer: &mut W) -> Result<(), TlvError> {
+pub(crate) fn write_fields<W: TLVWrite>(
+    fields: &Value,
+    tag: &TLVTag,
+    writer: &mut W,
+) -> Result<(), TlvError> {
     match fields {
         Value::Struct(_) => write_value(fields, tag, writer),
         Value::Null => {

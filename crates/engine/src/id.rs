@@ -118,6 +118,17 @@ id! {
     SubscriptionId(u64), "{}"
 }
 
+#[cfg(feature = "controller")]
+id! {
+    /// Id of a group within a fabric (16 bits; 0 names no group).
+    ///
+    /// A group is a set of endpoints, on any number of nodes of one fabric, that a command
+    /// reaches with one message.
+    ///
+    /// Part of the controller contract: the type exists with the feature `controller` only.
+    GroupId(u16), "0x{:04X}"
+}
+
 /// The root endpoint of every node; it carries the node-wide utility clusters.
 pub const ROOT_ENDPOINT: EndpointId = EndpointId::new(0);
 

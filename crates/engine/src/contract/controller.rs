@@ -91,7 +91,9 @@ pub use super::controller_cases::{
     decommission_removes_the_controller_from_the_device,
     device_of_another_administrator_is_joined_through_its_window,
     discovery_finds_commissionable_devices, fabric_label_is_set_and_a_conflict_is_refused,
-    forget_drops_subscriptions_silently, invalid_pairing_code_is_refused_without_leaking_it,
+    forget_drops_subscriptions_silently, group_command_needs_the_key_of_the_group,
+    group_command_reaches_the_members_and_nobody_else, group_keys_go_with_the_fabric,
+    invalid_pairing_code_is_refused_without_leaking_it,
     invoke_changes_the_device_and_reports_statuses, malformed_requests_are_refused,
     missing_network_credentials_are_refused_before_the_fabric,
     read_reports_values_and_statuses_per_path, refused_network_is_named_and_rolled_back,
@@ -103,14 +105,17 @@ pub use super::controller_cases::{
     write_reports_a_status_per_path,
 };
 use crate::controller::{
-    AttestationFindingKind, AttestationPolicy, AttestationTrust, CommissionedNode,
-    ControllerEngine, ControllerEvent, ControllerIdentity, ControllerRunning, NetworkCredentials,
-    NetworkKind, PairingTarget,
+    AttestationFindingKind, AttestationPolicy, AttestationTrust, AttributeWrite, CommandPath,
+    CommissionedNode, ConcreteAttributePath, ControllerEngine, ControllerEvent, ControllerIdentity,
+    ControllerRunning, GroupKey, InvokeResult, NetworkCredentials, NetworkKind, PairingTarget,
 };
 use crate::engine::StopReason;
 use crate::error::Error;
-use crate::id::{EndpointId, NodeId, VendorId};
+use crate::id::{
+    AttributeId, ClusterId, CommandId, EndpointId, GroupId, NodeId, ROOT_ENDPOINT, VendorId,
+};
 use crate::storage::{MemoryStorage, Storage};
+use crate::value::Value;
 
 /// How much time a case lets pass between two looks at something it waits for.
 pub const TIME_STEP: Duration = Duration::from_millis(250);
@@ -182,6 +187,21 @@ pub trait ControllerFixture {
     /// [`pass_time`](ControllerFixture::pass_time) is called.
     fn slow_light(&self) -> Box<dyn DeviceUnderControl> {
         self.light()
+    }
+
+    /// A light as [`light`](ControllerFixture::light) whose endpoint can be made a member of
+    /// groups ([`DeviceUnderControl::join_group`]) and that a command for a group reaches.
+    /// The default is the light every case gets.
+    fn group_light(&self) -> Box<dyn DeviceUnderControl> {
+        self.light()
+    }
+
+    /// Whether a message for a group gets from the engine under test to the lights of this
+    /// fixture. A fixture on a real network says `false` where it has none of its own to
+    /// send multicasts on: the cases then show everything but the delivery, and take "no
+    /// usable network" for "sent". The default is `true`.
+    fn carries_group_messages(&self) -> bool {
+        true
     }
 
     /// Another administrator on the fixture's network: a controller with a fabric of its own,
@@ -329,6 +349,23 @@ pub trait DeviceUnderControl {
 
     /// Changes `OnOff` on the device itself, as a press of its button would.
     fn set_on_off(&self, on: bool);
+
+    /// Makes the light's endpoint a member of `group` and gives the device `key` for it, as
+    /// the administrator of the fabric does. `controller` commissioned the device as `node`.
+    /// A device that is a member of a group already gets the new one in place of it.
+    ///
+    /// The default does it over the wire, as a product does
+    /// ([`join_group_over_the_wire`]); a device without the clusters for it overrides this.
+    fn join_group(
+        &self,
+        eut: &dyn ControllerUnderTest,
+        controller: &dyn ControllerRunning,
+        node: NodeId,
+        group: GroupId,
+        key: &GroupKey,
+    ) {
+        join_group_over_the_wire(eut.timeout(), controller, node, self.endpoint(), group, key);
+    }
 
     /// Takes the device off the network without telling anyone; it keeps its state.
     fn disconnect(&self);
@@ -504,6 +541,18 @@ pub const CONTROLLER_CASES: &[(&str, ControllerCase)] = &[
         fabric_label_is_set_and_a_conflict_is_refused,
     ),
     (
+        "group_command_needs_the_key_of_the_group",
+        group_command_needs_the_key_of_the_group,
+    ),
+    (
+        "group_command_reaches_the_members_and_nobody_else",
+        group_command_reaches_the_members_and_nobody_else,
+    ),
+    (
+        "group_keys_go_with_the_fabric",
+        group_keys_go_with_the_fabric,
+    ),
+    (
         "bluetooth_commissioning_gives_the_device_its_network",
         bluetooth_commissioning_gives_the_device_its_network,
     ),
@@ -574,6 +623,9 @@ macro_rules! controller_contract_tests {
             device_of_another_administrator_is_joined_through_its_window,
             removed_controller_fabric_comes_back,
             fabric_label_is_set_and_a_conflict_is_refused,
+            group_command_needs_the_key_of_the_group,
+            group_command_reaches_the_members_and_nobody_else,
+            group_keys_go_with_the_fabric,
             bluetooth_commissioning_gives_the_device_its_network,
             bluetooth_that_is_not_available_is_named_and_the_network_goes_on,
             bluetooth_device_that_is_not_there_is_not_found,
@@ -711,6 +763,170 @@ pub fn wait_for_event(
     }
 }
 
+/// Lets time pass for the fixture in steps of [`TIME_STEP`] until `reached` says yes.
+///
+/// # Panics
+///
+/// When it does not within the timeout of `eut`; the message names `what` was waited for.
+pub fn wait_until(
+    eut: &dyn ControllerUnderTest,
+    fixture: &dyn ControllerFixture,
+    what: &str,
+    reached: impl Fn() -> bool,
+) {
+    let timeout = eut.timeout();
+    let deadline = Instant::now() + timeout;
+    while !reached() {
+        assert!(Instant::now() < deadline, "{what}: not within {timeout:?}");
+        fixture.pass_time(TIME_STEP);
+    }
+}
+
+/// [`block_on_within`] with the timeout first, for requests that are long to write.
+fn within<T>(timeout: Duration, future: impl Future<Output = T>) -> T {
+    block_on_within(future, timeout)
+}
+
+/// Makes `endpoint` of `node` a member of `group` with `key`, with the requests a product
+/// sends for it: the key set and the key map to the Group Key Management cluster, `AddGroup`
+/// to the Groups cluster of the endpoint, and an access control entry that lets the group
+/// operate the node. The key map and the group entries of the access control list are
+/// replaced: the endpoint's node knows this one group afterwards.
+///
+/// # Panics
+///
+/// When the device refuses one of the requests or does not answer within `timeout`.
+pub fn join_group_over_the_wire(
+    timeout: Duration,
+    controller: &dyn ControllerRunning,
+    node: NodeId,
+    endpoint: EndpointId,
+    group: GroupId,
+    key: &GroupKey,
+) {
+    const GROUP_KEY_MANAGEMENT: ClusterId = ClusterId::new(0x003F);
+    const GROUP_KEY_MAP: AttributeId = AttributeId::new(0x0000);
+    const KEY_SET_WRITE: CommandId = CommandId::new(0x00);
+    const GROUPS: ClusterId = ClusterId::new(0x0004);
+    const ADD_GROUP: CommandId = CommandId::new(0x00);
+    const ACCESS_CONTROL: ClusterId = ClusterId::new(0x001F);
+    const ACL: AttributeId = AttributeId::new(0x0000);
+    /// The fabric index of a fabric-scoped entry, which a device fills in itself.
+    const FABRIC_INDEX: u64 = 254;
+    const PRIVILEGE_OPERATE: u8 = 3;
+    const AUTH_MODE_GROUP: u8 = 3;
+
+    let key_set = Value::Struct(vec![(
+        0,
+        Value::Struct(vec![
+            (0, Value::U16(key.key_set)),
+            // Trust first.
+            (1, Value::U8(0)),
+            (2, Value::Octets(key.epoch_key.expose().to_vec())),
+            (3, Value::U64(key.epoch_start)),
+            (4, Value::Null),
+            (5, Value::Null),
+            (6, Value::Null),
+            (7, Value::Null),
+        ]),
+    )]);
+    let written = within(
+        timeout,
+        controller.invoke(
+            node,
+            CommandPath::new(ROOT_ENDPOINT, GROUP_KEY_MANAGEMENT, KEY_SET_WRITE),
+            key_set,
+            None,
+        ),
+    )
+    .expect("the device is reached");
+    assert!(written.is_success(), "KeySetWrite: {written:?}");
+
+    let write = |cluster: ClusterId, attribute: AttributeId, value: Value, what: &str| {
+        let path = ConcreteAttributePath::new(ROOT_ENDPOINT, cluster, attribute);
+        let results = within(
+            timeout,
+            controller.write(node, vec![AttributeWrite::new(path, value)], None),
+        )
+        .expect("the device is reached");
+        assert!(
+            results.iter().all(|result| result.status.is_success()),
+            "{what}: {results:?}"
+        );
+    };
+    write(
+        GROUP_KEY_MANAGEMENT,
+        GROUP_KEY_MAP,
+        Value::List(vec![Value::Struct(vec![
+            (1, Value::U16(group.raw())),
+            (2, Value::U16(key.key_set)),
+        ])]),
+        "the group key map",
+    );
+
+    let added = within(
+        timeout,
+        controller.invoke(
+            node,
+            CommandPath::new(endpoint, GROUPS, ADD_GROUP),
+            Value::Struct(vec![
+                (0, Value::U16(group.raw())),
+                (1, Value::Utf8(String::new())),
+            ]),
+            None,
+        ),
+    )
+    .expect("the device is reached");
+    match &added {
+        InvokeResult::Response { fields, .. } => {
+            let status = match fields {
+                Value::Struct(fields) => fields
+                    .iter()
+                    .find(|(tag, _)| *tag == 0)
+                    .map(|(_, value)| value.clone()),
+                _ => None,
+            };
+            assert_eq!(status, Some(Value::U8(0)), "AddGroup: {added:?}");
+        }
+        InvokeResult::Status(_) => panic!("AddGroup was answered without a response: {added:?}"),
+    }
+
+    // The entries the controller's fabric has on the device, without those for groups, and
+    // one for this group.
+    let acl = ConcreteAttributePath::new(ROOT_ENDPOINT, ACCESS_CONTROL, ACL);
+    let reports =
+        within(timeout, controller.read(node, vec![acl.into()])).expect("the device is reached");
+    let mut entries: Vec<Value> = match reports.first().and_then(|report| report.value()) {
+        Some(Value::List(entries)) => entries.clone(),
+        other => panic!("the access control list was answered with {other:?}"),
+    };
+    let field = |entry: &Value, tag: u64| match entry {
+        Value::Struct(fields) => fields
+            .iter()
+            .find(|(candidate, _)| *candidate == tag)
+            .map(|(_, value)| value.clone()),
+        _ => None,
+    };
+    entries.retain(|entry| field(entry, 2) != Some(Value::U8(AUTH_MODE_GROUP)));
+    for entry in &mut entries {
+        if let Value::Struct(fields) = entry {
+            fields.retain(|(tag, _)| *tag != FABRIC_INDEX);
+        }
+    }
+    entries.push(Value::Struct(vec![
+        (1, Value::U8(PRIVILEGE_OPERATE)),
+        (2, Value::U8(AUTH_MODE_GROUP)),
+        (3, Value::List(vec![Value::U64(u64::from(group.raw()))])),
+        (4, Value::Null),
+    ]));
+    write(
+        ACCESS_CONTROL,
+        ACL,
+        Value::List(entries),
+        "the access control list",
+    );
+}
+
 /// Stops the controller and then its node, and returns every event that was still queued,
 /// without the stop event; checks that [`ControllerEvent::Stopped`] with
 /// [`StopReason::Requested`] is the last event and that the stream ends after it.
@@ -772,7 +988,7 @@ mod tests {
             CONTROLLER_CASES.len(),
             "every case is listed once"
         );
-        assert_eq!(CONTROLLER_CASES.len(), 38);
+        assert_eq!(CONTROLLER_CASES.len(), 41);
     }
 
     #[test]

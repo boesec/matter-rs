@@ -66,16 +66,16 @@ use crate::controller::{
     CommissionableFilter, CommissionedNode, CommissioningOptions, CommissioningStep,
     ConcreteAttributePath, ConcreteEventPath, ControllerCapabilities, ControllerEngine,
     ControllerEvent, ControllerFabricInfo, ControllerIdentity, ControllerRunning, EventOutcome,
-    EventPath, EventPriority, EventRecord, EventReport, EventTimestamp, InvokeResult,
-    MAX_FABRIC_LABEL_LEN, MAX_WINDOW_TIMEOUT, MIN_WINDOW_TIMEOUT, Medium, NetworkCredentials,
-    NetworkKind, NodeFabric, OpenedWindow, PairingTarget, PeerStatus, SearchOver, SubscribeRequest,
-    SubscriptionLossCause, WriteResult,
+    EventPath, EventPriority, EventRecord, EventReport, EventTimestamp, GROUP_KEY_LEN,
+    GroupCommand, GroupKey, InvokeResult, MAX_FABRIC_LABEL_LEN, MAX_WINDOW_TIMEOUT,
+    MIN_WINDOW_TIMEOUT, Medium, NetworkCredentials, NetworkKind, NodeFabric, OpenedWindow,
+    PairingTarget, PeerStatus, SearchOver, SubscribeRequest, SubscriptionLossCause, WriteResult,
 };
 use crate::engine::{BoxFuture, StopReason, Window};
 use crate::error::Error;
 use crate::id::{
-    AttributeId, ClusterId, CommandId, EndpointId, EventId, FabricIndex, NodeId, ProductId,
-    ROOT_ENDPOINT, SubscriptionId, VendorId,
+    AttributeId, ClusterId, CommandId, EndpointId, EventId, FabricIndex, GroupId, NodeId,
+    ProductId, ROOT_ENDPOINT, SubscriptionId, VendorId,
 };
 use crate::identity::{MATTER_PORT, MAX_DISCRIMINATOR};
 use crate::secret::Secret;
@@ -93,6 +93,9 @@ pub const LIVENESS_ALLOWANCE: Duration = Duration::from_secs(5);
 
 /// The storage key the fake keeps the controller's fabric under.
 const FABRIC_KEY: &str = "engine/controller/fabric";
+
+/// Where the fake keeps the keys of the controller's groups in the node's storage.
+const GROUP_KEYS_KEY: &str = "engine/controller/group-keys";
 
 /// The length of the placeholder root key: the size of an uncompressed P-256 point.
 const ROOT_KEY_LENGTH: usize = 65;
@@ -473,6 +476,10 @@ struct State {
     fabric_table_full: bool,
     /// Whether the failure to install the fabric again was reported.
     restore_failure_reported: bool,
+    /// The keys of the groups the controller can send to.
+    group_keys: BTreeMap<GroupId, GroupKey>,
+    /// Whether the node has a network that reaches a group.
+    group_network: bool,
 }
 
 /// A fabric a device is on.
@@ -537,6 +544,9 @@ struct Device {
     repeats_events: bool,
     /// The status the device refuses to be decommissioned with, when it refuses.
     decommission_refusal: Option<PeerStatus>,
+    /// The groups the device's endpoints are members of, each with the key the device has
+    /// for the group.
+    groups: Vec<(EndpointId, GroupId, GroupKey)>,
 }
 
 #[derive(Debug)]
@@ -652,6 +662,8 @@ impl FakeControllerEngine {
                     fabric_missing: false,
                     fabric_table_full: false,
                     restore_failure_reported: false,
+                    group_keys: BTreeMap::new(),
+                    group_network: true,
                 }),
             }),
         }
@@ -705,6 +717,12 @@ impl FakeControllerEngine {
     /// Nothing happens without a running controller or while the fabric is missing already.
     pub fn remove_controller_fabric(&self) {
         self.shared.change(State::lose_fabric);
+    }
+
+    /// Takes the network that reaches a group from the node, or gives it back: without it
+    /// [`ControllerRunning::invoke_group`] fails with [`Error::NetworkUnavailable`].
+    pub fn set_group_network(&self, available: bool) {
+        self.shared.change(|state| state.group_network = available);
     }
 
     /// Fills the fabric table of the node, so that the controller's fabric cannot be
@@ -800,6 +818,7 @@ impl FakeControllerEngine {
                 started: state.now,
                 repeats_events: false,
                 decommission_refusal: None,
+                groups: Vec::new(),
             });
             index
         });
@@ -1261,6 +1280,39 @@ impl FakeDevice {
         });
     }
 
+    /// Makes `endpoint` of the device a member of `group` with `key` as the key the device
+    /// has for the group, as an administrator of the controller's fabric does over the
+    /// device's Group Key Management and Groups clusters. A command for the group reaches the
+    /// endpoint while the device is on the controller's fabric and on the network, and the
+    /// controller sends with the same key.
+    pub fn join_group(&self, endpoint: EndpointId, group: GroupId, key: GroupKey) {
+        self.shared.change(|state| {
+            let groups = &mut state.devices[self.index].groups;
+            groups.retain(|(member, of, _)| (*member, *of) != (endpoint, group));
+            groups.push((endpoint, group, key));
+        });
+    }
+
+    /// The groups the device's endpoints are members of, each once.
+    #[must_use]
+    pub fn groups(&self) -> Vec<GroupId> {
+        let groups: BTreeSet<GroupId> = self.shared.lock().devices[self.index]
+            .groups
+            .iter()
+            .map(|(_, group, _)| *group)
+            .collect();
+        groups.into_iter().collect()
+    }
+
+    /// Takes `endpoint` of the device out of `group`.
+    pub fn leave_group(&self, endpoint: EndpointId, group: GroupId) {
+        self.shared.change(|state| {
+            state.devices[self.index]
+                .groups
+                .retain(|(member, of, _)| (*member, *of) != (endpoint, group));
+        });
+    }
+
     /// Every command controllers invoked on the device that reached it (an existing command,
     /// timed where it must be), in order.
     #[must_use]
@@ -1345,6 +1397,39 @@ fn decode_fabric(bytes: &[u8]) -> Option<ControllerFabricInfo> {
         vendor_id: VendorId::new(u16::from_be_bytes(*vendor_id)),
         label: String::from_utf8(label.to_vec()).ok()?,
     })
+}
+
+/// The stored form of the group keys: for every group its id, the id of the key set, the
+/// start of the key and the key.
+fn encode_group_keys(keys: &BTreeMap<GroupId, GroupKey>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for (group, key) in keys {
+        bytes.extend_from_slice(&group.raw().to_be_bytes());
+        bytes.extend_from_slice(&key.key_set.to_be_bytes());
+        bytes.extend_from_slice(&key.epoch_start.to_be_bytes());
+        bytes.extend_from_slice(key.epoch_key.expose());
+    }
+    bytes
+}
+
+fn decode_group_keys(mut bytes: &[u8]) -> Option<BTreeMap<GroupId, GroupKey>> {
+    let mut keys = BTreeMap::new();
+    while !bytes.is_empty() {
+        let (group, rest) = bytes.split_first_chunk::<2>()?;
+        let (key_set, rest) = rest.split_first_chunk::<2>()?;
+        let (epoch_start, rest) = rest.split_first_chunk::<8>()?;
+        let (epoch_key, rest) = rest.split_first_chunk::<GROUP_KEY_LEN>()?;
+        keys.insert(
+            GroupId::new(u16::from_be_bytes(*group)),
+            GroupKey {
+                key_set: u16::from_be_bytes(*key_set),
+                epoch_key: Secret::new(*epoch_key),
+                epoch_start: u64::from_be_bytes(*epoch_start),
+            },
+        );
+        bytes = rest;
+    }
+    Some(keys)
 }
 
 /// Whether `code` has the shape of a pairing code: 11 or 21 digits, or an `MT:` text.
@@ -1565,6 +1650,13 @@ impl State {
             }
             self.roll_back(node);
         }
+        // The keys of the groups are kept with the fabric, and go with it.
+        self.group_keys.clear();
+        if let Some(NodeStorage(storage)) = &self.node {
+            // A storage that fails keeps keys the next start reads again: more than the
+            // contract promises, never less.
+            let _ = storage.remove(GROUP_KEYS_KEY);
+        }
         self.fabric_missing = true;
         self.restore_failure_reported = false;
         self.push(ControllerEvent::FabricLost);
@@ -1661,6 +1753,12 @@ impl State {
                 storage.store(FABRIC_KEY, &encode_fabric(&fabric))?;
                 fabric
             }
+        };
+        self.group_keys = match storage.load(GROUP_KEYS_KEY)? {
+            Some(bytes) => decode_group_keys(&bytes).ok_or_else(|| {
+                Error::Engine(String::from("the stored group keys cannot be read"))
+            })?,
+            None => BTreeMap::new(),
         };
         self.fabric = Some(fabric);
         // A start installs the fabric when the table does not hold it.
@@ -2322,6 +2420,74 @@ impl State {
         command.answer
     }
 
+    /// Keeps `key` as the key of `group`, in the node's storage too.
+    fn set_group_key(&mut self, group: GroupId, key: GroupKey) -> Result<(), Error> {
+        if self.fabric_missing {
+            return Err(Error::FabricMissing);
+        }
+        if group.raw() == 0 {
+            return Err(Error::InvalidRequest {
+                reason: String::from("0 names no group"),
+            });
+        }
+        if key.key_set == 0 {
+            return Err(Error::InvalidRequest {
+                reason: String::from("key set 0 is the fabric's own key set"),
+            });
+        }
+        let Some(NodeStorage(storage)) = self.node.clone() else {
+            return Err(Error::NotRunning);
+        };
+        let mut keys = self.group_keys.clone();
+        // A key set has one key: the groups that name it share the last one given.
+        for other in keys.values_mut() {
+            if other.key_set == key.key_set {
+                *other = key.clone();
+            }
+        }
+        keys.insert(group, key);
+        storage.store(GROUP_KEYS_KEY, &encode_group_keys(&keys))?;
+        self.group_keys = keys;
+        Ok(())
+    }
+
+    /// Sends a command to the members of `group`: every endpoint of a device on the
+    /// controller's fabric and on the network that is a member with the controller's key.
+    fn invoke_group(
+        &mut self,
+        group: GroupId,
+        command: GroupCommand,
+        fields: &Value,
+    ) -> Result<(), Error> {
+        if self.fabric_missing {
+            return Err(Error::FabricMissing);
+        }
+        let Some(key) = self.group_keys.get(&group).cloned() else {
+            return Err(Error::UnknownGroup(group));
+        };
+        if !self.group_network {
+            return Err(Error::NetworkUnavailable);
+        }
+        let mut members = Vec::new();
+        for device in 0..self.devices.len() {
+            if self.node_of(device).is_none() || !self.devices[device].on_network() {
+                continue;
+            }
+            for (endpoint, of, held) in &self.devices[device].groups {
+                if *of == group && *held == key {
+                    members.push((device, *endpoint));
+                }
+            }
+        }
+        members.sort_unstable();
+        for (device, endpoint) in members {
+            // What the member makes of the command is not answered to anybody.
+            let path = CommandPath::new(endpoint, command.cluster, command.command);
+            let _ = self.invoke(device, path, fields.clone(), None);
+        }
+        Ok(())
+    }
+
     fn subscribe(
         &mut self,
         node: NodeId,
@@ -2857,6 +3023,29 @@ impl ControllerRunning for FakeControllerRunning {
             |_| Ok(()),
             move |state, device| Ok(state.invoke(device, command, fields, timed)),
         )
+    }
+
+    fn set_group_key(&self, group: GroupId, key: GroupKey) -> BoxFuture<'_, Result<(), Error>> {
+        Box::pin(async move {
+            self.shared.change(|state| {
+                state.require(self.generation)?;
+                state.set_group_key(group, key)
+            })
+        })
+    }
+
+    fn invoke_group(
+        &self,
+        group: GroupId,
+        command: GroupCommand,
+        fields: Value,
+    ) -> BoxFuture<'_, Result<(), Error>> {
+        Box::pin(async move {
+            self.shared.change(|state| {
+                state.require(self.generation)?;
+                state.invoke_group(group, command, &fields)
+            })
+        })
     }
 
     fn subscribe(

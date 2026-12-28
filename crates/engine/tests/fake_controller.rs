@@ -18,10 +18,11 @@ use matter_rs_engine::{
     CommandId, CommandPath, CommissionableFilter, CommissioningOptions, CommissioningStep,
     ConcreteAttributePath, ConcreteEventPath, ControllerCapabilities, ControllerEngine,
     ControllerEvent, ControllerIdentity, ControllerRunning, EndpointId, Engine, Error, EventId,
-    EventOutcome, EventPath, EventPriority, EventTimestamp, FabricIndex, InvokeResult,
-    MAX_WINDOW_TIMEOUT, MIN_WINDOW_TIMEOUT, Medium, MemoryStorage, NetworkCredentials, NetworkKind,
-    NodeId, PairingTarget, PeerStatus, SearchOver, Secret, Status, Storage, SubscribeRequest,
-    SubscriptionId, SubscriptionLossCause, Value, VendorId, Window,
+    EventOutcome, EventPath, EventPriority, EventTimestamp, FabricIndex, GROUP_KEY_LEN,
+    GroupCommand, GroupId, GroupKey, InvokeResult, MAX_WINDOW_TIMEOUT, MIN_WINDOW_TIMEOUT, Medium,
+    MemoryStorage, NetworkCredentials, NetworkKind, NodeId, PairingTarget, PeerStatus, SearchOver,
+    Secret, Status, Storage, SubscribeRequest, SubscriptionId, SubscriptionLossCause, Value,
+    VendorId, Window,
 };
 
 const NODE: NodeId = NodeId::new(0x11);
@@ -1639,4 +1640,134 @@ fn debug_output_of_the_fake_shows_no_network_secret() {
         );
     }
     assert!(output.contains("[REDACTED]"));
+}
+
+const GROUP: GroupId = GroupId::new(0x0C01);
+
+fn group_key(byte: u8) -> GroupKey {
+    GroupKey {
+        key_set: 0x0C5E,
+        epoch_key: Secret::new([byte; GROUP_KEY_LEN]),
+        epoch_start: 1,
+    }
+}
+
+fn group_on(controller: &dyn ControllerRunning, group: GroupId) -> Result<(), Error> {
+    block_on(controller.invoke_group(
+        group,
+        GroupCommand::new(light::ON_OFF, light::ON),
+        Value::Null,
+    ))
+}
+
+/// A command for a group reaches an endpoint that is a member with the controller's key, is
+/// recorded like any other command, and passes by a device that left the group, is off the
+/// network or holds another key.
+#[test]
+fn group_command_reaches_members_with_the_same_key() {
+    let (fake, controller, device) = world();
+    block_on(controller.set_group_key(GROUP, group_key(1))).expect("the key is taken");
+
+    group_on(&*controller, GROUP).expect("sent to a group nobody is in");
+    assert_eq!(device.read(ON_OFF), Some(Value::Bool(false)));
+
+    device.join_group(light::ENDPOINT, GROUP, group_key(1));
+    assert_eq!(device.groups(), [GROUP]);
+    group_on(&*controller, GROUP).expect("sent");
+    assert_eq!(device.read(ON_OFF), Some(Value::Bool(true)));
+    assert_eq!(
+        device
+            .invocations()
+            .last()
+            .map(|invocation| invocation.path),
+        Some(CommandPath::new(light::ENDPOINT, light::ON_OFF, light::ON))
+    );
+
+    let off = || {
+        device
+            .set_attribute(ON_OFF, Value::Bool(false))
+            .expect("the light has OnOff");
+    };
+    off();
+    device.go_offline();
+    group_on(&*controller, GROUP).expect("sent, whoever listens");
+    device.go_online();
+    assert_eq!(device.read(ON_OFF), Some(Value::Bool(false)));
+
+    // The device was given another key than the controller sends with.
+    device.join_group(light::ENDPOINT, GROUP, group_key(2));
+    group_on(&*controller, GROUP).expect("sent");
+    assert_eq!(device.read(ON_OFF), Some(Value::Bool(false)));
+    block_on(controller.set_group_key(GROUP, group_key(2))).expect("the key is replaced");
+    group_on(&*controller, GROUP).expect("sent");
+    assert_eq!(device.read(ON_OFF), Some(Value::Bool(true)));
+
+    off();
+    device.leave_group(light::ENDPOINT, GROUP);
+    assert!(device.groups().is_empty());
+    group_on(&*controller, GROUP).expect("sent");
+    assert_eq!(device.read(ON_OFF), Some(Value::Bool(false)));
+    drop(fake);
+}
+
+/// A key set has one key: a key given for one group is the key of every group that names
+/// the same key set.
+#[test]
+fn groups_of_one_key_set_share_the_last_key() {
+    let (_fake, controller, device) = world();
+    let other = GroupId::new(0x0C02);
+    block_on(controller.set_group_key(GROUP, group_key(1))).expect("the key is taken");
+    block_on(controller.set_group_key(other, group_key(2))).expect("the key is taken");
+
+    // The device still has the first key for the first group.
+    device.join_group(light::ENDPOINT, GROUP, group_key(1));
+    group_on(&*controller, GROUP).expect("sent");
+    assert_eq!(device.read(ON_OFF), Some(Value::Bool(false)));
+    device.join_group(light::ENDPOINT, GROUP, group_key(2));
+    group_on(&*controller, GROUP).expect("sent");
+    assert_eq!(device.read(ON_OFF), Some(Value::Bool(true)));
+}
+
+/// The keys are kept in the node's storage: a controller that starts on it again sends to
+/// the group, one on another storage does not know it.
+#[test]
+fn group_keys_are_kept_in_the_storage_of_the_node() {
+    let fake = FakeControllerEngine::new();
+    let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+    let controller = start_on(&fake, Arc::clone(&storage));
+    block_on(controller.set_group_key(GROUP, group_key(1))).expect("the key is taken");
+
+    let controller = start_on(&fake, storage);
+    group_on(&*controller, GROUP).expect("the key outlasted the restart");
+
+    let controller = start(&fake);
+    assert_eq!(
+        group_on(&*controller, GROUP),
+        Err(Error::UnknownGroup(GROUP))
+    );
+}
+
+/// Without a network that reaches a group nothing is sent, and that is said.
+#[test]
+fn group_command_needs_a_network() {
+    let (fake, controller, device) = world();
+    device.join_group(light::ENDPOINT, GROUP, group_key(1));
+    block_on(controller.set_group_key(GROUP, group_key(1))).expect("the key is taken");
+
+    fake.set_group_network(false);
+    assert_eq!(
+        group_on(&*controller, GROUP),
+        Err(Error::NetworkUnavailable)
+    );
+    assert_eq!(device.read(ON_OFF), Some(Value::Bool(false)));
+    // A group without a key is unknown whatever the network is.
+    let other = GroupId::new(0x0C02);
+    assert_eq!(
+        group_on(&*controller, other),
+        Err(Error::UnknownGroup(other))
+    );
+
+    fake.set_group_network(true);
+    group_on(&*controller, GROUP).expect("sent");
+    assert_eq!(device.read(ON_OFF), Some(Value::Bool(true)));
 }

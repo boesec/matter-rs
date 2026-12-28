@@ -18,20 +18,21 @@ use super::RecordingStorage;
 use super::controller::{
     BluetoothLight, BluetoothUnderTest, ControllerFixture, ControllerUnderTest, DeviceUnderControl,
     LightNetwork, StartedController, accepting_policy, commission, drain_stopped, run,
-    run_passing_time, start_controller, stop_and_drain, wait_for_event,
+    run_passing_time, start_controller, stop_and_drain, wait_for_event, wait_until,
 };
 use crate::controller::{
     AttestationPolicy, AttributeOutcome, AttributePath, AttributeReport, AttributeWrite,
     BluetoothFault, BluetoothState, CommandPath, CommissionableFilter, CommissioningOptions,
     CommissioningStep, ConcreteAttributePath, ControllerEvent, ControllerIdentity,
-    ControllerRunning, Discriminator, InvokeResult, MAX_FABRIC_LABEL_LEN, MAX_WINDOW_TIMEOUT,
-    MIN_WINDOW_TIMEOUT, Medium, NetworkCredentials, NetworkKind, NodeFabric, OpenedWindow,
-    PairingTarget, SearchOver, SubscribeRequest, SubscriptionLossCause,
+    ControllerRunning, Discriminator, GROUP_KEY_LEN, GroupCommand, GroupKey, InvokeResult,
+    MAX_FABRIC_LABEL_LEN, MAX_WINDOW_TIMEOUT, MIN_WINDOW_TIMEOUT, Medium, NetworkCredentials,
+    NetworkKind, NodeFabric, OpenedWindow, PairingTarget, SearchOver, SubscribeRequest,
+    SubscriptionLossCause,
 };
 use crate::engine::Window;
 use crate::error::Error;
 use crate::id::{
-    AttributeId, ClusterId, CommandId, EndpointId, FabricIndex, NodeId, ROOT_ENDPOINT,
+    AttributeId, ClusterId, CommandId, EndpointId, FabricIndex, GroupId, NodeId, ROOT_ENDPOINT,
     SubscriptionId,
 };
 use crate::secret::{REDACTED, Secret};
@@ -43,6 +44,8 @@ use crate::value::Value;
 const ON_OFF: ClusterId = ClusterId::new(0x0006);
 /// `OnOff` of On/Off.
 const ON_OFF_ATTRIBUTE: AttributeId = AttributeId::new(0x0000);
+/// `Off` of the On/Off cluster.
+const OFF: CommandId = CommandId::new(0x00);
 /// `On` of On/Off.
 const ON: CommandId = CommandId::new(0x01);
 /// `Toggle` of On/Off.
@@ -1841,6 +1844,241 @@ pub fn removed_controller_fabric_comes_back(eut: &dyn ControllerUnderTest) {
             if *id == again)
     });
     stop_and_drain(eut, &world.controller);
+}
+
+/// A group of the cases, and another one.
+const GROUP: GroupId = GroupId::new(0x0C01);
+const OTHER_GROUP: GroupId = GroupId::new(0x0C02);
+
+/// A key for the groups of the cases: a test value, used nowhere else.
+fn group_key() -> GroupKey {
+    GroupKey {
+        key_set: 0x0C5E,
+        epoch_key: Secret::new([0xC5; GROUP_KEY_LEN]),
+        epoch_start: 1,
+    }
+}
+
+fn unsupported(error: &Error) -> bool {
+    matches!(error, Error::Unsupported { .. })
+}
+
+/// Whether the engine sends to groups at all. One that does not says so for both calls and
+/// has nothing else to show.
+fn sends_to_groups(eut: &dyn ControllerUnderTest, controller: &dyn ControllerRunning) -> bool {
+    let on = GroupCommand::new(ON_OFF, ON);
+    match run(eut, controller.invoke_group(GROUP, on, Value::Null)) {
+        Err(error) if unsupported(&error) => {
+            assert_refused(
+                &run(eut, controller.set_group_key(GROUP, group_key())),
+                "a key for an engine that sends to no group",
+                unsupported,
+            );
+            false
+        }
+        _ => true,
+    }
+}
+
+/// A command for a group that has to be sent: it is, or the fixture has no network for it
+/// and the engine says exactly that.
+fn assert_sent(fixture: &dyn ControllerFixture, result: Result<(), Error>, what: &str) {
+    match result {
+        Ok(()) => {}
+        Err(Error::NetworkUnavailable) if !fixture.carries_group_messages() => {}
+        Err(error) => panic!("{what} is sent: {error}"),
+    }
+}
+
+/// Rule "the key of a group is given once, and never shown": without the key a group is
+/// unknown, with it a command is sent, whether or not anybody listens; what is no group, no
+/// key set and no command is refused; and a stopped controller sends nothing.
+pub fn group_command_needs_the_key_of_the_group(eut: &dyn ControllerUnderTest) {
+    let fixture = eut.fixture();
+    let controller = start_controller(eut, &*fixture, fixture.storage());
+    if !sends_to_groups(eut, &*controller) {
+        stop_and_drain(eut, &controller);
+        return;
+    }
+    let on = GroupCommand::new(ON_OFF, ON);
+    let send = |group: GroupId, fields: Value| run(eut, controller.invoke_group(group, on, fields));
+    let unknown = |group: GroupId| move |error: &Error| matches!(error, Error::UnknownGroup(id) if *id == group);
+
+    assert_refused(
+        &send(GROUP, Value::Null),
+        "a command for a group without a key",
+        unknown(GROUP),
+    );
+    assert_refused(
+        &run(eut, controller.set_group_key(GroupId::new(0), group_key())),
+        "a key for group 0",
+        |error| matches!(error, Error::InvalidRequest { .. }),
+    );
+    assert_refused(
+        &run(
+            eut,
+            controller.set_group_key(
+                GROUP,
+                GroupKey {
+                    key_set: 0,
+                    ..group_key()
+                },
+            ),
+        ),
+        "a key in the fabric's own key set",
+        |error| matches!(error, Error::InvalidRequest { .. }),
+    );
+    assert_refused(
+        &send(GROUP, Value::Null),
+        "a command for a group whose key was refused",
+        unknown(GROUP),
+    );
+
+    run(eut, controller.set_group_key(GROUP, group_key())).expect("the key is taken");
+    run(eut, controller.set_group_key(GROUP, group_key())).expect("the same key is taken again");
+    assert_sent(
+        &*fixture,
+        send(GROUP, Value::Null),
+        "a command for a group with a key",
+    );
+    assert_sent(
+        &*fixture,
+        send(GROUP, Value::Struct(vec![])),
+        "a command with an empty structure",
+    );
+    assert_refused(
+        &send(OTHER_GROUP, Value::Null),
+        "a command for another group",
+        unknown(OTHER_GROUP),
+    );
+    let shown = format!("{:?}", group_key());
+    assert!(shown.contains(REDACTED), "the key is not shown: {shown}");
+
+    stop_and_drain(eut, &controller);
+    assert_refused(
+        &send(GROUP, Value::Null),
+        "a command for a group after the stop",
+        |error| matches!(error, Error::NotRunning),
+    );
+    assert_refused(
+        &run(eut, controller.set_group_key(GROUP, group_key())),
+        "a key after the stop",
+        |error| matches!(error, Error::NotRunning),
+    );
+}
+
+/// Rule "a command for a group is sent, not answered": one command reaches every member of
+/// the group and nobody else, also not a device that has the key and is a member of another
+/// group. The key outlasts a restart of the controller's node, and the members take the
+/// commands of the restarted controller.
+pub fn group_command_reaches_the_members_and_nobody_else(eut: &dyn ControllerUnderTest) {
+    const SECOND: NodeId = NodeId::new(0x13);
+    const OUTSIDER: NodeId = NodeId::new(0x14);
+    let fixture = eut.fixture();
+    let storage = fixture.storage();
+    let controller = start_controller(eut, &*fixture, Arc::clone(&storage));
+    if !sends_to_groups(eut, &*controller) {
+        stop_and_drain(eut, &controller);
+        return;
+    }
+    if !fixture.carries_group_messages() {
+        eprintln!("skipped: the fixture has no network that carries a message for a group");
+        stop_and_drain(eut, &controller);
+        return;
+    }
+    let first = fixture.group_light();
+    let second = fixture.group_light();
+    let outsider = fixture.group_light();
+    let key = group_key();
+    for (light, node, group) in [
+        (&first, NODE, GROUP),
+        (&second, SECOND, GROUP),
+        (&outsider, OUTSIDER, OTHER_GROUP),
+    ] {
+        commission(eut, &*fixture, &*controller, &**light, node);
+        light.join_group(eut, &*controller, node, group, &key);
+    }
+    run(eut, controller.set_group_key(GROUP, key)).expect("the key is taken");
+
+    let send = |controller: &dyn ControllerRunning, command: CommandId| {
+        run(
+            eut,
+            controller.invoke_group(GROUP, GroupCommand::new(ON_OFF, command), Value::Null),
+        )
+        .expect("the command is sent");
+    };
+    // The outsider toggles when it is told to itself, after the members followed the group:
+    // it is on then exactly if the command for the group passed it by.
+    let outsider_is_untouched = |controller: &dyn ControllerRunning, on: bool| {
+        let toggled = run(
+            eut,
+            controller.invoke(
+                OUTSIDER,
+                CommandPath::new(outsider.endpoint(), ON_OFF, TOGGLE),
+                Value::Null,
+                None,
+            ),
+        )
+        .expect("the outsider is reached");
+        assert!(toggled.is_success(), "Toggle succeeds: {toggled:?}");
+        assert_eq!(
+            outsider.on_off(),
+            on,
+            "a device that is no member of the group does not follow it"
+        );
+    };
+
+    assert!(!first.on_off() && !second.on_off() && !outsider.on_off());
+    send(&*controller, ON);
+    wait_until(eut, &*fixture, "both members turn on", || {
+        first.on_off() && second.on_off()
+    });
+    outsider_is_untouched(&*controller, true);
+    stop_and_drain(eut, &controller);
+
+    // The node starts again on its storage: the key is there, and the members take the
+    // commands of the controller that came back.
+    let controller = start_controller(eut, &*fixture, storage);
+    send(&*controller, OFF);
+    wait_until(eut, &*fixture, "both members turn off", || {
+        !first.on_off() && !second.on_off()
+    });
+    outsider_is_untouched(&*controller, false);
+    send(&*controller, TOGGLE);
+    wait_until(eut, &*fixture, "both members turn on again", || {
+        first.on_off() && second.on_off()
+    });
+    stop_and_drain(eut, &controller);
+}
+
+/// Rule "the key of a group is given once": it is kept with the controller's fabric, so it
+/// is gone when the fabric was removed from the node and came back, and is given again.
+pub fn group_keys_go_with_the_fabric(eut: &dyn ControllerUnderTest) {
+    let fixture = eut.fixture();
+    let controller = start_controller(eut, &*fixture, fixture.storage());
+    if !sends_to_groups(eut, &*controller) {
+        stop_and_drain(eut, &controller);
+        return;
+    }
+    let on = GroupCommand::new(ON_OFF, ON);
+    run(eut, controller.set_group_key(GROUP, group_key())).expect("the key is taken");
+    let sent = run(eut, controller.invoke_group(GROUP, on, Value::Null));
+    assert_sent(&*fixture, sent, "the command");
+
+    controller.node().lose_controller_fabric();
+    wait_for_event(eut, &*fixture, &*controller, |event| {
+        matches!(event, ControllerEvent::FabricRestored)
+    });
+
+    assert_refused(
+        &run(eut, controller.invoke_group(GROUP, on, Value::Null)),
+        "a command for a group whose key went with the fabric",
+        |error| matches!(error, Error::UnknownGroup(id) if *id == GROUP),
+    );
+    run(eut, controller.set_group_key(GROUP, group_key())).expect("the key is taken again");
+    let sent = run(eut, controller.invoke_group(GROUP, on, Value::Null));
+    assert_sent(&*fixture, sent, "the command after the key was given again");
+    stop_and_drain(eut, &controller);
 }
 
 /// Rule "commissioning is all or nothing", for a device that has an administrator already:

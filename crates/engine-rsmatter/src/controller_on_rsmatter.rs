@@ -15,6 +15,8 @@ use std::task::{Context, Poll, Waker};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+#[cfg(feature = "groups")]
+use matter_rs_engine::contract::controller::join_group_over_the_wire;
 #[cfg(feature = "ble-transport")]
 use matter_rs_engine::contract::controller::{BluetoothLight, BluetoothUnderTest, LightNetwork};
 use matter_rs_engine::contract::controller::{
@@ -207,6 +209,11 @@ struct LightState {
     /// Whether the light comes back on the port of its first start, as a service with a
     /// configured port does. Without it every start has a port of its own.
     keeps_port: bool,
+    /// Whether the light's endpoint can be made a member of groups.
+    in_groups: bool,
+    /// The port the messages for groups are carried to, see [`GroupRelay`].
+    #[cfg(feature = "groups")]
+    relayed: Mutex<Option<u16>>,
 }
 
 impl LightState {
@@ -293,6 +300,20 @@ impl Light {
         Self::built(identity("light"), storage, true)
     }
 
+    /// A light whose endpoint has the Groups cluster, so that it can be made a member of
+    /// groups.
+    #[cfg(feature = "groups")]
+    pub(crate) fn in_groups() -> Self {
+        Self::assembled(
+            RsMatterEngine::new(),
+            identity("light"),
+            Attestation::Test,
+            Arc::new(MemoryStorage::new()),
+            false,
+            true,
+        )
+    }
+
     /// A light that takes its addresses from `interfaces`.
     pub(crate) fn on_interfaces(interfaces: Interfaces) -> Self {
         Self::built_on(
@@ -344,6 +365,17 @@ impl Light {
         storage: Arc<dyn Storage>,
         keeps_port: bool,
     ) -> Self {
+        Self::assembled(engine, identity, attestation, storage, keeps_port, false)
+    }
+
+    fn assembled(
+        engine: RsMatterEngine,
+        identity: NodeIdentity,
+        attestation: Attestation,
+        storage: Arc<dyn Storage>,
+        keeps_port: bool,
+        in_groups: bool,
+    ) -> Self {
         let light = Self {
             state: Arc::new(LightState {
                 engine: FixtureEngine::new(engine),
@@ -354,6 +386,9 @@ impl Light {
                 node: Mutex::new(None),
                 port: AtomicU16::new(0),
                 keeps_port,
+                in_groups,
+                #[cfg(feature = "groups")]
+                relayed: Mutex::new(None),
             }),
             product: Mutex::new(None),
         };
@@ -410,8 +445,11 @@ impl Light {
             state.port.store(port, Ordering::SeqCst);
         }
         let node: Arc<dyn Running> = Arc::from(node);
-        block_on(node.add_endpoint(light_endpoint(LIGHT, state.on.load(Ordering::SeqCst))))
-            .expect("the light endpoint is added");
+        block_on(node.add_endpoint(EndpointDescription {
+            groups: state.in_groups,
+            ..light_endpoint(LIGHT, state.on.load(Ordering::SeqCst))
+        }))
+        .expect("the light endpoint is added");
         add_others(&*node);
         match block_on(node.endpoints_ready()) {
             // A test may have stopped the node while it added endpoints.
@@ -485,7 +523,117 @@ impl Light {
 
 impl Drop for Light {
     fn drop(&mut self) {
+        #[cfg(feature = "groups")]
+        if let Some(port) = lock(&self.state.relayed).take() {
+            GroupRelay::get().forget(port);
+        }
         self.stop();
+    }
+}
+
+/// Carries the messages for groups to the lights of this process.
+///
+/// A message for a group goes to a multicast address and always to port 5540. The lights of
+/// the tests are many nodes on one host, each on a port of its own, so none of them listens
+/// there, and no two sockets of them could. The relay is the one listener of the process on
+/// port 5540: it joins the addresses of the groups the lights are made members of, on every
+/// interface, and passes every datagram it receives on to the Matter port of every light
+/// that was made a member of a group, unchanged. So what a controller sends is a real
+/// multicast on the interface it chose, and what a light gets is that datagram; whether it
+/// is meant for the light, the light has to find out itself, as on a network. What the
+/// relay leaves out is the membership of the light's own socket, which the module
+/// `multicast` has a test for.
+#[cfg(feature = "groups")]
+pub(crate) struct GroupRelay {
+    socket: std::net::UdpSocket,
+    /// The Matter ports of the lights that are members of a group.
+    lights: Mutex<Vec<u16>>,
+    /// The addresses that are joined.
+    joined: Mutex<Vec<std::net::Ipv6Addr>>,
+}
+
+#[cfg(feature = "groups")]
+impl GroupRelay {
+    /// The relay of this process; it starts with the first light that joins a group.
+    pub(crate) fn get() -> &'static Self {
+        static RELAY: OnceLock<&'static GroupRelay> = OnceLock::new();
+        RELAY.get_or_init(|| {
+            let any = std::net::SocketAddrV6::new(
+                std::net::Ipv6Addr::UNSPECIFIED,
+                matter_rs_engine::MATTER_PORT,
+                0,
+                0,
+            );
+            let socket = std::net::UdpSocket::bind(any)
+                .expect("port 5540 is free for the relay of the messages for groups");
+            let relay: &'static GroupRelay = Box::leak(Box::new(GroupRelay {
+                socket,
+                lights: Mutex::new(Vec::new()),
+                joined: Mutex::new(Vec::new()),
+            }));
+            thread::Builder::new()
+                .name(String::from("group-relay"))
+                .spawn(move || relay.run())
+                .expect("the relay's thread starts");
+            relay
+        })
+    }
+
+    fn run(&self) {
+        let mut buffer = [0_u8; 1600];
+        loop {
+            let Ok((length, _)) = self.socket.recv_from(&mut buffer) else {
+                continue;
+            };
+            let lights = lock(&self.lights).clone();
+            for port in lights {
+                let light = std::net::SocketAddrV6::new(std::net::Ipv6Addr::LOCALHOST, port, 0, 0);
+                // A light that is gone gets nothing, like a device that is switched off.
+                let _ = self.socket.send_to(&buffer[..length], light);
+            }
+        }
+    }
+
+    /// The multicast address of `group` in the fabric `fabric_id`, as the Matter
+    /// specification makes it: `FF35:0040:FD`, the fabric id, `00`, the group id.
+    pub(crate) fn address(fabric_id: u64, group: u16) -> std::net::Ipv6Addr {
+        let mut octets = [0_u8; 16];
+        octets[..5].copy_from_slice(&[0xFF, 0x35, 0x00, 0x40, 0xFD]);
+        octets[5..13].copy_from_slice(&fabric_id.to_be_bytes());
+        octets[14..].copy_from_slice(&group.to_be_bytes());
+        std::net::Ipv6Addr::from(octets)
+    }
+
+    /// Carries what is sent to `group` of the fabric `fabric_id` to the light on `port`, and
+    /// with it what is sent to every other group a light of this process is in.
+    fn carry(&self, fabric_id: u64, group: u16, port: u16) {
+        let address = Self::address(fabric_id, group);
+        {
+            let mut joined = lock(&self.joined);
+            if !joined.contains(&address) {
+                let interfaces =
+                    crate::network::system_interfaces().expect("the interfaces are listed");
+                let mut on_any = false;
+                for interface in interfaces {
+                    if !interface.loopback && !interface.ipv6.is_empty() {
+                        on_any |= self
+                            .socket
+                            .join_multicast_v6(&address, interface.index)
+                            .is_ok();
+                    }
+                }
+                assert!(on_any, "no interface takes the group address {address}");
+                joined.push(address);
+            }
+        }
+        let mut lights = lock(&self.lights);
+        if !lights.contains(&port) {
+            lights.push(port);
+        }
+    }
+
+    fn forget(&self, port: u16) {
+        lock(&self.lights).retain(|light| *light != port);
     }
 }
 
@@ -531,6 +679,24 @@ impl DeviceUnderControl for Light {
     fn restart(&self) {
         self.stop();
         self.start();
+    }
+
+    #[cfg(feature = "groups")]
+    fn join_group(
+        &self,
+        eut: &dyn ControllerUnderTest,
+        controller: &dyn ControllerRunning,
+        node: NodeId,
+        group: matter_rs_engine::GroupId,
+        key: &matter_rs_engine::GroupKey,
+    ) {
+        join_group_over_the_wire(eut.timeout(), controller, node, LIGHT, group, key);
+        let fabric = block_on_within(controller.fabric(), NODE_TIMEOUT)
+            .expect("the controller has a fabric")
+            .fabric_id;
+        let port = self.port();
+        GroupRelay::get().carry(fabric, group.raw(), port);
+        *lock(&self.state.relayed) = Some(port);
     }
 }
 
@@ -693,6 +859,25 @@ impl ControllerFixture for Fixture {
 
     fn light(&self) -> Box<dyn DeviceUnderControl> {
         Box::new(Light::new())
+    }
+
+    #[cfg(feature = "groups")]
+    fn group_light(&self) -> Box<dyn DeviceUnderControl> {
+        Box::new(Light::in_groups())
+    }
+
+    /// Multicasts are sent, and port 5540 is taken for the relay, only in the network of
+    /// its own that `scripts/own-network.sh` gives a test binary: on the network of a host
+    /// the port may be in use, and nothing of a test belongs on a network others are on.
+    #[cfg(feature = "groups")]
+    fn carries_group_messages(&self) -> bool {
+        const TEST_NETWORK: std::net::Ipv6Addr =
+            std::net::Ipv6Addr::new(0x2001, 0xdb8, 0xffff, 0, 0, 0, 0, 1);
+        crate::network::system_interfaces().is_ok_and(|interfaces| {
+            interfaces
+                .iter()
+                .any(|interface| interface.ipv6.contains(&TEST_NETWORK))
+        })
     }
 
     fn other_admin(&self) -> Box<dyn OtherAdmin> {

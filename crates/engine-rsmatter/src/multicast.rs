@@ -3,7 +3,7 @@
 //! A controller sends a command for a group to an IPv6 multicast address that follows from
 //! the fabric and the group, always to port 5540. rs-matter works out which addresses the
 //! node's groups need and asks the network to join and to leave them; this module is that
-//! network. It differs from rs-matter's own for a UDP socket in three ways:
+//! network. It differs from rs-matter's own for a UDP socket in four ways:
 //!
 //! - **The interface is the node's.** A membership belongs to an interface. rs-matter joins
 //!   on interface 0, which lets the system choose by its routing table: on a host with
@@ -14,6 +14,10 @@
 //!   its interface gets its first IPv6 address, the DNS-SD job says so ([`follow`]) and every
 //!   address is left on the old interface and joined on the new one. rs-matter joins an
 //!   address once and never looks at it again.
+//! - **What the node sends leaves on the same interface.** The node sends to groups itself
+//!   when it is a controller. The address of a group names no interface, and rs-matter
+//!   gives the socket none, so the routing table would choose: the socket is told to send
+//!   its IPv6 multicasts on the node's interface, and told again when the node moves.
 //! - **A join never fails.** rs-matter repeats a join that failed at once and without end,
 //!   which keeps the node's thread busy for as long as the cause lasts. An address that
 //!   cannot be joined now (no IPv6 on the interface, an IPv4-only node) is remembered as
@@ -34,6 +38,7 @@ use async_io::Async;
 use matter_rs_engine::MATTER_PORT;
 use rs_matter::error::Error;
 use rs_matter::transport::network::NetworkMulticast;
+use socket2::SockRef;
 
 /// A socket that can join and leave an IPv6 multicast group on an interface.
 pub(crate) trait Membership {
@@ -41,6 +46,8 @@ pub(crate) trait Membership {
     fn join(&self, address: Ipv6Addr, interface: u32) -> io::Result<()>;
     /// Leaves `address` on the interface `interface`.
     fn leave(&self, address: Ipv6Addr, interface: u32) -> io::Result<()>;
+    /// Makes `interface` the one the socket's own IPv6 multicasts leave on.
+    fn send_on(&self, interface: u32) -> io::Result<()>;
 }
 
 impl Membership for Async<UdpSocket> {
@@ -50,6 +57,10 @@ impl Membership for Async<UdpSocket> {
 
     fn leave(&self, address: Ipv6Addr, interface: u32) -> io::Result<()> {
         self.get_ref().leave_multicast_v6(&address, interface)
+    }
+
+    fn send_on(&self, interface: u32) -> io::Result<()> {
+        SockRef::from(self.get_ref()).set_multicast_if_v6(interface)
     }
 }
 
@@ -63,6 +74,8 @@ struct State {
     joined: Vec<Ipv6Addr>,
     /// Whether the warning about the port was given.
     port_warned: bool,
+    /// The interface the socket's own multicasts leave on, once it was set.
+    sends_on: Option<u32>,
 }
 
 /// The multicast addresses of the node's groups, joined on the node's interface.
@@ -85,6 +98,7 @@ impl<'a, S: Membership> GroupAddresses<'a, S> {
                 wanted: Vec::new(),
                 joined: Vec::new(),
                 port_warned: false,
+                sends_on: None,
             }),
         }
     }
@@ -106,6 +120,19 @@ impl<'a, S: Membership> GroupAddresses<'a, S> {
             }
         }
         state.interface = interface;
+        if let Some(interface) = interface
+            && state.sends_on != Some(interface)
+        {
+            // What the node sends to a group leaves on the same interface. The address of a
+            // group says nothing about it, and without this the routing table decides.
+            match self.socket.send_on(interface) {
+                Ok(()) => state.sends_on = Some(interface),
+                Err(error) => log::warn!(
+                    "messages for groups are not bound to interface {interface}: {error}; \
+                     the system chooses where they leave"
+                ),
+            }
+        }
         let missing: Vec<Ipv6Addr> = state
             .wanted
             .iter()
@@ -218,6 +245,8 @@ mod tests {
     struct Recorder {
         calls: RefCell<Vec<(&'static str, Ipv6Addr, u32)>>,
         refuse_joins_on: RefCell<Option<u32>>,
+        /// The interfaces the socket was told to send its multicasts on, in order.
+        sends_on: RefCell<Vec<u32>>,
     }
 
     impl Membership for Recorder {
@@ -231,6 +260,11 @@ mod tests {
 
         fn leave(&self, address: Ipv6Addr, interface: u32) -> io::Result<()> {
             self.calls.borrow_mut().push(("leave", address, interface));
+            Ok(())
+        }
+
+        fn send_on(&self, interface: u32) -> io::Result<()> {
+            self.sends_on.borrow_mut().push(interface);
             Ok(())
         }
     }
@@ -291,6 +325,22 @@ mod tests {
         addresses.follow(Some(9));
         assert!(socket.take().is_empty());
         assert_eq!(addresses.joined(), [FIRST, SECOND]);
+    }
+
+    /// What the node sends to a group leaves on the node's interface, and moves with the
+    /// node; the socket is told once for every interface.
+    #[test]
+    fn multicasts_are_sent_on_the_nodes_interface() {
+        let socket = Recorder::default();
+        let addresses = GroupAddresses::new(&socket, 5540, Some(7));
+        addresses.follow(Some(7));
+        addresses.follow(Some(7));
+        assert_eq!(*socket.sends_on.borrow(), [7]);
+        // Without IPv6 the socket keeps what it has: nothing can be sent anyway.
+        addresses.follow(None);
+        addresses.follow(Some(9));
+        addresses.follow(Some(7));
+        assert_eq!(*socket.sends_on.borrow(), [7, 9, 7]);
     }
 
     /// An address that cannot be joined is not an error for rs-matter, which would ask
@@ -372,6 +422,80 @@ mod tests {
             receiver.get_ref().recv_from(&mut buffer).is_err(),
             "nothing arrives after the address is left"
         );
+    }
+
+    /// On a real socket: a datagram to a group address that names no interface, as rs-matter
+    /// sends it, leaves on the interface the socket was told, and no longer there after the
+    /// node moved. Who listens on the other interface does not get it. In the test network
+    /// only, as the test above.
+    #[test]
+    fn a_multicast_leaves_on_the_interface_the_node_uses() {
+        let Some((index, _)) = multicast_interface() else {
+            eprintln!("skipped: not in the test network of scripts/own-network.sh");
+            return;
+        };
+        let interfaces = crate::network::system_interfaces().expect("the interfaces are listed");
+        let by = |wanted: &dyn Fn(&crate::network::SystemInterface) -> bool| {
+            interfaces
+                .iter()
+                .find(|interface| wanted(interface))
+                .expect("the interface is listed")
+                .clone()
+        };
+        let network = by(&|interface| interface.index == index);
+        let loopback = by(&|interface| interface.loopback);
+        let group = Ipv6Addr::new(0xff35, 0x40, 0xfd00, 0, 0, 0x100, 0, 0x0102);
+        // A listener that hears one interface only. Joining there is not enough: the system
+        // hands a multicast to every socket that joined its address anywhere, so the socket
+        // is bound to the interface as well.
+        let listener = |interface: &crate::network::SystemInterface| {
+            let socket =
+                UdpSocket::bind(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)).unwrap();
+            socket2::SockRef::from(&socket)
+                .bind_device(Some(interface.name.as_bytes()))
+                .expect("a socket is bound to an interface");
+            socket.join_multicast_v6(&group, interface.index).unwrap();
+            socket
+        };
+        let (on_network, on_loopback) = (listener(&network), listener(&loopback));
+        let (index, loopback) = (network.index, loopback.index);
+        let hears = |socket: &UdpSocket, wait: Duration| {
+            socket.set_read_timeout(Some(wait)).unwrap();
+            let mut buffer = [0_u8; 16];
+            socket
+                .recv_from(&mut buffer)
+                .ok()
+                .map(|(length, _)| buffer[..length].to_vec())
+        };
+        let (long, short) = (Duration::from_secs(10), Duration::from_millis(300));
+
+        let sender =
+            Async::<UdpSocket>::bind(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)).unwrap();
+        let addresses = GroupAddresses::new(&sender, 5540, Some(index));
+        let send = |text: &[u8]| {
+            for socket in [&on_network, &on_loopback] {
+                let port = socket.local_addr().unwrap().port();
+                // No interface in the address: scope 0.
+                let target = SocketAddrV6::new(group, port, 0, 0);
+                // The loopback interface takes no multicast on every system: then the
+                // datagram is refused, which is as good as not arriving.
+                let _ = sender.get_ref().send_to(text, target);
+            }
+        };
+
+        addresses.follow(Some(index));
+        send(b"network");
+        assert_eq!(hears(&on_network, long).as_deref(), Some(&b"network"[..]));
+        assert_eq!(hears(&on_loopback, short), None);
+
+        addresses.follow(Some(loopback));
+        send(b"loopback");
+        assert_eq!(hears(&on_network, short), None);
+
+        addresses.follow(Some(index));
+        send(b"back");
+        assert_eq!(hears(&on_network, long).as_deref(), Some(&b"back"[..]));
+        assert_eq!(hears(&on_loopback, short), None);
     }
 
     /// The interface of the test network, which leads nowhere: its index and its link-local
