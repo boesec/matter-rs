@@ -826,6 +826,11 @@ impl Groups {
             let Some(group) = self.groups.get_mut(&join.group) else {
                 continue;
             };
+            // The group was deleted while the device was asked, and its id is another
+            // group's now, whose revisions begin again: this outcome says nothing about it.
+            if group.revision == join.revision && group.key != join.key.epoch_key {
+                continue;
+            }
             for (endpoint, result) in join.endpoints.iter().zip(results) {
                 let member = Member {
                     node,

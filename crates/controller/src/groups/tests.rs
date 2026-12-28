@@ -346,6 +346,29 @@ fn an_outcome_of_an_older_key_does_not_count_for_the_new_one() {
     );
 }
 
+/// A group that is deleted while its device is asked, and another one that gets its id at
+/// once: the device has the key of the first, so the member of the second is not done.
+#[test]
+fn an_outcome_of_a_deleted_group_does_not_count_for_the_one_that_got_its_id() {
+    let (_, mut groups) = fresh();
+    let node = NodeId::new(7);
+    let first = groups.create(String::from("one"), None, key(1)).unwrap();
+    groups.add_member(first, member(7, 1)).unwrap();
+    let task = groups.task(node).expect("the member is due");
+    groups.delete(first).unwrap();
+    let second = groups.create(String::from("two"), None, key(2)).unwrap();
+    assert_eq!(second, first, "the id is used again");
+    groups.add_member(second, member(7, 1)).unwrap();
+    let outcome = NodeOutcome {
+        leaves: vec![],
+        joins: vec![vec![Ok(())]],
+    };
+    groups.record(node, &task, outcome).unwrap();
+    assert_eq!(states(&groups, second), [(member(7, 1), "pending")]);
+    done(&mut groups, 7);
+    assert_eq!(states(&groups, second), [(member(7, 1), "done")]);
+}
+
 #[test]
 fn an_endpoint_that_leaves_while_another_stays_keeps_the_key_on_the_device() {
     let (_, mut groups) = fresh();
