@@ -18,6 +18,8 @@ matter-rs-mgmt-api = { workspace = true, features = ["site"] }
 # The tests drive the UI's own client logic against the real router of the management API,
 # over the fake source of that crate's tests.
 matter-rs-ui-core = { workspace = true }
+# Every route the UI has a use for, also those the binary has with a feature only.
+matter-rs-mgmt-api = { workspace = true, features = ["site", "thread-radio", "ble-proxy"] }
 matter-rs-engine = { workspace = true, features = ["std", "controller"] }
 matter-rs-adapter-api = { workspace = true, features = ["std"] }
 matter-rs-config = { workspace = true, features = ["mgmt-api", "role-bridge", "adapter-mqtt"] }

@@ -3,7 +3,8 @@
 //!
 //! What is shown and in which words is decided in `matter-rs-ui-core`; so is how a
 //! commissioning is followed ([`Board`]). The pairing code of a device is read from its field
-//! when it is sent, and the field is emptied at once: no signal of the page ever holds it.
+//! when it is sent, and the field is emptied at once: no signal of the page ever holds it. The
+//! same goes for the name and the password of a Wi-Fi network.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -14,12 +15,13 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use matter_rs_ui_core::api::{DeviceCode, Failure, Request};
 use matter_rs_ui_core::controller::{
-    Attribute, Board, Commissioning, Controller, Discovery, Endpoint, NewNode, NodeDetail,
-    NodeSummary, Nodes, Presence, Removal, words,
+    Attribute, Board, Commissioning, Controller, Discovery, Endpoint, JoinNetwork, NewNode,
+    NodeDetail, NodeSummary, Nodes, Over, Presence, Removal, words,
 };
 use matter_rs_ui_core::text::{Tone, utc, visible};
 
 use super::exposure::ExposureView;
+use super::radios::{BluetoothView, PlaceField, Radios, ThreadView, place, take};
 use super::sharing::{AdminsView, WindowView};
 use super::{Badge, Loaded, REFRESH, keep_current};
 use crate::session::Session;
@@ -105,6 +107,8 @@ fn ControllerView() -> impl IntoView {
     let failure = Memo::new(move |_| board.with(|board| board.failure().cloned()));
     let operable = Memo::new(move |_| board.with(Board::is_operable));
     let has_token = Memo::new(move |_| session.token.with(Option::is_some));
+    let radios = Radios::follow(session, board, has_token);
+    let on_change = Callback::new(move |()| load());
     let selected = RwSignal::new(None::<u64>);
     // How the last removal ended: said above the list, to which the page then goes back.
     let removed: Outcome = RwSignal::new(None);
@@ -145,18 +149,23 @@ fn ControllerView() -> impl IntoView {
             (None, true) => ().into_any(),
             (None, false) => view! { <p class="muted">"Asking the service…"</p> }.into_any(),
         }}
+        <Show when=move || controller.with(Option::is_some) && !has_token.get()>
+            <p class="notice">{words::TOKEN_NEEDED}</p>
+        </Show>
         <Show when=move || operable.get()>
-            <Show when=move || !has_token.get()>
-                <p class="notice">{words::TOKEN_NEEDED}</p>
-            </Show>
             {move || match selected.get() {
                 None => view! { <NodesView changed selected removed has_token /> }.into_any(),
                 Some(node) => {
                     view! { <NodeView node changed selected removed has_token /> }.into_any()
                 }
             }}
-            <CommissionView board has_token on_change=Callback::new(move |()| load()) />
-            <DiscoverView has_token />
+            <CommissionView board radios has_token on_change />
+            <DiscoverView radios has_token />
+        </Show>
+        // Lending a radio and the Thread networks do not need the fabric of the controller.
+        <Show when=move || controller.with(Option::is_some)>
+            <BluetoothView board radios has_token on_change />
+            <ThreadView radios has_token on_change />
         </Show>
         {move || {
             let removals = removals.get();
@@ -634,6 +643,7 @@ fn commissioning_answered(
 #[component]
 fn CommissionView(
     board: RwSignal<Board>,
+    radios: Radios,
     has_token: Memo<bool>,
     on_change: Callback<()>,
 ) -> impl IntoView {
@@ -643,6 +653,8 @@ fn CommissionView(
     let bridge_all = NodeRef::<Input>::new();
     let mirrored = NodeRef::<Input>::new();
     let set = NodeRef::<Input>::new();
+    let over = RwSignal::new(Over::Both);
+    let network = NetworkField::new();
     let ticked = |field: NodeRef<Input>| field.get_untracked().map(|field| field.checked());
     let busy = RwSignal::new(false);
     let outcome: Outcome = RwSignal::new(None);
@@ -661,6 +673,13 @@ fn CommissionView(
         else {
             return;
         };
+        // Looked at before the code is taken, so that a missing name costs nothing typed.
+        let over = untrack(|| place(radios, over));
+        let joins = over.is_some_and(|over| over != Over::Network);
+        if joins && network.is_unnamed_wifi() {
+            outcome.set(Some((String::from(words::WIFI_WITHOUT_NAME), Tone::Bad)));
+            return;
+        }
         let typed = DeviceCode::new(&code.value());
         code.set_value("");
         let Some(typed) = typed else {
@@ -673,7 +692,12 @@ fn CommissionView(
             set,
             bridge_all,
         };
-        let request = Request::commission(&typed, &label.value(), shown);
+        let joined = if joins {
+            network.take()
+        } else {
+            JoinNetwork::Unnamed
+        };
+        let request = Request::commission(&typed, &label.value(), shown, over, &joined);
         label.set_value("");
         outcome.set(None);
         busy.set(true);
@@ -709,6 +733,10 @@ fn CommissionView(
                         autocomplete="off"
                         maxlength="64"
                     />
+                    <PlaceField id="commission-over" radios chosen=over />
+                    <Show when=move || place(radios, over).is_some_and(|over| over != Over::Network)>
+                        <NetworkView network radios />
+                    </Show>
                     <label class="check">
                         <input node_ref=bridge_all type="checkbox" checked=usual.bridge_all />
                         <span>"Bridge all parts on to the ecosystems"</span>
@@ -752,6 +780,132 @@ fn CommissionView(
                 }
             })}
         </section>
+    }
+}
+
+/// The choice of the network a device that is reached over Bluetooth is to join.
+#[derive(Clone, Copy)]
+struct NetworkField {
+    /// The value of the choice: empty for what the service has, [`WIFI`], or [`THREAD`] with
+    /// the name of a network behind it.
+    chosen: RwSignal<String>,
+    ssid: NodeRef<Input>,
+    password: NodeRef<Input>,
+}
+
+/// The value of the choice of a Wi-Fi network.
+const WIFI: &str = "wifi";
+
+/// What the value of the choice of a Thread network starts with.
+const THREAD: &str = "thread:";
+
+impl NetworkField {
+    fn new() -> Self {
+        Self {
+            chosen: RwSignal::new(String::new()),
+            ssid: NodeRef::new(),
+            password: NodeRef::new(),
+        }
+    }
+
+    /// Whether a Wi-Fi network was chosen and its name is missing.
+    fn is_unnamed_wifi(self) -> bool {
+        self.chosen.with_untracked(|chosen| chosen == WIFI)
+            && self
+                .ssid
+                .get_untracked()
+                .is_none_or(|ssid| ssid.value().is_empty())
+    }
+
+    /// The network that was chosen. The fields of a Wi-Fi network are emptied.
+    fn take(self) -> JoinNetwork {
+        let chosen = self.chosen.get_untracked();
+        if let Some(name) = chosen.strip_prefix(THREAD) {
+            return JoinNetwork::Thread(name.to_owned());
+        }
+        match (take(self.ssid), take(self.password)) {
+            (Some(ssid), Some(password)) if chosen == WIFI => JoinNetwork::Wifi { ssid, password },
+            _ => JoinNetwork::Unnamed,
+        }
+    }
+}
+
+#[component]
+fn NetworkView(network: NetworkField, radios: Radios) -> impl IntoView {
+    let chosen = network.chosen;
+    let threads = radios.joinable();
+    let usual = Memo::new(move |_| {
+        radios.bluetooth.with(|bluetooth| {
+            radios
+                .thread
+                .with(|thread| words::usual_network(bluetooth.as_ref(), thread.as_ref()))
+        })
+    });
+    // A Thread network that was chosen may be removed meanwhile.
+    Effect::new(move |_| {
+        let known = threads.get();
+        chosen.update(|chosen| {
+            let gone = chosen
+                .strip_prefix(THREAD)
+                .is_some_and(|name| !known.iter().any(|known| known == name));
+            if gone {
+                chosen.clear();
+            }
+        });
+    });
+    let options = move || {
+        let is_chosen = |value: &str| chosen.with_untracked(|chosen| chosen == value);
+        let threads = threads
+            .get()
+            .into_iter()
+            .map(|name| {
+                let value = format!("{THREAD}{name}");
+                let selected = is_chosen(&value);
+                view! {
+                    <option value=value selected=selected>
+                        {format!("The Thread network {}", words::quoted(Some(&name)))}
+                    </option>
+                }
+            })
+            .collect_view();
+        view! {
+            <option value="" selected=is_chosen("")>{usual.get()}</option>
+            <option value=WIFI selected=is_chosen(WIFI)>{words::NAMED_WIFI}</option>
+            {threads}
+        }
+    };
+    view! {
+        <label for="device-network">"Network a device found over Bluetooth is to join"</label>
+        <select
+            id="device-network"
+            on:change=move |event| chosen.set(event_target_value(&event))
+        >
+            {options}
+        </select>
+        <Show when=move || chosen.with(|chosen| chosen == WIFI)>
+            <label for="wifi-ssid">"Name of the Wi-Fi network"</label>
+            <input
+                node_ref=network.ssid
+                id="wifi-ssid"
+                type="text"
+                autocomplete="off"
+                spellcheck="false"
+                maxlength="32"
+            />
+            <label for="wifi-password">"Password of the Wi-Fi network"</label>
+            <input
+                node_ref=network.password
+                id="wifi-password"
+                type="password"
+                autocomplete="off"
+                spellcheck="false"
+                maxlength="64"
+            />
+            <p class="hint">
+                "Leave the password empty for an open network. Both are used for this device \
+                 only: the fields are emptied when they are sent, and the page keeps no copy."
+            </p>
+        </Show>
     }
 }
 
@@ -811,23 +965,34 @@ fn progress_view(commissioning: &Commissioning) -> impl IntoView + use<> {
 
 /// Finding the devices that announce themselves as commissionable.
 #[component]
-fn DiscoverView(has_token: Memo<bool>) -> impl IntoView {
+fn DiscoverView(radios: Radios, has_token: Memo<bool>) -> impl IntoView {
     let session = expect_context::<Session>();
     let window = NodeRef::<Select>::new();
     let busy = RwSignal::new(false);
-    let found: Loaded<Discovery> = RwSignal::new(None);
+    let over = RwSignal::new(Over::Both);
+    // The devices, or that there are none in the words that hold for this search.
+    let found = RwSignal::new(None::<Result<(Discovery, String), Failure>>);
     let discover = move |event: ev::SubmitEvent| {
         event.prevent_default();
-        let Some(seconds) = window
-            .get_untracked()
-            .and_then(|window| window.value().parse().ok())
-        else {
+        let Some(window) = window.get_untracked() else {
             return;
         };
+        // The usual time has no number: how long that is the service decides.
+        let seconds = window.value().parse().ok();
+        let over = untrack(|| place(radios, over));
         busy.set(true);
         found.set(None);
         spawn_local(async move {
-            found.set(Some(session.call(Request::discover(seconds)).await));
+            let answer = session
+                .call::<Discovery>(Request::discover(seconds, over))
+                .await;
+            // Not if the page was left meanwhile.
+            if let Some(bluetooth) = radios.bluetooth.try_get_untracked() {
+                found.set(Some(answer.map(|found| {
+                    let none = words::nothing_found(&found, over, bluetooth.as_ref());
+                    (found, none)
+                })));
+            }
             busy.set(false);
         });
     };
@@ -835,8 +1000,10 @@ fn DiscoverView(has_token: Memo<bool>) -> impl IntoView {
         <section>
             <h3>"Find devices"</h3>
             <form class="actions" on:submit=discover>
+                <PlaceField id="discover-over" radios chosen=over />
                 <label for="discover-window">"Listen for"</label>
                 <select node_ref=window id="discover-window">
+                    <option value="">"the usual time"</option>
                     <option value="5">"5 seconds"</option>
                     <option value="15">"15 seconds"</option>
                     <option value="60">"60 seconds"</option>
@@ -850,25 +1017,20 @@ fn DiscoverView(has_token: Memo<bool>) -> impl IntoView {
             </Show>
             {move || found.get().map(|found| match found {
                 Err(failure) => note(refusal(&failure)).into_any(),
-                Ok(found) => discovery_view(found).into_any(),
+                Ok((found, none)) => discovery_view(found, none),
             })}
         </section>
     }
 }
 
-fn discovery_view(found: Discovery) -> AnyView {
+fn discovery_view(found: Discovery, none: String) -> AnyView {
     let devices = match found.devices {
         None => {
             return view! { <p class="muted">"The service does not list what it found."</p> }
                 .into_any();
         }
         Some(devices) if devices.is_empty() => {
-            return view! {
-                <p class="muted">
-                    "No device in pairing mode announced itself on this network."
-                </p>
-            }
-            .into_any();
+            return view! { <p class="muted">{none}</p> }.into_any();
         }
         Some(devices) => devices,
     };
@@ -876,14 +1038,15 @@ fn discovery_view(found: Discovery) -> AnyView {
         .into_iter()
         .map(|device| {
             let name = device.device_name.or(device.instance_name);
-            let addresses = if device.addresses.is_empty() {
-                String::from(words::UNKNOWN)
-            } else {
-                visible(&device.addresses.join(", "))
+            let addresses = match device.medium.as_deref() {
+                _ if !device.addresses.is_empty() => visible(&device.addresses.join(", ")),
+                Some("bluetooth") => String::from("on no network yet"),
+                _ => String::from(words::UNKNOWN),
             };
             view! {
                 <tr>
                     <td>{words::or_unknown(name.as_deref())}</td>
+                    <td>{words::medium(device.medium.as_deref())}</td>
                     <td>{words::number(device.discriminator)}</td>
                     <td>{words::id(device.vendor_id)}</td>
                     <td>{words::id(device.product_id)}</td>
@@ -899,6 +1062,7 @@ fn discovery_view(found: Discovery) -> AnyView {
                 <thead>
                     <tr>
                         <th>"Device"</th>
+                        <th>"Found over"</th>
                         <th>"Discriminator"</th>
                         <th>"Vendor id"</th>
                         <th>"Product id"</th>

@@ -6,6 +6,7 @@ mod devices;
 mod exposure;
 mod forms;
 mod pairing;
+mod radios;
 mod sharing;
 mod status;
 

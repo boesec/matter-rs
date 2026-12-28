@@ -392,6 +392,37 @@ form.fields input {
   margin-bottom: 0.4rem;
 }
 
+form.fields select {
+  max-width: 100%;
+  margin-bottom: 0.4rem;
+}
+
+h5 {
+  margin: 0.8rem 0 0.4rem;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+/* A line of its own in a row of controls. */
+form.actions > .wide {
+  flex-basis: 100%;
+}
+
+td .actions {
+  margin: 0;
+}
+
+/* A command to copy as a whole. */
+.command {
+  padding: 0.6rem 0.8rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  font: 0.95rem ui-monospace, "Cascadia Mono", Consolas, monospace;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
 /* A box to tick, or a choice, with its text. */
 label.check {
   display: flex;
