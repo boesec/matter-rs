@@ -2640,7 +2640,7 @@ mod controller {
         use matter_rs_engine::{AttestationFindingKind, AttestationPolicy};
 
         use super::super::*;
-        use crate::load::{AttestationConfig, ControllerConfig, DclConfig};
+        use crate::load::{AttestationConfig, ControllerConfig, DclConfig, UpdatesConfig};
 
         /// A minimal file in controller mode, where the section is in use.
         const MINIMAL: &str = "mode = \"controller\"\n[node]\npasscode = 13572468\n\
@@ -2688,6 +2688,7 @@ mod controller {
                         attestation: expected.clone(),
                         #[cfg(feature = "bluetooth")]
                         wifi: None,
+                        updates: UpdatesConfig::default(),
                     }),
                     "{text}"
                 );
@@ -2883,6 +2884,171 @@ mod controller {
                 .unwrap()
                 .attestation;
             assert_eq!(config.trust_dir, Some(PathBuf::from("/etc/matter-rs/paa")));
+        }
+
+        fn updates(section: &str) -> UpdatesConfig {
+            let loaded = loaded(&format!("{MINIMAL}{section}"));
+            loaded.config.controller.clone().unwrap().updates
+        }
+
+        #[test]
+        fn updates_are_looked_for_in_the_production_ledger_once_a_day_by_default() {
+            let expected = UpdatesConfig {
+                check: true,
+                refresh: Duration::from_secs(24 * 60 * 60),
+                testnet: false,
+                ledger_url: None,
+                dir: None,
+                max_image_size: 256_000_000,
+                max_cache_size: 512_000_000,
+            };
+            assert_eq!(UpdatesConfig::default(), expected);
+            for text in ["[controller]\n", "[controller.updates]\n"] {
+                let loaded = loaded(&format!("{MINIMAL}{text}"));
+                assert_eq!(loaded.config.controller.clone().unwrap().updates, expected);
+                assert!(warnings(&loaded).is_empty(), "{text}");
+            }
+        }
+
+        #[test]
+        fn the_whole_updates_table_is_read() {
+            let text = format!(
+                "{MINIMAL}[controller.updates]\ncheck = false\nrefresh = \"6h\"\n\
+                 dir = \"updates\"\nmax_image_size = 8\nmax_cache_size = 8\n"
+            );
+            let source = ConfigSource {
+                directory: Some(Path::new("/etc/matter-rs")),
+                ..source(&text)
+            };
+            let loaded = load_with_build(&source, &environment(), &build()).unwrap();
+            assert!(warnings(&loaded).is_empty());
+            assert_eq!(
+                loaded.config.controller.unwrap().updates,
+                UpdatesConfig {
+                    check: false,
+                    refresh: Duration::from_secs(6 * 60 * 60),
+                    testnet: false,
+                    ledger_url: None,
+                    // A relative folder is relative to the file.
+                    dir: Some(PathBuf::from("/etc/matter-rs/updates")),
+                    max_image_size: 8_000_000,
+                    max_cache_size: 8_000_000,
+                }
+            );
+            assert_eq!(
+                updates("[controller.updates]\ndir = \"/srv/ota\"\n").dir,
+                Some(PathBuf::from("/srv/ota"))
+            );
+        }
+
+        #[test]
+        fn a_test_ledger_is_asked_by_configuration_only_and_with_a_warning() {
+            let loaded = loaded(&format!("{MINIMAL}[controller.updates]\ntestnet = true\n"));
+            assert!(loaded.config.controller.clone().unwrap().updates.testnet);
+            let warnings = warnings(&loaded);
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(warnings[0].contains("for development only"), "{warnings:?}");
+
+            // A stand-in replaces the public ledgers, the test ledger included.
+            let loaded = super::super::loaded(&format!(
+                "{MINIMAL}[controller.updates]\ntestnet = true\n\
+                 ledger_url = \"http://127.0.0.1:8099/\"\n"
+            ));
+            let config = loaded.config.controller.clone().unwrap().updates;
+            assert_eq!(config.ledger_url.as_deref(), Some("http://127.0.0.1:8099"));
+            assert!(!config.testnet);
+            let warnings = super::super::warnings(&loaded);
+            assert_eq!(warnings.len(), 2, "{warnings:?}");
+            assert!(warnings.iter().any(|w| w.contains("set it for tests only")));
+            assert!(warnings.iter().any(|w| w.contains("has no effect with")));
+
+            // Without the check no ledger is asked, whatever else the table names.
+            let loaded = super::super::loaded(&format!(
+                "{MINIMAL}[controller.updates]\ncheck = false\ntestnet = true\n\
+                 ledger_url = \"https://ledger.example\"\n"
+            ));
+            let config = loaded.config.controller.clone().unwrap().updates;
+            assert!(!config.check && !config.testnet && config.ledger_url.is_none());
+            let warnings = super::super::warnings(&loaded);
+            assert_eq!(warnings.len(), 2, "{warnings:?}");
+            assert!(warnings.iter().all(|w| w.contains("has no effect while")));
+        }
+
+        #[test]
+        fn a_stand_in_for_the_ledger_is_https_or_on_the_loopback_interface() {
+            for accepted in [
+                "https://ledger.example",
+                "https://ledger.example:8443/base",
+                "http://127.0.0.1:8099",
+                "http://localhost:8099",
+                "http://[::1]:8099",
+                "http://[::1]",
+            ] {
+                assert_eq!(
+                    updates(&format!(
+                        "[controller.updates]\nledger_url = \"{accepted}\"\n"
+                    ))
+                    .ledger_url
+                    .as_deref(),
+                    Some(accepted)
+                );
+            }
+            for refused in [
+                "http://ledger.example",
+                "http://192.168.1.4:8099",
+                "http://127.0.0.1.example.org",
+                "http://[::1].example.org",
+                "ftp://ledger.example",
+                "ledger.example",
+                "https://",
+                "https://user:secret@ledger.example",
+                "https://ledger.example/?x=1",
+                "https://ledger.example/#x",
+                "https://ledger.example/a b",
+            ] {
+                let errors = errors(&format!(
+                    "{MINIMAL}[controller.updates]\nledger_url = \"{refused}\"\n"
+                ));
+                assert_eq!(errors.len(), 1, "{refused}: {errors:#?}");
+                assert!(
+                    errors[0]
+                        .message
+                        .starts_with("`controller.updates.ledger_url` "),
+                    "{refused}: {errors:#?}"
+                );
+                // The message does not repeat the address, which may carry credentials.
+                assert!(!errors[0].message.contains("secret"), "{errors:#?}");
+            }
+        }
+
+        #[test]
+        fn the_limits_and_the_period_of_updates_are_checked() {
+            for (section, needle) in [
+                ("refresh = \"5m\"\n", "`controller.updates.refresh` must be"),
+                (
+                    "refresh = \"31d\"\n",
+                    "`controller.updates.refresh` must be",
+                ),
+                (
+                    "refresh = \"daily\"\n",
+                    "`controller.updates.refresh` must be",
+                ),
+                (
+                    "max_image_size = 100\nmax_cache_size = 99\n",
+                    "`controller.updates.max_cache_size` (99) must be at least",
+                ),
+                ("max_image_size = 0\n", "max_image_size"),
+                ("max_image_size = 4097\n", "max_image_size"),
+                ("max_cache_size = 0\n", "max_cache_size"),
+                ("check = \"yes\"\n", "check"),
+                ("folder = \"x\"\n", "folder"),
+            ] {
+                let errors = errors(&format!("{MINIMAL}[controller.updates]\n{section}"));
+                assert!(
+                    errors.iter().any(|error| error.message.contains(needle)),
+                    "{section}: {errors:#?}"
+                );
+            }
         }
 
         #[test]

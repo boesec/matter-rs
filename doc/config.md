@@ -46,8 +46,8 @@ them changed says that a restart is required and names it:
 `state.dir`, `log.engine_level`, `log.format`, `log.journald`, `bridge.enabled`,
 `management.enabled`, `management.listen`, `management.token`, `controller.max_nodes`,
 `controller.report_interval`, `controller.fabric_label`, `controller.attestation`,
-`controller.wifi`, `bluetooth.enabled`, `bluetooth.adapter`, `bluetooth.advertise`,
-`bluetooth.host_wifi`, `bluetooth.proxy`, `thread.enabled`, `thread.radio`.
+`controller.wifi`, `controller.updates`, `bluetooth.enabled`, `bluetooth.adapter`,
+`bluetooth.advertise`, `bluetooth.host_wifi`, `bluetooth.proxy`, `thread.enabled`, `thread.radio`.
 
 ## Top-level keys
 
@@ -410,6 +410,7 @@ This section is optional.
 | `fabric_label` | string, at most 32 characters | `"matter-rs"` | The name the controller gives its fabric on the devices it commissioned, which their other administrators (Home Assistant, Apple Home, Google Home) show. At most 32 bytes of UTF-8 without control characters; give each controller of a household a name of its own, because a device takes a label once. `""` leaves the devices' labels alone. A device gets the label with its next subscription. Changing it takes a restart. |
 | `attestation` | a table | – | Device attestation: which devices the controller commissions. |
 | `wifi` | a table with `ssid` | – | The Wi-Fi network devices are given that are commissioned over Bluetooth, unless a commissioning names its own. Needs a build with the Cargo feature `ble`. Changing it takes a restart. |
+| `updates` | a table | – | Firmware updates for the devices of the controller: where they are looked for. |
 
 #### `controller.attestation`
 
@@ -429,6 +430,20 @@ The Wi-Fi network a device is given when it is commissioned over Bluetooth and n
 |---|---|---|---|
 | `ssid` | string, 1 to 32 characters | required | The name of the network (SSID), 1 to 32 bytes. |
 | `password` | string, or a table with `env`, or a table with `file` | – | The password of the network, at most 64 bytes. Leave it out for an open network. What a file or an environment variable holds is used without its surrounding whitespace. |
+
+#### `controller.updates`
+
+Firmware updates for the devices of the controller. The controller looks for updates in two places. Vendors may enter their software versions and an update file for each in the Distributed Compliance Ledger; the controller asks it for the products of its devices when it starts and then once per `refresh`. And `dir` is a folder of update files of your own, which needs no internet. Nothing is ever installed by itself: an update is installed when it is asked for, for one device and one version (`matter-rs nodes update install`), and only then is a file downloaded. Changing any key takes a restart.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `check` | boolean | `true` | Ask the ledger which software versions there are for the products of the controller's devices. The requests name vendor id, product id and version, nothing of the installation. With `false` the ledger is never asked for updates and no file is downloaded; `dir` works as before. |
+| `refresh` | string | `"24h"` | How often the ledger is asked again: a whole number with a unit, `m` (minutes), `h` (hours) or `d` (days), such as `"12h"`; from `"1h"` to `"30d"`. |
+| `testnet` | boolean | `false` | Also ask the test ledger (`TestNet`), where vendors enter development devices. For development only: what is entered there is not what vendors release. |
+| `ledger_url` | string, 1 to 256 characters | – | Ask a ledger at this address instead of the public ones: a stand-in, for tests. An `https://` address, or `http://` on the loopback interface (`127.0.0.1`, `[::1]`, `localhost`), without credentials, query or fragment. Whoever answers there decides which files are offered to your devices. |
+| `dir` | string | – | A folder with update files (`*.ota`, the Matter OTA image format). Each file says in its header which product and version it is for; a file that cannot be read is named in the state of the updates and skipped. Files that are added are found within a minute, without a restart. The service only reads here: it never changes or deletes a file. For the same version the file of the folder is used, not the one of the ledger. A relative path is relative to the directory of the configuration file. |
+| `max_image_size` | integer, 1 to 4096 | `256` | The largest update file that is downloaded or taken from `dir`, in megabytes (1,000,000 bytes). A larger file is not offered, and the state says why. |
+| `max_cache_size` | integer, 1 to 16384 | `512` | The most space the service's own copies of update files take in the state directory, in megabytes; at least `max_image_size`. A file is copied there while it is installed and deleted afterwards. |
 
 #### `controller.attestation.dcl`
 

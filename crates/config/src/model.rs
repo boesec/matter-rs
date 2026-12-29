@@ -346,6 +346,9 @@ pub struct ControllerSection {
     #[cfg(feature = "bluetooth")]
     #[serde(default)]
     pub wifi: Option<WifiSection>,
+    /// Firmware updates for the devices of the controller: where they are looked for.
+    #[serde(default)]
+    pub updates: UpdatesSection,
 }
 
 #[cfg(feature = "role-controller")]
@@ -358,8 +361,97 @@ impl Default for ControllerSection {
             attestation: AttestationSection::default(),
             #[cfg(feature = "bluetooth")]
             wifi: None,
+            updates: UpdatesSection::default(),
         }
     }
+}
+
+/// Firmware updates for the devices of the controller.
+///
+/// The controller looks for updates in two places. Vendors may enter their software versions
+/// and an update file for each in the Distributed Compliance Ledger; the controller asks it
+/// for the products of its devices when it starts and then once per `refresh`. And `dir` is a
+/// folder of update files of your own, which needs no internet. Nothing is ever installed by
+/// itself: an update is installed when it is asked for, for one device and one version
+/// (`matter-rs nodes update install`), and only then is a file downloaded. Changing any key
+/// takes a restart.
+#[cfg(feature = "role-controller")]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdatesSection {
+    /// Ask the ledger which software versions there are for the products of the controller's
+    /// devices. The requests name vendor id, product id and version, nothing of the
+    /// installation. With `false` the ledger is never asked for updates and no file is
+    /// downloaded; `dir` works as before.
+    #[serde(default = "default_true")]
+    pub check: bool,
+    /// How often the ledger is asked again: a whole number with a unit, `m` (minutes), `h`
+    /// (hours) or `d` (days), such as `"12h"`; from `"1h"` to `"30d"`.
+    #[serde(default = "default_dcl_refresh")]
+    pub refresh: String,
+    /// Also ask the test ledger (`TestNet`), where vendors enter development devices. For
+    /// development only: what is entered there is not what vendors release.
+    #[serde(default)]
+    pub testnet: bool,
+    /// Ask a ledger at this address instead of the public ones: a stand-in, for tests. An
+    /// `https://` address, or `http://` on the loopback interface (`127.0.0.1`, `[::1]`,
+    /// `localhost`), without credentials, query or fragment. Whoever answers there decides
+    /// which files are offered to your devices.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 256))]
+    pub ledger_url: Option<String>,
+    /// A folder with update files (`*.ota`, the Matter OTA image format). Each file says in
+    /// its header which product and version it is for; a file that cannot be read is named in
+    /// the state of the updates and skipped. Files that are added are found within a minute,
+    /// without a restart. The service only reads here: it never changes or deletes a file. For
+    /// the same version the file of the folder is used, not the one of the ledger. A relative
+    /// path is relative to the directory of the configuration file.
+    #[serde(default)]
+    pub dir: Option<PathBuf>,
+    /// The largest update file that is downloaded or taken from `dir`, in megabytes
+    /// (1,000,000 bytes). A larger file is not offered, and the state says why.
+    #[serde(default = "default_max_image_size")]
+    #[schemars(range(min = 1, max = 4096))]
+    pub max_image_size: u16,
+    /// The most space the service's own copies of update files take in the state directory,
+    /// in megabytes; at least `max_image_size`. A file is copied there while it is installed
+    /// and deleted afterwards.
+    #[serde(default = "default_max_cache_size")]
+    #[schemars(range(min = 1, max = 16384))]
+    pub max_cache_size: u16,
+}
+
+#[cfg(feature = "role-controller")]
+impl Default for UpdatesSection {
+    fn default() -> Self {
+        Self {
+            check: true,
+            refresh: default_dcl_refresh(),
+            testnet: false,
+            ledger_url: None,
+            dir: None,
+            max_image_size: DEFAULT_MAX_IMAGE_SIZE,
+            max_cache_size: DEFAULT_MAX_CACHE_SIZE,
+        }
+    }
+}
+
+/// The default of `controller.updates.max_image_size`, in megabytes.
+#[cfg(feature = "role-controller")]
+pub const DEFAULT_MAX_IMAGE_SIZE: u16 = 256;
+
+/// The default of `controller.updates.max_cache_size`, in megabytes.
+#[cfg(feature = "role-controller")]
+pub const DEFAULT_MAX_CACHE_SIZE: u16 = 512;
+
+#[cfg(feature = "role-controller")]
+const fn default_max_image_size() -> u16 {
+    DEFAULT_MAX_IMAGE_SIZE
+}
+
+#[cfg(feature = "role-controller")]
+const fn default_max_cache_size() -> u16 {
+    DEFAULT_MAX_CACHE_SIZE
 }
 
 /// The default of `controller.max_nodes`.
