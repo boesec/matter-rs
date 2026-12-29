@@ -22,11 +22,15 @@ controller = []
 # the contract suites every engine implementation runs, with the fake controller engine and
 # the controller suite, for which it implies `controller`. It implies `std`: the fake engine is
 # `Send + Sync` and needs a lock, which the facade has no runtime-free, standard-library-free
-# source for.
-testing = ["std", "controller"]
+# source for. It brings SHA-256, with which the fake controller checks the digests of update
+# images as a real engine does and the test images are built; no product code is built with it.
+testing = ["std", "controller", "dep:sha2"]
 
 [dependencies]
 thiserror = { workspace = true }
+# SHA-256 for the fake controller and the test images, with the feature `testing` only. The
+# version rs-matter's cryptography is built on, so nothing new is linked into the tests.
+sha2 = { version = "0.11", default-features = false, optional = true }
 
 [dev-dependencies]
 proptest = { workspace = true }

@@ -43,6 +43,7 @@
 
 mod controller;
 mod host_wifi;
+pub mod update;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
@@ -74,7 +75,8 @@ pub use host_wifi::{FakeHost, FakeHostWifi};
 
 pub use controller::{
     FakeAttribute, FakeCluster, FakeCommand, FakeControllerEngine, FakeDevice, FakeDeviceConfig,
-    FakeEffect, FakeEndpoint, FakeInvocation, FakeReach, LIVENESS_ALLOWANCE, light,
+    FakeEffect, FakeEndpoint, FakeInvocation, FakeReach, FakeUpdateBehaviour, LIVENESS_ALLOWANCE,
+    light,
 };
 
 /// The global `FeatureMap` attribute, which the fake reports for the clusters it serves

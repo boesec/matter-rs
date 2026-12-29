@@ -417,10 +417,16 @@ impl fmt::Display for ImageFault {
                 "the image states a size of {stated} bytes and has {actual}"
             ),
             Self::WrongVendor { image, device } => {
-                write!(f, "the image is for vendor {image}, the device is of {device}")
+                write!(
+                    f,
+                    "the image is for vendor {image}, the device is of {device}"
+                )
             }
             Self::WrongProduct { image, device } => {
-                write!(f, "the image is for product {image}, the device is {device}")
+                write!(
+                    f,
+                    "the image is for product {image}, the device is {device}"
+                )
             }
             Self::WrongVersion { image, requested } => write!(
                 f,
@@ -559,7 +565,12 @@ impl ImageHeader {
         let len = Self::len_from_prefix(&prefix)?;
         let mut start = alloc::vec![0_u8; len];
         start[..IMAGE_PREFIX_LEN].copy_from_slice(&prefix);
-        read_exact_at(source, IMAGE_PREFIX_LEN as u64, &mut start[IMAGE_PREFIX_LEN..]).await?;
+        read_exact_at(
+            source,
+            IMAGE_PREFIX_LEN as u64,
+            &mut start[IMAGE_PREFIX_LEN..],
+        )
+        .await?;
         let header = Self::parse(&start)?;
         header.check_size(source.size())?;
         Ok(header)
@@ -652,7 +663,12 @@ impl ImageHeader {
         put_unsigned(&mut header, 0, u64::from(self.vendor_id.raw()));
         put_unsigned(&mut header, 1, u64::from(self.product_id.raw()));
         put_unsigned(&mut header, 2, u64::from(self.software_version));
-        put_bytes(&mut header, 3, 0x0C, self.software_version_string.as_bytes());
+        put_bytes(
+            &mut header,
+            3,
+            0x0C,
+            self.software_version_string.as_bytes(),
+        );
         put_unsigned(&mut header, 4, self.payload_size);
         if let Some(min) = self.min_applicable_version {
             put_unsigned(&mut header, 5, u64::from(min));
@@ -672,7 +688,11 @@ impl ImageHeader {
         let mut bytes = Vec::with_capacity(IMAGE_PREFIX_LEN + header.len());
         bytes.extend_from_slice(&FILE_IDENTIFIER.to_le_bytes());
         bytes.extend_from_slice(&total.to_le_bytes());
-        bytes.extend_from_slice(&u32::try_from(header.len()).unwrap_or(u32::MAX).to_le_bytes());
+        bytes.extend_from_slice(
+            &u32::try_from(header.len())
+                .unwrap_or(u32::MAX)
+                .to_le_bytes(),
+        );
         bytes.extend_from_slice(&header);
         bytes
     }
@@ -688,7 +708,10 @@ async fn read_exact_at(
     while filled < buffer.len() {
         let end = buffer.len().min(filled + MAX_READ_LEN);
         let count = source
-            .read_at(offset.saturating_add(filled as u64), &mut buffer[filled..end])
+            .read_at(
+                offset.saturating_add(filled as u64),
+                &mut buffer[filled..end],
+            )
             .await
             .map_err(|error| ImageFault::Unreadable { reason: error.0 })?;
         if count == 0 {
@@ -813,7 +836,9 @@ impl<'a> Reader<'a> {
                 self.take(1_usize << kind)?;
                 Ok(Element::Other)
             }
-            0x04..=0x07 => self.integer(1_usize << (kind - 0x04)).map(Element::Unsigned),
+            0x04..=0x07 => self
+                .integer(1_usize << (kind - 0x04))
+                .map(Element::Unsigned),
             // Booleans and null have no value octets.
             0x08 | 0x09 | 0x14 => Ok(Element::Other),
             0x0A => self.take(4).map(|_| Element::Other),
@@ -853,7 +878,9 @@ fn narrow<T: TryFrom<u64>>(value: u64) -> Result<T, ImageFault> {
 
 fn text(bytes: &[u8], max: usize) -> Result<String, ImageFault> {
     if bytes.is_empty() || bytes.len() > max {
-        return Err(malformed("a text of the header has not the length it may have"));
+        return Err(malformed(
+            "a text of the header has not the length it may have",
+        ));
     }
     core::str::from_utf8(bytes)
         .map(String::from)
@@ -1584,9 +1611,7 @@ mod tests {
             })
         );
         assert_eq!(
-            reason(now(ImageHeader::read(
-                &MINIMAL[..30].to_vec()
-            ))),
+            reason(now(ImageHeader::read(&MINIMAL[..30].to_vec()))),
             "cut off within the header"
         );
     }
@@ -1595,9 +1620,7 @@ mod tests {
     fn a_source_in_memory_reads_what_is_there() {
         let bytes: Vec<u8> = (0..10).collect();
         let mut buffer = [0_u8; 4];
-        let read = |offset, buffer: &mut [u8]| {
-            now(bytes.read_at(offset, buffer)).expect("memory")
-        };
+        let read = |offset, buffer: &mut [u8]| now(bytes.read_at(offset, buffer)).expect("memory");
         assert_eq!(bytes.size(), 10);
         assert_eq!(read(8, &mut buffer), 2);
         assert_eq!(buffer[..2], [8, 9]);

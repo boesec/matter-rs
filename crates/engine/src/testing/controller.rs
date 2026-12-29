@@ -26,6 +26,13 @@
 //! radio unless the test takes it away ([`FakeControllerEngine::set_bluetooth`]), and
 //! [`FakeControllerEngine::bluetooth_is_idle`] says whether a commissioning uses it.
 //!
+//! # Updates
+//!
+//! A device that describes the OTA Software Update Requestor cluster
+//! ([`FakeDeviceConfig::updatable`]) takes firmware updates: the fake reads and checks the
+//! image as a real engine does and plays the device, which asks, fetches and applies as its
+//! [`FakeUpdateBehaviour`] says, or does not.
+//!
 //! # The node
 //!
 //! A controller lives on the node its engine runs. The fake runs no node, so
@@ -81,7 +88,14 @@ use crate::identity::{MATTER_PORT, MAX_DISCRIMINATOR};
 use crate::secret::Secret;
 use crate::status::Status;
 use crate::storage::Storage;
+use crate::update::{UpdateEnd, UpdateRequest};
 use crate::value::Value;
+
+#[path = "controller_update.rs"]
+mod updates;
+
+pub use updates::FakeUpdateBehaviour;
+use updates::UpdateSlot;
 
 /// How long after the agreed maximum interval the fake declares a subscription dead: the time
 /// it allows a report to take on its way.
@@ -131,6 +145,15 @@ pub mod light {
     pub const ON: CommandId = CommandId::new(0x01);
     /// `Toggle` of On/Off.
     pub const TOGGLE: CommandId = CommandId::new(0x02);
+    /// `SoftwareVersion` of Basic Information: what a device that takes updates runs.
+    pub const SOFTWARE_VERSION: AttributeId = AttributeId::new(0x0009);
+    /// The OTA Software Update Requestor cluster, on the root endpoint of a device that
+    /// takes updates.
+    pub const OTA_REQUESTOR: ClusterId = ClusterId::new(0x002A);
+    /// `UpdatePossible` of the OTA Software Update Requestor.
+    pub const UPDATE_POSSIBLE: AttributeId = AttributeId::new(0x0001);
+    /// `UpdateState` of the OTA Software Update Requestor.
+    pub const UPDATE_STATE: AttributeId = AttributeId::new(0x0002);
 }
 
 /// What a simulated device is made of.
@@ -263,6 +286,39 @@ impl FakeDeviceConfig {
                 }],
             },
         ];
+        config
+    }
+
+    /// The light of [`light`](Self::light) as a device that takes updates: its Basic
+    /// Information also has `SoftwareVersion`, at 1, and its root endpoint carries the OTA
+    /// Software Update Requestor cluster with `UpdatePossible`, true, and `UpdateState`,
+    /// idle. What it does with an update is set on the device
+    /// ([`FakeDevice::set_update_behaviour`]).
+    #[must_use]
+    pub fn updatable(discriminator: u16) -> Self {
+        let mut config = Self::light(discriminator);
+        for endpoint in &mut config.endpoints {
+            if endpoint.id != ROOT_ENDPOINT {
+                continue;
+            }
+            for cluster in &mut endpoint.clusters {
+                if cluster.id == light::BASIC_INFORMATION {
+                    cluster.attributes.push(FakeAttribute::read_only(
+                        light::SOFTWARE_VERSION,
+                        Value::U32(1),
+                    ));
+                }
+            }
+            endpoint.clusters.push(FakeCluster {
+                id: light::OTA_REQUESTOR,
+                attributes: vec![
+                    FakeAttribute::read_only(light::UPDATE_POSSIBLE, Value::Bool(true)),
+                    FakeAttribute::read_only(light::UPDATE_STATE, Value::U8(1)),
+                ],
+                commands: Vec::new(),
+                events: Vec::new(),
+            });
+        }
         config
     }
 }
@@ -480,6 +536,10 @@ struct State {
     group_keys: BTreeMap<GroupId, GroupKey>,
     /// Whether the node has a network that reaches a group.
     group_network: bool,
+    /// The update in progress.
+    update: Option<UpdateSlot>,
+    /// Counts the updates of this world.
+    updates_begun: u64,
 }
 
 /// A fabric a device is on.
@@ -547,6 +607,10 @@ struct Device {
     /// The groups the device's endpoints are members of, each with the key the device has
     /// for the group.
     groups: Vec<(EndpointId, GroupId, GroupKey)>,
+    /// What the device does with an update it is told about.
+    update_behaviour: FakeUpdateBehaviour,
+    /// How long every stage of an update takes the device.
+    update_delay: Duration,
 }
 
 #[derive(Debug)]
@@ -664,6 +728,8 @@ impl FakeControllerEngine {
                     restore_failure_reported: false,
                     group_keys: BTreeMap::new(),
                     group_network: true,
+                    update: None,
+                    updates_begun: 0,
                 }),
             }),
         }
@@ -819,6 +885,8 @@ impl FakeControllerEngine {
                 repeats_events: false,
                 decommission_refusal: None,
                 groups: Vec::new(),
+                update_behaviour: FakeUpdateBehaviour::default(),
+                update_delay: Duration::ZERO,
             });
             index
         });
@@ -1313,6 +1381,41 @@ impl FakeDevice {
         });
     }
 
+    /// The software version the device runs: `SoftwareVersion` of its Basic Information,
+    /// when it describes it.
+    #[must_use]
+    pub fn software_version(&self) -> Option<u32> {
+        match self.read(ConcreteAttributePath::new(
+            ROOT_ENDPOINT,
+            light::BASIC_INFORMATION,
+            light::SOFTWARE_VERSION,
+        )) {
+            Some(Value::U32(version)) => Some(version),
+            _ => None,
+        }
+    }
+
+    /// Sets what the device does with an update it is told about; it takes it by default.
+    pub fn set_update_behaviour(&self, behaviour: FakeUpdateBehaviour) {
+        self.shared
+            .change(|state| state.devices[self.index].update_behaviour = behaviour);
+    }
+
+    /// Sets how long every stage of an update takes the device on the fake's clock: until
+    /// it asks after the announcement, until it begins to fetch the image, until it asks
+    /// whether it may apply it, until it is back. Nothing by default.
+    pub fn set_update_delay(&self, delay: Duration) {
+        self.shared
+            .change(|state| state.devices[self.index].update_delay = delay);
+    }
+
+    /// The device asks the controller's node for an update by itself, as a device does
+    /// from time to time: the version it is offered, `None` for "not available".
+    #[must_use]
+    pub fn asks_for_update(&self) -> Option<u32> {
+        self.shared.lock().offer_for(self.index)
+    }
+
     /// Every command controllers invoked on the device that reached it (an existing command,
     /// timed where it must be), in order.
     #[must_use]
@@ -1650,6 +1753,10 @@ impl State {
             }
             self.roll_back(node);
         }
+        // The device of an update in progress loses its access with the fabric.
+        if let Some(update) = &mut self.update {
+            update.interrupted = true;
+        }
         // The keys of the groups are kept with the fabric, and go with it.
         self.group_keys.clear();
         if let Some(NodeStorage(storage)) = &self.node {
@@ -1767,6 +1874,8 @@ impl State {
         self.running = true;
         self.generation += 1;
         self.events.clear();
+        // An update of an earlier start finds itself gone.
+        self.update = None;
         self.jobs.clear();
         self.subscriptions.clear();
         Ok(self.generation)
@@ -1780,6 +1889,9 @@ impl State {
             }
         }
         self.subscriptions.clear();
+        if let Some(update) = &mut self.update {
+            update.interrupted = true;
+        }
         self.push(ControllerEvent::Stopped(StopReason::Requested));
         self.running = false;
         Ok(())
@@ -1815,9 +1927,11 @@ impl State {
             .devices
             .iter()
             .filter_map(|device| device.enhanced.as_ref().map(|window| window.until));
+        let update = self.update.as_ref().and_then(|update| update.due);
         jobs.chain(schedules)
             .chain(liveness)
             .chain(windows)
+            .chain(update)
             .filter(|due| *due > self.now)
             .min()
     }
@@ -3044,6 +3158,23 @@ impl ControllerRunning for FakeControllerRunning {
             self.shared.change(|state| {
                 state.require(self.generation)?;
                 state.invoke_group(group, command, &fields)
+            })
+        })
+    }
+
+    fn update(
+        &self,
+        node: NodeId,
+        request: UpdateRequest,
+    ) -> BoxFuture<'_, Result<UpdateEnd, Error>> {
+        Box::pin(updates::run(&self.shared, self.generation, node, request))
+    }
+
+    fn cancel_update(&self, node: NodeId) -> BoxFuture<'_, Result<(), Error>> {
+        Box::pin(async move {
+            self.shared.change(|state| {
+                state.require(self.generation)?;
+                state.cancel_update(node)
             })
         })
     }
