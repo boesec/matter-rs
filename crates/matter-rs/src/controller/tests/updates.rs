@@ -5,7 +5,7 @@
 //! These tests run on the real clock: the HTTP client's timeouts would fire at once on a
 //! paused one. Nothing here waits for a time to pass; every wait is for a condition.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 
-use super::{World, code_of, node_of, settings, until};
+use super::{World, code_of, node_of, settings, subscribed, until};
 use crate::control::protocol::{ErrorCode, Request};
 use crate::controller::updates::{self, CACHE_DIR, UPDATES_KEY};
 use crate::controller::{ControllerService, Settings};
@@ -72,6 +72,8 @@ struct Server {
     url: String,
     routes: Routes,
     hits: Arc<Mutex<Vec<String>>>,
+    /// The paths whose answer stops after its first half and never ends.
+    stalled: Arc<Mutex<HashSet<String>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -81,13 +83,16 @@ impl Server {
         let url = format!("http://{}", listener.local_addr().expect("an address"));
         let routes: Routes = Arc::default();
         let hits: Arc<Mutex<Vec<String>>> = Arc::default();
-        let (task_routes, task_hits) = (routes.clone(), hits.clone());
+        let stalled: Arc<Mutex<HashSet<String>>> = Arc::default();
+        let (task_routes, task_hits, task_stalled) =
+            (routes.clone(), hits.clone(), stalled.clone());
         let task = tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     return;
                 };
-                let (routes, hits) = (task_routes.clone(), task_hits.clone());
+                let (routes, hits, stalled) =
+                    (task_routes.clone(), task_hits.clone(), task_stalled.clone());
                 tokio::spawn(async move {
                     let mut request = Vec::new();
                     let mut buffer = [0u8; 1024];
@@ -111,6 +116,14 @@ impl Server {
                         body.len()
                     );
                     let _ = stream.write_all(head.as_bytes()).await;
+                    if stalled.lock().unwrap().contains(&path) {
+                        let _ = stream.write_all(&body[..body.len() / 2]).await;
+                        let _ = stream.flush().await;
+                        // The connection stays open until the client gives up.
+                        let mut rest = Vec::new();
+                        let _ = stream.read_to_end(&mut rest).await;
+                        return;
+                    }
                     let _ = stream.write_all(&body).await;
                     let _ = stream.shutdown().await;
                 });
@@ -120,6 +133,7 @@ impl Server {
             url,
             routes,
             hits,
+            stalled,
             task,
         }
     }
@@ -180,6 +194,11 @@ impl Server {
             "otaChecksum": base64(&sha256(file)),
             "otaChecksumType": 1,
         })
+    }
+
+    /// From now on the answer for `path` stops after its first half.
+    fn stall(&self, path: &str) {
+        self.stalled.lock().unwrap().insert(path.to_owned());
     }
 
     fn hits(&self) -> Vec<String> {
@@ -686,6 +705,10 @@ async fn there_is_one_update_at_a_time_and_it_can_be_cancelled() {
         slow_node
     );
 
+    // The other node is followed as before.
+    let beside = service.call(Request::Node(other_node)).await.unwrap();
+    assert!(subscribed(&beside), "{beside}");
+
     // A second one is refused, not queued: for the other node and for the same one.
     let second = service.call(install(other_node, 2)).await;
     let failure = second.expect_err("refused");
@@ -731,6 +754,58 @@ async fn there_is_one_update_at_a_time_and_it_can_be_cancelled() {
         "cancelled"
     );
     host.stop().await;
+}
+
+#[tokio::test]
+async fn a_download_is_cancelled_before_the_device_hears_of_the_update() {
+    let server = Server::start().await;
+    server.versions(&[1, 2]);
+    server.record_with_file(2, &image(2).build());
+    server.stall("/files/2.ota");
+    let settings = with_updates("cancel-download", |updates| {
+        asks(updates, &server);
+        updates.tick = Duration::from_secs(3600);
+    });
+    let world = World::new();
+    let host = world.start_with(settings.clone()).await;
+    let service = host.service();
+    let device = updatable(&world, 1);
+    let node = node_of(&service, &device).await;
+    service
+        .call(Request::UpdateCheck(Some(node)))
+        .await
+        .unwrap();
+
+    service.call(install(node, 2)).await.expect("it begins");
+    let downloading = until(
+        &service,
+        || Request::UpdateStatus(node),
+        |status| status["update"]["download"]["done"].as_u64() > Some(0),
+    )
+    .await;
+    assert_eq!(downloading["update"]["step"], "downloading");
+    assert_eq!(downloading["update"]["cancellable"], true);
+    assert!(
+        !cache_is_empty(&settings),
+        "the part that arrived is on disk"
+    );
+
+    let cancelled = service
+        .call(Request::UpdateCancel(node))
+        .await
+        .expect("cancelled");
+    assert!(cancelled["update"].is_null(), "{cancelled}");
+    assert_eq!(cancelled["last"]["end"], "cancelled");
+    assert!(cache_is_empty(&settings));
+    assert_eq!(device.software_version(), Some(1));
+    // Still found, and nothing is in the way of asking again.
+    assert_eq!(cancelled["availability"], "available");
+    assert_eq!(
+        code_of(service.call(Request::UpdateCancel(node)).await),
+        ErrorCode::NoUpdate
+    );
+    host.stop().await;
+    server.stop().await;
 }
 
 #[tokio::test]
