@@ -49,7 +49,9 @@ use rs_matter::utils::futures::{Coalesce as _, Either, select, select3};
 
 use crate::access_on_rsmatter::{PEER, Rx, Tx, Wire};
 use crate::channel::Shared;
-use crate::contract_on_rsmatter::install_fabric;
+use crate::clock::HostClock;
+use crate::clock::simulated::{DAY, SimulatedClock, after_build};
+use crate::contract_on_rsmatter::{capture, install_fabric};
 use crate::handler::{DynamicHandler, TableMetadata};
 use crate::matter::new_matter;
 use crate::node::block_on;
@@ -458,62 +460,111 @@ fn a_full_table_refuses_the_operational_certificate() {
     assert_eq!(stored_fabrics(&storage), (1..=FABRICS).collect::<Vec<u8>>());
 }
 
-/// A fabric whose certificates have all expired still connects. Both sides of the handshake
-/// check the chain of the other, so it covers a node that is called and one that calls, as
-/// the controller does.
+/// Puts the node and the ecosystems' side on a new fabric whose certificates are all valid for
+/// `validity`, and connects them. Both sides of the handshake check the chain of the other,
+/// so it covers a node that is called and one that calls, as the controller does.
+async fn connect_with(link: &Link<'_>, validity: Validity) -> Result<(), Error> {
+    const FABRIC: u64 = 1;
+    const CALLED: u64 = 0x2001;
+    const CALLING: u64 = 0x2002;
+
+    let crypto = test_only_crypto();
+    let mut rcac_buffer = [0_u8; 1024];
+    let mut roots = RcacGenerator::new(&mut rcac_buffer);
+    let (root_key, rcac) = roots.generate(&crypto, FABRIC, validity)?;
+    let mut noc_buffer = [0_u8; 1024];
+    let mut nocs = NocGenerator::create(root_key.reference(), rcac, &[], &mut noc_buffer)?;
+
+    // The other node starts with a full table.
+    link.ecosystems
+        .with_state(|state| state.fabrics.remove(NonZeroU8::MIN))?;
+    let mut join = |matter: &Matter<'_>, id: u64| -> Result<NonZeroU8, Error> {
+        let key = crypto.generate_secret_key()?;
+        let mut csr_buffer = [0_u8; 1024];
+        let noc = nocs.generate(&crypto, key.csr(&mut csr_buffer)?, id, &[], validity)?;
+        let mut secret = CanonPkcSecretKey::new();
+        key.write_canon(&mut secret)?;
+        matter.with_state(|state| {
+            assert!(
+                state.rtc.utc_time().any_secs() > u64::from(validity.not_after),
+                "the certificates have expired for the node"
+            );
+            let fabric = state.fabrics.add(
+                &crypto,
+                secret.reference(),
+                rcac,
+                noc,
+                &[],
+                Some(CanonAeadKeyRef::new(&IPK)),
+                VENDOR_ID,
+                CALLING,
+            )?;
+            Ok(fabric.fab_idx())
+        })
+    };
+    join(link.node, CALLED)?;
+    let fabric = join(link.ecosystems, CALLING)?;
+
+    let transport = link.ecosystems.transport();
+    let exchange = Exchange::initiate_plaintext(transport, &crypto, PEER).await?;
+    CaseInitiator::perform(link.ecosystems, exchange, &crypto, fabric, CALLED, None).await
+}
+
+/// A fabric whose certificates have all expired still connects.
 #[test]
 fn a_fabric_with_expired_certificates_connects() {
     const EXPIRED: Validity = Validity {
         not_before: 1,
         not_after: 1000,
     };
-    const FABRIC: u64 = 1;
-    const CALLED: u64 = 0x2001;
-    const CALLING: u64 = 0x2002;
-
-    let storage = with_fabrics(0);
-    with_node(&storage, async |link| {
-        let crypto = test_only_crypto();
-        let mut rcac_buffer = [0_u8; 1024];
-        let mut roots = RcacGenerator::new(&mut rcac_buffer);
-        let (root_key, rcac) = roots.generate(&crypto, FABRIC, EXPIRED)?;
-        let mut noc_buffer = [0_u8; 1024];
-        let mut nocs = NocGenerator::create(root_key.reference(), rcac, &[], &mut noc_buffer)?;
-
-        // The other node starts with a full table.
-        link.ecosystems
-            .with_state(|state| state.fabrics.remove(NonZeroU8::MIN))?;
-        let mut join = |matter: &Matter<'_>, id: u64| -> Result<NonZeroU8, Error> {
-            let key = crypto.generate_secret_key()?;
-            let mut csr_buffer = [0_u8; 1024];
-            let noc = nocs.generate(&crypto, key.csr(&mut csr_buffer)?, id, &[], EXPIRED)?;
-            let mut secret = CanonPkcSecretKey::new();
-            key.write_canon(&mut secret)?;
-            matter.with_state(|state| {
-                assert!(
-                    state.rtc.utc_time().any_secs() > u64::from(EXPIRED.not_after),
-                    "the certificates have expired for the node"
-                );
-                let fabric = state.fabrics.add(
-                    &crypto,
-                    secret.reference(),
-                    rcac,
-                    noc,
-                    &[],
-                    Some(CanonAeadKeyRef::new(&IPK)),
-                    VENDOR_ID,
-                    CALLING,
-                )?;
-                Ok(fabric.fab_idx())
-            })
-        };
-        join(link.node, CALLED)?;
-        let fabric = join(link.ecosystems, CALLING)?;
-
-        let transport = link.ecosystems.transport();
-        let exchange = Exchange::initiate_plaintext(transport, &crypto, PEER).await?;
-        CaseInitiator::perform(link.ecosystems, exchange, &crypto, fabric, CALLED, None).await
+    with_node(&with_fabrics(0), async |link| {
+        connect_with(link, EXPIRED).await
     });
+}
+
+/// Certificates that were valid when the program was built and are not any more by the clock
+/// of the host: each side of the handshake says by how much, from the clock of its own host.
+/// No ecosystem told either of them the time.
+#[test]
+fn validity_periods_are_judged_by_the_clock_of_the_host() {
+    const CALLED_LATE: u64 = 40;
+    const CALLING_LATE: u64 = 80;
+
+    let capture = capture();
+    let _recording = capture.record();
+    let expiry = after_build(1) / 1_000_000;
+    let validity = Validity {
+        not_before: 1,
+        not_after: u32::try_from(expiry).unwrap(),
+    };
+    // Off by hours that no other test uses, so that the lines are those of this one.
+    let host = |days: u64| {
+        let clock = SimulatedClock::at((expiry + days * DAY + 5 * 3600) * 1_000_000);
+        HostClock::new(clock.reader())
+    };
+    let (called, calling) = (host(CALLED_LATE), host(CALLING_LATE));
+    with_node(&with_fabrics(0), async |link| {
+        let scenario = connect_with(link, validity);
+        let scenario = calling.before_every_poll(link.ecosystems, &(), scenario);
+        called.before_every_poll(link.node, &(), scenario).await
+    });
+
+    let late = |days: u64| {
+        let least = days * DAY + 5 * 3600;
+        let lines = capture.lines();
+        lines
+            .iter()
+            .filter(|line| line.contains("CASE: the ") && line.contains("has expired"))
+            .filter_map(|line| {
+                let (_, rest) = line.split_once("NotAfter is ")?;
+                rest.split_once("s before our time")?.0.parse::<u64>().ok()
+            })
+            .filter(|seconds| (least..least + 3600).contains(seconds))
+            .count()
+    };
+    // The root and the operational certificate of the other side.
+    assert_eq!(late(CALLED_LATE), 2);
+    assert_eq!(late(CALLING_LATE), 2);
 }
 
 /// Every one of 16 ecosystems has the three subscriptions Matter grants it, at the same time,

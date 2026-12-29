@@ -171,7 +171,8 @@
 //!
 //! What this crate uses of rs-matter: `Matter` (construction with a `DevCommData`, startup,
 //! factory reset, `remove_fabric`, the commissioning window, `comm_window_state`,
-//! `has_fabrics`, `mdns_services`, `with_state` for the fabric table), `InteractionModel`
+//! `has_fabrics`, `mdns_services`, `with_state` for the fabric table and the clock `Rtc`),
+//! `TimeSyncHandler` behind a handler of our own, `InteractionModel`
 //! (construction over a `ByteBuffers` pool, startup, factory reset, `run`,
 //! `open_basic_comm_window`, `close_comm_window`, `bump_configuration_version`,
 //! `emit_shut_down`, `notify_endpoint_changed`, `notify_attr_changed`, the
@@ -1347,6 +1348,49 @@
 //!   and leaves the records of the others alone, so they are there again after the next update.
 //!   Until then their ecosystems do not reach the node, and it takes no new fabric.
 //!
+//! # The node's time
+//!
+//! The clock of the host is the time of the node, from its start on. rs-matter by itself knows
+//! only what an administrator told it with `SetUTCTime`, and the time it was built at before
+//! that. It has no hook for a clock, so the engine thread sets rs-matter's time from the clock of
+//! the host before every poll of the node: what is judged by the time, such as the validity
+//! periods of certificates in CASE, is judged by the clock of the host at that moment, and a
+//! correction of that clock is followed.
+//!
+//! - A clock before the time rs-matter was built at (`FIRMWARE_BUILD_MATTER_US`) is not used: a
+//!   board without a battery has such a clock until it reached a time server. Until then the
+//!   node is as rs-matter has it: `UTCTime` is null, and an administrator can set the time.
+//!   Once the clock is plausible it takes over, and the subscribers of the Time
+//!   Synchronization cluster are told. A clock that becomes implausible leaves the node with
+//!   the time it had.
+//! - `SetUTCTime` does not move a node that has its time from the host. It is answered with
+//!   `Failure` and the cluster's status `TimeNotAccepted`, which the specification has for a
+//!   node that does not take the time it is given (Matter Core Specification, 11.17.9.1). It
+//!   only wants the time taken by a node that has none.
+//! - `Granularity` is `MinutesGranularity` and `TimeSource` is `Unknown` ("uses an unlisted time
+//!   source"): whether the clock of the host is synchronised, and with what, is not known here,
+//!   and this is the least a node can say that has a time.
+//! - The clock of the host is only read, never set.
+//!
+//! The reference SDK does much the same on Linux, read at its revision `7d9f8b4`. Its time is
+//! the clock of the system wherever it needs one, if that is not before the year 2000
+//! ([`SystemTimeSupport.cpp`][chip-clock]); in CASE it falls back to the last known good time
+//! otherwise ([`CASESession.cpp`][chip-case], `SetEffectiveTime`). When the server is ready the
+//! cluster takes the system as its source and calls it `MixedNTP` with
+//! `MillisecondsGranularity`, which is an assumption, as it says itself
+//! ([`DefaultTimeSyncDelegate.cpp`][chip-source]). `SetUTCTime` is where it differs: a time that
+//! is at least as exact as the node's own is written to the clock of the *system* with
+//! `settimeofday`; a process without the right to do so answers `TimeNotAccepted`
+//! ([`TimeSynchronizationCluster.cpp`][chip-cluster], `UpdateUTCTime` and the handler of the
+//! command). Its commissioner goes on whatever the answer is
+//! ([`CHIPDeviceController.cpp`][chip-commissioner], `OnSetUTCError`).
+//!
+//! [chip-clock]: https://github.com/project-chip/connectedhomeip/blob/7d9f8b4f6f545453845355e50f747ef0d9fa2531/src/platform/Linux/SystemTimeSupport.cpp#L53
+//! [chip-case]: https://github.com/project-chip/connectedhomeip/blob/7d9f8b4f6f545453845355e50f747ef0d9fa2531/src/protocols/secure_channel/CASESession.cpp#L2277
+//! [chip-source]: https://github.com/project-chip/connectedhomeip/blob/7d9f8b4f6f545453845355e50f747ef0d9fa2531/src/app/clusters/time-synchronization-server/DefaultTimeSyncDelegate.cpp#L42
+//! [chip-cluster]: https://github.com/project-chip/connectedhomeip/blob/7d9f8b4f6f545453845355e50f747ef0d9fa2531/src/app/clusters/time-synchronization-server/TimeSynchronizationCluster.cpp#L74
+//! [chip-commissioner]: https://github.com/project-chip/connectedhomeip/blob/7d9f8b4f6f545453845355e50f747ef0d9fa2531/src/controller/CHIPDeviceController.cpp#L3389
+//!
 //! # Nodes with many endpoints
 //!
 //! Shown with 250 bridged devices on 350 endpoints against chip-tool and the matter.js shell
@@ -1470,6 +1514,9 @@ mod busy_on_rsmatter;
 mod certificate;
 mod changes;
 mod channel;
+mod clock;
+#[cfg(all(test, feature = "controller"))]
+mod clock_on_rsmatter;
 #[cfg(test)]
 mod contract_on_rsmatter;
 #[cfg(feature = "controller")]

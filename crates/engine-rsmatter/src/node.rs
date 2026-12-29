@@ -34,7 +34,9 @@ use rs_matter::dm::clusters::decl::basic_information::AttributeId as BasicInform
 use rs_matter::dm::devices::DEV_TYPE_AGGREGATOR;
 use rs_matter::dm::endpoints::{EthSysHandlerBuilder, ROOT_ENDPOINT_ID};
 use rs_matter::dm::networks::SysNetifs;
-use rs_matter::dm::{AttrChangeNotifier, DataModel, EVENT_DATA_TAG, EventEmitter, HandlerContext};
+use rs_matter::dm::{
+    AttrChangeNotifier, DataModel, Dataver, EVENT_DATA_TAG, EventEmitter, HandlerContext,
+};
 use rs_matter::im::ReportDataHandler;
 use rs_matter::im::encoding::EventPriority;
 use rs_matter::im::subscriptions::DEFAULT_MAX_SUBSCRIPTIONS;
@@ -61,6 +63,7 @@ use crate::advertise::Advertiser;
 use crate::attestation::NodeAttestation;
 use crate::changes::{ChangeWatch, Snapshot};
 use crate::channel::{Reply, Request, Shared};
+use crate::clock::{HostClock, ReadClock, TimeSync};
 #[cfg(feature = "ble-transport")]
 use crate::controller::bluetooth::Bluetooth;
 #[cfg(feature = "controller")]
@@ -161,6 +164,8 @@ pub(crate) struct NodeConfig {
     pub(crate) response_timeout: Duration,
     pub(crate) endpoint_capacity: usize,
     pub(crate) interfaces: Interfaces,
+    /// The clock of the host, which the node takes its time from.
+    pub(crate) host_clock: ReadClock,
     #[cfg(test)]
     pub(crate) floods: Option<crate::flood::Floods>,
     /// How a commissioning comes back to a device that is busy.
@@ -348,6 +353,7 @@ fn run_node(
         response_timeout,
         endpoint_capacity,
         interfaces,
+        host_clock,
         #[cfg(test)]
         floods,
         #[cfg(feature = "controller")]
@@ -469,6 +475,9 @@ fn run_node(
     let index = Arc::new(KeyIndex::load(Arc::clone(&storage)).map_err(Error::Storage)?);
     let kv = matter.kv(FacadeKvStore::new(Arc::clone(&storage), Arc::clone(&index)));
     matter.startup(&kv).map_err(|e| facade_error(&e))?;
+    // From the start on; nobody can have subscribed to anything yet.
+    let clock = HostClock::new(host_clock);
+    clock.follow(matter, &());
     apply_node_label(matter, &identity.node_label);
 
     let crypto = default_crypto(rand::rng(), attestation.private_key());
@@ -514,9 +523,16 @@ fn run_node(
         )),
         rand,
     );
+    let time_sync = TimeSync::new(
+        Dataver::new_rand(&mut crypto.rand().map_err(|e| facade_error(&e.into()))?),
+        matter,
+        &clock,
+    );
     let data_model = (
         TableMetadata(Rc::clone(&table)),
-        system.chain(|endpoint, _| endpoint != ROOT_ENDPOINT_ID, handler),
+        system
+            .chain(TimeSync::serves, rs_matter::dm::Async(time_sync))
+            .chain(|endpoint, _| endpoint != ROOT_ENDPOINT_ID, handler),
     );
     let mdns_start = match &interface {
         Some(interface) => Some(
@@ -792,7 +808,9 @@ fn run_node(
     let mut network_jobs = pin!(network_jobs);
     let jobs = select(&mut network_jobs, &mut side_jobs).coalesce();
     // Whatever a job or a request changes is reported by the poll that changed it.
-    let result = block_on(changes.after_every_poll(select(jobs, &mut service)));
+    // Whatever needs the time finds that of the host, read by the same poll.
+    let everything = changes.after_every_poll(select(jobs, &mut service));
+    let result = block_on(clock.before_every_poll(matter, &im, everything));
 
     match result {
         Either::Second(Ok(())) => Ok(()),
