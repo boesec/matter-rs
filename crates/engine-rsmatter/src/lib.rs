@@ -49,7 +49,7 @@
 //! - **A node needs one entry.** Everything the engine thread runs for the node (transport,
 //!   mDNS, responders, interaction model, the service loop) is polled with the thread's one
 //!   waker, and the queue keeps the earliest time for a waker.
-//! - **A controller needs at most 20 more, 21 in all.** The liveness of all subscriptions is
+//! - **A controller needs at most 21 more, 22 in all.** The liveness of all subscriptions is
 //!   watched by one job on the thread's waker, which sleeps until the earliest deadline: a
 //!   subscription has no timer of its own. What talks to a device runs in one of a fixed
 //!   number of slots, each with one waker for its whole life: 16 for interactions (reads,
@@ -61,9 +61,11 @@
 //!   holds its slot until its own timeout and no longer. The turns of a node and the queue
 //!   of the absent nodes ("Many devices" below) are waits of that kind and add no entry: the
 //!   1.5 seconds after which a lookup is given up are counted in the slot it is given up in.
+//!   The one firmware update that can be in progress waits for its device on a timer of its
+//!   own: one entry ("Firmware updates" below).
 //!
 //! So 200 subscriptions, or 200 requests at the same moment after a power cut, need the same
-//! 21 entries as one. That is a sixth of the queue of a controller build, and a bridge build
+//! 22 entries as one. That is a sixth of the queue of a controller build, and a bridge build
 //! needs one entry of its 64; the rest is room for further nodes in the same process, as in
 //! this crate's tests.
 //!
@@ -1023,6 +1025,65 @@
 //! under six seconds with four responders and in under eight with 64
 //! (<https://github.com/project-chip/rs-matter/issues/721>). The node has more for another
 //! reason, see "Session starts" and "Many requests of one peer" below.
+//!
+//! # Firmware updates
+//!
+//! With the feature `controller` the node gives firmware updates to the devices of its
+//! controller (`ControllerRunning::update`, module `controller::update`). A device fetches
+//! an update itself; the controller tells it that this node has one and is then the provider
+//! the device asks. rs-matter has the OTA Software Update Provider cluster and BDX; what is
+//! decided here is what they answer.
+//!
+//! - **One update at a time**, for one node and one version. A second one is refused with
+//!   `Error::UpdateInProgress`. The provider cluster answers the question of that node, for
+//!   the product and from the version the engine read from it, with the image; every other
+//!   question it gets is answered with "not available", and every transfer but the one of
+//!   that image to that node is refused. The image is fetched under a name and with a token
+//!   that are random for every update.
+//! - **The cluster is listed while the controller is started.** The root endpoint lists the
+//!   provider cluster (`0x0029`) from the start of the controller to its stop, and the
+//!   configuration version goes up both times. No device type is added: devices are told
+//!   where to ask (`AnnounceOTAProvider`, reason `UpdateAvailable`), they do not look for a
+//!   provider. `DefaultOTAProviders` on the device is neither read nor written, so what other
+//!   administrators wrote there stays, and no device asks this node by itself.
+//! - **Access.** A device may invoke commands on this node only with an entry in the access
+//!   control list of the controller's fabric. For the time of its update it has one: operate,
+//!   over CASE, for its node id, on the provider cluster of the root endpoint and nothing
+//!   else. The entry is kept in memory and is removed when the update ends, whatever its end,
+//!   and at every start of the controller, should one have reached the storage with the
+//!   fabric. A device without it is not answered "not available" but refused by the node's
+//!   access control, as for every other cluster.
+//! - **Checks before anything is offered.** The engine reads the file once in full, in
+//!   pieces of at most `MAX_READ_LEN` bytes: the header (the facade's own reader,
+//!   `ImageHeader`), the size, the digest of the payload the header states (SHA-256, from
+//!   rs-matter's crypto; a header with another algorithm is refused as unsupported) and,
+//!   when the request carries one, the digest of the whole file. The header
+//!   is compared with the vendor id, the product id and the software version the device
+//!   answers at that moment, and with the version that was asked for. A device without the
+//!   requestor cluster, one that says that no update is possible, and one that is at work
+//!   on an update of its own end the update before the device is told anything.
+//! - **Memory does not depend on the image.** The image is read from its source block by
+//!   block as the device asks for them; nothing of it is kept. A transfer holds one of the
+//!   node's responders, and one buffer of the size of a block.
+//! - **Waiting.** The device has a time for each step (`UpdateTiming`). When it is over the
+//!   device is asked for its `UpdateState`: one that says it is still at it gets the time
+//!   once more, while extensions are left, and the product is told (`UpdateDelayed`). A
+//!   device that began the transfer and went silent ends as `TransferBroken` with what was
+//!   confirmed, not as no answer.
+//! - **After "apply".** The update cannot be cancelled any more. The engine takes the
+//!   device's own notification (`NotifyUpdateApplied`), reads the software version every
+//!   five seconds, and watches General Diagnostics' `RebootCount`: a device that started
+//!   again and runs another version than the one asked for ends as `NotApplied` without
+//!   waiting for the time to run out. A device that is not back when the time is over ends
+//!   as no answer in the step `Applying`.
+//! - **A stop in between.** The engine keeps nothing about an update: a controller that
+//!   stops, a node that stops and a fabric that is lost end it as `Interrupted`, and after
+//!   a restart of the process nothing is known of it. The device may have the image by
+//!   then; what it runs is read from it.
+//!
+//! The in-process tests run the update cases of the controller suite against a node of this
+//! engine that takes updates with rs-matter's own OTA requestor (`controller::update_device`,
+//! test builds only); the interop harness runs an update against a matter.js device.
 //!
 //! # The node on Bluetooth
 //!
