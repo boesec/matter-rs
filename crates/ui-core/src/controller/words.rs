@@ -7,8 +7,10 @@
 use serde_json::Value;
 
 mod radios;
+mod update;
 
 pub use radios::*;
+pub use update::*;
 
 use super::{
     Admin, Commissioning, CommissioningError, Controller, Counts, ExposedPart, Exposure,
@@ -27,7 +29,7 @@ pub const BRIDGE_MODE: &str = "This service runs in bridge mode: it has no contr
 
 /// What the page says above the actions, which all need the token.
 pub const TOKEN_NEEDED: &str = "Looking at a node, finding, commissioning, labelling, \
-    sharing and removing devices, how they are shown to the outside, lending a Bluetooth radio, \
+    sharing and removing devices, their firmware, how they are shown to the outside, lending a Bluetooth radio, \
     and Thread networks need the management token (`management.token` in the configuration of \
     the service). Enter it at the top right.";
 
@@ -700,6 +702,10 @@ pub fn failure(failure: &Failure) -> String {
              saved; the settings are read again, and your changes are still in the form. Look \
              at them and save again."
         }
+        "update_not_cancellable" => {
+            "The device was told to install the update already. That cannot be taken back."
+        }
+        "no_update" => "No update of this device is in progress any more.",
         _ => "",
     };
     if !own.is_empty() {
@@ -727,6 +733,8 @@ pub fn failure(failure: &Failure) -> String {
         "device_refused" => "The device answered, but does not do what was asked.",
         "unknown_node" => "It may have been removed meanwhile.",
         "unknown_commissioning" => "It may have ended before the service was restarted.",
+        "update_not_found" => "Nothing was installed. Look at what is found now.",
+        "update_in_progress" => "Nothing was begun; try again when it has ended.",
         "storage" => "Check the state directory of the service.",
         code => radios::hint(code),
     };

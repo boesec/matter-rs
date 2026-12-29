@@ -14,6 +14,8 @@
 //! - [`Bluetooth`] and [`Lending`] are the Bluetooth of the service and the radio another
 //!   machine lends it, [`Thread`], [`Networks`] and [`Desk`] its Thread networks and its Thread
 //!   radio.
+//! - [`Firmware`] is what is known of the firmware of a node, and the update the user is asked
+//!   about before it is installed.
 //! - [`Outside`] is the form of the settings that say how a node is shown to the outside.
 //! - [`words`] puts states, steps, findings, values and failures into words.
 
@@ -28,6 +30,7 @@ mod board;
 mod exposure;
 mod sharing;
 mod thread;
+mod update;
 pub mod words;
 
 pub use bluetooth::{
@@ -46,6 +49,10 @@ pub use thread::{
     BorderRouter, BorderRouters, CHANNELS, DEFAULT_NETWORK_NAME, Desk, Heard, Neighbour, Networks,
     Plan, RadioChange, RadioNetwork, RadioOn, Removing, Step, Survey, Thread, ThreadNetwork,
     ThreadNetworks, ThreadRadio, check_new_name,
+};
+pub use update::{
+    EndedUpdate, Firmware, FoundUpdate, NewerVersion, NodeUpdate, NodeUpdates, Offer,
+    RunningUpdate, Version,
 };
 
 /// A part of an answer, read from its JSON as far as it is what is expected.
@@ -141,7 +148,9 @@ answers!(
     ThreadNetwork,
     BorderRouters,
     Survey,
-    RadioChange
+    RadioChange,
+    NodeUpdate,
+    NodeUpdates
 );
 
 /// `GET /controller`: the controller's state and capacity.

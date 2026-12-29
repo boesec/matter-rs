@@ -15,14 +15,16 @@ use std::time::Duration;
 use matter_rs_adapter_api::Health;
 use matter_rs_adapter_api::controlled::{
     ControlRequest, ControlledDevice, ControlledHub, Measured, Reading, ReadingChange, SetError,
-    ValueChange,
+    UpdateAvailability, ValueChange,
 };
 use matter_rs_adapter_mqtt::discovery;
 use matter_rs_bridge::{Attribute, DeviceEvent, DeviceKind};
 use matter_rs_engine::{AttributeId, ClusterId, CommandId, EndpointId, NodeId, Value};
 use serde_json::{Value as Json, json};
 
-use support::controlled::{Host, device, measured, measuring_plug, values};
+use support::controlled::{
+    Host, device, firmware, found, measured, measuring_plug, running, values,
+};
 use support::{
     Harness, LogCapture, MEASURED, Message, Proxy, TEMPERATURE, TestClient, config, start_broker,
     two_devices,
@@ -752,7 +754,7 @@ async fn discovery_is_off_by_default_and_deleted_when_it_is_switched_off() {
     };
     assert_eq!(
         announced(retained(port, "on", "homeassistant/#").await),
-        discovery::document(instance, &hall("hall")).expect("announced")
+        discovery::document(instance, &hall("hall"), None).expect("announced")
     );
     // Renamed: the same message id, new topics in it.
     hub.put(
@@ -760,7 +762,7 @@ async fn discovery_is_off_by_default_and_deleted_when_it_is_switched_off() {
         false,
         values(&[(1, Attribute::OnOff, Value::Bool(false))]),
     );
-    let renamed = discovery::document(instance, &hall("flur")).expect("announced");
+    let renamed = discovery::document(instance, &hall("flur"), None).expect("announced");
     wait_held(port, "homeassistant/#", |held| {
         held.len() == 1 && serde_json::from_str::<Json>(&held[0].1).ok().as_ref() == Some(&renamed)
     })
@@ -1217,5 +1219,177 @@ async fn the_readings_of_a_plug_are_published_when_they_change_and_only_then() {
     // A device that leaves takes its measurements with it.
     hub.remove(PLUG);
     wait_retained(port, "matter/status/nodes/#", &[]).await;
+    harness.shutdown().await;
+}
+
+/// A firmware update is shown beside the values of the node and started by a `set` that
+/// names the version found.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_firmware_of_a_node_is_shown_and_an_update_started_by_its_version() {
+    let capture = LogCapture::install();
+    let port = start_broker();
+    let mut watcher = TestClient::connect(port, "watcher").await;
+    watcher.subscribe("fw/status/nodes/hall/update").await;
+    let sender = TestClient::connect(port, "sender").await;
+    let set = "fw/set/nodes/hall/update";
+    // A press of long ago waits on the broker, retained.
+    sender.publish(set, "2", true).await;
+
+    let (hub, host) = hub_with_hall();
+    let mut update = firmware(1);
+    update.availability = UpdateAvailability::Available(found(2));
+    hub.update(HALL, Some(update.clone()));
+    let harness =
+        Harness::start_controlling(config(port, "name = \"fw\"\n"), Vec::new(), hub.clone()).await;
+    harness.wait_health(&Health::Healthy).await;
+    let first = watcher.expect("fw/status/nodes/hall/update").await.val();
+    assert_eq!(first["installed"]["version"], 1);
+    assert_eq!(first["found"]["version"], 2);
+    wait_warning(&harness, capture, &[set, "ignored the retained set"]).await;
+    assert_eq!(host.installs(), []);
+
+    // The version goes to the host as it was asked for: which one was found is known there.
+    sender.publish(set, "2", false).await;
+    sender.publish(set, r#"{"val": 3}"#, false).await;
+    harness
+        .wait_for({
+            let host = Arc::clone(&host);
+            move || host.installs().len() >= 2
+        })
+        .await;
+    assert_eq!(host.installs(), [(HALL, 2), (HALL, 3)]);
+    assert_eq!(host.asked(), [], "an update is no value of a part");
+
+    // Progress is published as it comes, and the end.
+    update.running = Some(running(2, "transferring", Some(7)));
+    hub.update(HALL, Some(update.clone()));
+    let progress = watcher.expect("fw/status/nodes/hall/update").await.val();
+    assert_eq!(progress["in_progress"]["percent"], 7);
+    update.running = None;
+    update.installed = firmware(2).installed;
+    update.availability = UpdateAvailability::UpToDate;
+    hub.update(HALL, Some(update.clone()));
+    let end = watcher.expect("fw/status/nodes/hall/update").await.val();
+    assert_eq!(end["in_progress"], Json::Null);
+    assert_eq!(end["installed"]["version"], 2);
+
+    // Refused or failed: a warning with the topic and the reason, as for every other set.
+    host.answer(Some(SetError::Failed(
+        "version 4 is not the update found".into(),
+    )));
+    sender.publish(set, "4", false).await;
+    wait_warning(
+        &harness,
+        capture,
+        &[
+            set,
+            "was not carried out",
+            "version 4 is not the update found",
+        ],
+    )
+    .await;
+    host.answer(None);
+    let installs = host.installs().len();
+
+    for (topic, payload, reason) in [
+        (set, "newest-9173", "not the number of a version"),
+        (
+            set,
+            "https://example.org/9173.ota",
+            "not the number of a version",
+        ),
+        (
+            "fw/set/nodes/cellar/update",
+            "2",
+            "no node has this topic name",
+        ),
+        // There is nothing else to ask for: no look for updates, no cancelling.
+        (
+            "fw/set/nodes/hall/update/check",
+            "true",
+            "the endpoint is no endpoint number",
+        ),
+        (
+            "fw/set/nodes/hall/update/cancel",
+            "true",
+            "the endpoint is no endpoint number",
+        ),
+    ] {
+        sender.publish(topic, payload, false).await;
+        wait_warning(&harness, capture, &[topic, reason]).await;
+    }
+    for line in loud_lines(capture) {
+        if line.contains("fw/") {
+            assert!(!line.contains("9173"), "{line}");
+        }
+    }
+
+    // It follows the node's switch.
+    let mut read_only = hall("hall");
+    read_only.set_allowed = false;
+    hub.put(read_only, false, values(&[]));
+    sender.publish(set, "2", false).await;
+    wait_warning(&harness, capture, &[set, "read-only"]).await;
+    assert_eq!(
+        host.installs().len(),
+        installs,
+        "none of this reached the host"
+    );
+
+    // A device that takes no updates any more has no such item.
+    hub.update(HALL, None);
+    let gone = watcher.expect_where("the deletion", is_deletion).await;
+    assert_eq!(gone.topic, "fw/status/nodes/hall/update");
+    harness.shutdown().await;
+}
+
+/// The button of the entity names a version, so it is rewritten when another one is found,
+/// and never before the broker shows that version.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_newly_found_version_is_shown_before_the_button_that_installs_it() {
+    let port = start_broker();
+    let mut watcher = TestClient::connect(port, "watcher").await;
+    watcher.subscribe("matter/status/nodes/hall/update").await;
+    watcher.subscribe("homeassistant/#").await;
+    let (hub, _host) = hub_with_hall();
+    let mut update = firmware(1);
+    update.availability = UpdateAvailability::Available(found(2));
+    hub.update(HALL, Some(update.clone()));
+    let harness = Harness::start_controlling(
+        config(port, "ha_discovery = true\n"),
+        Vec::new(),
+        hub.clone(),
+    )
+    .await;
+    harness.wait_health(&Health::Healthy).await;
+
+    for version in [2, 3] {
+        if version == 3 {
+            update.availability = UpdateAvailability::Available(found(3));
+            hub.update(HALL, Some(update.clone()));
+        }
+        let status = watcher.expect_where("the status", |_| true).await;
+        assert_eq!(status.topic, "matter/status/nodes/hall/update");
+        assert_eq!(status.val()["found"]["version"], version);
+        let button = watcher
+            .expect_where("the discovery message", |_| true)
+            .await;
+        assert!(
+            button.topic.starts_with("homeassistant/"),
+            "{}",
+            button.topic
+        );
+        assert_eq!(
+            button.json()["components"]["update"]["payload_install"],
+            version.to_string()
+        );
+    }
+    // Progress leaves the discovery message alone.
+    update.running = Some(running(3, "transferring", Some(7)));
+    hub.update(HALL, Some(update));
+    let status = watcher.expect_where("the progress", |_| true).await;
+    assert_eq!(status.topic, "matter/status/nodes/hall/update");
+    let more = watcher.collect(Duration::from_millis(200)).await;
+    assert_eq!(more, []);
     harness.shutdown().await;
 }

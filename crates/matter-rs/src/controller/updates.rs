@@ -16,9 +16,15 @@
 //!
 //! Which version is found for a node is decided by `matter_rs_controller::updates`: every
 //! newer version that applies is looked at, the folder wins for the same version, and a
-//! product nobody says anything about is never "up to date". A ledger that could not be
-//! asked changes nothing of what was known before; the state says that it could not be
-//! asked, and since when what it shows is known.
+//! product nobody says anything about is never "up to date".
+//!
+//! **What cannot be read costs itself and nothing else.** A ledger that could not be asked
+//! changes nothing of what was known from it before, and the other ledgers are used as
+//! always; a record that could not be read leaves the other versions as they are. The state
+//! names what failed (`checked.error`), and the product is asked for again after
+//! [`RETRY_AFTER`]. Until everything was read, nothing newer being known is not "up to date":
+//! a version whose record is missing or unreadable is shown as listed without a file, and a
+//! ledger that never answered leaves the state `unknown`.
 //!
 //! # Installing
 //!
@@ -46,6 +52,14 @@
 //! 4. However it ends, the copy is deleted, the result is kept as the node's last result
 //!    and *in progress* is taken out of the storage.
 //!
+//! # The adapters
+//!
+//! What is known of a node's firmware is shown to the adapters as well
+//! ([`Updates::run_shown`]), as the types of their contract have it: what the state of a
+//! node says, without the operator's file names and settings. An installation an adapter asks
+//! for ([`Updates::install_and_wait`]) goes through the same entry as every other one, and is
+//! answered when the update has ended.
+//!
 //! [`Updates::cancel`] ends an update: a download at once, an update the engine runs until
 //! the device was told to apply the image.
 //!
@@ -70,8 +84,8 @@
 //! | `availability` | `available`, `up-to-date`, `no-information`, `newer-without-file`, `not-supported` (the device takes no updates over Matter) or `unknown` |
 //! | `found` | The update that can be installed: `version`, `version_string`, `source` (`ledger` or `folder`), `ledger` or `file`, `size`, `release_notes`; `null` when there is none |
 //! | `newer` | With `newer-without-file`: the `version` the ledger lists and the `reason` it cannot be installed |
-//! | `checked` | When the ledger was last asked for the product (`time`) and, when that failed, why (`error`); `null` when it never was |
-//! | `known_since` | When the ledger last answered for the product: what `availability` is based on |
+//! | `checked` | When the ledger was last asked for the product (`time`) and, when some of that failed, what and why (`error`: the ledger, the version where it is one, the reason); `null` when it never was |
+//! | `known_since` | Since when what the ledger said about the product is known; with two ledgers the older of the two |
 //! | `update` | The update in progress: `version`, `source`, `step`, `started`, `cancellable`, and where they apply `download` and `transfer` (`done` and `size` in bytes) and `waiting` (the device says it is still at it); `null` when there is none |
 //! | `last` | How the last update of the node ended: `version`, `source`, `from_version`, `started`, `ended`, `end`, `message`, and where they apply `fault` and `runs`; `null` when there was none |
 //!
@@ -86,15 +100,19 @@
 //! There are none: versions, addresses of update files and file names are not secret. An
 //! address with credentials in it is not fetched from and not shown.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
+use matter_rs_adapter_api::controlled::{
+    ControlledHub, EndedUpdate, FirmwareUpdate, FirmwareVersion, FoundUpdate, RunningUpdate,
+    SetError, UpdateAvailability, UpdateSource,
+};
 use matter_rs_controller::NodeView;
 use matter_rs_controller::updates::{
-    Availability, Ledger as Known, Listed, Source, Stored, choose,
+    Availability, Ledger as Known, Listed, Source, Stored, applies, choose,
 };
 use matter_rs_engine::{
     AttributeId, ClusterId, ConcreteAttributePath, ControllerEvent, ControllerRunning,
@@ -102,9 +120,9 @@ use matter_rs_engine::{
     Storage, UpdateEnd, UpdateRequest, UpdateStep, Value as Matter,
 };
 use matter_rs_paa::Ledger;
-use matter_rs_paa::software::{SoftwareLedger, SoftwareVersion, check_image_url};
+use matter_rs_paa::software::{SoftwareLedger, SoftwareVersion, check_image_url, web_address};
 use serde_json::{Map, Value, json};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 use tracing::{info, warn};
 
 use super::{ControllerService, actor, unix_seconds};
@@ -122,8 +140,8 @@ pub(crate) const UPDATES_KEY: &str = "service/controller-updates";
 /// ledgers were not asked for yet, in a running service.
 const TICK: Duration = Duration::from_secs(60);
 
-/// After a failed question to the ledger the next one comes this soon (or after the period,
-/// if that is shorter).
+/// After a question to the ledger that failed, in whole or in part, the next one comes this
+/// soon (or after the period, if that is shorter).
 const RETRY_AFTER: Duration = matter_rs_paa::RETRY_AFTER;
 
 /// How long a request waits for the ledger before it answers that it took too long.
@@ -131,6 +149,17 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The most versions of one product whose records are fetched: the newest ones.
 const MAX_RECORDS: usize = 24;
+
+/// How long requests for records that fail may take in all before a ledger is not asked for
+/// the remaining ones of a product: a ledger that stopped answering would otherwise hold
+/// every other product up for minutes.
+const MAX_FAILING: Duration = Duration::from_secs(30);
+
+/// The most failures of one question that are named; the others are counted.
+const MAX_NAMED_PROBLEMS: usize = 3;
+
+/// The end of an update that was installed.
+const UPDATED: &str = "updated";
 
 /// How often a cancellation is repeated while the engine has not begun the update.
 const CANCEL_TRIES: usize = 20;
@@ -168,6 +197,9 @@ pub(crate) struct Settings {
     /// How often the folder is looked at and the nodes are looked through for a product
     /// the ledgers were not asked for yet.
     pub(crate) tick: Duration,
+    /// How soon a question to the ledger that failed, in whole or in part, is repeated (or
+    /// after `refresh`, if that is shorter).
+    pub(crate) retry: Duration,
 }
 
 impl Settings {
@@ -187,6 +219,7 @@ impl Settings {
             max_cache_size: config.max_cache_size,
             cache_dir: state_dir.join(CACHE_DIR),
             tick: TICK,
+            retry: RETRY_AFTER,
         }
     }
 
@@ -205,6 +238,7 @@ impl Settings {
                 std::process::id()
             )),
             tick: TICK,
+            retry: RETRY_AFTER,
         }
     }
 }
@@ -267,6 +301,11 @@ pub(super) fn facts(view: &NodeView<'_>) -> NodeFacts {
     }
 }
 
+/// Whether a report about this attribute may change the product or the version of a node.
+pub(super) fn names_firmware(path: &ConcreteAttributePath) -> bool {
+    path.endpoint == ROOT && path.cluster == BASIC_INFORMATION
+}
+
 impl NodeFacts {
     fn product(&self) -> Option<(u16, u16)> {
         self.vendor_id.zip(self.product_id)
@@ -276,33 +315,144 @@ impl NodeFacts {
 /// One version of a product as a ledger has it, with what was made of it.
 #[derive(Debug, Clone)]
 struct Record {
-    /// The name of the ledger.
+    /// The ledger that lists it.
     ledger: Ledger,
-    software: SoftwareVersion,
+    /// What the ledger says about it; `None` when it lists the version and its record is
+    /// missing or could not be read.
+    software: Option<SoftwareVersion>,
     listed: Listed,
 }
 
-/// What the ledgers said about a product.
+impl Record {
+    fn read(ledger: &Ledger, software: SoftwareVersion, max_size: u64) -> Self {
+        Self {
+            listed: Listed {
+                version: software.version,
+                valid: software.valid == Some(true),
+                min_applicable: software.min_applicable,
+                max_applicable: software.max_applicable,
+                unusable: usable(&software, ledger, max_size).err(),
+            },
+            ledger: ledger.clone(),
+            software: Some(software),
+        }
+    }
+
+    /// A version the ledger lists and says nothing more about. It counts as valid: nobody
+    /// withdrew it, and leaving it out would show the device as up to date.
+    fn without_details(ledger: &Ledger, version: u32, reason: &str) -> Self {
+        Self {
+            ledger: ledger.clone(),
+            software: None,
+            listed: Listed {
+                version,
+                valid: true,
+                min_applicable: None,
+                max_applicable: None,
+                unusable: Some(reason.to_owned()),
+            },
+        }
+    }
+}
+
+/// What one ledger said about a product.
 #[derive(Debug, Clone)]
 enum Knowledge {
-    /// No ledger has an entry for it.
+    /// It has no entry for it.
     NoEntry,
     /// The records of the versions newer than `above`.
     Versions { above: u32, records: Vec<Record> },
 }
 
+impl Knowledge {
+    /// Whether it says something about a device that runs `version`.
+    fn covers(&self, version: Option<u32>) -> bool {
+        match self {
+            Self::NoEntry => true,
+            Self::Versions { above, .. } => version.is_some_and(|version| version >= *above),
+        }
+    }
+
+    fn records(&self) -> &[Record] {
+        match self {
+            Self::NoEntry => &[],
+            Self::Versions { records, .. } => records,
+        }
+    }
+}
+
+/// What a question to the ledgers brought.
+#[derive(Debug, Default)]
+struct Answers {
+    /// What each ledger that answered said, by its name.
+    known: Vec<(String, Knowledge)>,
+    /// What could not be asked or read: the ledger, the version where it is one, the reason.
+    problems: Vec<String>,
+}
+
+impl Answers {
+    /// The problems in one line; `None` when there was none.
+    fn error(&self) -> Option<String> {
+        if self.problems.is_empty() {
+            return None;
+        }
+        let mut text = self
+            .problems
+            .iter()
+            .take(MAX_NAMED_PROBLEMS)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("; ");
+        let more = self.problems.len().saturating_sub(MAX_NAMED_PROBLEMS);
+        if more > 0 {
+            text.push_str(&format!("; and {more} more"));
+        }
+        Some(text)
+    }
+}
+
 /// A product of one or more nodes.
 #[derive(Debug, Default)]
 struct Product {
-    knowledge: Option<Knowledge>,
-    /// When the ledgers last answered.
-    known_since: Option<SystemTime>,
+    /// What each ledger said when it last answered, and when that was, by its name.
+    knowledge: BTreeMap<String, (Knowledge, SystemTime)>,
     /// When the ledgers were last asked.
     asked: Option<SystemTime>,
-    /// Why the last question failed.
+    /// What of the last question failed.
     error: Option<String>,
-    /// When a failed question may be repeated.
+    /// When a question that failed, in whole or in part, is repeated.
     retry_at: Option<tokio::time::Instant>,
+}
+
+impl Product {
+    /// Whether the product is asked for between two periods: what failed when its time has
+    /// come, and at once what was never asked, or not for a version as low as `lowest`.
+    fn due(&self, lowest: u32, now: tokio::time::Instant) -> bool {
+        match self.retry_at {
+            Some(at) => now >= at,
+            None => {
+                self.knowledge.is_empty()
+                    || self.knowledge.values().any(|(knowledge, _)| {
+                        matches!(knowledge, Knowledge::Versions { above, .. } if lowest < *above)
+                    })
+            }
+        }
+    }
+
+    /// Since when everything that is known is known.
+    fn known_since(&self) -> Option<SystemTime> {
+        self.knowledge.values().map(|(_, since)| *since).min()
+    }
+
+    /// The record of `version` that ledger `name` had the last time, with its details.
+    fn earlier(&self, name: &str, version: u32) -> Option<&Record> {
+        self.knowledge
+            .get(name)?
+            .0
+            .records()
+            .iter()
+            .find(|record| record.listed.version == version && record.software.is_some())
+    }
 }
 
 /// What stops an update that is being prepared.
@@ -347,6 +497,17 @@ impl Current {
             (Phase::Engine(None), _) => "starting",
             (Phase::Engine(Some(step)), _) => step.name(),
         }
+    }
+
+    /// How much of the step is done, in whole percent, for the steps that can tell.
+    fn percent(&self) -> Option<u8> {
+        let (done, size) = match self.phase {
+            Phase::Staging => self.download,
+            Phase::Engine(Some(UpdateStep::Transferring)) => self.transfer,
+            Phase::Engine(_) => None,
+        }?;
+        let percent = u128::from(done.min(size)) * 100 / u128::from(size.max(1));
+        u8::try_from(percent).ok()
     }
 
     fn to_json(&self) -> Value {
@@ -514,6 +675,8 @@ struct Plan {
     node: u64,
     found: Found,
     cancel: Arc<Cancel>,
+    /// Told how the update ended, for whoever waits for it.
+    done: oneshot::Sender<Outcome>,
 }
 
 #[derive(Default)]
@@ -536,6 +699,16 @@ pub(crate) struct Updates {
     state: Mutex<State>,
     /// One question to the ledgers at a time.
     asking: tokio::sync::Mutex<()>,
+    /// Told whenever something changed that the adapters are shown.
+    changed: Notify,
+}
+
+/// The source as the contract of the adapters has it.
+const fn source_shown(source: Source) -> UpdateSource {
+    match source {
+        Source::Ledger => UpdateSource::Ledger,
+        Source::Folder => UpdateSource::Folder,
+    }
 }
 
 /// Why the file of a version of the ledger cannot be used, or what installing it needs.
@@ -607,6 +780,7 @@ impl Updates {
             controller,
             state: Mutex::default(),
             asking: tokio::sync::Mutex::new(()),
+            changed: Notify::new(),
         };
         updates.restore();
         // Only what is there is removed: a service that never installed anything makes no
@@ -735,66 +909,93 @@ impl Updates {
                 "the folder of update files cannot be read"
             );
         }
-        self.state().folder = scan;
+        if scan != previous {
+            self.state().folder = scan;
+            self.changed();
+        }
     }
 
-    /// What the ledgers have for a product, newer than `above`.
-    async fn ask_product(&self, vid: u16, pid: u16, above: u32) -> Result<Knowledge, String> {
-        let mut records: BTreeMap<u32, Record> = BTreeMap::new();
-        let mut listed_somewhere = false;
+    /// What the ledgers have for a product, newer than `above`. What cannot be asked or
+    /// read is named in the answer and costs nothing else.
+    async fn ask_product(&self, vid: u16, pid: u16, above: u32) -> Answers {
+        let mut answers = Answers::default();
+        // The versions an earlier ledger has a record of: the later ones need not say it again.
+        let mut described: BTreeSet<u32> = BTreeSet::new();
         for ledger in self.ledger.ledgers() {
-            let named = |error: String| format!("ledger {}: {error}", ledger.name());
-            let Some(versions) = self
-                .ledger
-                .versions(ledger, vid, pid)
-                .await
-                .map_err(named)?
-            else {
-                continue;
+            let versions = match self.ledger.versions(ledger, vid, pid).await {
+                Ok(Some(versions)) => versions,
+                Ok(None) => {
+                    answers
+                        .known
+                        .push((ledger.name().to_owned(), Knowledge::NoEntry));
+                    continue;
+                }
+                Err(error) => {
+                    answers
+                        .problems
+                        .push(format!("ledger {}: {error}", ledger.name()));
+                    continue;
+                }
             };
-            listed_somewhere = true;
             let newer = versions
                 .iter()
                 .rev()
                 .filter(|version| **version > above)
                 .take(MAX_RECORDS);
-            for version in newer {
-                if records.contains_key(version) {
+            let mut records = Vec::new();
+            let mut failing = Duration::ZERO;
+            for &version in newer {
+                if described.contains(&version) {
                     continue;
                 }
-                let Some(software) = self
-                    .ledger
-                    .version(ledger, vid, pid, *version)
-                    .await
-                    .map_err(named)?
-                else {
+                if failing >= MAX_FAILING {
+                    records.push(self.unread(ledger, (vid, pid), version));
                     continue;
-                };
-                let listed = Listed {
-                    version: software.version,
-                    valid: software.valid == Some(true),
-                    min_applicable: software.min_applicable,
-                    max_applicable: software.max_applicable,
-                    unusable: usable(&software, ledger, self.settings.max_image_size).err(),
-                };
-                records.insert(
-                    *version,
-                    Record {
-                        ledger: ledger.clone(),
-                        software,
-                        listed,
-                    },
-                );
+                }
+                let begun = tokio::time::Instant::now();
+                records.push(match self.ledger.version(ledger, vid, pid, version).await {
+                    Ok(Some(software)) => {
+                        described.insert(version);
+                        Record::read(ledger, software, self.settings.max_image_size)
+                    }
+                    Ok(None) => Record::without_details(
+                        ledger,
+                        version,
+                        "the ledger lists it and has no details about it",
+                    ),
+                    Err(error) => {
+                        failing += begun.elapsed();
+                        answers.problems.push(format!(
+                            "ledger {}: version {version}: {error}",
+                            ledger.name()
+                        ));
+                        self.unread(ledger, (vid, pid), version)
+                    }
+                });
             }
+            answers.known.push((
+                ledger.name().to_owned(),
+                Knowledge::Versions { above, records },
+            ));
         }
-        Ok(if listed_somewhere {
-            Knowledge::Versions {
-                above,
-                records: records.into_values().collect(),
-            }
-        } else {
-            Knowledge::NoEntry
-        })
+        answers
+    }
+
+    /// The record of a version that could not be read: what the ledger said about it
+    /// earlier, or that it lists the version.
+    fn unread(&self, ledger: &Ledger, product: (u16, u16), version: u32) -> Record {
+        self.state()
+            .products
+            .get(&product)
+            .and_then(|known| known.earlier(ledger.name(), version))
+            .cloned()
+            .unwrap_or_else(|| {
+                Record::without_details(
+                    ledger,
+                    version,
+                    "the ledger lists it, and what it says about it could not be read",
+                )
+            })
     }
 
     /// The lowest version a node of each product runs: what the ledgers are asked above.
@@ -812,47 +1013,51 @@ impl Updates {
         products
     }
 
-    /// Asks the ledgers for these products, one after the other. A product that cannot be
-    /// asked keeps what was known of it. Whether every one answered.
-    async fn ask_ledgers(&self, products: &BTreeMap<(u16, u16), u32>) -> bool {
+    /// Asks the ledgers for these products, one after the other. What could not be asked
+    /// keeps what was known of it, and is asked again after the retry time.
+    async fn ask_ledgers(&self, products: &BTreeMap<(u16, u16), u32>) {
         let _one_at_a_time = self.asking.lock().await;
         let mut first_error = None;
         for (&(vid, pid), &above) in products {
-            let answer = self.ask_product(vid, pid, above).await;
+            let answers = self.ask_product(vid, pid, above).await;
             let now = SystemTime::now();
+            let error = answers.error();
             let mut state = self.state();
             let product = state.products.entry((vid, pid)).or_default();
             product.asked = Some(now);
-            match answer {
-                Ok(knowledge) => {
-                    product.knowledge = Some(knowledge);
-                    product.known_since = Some(now);
-                    product.error = None;
-                    product.retry_at = None;
-                }
-                Err(error) => {
+            for (ledger, knowledge) in answers.known {
+                product.knowledge.insert(ledger, (knowledge, now));
+            }
+            product.retry_at = error.is_some().then(|| {
+                tokio::time::Instant::now() + self.settings.refresh.min(self.settings.retry)
+            });
+            if let Some(error) = &error {
+                // Once for a failure that repeats itself.
+                if product.error.as_ref() != Some(error) {
                     warn!(
                         vendor_id = vid,
                         product_id = pid,
                         %error,
-                        "the ledger could not be asked for software versions; what was known \
-                         before stays"
+                        "not everything the ledger has about a product's software versions could \
+                         be read; what was known before stays, and it is asked again"
                     );
-                    product.retry_at =
-                        Some(tokio::time::Instant::now() + self.settings.refresh.min(RETRY_AFTER));
-                    product.error = Some(error.clone());
-                    first_error.get_or_insert(error);
                 }
+                first_error.get_or_insert_with(|| error.clone());
             }
+            product.error = error;
+            drop(state);
+            // One product after the other: a ledger that is slow for the next one does not
+            // hold this one back.
+            self.changed();
         }
-        let ok = first_error.is_none();
         self.state().last_check = Some((SystemTime::now(), first_error));
-        ok
+        self.changed();
     }
 
     /// Keeps the findings current for as long as it runs: the folder is looked at once a
-    /// minute, the ledgers are asked now and once per period, and for a product they were
-    /// not asked for yet within a minute.
+    /// minute, the ledgers are asked now and once per period, for a product they were not
+    /// asked for yet within a minute, and for one of which something could not be read once
+    /// the retry time has passed.
     pub(crate) async fn run(self: Arc<Self>, service: ControllerService) {
         let mut due = tokio::time::Instant::now();
         loop {
@@ -865,27 +1070,17 @@ impl Updates {
                 let all = now >= due;
                 if !all {
                     let state = self.state();
-                    products.retain(|product, lowest| match state.products.get(product) {
-                        None => true,
-                        Some(known) => {
-                            let retry = known.retry_at.is_none_or(|at| now >= at);
-                            let lower = matches!(
-                                known.knowledge,
-                                Some(Knowledge::Versions { above, .. }) if *lowest < above
-                            );
-                            retry && (known.knowledge.is_none() || lower)
-                        }
+                    products.retain(|product, lowest| {
+                        state
+                            .products
+                            .get(product)
+                            .is_none_or(|known| known.due(*lowest, now))
                     });
                 }
                 if !products.is_empty() {
-                    let ok = self.ask_ledgers(&products).await;
+                    self.ask_ledgers(&products).await;
                     if all {
-                        due = now
-                            + if ok {
-                                self.settings.refresh
-                            } else {
-                                self.settings.refresh.min(RETRY_AFTER)
-                            };
+                        due = now + self.settings.refresh;
                     }
                 }
             }
@@ -899,26 +1094,37 @@ impl Updates {
             return (Availability::Unknown, None);
         };
         let known = state.products.get(&(vid, pid));
-        let records: &[Record] = match known.and_then(|product| product.knowledge.as_ref()) {
-            Some(Knowledge::Versions { above, records })
-                if fact.version.is_some_and(|version| version >= *above) =>
-            {
-                records
-            }
-            _ => &[],
-        };
+        // Of each ledger what it says about a device that runs this version: one that never
+        // answered, or was asked above a higher version only, says nothing.
+        let said: Vec<Option<&Knowledge>> = self
+            .ledger
+            .ledgers()
+            .iter()
+            .map(|ledger| {
+                known
+                    .and_then(|product| product.knowledge.get(ledger.name()))
+                    .map(|(knowledge, _)| knowledge)
+                    .filter(|knowledge| knowledge.covers(fact.version))
+            })
+            .collect();
+        let records: Vec<&Record> = said
+            .iter()
+            .flatten()
+            .flat_map(|knowledge| knowledge.records())
+            .collect();
         let listed: Vec<Listed> = records.iter().map(|record| record.listed.clone()).collect();
-        let ledger = match known.and_then(|product| product.knowledge.as_ref()) {
-            _ if !self.settings.check => Known::Off,
-            None => Known::NotAsked,
-            Some(Knowledge::NoEntry) => Known::NoEntry,
-            // Asked above a version this node is below: not asked for this node.
-            Some(Knowledge::Versions { above, .. })
-                if fact.version.is_none_or(|version| version < *above) =>
-            {
-                Known::NotAsked
-            }
-            Some(Knowledge::Versions { .. }) => Known::Versions(&listed),
+        let ledger = if !self.settings.check {
+            Known::Off
+        } else if said
+            .iter()
+            .flatten()
+            .any(|knowledge| matches!(knowledge, Knowledge::Versions { .. }))
+        {
+            Known::Versions(&listed)
+        } else if said.iter().all(Option::is_some) && !said.is_empty() {
+            Known::NoEntry
+        } else {
+            Known::NotAsked
         };
         let images: Vec<&folder::FolderImage> = state
             .folder
@@ -938,56 +1144,65 @@ impl Updates {
                 max_applicable: image.header.max_applicable_version,
             })
             .collect();
-        let availability = choose(fact.version, ledger, &stored);
-        let found =
-            match &availability {
-                Availability::Available {
-                    version,
-                    source: Source::Folder,
-                } => images
-                    .iter()
-                    .find(|image| image.header.software_version == *version)
-                    .map(|image| Found {
+        let availability = match choose(fact.version, ledger, &stored) {
+            // Nothing newer is known, and a ledger that was not heard may know something.
+            Availability::UpToDate if said.iter().any(Option::is_none) => Availability::Unknown,
+            decided => decided,
+        };
+        let found = match &availability {
+            Availability::Available {
+                version,
+                source: Source::Folder,
+            } => images
+                .iter()
+                .find(|image| image.header.software_version == *version)
+                .map(|image| Found {
+                    version: *version,
+                    version_string: Some(image.header.software_version_string.clone())
+                        .filter(|text| !text.is_empty()),
+                    release_notes: image.header.release_notes_url.clone().and_then(web_address),
+                    size: image.size,
+                    origin: Origin::Folder {
+                        name: image.name.clone(),
+                        path: image.path.clone(),
+                        header: image.header.clone(),
+                    },
+                }),
+            Availability::Available {
+                version,
+                source: Source::Ledger,
+            } => records
+                .iter()
+                .filter(|record| record.listed.version == *version)
+                .find_map(|record| {
+                    // Two ledgers may list the version: the one with a usable file.
+                    let software = record.software.as_ref().filter(|_| {
+                        record.listed.valid
+                            && record.listed.unusable.is_none()
+                            && fact.version.is_some_and(|installed| {
+                                applies(
+                                    installed,
+                                    record.listed.min_applicable,
+                                    record.listed.max_applicable,
+                                )
+                            })
+                    })?;
+                    let (url, size, digest) =
+                        usable(software, &record.ledger, self.settings.max_image_size).ok()?;
+                    Some(Found {
                         version: *version,
-                        version_string: Some(image.header.software_version_string.clone())
-                            .filter(|text| !text.is_empty()),
-                        release_notes: image.header.release_notes_url.clone().filter(|url| {
-                            url.starts_with("https://") || url.starts_with("http://")
-                        }),
-                        size: image.size,
-                        origin: Origin::Folder {
-                            name: image.name.clone(),
-                            path: image.path.clone(),
-                            header: image.header.clone(),
+                        version_string: software.version_string.clone(),
+                        release_notes: software.release_notes_url.clone(),
+                        size,
+                        origin: Origin::Ledger {
+                            ledger: record.ledger.clone(),
+                            url,
+                            digest,
                         },
-                    }),
-                Availability::Available {
-                    version,
-                    source: Source::Ledger,
-                } => records
-                    .iter()
-                    .find(|record| record.software.version == *version)
-                    .and_then(|record| {
-                        let (url, size, digest) = usable(
-                            &record.software,
-                            &record.ledger,
-                            self.settings.max_image_size,
-                        )
-                        .ok()?;
-                        Some(Found {
-                            version: *version,
-                            version_string: record.software.version_string.clone(),
-                            release_notes: record.software.release_notes_url.clone(),
-                            size,
-                            origin: Origin::Ledger {
-                                ledger: record.ledger.clone(),
-                                url,
-                                digest,
-                            },
-                        })
-                    }),
-                _ => None,
-            };
+                    })
+                }),
+            _ => None,
+        };
         (availability, found)
     }
 
@@ -1024,7 +1239,7 @@ impl Updates {
                 "error": product.and_then(|product| product.error.clone()),
             })),
             "known_since": product
-                .and_then(|product| product.known_since)
+                .and_then(Product::known_since)
                 .map(unix_seconds),
             "update": state
                 .current
@@ -1033,6 +1248,100 @@ impl Updates {
                 .map(Current::to_json),
             "last": state.last.get(&fact.node).map(Outcome::to_json),
         })
+    }
+
+    /// Says that something changed that the adapters are shown.
+    pub(super) fn changed(&self) {
+        self.changed.notify_one();
+    }
+
+    /// The firmware of a node as the adapters see it; `None` for a device that takes no
+    /// updates, or of which that is not known yet.
+    fn shown(&self, fact: &NodeFacts, state: &State) -> Option<FirmwareUpdate> {
+        fact.requestor.filter(|takes| *takes)?;
+        let (availability, found) = self.found(fact, state);
+        let availability = match (availability, found) {
+            (_, Some(found)) => UpdateAvailability::Available(FoundUpdate {
+                source: source_shown(found.source()),
+                version: FirmwareVersion {
+                    number: found.version,
+                    text: found.version_string,
+                },
+                size: found.size,
+                release_notes: found.release_notes,
+            }),
+            (Availability::UpToDate, None) => UpdateAvailability::UpToDate,
+            (Availability::NoInformation, None) => UpdateAvailability::NoInformation,
+            (Availability::NewerWithoutFile { version, reason }, None) => {
+                UpdateAvailability::NewerWithoutFile { version, reason }
+            }
+            // An update without what installing it needs is not offered.
+            (Availability::Unknown | Availability::Available { .. }, None) => {
+                UpdateAvailability::Unknown
+            }
+        };
+        Some(FirmwareUpdate {
+            installed: fact.version.map(|number| FirmwareVersion {
+                number,
+                text: fact.version_string.clone(),
+            }),
+            availability,
+            error: fact
+                .product()
+                .and_then(|product| state.products.get(&product))
+                .and_then(|product| product.error.clone()),
+            running: state
+                .current
+                .as_ref()
+                .filter(|current| current.node == fact.node)
+                .map(|current| RunningUpdate {
+                    version: current.version,
+                    source: source_shown(current.source),
+                    step: current.step(),
+                    percent: current.percent(),
+                    started: unix_seconds(current.started),
+                }),
+            last: state.last.get(&fact.node).map(|last| EndedUpdate {
+                version: last.version,
+                source: source_shown(last.source),
+                from_version: last.from_version,
+                started: last.started,
+                ended: last.ended,
+                end: last.end.clone(),
+                message: last.message.clone(),
+            }),
+        })
+    }
+
+    /// Shows the adapters what is known of the firmware of these nodes.
+    pub(super) fn show(&self, hub: &ControlledHub, facts: &[NodeFacts]) {
+        let shown: Vec<_> = {
+            let state = self.state();
+            facts
+                .iter()
+                .map(|fact| (NodeId::new(fact.node), self.shown(fact, &state)))
+                .collect()
+        };
+        for (node, update) in shown {
+            hub.update(node, update);
+        }
+    }
+
+    /// Shows the adapters every change for as long as the controller runs.
+    pub(crate) async fn run_shown(
+        self: Arc<Self>,
+        service: ControllerService,
+        hub: Arc<ControlledHub>,
+    ) {
+        loop {
+            self.changed.notified().await;
+            match service.firmware().await {
+                Ok(facts) => self.show(&hub, &facts),
+                // A controller that is busy is asked again; one that ended answers no more.
+                Err(failure) if failure.code == ErrorCode::Timeout => self.changed(),
+                Err(_) => return,
+            }
+        }
     }
 
     /// Everything: every node, the update in progress, the ledgers, the folder, the limits.
@@ -1156,12 +1465,50 @@ impl Updates {
         node: u64,
         version: u32,
     ) -> Result<Value, Failure> {
+        self.begin(service, node, version)
+            .await
+            .map(|(answer, _)| answer)
+    }
+
+    /// Installs as [`install`](Self::install) does, for an adapter: the answer comes when
+    /// the update has ended, and only an update that was installed is a success.
+    pub(super) async fn install_and_wait(
+        self: Arc<Self>,
+        service: ControllerService,
+        node: NodeId,
+        version: u32,
+    ) -> Result<(), SetError> {
+        let begun = self.begin(&service, node.raw(), version).await;
+        // Nothing of the controller is held while the update runs.
+        drop((self, service));
+        let (_, done) = begun.map_err(|failure| match failure.code {
+            ErrorCode::UnknownNode => SetError::UnknownDevice,
+            _ => SetError::Failed(failure.message),
+        })?;
+        match done.await {
+            Ok(outcome) if outcome.end == UPDATED => Ok(()),
+            Ok(outcome) => Err(SetError::Failed(format!(
+                "the update ended as {}: {}",
+                outcome.end, outcome.message
+            ))),
+            Err(_) => Err(SetError::NotRunning),
+        }
+    }
+
+    /// Begins an installation: the answer for whoever asked, and where its end is told.
+    async fn begin(
+        self: &Arc<Self>,
+        service: &ControllerService,
+        node: u64,
+        version: u32,
+    ) -> Result<(Value, oneshot::Receiver<Outcome>), Failure> {
         let facts = service.firmware().await?;
         let fact = facts
             .iter()
             .find(|fact| fact.node == node)
             .ok_or_else(|| unknown_node(node))?;
         self.read_folder().await;
+        let (done, ended) = oneshot::channel();
         let (plan, answer) = {
             let mut state = self.state();
             if let Some(current) = &state.current {
@@ -1236,12 +1583,14 @@ impl Updates {
                     node,
                     found,
                     cancel,
+                    done,
                 },
                 self.node_json(fact, &state),
             )
         };
+        self.changed();
         tokio::spawn(Arc::clone(self).carry_out(plan));
-        Ok(answer)
+        Ok((answer, ended))
     }
 
     /// Changes the update in progress, when it is the one of `node`.
@@ -1252,7 +1601,12 @@ impl Updates {
             .as_mut()
             .filter(|current| current.node == node)
         {
+            let before = (current.step(), current.percent());
             change(current);
+            // The adapters are shown the step and whole percents, not every block.
+            if before != (current.step(), current.percent()) {
+                self.changed();
+            }
         }
     }
 
@@ -1357,23 +1711,25 @@ impl Updates {
             "firmware update ended: {}",
             ended.message
         );
-        state.last.insert(
-            plan.node,
-            Outcome {
-                version: current.version,
-                source: current.source,
-                from_version: current.from_version,
-                started: unix_seconds(current.started),
-                ended: unix_seconds(SystemTime::now()),
-                end: String::from(ended.end),
-                message: ended.message,
-                fault: ended.fault.map(String::from),
-                runs: ended.runs,
-            },
-        );
+        let outcome = Outcome {
+            version: current.version,
+            source: current.source,
+            from_version: current.from_version,
+            started: unix_seconds(current.started),
+            ended: unix_seconds(SystemTime::now()),
+            end: String::from(ended.end),
+            message: ended.message,
+            fault: ended.fault.map(String::from),
+            runs: ended.runs,
+        };
+        state.last.insert(plan.node, outcome.clone());
         if let Err(error) = self.store(&state) {
             warn!(%error, "the result of the firmware update cannot be written down");
         }
+        drop(state);
+        self.changed();
+        // Nobody waits for it when it was asked for over the command line or the API.
+        let _ = plan.done.send(outcome);
     }
 
     async fn attempt(&self, plan: &Plan) -> Ended {

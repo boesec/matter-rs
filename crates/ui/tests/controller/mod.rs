@@ -52,6 +52,9 @@ pub struct World {
     pub older: bool,
     /// The Thread networks.
     pub networks: Vec<Value>,
+    /// The firmware of node 3, the only one there may be, as `update_status` answers it;
+    /// `null` for a controller without nodes.
+    pub firmware: Value,
     /// The commissioning that ran last.
     pub commissioning: Value,
     /// What the next operation is refused with: its name, the code and the message.
@@ -106,8 +109,33 @@ impl World {
         state
     }
 
+    fn nodes(&self) -> Vec<Value> {
+        if self.firmware.is_null() {
+            return Vec::new();
+        }
+        vec![
+            json!({"node": 3, "label": self.firmware["label"], "state": "subscribed",
+                    "freshness": "current", "endpoints": [], "attributes": 12}),
+        ]
+    }
+
+    fn updates(&self) -> Value {
+        let nodes: Vec<&Value> = Some(&self.firmware)
+            .filter(|firmware| !firmware.is_null())
+            .into_iter()
+            .collect();
+        json!({"nodes": nodes, "in_progress": null, "ledger": {"check": true},
+               "folder": null, "limits": {}})
+    }
+
     /// What the service refuses for the network the radio is on.
     fn refuses(&self, op: &str, arguments: &Map<String, Value>) -> Option<ControllerFailure> {
+        if op == "update_install" && self.firmware["found"]["version"] != arguments["version"] {
+            return Some(ControllerService::refused(
+                "update_not_found",
+                "version 2 is not the update found for node 3: that is version 3",
+            ));
+        }
         if self.older {
             return None;
         }
@@ -134,7 +162,37 @@ impl World {
         let name = arguments.get("name").cloned().unwrap_or_default();
         match op {
             "state" => self.state(),
-            "nodes" => json!({ "nodes": [] }),
+            "nodes" => json!({ "nodes": self.nodes() }),
+            "node" => self.nodes()[0].clone(),
+            "exposure" => json!({"node": 3, "name": "Hall lamp", "topic": "hall",
+                "mirrored": true, "set": true, "bridged": "none", "parts": [],
+                "not_exposed": []}),
+            "admins" => json!({"node": 3, "admins": []}),
+            "updates" => self.updates(),
+            "update_status" => self.firmware.clone(),
+            "update_check" => {
+                self.firmware["checked"] = json!({"time": 1_798_243_200, "error": null});
+                if arguments.contains_key("node") {
+                    self.firmware.clone()
+                } else {
+                    self.updates()
+                }
+            }
+            "update_install" => {
+                self.firmware["update"] = json!({"version": arguments["version"],
+                    "source": "ledger", "step": "downloading", "started": 1_798_243_200,
+                    "cancellable": true, "download": {"done": 0, "size": 5000},
+                    "transfer": null, "waiting": null});
+                self.firmware.clone()
+            }
+            "update_cancel" => {
+                self.firmware["last"] = json!({"version": self.firmware["update"]["version"],
+                    "source": "ledger", "from_version": 1, "started": 1_798_243_200,
+                    "ended": 1_798_243_260, "end": "cancelled",
+                    "message": "the update was cancelled", "fault": null, "runs": null});
+                self.firmware["update"] = Value::Null;
+                self.firmware.clone()
+            }
             "discover" => {
                 let over = arguments.get("over").cloned().unwrap_or(json!("both"));
                 let usual = if over == "network" { 5 } else { 15 };
@@ -276,6 +334,7 @@ impl ControllerService {
             missed: Value::Null,
             older: false,
             networks: Vec::new(),
+            firmware: Value::Null,
             commissioning: Value::Null,
             refusal: None,
             asked: Vec::new(),
@@ -341,7 +400,18 @@ impl ManagementSource for ControllerService {
             protocol::request_from(op, &arguments)
                 .map_err(|failure| Self::refused(failure.code.name(), &failure.message))?;
             let mut world = self.world();
-            if !matches!(op, "state" | "nodes" | "thread_networks") {
+            // What a page asks for by itself is not what a user asked for.
+            let reads = [
+                "state",
+                "nodes",
+                "node",
+                "exposure",
+                "admins",
+                "updates",
+                "update_status",
+                "thread_networks",
+            ];
+            if !reads.contains(&op) {
                 world
                     .asked
                     .push((op.to_owned(), Value::Object(arguments.clone())));

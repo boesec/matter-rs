@@ -9,6 +9,8 @@
 //! | `<name>/status/nodes/<node>/<endpoint>/<item>` | yes | a value of a part, in the unit of the item |
 //! | `<name>/status/nodes/<node>/<endpoint>/<reading>` | yes | what the endpoint measures: `power`, `voltage`, `current`, `energy_imported`, `energy_exported` |
 //! | `<name>/status/nodes/<node>/<endpoint>/action` | no | what a button did: `press`, `multi-press-<n>`, `long-press`, `long-release` |
+//! | `<name>/status/nodes/<node>/update` | yes | the firmware of a device that takes updates: what it runs, what was found, what is in progress ([`json_of_update`]) |
+//! | `<name>/set/nodes/<node>/update` | – | the number of the version to install, plain or `{"val": ...}` |
 //! | `<name>/set/nodes/<node>/<endpoint>/<item>` | – | a value to set, plain or `{"val": ...}` |
 //!
 //! `<node>` is the node's topic name, `<endpoint>` the number of the part's endpoint on the
@@ -44,11 +46,12 @@
 //! signed 64-bit number is never rounded here. It cannot be set.
 
 use matter_rs_adapter_api::controlled::{
-    ControlledPart, ControlledSet, ControlledState, Measured, Reading,
+    ControlledPart, ControlledSet, ControlledState, FirmwareUpdate, FirmwareVersion, Measured,
+    Reading, UpdateAvailability,
 };
 use matter_rs_bridge::{Attribute, DeviceKind};
 use matter_rs_engine::{EndpointId, Value};
-use serde_json::Value as Json;
+use serde_json::{Value as Json, json};
 
 use crate::attributes::{self, MappableAttribute};
 use crate::payload;
@@ -59,6 +62,9 @@ pub const LEVEL: &str = "nodes";
 
 /// The item of a node that says whether its device answers.
 pub const REACHABLE: &str = "reachable";
+
+/// The item of a node that shows its firmware and takes the version to install.
+pub const UPDATE: &str = "update";
 
 /// The item a button's actions are published on.
 pub const ACTION: &str = "action";
@@ -81,6 +87,52 @@ pub const fn reading_item(reading: Reading) -> &'static str {
 #[must_use]
 pub fn json_of_reading(value: Measured) -> Json {
     value.map_or(Json::Null, Json::from)
+}
+
+/// The firmware of a node as its `update` item shows it. Every member is always there; what
+/// is not known, or does not apply, is null.
+///
+/// The texts come from the device, a ledger or a file and are passed on as JSON strings. Times
+/// are milliseconds since the Unix epoch, as `ts` and `lc` around them.
+#[must_use]
+pub fn json_of_update(update: &FirmwareUpdate) -> Json {
+    let version = |version: &FirmwareVersion| json!({ "version": version.number, "version_string": version.text });
+    let millis = |seconds: u64| seconds.saturating_mul(1000);
+    let newer = match &update.availability {
+        UpdateAvailability::NewerWithoutFile { version, reason } => {
+            json!({ "version": version, "reason": reason })
+        }
+        _ => Json::Null,
+    };
+    json!({
+        "installed": update.installed.as_ref().map(version),
+        "availability": update.availability.name(),
+        "found": update.availability.found().map(|found| json!({
+            "version": found.version.number,
+            "version_string": found.version.text,
+            "source": found.source.name(),
+            "size": found.size,
+            "release_notes": found.release_notes,
+        })),
+        "newer": newer,
+        "error": update.error,
+        "in_progress": update.running.as_ref().map(|running| json!({
+            "version": running.version,
+            "source": running.source.name(),
+            "step": running.step,
+            "percent": running.percent,
+            "started": millis(running.started),
+        })),
+        "last": update.last.as_ref().map(|last| json!({
+            "version": last.version,
+            "source": last.source.name(),
+            "from_version": last.from_version,
+            "started": millis(last.started),
+            "ended": millis(last.ended),
+            "end": last.end,
+            "message": last.message,
+        })),
+    })
 }
 
 /// The items a part of a node has: the ones of its kind whose attribute the device serves,
@@ -163,8 +215,9 @@ pub fn part_topic(topic: &str, endpoint: EndpointId, item: &str) -> String {
 }
 
 /// The retained status items of a node, as topics below `<name>/status/` with their
-/// values: `reachable`, every item of every part whose value is known, and every reading
-/// of every meter that is known. Nothing for a node that is not mirrored.
+/// values: `reachable`, `update` for a device that takes firmware updates, every item of
+/// every part whose value is known, and every reading of every meter that is known. Nothing
+/// for a node that is not mirrored.
 #[must_use]
 pub fn status_of(state: &ControlledState) -> Vec<(String, Json)> {
     let device = &state.device;
@@ -175,6 +228,9 @@ pub fn status_of(state: &ControlledState) -> Vec<(String, Json)> {
         node_topic(&device.topic, REACHABLE),
         Json::Bool(state.reachable),
     )];
+    if let Some(update) = &state.update {
+        items.push((node_topic(&device.topic, UPDATE), json_of_update(update)));
+    }
     for part in &device.parts {
         for item in items_of(part) {
             let Some(attribute) = item.attribute else {
@@ -245,6 +301,37 @@ pub fn parse_set_topic(rest: &str) -> Result<SetTopic<'_>, &'static str> {
     })
 }
 
+/// The node's topic name in the part of a `set` topic behind `<name>/set/nodes/`, when it
+/// asks for a firmware update: `<node>/update`.
+#[must_use]
+pub fn update_topic(rest: &str) -> Option<&str> {
+    let (node, item) = rest.split_once('/')?;
+    (item == UPDATE && !node.is_empty()).then_some(node)
+}
+
+/// The version a `set` message asks to have installed: its number, plain or as
+/// `{"val": ...}`, as a number or as its decimal digits.
+///
+/// Nothing is rounded, clamped or guessed: a payload that is not exactly the number of a
+/// version names none, and there is no word for "the newest".
+///
+/// # Errors
+///
+/// Why the payload names no version; the reason never repeats the payload.
+pub fn version_of(bytes: &[u8]) -> Result<u32, &'static str> {
+    const NO_NUMBER: &str = "the payload is not the number of a version";
+    let json = payload::parse(bytes)
+        .map(payload::unwrap_val)
+        .ok_or("the payload is empty")?;
+    match &json {
+        Json::Number(number) => number.as_u64(),
+        Json::String(text) if text.bytes().all(|byte| byte.is_ascii_digit()) => text.parse().ok(),
+        _ => None,
+    }
+    .and_then(|number| u32::try_from(number).ok())
+    .ok_or(NO_NUMBER)
+}
+
 /// What a `set` message asks a part for.
 ///
 /// # Errors
@@ -305,6 +392,15 @@ pub fn fuzz_set(part: &ControlledPart, data: &[u8]) {
         None => (data, &[][..]),
     };
     let topic = String::from_utf8_lossy(topic);
+    if let Some(node) = update_topic(&topic) {
+        assert_eq!(format!("{node}/{UPDATE}"), topic);
+        assert!(!node.contains('/'));
+        assert!(parse_set_topic(&topic).is_err());
+    }
+    if let Ok(version) = version_of(bytes) {
+        // What was read as a version is that number, in digits.
+        assert_eq!(version_of(version.to_string().as_bytes()), Ok(version));
+    }
     if let Ok(set) = parse_set_topic(&topic) {
         // What was read names the same topic again.
         assert_eq!(

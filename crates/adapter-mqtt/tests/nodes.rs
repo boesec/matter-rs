@@ -11,13 +11,17 @@ mod support;
 
 use std::path::PathBuf;
 
-use matter_rs_adapter_api::controlled::{ControlledSet, ControlledState, Measured, Reading};
+use matter_rs_adapter_api::controlled::{
+    ControlledSet, ControlledState, FirmwareUpdate, Measured, Reading, UpdateAvailability,
+};
 use matter_rs_adapter_mqtt::{attributes, discovery, nodes, payload};
 use matter_rs_bridge::{Attribute, DeviceKind};
 use matter_rs_engine::{EndpointId, NodeId, Value};
 use serde_json::{Value as Json, json};
 
-use support::controlled::{Readings, device, measured, measuring_plug, values};
+use support::controlled::{
+    Readings, device, ended, firmware, found, measured, measuring_plug, running, values,
+};
 
 fn state(kinds: &[DeviceKind], reported: &[(u16, Attribute, Value)]) -> ControlledState {
     ControlledState {
@@ -25,6 +29,7 @@ fn state(kinds: &[DeviceKind], reported: &[(u16, Attribute, Value)]) -> Controll
         reachable: true,
         values: values(reported),
         readings: Readings::new(),
+        update: None,
     }
 }
 
@@ -36,6 +41,7 @@ fn plug(reported: &[(u16, Reading, Measured)]) -> ControlledState {
         reachable: true,
         values: values(&[(1, Attribute::OnOff, Value::Bool(true))]),
         readings: measured(reported),
+        update: None,
     }
 }
 
@@ -83,7 +89,7 @@ fn a_node_that_is_not_mirrored_publishes_nothing() {
         json_payloads: true,
         version: "1.0.0",
     };
-    assert_eq!(discovery::document(instance, &hidden.device), None);
+    assert_eq!(discovery::document(instance, &hidden.device, None), None);
 }
 
 #[test]
@@ -438,7 +444,7 @@ const INSTANCE: discovery::Instance<'static> = discovery::Instance {
 fn every_kind_is_announced_as_its_golden_file_says() {
     for kind in DeviceKind::ALL {
         let node = device(7, "Hall", "hall", &[kind]);
-        let document = discovery::document(INSTANCE, &node)
+        let document = discovery::document(INSTANCE, &node, None)
             .unwrap_or_else(|| panic!("{kind:?} is not announced"));
         check_golden(kind.name(), &document);
 
@@ -473,7 +479,7 @@ fn every_kind_is_announced_as_its_golden_file_says() {
 #[test]
 fn the_readings_are_announced_as_sensors_beside_the_plug_they_belong_to() {
     let measuring = measuring_plug(7, "Hall", "hall", true);
-    let document = discovery::document(INSTANCE, &measuring).expect("announced");
+    let document = discovery::document(INSTANCE, &measuring, None).expect("announced");
     check_golden("measuring-plug", &document);
 
     let components = document["components"].as_object().expect("components");
@@ -493,6 +499,7 @@ fn the_readings_are_announced_as_sensors_beside_the_plug_they_belong_to() {
     let plain = discovery::document(
         INSTANCE,
         &device(7, "Hall", "hall", &[DeviceKind::OnOffPlugInUnit]),
+        None,
     )
     .expect("announced");
     assert_eq!(components["e1_switch"], plain["components"]["e1_switch"]);
@@ -550,7 +557,7 @@ fn the_readings_are_announced_as_sensors_beside_the_plug_they_belong_to() {
         json_payloads: false,
         ..INSTANCE
     };
-    let document = discovery::document(plain_payloads, &measuring).expect("announced");
+    let document = discovery::document(plain_payloads, &measuring, None).expect("announced");
     assert_eq!(
         document["components"]["e1_power"]["value_template"],
         "{% set v = value_json %}{{ (v / 1000) if v is number else None }}"
@@ -559,7 +566,7 @@ fn the_readings_are_announced_as_sensors_beside_the_plug_they_belong_to() {
     // A device that only measures is announced with its sensors alone.
     let mut sensor_only = measuring_plug(7, "Hall", "hall", true);
     sensor_only.parts.clear();
-    let document = discovery::document(INSTANCE, &sensor_only).expect("announced");
+    let document = discovery::document(INSTANCE, &sensor_only, None).expect("announced");
     assert!(document["components"].get("e1_switch").is_none());
     assert_eq!(
         document["components"]
@@ -586,7 +593,7 @@ fn plain_payloads_and_several_parts_are_announced_too() {
             DeviceKind::GenericSwitch,
         ],
     );
-    let document = discovery::document(plain, &node).expect("announced");
+    let document = discovery::document(plain, &node, None).expect("announced");
     check_golden("plain-three-parts", &document);
 }
 
@@ -644,4 +651,205 @@ fn an_instance_and_one_whose_name_continues_it_keep_to_their_own_messages() {
             "{instance} takes {foreign} for its own"
         );
     }
+}
+
+/// The hall with this firmware.
+fn with_firmware(update: FirmwareUpdate) -> ControlledState {
+    let mut state = state(&[DeviceKind::OnOffLight], &[]);
+    state.update = Some(update.into());
+    state
+}
+
+/// What the `update` item of a node with this firmware shows.
+fn shown(update: FirmwareUpdate) -> Json {
+    let published = published(&with_firmware(update));
+    let (topic, json) = published.last().expect("the firmware");
+    assert_eq!(topic, "nodes/hall/update");
+    json.clone()
+}
+
+#[test]
+fn the_firmware_of_a_node_is_one_item_that_tells_the_states_apart() {
+    // A device that takes no updates has no such item.
+    let none = state(&[DeviceKind::OnOffLight], &[]);
+    assert_eq!(
+        published(&none),
+        [item("nodes/hall/reachable", json!(true))]
+    );
+
+    // Nothing is known: null, never an empty text or a zero.
+    assert_eq!(
+        shown(FirmwareUpdate::default()),
+        json!({
+            "installed": null, "availability": "unknown", "found": null, "newer": null,
+            "error": null, "in_progress": null, "last": null,
+        })
+    );
+    // "No information" is said as such.
+    let mut update = firmware(1);
+    update.availability = UpdateAvailability::NoInformation;
+    assert_eq!(shown(update.clone())["availability"], "no-information");
+    update.availability = UpdateAvailability::UpToDate;
+    assert_eq!(shown(update.clone())["availability"], "up-to-date");
+    update.availability = UpdateAvailability::NewerWithoutFile {
+        version: 3,
+        reason: "the ledger names no file for it".into(),
+    };
+    let newer = shown(update.clone());
+    assert_eq!(newer["availability"], "newer-without-file");
+    assert_eq!(
+        newer["newer"],
+        json!({ "version": 3, "reason": "the ledger names no file for it" })
+    );
+    assert_eq!(newer["found"], Json::Null);
+
+    update.availability = UpdateAvailability::Available(found(2));
+    update.error = Some("ledger mainnet: does not answer".into());
+    update.running = Some(running(2, "transferring", Some(41)));
+    update.last = Some(ended(2, "refused-by-device"));
+    assert_eq!(
+        shown(update),
+        json!({
+            "installed": { "version": 1, "version_string": "1.0" },
+            "availability": "available",
+            "found": {
+                "version": 2, "version_string": "2.0", "source": "ledger", "size": 4096,
+                "release_notes": "https://example.org/notes",
+            },
+            "newer": null,
+            "error": "ledger mainnet: does not answer",
+            "in_progress": {
+                "version": 2, "source": "ledger", "step": "transferring", "percent": 41,
+                "started": 1_800_000_000_000_u64,
+            },
+            "last": {
+                "version": 2, "source": "folder", "from_version": 1,
+                "started": 1_800_000_000_000_u64, "ended": 1_800_000_060_000_u64,
+                "end": "refused-by-device", "message": "it ended as refused-by-device",
+            },
+        })
+    );
+}
+
+#[test]
+fn an_installation_names_exactly_one_version() {
+    assert_eq!(nodes::update_topic("hall/update"), Some("hall"));
+    for other in [
+        "hall/1/update",
+        "/update",
+        "update",
+        "hall/updates",
+        "hall/update/",
+        "",
+    ] {
+        assert_eq!(nodes::update_topic(other), None, "{other}");
+    }
+
+    for (payload, version) in [
+        ("2", 2),
+        ("\"2\"", 2),
+        (r#"{"val": 2}"#, 2),
+        (r#"{"val": "2", "ts": 5}"#, 2),
+        ("4294967295", u32::MAX),
+        ("0", 0),
+    ] {
+        assert_eq!(
+            nodes::version_of(payload.as_bytes()),
+            Ok(version),
+            "{payload}"
+        );
+    }
+    for payload in [
+        "",
+        "2.0",
+        "2.5",
+        "-2",
+        "+2",
+        "2e0",
+        "0x2",
+        "4294967296",
+        "18446744073709551616",
+        "null",
+        "true",
+        "latest",
+        "newest",
+        "INSTALL",
+        "2 ; 3",
+        "[2]",
+        "\"\"",
+        r#"{"version": 2}"#,
+        r#"{"val": null}"#,
+        r#"{"val": {"val": 2}}"#,
+        "https://example.org/3.ota",
+        "../3.ota",
+    ] {
+        let reason = nodes::version_of(payload.as_bytes()).expect_err(payload);
+        assert!(!reason.contains("example"), "{reason}");
+    }
+    assert!(nodes::version_of(b"\xff\xfe2").is_err());
+}
+
+#[test]
+fn the_firmware_is_announced_with_the_version_its_button_installs() {
+    let mut node = device(7, "Hall", "hall", &[DeviceKind::OnOffLight]);
+    let mut update = firmware(1);
+    update.availability = UpdateAvailability::Available(found(2));
+    let entity = |node: &_, update: &_| {
+        let document = discovery::document(INSTANCE, node, Some(update)).expect("announced");
+        document["components"]["update"].clone()
+    };
+    let document = discovery::document(INSTANCE, &node, Some(&update)).expect("announced");
+    check_golden("firmware", &document);
+    let two = entity(&node, &update);
+    assert_eq!(two["platform"], "update");
+    assert_eq!(two["unique_id"], "matter-rs_matter_node_7_update");
+    assert_eq!(two["command_topic"], "matter/set/nodes/hall/update");
+    assert_eq!(two["payload_install"], "2");
+    assert_eq!(two["release_url"], "https://example.org/notes");
+
+    // The next version is another button: a press of the old one names the old version.
+    update.availability = UpdateAvailability::Available(found(3));
+    assert_eq!(entity(&node, &update)["payload_install"], "3");
+
+    // Nothing to install, nothing to press; the entity stays the same one.
+    for nothing in [
+        UpdateAvailability::Unknown,
+        UpdateAvailability::NoInformation,
+        UpdateAvailability::UpToDate,
+        UpdateAvailability::NewerWithoutFile {
+            version: 9,
+            reason: "no file".into(),
+        },
+    ] {
+        update.availability = nothing;
+        let entity = entity(&node, &update);
+        assert_eq!(entity.get("command_topic"), None);
+        assert_eq!(entity.get("payload_install"), None);
+        assert_eq!(entity.get("release_url"), None);
+        assert_eq!(entity["unique_id"], two["unique_id"]);
+    }
+
+    // A read-only node shows its update and has no button either.
+    node.set_allowed = false;
+    update.availability = UpdateAvailability::Available(found(3));
+    let shown = entity(&node, &update);
+    assert_eq!(shown.get("command_topic"), None);
+    assert_eq!(shown["release_url"], "https://example.org/notes");
+
+    // How far an update is does not rewrite the message.
+    let before = discovery::document(INSTANCE, &node, Some(&update));
+    update.running = Some(running(3, "transferring", Some(50)));
+    assert_eq!(discovery::document(INSTANCE, &node, Some(&update)), before);
+
+    // A device without a part is announced for its firmware alone.
+    let bare = device(7, "Hall", "hall", &[]);
+    assert_eq!(discovery::document(INSTANCE, &bare, None), None);
+    let document = discovery::document(INSTANCE, &bare, Some(&update)).expect("announced");
+    assert_eq!(
+        document["components"]
+            .as_object()
+            .expect("components")
+            .len(),
+        1
+    );
 }

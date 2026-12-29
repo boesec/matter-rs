@@ -664,16 +664,18 @@ and 5593, discriminator `0xDDD`) with `[controller.updates]`: a folder of update
 ledger. The ledger is a stand-in on the loopback interface (`harness/ledger.py`, port 5595,
 with self-tests): it answers the two requests the service sends in the shape the Distributed
 Compliance Ledger answers them and serves the update files a version names; nothing talks to
-the public ledger. The device is the matter.js light that takes updates, as in
+the public ledger. The service shows its nodes on a Mosquitto of its own (port 1888), with Home
+Assistant's discovery on. The device is the matter.js light that takes updates, as in
 [The controller gives a firmware update](#the-controller-gives-a-firmware-update), on port
 5594; the image files are built by the harness. The logs are in
 `logs/controller-service-update/`.
 
 | Test | What it proves |
 |---|---|
-| `test_a_device_without_an_entry_has_no_information` | the light is commissioned with `matter-rs nodes commission`; `nodes update check` asks the stand-in for the light's product, which has no entry, and the folder is empty: the node is `no-information`, not `up-to-date`, with the version the device reports as installed |
+| `test_a_device_without_an_entry_has_no_information` | the light is commissioned with `matter-rs nodes commission`; `nodes update check` asks the stand-in for the light's product, which has no entry, and the folder is empty: the node is `no-information`, not `up-to-date`, with the version the device reports as installed; the broker says the same, and the entity announced to Home Assistant has nothing to press |
 | `test_an_update_file_of_the_folder_is_installed_on_request` | an image file put into the folder is found without a restart, and a file that is no image is named and left out; `nodes update install` with another version than the one found is refused (`update_not_found`) and the device hears nothing; with the version found the command follows the update to `updated`, the device says that it applies version 2 and starts again with it, the controller shows version 2 as installed, the files of the folder are byte for byte as before and the service kept no copy |
 | `test_an_update_of_the_ledger_is_downloaded_and_installed_on_request` | the next version is entered in the stand-in; `POST /controller/updates/check` finds it with its size and release notes, and the file was not fetched; `POST /controller/nodes/{node}/update` with another version is `409 update_not_found`, with the version found `202`; the update is followed with `GET` to `updated`, the file was fetched exactly once, the device runs version 3 and the service's folder of copies is empty |
+| `test_an_update_is_installed_over_mqtt_only_as_the_version_that_was_found` | a request for version 4 is retained while the service is stopped, and a file of version 4 is put into the folder: the service finds it after its start, ignores the retained request with a warning and announces the version on the broker, without the name of the file; other versions, a structure with an address, a word, and a request while the node's `set` is off are refused with a warning, and the device hears nothing; what the announced button of Home Assistant sends (`payload_install`) installs version 4, the broker shows how it ended, and the button is gone |
 
 ### Groups of the controller
 

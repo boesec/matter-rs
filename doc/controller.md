@@ -857,7 +857,7 @@ of them but the topic name.
 |---|---|---|---|
 | Topic name | made from the label: `Hall lamp` becomes `hall_lamp`; `node-<id>` without a label | `--topic <name>` | The name of the node in MQTT topics: one topic level of up to 64 bytes without `/`, `+`, `#`, unique among the nodes. A new label does not change it |
 | Mirrored | on | `--mirror on\|off` (`--no-mirror` at the commissioning) | Whether the MQTT adapters show the node |
-| `set` | on | `--set on\|off` (`--read-only` at the commissioning) | Whether `set` messages for the node are carried out. Concerns MQTT only |
+| `set` | on | `--set on\|off` (`--read-only` at the commissioning) | Whether `set` messages for the node are carried out, the one that installs a [firmware update](#firmware-updates) included. Concerns MQTT only |
 | Bridged on | nothing | `--bridge all\|none\|<endpoints>` (`--bridge-all` at the commissioning) | Which parts are offered to the ecosystems the node is paired with: all, also parts the device gets later, or the listed endpoints |
 
 ```sh
@@ -1232,7 +1232,18 @@ matter-rs nodes update cancel 2                  # end the update of node 2
 `install` prints the steps as they happen and ends with exit code `0` when the device runs the
 new version, `1` otherwise; `--no-wait` only starts the update. Interrupting the command does
 not cancel the update, `cancel` does. The same functions are in the management API
-([`/controller/updates` and `/controller/nodes/{node}/update`](mgmt-api.md#the-controller)).
+([`/controller/updates` and `/controller/nodes/{node}/update`](mgmt-api.md#the-controller)) and on
+the [controller page](ui.md#the-controller-page) of the web UI.
+
+**Over MQTT** the state of every mirrored node is published, and an update that was found can be
+started, also from the `update` entity of Home Assistant
+([the MQTT contract](mqtt.md#64-firmware-updates)). Know what that means: **whoever may write to
+the broker can start an update that was found**, without being asked again. They cannot choose
+what is installed: only the version the service itself found is accepted, and no address or file
+is ever taken from MQTT. If that is too much for your broker, switch `set` off for the node
+(`matter-rs nodes expose 2 --set off`, which also stops its other commands over MQTT) or forbid
+writing to `<name>/set/nodes/+/update` in the broker's access rules. Checking and cancelling are
+not possible over MQTT.
 
 ### Where updates come from
 
@@ -1269,12 +1280,16 @@ The [configuration reference](config.md) has every key. Changing one takes a res
 - **What the answers mean.** `up to date`: the ledger lists the product and nothing newer.
   `no information`: the ledger has no entry for the product, or it is not asked, and the folder
   has nothing newer. **That does not mean the device is current**, only that nobody here knows.
-  `<version> is listed, no file`: the vendor entered a newer version without a file that can be
-  used, and `update status` says what is missing; such a device gets its updates through the
-  vendor's app. `takes no updates`: the device does not have the Matter update function.
-- **A ledger that cannot be asked** is shown as that, with the reason, and what was known
-  before stays; the service tries again after 15 minutes. What the ledger said is not kept
-  across a restart: the service asks again when it starts.
+  `<version> is listed, no file`: the ledger lists a newer version without a file that can be
+  used, or without any details about it, and `update status` says what is missing; such a
+  device gets its updates through the vendor's app. `takes no updates`: the device does not
+  have the Matter update function. `not known`: the device has not said what it runs, or a
+  ledger was not heard yet.
+- **What cannot be read costs only itself.** A ledger that cannot be asked, or an entry of it
+  that cannot be read, is named with the reason (`update status`); everything else is used,
+  and what was known before stays. The service asks again after 15 minutes. Until then a
+  device is not called up to date because of what could not be read. What the ledger said is
+  not kept across a restart: the service asks again when it starts.
 
 ### What is contacted on the internet, and when
 

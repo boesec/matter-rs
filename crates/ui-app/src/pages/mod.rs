@@ -9,6 +9,7 @@ mod pairing;
 mod radios;
 mod sharing;
 mod status;
+mod updates;
 
 use std::time::Duration;
 

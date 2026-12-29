@@ -10,10 +10,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use matter_rs_adapter_api::controlled::{
+    ControlledDevices, ControlledHub, ControlledState, SetError, UpdateAvailability, UpdateSource,
+};
 use matter_rs_engine::testing::update::{TestImage, sha256};
 use matter_rs_engine::testing::{FakeDevice, FakeDeviceConfig, FakeEndpoint, FakeUpdateBehaviour};
 use matter_rs_engine::{
-    AttestationPolicy, ClusterId, EndpointId, ProductId, Storage as _, VendorId,
+    AttestationPolicy, ClusterId, EndpointId, NodeId, ProductId, Storage as _, VendorId,
 };
 use matter_rs_paa::Ledger;
 use serde_json::{Value, json};
@@ -573,6 +576,169 @@ async fn no_record_is_no_information_and_a_ledger_that_fails_keeps_what_was_know
 }
 
 #[tokio::test]
+async fn a_version_the_ledger_lists_without_a_record_is_never_up_to_date() {
+    let server = Server::start().await;
+    // Version 2 is in the list, and its record is answered 404.
+    server.versions(&[1, 2]);
+    let settings = with_updates("ledger-no-record", |updates| {
+        asks(updates, &server);
+        updates.tick = Duration::from_secs(3600);
+    });
+    let world = World::new();
+    let host = world.start_with(settings).await;
+    let service = host.service();
+    let device = updatable(&world, 1);
+    let node = node_of(&service, &device).await;
+
+    let status = service
+        .call(Request::UpdateCheck(Some(node)))
+        .await
+        .unwrap();
+    assert_eq!(status["availability"], "newer-without-file", "{status}");
+    assert_eq!(status["newer"]["version"], 2);
+    assert_eq!(
+        status["newer"]["reason"],
+        "the ledger lists it and has no details about it"
+    );
+    assert!(status["found"].is_null());
+    // The ledger answered everything it was asked: that is no failure.
+    assert!(status["checked"]["error"].is_null());
+    assert_eq!(
+        code_of(service.call(install(node, 2)).await),
+        ErrorCode::UpdateNotFound
+    );
+    host.stop().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_record_that_cannot_be_read_costs_only_itself() {
+    let server = Server::start().await;
+    let record = format!("/dcl/model/versions/{VENDOR}/{PRODUCT}/3");
+    server.versions(&[1, 2, 3]);
+    server.answer(&record, 200, b"this is no JSON".to_vec());
+    server.record_with_file(2, &image(2).build());
+    let settings = with_updates("ledger-bad-record", |updates| {
+        asks(updates, &server);
+        updates.tick = Duration::from_secs(3600);
+    });
+    let world = World::new();
+    let host = world.start_with(settings).await;
+    let service = host.service();
+    let device = updatable(&world, 1);
+    let node = node_of(&service, &device).await;
+    let check = || service.call(Request::UpdateCheck(Some(node)));
+
+    // The version below is found, and the state names the one that could not be read.
+    let status = check().await.unwrap();
+    assert_eq!(status["found"]["version"], 2, "{status}");
+    let error = status["checked"]["error"].as_str().expect("an error");
+    assert!(error.contains("ledger stand-in: version 3:"), "{error}");
+    let all = service.call(Request::Updates).await.unwrap();
+    assert!(all["ledger"]["last_check"]["error"].is_string());
+
+    // With nothing else to install it is shown, and never as up to date.
+    server.versions(&[1, 3]);
+    let status = check().await.unwrap();
+    assert_eq!(status["availability"], "newer-without-file", "{status}");
+    assert_eq!(status["newer"]["version"], 3);
+
+    // Once it was read, a failure takes nothing away that is known.
+    server.record_with_file(3, &image(3).build());
+    let status = check().await.unwrap();
+    assert_eq!(status["found"]["version"], 3);
+    assert!(status["checked"]["error"].is_null());
+    server.answer(&record, 500, b"down".to_vec());
+    let status = check().await.unwrap();
+    assert_eq!(status["found"]["version"], 3, "{status}");
+    assert!(status["checked"]["error"].is_string());
+    host.stop().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_ledger_that_fails_does_not_hide_what_the_other_has() {
+    let (down, up) = (Server::start().await, Server::start().await);
+    let list = format!("/dcl/model/versions/{VENDOR}/{PRODUCT}");
+    down.answer(&list, 500, b"down".to_vec());
+    up.versions(&[1, 2]);
+    up.record_with_file(2, &image(2).build());
+    let settings = with_updates("ledger-of-two", |updates| {
+        updates.check = true;
+        updates.ledgers = vec![
+            Ledger::at("first", &down.url),
+            Ledger::at("second", &up.url),
+        ];
+        updates.tick = Duration::from_secs(3600);
+    });
+    let world = World::new();
+    let host = world.start_with(settings).await;
+    let service = host.service();
+    let device = updatable(&world, 1);
+    let node = node_of(&service, &device).await;
+    let check = || service.call(Request::UpdateCheck(Some(node)));
+
+    let status = check().await.unwrap();
+    assert_eq!(status["found"]["version"], 2, "{status}");
+    assert_eq!(status["found"]["ledger"], "second");
+    let error = status["checked"]["error"].as_str().expect("an error");
+    assert!(error.contains("ledger first:"), "{error}");
+    assert!(!error.contains("ledger second:"), "{error}");
+
+    // Nothing newer in the ledger that answers: the other one may know something.
+    up.versions(&[1]);
+    let status = check().await.unwrap();
+    assert_eq!(status["availability"], "unknown", "{status}");
+
+    // Both answer: now it is known.
+    down.versions(&[1]);
+    let status = check().await.unwrap();
+    assert_eq!(status["availability"], "up-to-date", "{status}");
+    assert!(status["checked"]["error"].is_null());
+    host.stop().await;
+    down.stop().await;
+    up.stop().await;
+}
+
+#[tokio::test]
+async fn what_could_not_be_read_is_asked_for_again_by_itself() {
+    let server = Server::start().await;
+    server.versions(&[1, 2]);
+    server.answer(
+        &format!("/dcl/model/versions/{VENDOR}/{PRODUCT}/2"),
+        500,
+        b"down".to_vec(),
+    );
+    let settings = with_updates("ledger-again", |updates| {
+        asks(updates, &server);
+        updates.retry = Duration::from_millis(50);
+    });
+    let world = World::new();
+    let host = world.start_with(settings).await;
+    let service = host.service();
+    let device = updatable(&world, 1);
+    let node = node_of(&service, &device).await;
+    until(
+        &service,
+        || Request::UpdateStatus(node),
+        |status| status["availability"] == "newer-without-file",
+    )
+    .await;
+
+    // Nobody asks for a check: the service comes back to it, long before the period ends.
+    server.record_with_file(2, &image(2).build());
+    let status = until(
+        &service,
+        || Request::UpdateStatus(node),
+        |status| status["availability"] == "available",
+    )
+    .await;
+    assert!(status["checked"]["error"].is_null(), "{status}");
+    host.stop().await;
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn what_the_ledger_states_wrongly_is_never_installed() {
     let server = Server::start().await;
     let good = image(2).build();
@@ -1012,4 +1178,223 @@ fn the_configuration_chooses_the_ledgers() {
     assert_eq!(settings.max_image_size, 1_000_000);
     assert_eq!(settings.max_cache_size, 2_000_000);
     assert_eq!(settings.refresh, Duration::from_secs(3600));
+}
+
+/// Waits until the adapters see the node like this, and returns it.
+async fn seen(
+    devices: &ControlledDevices,
+    node: u64,
+    check: impl Fn(&ControlledState) -> bool,
+) -> ControlledState {
+    for _ in 0..100_000 {
+        if let Some(state) = devices.device(NodeId::new(node))
+            && check(&state)
+        {
+            return state;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!(
+        "the adapters never saw the node like that, but {:?}",
+        devices.device(NodeId::new(node))
+    );
+}
+
+fn offers(state: &ControlledState, version: u32) -> bool {
+    state
+        .update
+        .as_ref()
+        .and_then(|update| update.availability.found())
+        .is_some_and(|found| found.version.number == version)
+}
+
+#[tokio::test]
+async fn the_adapters_see_an_update_and_start_only_the_version_that_was_found() {
+    let dir = folder("adapters");
+    let settings = with_updates("adapters", |updates| updates.dir = Some(dir.clone()));
+    let world = World::new();
+    let hub = ControlledHub::new();
+    let host = world.start_on(settings.clone(), Arc::clone(&hub)).await;
+    let service = host.service();
+    let devices = hub.devices();
+    let device = updatable(&world, 1);
+    let node = node_of(&service, &device).await;
+    let id = NodeId::new(node);
+
+    // Nobody has information, which is not "up to date", and nothing is asked for it.
+    let nothing = seen(&devices, node, |state| {
+        state
+            .update
+            .as_ref()
+            .is_some_and(|update| update.installed.is_some())
+    })
+    .await;
+    let update = nothing.update.expect("takes updates");
+    assert_eq!(update.availability, UpdateAvailability::NoInformation);
+    assert_eq!(update.installed.as_ref().map(|v| v.number), Some(1));
+    let refused = devices.install_update(id, 2).await;
+    assert!(
+        matches!(&refused, Err(SetError::Failed(reason)) if reason.contains("no update is found")),
+        "{refused:?}"
+    );
+
+    // A file appears: the adapters are told without anybody asking.
+    std::fs::write(dir.join("light-2.ota"), image(2).build()).unwrap();
+    let found = seen(&devices, node, |state| offers(state, 2)).await;
+    let update = found.update.expect("takes updates");
+    assert_eq!(
+        update.availability.found().map(|found| found.source),
+        Some(UpdateSource::Folder)
+    );
+
+    // Any other version is refused with the reason, and the device hears nothing.
+    let refused = devices.install_update(id, 3).await;
+    assert!(
+        matches!(
+            &refused,
+            Err(SetError::Failed(reason)) if reason.contains("version 3 is not the update found")
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(device.software_version(), Some(1));
+
+    // The one that was found: the answer comes when the device runs it.
+    assert_eq!(devices.install_update(id, 2).await, Ok(()));
+    assert_eq!(device.software_version(), Some(2));
+    let after = seen(&devices, node, |state| {
+        state.update.as_ref().is_some_and(|update| {
+            update.running.is_none()
+                && update.last.is_some()
+                && update.installed.as_ref().map(|v| v.number) == Some(2)
+        })
+    })
+    .await;
+    let last = after.update.expect("takes updates").last.clone();
+    assert_eq!(last.expect("a result").end, "updated");
+
+    // An update that fails says how it ended.
+    std::fs::write(dir.join("light-3.ota"), image(3).build()).unwrap();
+    seen(&devices, node, |state| offers(state, 3)).await;
+    device.set_update_behaviour(FakeUpdateBehaviour::KeepsVersion);
+    let failed = devices.install_update(id, 3).await;
+    assert!(
+        matches!(&failed, Err(SetError::Failed(reason)) if reason.contains("not-applied")),
+        "{failed:?}"
+    );
+
+    // What a node shows is there before the picture counts as complete after a restart.
+    host.stop().await;
+    assert_eq!(
+        devices.install_update(id, 3).await,
+        Err(SetError::NotRunning)
+    );
+    let hub = ControlledHub::new();
+    let (_, mut changes) = hub.devices().watch();
+    let host = world.start_on(settings, Arc::clone(&hub)).await;
+    let mut shown = false;
+    loop {
+        use matter_rs_adapter_api::controlled::ControlledChange;
+        match changes.next().await.expect("the controller runs") {
+            ControlledChange::Update { update, .. } => shown = update.is_some(),
+            ControlledChange::Ready => break,
+            _ => {}
+        }
+    }
+    assert!(shown, "the firmware came after the picture was complete");
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn the_adapters_see_the_steps_of_an_update_and_no_firmware_of_a_plain_light() {
+    let server = Server::start().await;
+    server.versions(&[1, 2]);
+    server.record_with_file(2, &image(2).build());
+    server.stall("/files/2.ota");
+    let settings = with_updates("adapters-steps", |updates| asks(updates, &server));
+    let world = World::new();
+    let hub = ControlledHub::new();
+    let host = world.start_on(settings, Arc::clone(&hub)).await;
+    let service = host.service();
+    let devices = hub.devices();
+    let node = node_of(&service, &updatable(&world, 1)).await;
+    let plain = node_of(&service, &world.light(2)).await;
+    seen(&devices, node, |state| offers(state, 2)).await;
+    until(
+        &service,
+        || Request::UpdateStatus(plain),
+        |status| status["updatable"] == false,
+    )
+    .await;
+    let light = seen(&devices, plain, |_| true).await;
+    assert_eq!(light.update, None, "a plain light takes no updates");
+    assert!(matches!(
+        devices.install_update(NodeId::new(plain), 2).await,
+        Err(SetError::Unsupported(_))
+    ));
+
+    // The download stops half way: the step and its share are shown while it stands.
+    let installing = tokio::spawn(devices.install_update(NodeId::new(node), 2));
+    let running = |state: &ControlledState| {
+        state
+            .update
+            .as_ref()
+            .and_then(|update| update.running.clone())
+    };
+    let state = seen(&devices, node, |state| {
+        running(state).is_some_and(|running| running.percent > Some(0))
+    })
+    .await;
+    let step = running(&state).expect("in progress");
+    assert_eq!((step.version, step.step), (2, "downloading"));
+    assert!(step.percent <= Some(50), "{step:?}");
+    assert_eq!(step.source, UpdateSource::Ledger);
+    // A second one is refused with the reason, as over every other interface.
+    let second = devices.install_update(NodeId::new(node), 2).await;
+    assert!(
+        matches!(&second, Err(SetError::Failed(reason)) if reason.contains("in progress")),
+        "{second:?}"
+    );
+    service
+        .call(Request::UpdateCancel(node))
+        .await
+        .expect("cancelled");
+    let end = installing.await.expect("an answer");
+    assert!(
+        matches!(&end, Err(SetError::Failed(reason)) if reason.contains("cancelled")),
+        "{end:?}"
+    );
+    host.stop().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn the_release_notes_of_a_file_are_a_safe_address_or_none() {
+    let dir = folder("notes");
+    let settings = with_updates("notes", |updates| updates.dir = Some(dir.clone()));
+    let world = World::new();
+    let host = world.start_with(settings).await;
+    let service = host.service();
+    let node = node_of(&service, &updatable(&world, 1)).await;
+    for (version, address, shown) in [
+        (
+            2,
+            "https://example.org/notes",
+            json!("https://example.org/notes"),
+        ),
+        (3, "javascript:alert(1)", Value::Null),
+        (4, "https://name:word@example.org/", Value::Null),
+        (5, "https://", Value::Null),
+        (6, "https://example.org/a\nb", Value::Null),
+    ] {
+        let image = image(version);
+        let mut header = image.header();
+        header.release_notes_url = Some(address.into());
+        let mut file = header.to_bytes();
+        file.extend_from_slice(&image.payload);
+        std::fs::write(dir.join(format!("{version}.ota")), file).unwrap();
+        let status = service.call(Request::UpdateStatus(node)).await.unwrap();
+        assert_eq!(status["found"]["version"], version);
+        assert_eq!(status["found"]["release_notes"], shown, "{address}");
+    }
+    host.stop().await;
 }

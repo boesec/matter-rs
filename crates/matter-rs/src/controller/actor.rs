@@ -57,6 +57,8 @@ pub(super) struct Parts {
     pub(super) commissioning: watch::Sender<Option<Arc<Commissioning>>>,
     pub(super) stop: oneshot::Receiver<()>,
     pub(super) outward: super::Outward,
+    /// The interface to this controller, for what an adapter asks for.
+    pub(super) service: super::ControllerService,
     /// Where commands for groups leave from.
     pub(super) groups: Arc<groups::Sender>,
 }
@@ -429,6 +431,7 @@ impl Actor {
     fn publish(&self, node: NodeId, registry: &Nodes<'_>) {
         if let Some(view) = registry.node(node) {
             self.outward.publish(&view);
+            self.updates.changed();
         }
     }
 
@@ -467,6 +470,9 @@ impl Actor {
                 );
                 if let Some(view) = registry.node(node) {
                     self.outward.values(&view, &paths);
+                    if paths.iter().any(super::updates::names_firmware) {
+                        self.updates.changed();
+                    }
                 }
             }
             RegistryEvent::Events { node, events } => {
@@ -1037,6 +1043,7 @@ pub(super) async fn run(parts: Parts) {
         commissioning,
         mut stop,
         outward,
+        service,
         groups: group_sender,
     } = parts;
     let outward = Outward::new(
@@ -1045,6 +1052,8 @@ pub(super) async fn run(parts: Parts) {
         outward.own_unique_id,
         outward.outcomes,
         Arc::clone(&group_sender),
+        Arc::clone(&updates),
+        service,
     );
     let timer = TokioTimer {
         start: tokio::time::Instant::now(),
@@ -1105,6 +1114,13 @@ pub(super) async fn run(parts: Parts) {
     for node in registry.nodes() {
         outward.publish(&node);
     }
+    // With their firmware, before anybody takes the picture for complete: an item that comes
+    // later would be deleted and published again.
+    let facts: Vec<_> = registry
+        .nodes()
+        .map(|node| super::updates::facts(&node))
+        .collect();
+    outward.firmware(&updates, &facts);
     outward.ready();
 
     let (mut groups, mut group_events) = groups::Part::load(

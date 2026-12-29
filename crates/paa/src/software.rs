@@ -117,12 +117,14 @@ fn text(
         .map(str::to_owned)
 }
 
-/// An address people may be shown and sent to: `http` or `https`, with a host and without
-/// credentials.
-fn web_address(text: Option<String>) -> Option<String> {
-    let text = text?;
+/// An address people may be shown and sent to: `http` or `https`, with a host, without
+/// credentials and without control characters. The text comes from a ledger or from an
+/// image file.
+#[must_use]
+pub fn web_address(text: String) -> Option<String> {
     let url = reqwest::Url::parse(&text).ok()?;
     (matches!(url.scheme(), "http" | "https")
+        && !text.chars().any(char::is_control)
         && url.host_str().is_some()
         && url.username().is_empty()
         && url.password().is_none())
@@ -200,7 +202,7 @@ pub(crate) fn parse_version(
             .filter(|kind| *kind != 0),
         min_applicable: number_u32(entry, "minApplicableSoftwareVersion"),
         max_applicable: number_u32(entry, "maxApplicableSoftwareVersion"),
-        release_notes_url: web_address(text(entry, "releaseNotesUrl", MAX_URL_LEN)),
+        release_notes_url: text(entry, "releaseNotesUrl", MAX_URL_LEN).and_then(web_address),
     })
 }
 

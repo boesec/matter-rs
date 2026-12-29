@@ -11,12 +11,14 @@
 //!   attributes), the endpoints that are no part, the operator's settings for it, whether
 //!   it is reachable, the last value of every attribute, and what the device measures
 //!   of the electricity that flows through it ([`readings`]), for a part also as the
-//!   clusters the bridge passes on ([`electrical`]);
+//!   clusters the bridge passes on ([`electrical`]), and its firmware with the update found
+//!   for it ([`update`]);
 //! - a **watch** on what changes ([`ControlledDevices::watch`]): a device came, changed
 //!   or left, values, readings, events, reachability ([`ControlledChange`]);
 //! - **set** ([`ControlledDevices::set`]) for a value that comes from the adapter's side,
-//!   and **command** ([`ControlledDevices::command`]) for a command of a Matter controller
-//!   to a part that is bridged on.
+//!   **command** ([`ControlledDevices::command`]) for a command of a Matter controller
+//!   to a part that is bridged on, and **an update**
+//!   ([`ControlledDevices::install_update`]) for one version on one device.
 //!
 //! Without a controller (bridge mode) the context has no controlled devices and
 //! [`AdapterContext::controlled`](crate::AdapterContext::controlled) is `None`. An adapter
@@ -34,7 +36,7 @@
 //! (`Supervisor::set_controlled`) and feeds it: [`ControlledHub::put`] for a device that
 //! came or changed, [`ControlledHub::values`], [`ControlledHub::readings`],
 //! [`ControlledHub::event`],
-//! [`ControlledHub::reachable`], [`ControlledHub::remove`]. It carries out what consumers
+//! [`ControlledHub::reachable`], [`ControlledHub::update`], [`ControlledHub::remove`]. It carries out what consumers
 //! ask for through its [`ControlledHost`]. The hub holds the picture the consumers read,
 //! so a consumer that starts late or is restarted gets everything from the snapshot.
 //!
@@ -63,11 +65,16 @@ pub mod readings;
 pub mod reverse;
 #[cfg(all(test, feature = "std"))]
 mod tests;
+pub mod update;
 
 pub use electrical::{Electrical, ElectricalSensor, SensorCluster};
 pub use readings::{Measured, Meter, Reading};
 pub use reverse::{
     ControlledPart, NotExposed, NotExposedReason, PartAttribute, Source, SwitchAction,
+};
+pub use update::{
+    EndedUpdate, FirmwareUpdate, FirmwareVersion, FoundUpdate, RunningUpdate, UpdateAvailability,
+    UpdateSource,
 };
 
 /// How many changes a watcher may have waiting before it is told that it lagged.
@@ -131,6 +138,9 @@ pub struct ControlledState {
     /// device never reported, or reported as something that is no value of it, is not in
     /// it; one it reported as null is, as `None`.
     pub readings: BTreeMap<(EndpointId, Reading), Measured>,
+    /// The firmware of the device and what is known of updates for it; `None` for a device
+    /// that takes no updates over Matter, or whose structure is not known yet.
+    pub update: Option<Arc<FirmwareUpdate>>,
 }
 
 /// One value of a part that changed.
@@ -195,6 +205,15 @@ pub enum ControlledChange {
         node: NodeId,
         /// Whether it is reachable now.
         reachable: bool,
+    },
+    /// The firmware of a device changed, or what is known of updates for it: an update was
+    /// found, began, went on or ended.
+    Update {
+        /// The device.
+        node: NodeId,
+        /// Everything about its firmware as it is now; `None` when the device takes no
+        /// updates any more.
+        update: Option<Arc<FirmwareUpdate>>,
     },
     /// The host has loaded its devices: from now on a snapshot is the whole picture, and a
     /// device that is not in it does not exist.
@@ -313,6 +332,20 @@ pub trait ControlledHost: Send + Sync {
         Box::pin(core::future::ready(Err(SetError::Unsupported("groups"))))
     }
 
+    /// Installs `version` on `node`, if that is the update found for it now. The future
+    /// resolves when the update has ended: `Ok` when the device runs the version, else why
+    /// it was refused or how it ended. A host without firmware updates refuses.
+    fn install_update(
+        &self,
+        node: NodeId,
+        version: u32,
+    ) -> BoxFuture<'static, Result<(), SetError>> {
+        let _ = (node, version);
+        Box::pin(core::future::ready(Err(SetError::Unsupported(
+            "firmware updates",
+        ))))
+    }
+
     /// Asks the device of `node` for `requests`, in order; the first one that fails ends
     /// it. The requests of one device are carried out one after the other in the order of
     /// the calls, so the call itself queues them, before the returned future is polled.
@@ -329,6 +362,7 @@ struct Entry {
     reachable: bool,
     values: BTreeMap<(EndpointId, Attribute), Value>,
     readings: BTreeMap<(EndpointId, Reading), Measured>,
+    update: Option<Arc<FirmwareUpdate>>,
 }
 
 impl Entry {
@@ -338,6 +372,7 @@ impl Entry {
             reachable: self.reachable,
             values: self.values.clone(),
             readings: self.readings.clone(),
+            update: self.update.clone(),
         }
     }
 }
@@ -464,7 +499,7 @@ impl ControlledHub {
 
     /// As [`put`](Self::put), with all the readings of the device's meters. A reading of
     /// an endpoint that is no meter of the device, or that the meter does not have, is
-    /// dropped.
+    /// dropped. What is known of the device's firmware stays ([`update`](Self::update)).
     pub fn put_measured(
         &self,
         device: ControlledDevice,
@@ -486,11 +521,16 @@ impl ControlledHub {
             {
                 return None;
             }
+            let update = state
+                .devices
+                .get(&device.node)
+                .and_then(|known| known.update.clone());
             let entry = Entry {
                 device: Arc::new(device),
                 reachable,
                 values,
                 readings,
+                update,
             };
             let change = ControlledChange::Device(entry.state());
             state.devices.insert(entry.device.node, entry);
@@ -607,6 +647,23 @@ impl ControlledHub {
             }
             entry.reachable = reachable;
             Some(ControlledChange::Reachable { node, reachable })
+        });
+    }
+
+    /// Says what is known of the firmware of a device; `None` for one that takes no
+    /// updates. Only a difference is reported, and nothing for a device the hub does not
+    /// have.
+    pub fn update(&self, node: NodeId, update: Option<FirmwareUpdate>) {
+        self.change(|state| {
+            let entry = state.devices.get_mut(&node)?;
+            if entry.update.as_deref() == update.as_ref() {
+                return None;
+            }
+            entry.update = update.map(Arc::new);
+            Some(ControlledChange::Update {
+                node,
+                update: entry.update.clone(),
+            })
         });
     }
 
@@ -810,6 +867,43 @@ impl ControlledDevices {
             part.requests(&command)
         });
         Self::send(node, checked)
+    }
+
+    /// Asks for the installation of `version` on a device from the adapter's side. The
+    /// future resolves when the update has ended, which takes minutes: with success when
+    /// the device runs the version, else with why it was refused or how it ended. What
+    /// happens in between arrives as [`ControlledChange::Update`].
+    ///
+    /// Only the version the host found for the device can be installed, so a consumer
+    /// passes on the version it was asked for and never "the newest": a request that comes
+    /// late then installs nothing else.
+    ///
+    /// The future's errors: [`SetError::NotRunning`], [`SetError::UnknownDevice`],
+    /// [`SetError::ReadOnly`] when the operator does not let the adapters control the
+    /// device, [`SetError::Unsupported`] by a host without firmware updates and for a
+    /// device that takes none, [`SetError::Failed`] with the host's reason.
+    pub fn install_update(
+        &self,
+        node: NodeId,
+        version: u32,
+    ) -> BoxFuture<'static, Result<(), SetError>> {
+        let host = self.hub.state.with(|state| {
+            let host = state.host.clone().ok_or(SetError::NotRunning)?;
+            let entry = state.devices.get(&node).ok_or(SetError::UnknownDevice)?;
+            if !entry.device.set_allowed {
+                return Err(SetError::ReadOnly);
+            }
+            if entry.update.is_none() {
+                return Err(SetError::Unsupported(
+                    "the device takes no firmware updates over Matter",
+                ));
+            }
+            Ok(host)
+        });
+        match host {
+            Ok(host) => host.install_update(node, version),
+            Err(error) => Box::pin(core::future::ready(Err(error))),
+        }
     }
 
     /// Passes a command of a Matter controller on to a part that is bridged on: what the

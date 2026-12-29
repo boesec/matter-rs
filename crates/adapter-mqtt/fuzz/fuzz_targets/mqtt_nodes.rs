@@ -5,7 +5,8 @@
 //! From the structure the parts of the node are described, its electrical readings read
 //! from whatever it reported for them, its status items computed and
 //! its Home Assistant discovery message built, in both payload forms; the `set` message is
-//! read against every part. None of it may panic, every topic stays below the node's own
+//! read against every part. The same bytes are the texts of the node's firmware and of the
+//! update found for it, which come from a ledger or a file. None of it may panic, every topic stays below the node's own
 //! level, and a discovery message is a document that can be written.
 //!
 //! Run with `cargo fuzz run mqtt_nodes` from `crates/adapter-mqtt` (nightly toolchain,
@@ -19,9 +20,57 @@
 use std::collections::BTreeMap;
 
 use libfuzzer_sys::fuzz_target;
-use matter_rs_adapter_api::controlled::{ControlledDevice, ControlledState, readings, reverse};
+use matter_rs_adapter_api::controlled::{
+    ControlledDevice, ControlledState, EndedUpdate, FirmwareUpdate, FirmwareVersion, FoundUpdate,
+    RunningUpdate, UpdateAvailability, UpdateSource, readings, reverse,
+};
 use matter_rs_adapter_mqtt::{discovery, nodes};
 use matter_rs_engine::NodeId;
+
+/// A firmware whose texts are whatever a device, a ledger or a file could say.
+fn firmware(data: &[u8]) -> FirmwareUpdate {
+    let text = String::from_utf8_lossy(data).into_owned();
+    let number = data.iter().fold(0u32, |sum, byte| {
+        sum.wrapping_mul(257).wrapping_add(u32::from(*byte))
+    });
+    let version = FirmwareVersion {
+        number,
+        text: Some(text.clone()),
+    };
+    FirmwareUpdate {
+        installed: Some(version.clone()),
+        availability: match number % 3 {
+            0 => UpdateAvailability::Available(FoundUpdate {
+                version,
+                source: UpdateSource::Ledger,
+                size: u64::from(number),
+                release_notes: Some(text.clone()),
+            }),
+            1 => UpdateAvailability::NewerWithoutFile {
+                version: number,
+                reason: text.clone(),
+            },
+            _ => UpdateAvailability::NoInformation,
+        },
+        error: Some(text.clone()),
+        running: Some(RunningUpdate {
+            version: number,
+            source: UpdateSource::Folder,
+            step: "transferring",
+            percent: Some(7),
+            started: 1,
+        }),
+        last: Some(EndedUpdate {
+            version: number,
+            source: UpdateSource::Folder,
+            from_version: None,
+            started: 1,
+            ended: 2,
+            end: text.clone(),
+            message: text,
+        }),
+    }
+}
 
 fuzz_target!(|data: &[u8]| {
     // The first two bytes say how long the structure is; the rest is the `set` message.
@@ -83,6 +132,7 @@ fuzz_target!(|data: &[u8]| {
         reachable: true,
         values,
         readings: measured,
+        update: Some(firmware(message).into()),
     };
 
     let status = nodes::status_of(&state);
@@ -116,7 +166,7 @@ fuzz_target!(|data: &[u8]| {
             json_payloads,
             version: "0.0.0",
         };
-        let Some(document) = discovery::document(instance, &state.device) else {
+        let Some(document) = discovery::document(instance, &state.device, state.update.as_deref()) else {
             continue;
         };
         assert!(!document.to_string().is_empty());
@@ -124,6 +174,12 @@ fuzz_target!(|data: &[u8]| {
             .as_object()
             .expect("a discovery message has components");
         assert!(!components.is_empty());
+        // The button of the firmware names the version that was found, in digits.
+        let found = state.update.as_ref().and_then(|update| update.availability.found());
+        assert_eq!(
+            components["update"]["payload_install"].as_str(),
+            found.map(|found| found.version.number.to_string()).as_deref()
+        );
         for component in components.values() {
             for (key, value) in component.as_object().expect("a component is an object") {
                 if key == "topic" || key.ends_with("_topic") {

@@ -802,8 +802,9 @@ handle, cheap to clone:
 |---|---|
 | `is_ready()` | Whether the host has loaded its devices; before that a snapshot may lack devices that exist |
 | `snapshot()`, `device(node)` | Every device, or one, as a `ControlledState`: the device, whether it is reachable, and its values by endpoint and attribute |
-| `watch()` | The snapshot and a `ControlledChanges` stream, taken in one step: `next().await` yields `Device` (new, or what is fixed about it changed), `Removed`, `Values`, `Event` (a press of a button), `Reachable`, `Ready`, and `Lagged` when the watcher did not keep up and has to take a new snapshot |
+| `watch()` | The snapshot and a `ControlledChanges` stream, taken in one step: `next().await` yields `Device` (new, or what is fixed about it changed), `Removed`, `Values`, `Event` (a press of a button), `Reachable`, `Update` (its firmware), `Ready`, and `Lagged` when the watcher did not keep up and has to take a new snapshot |
 | `set(node, endpoint, &ControlledSet)` | Asks a part for a value (`Value { attribute, value }`) or a window covering to `Open`, `Close` or `Stop`. The call queues the request; the future resolves when the device took it, or with a `SetError` that says why not |
+| `install_update(node, version)` | Asks for the firmware `version` to be installed. The future resolves when the update has ended: with `Ok` when the device runs the version, else with a `SetError` |
 
 A `ControlledDevice` has the node id, a `name` for people, a `topic` (one stable name without
 `/`, unique among the devices, chosen by the operator or made from the label), the operator's
@@ -822,6 +823,13 @@ a `DeviceEvent::Raw`. A consumer that only knows the kinds' attributes skips the
 `ElectricalSensor::served` gives the clusters that can be served completely with the values
 known at the moment.
 
+**Firmware.** `ControlledState::update` is `None` for a device that takes no updates (or of which
+that is not known), else a `FirmwareUpdate`: what is installed, what was found, what runs and
+how the last update ended. `availability` says what is known; `NoInformation` and `Unknown` are not
+"up to date" and must not be shown as that. `version_string`, `release_notes`, `reason`, `error` and
+`message` are text from outside. An adapter that knows nothing of updates ignores the member and
+the change and works as before.
+
 Rules for a consumer:
 
 1. **Honour the switches.** Show a device only when it is `mirrored`. `set` refuses with
@@ -834,9 +842,12 @@ Rules for a consumer:
    futures wherever you like. A device that does not answer does not hold up another; when too
    many requests wait for one device, `set` fails with `SetError::Busy`.
 5. **Do not log values above `debug`.**
+6. **An installation names the version**, the one the person saw. The host installs it only while
+   it is the one found for the device. Never turn "install the newest" into a call, and take no
+   address or file from your side: there is no way to hand one over.
 
 For tests, a `ControlledHub` is the host's side: `ControlledHub::new()`, `put`, `values`,
-`event`, `reachable`, `remove`, `set_ready`, and `set_host` with a `ControlledHost` that takes
-the requests; `Supervisor::set_controlled(hub)` hands it to the adapters. The reverse mapping
+`event`, `reachable`, `update`, `remove`, `set_ready`, and `set_host` with a `ControlledHost` that
+takes the requests (`install_update` answers "not supported" unless the host implements it); `Supervisor::set_controlled(hub)` hands it to the adapters. The reverse mapping
 is `controlled::reverse::describe(structure, lookup)`, which turns the structure of a node into
 parts.

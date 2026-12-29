@@ -954,6 +954,7 @@ fn value(attribute: Attribute, value: Option<Value>) -> ValueChange {
 #[derive(Default)]
 struct Recording {
     asked: Mutex<Vec<(NodeId, Vec<ControlRequest>)>>,
+    installs: Mutex<Vec<(NodeId, u32)>>,
     answer: Mutex<Option<SetError>>,
 }
 
@@ -964,6 +965,16 @@ impl ControlledHost for Recording {
         requests: Vec<ControlRequest>,
     ) -> BoxFuture<'static, Result<(), SetError>> {
         self.asked.lock().unwrap().push((node, requests));
+        let answer = self.answer.lock().unwrap().clone();
+        Box::pin(async move { answer.map_or(Ok(()), Err) })
+    }
+
+    fn install_update(
+        &self,
+        node: NodeId,
+        version: u32,
+    ) -> BoxFuture<'static, Result<(), SetError>> {
+        self.installs.lock().unwrap().push((node, version));
         let answer = self.answer.lock().unwrap().clone();
         Box::pin(async move { answer.map_or(Ok(()), Err) })
     }
@@ -2050,4 +2061,103 @@ fn a_value_fits_its_attribute_by_its_shape() {
     assert!(fits(ClusterId::new(0x009C), at(0), &list));
     assert!(!fits(ClusterId::new(0x009C), at(0), &Value::Null));
     assert!(!fits(ClusterId::new(0x009C), at(1), &Value::U16(1)));
+}
+
+/// A host from before there were firmware updates.
+struct WithoutUpdates;
+
+impl ControlledHost for WithoutUpdates {
+    fn request(
+        &self,
+        _: NodeId,
+        _: Vec<ControlRequest>,
+    ) -> BoxFuture<'static, Result<(), SetError>> {
+        Box::pin(core::future::ready(Ok(())))
+    }
+}
+
+#[test]
+fn the_firmware_of_a_device_is_kept_with_it_and_reported_only_when_it_differs() {
+    let hub = ControlledHub::new();
+    let devices = hub.devices();
+    let firmware = FirmwareUpdate {
+        installed: Some(FirmwareVersion {
+            number: 1,
+            text: None,
+        }),
+        ..FirmwareUpdate::default()
+    };
+    // Nothing is kept for a device the hub does not have.
+    hub.update(NODE, Some(firmware.clone()));
+    hub.put(lamp(NODE, "lamp"), true, BTreeMap::new());
+    let (snapshot, mut changes) = devices.watch();
+    assert_eq!(snapshot[0].update, None);
+
+    hub.update(NODE, None);
+    hub.update(NODE, Some(firmware.clone()));
+    hub.update(NODE, Some(firmware.clone()));
+    assert_eq!(
+        block_on(changes.next()),
+        Some(ControlledChange::Update {
+            node: NODE,
+            update: Some(Arc::new(firmware.clone())),
+        })
+    );
+    assert_eq!(poll_once(changes.next()), None);
+
+    // A device that changed keeps what is known of its firmware.
+    hub.put(lamp(NODE, "desk"), true, BTreeMap::new());
+    let Some(ControlledChange::Device(state)) = block_on(changes.next()) else {
+        panic!("the device changed");
+    };
+    assert_eq!(state.update.as_deref(), Some(&firmware));
+
+    hub.update(NODE, None);
+    assert_eq!(
+        block_on(changes.next()),
+        Some(ControlledChange::Update {
+            node: NODE,
+            update: None,
+        })
+    );
+    // A device that left takes it along.
+    hub.update(NODE, Some(firmware));
+    hub.remove(NODE);
+    hub.put(lamp(NODE, "lamp"), true, BTreeMap::new());
+    assert_eq!(devices.device(NODE).expect("known").update, None);
+}
+
+#[test]
+fn an_installation_reaches_the_host_with_its_version_or_says_why_not() {
+    let hub = ControlledHub::new();
+    let devices = hub.devices();
+    let install = || block_on(devices.install_update(NODE, 2));
+    assert_eq!(install(), Err(SetError::NotRunning));
+    let host = Arc::new(Recording::default());
+    hub.set_host(Some(host.clone()));
+    assert_eq!(install(), Err(SetError::UnknownDevice));
+    hub.put(lamp(NODE, "lamp"), true, BTreeMap::new());
+    assert!(matches!(install(), Err(SetError::Unsupported(_))));
+
+    // The hub does not decide which version it is; the host knows what was found.
+    hub.update(NODE, Some(FirmwareUpdate::default()));
+    assert_eq!(install(), Ok(()));
+    *host.answer.lock().unwrap() = Some(SetError::Failed(String::from("not the one found")));
+    assert_eq!(
+        install(),
+        Err(SetError::Failed(String::from("not the one found")))
+    );
+    assert_eq!(*host.installs.lock().unwrap(), [(NODE, 2), (NODE, 2)]);
+
+    let mut read_only = lamp(NODE, "lamp");
+    read_only.set_allowed = false;
+    hub.put(read_only, true, BTreeMap::new());
+    assert_eq!(install(), Err(SetError::ReadOnly));
+    assert_eq!(host.installs.lock().unwrap().len(), 2);
+    assert!(host.asked.lock().unwrap().is_empty());
+
+    // A host that knows nothing of updates keeps working and refuses.
+    hub.put(lamp(NODE, "lamp"), true, BTreeMap::new());
+    hub.set_host(Some(Arc::new(WithoutUpdates)));
+    assert!(matches!(install(), Err(SetError::Unsupported(_))));
 }
