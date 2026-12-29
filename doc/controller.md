@@ -252,6 +252,45 @@ devices use 2.4 GHz only). In every case the device stays commissionable.
 machine with the adapter has to be near the device while it is commissioned, and only then:
 afterwards the device is reached over the network.
 
+**A weak signal.** At the edge of the range a connection often lasts only a second or two.
+The controller connects again by itself for up to a minute, as long as the passcode session
+with the device does not stand yet; `commission` shows `connecting-bluetooth` or
+`establishing-pase` for that time. A connection that drops later ends the commissioning. The
+log says at the level `debug` how often a connection dropped. When that does not help:
+
+- Bring the two nearer to each other. A USB adapter on an extension cable, away from USB 3
+  ports and disks, hears more than one in the back of the machine.
+- Have the system bear longer gaps. Linux gives up a connection after 420 ms in which nothing
+  was heard, which is little on a weak signal. BlueZ sets another time in
+  `/etc/bluetooth/main.conf`, in units of 10 ms:
+
+  ```ini
+  [LE]
+  ConnectionSupervisionTimeout=400
+  ```
+
+  and `systemctl restart bluetooth` applies the 4 seconds. This is a setting of the machine
+  with the controller, for every Bluetooth LE connection it makes, and only root can change
+  it: BlueZ offers a program nothing for it, so the service cannot do it itself.
+
+**A device with a desktop.** PipeWire's session manager WirePlumber, which runs on desktops and
+on Raspberry Pi OS with a desktop, offers a Bluetooth MIDI service on its machine. The BlueZ
+of the controller reads it from every device it connects to, whatever the connection is for.
+The MIDI service asks for an encrypted connection, so BlueZ begins a Bluetooth pairing that
+nobody accepts, and the connection ends, the next one too: connecting again does not get past
+it. It shows as a commissioning that fails while
+`connecting-bluetooth` although the signal is good. Matter needs neither the MIDI service nor
+a Bluetooth pairing. Switch the MIDI service off on the device
+([Pairing over Bluetooth](pairing-over-bluetooth.md#when-pairing-fails)), or, where that is
+not possible, keep the BlueZ of the controller from reading it with a drop-in for its unit
+(`systemctl edit bluetooth`; the path is Debian's):
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/libexec/bluetooth/bluetoothd -P midi
+```
+
 **When Bluetooth cannot be used**, the service starts and works as before: devices on the
 network are found and commissioned, and the log says once at start why Bluetooth is not
 available. `matter-rs nodes status` and `GET /api/v1/controller` say it at any time:

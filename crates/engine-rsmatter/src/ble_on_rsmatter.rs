@@ -567,6 +567,140 @@ fn a_radio_that_goes_away_at_any_moment_is_named_and_leaves_nothing_behind() {
     stop(&*node);
 }
 
+/// On a weak signal a link drops after a few packets. Until the passcode session stands
+/// nothing is lost with it: the controller connects again and the commissioning goes on,
+/// whether the link dropped in the handshake of the transport or while the passcode was
+/// checked. Once the session stands a drop ends the attempt, and says why.
+#[test]
+fn a_link_that_drops_before_the_passcode_session_is_made_again() {
+    let fixture = Fixture::new();
+    let (node, controller) = started(&fixture, Arc::new(MemoryStorage::new()));
+    let mut after = 0;
+    let (step, reason) = loop {
+        // A lamp from the factory each time: the last one may still be busy with the
+        // session of the link that dropped.
+        let lamp = lamp(&fixture, LightNetwork::Wifi);
+        let id = NodeId::new(0x80 + u64::try_from(after).expect("a small number"));
+        let before = fixture.air.connects();
+        fixture.air.drop_next_link_after(after);
+        let result = block_on_within(
+            controller.commission_with(
+                lamp.pairing_target(),
+                id,
+                accepting(),
+                over_bluetooth(&fixture),
+            ),
+            COMMISSION_TIMEOUT,
+        );
+        assert!(fixture.air.is_idle(), "after {after}: the radio is in use");
+        let links = fixture.air.connects() - before;
+        match result {
+            Ok(_) => {
+                assert_eq!(links, 2, "after {after}: the link did not drop");
+                assert!(lamp.joined(), "after {after}: the lamp is on its network");
+            }
+            Err(Error::CommissioningFailed { step, reason, .. }) => {
+                assert_eq!(links, 1, "after {after} at {step}: connected again");
+                break (step, reason);
+            }
+            Err(other) => panic!("after {after}: {other}"),
+        }
+        after += 1;
+    };
+    // The handshake is one write; the passcode session takes several.
+    assert!(after > 2, "a drop after {after} writes ended the attempt");
+    assert!(
+        step > CommissioningStep::EstablishingPase,
+        "{step}: {reason}"
+    );
+    assert!(reason.contains("0x0e"), "{reason}");
+    stop(&*node);
+}
+
+/// A device whose link keeps dropping is given up when the time for connecting is over, at
+/// the step it was in and with the reason, and the radio is free.
+#[test]
+fn a_link_that_keeps_dropping_is_given_up_in_time() {
+    const NODE: NodeId = NodeId::new(0x91);
+    let fixture = Fixture::connecting_for(embassy_time::Duration::from_secs(3));
+    let (node, controller) = started(&fixture, Arc::new(MemoryStorage::new()));
+    let lamp = lamp(&fixture, LightNetwork::Wifi);
+    fixture.air.drop_every_link_after(0);
+    let failed = block_on_within(
+        controller.commission_with(
+            lamp.pairing_target(),
+            NODE,
+            accepting(),
+            over_bluetooth(&fixture),
+        ),
+        COMMISSION_TIMEOUT,
+    )
+    .expect_err("no link holds");
+    match &failed {
+        Error::CommissioningFailed { node, step, reason } => {
+            assert_eq!(*node, NODE);
+            assert_eq!(*step, CommissioningStep::ConnectingBluetooth);
+            assert!(reason.contains("0x0e"), "{reason}");
+        }
+        other => panic!("{other}"),
+    }
+    assert!(fixture.air.connects() > 1, "it was connected to once");
+    assert!(fixture.air.is_idle(), "the radio is idle again");
+    assert!(!lamp.holds_fabric_material(), "the lamp has a fabric");
+    stop(&*node);
+}
+
+/// A cancel ends a commissioning that is connecting again at once, whatever time is left.
+#[test]
+fn a_cancel_ends_connecting_again() {
+    const NODE: NodeId = NodeId::new(0x92);
+    let fixture = Fixture::connecting_for(embassy_time::Duration::from_secs(3600));
+    let (node, controller) = started(&fixture, Arc::new(MemoryStorage::new()));
+    let lamp = lamp(&fixture, LightNetwork::Wifi);
+    fixture.air.drop_every_link_after(0);
+    let mut commissioning = controller.commission_with(
+        lamp.pairing_target(),
+        NODE,
+        accepting(),
+        over_bluetooth(&fixture),
+    );
+    let mut context = Context::from_waker(Waker::noop());
+    let began = Instant::now();
+    while fixture.air.connects() < 3 {
+        assert!(
+            commissioning.as_mut().poll(&mut context).is_pending(),
+            "the commissioning is over"
+        );
+        assert!(
+            began.elapsed() < COMMISSION_TIMEOUT,
+            "it is not connected to again"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    block_on_within(controller.cancel_commissioning(NODE), COMMISSION_TIMEOUT)
+        .expect("a commissioning that runs is cancelled");
+    assert!(matches!(
+        block_on_within(commissioning, COMMISSION_TIMEOUT),
+        Err(Error::CommissioningCancelled(NODE))
+    ));
+    let connects = fixture.air.connects();
+    assert!(fixture.air.is_idle(), "the radio is idle again");
+    // The next one begins at once and has the radio to itself: nothing goes on behind it.
+    fixture.air.drop_next_link_after(0);
+    block_on_within(
+        controller.commission_with(
+            lamp.pairing_target(),
+            NODE,
+            accepting(),
+            over_bluetooth(&fixture),
+        ),
+        COMMISSION_TIMEOUT,
+    )
+    .expect("the lamp is commissioned");
+    assert_eq!(fixture.air.connects(), connects + 2);
+    stop(&*node);
+}
+
 /// No log line, at any level, carries the name or the password of a Wi-Fi network, a Thread
 /// dataset, a passcode or a pairing code, and neither does an error: with a commissioning
 /// over Bluetooth for each kind of network, one whose network the device refuses and one

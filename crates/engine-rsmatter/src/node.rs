@@ -177,9 +177,9 @@ pub(crate) struct NodeConfig {
     /// The Bluetooth radio of the controller, when the product gave it one.
     #[cfg(feature = "ble-transport")]
     pub(crate) radio: Option<Arc<dyn crate::ble::Radio>>,
-    /// How long a commissioning looks over Bluetooth, when it is not the default.
+    /// How long a commissioning looks and connects over Bluetooth.
     #[cfg(feature = "ble-transport")]
-    pub(crate) bluetooth_scan_time: Option<Duration>,
+    pub(crate) bluetooth_times: crate::controller::bluetooth::BluetoothTimes,
     /// What the node advertises itself through over Bluetooth, when the product gave it
     /// something.
     #[cfg(feature = "ble-advertise")]
@@ -366,7 +366,7 @@ fn run_node(
         #[cfg(feature = "ble-transport")]
         radio,
         #[cfg(feature = "ble-transport")]
-        bluetooth_scan_time,
+        bluetooth_times,
         #[cfg(feature = "ble-advertise")]
         beacon,
         #[cfg(feature = "ble-advertise")]
@@ -643,7 +643,7 @@ fn run_node(
         None => None,
     };
     #[cfg(feature = "ble-transport")]
-    let bluetooth = Bluetooth::new(radio, bluetooth_scan_time);
+    let bluetooth = Bluetooth::new(radio, bluetooth_times);
     #[cfg(feature = "ble-advertise")]
     let air = Advertiser::new(
         beacon,

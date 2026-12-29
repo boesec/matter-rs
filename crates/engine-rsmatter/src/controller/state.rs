@@ -1892,7 +1892,10 @@ mod tests {
         let bench = Bench::new();
         let crypto = test_only_crypto();
         #[cfg(feature = "ble-transport")]
-        let bluetooth = crate::controller::bluetooth::Bluetooth::new(None, None);
+        let bluetooth = crate::controller::bluetooth::Bluetooth::new(
+            None,
+            crate::controller::bluetooth::BluetoothTimes::default(),
+        );
         let link = Link {
             matter: &bench.matter,
             crypto: &crypto,
@@ -1942,7 +1945,10 @@ mod tests {
         let bench = Bench::new();
         let crypto = test_only_crypto();
         #[cfg(feature = "ble-transport")]
-        let bluetooth = crate::controller::bluetooth::Bluetooth::new(None, None);
+        let bluetooth = crate::controller::bluetooth::Bluetooth::new(
+            None,
+            crate::controller::bluetooth::BluetoothTimes::default(),
+        );
         let link = Link {
             matter: &bench.matter,
             crypto: &crypto,
@@ -1974,7 +1980,10 @@ mod tests {
         let bench = Bench::new();
         let crypto = test_only_crypto();
         #[cfg(feature = "ble-transport")]
-        let bluetooth = crate::controller::bluetooth::Bluetooth::new(None, None);
+        let bluetooth = crate::controller::bluetooth::Bluetooth::new(
+            None,
+            crate::controller::bluetooth::BluetoothTimes::default(),
+        );
         let link = Link {
             matter: &bench.matter,
             crypto: &crypto,
@@ -2009,7 +2018,10 @@ mod tests {
         let bench = Bench::new();
         let crypto = test_only_crypto();
         #[cfg(feature = "ble-transport")]
-        let bluetooth = crate::controller::bluetooth::Bluetooth::new(None, None);
+        let bluetooth = crate::controller::bluetooth::Bluetooth::new(
+            None,
+            crate::controller::bluetooth::BluetoothTimes::default(),
+        );
         let link = Link {
             matter: &bench.matter,
             crypto: &crypto,

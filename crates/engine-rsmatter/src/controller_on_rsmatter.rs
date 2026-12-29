@@ -39,6 +39,8 @@ use matter_rs_engine::{NetworkCredentials, NetworkKind};
 use crate::contract_on_rsmatter::{capture, install_fabric, line_with_a_secret};
 
 use crate::addresses::Interfaces;
+#[cfg(feature = "ble-transport")]
+use crate::controller::bluetooth::BluetoothTimes;
 use crate::engine::RsMatterEngine;
 use crate::pairing::pairing_info_for;
 
@@ -832,9 +834,13 @@ pub(crate) struct Fixture {
 }
 
 /// How long the controller of a fixture looks for a device over Bluetooth: long enough for
-/// a lamp that is there, and short for a test that waits for one that is not.
+/// a lamp that is there, and short for a test that waits for one that is not. How long it
+/// connects to one again is what the product has.
 #[cfg(feature = "ble-transport")]
-pub(crate) const BLUETOOTH_SCAN_TIME: Duration = Duration::from_secs(3);
+const BLUETOOTH_TIMES: BluetoothTimes = BluetoothTimes {
+    scan: embassy_time::Duration::from_secs(3),
+    link: embassy_time::Duration::from_secs(60),
+};
 
 impl Fixture {
     pub(crate) fn new() -> Self {
@@ -854,7 +860,7 @@ impl Fixture {
         #[cfg(feature = "ble-transport")]
         let engine = engine
             .with_radio(crate::ble_fake::FakeRadio::new(Arc::clone(&air)))
-            .with_bluetooth_scan_time(BLUETOOTH_SCAN_TIME);
+            .with_bluetooth_times(BLUETOOTH_TIMES);
         Self {
             engine: FixtureEngine::new(engine),
             identity: identity(name),
@@ -895,6 +901,19 @@ impl Fixture {
     /// A fixture whose controller comes back to a busy device as `retry` says.
     pub(crate) fn coming_back(retry: crate::controller::commission::BusyRetry) -> Self {
         Self::with(RsMatterEngine::new().with_busy_retry(retry))
+    }
+
+    /// A fixture whose controller connects over Bluetooth for `time` to a device whose link
+    /// keeps dropping.
+    #[cfg(feature = "ble-transport")]
+    pub(crate) fn connecting_for(time: embassy_time::Duration) -> Self {
+        let mut fixture = Self::new();
+        let engine = fixture.engine.0.take().expect("an engine");
+        fixture.engine = FixtureEngine::new(engine.with_bluetooth_times(BluetoothTimes {
+            link: time,
+            ..BLUETOOTH_TIMES
+        }));
+        fixture
     }
 
     /// A fixture whose node takes its addresses from `interfaces`.
