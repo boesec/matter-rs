@@ -38,6 +38,13 @@ ESTABLISHED = (
     r".*max_interval: (?P<seconds>\d+)s \}}"
 )
 LOST = r"^event SubscriptionLost \{{ subscription: SubscriptionId\({subscription}\), .*cause: (?P<cause>.*) \}}"
+# An update takes as long as the device: it asks when it likes, fetches the image, applies
+# it and starts again.
+UPDATE_TIMEOUT = 300.0
+BASIC_INFORMATION_CLUSTER = 0x0028
+SOFTWARE_VERSION_ATTRIBUTE = 0x0009
+UPDATE_STEP = r"^event UpdateStep \{{ node: NodeId\({node}\), step: (?P<step>\w+) \}}"
+UPDATE_PROGRESS = r"^event UpdateProgress \{{ node: NodeId\({node}\), sent: (?P<sent>\d+), size: (?P<size>\d+) \}}"
 ANNOUNCED = r"^event NodeAnnounced \{{ node: NodeId\({node}\) \}}"
 
 
@@ -182,6 +189,39 @@ class ControllerProbe:
 
     def cancel(self, node: int) -> None:
         self.command(f"cancel {node}")
+
+    def update(self, node: int, version: int, image: Path, timeout: float = UPDATE_TIMEOUT) -> tuple[str, str]:
+        """Give the device the image file ``image`` for ``version`` and follow the update to
+        its end; returns the name of the end (``updated``, ``image-refused``, ...) and its
+        debug form."""
+        result = self.command(f"update {node} {version} {image}", timeout)
+        match = re.fullmatch(r"end=(\S+) (.*)", result)
+        if match is None:
+            raise HarnessError(f"the update of node {node} was answered {result!r}")
+        return match.group(1), match.group(2)
+
+    def update_steps(self, node: int, since: int = 0) -> list[str]:
+        """The steps of updates of ``node`` the probe has printed, in their order."""
+        pattern = re.compile(UPDATE_STEP.format(node=node))
+        return [match.group("step") for line in self._running().lines[since:] if (match := pattern.match(line))]
+
+    def update_progress(self, node: int, since: int = 0) -> list[tuple[int, int]]:
+        """What the probe has printed about the progress of updates of ``node``: bytes sent
+        and the size of the file, in their order."""
+        pattern = re.compile(UPDATE_PROGRESS.format(node=node))
+        return [
+            (int(match.group("sent")), int(match.group("size")))
+            for line in self._running().lines[since:]
+            if (match := pattern.match(line))
+        ]
+
+    def read_software_version(self, node: int) -> int:
+        """Read ``SoftwareVersion`` of the device's Basic Information."""
+        result = self.command(f"read {node} 0 0x{BASIC_INFORMATION_CLUSTER:04X} 0x{SOFTWARE_VERSION_ATTRIBUTE:04X}")
+        match = re.fullmatch(r"value=U(?:8|16|32)\((\d+)\)", result)
+        if match is None:
+            raise HarnessError(f"SoftwareVersion of node {node} was read as {result!r}")
+        return int(match.group(1))
 
     def read_on_off(self, node: int, endpoint: int) -> bool:
         """Read ``OnOff`` of the endpoint; any answer but a boolean value is an error."""

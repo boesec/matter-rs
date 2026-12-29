@@ -65,6 +65,10 @@ CONTROLLED_MATTERJS_DISCRIMINATOR = 0x555
 CONTROLLED_MATTERJS_PRODUCT_ID = 0x8002
 CONTROLLED_PLUG_DISCRIMINATOR = 0x777
 CONTROLLED_PLUG_PRODUCT_ID = 0x8003
+# The matter.js light that takes firmware updates (``updatable-light.mjs``).
+CONTROLLED_UPDATABLE_PORT = 5590
+CONTROLLED_UPDATABLE_DISCRIMINATOR = 0x222
+CONTROLLED_UPDATABLE_PRODUCT_ID = 0x8004
 CONTROLLED_ALL_CLUSTERS_PORT = 5551
 CONTROLLED_ALL_CLUSTERS_DISCRIMINATOR = 0xAAA
 # A second all-clusters app, which the controller shares with chip-tool as a further
@@ -318,6 +322,27 @@ class HarnessConfig:
             discriminator=CONTROLLED_PLUG_DISCRIMINATOR,
             vendor_id=self.vendor_id,
             product_id=CONTROLLED_PLUG_PRODUCT_ID,
+        )
+
+    def controlled_updatable_light(self, port: int = CONTROLLED_UPDATABLE_PORT) -> ControlledDevice:
+        """The matter.js light that takes firmware updates (``updatable-light.mjs``), for the
+        controller under test: an on/off light with an OTA Requestor endpoint, which starts
+        again with the software version of an image it was given. It prints its ready line
+        after every start."""
+        spec = self._matterjs_device(
+            "controlled-updatable",
+            "controlled-matterjs-updatable-light",
+            port=port,
+            discriminator=CONTROLLED_UPDATABLE_DISCRIMINATOR,
+            product_id=CONTROLLED_UPDATABLE_PRODUCT_ID,
+            script="updatable-light.mjs",
+        )
+        return ControlledDevice(
+            spec=spec,
+            passcode=self.passcode,
+            discriminator=CONTROLLED_UPDATABLE_DISCRIMINATOR,
+            vendor_id=self.vendor_id,
+            product_id=CONTROLLED_UPDATABLE_PRODUCT_ID,
         )
 
     def shared_all_clusters(self) -> ControlledDevice:
