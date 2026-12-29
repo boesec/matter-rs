@@ -76,7 +76,7 @@ pub struct RsMatterEngine {
     #[cfg(feature = "ble-transport")]
     radio: Option<Arc<dyn crate::ble::Radio>>,
     #[cfg(feature = "ble-transport")]
-    bluetooth_scan_time: Option<Duration>,
+    bluetooth_times: crate::controller::bluetooth::BluetoothTimes,
     #[cfg(feature = "ble-advertise")]
     beacon: Option<Arc<dyn crate::ble::Beacon>>,
     #[cfg(feature = "ble-advertise")]
@@ -121,7 +121,7 @@ impl RsMatterEngine {
             #[cfg(feature = "ble-transport")]
             radio: None,
             #[cfg(feature = "ble-transport")]
-            bluetooth_scan_time: None,
+            bluetooth_times: crate::controller::bluetooth::BluetoothTimes::default(),
             #[cfg(feature = "ble-advertise")]
             beacon: None,
             #[cfg(feature = "ble-advertise")]
@@ -236,11 +236,15 @@ impl RsMatterEngine {
         self
     }
 
-    /// Sets how long a commissioning looks for its device over Bluetooth. For in-process
-    /// tests, where a device that is not there should not take half a minute.
+    /// Sets how long a commissioning looks for its device over Bluetooth, and how long it
+    /// connects to it again. For in-process tests, where a device that is not there should
+    /// not take half a minute.
     #[cfg(all(test, feature = "ble-transport"))]
-    pub(crate) fn with_bluetooth_scan_time(mut self, time: Duration) -> Self {
-        self.bluetooth_scan_time = Some(time);
+    pub(crate) fn with_bluetooth_times(
+        mut self,
+        times: crate::controller::bluetooth::BluetoothTimes,
+    ) -> Self {
+        self.bluetooth_times = times;
         self
     }
 
@@ -428,7 +432,7 @@ impl Engine for RsMatterEngine {
                     #[cfg(feature = "ble-transport")]
                     radio: self.radio.clone(),
                     #[cfg(feature = "ble-transport")]
-                    bluetooth_scan_time: self.bluetooth_scan_time,
+                    bluetooth_times: self.bluetooth_times,
                     #[cfg(feature = "ble-advertise")]
                     beacon: self.beacon.clone(),
                     #[cfg(feature = "ble-advertise")]

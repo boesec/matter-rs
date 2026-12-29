@@ -75,6 +75,8 @@ use rs_matter::pairing::qr::QrPayload;
 use rs_matter::sc::ExchangeInitiator;
 use rs_matter::transport::exchange::Exchange;
 use rs_matter::transport::network::Address;
+#[cfg(feature = "ble-transport")]
+use rs_matter::transport::network::BtAddr;
 use rs_matter::utils::futures::{Either, select};
 
 use super::admin;
@@ -87,6 +89,8 @@ use super::interact::Link;
 use super::network_setup::{self, DeviceNetworks, FailSafePlan, Handover, Joined};
 use super::signal::Signal;
 use super::state::Controller;
+#[cfg(feature = "ble-transport")]
+use crate::ble::{Radio, RadioError, RadioLink};
 
 /// How long the device keeps what a commissioning installed without the commissioning being
 /// completed.
@@ -856,8 +860,28 @@ fn expire_sessions(matter: &Matter<'_>, address: Address) {
     });
 }
 
+/// How long is waited before a device is connected to again: `BlueZ` needs a moment to clear
+/// away the link that dropped, and answers a connect before that with an error.
+#[cfg(feature = "ble-transport")]
+const RECONNECT_PAUSE: Duration = Duration::from_millis(500);
+
+/// How what was done over one link ended.
+#[cfg(feature = "ble-transport")]
+enum Linked {
+    /// With this result.
+    Ended(Attempt),
+    /// The link dropped, for this reason, before the passcode session stood. Nothing was
+    /// begun with the device that a new link does not begin again.
+    Dropped(String),
+}
+
 /// Connects to the device the radio knows as `peripheral` and commissions it over that link.
 /// The link is gone when this returns, however it ends.
+///
+/// A link that drops before the passcode session stands is connected again, for a while: at
+/// the edge of the range many a connection lasts a second or two only, and the next one
+/// holds. Once the session stands a drop ends the attempt, because the session goes with the
+/// link.
 #[cfg(feature = "ble-transport")]
 async fn over_bluetooth<C: Crypto>(
     link: Link<'_, C>,
@@ -875,12 +899,12 @@ async fn over_bluetooth<C: Crypto>(
     // A radio does not connect while it scans.
     hunt.stop().await;
     let radio = hunt.radio();
-    let address = hunt.link_address();
 
     progress.reach(CommissioningStep::ConnectingBluetooth);
     log::debug!("node {node}: connecting to a device seen over Bluetooth");
+    let until = bluetooth.link_deadline();
     // A connect that is cancelled is dropped, and the radio lets go of the device.
-    let radio_link = match progress.unless_cancelled(radio.connect(peripheral)).await {
+    let mut radio_link = match progress.unless_cancelled(radio.connect(peripheral)).await {
         Ok(Ok(radio_link)) => radio_link,
         Ok(Err(error)) => {
             log::debug!("node {node}: no Bluetooth link to a device: {error}");
@@ -888,13 +912,67 @@ async fn over_bluetooth<C: Crypto>(
         }
         Err(cancelled) => return Attempt::Done(Err(cancelled)),
     };
+    loop {
+        let address = hunt.link_address();
+        let why = match over_link(link, pairing, options, radio_link, address, progress).await {
+            Linked::Ended(attempt) => return attempt,
+            Linked::Dropped(why) => why,
+        };
+        log::debug!("node {node}: the link dropped before the passcode session, connecting again");
+        let again = connect_again(&*radio, peripheral, until);
+        radio_link = match progress.unless_cancelled(again).await {
+            Ok(Ok(Some(radio_link))) => radio_link,
+            Ok(Ok(None)) => return Attempt::NotThisDevice(progress.failed(why)),
+            Ok(Err(error)) => return Attempt::NotThisDevice(progress.radio_failed(&error)),
+            Err(cancelled) => return Attempt::Done(Err(cancelled)),
+        };
+    }
+}
 
+/// Connects to a device again whose link dropped; `None` when that did not succeed by
+/// `until`. An error is one that no further try would change.
+#[cfg(feature = "ble-transport")]
+async fn connect_again(
+    radio: &dyn Radio,
+    peripheral: &str,
+    until: Instant,
+) -> Result<Option<Box<dyn RadioLink>>, RadioError> {
+    loop {
+        Timer::after(RECONNECT_PAUSE).await;
+        if Instant::now() >= until {
+            return Ok(None);
+        }
+        match select(radio.connect(peripheral), Timer::at(until)).await {
+            Either::First(Ok(link)) => return Ok(Some(link)),
+            Either::First(Err(error)) if error.may_pass() => {
+                log::debug!("no Bluetooth link to the device yet: {error}");
+            }
+            Either::First(Err(error)) => return Err(error),
+            Either::Second(()) => return Ok(None),
+        }
+    }
+}
+
+/// Commissions the device at the other end of `radio_link`, whose messages are those of
+/// `address`. The link is gone when this returns.
+#[cfg(feature = "ble-transport")]
+async fn over_link<C: Crypto>(
+    link: Link<'_, C>,
+    pairing: &Pairing,
+    options: &CommissioningOptions,
+    radio_link: Box<dyn RadioLink>,
+    address: BtAddr,
+    progress: &Progress<'_>,
+) -> Linked {
+    let node = progress.node;
+    let bluetooth = link.bluetooth;
     let lost = Signal::new();
     let established = Signal::new();
     let needed = Cell::new(true);
+    let session_stands = Cell::new(false);
     let pump = async {
-        let why = bluetooth.pump(&*radio_link, address, &established).await;
-        log::debug!("node {node}: {why}");
+        let end = bluetooth.pump(&*radio_link, address, &established).await;
+        log::debug!("node {node}: {}", end.why);
         // Nothing reaches the device any more: what is asked of it from here on fails at
         // once instead of waiting for an answer that cannot come.
         bluetooth.close(address);
@@ -903,7 +981,7 @@ async fn over_bluetooth<C: Crypto>(
         if !needed.get() {
             std::future::pending::<()>().await;
         }
-        why
+        end
     };
     let work = async {
         // The handshake of the transport is part of connecting.
@@ -929,6 +1007,7 @@ async fn over_bluetooth<C: Crypto>(
                 Err(cancelled) => return Attempt::Done(Err(cancelled)),
             }
         };
+        session_stands.set(true);
         let over = OverRadio {
             lost: &lost,
             needed: &needed,
@@ -936,9 +1015,10 @@ async fn over_bluetooth<C: Crypto>(
         };
         Attempt::Done(set_up(link, session, progress, Some(&over)).await)
     };
-    let attempt = match select(pump, work).await {
-        Either::First(why) => Attempt::Done(Err(progress.failed(why))),
-        Either::Second(attempt) => attempt,
+    let linked = match select(pump, work).await {
+        Either::First(end) if end.dropped && !session_stands.get() => Linked::Dropped(end.why),
+        Either::First(end) => Linked::Ended(Attempt::Done(Err(progress.failed(end.why)))),
+        Either::Second(attempt) => Linked::Ended(attempt),
     };
 
     bluetooth.close(address);
@@ -946,7 +1026,7 @@ async fn over_bluetooth<C: Crypto>(
     if let Err(error) = radio_link.disconnect().await {
         log::debug!("node {node}: the Bluetooth link was not closed cleanly: {error}");
     }
-    attempt
+    linked
 }
 
 /// Sets up the device at the other end of the passcode session `session`: reads what it

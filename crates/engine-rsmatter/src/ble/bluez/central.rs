@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use futures_lite::StreamExt as _;
 use rs_matter::utils::zbus::fdo::{PropertiesChanged, PropertiesProxy};
 use rs_matter::utils::zbus::message::{Message, Type};
+use rs_matter::utils::zbus::names::InterfaceName;
 use rs_matter::utils::zbus::{
     self, Connection, MatchRule, MessageStream, OwnedObjectPath, OwnedVariant, Variant,
 };
@@ -28,13 +29,28 @@ use crate::ble::{
 /// How often the devices `BlueZ` knows are read while a scan runs, besides what it announces.
 const SCAN_INTERVAL: Duration = Duration::from_secs(1);
 
-/// How many times a connect is tried, and how long is waited between two.
-const CONNECT_ATTEMPTS: usize = 4;
+/// How long a device is connected to, over and over, until it holds with its services known.
+/// A weak link takes several attempts: a connect finds no advertisement in time, or succeeds
+/// and drops a moment later.
+pub(super) const CONNECT_TIME: Duration = Duration::from_secs(60);
+
+/// How long is waited between two attempts.
 const CONNECT_PAUSE: Duration = Duration::from_millis(500);
+
+/// How many connects in a row may fail at once, and what that is. `BlueZ` takes seconds to
+/// find out that a device does not answer; an answer that comes at once says that it did not
+/// try. That passes after a scan or a dropped link that is still being cleared away, or it
+/// does not pass at all.
+const REFUSED_ATTEMPTS: usize = 4;
+const AT_ONCE: Duration = Duration::from_secs(1);
 
 /// How long `BlueZ` gets to discover the services of a device it connected to.
 const SERVICES_TIMEOUT: Duration = Duration::from_secs(20);
 const SERVICES_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How long after a connect that succeeded `BlueZ` may still say that the device is not
+/// connected: the two come to it from the system in no fixed order.
+const CONNECTED_GRACE: Duration = Duration::from_secs(1);
 
 /// The service data a device advertises for the Matter service, from the properties of its
 /// `Device1` interface.
@@ -206,7 +222,7 @@ impl Radio for BluezRadio {
                 indications: Arc::new(Queue::default()),
                 listener: None,
             };
-            link.establish(&path).await?;
+            link.establish(&path, self.connect_time).await?;
             let link: Box<dyn RadioLink> = Box::new(link);
             Ok(link)
         })
@@ -312,6 +328,28 @@ fn indicated_value(signal: &PropertiesChanged) -> Option<Vec<u8>> {
         .filter(|value| !value.is_empty())
 }
 
+/// Why an attempt to connect to a device came to nothing.
+enum Setback {
+    /// The device did not let itself be connected to.
+    Refused(RadioError),
+    /// The connection was there and dropped.
+    Dropped(RadioError),
+    /// Another attempt would end the same way.
+    Final(RadioError),
+}
+
+fn dropped() -> Setback {
+    Setback::Dropped(RadioError::NotConnected(String::from(
+        "the connection dropped before the services of the device were known",
+    )))
+}
+
+/// The connection of a device as `BlueZ` sees it.
+struct DeviceState {
+    connected: bool,
+    services_resolved: bool,
+}
+
 struct BluezLink {
     connection: Connection,
     /// The device while it is connected, or being connected to.
@@ -329,33 +367,149 @@ impl BluezLink {
         self.device.as_ref().ok_or(RadioError::Disconnected)
     }
 
-    /// Connects, waits for the services and finds the two characteristics.
-    async fn establish(&mut self, path: &OwnedObjectPath) -> Result<(), RadioError> {
-        let device = self.device()?.clone();
-        let mut attempt = 0;
+    /// Connects, waits for the services and finds the two characteristics, again and again
+    /// for up to `limit` as long as it is the connection that fails.
+    async fn establish(
+        &mut self,
+        path: &OwnedObjectPath,
+        limit: Duration,
+    ) -> Result<(), RadioError> {
+        let end = Instant::now() + limit;
+        let mut refused = 0;
+        let mut was_connected = false;
         loop {
-            attempt += 1;
-            match device.connect().await {
-                Ok(()) => break,
-                Err(error) if attempt < CONNECT_ATTEMPTS => {
-                    log::debug!("Bluetooth connect attempt {attempt} failed: {error}");
-                    async_io::Timer::after(CONNECT_PAUSE).await;
+            let began = Instant::now();
+            // An attempt that is given up leaves a connect with `BlueZ` that the end of this
+            // link takes back.
+            let setback =
+                futures_lite::future::or(async { Some(self.attempt(path).await) }, async {
+                    async_io::Timer::at(end).await;
+                    None
+                })
+                .await;
+            let error = match setback {
+                None => {
+                    return Err(RadioError::NotConnected(String::from(
+                        "no connection that holds came about in time",
+                    )));
                 }
-                Err(error) => return Err(RadioError::NotConnected(error.to_string())),
+                Some(Ok(())) => return Ok(()),
+                Some(Err(Setback::Final(error))) => return Err(error),
+                Some(Err(Setback::Dropped(error))) => {
+                    was_connected = true;
+                    error
+                }
+                // Counted only until a connection was there: from then on it is known that
+                // the adapter can and the device answers.
+                Some(Err(Setback::Refused(error)))
+                    if !was_connected && began.elapsed() < AT_ONCE =>
+                {
+                    refused += 1;
+                    if refused >= REFUSED_ATTEMPTS {
+                        return Err(error);
+                    }
+                    error
+                }
+                Some(Err(Setback::Refused(error))) => {
+                    refused = 0;
+                    error
+                }
+            };
+            log::debug!("no Bluetooth connection that holds yet: {error}");
+            if Instant::now() + CONNECT_PAUSE >= end {
+                return Err(error);
             }
+            async_io::Timer::after(CONNECT_PAUSE).await;
         }
+    }
 
-        let mut waited = Duration::ZERO;
-        while !device.services_resolved().await.unwrap_or(false) {
-            if waited >= SERVICES_TIMEOUT {
-                return Err(RadioError::NotConnected(String::from(
+    /// One connection, until its characteristics are known and listened to.
+    async fn attempt(&mut self, path: &OwnedObjectPath) -> Result<(), Setback> {
+        let device = self.device().map_err(Setback::Final)?.clone();
+        device
+            .connect()
+            .await
+            .map_err(|error| match bus_error(&error) {
+                gone @ RadioError::Unavailable(_) => Setback::Final(gone),
+                // `BlueZ` forgot the device: only a scan brings it back.
+                RadioError::Disconnected => {
+                    Setback::Final(RadioError::NotConnected(error.to_string()))
+                }
+                _ => Setback::Refused(RadioError::NotConnected(error.to_string())),
+            })?;
+        self.await_services(path).await?;
+        if let Err(error) = self.find_characteristics(path, &device).await {
+            // `BlueZ` takes the characteristics away with the connection: that one is
+            // missing means something only while the device is connected.
+            return Err(match self.state(path).await {
+                Ok(state) if state.connected => Setback::Final(error),
+                _ => dropped(),
+            });
+        }
+        // The end of the connection is heard from here on; one that came before is not.
+        if self.state(path).await?.connected {
+            Ok(())
+        } else {
+            Err(dropped())
+        }
+    }
+
+    /// What `BlueZ` says about the connection right now. It is asked, not remembered: what
+    /// is remembered may still be about the connection before.
+    async fn state(&self, path: &OwnedObjectPath) -> Result<DeviceState, Setback> {
+        let known = async {
+            PropertiesProxy::builder(&self.connection)
+                .destination(BLUEZ)
+                .path(path.clone())
+                .build()
+                .await?
+                .get_all(InterfaceName::try_from(DEVICE)?)
+                .await
+                .map_err(zbus::Error::from)
+        }
+        .await
+        .map_err(|error| Setback::Final(bus_error(&error)))?;
+        let is = |name: &str| {
+            known
+                .get(name)
+                .and_then(|value| bool::try_from(value).ok())
+                .unwrap_or(false)
+        };
+        Ok(DeviceState {
+            connected: is("Connected"),
+            services_resolved: is("ServicesResolved"),
+        })
+    }
+
+    /// Waits until `BlueZ` knows the services of the device, or the connection is gone.
+    async fn await_services(&self, path: &OwnedObjectPath) -> Result<(), Setback> {
+        let began = Instant::now();
+        let mut was_connected = false;
+        loop {
+            let state = self.state(path).await?;
+            was_connected |= state.connected;
+            if state.connected && state.services_resolved {
+                return Ok(());
+            }
+            if !state.connected && (was_connected || began.elapsed() >= CONNECTED_GRACE) {
+                return Err(dropped());
+            }
+            if began.elapsed() >= SERVICES_TIMEOUT {
+                return Err(Setback::Final(RadioError::NotConnected(String::from(
                     "the services of the device were not discovered in time",
-                )));
+                ))));
             }
             async_io::Timer::after(SERVICES_INTERVAL).await;
-            waited += SERVICES_INTERVAL;
         }
+    }
 
+    /// Finds the two characteristics among the objects of `BlueZ` and listens to C2 and to
+    /// the end of the connection.
+    async fn find_characteristics(
+        &mut self,
+        path: &OwnedObjectPath,
+        device: &DeviceProxy<'static>,
+    ) -> Result<(), RadioError> {
         let objects = managed_objects(&self.connection).await?;
         let prefix = format!("{}/", path.as_str());
         let mut found: [Option<OwnedObjectPath>; 2] = [None, None];
@@ -403,6 +557,9 @@ impl BluezLink {
             .await
             .map_err(|error| bus_error(&error))?;
         let mut connected = device.receive_connected_changed().await;
+        // A queue of its own for every connection: the one before ended its queue.
+        self.listener = None;
+        self.indications = Arc::new(Queue::default());
         let indications = Arc::clone(&self.indications);
         let listener = spawn("Bluetooth indications", async move {
             let hear = async {

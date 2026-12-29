@@ -101,6 +101,20 @@ pub enum RadioError {
     Failed(String),
 }
 
+#[cfg(feature = "ble-transport")]
+impl RadioError {
+    /// Whether the same device may do better at the next connection: the link dropped, or
+    /// something that was asked over it failed. That a write failed is often the first that
+    /// is heard of a link that is gone. A radio that is gone or cannot be used, and a
+    /// device that is no Matter device, stay what they are.
+    pub(crate) fn may_pass(&self) -> bool {
+        match self {
+            Self::NotConnected(_) | Self::Disconnected | Self::Failed(_) => true,
+            Self::Unavailable(_) | Self::NoMatterService | Self::RadioLost => false,
+        }
+    }
+}
+
 impl fmt::Display for RadioError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
