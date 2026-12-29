@@ -16,7 +16,10 @@ use matter_rs_engine::contract::block_on_within;
 use matter_rs_engine::contract::controller::{
     ControllerFixture, DeviceUnderControl, UpdatableLight, UpdateBehaviour,
 };
-use matter_rs_engine::testing::update::{PatternImage, TestImage};
+#[cfg(target_os = "linux")]
+use matter_rs_engine::testing::update::PatternImage;
+use matter_rs_engine::testing::update::TestImage;
+#[cfg(target_os = "linux")]
 use matter_rs_engine::update::MAX_READ_LEN;
 use matter_rs_engine::{
     AttributeId, AttributeOutcome, AttributePath, ClusterId, ControllerEvent, ControllerRunning,
@@ -27,8 +30,10 @@ use matter_rs_engine::{
 use rs_matter::ota::OtaImageHeader;
 
 use super::update_device::Answer;
+#[cfg(target_os = "linux")]
+use crate::controller_on_rsmatter::alone;
 use crate::controller_on_rsmatter::{
-    ControllerNode, Fixture, SecondAdmin, UpdatingLight, accepting, alone,
+    ControllerNode, Fixture, SecondAdmin, UpdatingLight, accepting,
 };
 
 const NODE: NodeId = NodeId::new(0x41);
@@ -38,6 +43,8 @@ const TIMEOUT: Duration = Duration::from_secs(120);
 const DESCRIPTOR: ClusterId = ClusterId::new(0x001D);
 const SERVER_LIST: AttributeId = AttributeId::new(0x0001);
 const OTA_PROVIDER: u64 = 0x0029;
+const BASIC_INFORMATION: ClusterId = ClusterId::new(0x0028);
+const CONFIGURATION_VERSION: AttributeId = AttributeId::new(0x0018);
 
 /// A controller on its node with one commissioned light that takes updates.
 struct World {
@@ -287,12 +294,11 @@ fn the_device_may_ask_only_while_it_is_updated() {
 fn the_access_of_an_update_that_went_through_is_gone() {
     let world = World::new(UpdateBehaviour::Takes);
     let (image, version) = world.next_image();
-    let (end, _) = world.update(request(
-        version,
-        Arc::new(image.build()),
-        UpdateTiming::default(),
-    ));
+    let file = image.build();
+    let size = file.len() as u64;
+    let (end, _) = world.update(request(version, Arc::new(file), UpdateTiming::default()));
     assert_eq!(end, UpdateEnd::Updated { version });
+    assert_eq!(world.light.fetched(), size, "the device fetched the file");
     assert_eq!(world.light.question(), Answer::Refused);
     world.end();
 }
@@ -341,6 +347,25 @@ fn root_clusters(admin: &SecondAdmin) -> Vec<u64> {
     }
 }
 
+/// The configuration version of the controller's node, as another administrator reads it.
+fn configuration_version(admin: &SecondAdmin) -> u64 {
+    let path = AttributePath::new(ROOT_ENDPOINT, BASIC_INFORMATION, CONFIGURATION_VERSION);
+    let reports = block_on_within(
+        admin.controller().read(SecondAdmin::NODE, vec![path]),
+        SecondAdmin::TIMEOUT,
+    )
+    .expect("the node is read");
+    match reports.first().map(|report| &report.outcome) {
+        Some(AttributeOutcome::Value { value, .. }) => match value {
+            Value::U8(version) => u64::from(*version),
+            Value::U16(version) => u64::from(*version),
+            Value::U32(version) => u64::from(*version),
+            other => panic!("ConfigurationVersion came as {other:?}"),
+        },
+        other => panic!("ConfigurationVersion was answered with {other:?}"),
+    }
+}
+
 /// Waits until the root endpoint lists the provider cluster, or does not.
 fn wait_for_provider(admin: &SecondAdmin, listed: bool) {
     let end = Instant::now() + TIMEOUT;
@@ -356,13 +381,16 @@ fn wait_for_provider(admin: &SecondAdmin, listed: bool) {
 
 /// The node lists the OTA Software Update Provider cluster on its root endpoint while its
 /// controller is started, and neither before nor after: a node that gives no updates does
-/// not say that it could.
+/// not say that it could. Both changes are counted in the node's configuration version. A
+/// controller whose fabric another administrator removed is still started and gets its
+/// fabric back: the cluster stays, and nothing is counted for it.
 #[test]
 fn the_provider_cluster_is_listed_while_the_controller_is_started() {
     let fixture = Fixture::new();
     let node = fixture.node(Arc::new(MemoryStorage::new()));
     node.with_other_admin(|admin| {
         assert!(!root_clusters(admin).contains(&OTA_PROVIDER));
+        let before = configuration_version(admin);
 
         let controller = block_on_within(
             ControllerFixture::engine(&fixture).start_controller(
@@ -373,11 +401,71 @@ fn the_provider_cluster_is_listed_while_the_controller_is_started() {
         )
         .expect("the controller starts");
         wait_for_provider(admin, true);
+        let started = configuration_version(admin);
+        assert!(started > before, "{started} after {before}");
+
+        admin.remove_fabric(ControllerFixture::identity(&fixture).fabric_id);
+        loop {
+            let event = block_on_within(controller.next_event(), TIMEOUT)
+                .expect("the controller goes on without its fabric");
+            if event == ControllerEvent::FabricRestored {
+                break;
+            }
+        }
+        assert!(root_clusters(admin).contains(&OTA_PROVIDER));
+        assert_eq!(configuration_version(admin), started);
 
         block_on_within(controller.stop(), TIMEOUT).expect("the controller stops");
         wait_for_provider(admin, false);
+        let stopped = configuration_version(admin);
+        assert!(stopped > started, "{stopped} after {started}");
     });
     matter_rs_engine::contract::controller::NodeUnderController::stop(&node);
+}
+
+/// A factory reset ends the controller, and with it the node stops being a provider. That
+/// is part of the reset: nothing is stored for it afterwards. The node counts a change of
+/// its root endpoint in its configuration version, which it keeps in its storage, and a
+/// count that followed the reset would put a record of the time before back into a storage
+/// the reset has just emptied.
+///
+/// The node is asked something after the reset and before the storage is looked at, so
+/// that whatever it does once a request is handled has been done by then, on a machine of
+/// any speed.
+#[test]
+fn a_factory_reset_leaves_nothing_in_the_storage_for_the_provider_cluster() {
+    let fixture = Fixture::new();
+    let memory = Arc::new(MemoryStorage::new());
+    let node = fixture.start(memory.clone());
+    let controller = block_on_within(
+        ControllerFixture::engine(&fixture).start_controller(
+            ControllerFixture::identity(&fixture),
+            ControllerFixture::trust(&fixture),
+        ),
+        TIMEOUT,
+    )
+    .expect("the controller starts");
+    // The controller is started and the node has answered since: the cluster is listed.
+    block_on_within(controller.fabric(), TIMEOUT).expect("the controller has its fabric");
+    block_on_within(node.fabrics(), TIMEOUT).expect("the node answers");
+
+    block_on_within(node.factory_reset(), TIMEOUT).expect("the node is reset");
+    for _ in 0..3 {
+        block_on_within(node.fabrics(), TIMEOUT).expect("the node answers after the reset");
+        assert_eq!(memory.keys(), Vec::<String>::new());
+    }
+
+    // The node is no provider any more, and becomes one again with the next controller.
+    let controller = block_on_within(
+        ControllerFixture::engine(&fixture).start_controller(
+            ControllerFixture::identity(&fixture),
+            ControllerFixture::trust(&fixture),
+        ),
+        TIMEOUT,
+    )
+    .expect("a controller starts after the reset");
+    block_on_within(controller.fabric(), TIMEOUT).expect("the new controller has its fabric");
+    block_on_within(node.stop(), TIMEOUT).expect("the node stops");
 }
 
 /// The facade has a parser of its own for the header of an image file, so that the product
