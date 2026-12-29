@@ -50,6 +50,8 @@ const UNDO_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) struct Parts {
     pub(super) controller: Arc<dyn ControllerRunning>,
     pub(super) storage: Arc<dyn Storage>,
+    /// The firmware updates, which are told what the engine reports about one.
+    pub(super) updates: Arc<super::updates::Updates>,
     pub(super) shared: Arc<Shared>,
     pub(super) ops: mpsc::Receiver<Op>,
     pub(super) commissioning: watch::Sender<Option<Arc<Commissioning>>>,
@@ -306,6 +308,9 @@ const fn event_kind(event: &ControllerEvent) -> &'static str {
         ControllerEvent::FabricRestoreFailed { .. } => "fabric-restore-failed",
         ControllerEvent::FabricRestored => "fabric-restored",
         ControllerEvent::Stopped(_) => "stopped",
+        ControllerEvent::UpdateStep { .. } => "update-step",
+        ControllerEvent::UpdateProgress { .. } => "update-progress",
+        ControllerEvent::UpdateDelayed { .. } => "update-delayed",
         _ => "other",
     }
 }
@@ -390,6 +395,8 @@ struct Actor {
     outward: Outward,
     /// The groups of the controller; nothing in a build without them.
     groups: groups::Part,
+    /// The firmware updates of the nodes.
+    updates: Arc<super::updates::Updates>,
 }
 
 pub(super) type Nodes<'a> = Registry<'a, fn() -> u32>;
@@ -471,6 +478,7 @@ impl Actor {
                 self.outward.events(node, &events);
             }
             RegistryEvent::Removed { node, fabric } => {
+                self.updates.node_removed(node.raw());
                 self.outward.removed(node);
                 self.groups.node_removed(node, registry);
                 self.removed(node, &fabric);
@@ -548,6 +556,7 @@ impl Actor {
             // By its kind only: a report carries attribute values.
             RegistryEvent::Engine(event) => {
                 debug!(kind = event_kind(&event), "controller engine event");
+                self.updates.engine_event(&event);
             }
             _ => debug!("controller registry event"),
         }
@@ -636,6 +645,14 @@ impl Actor {
             }
             Op::Known(node, reply) => {
                 let _ = reply.send(registry.node(NodeId::new(node)).is_some());
+            }
+            Op::Firmware(reply) => {
+                let _ = reply.send(
+                    registry
+                        .nodes()
+                        .map(|node| super::updates::facts(&node))
+                        .collect(),
+                );
             }
             Op::Commission {
                 code,
@@ -1014,6 +1031,7 @@ pub(super) async fn run(parts: Parts) {
     let Parts {
         controller,
         storage,
+        updates,
         shared,
         mut ops,
         commissioning,
@@ -1108,6 +1126,7 @@ pub(super) async fn run(parts: Parts) {
         removals: BTreeMap::new(),
         outward,
         groups,
+        updates,
     };
 
     loop {

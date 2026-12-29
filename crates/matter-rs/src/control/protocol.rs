@@ -32,6 +32,11 @@
 //! | `radio_close` | – | that nobody is let in any more, and how many machines were connected |
 //! | `admins` | `node` | the administrators the device has, read from it now |
 //! | `admin_remove` | `node`, `fabric_index`, `vendor_id`, `fabric_id` | the administrator that was removed |
+//! | `updates` | – | the firmware updates: for every node what it runs and what was found for it, the update in progress, the ledger and the folder |
+//! | `update_check` | `node` (optional: every node) | the same after the ledger was asked and the folder read now; with `node`, that node alone |
+//! | `update_status` | `node` | one node: what it runs, what was found, the update in progress, how the last one ended |
+//! | `update_install` | `node`, `version` | the node as its update begins; refused unless `version` is the version found for it |
+//! | `update_cancel` | `node` | the node after its update was cancelled |
 //! | `exposure` | `node` | how the node is shown to the outside: settings, parts, endpoints that are none |
 //! | `thread_networks` | – | the Thread networks the controller knows, and which one is the default |
 //! | `thread_network` | `name` | one Thread network: what its dataset says that is no secret |
@@ -92,6 +97,9 @@
 //!
 //! `group` names a group by its id (a number) or by its topic name (a string). The key of
 //! a group appears in no request and in no answer.
+//!
+//! `update_install` names the version next to the node: nothing is installed that the
+//! requester did not name, and a request that was made for an older finding installs nothing.
 //!
 //! `admin_remove` takes the vendor id and the fabric id of the administrator next to its
 //! index as the confirmation of the removal: the index alone names whatever the device has
@@ -661,6 +669,22 @@ pub enum Request {
         /// is not left.
         name: Option<String>,
     },
+    /// The firmware updates: every node with what it runs and what was found for it.
+    Updates,
+    /// Ask the ledger and read the folder now: for this node, or for every node.
+    UpdateCheck(Option<u64>),
+    /// The firmware update of one node: what was found, what is in progress, how the last
+    /// one ended.
+    UpdateStatus(u64),
+    /// Install the update that was found for a node.
+    UpdateInstall {
+        /// The node.
+        node: u64,
+        /// The version to install: the one that was found, or nothing is installed.
+        version: u32,
+    },
+    /// Cancel the update of a node.
+    UpdateCancel(u64),
     /// How a node is shown to the outside: its settings, its parts and the endpoints that
     /// are none.
     Exposure(u64),
@@ -849,13 +873,22 @@ pub enum ErrorCode {
     NoGroupsCluster,
     /// The node has no network that reaches a group: a group is reached by IPv6 multicast.
     NetworkUnavailable,
+    /// An update is in progress already; there is one at a time.
+    UpdateInProgress,
+    /// No update of this node is in progress.
+    NoUpdate,
+    /// The device was told to apply its update already; that cannot be taken back.
+    UpdateNotCancellable,
+    /// The version asked for is not the update that was found for the node, or nothing was
+    /// found for it.
+    UpdateNotFound,
     /// Anything else; the message says what.
     Internal,
 }
 
 impl ErrorCode {
     /// Every code.
-    pub const ALL: [ErrorCode; 49] = [
+    pub const ALL: [ErrorCode; 53] = [
         Self::InvalidRequest,
         Self::UnsupportedVersion,
         Self::Forbidden,
@@ -904,6 +937,10 @@ impl ErrorCode {
         Self::GroupFull,
         Self::NoGroupsCluster,
         Self::NetworkUnavailable,
+        Self::UpdateInProgress,
+        Self::NoUpdate,
+        Self::UpdateNotCancellable,
+        Self::UpdateNotFound,
         Self::Internal,
     ];
 
@@ -959,6 +996,10 @@ impl ErrorCode {
             Self::GroupFull => "group_full",
             Self::NoGroupsCluster => "no_groups_cluster",
             Self::NetworkUnavailable => "network_unavailable",
+            Self::UpdateInProgress => "update_in_progress",
+            Self::NoUpdate => "no_update",
+            Self::UpdateNotCancellable => "update_not_cancellable",
+            Self::UpdateNotFound => "update_not_found",
             Self::Internal => "internal",
         }
     }
@@ -1499,6 +1540,18 @@ pub fn request_from(op: &str, arguments: &Map<String, Value>) -> Result<Request,
         }),
         "radio_close" => Ok(Request::RadioClose),
         "admins" => node(arguments).map(Request::Admins),
+        "updates" => Ok(Request::Updates),
+        "update_check" => match optional_number(arguments, "node", u64::MAX)? {
+            Some(0) => Err(invalid("`node` must not be 0")),
+            node => Ok(Request::UpdateCheck(node)),
+        },
+        "update_status" => node(arguments).map(Request::UpdateStatus),
+        "update_install" => Ok(Request::UpdateInstall {
+            node: node(arguments)?,
+            version: u32::try_from(number(arguments, "version", u64::from(u32::MAX))?)
+                .map_err(|_| invalid("`version` must be a whole number up to 4294967295"))?,
+        }),
+        "update_cancel" => node(arguments).map(Request::UpdateCancel),
         "admin_remove" => {
             let node = node(arguments)?;
             let fabric_index = match number(arguments, "fabric_index", MAX_FABRIC_INDEX)? {
@@ -1858,6 +1911,24 @@ pub fn request_line(request: &Request) -> String {
             put("op", json!("admins"));
             put("node", json!(node));
         }
+        Request::Updates => put("op", json!("updates")),
+        Request::UpdateCheck(node) => {
+            put("op", json!("update_check"));
+            put("node", json!(node));
+        }
+        Request::UpdateStatus(node) => {
+            put("op", json!("update_status"));
+            put("node", json!(node));
+        }
+        Request::UpdateInstall { node, version } => {
+            put("op", json!("update_install"));
+            put("node", json!(node));
+            put("version", json!(version));
+        }
+        Request::UpdateCancel(node) => {
+            put("op", json!("update_cancel"));
+            put("node", json!(node));
+        }
         Request::AdminRemove {
             node,
             fabric_index,
@@ -2197,6 +2268,15 @@ mod tests {
             Request::RadioOpen { minutes: 60 },
             Request::RadioClose,
             Request::Admins(u64::MAX),
+            Request::Updates,
+            Request::UpdateCheck(None),
+            Request::UpdateCheck(Some(9)),
+            Request::UpdateStatus(u64::MAX),
+            Request::UpdateInstall {
+                node: 9,
+                version: u32::MAX,
+            },
+            Request::UpdateCancel(9),
             Request::AdminRemove {
                 node: 17,
                 fabric_index: 254,
@@ -2764,6 +2844,15 @@ mod tests {
             r#"{"v":1,"op":"radio_open","minutes":1.5}"#,
             r#"{"v":1,"op":"radio_open","minutes":"15"}"#,
             r#"{"v":1,"op":"admins"}"#,
+            r#"{"v":1,"op":"update_check","node":0}"#,
+            r#"{"v":1,"op":"update_check","node":"all"}"#,
+            r#"{"v":1,"op":"update_status"}"#,
+            r#"{"v":1,"op":"update_install","node":4}"#,
+            r#"{"v":1,"op":"update_install","version":4}"#,
+            r#"{"v":1,"op":"update_install","node":4,"version":4294967296}"#,
+            r#"{"v":1,"op":"update_install","node":4,"version":"2"}"#,
+            r#"{"v":1,"op":"update_install","node":4,"version":-1}"#,
+            r#"{"v":1,"op":"update_cancel","node":0}"#,
             r#"{"v":1,"op":"admin_remove","node":4}"#,
             r#"{"v":1,"op":"admin_remove","node":4,"fabric_index":0}"#,
             r#"{"v":1,"op":"admin_remove","node":4,"fabric_index":255}"#,
