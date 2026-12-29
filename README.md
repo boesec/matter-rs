@@ -96,7 +96,7 @@ matter-rs validate config.toml        # every error and warning as <file>:<line>
 matter-rs features                    # roles and adapters compiled into this binary
 matter-rs schema                      # JSON schema of the file
 matter-rs schema --markdown           # configuration reference
-matter-rs pairing-info config.toml    # manual pairing code, QR code text and discriminator
+matter-rs pairing-info config.toml    # pairing code, QR code (drawn on a terminal), discriminator
 matter-rs mqtt import-z2m            # devices of a Zigbee2MQTT instance into a devices file
 matter-rs commissioning open         # open the commissioning window of the running service (Unix)
 ```
