@@ -55,7 +55,7 @@ paired.
    link, its `systemd-networkd-wait-online` holds the start for up to two minutes.)
 5. Take the machine off the cable. Within a few seconds the node advertises, as long as its
    commissioning window is open (15 minutes after the start of a node no ecosystem has paired;
-   `matter-rs commissioning open` opens it again).
+   `sudo matter-rs commissioning open` opens it again).
 6. Pair it in the app of the ecosystem with the code of step 3, as a new device. The app asks
    for the Wi-Fi network, or gives the one of the phone.
 
@@ -188,6 +188,35 @@ above. A fault of the network service itself (`radio-off`, `service-unreachable`
 commissioning is under way: it shows without a restart of the service and goes away by
 itself. What the last attempt to join came to (`auth-failed`, ...) stays until the next
 attempt.
+
+## When pairing fails
+
+**The commissioner finds the node late or not at all, or the connection drops.** The signal is
+weak: bring the commissioner nearer. While its window is open the node advertises every 20 to
+60 ms for the first half minute and about five times a second after that, as the Matter
+specification asks. That needs BlueZ 5.56 or later; an older one advertises every 1.28 seconds,
+the default of Linux, and is found more slowly. A commissioner that runs on Linux gives up a
+connection after a gap of 420 ms; see
+[A weak signal](controller.md#bluetooth) for the setting that changes it there.
+
+**A Linux commissioner connects and the connection ends at once, although the signal is good.**
+On a machine with a desktop (Raspberry Pi OS with a desktop among them) the session manager of
+PipeWire, WirePlumber, offers a Bluetooth MIDI service. A commissioner with BlueZ reads it,
+which asks for a Bluetooth pairing that nobody accepts, and that ends the connection.
+`bluetoothctl show` lists the UUID `03b80e5a-ede8-4b33-a751-6ce34ec4c700` where it is offered.
+Switch it off for all users of the machine with the file
+`/etc/wireplumber/wireplumber.conf.d/90-no-bluetooth-midi.conf`:
+
+```
+wireplumber.profiles = {
+  main = {
+    monitor.bluez-midi = disabled
+  }
+}
+```
+
+and restart it (`systemctl --user restart wireplumber` as the user of the desktop, or restart
+the machine). Bluetooth audio is not concerned.
 
 ## What the package may do
 
