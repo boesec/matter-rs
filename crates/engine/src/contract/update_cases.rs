@@ -191,11 +191,14 @@ fn read_version(
     let path = ConcreteAttributePath::new(ROOT_ENDPOINT, BASIC_INFORMATION, SOFTWARE_VERSION);
     let reports = run_passing_time(eut, fixture, controller.read(node, vec![path.into()]))
         .expect("the device is read after its update");
+    // An engine gives an unsigned number in the width it came in on the wire.
     match reports.first().map(|report| &report.outcome) {
-        Some(AttributeOutcome::Value {
-            value: Value::U32(version),
-            ..
-        }) => *version,
+        Some(AttributeOutcome::Value { value, .. }) => match value {
+            Value::U8(version) => u32::from(*version),
+            Value::U16(version) => u32::from(*version),
+            Value::U32(version) => *version,
+            other => panic!("SoftwareVersion was answered with the value {other:?}"),
+        },
         other => panic!("SoftwareVersion was answered with {other:?}"),
     }
 }
