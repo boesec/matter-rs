@@ -463,7 +463,7 @@ impl BluezLink {
                 .path(path.clone())
                 .build()
                 .await?
-                .get_all(InterfaceName::try_from(DEVICE)?.into())
+                .get_all(InterfaceName::try_from(DEVICE)?)
                 .await
                 .map_err(zbus::Error::from)
         }

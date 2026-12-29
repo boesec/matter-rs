@@ -860,7 +860,7 @@ fn expire_sessions(matter: &Matter<'_>, address: Address) {
     });
 }
 
-/// How long is waited before a device is connected to again: BlueZ needs a moment to clear
+/// How long is waited before a device is connected to again: `BlueZ` needs a moment to clear
 /// away the link that dropped, and answers a connect before that with an error.
 #[cfg(feature = "ble-transport")]
 const RECONNECT_PAUSE: Duration = Duration::from_millis(500);
