@@ -45,7 +45,32 @@ use crate::ble::{Advertisement, Radio, RadioError, RadioLink, RadioScan};
 /// times a second for the first half minute after it was switched on and about once a second
 /// from then on (Matter Core Specification, "Advertising Interval"), and a radio that shares
 /// its antenna with Wi-Fi hears only some of that.
-pub(crate) const SCAN_TIME: Duration = Duration::from_secs(30);
+const SCAN_TIME: Duration = Duration::from_secs(30);
+
+/// How long after the first connect to a device a link that dropped is connected again. On a
+/// weak link one in a few connections holds for the first seconds, in which nothing is lost
+/// yet: the device waits for the next one. A device that is out of reach is given up after
+/// that, as one that cannot be connected to is.
+const LINK_TIME: Duration = Duration::from_secs(60);
+
+/// How long a commissioning tries over Bluetooth.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BluetoothTimes {
+    /// How long it looks for its device.
+    pub(crate) scan: Duration,
+    /// How long after the first connect a link that dropped before the passcode session
+    /// stood is connected again.
+    pub(crate) link: Duration,
+}
+
+impl Default for BluetoothTimes {
+    fn default() -> Self {
+        Self {
+            scan: SCAN_TIME,
+            link: LINK_TIME,
+        }
+    }
+}
 
 /// How many messages wait for the device at most. The commissioner asks one thing at a time
 /// and BTP is reliable, so more than a request and an acknowledgement at once is a fault; what
@@ -68,14 +93,11 @@ pub(crate) struct Bluetooth {
     /// The one slot for whoever scans or is connected.
     slot: Gate,
     links: Cell<u32>,
-    scan_time: Duration,
+    times: BluetoothTimes,
 }
 
 impl Bluetooth {
-    pub(crate) fn new(
-        radio: Option<Arc<dyn Radio>>,
-        scan_time: Option<std::time::Duration>,
-    ) -> Self {
+    pub(crate) fn new(radio: Option<Arc<dyn Radio>>, times: BluetoothTimes) -> Self {
         Self {
             radio,
             btp: Btp::new(),
@@ -84,9 +106,7 @@ impl Bluetooth {
             peer: Cell::new(None),
             slot: Gate::new(1),
             links: Cell::new(0),
-            scan_time: scan_time.map_or(SCAN_TIME, |time| {
-                Duration::from_millis(u64::try_from(time.as_millis()).unwrap_or(u64::MAX))
-            }),
+            times,
         }
     }
 
@@ -135,7 +155,7 @@ impl Bluetooth {
     }
 
     /// Carries the messages between rs-matter and the device at the other end of `link`
-    /// until the link ends, and says why it ended. `established` is raised when the
+    /// until the link ends, and says how it ended. `established` is raised when the
     /// handshake of the transport protocol is through.
     ///
     /// The order follows what devices of the reference SDK expect: the handshake request is
@@ -147,14 +167,26 @@ impl Bluetooth {
         link: &dyn RadioLink,
         address: BtAddr,
         established: &Signal,
-    ) -> String {
+    ) -> LinkEnd {
         match self.pump_link(link, address, established).await {
-            Ok(()) => String::from("the Bluetooth connection to the device timed out"),
-            Err(PumpError::Radio(error)) => error.to_string(),
-            Err(PumpError::Protocol(error)) => {
-                format!("the Bluetooth transport failed: {:?}", error.code())
-            }
+            Ok(()) => LinkEnd {
+                why: String::from("the Bluetooth connection to the device timed out"),
+                dropped: false,
+            },
+            Err(PumpError::Radio(error)) => LinkEnd {
+                why: error.to_string(),
+                dropped: error.may_pass(),
+            },
+            Err(PumpError::Protocol(error)) => LinkEnd {
+                why: format!("the Bluetooth transport failed: {:?}", error.code()),
+                dropped: false,
+            },
         }
+    }
+
+    /// When a device that is connected to now is given up, should its link keep dropping.
+    pub(crate) fn link_deadline(&self) -> Instant {
+        Instant::now() + self.times.link
     }
 
     async fn pump_link(
@@ -297,6 +329,15 @@ pub(crate) fn radio_error(error: &RadioError) -> Error {
     }
 }
 
+/// How a link ended.
+pub(crate) struct LinkEnd {
+    pub(crate) why: String,
+    /// Whether the link dropped: the radio and the device are still there, and connecting
+    /// again may do. A device that says nothing on a link that holds, or breaks the
+    /// protocol, would do so on the next link too.
+    pub(crate) dropped: bool,
+}
+
 enum PumpError {
     Radio(RadioError),
     Protocol(RsError),
@@ -361,7 +402,7 @@ impl<'a> Hunt<'a> {
             discriminator,
             scan: None,
             tried: Vec::new(),
-            end: Instant::now() + bluetooth.scan_time,
+            end: Instant::now() + bluetooth.times.scan,
             _radio_is_ours: permit,
         }
     }

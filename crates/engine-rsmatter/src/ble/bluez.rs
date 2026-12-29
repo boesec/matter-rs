@@ -24,7 +24,13 @@
 //! a discovery filter with the UUID of the Matter service keeps `BlueZ` from scanning at all,
 //! so the filter names the transport only and the service is looked for in what is seen;
 //! `BlueZ` fails a connect that races the end of a discovery (`le-connection-abort-by-local`),
-//! so a connect is tried a few times.
+//! so a connect is tried again.
+//!
+//! **A weak link** drops in the first seconds, or `BlueZ` fails the connect because it hears
+//! no advertisement within the few seconds it listens for one. After a drop `BlueZ` connects
+//! nothing again by itself: the device says `Connected` = false, its characteristics are
+//! gone, and `ServicesResolved` never becomes true. So the state of the connection is watched
+//! until the services are known, and the device is connected to again as long as there is time.
 //!
 //! The process needs the right to talk to `org.bluez` on the system bus, which the D-Bus
 //! policy of a distribution gives to root and usually to the group `bluetooth`. Nothing here
@@ -34,6 +40,7 @@ use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::task::{Poll, Waker};
+use std::time::Duration;
 
 use matter_rs_engine::BluetoothFault;
 use rs_matter::utils::zbus::fdo::{ManagedObjects, ObjectManagerProxy};
@@ -115,6 +122,9 @@ pub struct BluezRadio {
     /// The address of the bus `BlueZ` is on; the system bus when none is given.
     bus: Option<String>,
     connection: Mutex<Option<Connection>>,
+    /// How long a device is connected to until a connection holds.
+    #[cfg(feature = "ble")]
+    connect_time: Duration,
 }
 
 impl Default for BluezRadio {
@@ -131,7 +141,17 @@ impl BluezRadio {
             adapter: None,
             bus: None,
             connection: Mutex::new(None),
+            #[cfg(feature = "ble")]
+            connect_time: central::CONNECT_TIME,
         }
+    }
+
+    /// Tries for `time` to connect to a device. For tests, where a device that never holds
+    /// should not take a minute.
+    #[cfg(all(test, feature = "ble"))]
+    fn with_connect_time(mut self, time: Duration) -> Self {
+        self.connect_time = time;
+        self
     }
 
     /// Uses the adapter called `name`, such as `hci1`.

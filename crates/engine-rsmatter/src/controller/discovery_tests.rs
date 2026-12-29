@@ -107,7 +107,10 @@ impl Net {
         let crypto = test_only_crypto();
         let controller = Controller::new(&matter, Arc::new(MemoryStorage::new()), None);
         #[cfg(feature = "ble-transport")]
-        let bluetooth = crate::controller::bluetooth::Bluetooth::new(None, None);
+        let bluetooth = crate::controller::bluetooth::Bluetooth::new(
+            None,
+            crate::controller::bluetooth::BluetoothTimes::default(),
+        );
         let link = Link {
             matter: &matter,
             crypto: &crypto,

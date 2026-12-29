@@ -210,6 +210,11 @@ pub(crate) struct Air {
     remaining: AtomicI64,
     scans: AtomicUsize,
     links: AtomicUsize,
+    /// How many links there ever were.
+    connects: AtomicUsize,
+    /// What the next links carry before they drop, in writes, and what all further ones
+    /// do; a link that is not named here holds.
+    drops: Mutex<(VecDeque<usize>, Option<usize>)>,
     antennas: Mutex<Vec<Arc<Antenna>>>,
     /// The nodes of this crate in range that advertise themselves.
     #[cfg(feature = "ble-advertise")]
@@ -233,6 +238,8 @@ impl Air {
             remaining: AtomicI64::new(-1),
             scans: AtomicUsize::new(0),
             links: AtomicUsize::new(0),
+            connects: AtomicUsize::new(0),
+            drops: Mutex::default(),
             antennas: Mutex::new(Vec::new()),
             #[cfg(feature = "ble-advertise")]
             beacons: Mutex::new(Vec::new()),
@@ -292,6 +299,21 @@ impl Air {
     pub(crate) fn lose_after(&self, operations: u32) {
         self.remaining
             .store(i64::from(operations), Ordering::SeqCst);
+    }
+
+    /// The next link drops after `writes` writes, as on a weak signal; those after it hold.
+    pub(crate) fn drop_next_link_after(&self, writes: usize) {
+        *lock(&self.drops) = (VecDeque::from([writes]), None);
+    }
+
+    /// Every link drops after `writes` writes.
+    pub(crate) fn drop_every_link_after(&self, writes: usize) {
+        *lock(&self.drops) = (VecDeque::new(), Some(writes));
+    }
+
+    /// How many links there were so far.
+    pub(crate) fn connects(&self) -> usize {
+        self.connects.load(Ordering::SeqCst)
     }
 
     /// The radio is back and stays.
@@ -425,10 +447,17 @@ impl Radio for FakeRadio {
                 0,
                 "the engine holds two links at once"
             );
+            self.air.connects.fetch_add(1, Ordering::SeqCst);
+            let carries = {
+                let mut drops = lock(&self.air.drops);
+                let next = drops.0.pop_front();
+                next.or(drops.1)
+            };
             let link: Box<dyn RadioLink> = Box::new(FakeLink {
                 air: Arc::clone(&self.air),
                 antenna,
                 number,
+                carries: Mutex::new(carries),
                 open: AtomicBool::new(true),
             });
             Ok(link)
@@ -506,6 +535,8 @@ struct FakeLink {
     antenna: Arc<Antenna>,
     /// The number of this link at the lamp.
     number: u32,
+    /// How many more writes it carries before it drops; `None` when it holds.
+    carries: Mutex<Option<usize>>,
     open: AtomicBool,
 }
 
@@ -535,6 +566,16 @@ impl RadioLink for FakeLink {
         Box::pin(async move {
             self.air.there()?;
             self.alive()?;
+            if let Some(left) = lock(&self.carries).as_mut() {
+                if *left == 0 {
+                    self.antenna.disconnect();
+                    // What BlueZ says of a write whose link is gone.
+                    return Err(RadioError::Failed(String::from(
+                        "Operation failed with ATT error: 0x0e",
+                    )));
+                }
+                *left -= 1;
+            }
             self.antenna.written.push(self.number, data);
             Ok(())
         })
