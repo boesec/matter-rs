@@ -11,20 +11,22 @@ use std::time::Duration;
 
 use matter_rs_engine::contract::controller::{
     BluetoothLight, BluetoothUnderTest, CONTROLLER_CASES, ControllerFixture, ControllerUnderTest,
-    DeviceUnderControl, LightNetwork, NodeUnderController, OtherAdmin,
+    DeviceUnderControl, LightNetwork, NodeUnderController, OtherAdmin, USER_PATIENCE,
+    UpdatableLight, UpdateBehaviour, UpdatesUnderTest,
 };
 use matter_rs_engine::testing::{
-    FakeControllerEngine, FakeDevice, FakeDeviceConfig, FakeReach, light,
+    FakeControllerEngine, FakeDevice, FakeDeviceConfig, FakeReach, FakeUpdateBehaviour, light,
 };
 use matter_rs_engine::{
     AttestationFinding, AttestationFindingKind, AttestationPolicy, AttestationTrust,
     AttributeOutcome, AttributePath, AttributeReport, AttributeWrite, BluetoothFault,
     BluetoothState, BoxFuture, CommandPath, Commissionable, CommissionableFilter, CommissionedNode,
     CommissioningOptions, ConcreteAttributePath, ControllerCapabilities, ControllerEngine,
-    ControllerEvent, ControllerFabricInfo, ControllerIdentity, ControllerRunning, EndpointId,
-    Error, FabricIndex, GroupCommand, GroupId, GroupKey, InvokeResult, MIN_WINDOW_TIMEOUT,
-    NetworkCredentials, NetworkKind, NodeFabric, NodeId, OpenedWindow, PairingTarget, SearchOver,
-    Storage, SubscribeRequest, SubscriptionId, Value, VendorId, WriteResult,
+    ControllerEvent, ControllerFabricInfo, ControllerIdentity, ControllerRunning, DeviceFirmware,
+    EndpointId, Error, FabricIndex, GroupCommand, GroupId, GroupKey, InvokeResult,
+    MIN_WINDOW_TIMEOUT, NetworkCredentials, NetworkKind, NodeFabric, NodeId, OpenedWindow,
+    PairingTarget, PeerStatus, SearchOver, Storage, SubscribeRequest, SubscriptionId, UpdateEnd,
+    UpdateRequest, Value, VendorId, WriteResult,
 };
 
 /// The findings the fake's lights have by default: what a device with the test certificates of
@@ -72,6 +74,10 @@ enum Fault {
     BlursTheSearch,
     /// Says that a command for a group it has no key for was sent.
     SendsWithoutTheKey,
+    /// Says that a device runs the new version when the transfer of the image broke off.
+    CallsABrokenTransferDone,
+    /// Says that an update was cancelled when the device applies the image already.
+    CancelsTooLate,
 }
 
 /// The fake controller engine as the suite sees it. The limits are small so that the capacity
@@ -157,7 +163,10 @@ impl FakeFixture {
     fn add_light_reached(&self, reach: FakeReach) -> FakeLight {
         let discriminator = self.next_discriminator.get();
         self.next_discriminator.set(discriminator + 1);
-        let mut config = FakeDeviceConfig::light(discriminator).reached(reach);
+        self.add(FakeDeviceConfig::light(discriminator).reached(reach))
+    }
+
+    fn add(&self, mut config: FakeDeviceConfig) -> FakeLight {
         config.findings = self
             .findings
             .iter()
@@ -218,6 +227,78 @@ impl ControllerFixture for FakeFixture {
             self.fake.accept_network(world_network(kind));
         }
         Some(Box::new(FakeBluetooth(self)))
+    }
+
+    fn updates(&self) -> Option<Box<dyn UpdatesUnderTest + '_>> {
+        Some(Box::new(FakeUpdates(self)))
+    }
+}
+
+struct FakeUpdates<'a>(&'a FakeFixture);
+
+const UPDATE_POSSIBLE: ConcreteAttributePath = ConcreteAttributePath::new(
+    matter_rs_engine::ROOT_ENDPOINT,
+    light::OTA_REQUESTOR,
+    light::UPDATE_POSSIBLE,
+);
+const UPDATE_STATE: ConcreteAttributePath = ConcreteAttributePath::new(
+    matter_rs_engine::ROOT_ENDPOINT,
+    light::OTA_REQUESTOR,
+    light::UPDATE_STATE,
+);
+
+impl UpdatesUnderTest for FakeUpdates<'_> {
+    fn light(&self, behaviour: UpdateBehaviour) -> Box<dyn UpdatableLight> {
+        let discriminator = self.0.next_discriminator.get();
+        self.0.next_discriminator.set(discriminator + 1);
+        let light = self.0.add(FakeDeviceConfig::updatable(discriminator));
+        let device = &light.device;
+        // What a device does takes it a moment, so that a case can act in between.
+        device.set_update_delay(Duration::from_millis(500));
+        let set = |path, value| {
+            device
+                .set_attribute(path, value)
+                .expect("an updatable light has a requestor");
+        };
+        device.set_update_behaviour(match behaviour {
+            UpdateBehaviour::Takes => FakeUpdateBehaviour::Takes,
+            UpdateBehaviour::Ignores => FakeUpdateBehaviour::Ignores,
+            UpdateBehaviour::Refuses => FakeUpdateBehaviour::Refuses(PeerStatus {
+                code: 0x01,
+                cluster_code: None,
+            }),
+            UpdateBehaviour::NotPossible => {
+                set(UPDATE_POSSIBLE, Value::Bool(false));
+                FakeUpdateBehaviour::Takes
+            }
+            UpdateBehaviour::Busy => {
+                // Downloading from another provider.
+                set(UPDATE_STATE, Value::U8(4));
+                FakeUpdateBehaviour::Takes
+            }
+            UpdateBehaviour::AsksUser => FakeUpdateBehaviour::AsksUser(USER_PATIENCE * 3 / 2),
+            UpdateBehaviour::Breaks => FakeUpdateBehaviour::Breaks { after: 2048 },
+            UpdateBehaviour::Stalls => FakeUpdateBehaviour::Stalls { after: 1024 },
+            UpdateBehaviour::KeepsVersion => FakeUpdateBehaviour::KeepsVersion,
+            UpdateBehaviour::Vanishes => FakeUpdateBehaviour::Vanishes,
+        });
+        Box::new(light)
+    }
+}
+
+impl UpdatableLight for FakeLight {
+    fn device(&self) -> &dyn DeviceUnderControl {
+        self
+    }
+
+    fn firmware(&self) -> DeviceFirmware {
+        self.device
+            .firmware()
+            .expect("an updatable light has a software version")
+    }
+
+    fn asks_for_update(&self) -> Option<u32> {
+        self.device.asks_for_update()
     }
 }
 
@@ -476,8 +557,11 @@ fn suite_passes_on_a_network_without_groups() {
 #[test]
 fn controller_contract_uses_only_the_facade() {
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/contract");
-    for file in ["controller.rs", "controller_cases.rs"] {
+    for file in ["controller.rs", "controller_cases.rs", "update_cases.rs"] {
         let source = std::fs::read_to_string(directory.join(file)).expect("readable source");
+        // The cases about updates build their image files with the helpers for it, which
+        // are no engine.
+        let source = source.replace("testing::update::", "");
         for forbidden in ["FakeController", "FakeDevice", "testing::", "mod testing"] {
             assert!(
                 !source.contains(forbidden),
@@ -491,7 +575,17 @@ fn controller_contract_uses_only_the_facade() {
 /// rule, and the cases about other rules still pass.
 #[test]
 fn broken_engines_fail_the_suite() {
-    let expectations: [(Fault, &[&str], &[&str]); 11] = [
+    let expectations: [(Fault, &[&str], &[&str]); 13] = [
+        (
+            Fault::CallsABrokenTransferDone,
+            &["broken_transfer_is_named_and_the_next_update_goes_on"],
+            &["update_reports_steps_in_order_and_the_new_version"],
+        ),
+        (
+            Fault::CancelsTooLate,
+            &["update_is_cancelled_until_the_device_applies_it"],
+            &["update_is_offered_to_its_node_only"],
+        ),
         (
             Fault::SendsWithoutTheKey,
             &[
@@ -830,6 +924,35 @@ impl ControllerRunning for FaultyRunning {
 
     fn unsubscribe(&self, subscription: SubscriptionId) -> BoxFuture<'_, Result<(), Error>> {
         self.inner.unsubscribe(subscription)
+    }
+
+    fn update(
+        &self,
+        node: NodeId,
+        request: UpdateRequest,
+    ) -> BoxFuture<'_, Result<UpdateEnd, Error>> {
+        Box::pin(async move {
+            let version = request.version;
+            match self.inner.update(node, request).await {
+                Ok(UpdateEnd::TransferBroken { .. })
+                    if self.fault == Fault::CallsABrokenTransferDone =>
+                {
+                    Ok(UpdateEnd::Updated { version })
+                }
+                other => other,
+            }
+        })
+    }
+
+    fn cancel_update(&self, node: NodeId) -> BoxFuture<'_, Result<(), Error>> {
+        Box::pin(async move {
+            match self.inner.cancel_update(node).await {
+                Err(Error::UpdateNotCancellable(_)) if self.fault == Fault::CancelsTooLate => {
+                    Ok(())
+                }
+                other => other,
+            }
+        })
     }
 
     fn capabilities(&self) -> ControllerCapabilities {

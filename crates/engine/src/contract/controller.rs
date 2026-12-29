@@ -49,6 +49,16 @@
 //! of the machine it runs on. For an engine without Bluetooth the cases check what the rule
 //! says about such an engine, and nothing else.
 //!
+//! # Updates
+//!
+//! The rule "a device is updated on request, one node and one version at a time" needs devices that take a firmware update.
+//! A fixture whose engine gives updates hands them out ([`ControllerFixture::updates`]): an
+//! [`UpdatableLight`] is the small light with an OTA Software Update Requestor and a
+//! `SoftwareVersion`, and what it does with an update it is told about is chosen when it is
+//! put on the network ([`UpdateBehaviour`]). The images are built by the cases themselves
+//! (`TestImage` of the test helpers) for what the light says it runs. For an
+//! engine without updates the cases check that it says so.
+//!
 //! # Time
 //!
 //! Some rules are about time passing: the liveness of a subscription, a commissioning that can
@@ -104,6 +114,16 @@ pub use super::controller_cases::{
     wildcard_read_reports_only_what_exists, window_opens_with_fresh_codes_and_closes,
     write_reports_a_status_per_path,
 };
+pub use super::update_cases::{
+    broken_transfer_is_named_and_the_next_update_goes_on,
+    device_that_cannot_take_an_update_is_named, device_that_keeps_its_version_is_named,
+    device_that_waits_prolongs_the_update, failing_image_source_is_named,
+    image_that_does_not_fit_is_refused_before_anything_is_offered, refusing_device_is_named,
+    silent_device_ends_as_no_answer, stopped_controller_interrupts_the_update,
+    subscriptions_of_other_nodes_go_on_during_a_transfer,
+    update_is_cancelled_until_the_device_applies_it, update_is_offered_to_its_node_only,
+    update_reports_steps_in_order_and_the_new_version,
+};
 use crate::controller::{
     AttestationFindingKind, AttestationPolicy, AttestationTrust, AttributeWrite, CommandPath,
     CommissionedNode, ConcreteAttributePath, ControllerEngine, ControllerEvent, ControllerIdentity,
@@ -115,6 +135,7 @@ use crate::id::{
     AttributeId, ClusterId, CommandId, EndpointId, GroupId, NodeId, ROOT_ENDPOINT, VendorId,
 };
 use crate::storage::{MemoryStorage, Storage};
+use crate::update::DeviceFirmware;
 use crate::value::Value;
 
 /// How much time a case lets pass between two looks at something it waits for.
@@ -219,6 +240,69 @@ pub trait ControllerFixture {
     fn bluetooth(&self) -> Option<Box<dyn BluetoothUnderTest + '_>> {
         None
     }
+
+    /// The devices of this world that take firmware updates, for an engine that gives them.
+    /// `None`, the default, for an engine without updates.
+    fn updates(&self) -> Option<Box<dyn UpdatesUnderTest + '_>> {
+        None
+    }
+}
+
+/// What an [`UpdatableLight`] does with an update it is told about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateBehaviour {
+    /// It asks for the update, fetches the image, applies it and comes back with the new
+    /// version.
+    Takes,
+    /// It takes the announcement and never asks, unless the case makes it
+    /// ([`UpdatableLight::asks_for_update`]); it fetches nothing.
+    Ignores,
+    /// It refuses the announcement.
+    Refuses,
+    /// Its requestor says that no update is possible now (`UpdatePossible` is false).
+    NotPossible,
+    /// Its requestor says that it is at work on an update of its own.
+    Busy,
+    /// It asks, then waits for its user longer than [`USER_PATIENCE`] and less than twice
+    /// that, saying so when it is asked for its state, and then goes on as
+    /// [`Takes`](UpdateBehaviour::Takes).
+    AsksUser,
+    /// It begins to fetch the image and ends the transfer itself before the end.
+    Breaks,
+    /// It begins to fetch the image and stops without a word before the end, and goes on
+    /// saying that it downloads.
+    Stalls,
+    /// It fetches the image, is told to apply it and comes back with the version it had.
+    KeepsVersion,
+    /// It is told to apply the image and is gone from the network.
+    Vanishes,
+}
+
+/// How long the cases wait for a light that asks its user
+/// ([`UpdateBehaviour::AsksUser`]) before they ask it what it does.
+pub const USER_PATIENCE: Duration = Duration::from_secs(2);
+
+/// The devices of a world that take firmware updates.
+pub trait UpdatesUnderTest {
+    /// Puts a new light on the network that takes updates: the light of the module
+    /// documentation, commissionable, with an OTA Software Update Requestor cluster
+    /// (`0x002A`) and with `VendorID`, `ProductID` and `SoftwareVersion` in its Basic
+    /// Information. Its software version is at least 1 and far below `u32::MAX`.
+    fn light(&self, behaviour: UpdateBehaviour) -> Box<dyn UpdatableLight>;
+}
+
+/// A light that takes firmware updates.
+pub trait UpdatableLight {
+    /// The light as every other device of the suite.
+    fn device(&self) -> &dyn DeviceUnderControl;
+
+    /// What the device itself says it is and runs at this moment.
+    fn firmware(&self) -> DeviceFirmware;
+
+    /// The device asks the controller's node for an update by itself, as devices do from
+    /// time to time, and does not fetch what it is offered: the software version it is
+    /// offered, `None` for "not available". The device is commissioned.
+    fn asks_for_update(&self) -> Option<u32>;
 }
 
 /// What a light that is commissioned over Bluetooth is on the network with afterwards.
@@ -576,6 +660,55 @@ pub const CONTROLLER_CASES: &[(&str, ControllerCase)] = &[
         "bluetooth_cancel_in_every_step_leaves_nothing_behind",
         bluetooth_cancel_in_every_step_leaves_nothing_behind,
     ),
+    (
+        "update_reports_steps_in_order_and_the_new_version",
+        update_reports_steps_in_order_and_the_new_version,
+    ),
+    (
+        "image_that_does_not_fit_is_refused_before_anything_is_offered",
+        image_that_does_not_fit_is_refused_before_anything_is_offered,
+    ),
+    (
+        "update_is_offered_to_its_node_only",
+        update_is_offered_to_its_node_only,
+    ),
+    (
+        "device_that_cannot_take_an_update_is_named",
+        device_that_cannot_take_an_update_is_named,
+    ),
+    ("refusing_device_is_named", refusing_device_is_named),
+    (
+        "silent_device_ends_as_no_answer",
+        silent_device_ends_as_no_answer,
+    ),
+    (
+        "broken_transfer_is_named_and_the_next_update_goes_on",
+        broken_transfer_is_named_and_the_next_update_goes_on,
+    ),
+    (
+        "failing_image_source_is_named",
+        failing_image_source_is_named,
+    ),
+    (
+        "device_that_keeps_its_version_is_named",
+        device_that_keeps_its_version_is_named,
+    ),
+    (
+        "device_that_waits_prolongs_the_update",
+        device_that_waits_prolongs_the_update,
+    ),
+    (
+        "update_is_cancelled_until_the_device_applies_it",
+        update_is_cancelled_until_the_device_applies_it,
+    ),
+    (
+        "stopped_controller_interrupts_the_update",
+        stopped_controller_interrupts_the_update,
+    ),
+    (
+        "subscriptions_of_other_nodes_go_on_during_a_transfer",
+        subscriptions_of_other_nodes_go_on_during_a_transfer,
+    ),
 ];
 
 /// Expands to one `#[test]` function per case of the controller contract suite.
@@ -632,6 +765,19 @@ macro_rules! controller_contract_tests {
             missing_network_credentials_are_refused_before_the_fabric,
             refused_network_is_named_and_rolled_back,
             bluetooth_cancel_in_every_step_leaves_nothing_behind,
+            update_reports_steps_in_order_and_the_new_version,
+            image_that_does_not_fit_is_refused_before_anything_is_offered,
+            update_is_offered_to_its_node_only,
+            device_that_cannot_take_an_update_is_named,
+            refusing_device_is_named,
+            silent_device_ends_as_no_answer,
+            broken_transfer_is_named_and_the_next_update_goes_on,
+            failing_image_source_is_named,
+            device_that_keeps_its_version_is_named,
+            device_that_waits_prolongs_the_update,
+            update_is_cancelled_until_the_device_applies_it,
+            stopped_controller_interrupts_the_update,
+            subscriptions_of_other_nodes_go_on_during_a_transfer,
         }
     };
     (@cases $eut:expr; $($case:ident),* $(,)?) => {
@@ -988,7 +1134,7 @@ mod tests {
             CONTROLLER_CASES.len(),
             "every case is listed once"
         );
-        assert_eq!(CONTROLLER_CASES.len(), 41);
+        assert_eq!(CONTROLLER_CASES.len(), 54);
     }
 
     #[test]

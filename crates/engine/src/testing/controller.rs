@@ -88,7 +88,7 @@ use crate::identity::{MATTER_PORT, MAX_DISCRIMINATOR};
 use crate::secret::Secret;
 use crate::status::Status;
 use crate::storage::Storage;
-use crate::update::{UpdateEnd, UpdateRequest};
+use crate::update::{DeviceFirmware, UpdateEnd, UpdateRequest};
 use crate::value::Value;
 
 #[path = "controller_update.rs"]
@@ -1393,6 +1393,20 @@ impl FakeDevice {
             Some(Value::U32(version)) => Some(version),
             _ => None,
         }
+    }
+
+    /// What the device is and runs, as an update compares it with an image: `None` for a
+    /// device without a `SoftwareVersion`.
+    #[must_use]
+    pub fn firmware(&self) -> Option<DeviceFirmware> {
+        let software_version = self.software_version()?;
+        let state = self.shared.lock();
+        let device = &state.devices[self.index];
+        Some(DeviceFirmware {
+            vendor_id: device.vendor_id,
+            product_id: device.product_id,
+            software_version,
+        })
     }
 
     /// Sets what the device does with an update it is told about; it takes it by default.

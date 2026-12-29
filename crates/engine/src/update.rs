@@ -16,8 +16,11 @@
 //! payload (Matter Core Specification, section 11.21, "Over-the-Air Software Update File
 //! Format"). The engine never holds it in memory. The product hands over an [`ImageSource`],
 //! which knows the size of the file and reads a piece of it at an offset; the engine asks for
-//! one piece at a time, of at most [`MAX_READ_LEN`] bytes, and keeps none of them. A source
-//! over a file is [`FileImage`], one over bytes in memory is a `Vec<u8>`.
+//! one piece at a time, of at most [`MAX_READ_LEN`] bytes, and keeps none of them. It reads
+//! the file twice: once from its beginning to its end for the checks, and once more as the
+//! device fetches it; a source that cannot be read any more by then ends the update as
+//! [`UpdateEnd::SourceFailed`]. A source over a file is [`FileImage`], one over bytes in
+//! memory is a `Vec<u8>`.
 //!
 //! [`ImageHeader`] is the header of such a file, read by this crate: a product that keeps
 //! images in a folder finds out with it what each file is for, without an engine. Everything

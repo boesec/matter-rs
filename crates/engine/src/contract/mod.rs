@@ -62,6 +62,7 @@ pub mod controller;
 mod controller_cases;
 pub mod host_wifi;
 mod host_wifi_cases;
+mod update_cases;
 
 use alloc::boxed::Box;
 use alloc::string::String;

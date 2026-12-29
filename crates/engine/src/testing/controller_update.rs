@@ -544,7 +544,13 @@ impl Update<'_> {
                         )
                         .await;
                     idle(self);
-                    return waited.map(|_| ());
+                    return match waited {
+                        // A transfer that began and went silent is a broken transfer.
+                        Err(UpdateEnd::NoAnswer { .. }) => {
+                            Err(UpdateEnd::TransferBroken { sent, size })
+                        }
+                        other => other.map(|_| ()),
+                    };
                 }
                 _ => {}
             }
