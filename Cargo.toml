@@ -156,7 +156,8 @@ base64 = "0.22"
 # application is compiled to WebAssembly and committed as a built bundle, so none of these
 # crates is part of a build of the service: Leptos renders in the browser (`csr`), `web-sys`
 # and `wasm-bindgen-futures` carry the requests to the management API with `fetch`, and
-# `qrcodegen` computes the modules of the pairing QR code. `wasm-bindgen` is pinned exactly
+# `qrcodegen` computes the modules of the pairing QR code (for the service as well, whose
+# `pairing-info` draws them into a terminal). `wasm-bindgen` is pinned exactly
 # because the `wasm-bindgen` command that writes the bundle's JavaScript must have the same
 # version (`cargo xtask ui` checks it).
 leptos = { version = "0.8.23", default-features = false, features = ["csr"] }

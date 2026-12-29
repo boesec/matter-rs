@@ -38,7 +38,7 @@ use std::time::Duration;
 
 use matter_rs_config::{Config, Error as ConfigError, load};
 use matter_rs_engine::{
-    Attestation, DirectoryStorage, NetworkConfig, NodeIdentity, StopReason, Storage,
+    Attestation, DirectoryStorage, NetworkConfig, NodeIdentity, PairingInfo, StopReason, Storage,
 };
 use matter_rs_engine_rsmatter::RsMatterEngine;
 use tracing::{debug, error, info, warn};
@@ -193,6 +193,44 @@ pub(crate) fn network(config: &Config) -> NetworkConfig {
     }
 }
 
+/// Whether the node of this configuration advertises over Bluetooth, in a build that has a
+/// radio to do it with. What the engine is given decides what its pairing codes name, and
+/// `pairing-info`, which starts no node, goes by the same answer.
+#[cfg(all(feature = "ble", target_os = "linux"))]
+fn node_advertises(config: &Config) -> bool {
+    config
+        .bluetooth
+        .as_ref()
+        .is_some_and(|bluetooth| bluetooth.enabled && bluetooth.advertise)
+}
+
+/// The pairing codes of the configured node, without a running one: the QR code text names
+/// Bluetooth where the node would advertise there. A running node names it only while its
+/// machine has no network. This goes by the configuration alone, because the code is read
+/// ahead of the time it is used, on a machine that still has its cable; a code that names
+/// Bluetooth pairs over the network as well.
+#[cfg(all(feature = "ble", target_os = "linux"))]
+pub(crate) fn pairing_codes(
+    config: &Config,
+    identity: &NodeIdentity,
+) -> Result<PairingInfo, matter_rs_engine_rsmatter::Error> {
+    if node_advertises(config) {
+        matter_rs_engine_rsmatter::pairing_info_with_bluetooth(identity)
+    } else {
+        matter_rs_engine_rsmatter::pairing_info_for(identity)
+    }
+}
+
+/// The pairing codes of the configured node, without a running one. This build cannot
+/// advertise over Bluetooth, so the QR code text names the network alone.
+#[cfg(not(all(feature = "ble", target_os = "linux")))]
+pub(crate) fn pairing_codes(
+    _config: &Config,
+    identity: &NodeIdentity,
+) -> Result<PairingInfo, matter_rs_engine_rsmatter::Error> {
+    matter_rs_engine_rsmatter::pairing_info_for(identity)
+}
+
 /// The engine for the configuration: sized for the endpoints the configuration allows. The
 /// limit of the configuration counts endpoint 0 and the aggregator; the engine's capacity is
 /// what the bridged devices may take besides the two.
@@ -235,7 +273,7 @@ pub(crate) fn engine(
     // while its commissioning window is open and the machine has no network.
     #[cfg(all(feature = "ble", target_os = "linux"))]
     let engine = match (&config.bluetooth, bluez) {
-        (Some(bluetooth), Some(radio)) if bluetooth.advertise => {
+        (Some(bluetooth), Some(radio)) if node_advertises(config) => {
             let engine = engine.with_beacon(radio);
             // And the Wi-Fi of the machine in the hands of the commissioner that pairs
             // the node there.

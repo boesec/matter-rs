@@ -257,6 +257,9 @@ fn pairing_info_matches_known_vector() {
     );
     // The passcode itself is not printed, only the codes derived from it.
     assert!(!stdout.contains("20202021"), "{}", describe(&output));
+    // The output of a test is a pipe: no picture of the QR code, only the four lines.
+    assert_eq!(stdout.lines().count(), 4, "{}", describe(&output));
+    assert!(!stdout.contains('\x1b'), "{}", describe(&output));
 
     // The file is found like for `validate`, and the same conflict rule applies.
     let output = run(matter_rs()
@@ -273,6 +276,101 @@ fn pairing_info_matches_known_vector() {
             .arg(directory.join("missing.toml"))),
         1,
     );
+}
+
+/// The ways to find the node that the QR text of `pairing-info` names (the discovery
+/// capability bits): 0b100 is the IP network, 0b010 Bluetooth LE. The text is `MT:` and
+/// base-38, five characters for three bytes, whose bits are read from the lowest one: 3 bits
+/// of version, 16 of vendor id, 16 of product id, 2 of commissioning flow, then these 8.
+fn discovery_bits(qr_text: &str) -> u8 {
+    const ALPHABET: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-.";
+    let payload = qr_text.strip_prefix("MT:").expect("a QR text");
+    // The first ten characters are the first six bytes, which hold the bits 0 to 47.
+    let mut bytes = [0_u8; 8];
+    for (chunk, three) in payload.as_bytes()[..10].chunks(5).zip(bytes.chunks_mut(3)) {
+        let value = chunk.iter().rev().fold(0_u32, |value, &character| {
+            let digit = ALPHABET
+                .find(char::from(character))
+                .expect("a base-38 character");
+            value * 38 + u32::try_from(digit).expect("a digit")
+        });
+        three.copy_from_slice(&value.to_le_bytes()[..three.len()]);
+    }
+    u8::try_from((u64::from_le_bytes(bytes) >> 37) & 0xFF).expect("eight bits")
+}
+
+/// Runs `pairing-info` on the test identity with `bluetooth` appended to the file.
+fn pairing_info_with(name: &str, bluetooth: &str) -> Output {
+    let path = scratch(name).join("config.toml");
+    fs::write(
+        &path,
+        format!("[node]\npasscode = 20202021\ndiscriminator = 3840\n{bluetooth}"),
+    )
+    .unwrap();
+    run(matter_rs().arg("pairing-info").arg(&path))
+}
+
+/// The discovery bits of the QR text that `pairing-info` printed.
+fn printed_discovery_bits(output: &Output) -> u8 {
+    assert_exit(output, 0);
+    let stdout = text(&output.stdout);
+    let qr_text = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("qr code text: "))
+        .unwrap_or_else(|| panic!("no QR text: {}", describe(output)));
+    discovery_bits(qr_text)
+}
+
+#[test]
+fn pairing_info_names_the_network_without_advertise() {
+    for (name, bluetooth) in [
+        ("no-bluetooth", ""),
+        ("advertise-off", "[bluetooth]\nadvertise = false\n"),
+    ] {
+        let output = pairing_info_with(name, bluetooth);
+        assert_eq!(printed_discovery_bits(&output), 0b100, "{name}");
+    }
+}
+
+/// With `advertise` on, a build that can advertise (the feature `ble`, on Linux) names
+/// Bluetooth beside the network, as the running node does; one that cannot names the
+/// network alone. A radio that is switched off does not advertise. The manual code has no
+/// room for any of it.
+#[cfg(feature = "ble")]
+#[test]
+fn pairing_info_names_bluetooth_where_the_node_advertises() {
+    let on = pairing_info_with("advertise-on", "[bluetooth]\nadvertise = true\n");
+    let expected = if cfg!(target_os = "linux") {
+        0b110
+    } else {
+        0b100
+    };
+    assert_eq!(printed_discovery_bits(&on), expected);
+    assert!(
+        text(&on.stdout).contains("manual pairing code: 34970112332"),
+        "{}",
+        describe(&on)
+    );
+
+    let off = pairing_info_with(
+        "advertise-radio-off",
+        "[bluetooth]\nenabled = false\nadvertise = true\n",
+    );
+    assert_eq!(printed_discovery_bits(&off), 0b100);
+}
+
+/// A build without Bluetooth refuses a file that asks to advertise and shows no code.
+#[cfg(not(feature = "ble"))]
+#[test]
+fn pairing_info_without_bluetooth_refuses_advertise() {
+    let output = pairing_info_with("advertise-unbuilt", "[bluetooth]\nadvertise = true\n");
+    assert_exit(&output, 1);
+    assert!(
+        text(&output.stderr).contains("`ble`"),
+        "{}",
+        describe(&output)
+    );
+    assert!(text(&output.stdout).is_empty(), "{}", describe(&output));
 }
 
 #[test]
