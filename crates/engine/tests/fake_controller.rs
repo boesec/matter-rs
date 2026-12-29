@@ -1771,3 +1771,79 @@ fn group_command_needs_a_network() {
     group_on(&*controller, GROUP).expect("sent");
     assert_eq!(device.read(ON_OFF), Some(Value::Bool(true)));
 }
+
+/// The clock of the fake does not run ahead of an update. An update is a task of its own,
+/// polled by whoever asked for it, and what it does is due at moments of the clock: a clock
+/// that moved on while the task had not run yet would let the device's time for a step be
+/// over in the same moment the step begins. So the clock stands still while the task is at
+/// work, and goes no further than the next moment the task waits for.
+///
+/// Here the clock is asked for an hour at every turn, and the update still takes the two
+/// seconds its device has to apply the image: the step is seen while it lasts, and the
+/// update cannot be cancelled in it.
+#[test]
+fn the_clock_does_not_run_ahead_of_an_update() {
+    use matter_rs_engine::testing::FakeUpdateBehaviour;
+    use matter_rs_engine::testing::update::TestImage;
+    use matter_rs_engine::{UpdateEnd, UpdateRequest, UpdateStep};
+
+    let fake = FakeControllerEngine::new();
+    let controller = start(&fake);
+    let device = fake.add_device(FakeDeviceConfig::updatable(3841));
+    device.set_update_delay(Duration::from_millis(500));
+    device.set_update_behaviour(FakeUpdateBehaviour::Vanishes);
+    block_on(controller.commission(
+        PairingTarget::Code(device.manual_code()),
+        NODE,
+        AttestationPolicy::strict(),
+    ))
+    .expect("the light is commissioned");
+    drain(&*controller);
+    let firmware = device.firmware().expect("an updatable light has a version");
+    let version = firmware.software_version + 1;
+    let image = TestImage::new(firmware.vendor_id, firmware.product_id, version).build();
+    let mut request = UpdateRequest::new(version, Arc::new(image));
+    request.timing.apply = Duration::from_secs(2);
+    request.timing.extensions = 0;
+
+    let begun = fake.now();
+    let mut update = pin!(controller.update(NODE, request));
+    let mut refused = false;
+    let end = loop {
+        if let Some(end) = poll_once(&mut update) {
+            break end;
+        }
+        for event in drain(&*controller) {
+            if event
+                == (ControllerEvent::UpdateStep {
+                    node: NODE,
+                    step: UpdateStep::Applying,
+                })
+            {
+                assert_eq!(
+                    block_on(controller.cancel_update(NODE)),
+                    Err(Error::UpdateNotCancellable(NODE))
+                );
+                refused = true;
+            }
+        }
+        fake.advance(Duration::from_secs(3600));
+    };
+
+    assert!(refused, "the step was seen while it lasted");
+    assert_eq!(
+        end,
+        Ok(UpdateEnd::NoAnswer {
+            step: UpdateStep::Applying
+        })
+    );
+    assert!(
+        fake.now() - begun < Duration::from_secs(60),
+        "the update took {:?} of the clock",
+        fake.now() - begun
+    );
+    // Without an update the clock moves as far as it is asked to.
+    let before = fake.now();
+    fake.advance(Duration::from_secs(3600));
+    assert_eq!(fake.now() - before, Duration::from_secs(3600));
+}

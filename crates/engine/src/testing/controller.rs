@@ -905,9 +905,22 @@ impl FakeControllerEngine {
     /// Moves the fake's clock forward by `duration` and lets everything happen that is due on
     /// the way, in the order of its time: commissioning steps, scheduled reports, liveness
     /// timeouts. Requests that waited for a delay become ready.
+    ///
+    /// While a firmware update is in progress the clock moves less than `duration` when the
+    /// update has something to do before: up to that moment, and on only once the future of
+    /// [`ControllerRunning::update`] has been polled there. Whoever follows an update
+    /// advances in a loop and polls it, or has it polled, in between.
     pub fn advance(&self, duration: Duration) {
         self.shared.change(|state| {
             let target = state.now.saturating_add(duration);
+            // An update is a task of its own, polled by whoever asked for it, and not
+            // something the clock runs. The clock does not go ahead of it: it stands
+            // still while the task is at work, and goes up to the moment the task waits
+            // for and no further until the task has been there.
+            let target = match &state.update {
+                Some(update) => target.min(update.due.unwrap_or(state.now).max(state.now)),
+                None => target,
+            };
             while let Some(due) = state.next_due().filter(|due| *due <= target) {
                 state.now = state.now.max(due);
                 state.run_due();

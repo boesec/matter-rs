@@ -302,6 +302,11 @@ impl Update<'_> {
     ) -> Result<Duration, UpdateEnd> {
         std::future::poll_fn(|cx| {
             self.shared.poll(cx, |state| {
+                // The task is at work again until it waits for a moment below; the clock
+                // stands still meanwhile, see `FakeControllerEngine::advance`.
+                if let Some(update) = state.update.as_mut().filter(|update| update.id == self.id) {
+                    update.due = None;
+                }
                 loop {
                     if let Some(end) = self.ended(state) {
                         return Poll::Ready(Err(end));
@@ -326,7 +331,9 @@ impl Update<'_> {
                         deadline = deadline.saturating_add(patience);
                         continue;
                     }
-                    if let Some(update) = &mut state.update {
+                    if let Some(update) =
+                        state.update.as_mut().filter(|update| update.id == self.id)
+                    {
                         update.due = Some(due.map_or(deadline, |due| due.min(deadline)));
                     }
                     return Poll::Pending;
