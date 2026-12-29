@@ -573,6 +573,169 @@ async fn no_record_is_no_information_and_a_ledger_that_fails_keeps_what_was_know
 }
 
 #[tokio::test]
+async fn a_version_the_ledger_lists_without_a_record_is_never_up_to_date() {
+    let server = Server::start().await;
+    // Version 2 is in the list, and its record is answered 404.
+    server.versions(&[1, 2]);
+    let settings = with_updates("ledger-no-record", |updates| {
+        asks(updates, &server);
+        updates.tick = Duration::from_secs(3600);
+    });
+    let world = World::new();
+    let host = world.start_with(settings).await;
+    let service = host.service();
+    let device = updatable(&world, 1);
+    let node = node_of(&service, &device).await;
+
+    let status = service
+        .call(Request::UpdateCheck(Some(node)))
+        .await
+        .unwrap();
+    assert_eq!(status["availability"], "newer-without-file", "{status}");
+    assert_eq!(status["newer"]["version"], 2);
+    assert_eq!(
+        status["newer"]["reason"],
+        "the ledger lists it and has no details about it"
+    );
+    assert!(status["found"].is_null());
+    // The ledger answered everything it was asked: that is no failure.
+    assert!(status["checked"]["error"].is_null());
+    assert_eq!(
+        code_of(service.call(install(node, 2)).await),
+        ErrorCode::UpdateNotFound
+    );
+    host.stop().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_record_that_cannot_be_read_costs_only_itself() {
+    let server = Server::start().await;
+    let record = format!("/dcl/model/versions/{VENDOR}/{PRODUCT}/3");
+    server.versions(&[1, 2, 3]);
+    server.answer(&record, 200, b"this is no JSON".to_vec());
+    server.record_with_file(2, &image(2).build());
+    let settings = with_updates("ledger-bad-record", |updates| {
+        asks(updates, &server);
+        updates.tick = Duration::from_secs(3600);
+    });
+    let world = World::new();
+    let host = world.start_with(settings).await;
+    let service = host.service();
+    let device = updatable(&world, 1);
+    let node = node_of(&service, &device).await;
+    let check = || service.call(Request::UpdateCheck(Some(node)));
+
+    // The version below is found, and the state names the one that could not be read.
+    let status = check().await.unwrap();
+    assert_eq!(status["found"]["version"], 2, "{status}");
+    let error = status["checked"]["error"].as_str().expect("an error");
+    assert!(error.contains("ledger stand-in: version 3:"), "{error}");
+    let all = service.call(Request::Updates).await.unwrap();
+    assert!(all["ledger"]["last_check"]["error"].is_string());
+
+    // With nothing else to install it is shown, and never as up to date.
+    server.versions(&[1, 3]);
+    let status = check().await.unwrap();
+    assert_eq!(status["availability"], "newer-without-file", "{status}");
+    assert_eq!(status["newer"]["version"], 3);
+
+    // Once it was read, a failure takes nothing away that is known.
+    server.record_with_file(3, &image(3).build());
+    let status = check().await.unwrap();
+    assert_eq!(status["found"]["version"], 3);
+    assert!(status["checked"]["error"].is_null());
+    server.answer(&record, 500, b"down".to_vec());
+    let status = check().await.unwrap();
+    assert_eq!(status["found"]["version"], 3, "{status}");
+    assert!(status["checked"]["error"].is_string());
+    host.stop().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_ledger_that_fails_does_not_hide_what_the_other_has() {
+    let (down, up) = (Server::start().await, Server::start().await);
+    let list = format!("/dcl/model/versions/{VENDOR}/{PRODUCT}");
+    down.answer(&list, 500, b"down".to_vec());
+    up.versions(&[1, 2]);
+    up.record_with_file(2, &image(2).build());
+    let settings = with_updates("ledger-of-two", |updates| {
+        updates.check = true;
+        updates.ledgers = vec![
+            Ledger::at("first", &down.url),
+            Ledger::at("second", &up.url),
+        ];
+        updates.tick = Duration::from_secs(3600);
+    });
+    let world = World::new();
+    let host = world.start_with(settings).await;
+    let service = host.service();
+    let device = updatable(&world, 1);
+    let node = node_of(&service, &device).await;
+    let check = || service.call(Request::UpdateCheck(Some(node)));
+
+    let status = check().await.unwrap();
+    assert_eq!(status["found"]["version"], 2, "{status}");
+    assert_eq!(status["found"]["ledger"], "second");
+    let error = status["checked"]["error"].as_str().expect("an error");
+    assert!(error.contains("ledger first:"), "{error}");
+    assert!(!error.contains("ledger second:"), "{error}");
+
+    // Nothing newer in the ledger that answers: the other one may know something.
+    up.versions(&[1]);
+    let status = check().await.unwrap();
+    assert_eq!(status["availability"], "unknown", "{status}");
+
+    // Both answer: now it is known.
+    down.versions(&[1]);
+    let status = check().await.unwrap();
+    assert_eq!(status["availability"], "up-to-date", "{status}");
+    assert!(status["checked"]["error"].is_null());
+    host.stop().await;
+    down.stop().await;
+    up.stop().await;
+}
+
+#[tokio::test]
+async fn what_could_not_be_read_is_asked_for_again_by_itself() {
+    let server = Server::start().await;
+    server.versions(&[1, 2]);
+    server.answer(
+        &format!("/dcl/model/versions/{VENDOR}/{PRODUCT}/2"),
+        500,
+        b"down".to_vec(),
+    );
+    let settings = with_updates("ledger-again", |updates| {
+        asks(updates, &server);
+        updates.retry = Duration::from_millis(50);
+    });
+    let world = World::new();
+    let host = world.start_with(settings).await;
+    let service = host.service();
+    let device = updatable(&world, 1);
+    let node = node_of(&service, &device).await;
+    until(
+        &service,
+        || Request::UpdateStatus(node),
+        |status| status["availability"] == "newer-without-file",
+    )
+    .await;
+
+    // Nobody asks for a check: the service comes back to it, long before the period ends.
+    server.record_with_file(2, &image(2).build());
+    let status = until(
+        &service,
+        || Request::UpdateStatus(node),
+        |status| status["availability"] == "available",
+    )
+    .await;
+    assert!(status["checked"]["error"].is_null(), "{status}");
+    host.stop().await;
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn what_the_ledger_states_wrongly_is_never_installed() {
     let server = Server::start().await;
     let good = image(2).build();

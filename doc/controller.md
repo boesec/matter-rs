@@ -1269,12 +1269,16 @@ The [configuration reference](config.md) has every key. Changing one takes a res
 - **What the answers mean.** `up to date`: the ledger lists the product and nothing newer.
   `no information`: the ledger has no entry for the product, or it is not asked, and the folder
   has nothing newer. **That does not mean the device is current**, only that nobody here knows.
-  `<version> is listed, no file`: the vendor entered a newer version without a file that can be
-  used, and `update status` says what is missing; such a device gets its updates through the
-  vendor's app. `takes no updates`: the device does not have the Matter update function.
-- **A ledger that cannot be asked** is shown as that, with the reason, and what was known
-  before stays; the service tries again after 15 minutes. What the ledger said is not kept
-  across a restart: the service asks again when it starts.
+  `<version> is listed, no file`: the ledger lists a newer version without a file that can be
+  used, or without any details about it, and `update status` says what is missing; such a
+  device gets its updates through the vendor's app. `takes no updates`: the device does not
+  have the Matter update function. `not known`: the device has not said what it runs, or a
+  ledger was not heard yet.
+- **What cannot be read costs only itself.** A ledger that cannot be asked, or an entry of it
+  that cannot be read, is named with the reason (`update status`); everything else is used,
+  and what was known before stays. The service asks again after 15 minutes. Until then a
+  device is not called up to date because of what could not be read. What the ledger said is
+  not kept across a restart: the service asks again when it starts.
 
 ### What is contacted on the internet, and when
 

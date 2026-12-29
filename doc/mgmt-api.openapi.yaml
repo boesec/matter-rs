@@ -1167,9 +1167,10 @@ paths:
       description: |
         For the node the body names, or for every node. Asks the configured ledgers for the
         software versions of the nodes' products and reads the folder. Nothing is downloaded
-        and nothing is installed. A ledger that cannot be asked is no failure of this
-        request: the answer shows what was known before, with the failure in `checked.error`
-        and `ledger.last_check.error`. With `controller.updates.check` off, no ledger is
+        and nothing is installed. A ledger that cannot be asked, or an entry of it that cannot
+        be read, is no failure of this request and costs only itself: the answer shows what is
+        known without it and what was known before, with the failure in `checked.error` and
+        `ledger.last_check.error`. With `controller.updates.check` off, no ledger is
         asked.
 
         Always needs the token.
@@ -3643,10 +3644,11 @@ components:
           description: |
             `available`: `found` can be installed. `up-to-date`: the ledger lists the
             product and nothing newer that is valid. `newer-without-file`: the ledger lists
-            a newer version that cannot be installed, see `newer`. `no-information`: the
+            a newer version that cannot be installed, or that it has no details about, see
+            `newer`. `no-information`: the
             ledger has no entry for the product or is not asked, and the folder has nothing
             newer; this does not mean the device is current. `unknown`: the device has not
-            said what it runs, or the ledger was not asked yet. `not-supported`: the device
+            said what it runs, or a ledger did not answer yet. `not-supported`: the device
             takes no updates over Matter.
           type: string
           enum: [available, up-to-date, newer-without-file, no-information, unknown, not-supported]
@@ -3683,7 +3685,9 @@ components:
             reason:
               type: string
         checked:
-          description: When the ledger was last asked for this product, and why it failed.
+          description: |
+            When the ledger was last asked for this product and, in `error`, what of that
+            failed: the ledger, the version where it is one, and the reason.
           type: [object, "null"]
           properties:
             time:
@@ -3692,7 +3696,9 @@ components:
             error:
               type: [string, "null"]
         known_since:
-          description: When the ledger last answered for this product, seconds since 1970.
+          description: |
+            Since when what the ledger said about this product is known, seconds since 1970;
+            with two ledgers the older of the two.
           type: [integer, "null"]
         update:
           description: The update in progress.
