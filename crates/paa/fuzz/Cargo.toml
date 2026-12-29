@@ -39,3 +39,17 @@ path = "fuzz_targets/pem_certificates.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "dcl_software_versions"
+path = "fuzz_targets/dcl_software_versions.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dcl_software_version"
+path = "fuzz_targets/dcl_software_version.rs"
+test = false
+doc = false
+bench = false
