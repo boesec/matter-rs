@@ -15,12 +15,18 @@ order:
    device fetches the file, applies it and comes back with the new version;
 3. a vendor enters the next version in the ledger: it is found through the management API,
    its file is downloaded only when the installation is asked for, and the device comes back
-   with that version; the service's own copy is gone afterwards and the folder is untouched.
+   with that version; the service's own copy is gone afterwards and the folder is untouched;
+4. the next version is installed over MQTT, with what the button of Home Assistant sends: the
+   version found is announced on a broker of this module, a request that was retained while
+   the service was down is ignored, another version, an address, and any request for a device
+   that takes no ``set`` are refused with a warning, and the version found is installed.
 """
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 import shutil
 import tempfile
 from dataclasses import dataclass
@@ -45,6 +51,7 @@ from harness.controllerservice import (
 )
 from harness.docker import docker_available, image_present, remove_volume
 from harness.ledger import StandInLedger
+from harness.mqtt import INSTANCE, MosquittoBroker
 from harness.otaimage import OtaImage, pattern
 from harness.pairing import manual_pairing_code
 from harness.process import HarnessError, ManagedProcess
@@ -60,6 +67,11 @@ UPDATE_CONTROLLER_DISCRIMINATOR = 0xDDD
 UPDATE_CONTROLLER_API_PORT = 5593
 UPDATE_LIGHT_PORT = 5594
 UPDATE_LEDGER_PORT = 5595
+UPDATE_MQTT_PORT = 1888
+# The name of the light in the topics.
+UPDATE_TOPIC = "updatable_light"
+UPDATE_STATUS = f"{INSTANCE}/status/nodes/{UPDATE_TOPIC}/update"
+UPDATE_SET = f"{INSTANCE}/set/nodes/{UPDATE_TOPIC}/update"
 PAA_DIR = INTEROP_ROOT / "paa"
 MAX_INTERVAL = 5
 SUBSCRIBED_TIMEOUT = 180.0
@@ -90,6 +102,7 @@ class Shared:
     light: ManagedProcess
     ledger: StandInLedger
     folder: Path
+    broker: MosquittoBroker
     # The node the light is on the controller's fabric.
     node: int | None = None
 
@@ -101,6 +114,21 @@ class Shared:
             software_version=version,
             payload=pattern(PAYLOAD_SIZE + version),
         )
+
+    def published(self) -> dict[str, Any]:
+        """What the broker holds about the light's firmware."""
+        value = self.broker.read_retained_val(UPDATE_STATUS, 2.0)
+        return value if isinstance(value, dict) else {}
+
+    def entity(self) -> dict[str, Any]:
+        """The firmware entity in the message Home Assistant discovers the light with."""
+        topic = f"homeassistant/device/matter-rs_{INSTANCE}_node_{self.node}/config"
+        payload = json.loads(self.broker.read_retained(topic, 2.0) or "{}")
+        return payload.get("components", {}).get("update", {})
+
+    def announced(self, since: int) -> list[str]:
+        """What the light said since ``since`` about an update it was told of."""
+        return [line for line in self.light.lines[since:] if "nnounceOtaProvider" in line]
 
 
 @pytest.fixture(scope="module")
@@ -115,7 +143,7 @@ def controller_build(config: HarnessConfig, harness_logger: logging.Logger) -> S
 @pytest.fixture(scope="module")
 def shared(config: HarnessConfig, redactor: Redactor, harness_logger: logging.Logger):
     """The matter.js light that takes updates, factory-new in its container, the stand-in
-    ledger without an entry, and an empty folder of update files."""
+    ledger without an entry, an empty folder of update files, and an empty broker."""
     if not docker_available():
         unavailable(config, "Docker is not available; the light that takes updates runs in a container")
     if not image_present(config.matterjs_image):
@@ -125,15 +153,23 @@ def shared(config: HarnessConfig, redactor: Redactor, harness_logger: logging.Lo
     for volume in device.spec.volumes:
         remove_volume(volume)
     folder = Path(tempfile.mkdtemp(prefix="interop-update-folder-"))
+    broker = MosquittoBroker(
+        config, logs, redactor, harness_logger, port=UPDATE_MQTT_PORT, component="mosquitto-update"
+    )
     ledger = StandInLedger(UPDATE_LEDGER_PORT).start()
     light = None
     try:
+        try:
+            broker.start()
+        except HarnessError as error:
+            unavailable(config, str(error))
         light = start_dut(device.spec, logs, redactor, harness_logger)
-        yield Shared(device, light, ledger, folder)
+        yield Shared(device, light, ledger, folder, broker)
     finally:
         if light is not None:
             light.stop()
         ledger.stop()
+        broker.remove()
         for volume in device.spec.volumes:
             remove_volume(volume)
         shutil.rmtree(folder, ignore_errors=True)
@@ -148,7 +184,8 @@ def service(
     shared: Shared,
 ):
     """A service in controller mode that looks for updates in the folder and asks the
-    stand-in ledger; the light is its only device."""
+    stand-in ledger, and shows its nodes on the broker and to Home Assistant; the light is
+    its only device."""
     work_dir = Path(tempfile.mkdtemp(prefix="interop-controller-update-"))
     updates = "\n".join(
         [
@@ -157,6 +194,13 @@ def service(
             'refresh = "1h"',
             f'ledger_url = "{shared.ledger.url}"',
             f"dir = '{shared.folder}'",
+            "",
+            "[adapters.home]",
+            'kind = "mqtt"',
+            f'url = "mqtt://127.0.0.1:{UPDATE_MQTT_PORT}"',
+            f'name = "{INSTANCE}"',
+            "reconnect = { initial = 0.5, max = 2 }",
+            "ha_discovery = true",
         ]
     )
     settings = ControllerSettings(
@@ -217,7 +261,7 @@ def test_a_device_without_an_entry_has_no_information(service: ControllerService
     """The light is commissioned; neither the ledger nor the folder has anything for it."""
     cli = CliOperator(service)
     code = manual_pairing_code(shared.device.passcode, shared.device.discriminator)
-    commissioning = cli.commission(code, label="Updatable light")
+    commissioning = cli.commission(code, label="Updatable light", exposure={"topic": UPDATE_TOPIC})
     assert commissioning["state"] == SUCCEEDED, f"the commissioning ended as {commissioning}"
     node = commissioning["node"]
     wait_current(cli, node, SUBSCRIBED_TIMEOUT)
@@ -243,6 +287,18 @@ def test_a_device_without_an_entry_has_no_information(service: ControllerService
     assert listed["ledger"]["check"] is True
     assert listed["folder"]["images"] == 0
     assert listed["in_progress"] is None
+
+    # The broker says the same, and Home Assistant is offered nothing to press.
+    published = wait_for(
+        "the firmware of the light is on the broker",
+        lambda: (value := shared.published()).get("availability") == "no-information" and value,
+        60.0,
+    )
+    assert published["installed"]["version"] == 1
+    assert published["found"] is None
+    entity = wait_for("the light is announced to Home Assistant", shared.entity, 60.0)
+    assert entity["platform"] == "update"
+    assert "command_topic" not in entity and "payload_install" not in entity, f"a button without an update: {entity}"
 
 
 def test_an_update_file_of_the_folder_is_installed_on_request(service: ControllerService, shared: Shared) -> None:
@@ -334,3 +390,91 @@ def test_an_update_of_the_ledger_is_downloaded_and_installed_on_request(
     listed = api._ask("GET", "/updates")
     assert listed["in_progress"] is None
     assert [entry["installed"]["version"] for entry in listed["nodes"]] == [3]
+
+
+def test_an_update_is_installed_over_mqtt_only_as_the_version_that_was_found(
+    service: ControllerService, shared: Shared
+) -> None:
+    """What the button of Home Assistant sends installs the version found, and nothing else
+    on the broker installs anything."""
+    node = node_of(shared)
+    cli = CliOperator(service)
+    wait_installed(service, node, 3)
+    light_since = shared.light.mark()
+
+    # Somebody retains a request while the service is down, and it is for the version the
+    # service finds after its start: without the rule for retained messages it would install.
+    code, _, _ = service.terminate()
+    assert code == 0
+    shared.broker.publish(UPDATE_SET, "4", retain=True)
+    (shared.folder / "light-4.ota").write_bytes(shared.image(4).build())
+    service.start()
+    log = service.running()
+    log.wait_for(rf"WARN.*ignored the retained set on {re.escape(UPDATE_SET)}", 60.0)
+    shared.broker.publish(UPDATE_SET, "", retain=True)
+    wait_current(cli, node, SUBSCRIBED_TIMEOUT)
+    published = wait_for(
+        "version 4 is announced on the broker",
+        lambda: (value := shared.published()).get("availability") == "available" and value,
+        120.0,
+    )
+    assert published["found"]["version"] == 4
+    assert published["found"]["source"] == "folder"
+    assert published["in_progress"] is None
+    assert published["last"]["version"] == 3, f"the retained request was carried out: {published}"
+    assert "light-4.ota" not in json.dumps(published), "the name of a file is on the broker"
+
+    entity = wait_for(
+        "the button of Home Assistant names version 4",
+        lambda: (entity := shared.entity()).get("payload_install") == "4" and entity,
+        60.0,
+    )
+    assert entity["command_topic"] == UPDATE_SET
+
+    def refused(payload: str, reason: str) -> None:
+        since = log.mark()
+        shared.broker.publish(UPDATE_SET, payload)
+        log.wait_for(rf"WARN.*{re.escape(UPDATE_SET)} was not carried out: .*{reason}", 30.0, since=since)
+
+    refused("3", "version")
+    refused("5", "version")
+    refused(
+        json.dumps({"val": {"version": 4, "url": f"{shared.ledger.url}/files/4.ota"}}), "not the number of a version"
+    )
+    refused("INSTALL", "not the number of a version")
+    assert cli.expose(node, {"set": False})["set"] is False
+    refused("4", "read-only")
+    assert cli.expose(node, {"set": True})["set"] is True
+    state = status(service, node)
+    assert state["update"] is None and state["last"]["version"] == 3, f"a refused request began an update: {state}"
+    assert not shared.announced(light_since), "the device was told about an update"
+
+    # The button, as it is announced once the device takes `set` messages again.
+    entity = wait_for(
+        "the button of Home Assistant is back",
+        lambda: (entity := shared.entity()).get("payload_install") == "4" and entity,
+        60.0,
+    )
+    shared.broker.publish(entity["command_topic"], entity["payload_install"])
+    ended = wait_for(
+        "the broker says that version 4 is installed",
+        lambda: (
+            (value := shared.published()).get("in_progress") is None
+            and (value.get("last") or {}).get("version") == 4
+            and (value.get("installed") or {}).get("version") == 4
+            and value
+        ),
+        INSTALL_TIMEOUT,
+    )
+    assert ended["last"]["end"] == "updated", f"the update ended as {ended['last']}"
+    assert ended["last"]["from_version"] == 3
+    assert ended["found"] is None
+    shared.light.wait_for(APPLYING.format(version=4), 10.0, light_since)
+    shared.light.wait_for(ONLINE.format(version=4), 60.0, light_since)
+    wait_for(
+        "the button of Home Assistant is gone",
+        lambda: (entity := shared.entity()) and "payload_install" not in entity,
+        60.0,
+    )
+    assert wait_installed(service, node, 4)["last"]["end"] == "updated"
+    assert cache_files(service) == []
