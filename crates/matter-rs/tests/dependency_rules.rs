@@ -538,8 +538,9 @@ fn no_http_stack_without_feature() {
 
 /// The crates of the web UI that must never be linked into the service: the logic and the
 /// browser application are compiled to WebAssembly and embedded as a built bundle, and their
-/// dependencies with them.
-const BROWSER_SIDE: [&str; 8] = [
+/// dependencies with them. `qrcodegen`, which the browser application draws with, is not one
+/// of them: the service draws the pairing QR code into a terminal with it.
+const BROWSER_SIDE: [&str; 7] = [
     "matter-rs-ui-core",
     "matter-rs-ui-app",
     "leptos",
@@ -547,7 +548,6 @@ const BROWSER_SIDE: [&str; 8] = [
     "tachys",
     "web-sys",
     "js-sys",
-    "qrcodegen",
 ];
 
 /// The web UI is part of a build only with the feature `ui`, which is off by default. With it

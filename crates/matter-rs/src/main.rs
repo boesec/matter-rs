@@ -31,7 +31,7 @@ compile_error!(
 );
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write as _};
+use std::io::{self, IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -51,6 +51,7 @@ mod lent_radio;
 mod logging;
 #[cfg(all(feature = "mgmt-api", feature = "role-bridge"))]
 mod management;
+mod pairing_qr;
 #[cfg(feature = "ble")]
 mod pairing_state;
 #[cfg(feature = "role-bridge")]
@@ -64,7 +65,6 @@ use crate::identity::{ServiceEnvironment, node_identity};
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser, Subcommand};
 use matter_rs_config::{CONFIG_ENV, Error, Loaded, load, new_starter_config, resolve_config_path};
-use matter_rs_engine_rsmatter::pairing_info_for;
 
 /// Exit code of a command that failed.
 const EXIT_FAILURE: u8 = 1;
@@ -127,8 +127,8 @@ enum Command {
         path: Option<PathBuf>,
     },
     /// Print the pairing information of the node in a configuration file: the manual pairing
-    /// code, the QR code text and the discriminator. The codes encode the setup passcode and
-    /// are shown here and nowhere else.
+    /// code, the QR code text and the discriminator, and on a terminal the QR code as a
+    /// picture. The codes encode the setup passcode and are shown here and nowhere else.
     PairingInfo {
         /// The file to read. Without it, the configuration file path is used.
         #[arg(value_name = "PATH")]
@@ -1688,8 +1688,8 @@ const NO_PAIRING_CODE: &str = "the configuration has the verifier of the setup p
      (`[node.passcode_verifier]`) and not the passcode itself, so the pairing codes are not known \
      here; they are where the passcode was made, for example on the label of the device";
 
-/// Prints the pairing information of the configured node. This is the one place the pairing
-/// code and the QR text are shown; `validate` and the logs never print them.
+/// Prints the pairing information of the configured node, on a terminal with the QR code as a
+/// picture. This is the one place the pairing code and the QR text are shown; `validate` and the logs never print them.
 fn pairing_info(given: Option<PathBuf>) -> ExitCode {
     let path = match config_path(given) {
         Ok(path) => path,
@@ -1709,12 +1709,16 @@ fn pairing_info(given: Option<PathBuf>) -> ExitCode {
     }
     // The unique id, which comes from the state directory, does not enter the codes.
     let identity = node_identity(node, String::new());
-    match pairing_info_for(&identity) {
+    match service::pairing_codes(&loaded.config, &identity) {
         Ok(info) => {
             println!("configuration: {}", path.display());
             println!("discriminator: {}", info.discriminator);
             println!("manual pairing code: {}", info.manual_code.expose());
             println!("qr code text: {}", info.qr_text.expose());
+            let terminal = io::stdout().is_terminal();
+            if let Some(picture) = pairing_qr::picture(info.qr_text.expose(), terminal) {
+                print!("\n{picture}");
+            }
             ExitCode::SUCCESS
         }
         Err(error) => fail(&error_chain(&error)),

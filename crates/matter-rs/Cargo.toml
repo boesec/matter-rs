@@ -208,6 +208,8 @@ serde_json = { workspace = true, optional = true }
 if-addrs = { workspace = true, optional = true }
 clap = { workspace = true }
 getrandom = { workspace = true }
+# The modules of the pairing QR code, which `pairing-info` draws into a terminal.
+qrcodegen = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "macros", "sync", "time"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

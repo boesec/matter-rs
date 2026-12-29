@@ -17,13 +17,33 @@ host_wifi = "auto"   # the commissioner sets up the Wi-Fi of the machine
 
 | Key | What it does |
 |---|---|
-| `advertise` | While the commissioning window is open and the machine has no network, the node advertises over Bluetooth, and the QR code names Bluetooth. While the machine has a network the node does not advertise: it is found there |
+| `advertise` | While the commissioning window is open and the machine has no network, the node advertises over Bluetooth. While the machine has a network the node does not advertise: it is found there. The QR code says where to look, see [The pairing code](#the-pairing-code) |
 | `host_wifi` | `"off"` (default) leaves the network of the machine alone. `"auto"` uses the network service that runs the Wi-Fi of the machine: NetworkManager where it manages the Wi-Fi interface, `wpa_supplicant` otherwise, never both. `"network-manager"` and `"wpa-supplicant"` name one of the two |
 
 `advertise` without `host_wifi` is accepted with a warning: the node is found by radio and
 offers no network to set up, and a commissioner then looks for it on its own network and
 gives up. It is of use only where the machine gets its network in another way before it is
 paired.
+
+## The pairing code
+
+The text of the QR code names the ways to find the node, and a commissioner goes by it: a code
+that does not name Bluetooth makes a phone search the network for a machine that is on none.
+The 11 digits of the manual code have no room to say it.
+
+| Where the code comes from | What its QR code names |
+|---|---|
+| `matter-rs pairing-info` | Bluetooth beside the network when `advertise` is on, the `[bluetooth]` section is not switched off and the build can advertise (feature `ble`, on Linux), whether the machine has a network at that moment or not. So the code can be printed while the cable is still in |
+| The running service: web UI and management API | Bluetooth only while the machine has no network. A code read there while it has one does not name Bluetooth: do not keep it for pairing the machine without a network |
+
+A code that names Bluetooth also pairs over the network, with a commissioner that looks there.
+On a terminal `pairing-info` draws the QR code as well, so that the phone can scan it from the
+screen; into a pipe or a file it writes the text only. The picture is the pairing code: it
+stays in the scrollback of the terminal like the digits do.
+
+**Scan the QR code rather than type the digits.** Typing the 11 digits of a machine without a
+network was seen to fail once, with a Pixel and Google Home: the phone searched without end
+and never connected, less than 2 m away, although the digits were right.
 
 ## What it needs
 
@@ -48,7 +68,8 @@ paired.
 2. Add the two keys above to `/etc/matter-rs/config.toml` and check the file:
    `sudo matter-rs validate /etc/matter-rs/config.toml`.
 3. Print the pairing code, where nobody else reads it:
-   `sudo matter-rs pairing-info /etc/matter-rs/config.toml`.
+   `sudo matter-rs pairing-info /etc/matter-rs/config.toml`. Run it on a terminal, which shows
+   the QR code; keep the output, or a photo of the picture, for step 6.
 4. Start the service: `sudo systemctl start matter-rs`. It starts without a network: the unit
    waits only until NetworkManager has looked at its connections, a few seconds after a
    boot. (Where `systemd-networkd` runs as well and has an interface configured that gets no
@@ -56,8 +77,9 @@ paired.
 5. Take the machine off the cable. Within a few seconds the node advertises, as long as its
    commissioning window is open (15 minutes after the start of a node no ecosystem has paired;
    `sudo matter-rs commissioning open` opens it again).
-6. Pair it in the app of the ecosystem with the code of step 3, as a new device. The app asks
-   for the Wi-Fi network, or gives the one of the phone.
+6. Pair it in the app of the ecosystem as a new device, by scanning the QR code of step 3 (see
+   [The pairing code](#the-pairing-code)). The app asks for the Wi-Fi network, or gives the one
+   of the phone.
 
 What happens on a machine with NetworkManager (for `wpa_supplicant` see
 [below](#a-machine-with-wpa_supplicant)):

@@ -11,6 +11,10 @@ features or versions.
 - A commissioned bridge opens no commissioning window by itself. To add another ecosystem, open one
   with `matter-rs commissioning open` (see the README section on adding another controller and
   `matter-rs commissioning --help`), or use the ecosystem's own sharing feature.
+- On a terminal `matter-rs pairing-info` draws the QR code; scan it. For a machine that is
+  paired [over Bluetooth](pairing-over-bluetooth.md#the-pairing-code) this matters: only the QR
+  code says to look there, and typing the 11 digits was seen to fail once, with a Pixel and
+  Google Home.
 - Only one commissioning window can be open at a time. Close the bridge's own window
   (`matter-rs commissioning close`) before using an ecosystem's sharing feature.
 
