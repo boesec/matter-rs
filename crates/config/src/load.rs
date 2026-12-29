@@ -38,7 +38,7 @@ mod thread;
 pub use bluetooth::{BluetoothConfig, BluetoothProxyConfig};
 #[cfg(feature = "role-controller")]
 pub use controller::{
-    AttestationConfig, ControllerConfig, DclConfig, MAX_DCL_REFRESH, MIN_DCL_REFRESH,
+    AttestationConfig, ControllerConfig, DclConfig, MAX_DCL_REFRESH, MIN_DCL_REFRESH, UpdatesConfig,
 };
 #[cfg(feature = "bluetooth")]
 pub use controller::{MAX_WIFI_PASSWORD_LEN, MAX_WIFI_SSID_LEN, WifiConfig};

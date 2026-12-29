@@ -68,7 +68,9 @@ pub use error::Error;
 #[cfg(feature = "thread-radio")]
 pub use load::thread_radio_from_text;
 #[cfg(feature = "role-controller")]
-pub use load::{AttestationConfig, ControllerConfig, DclConfig, MAX_DCL_REFRESH, MIN_DCL_REFRESH};
+pub use load::{
+    AttestationConfig, ControllerConfig, DclConfig, MAX_DCL_REFRESH, MIN_DCL_REFRESH, UpdatesConfig,
+};
 #[cfg(feature = "bluetooth")]
 pub use load::{
     BluetoothConfig, BluetoothProxyConfig, MAX_WIFI_PASSWORD_LEN, MAX_WIFI_SSID_LEN, WifiConfig,
@@ -85,7 +87,8 @@ pub use matter_rs_thread_radio::RadioSettings;
 #[cfg(feature = "role-controller")]
 pub use model::{
     AttestationSection, ControllerSection, DEFAULT_DCL_REFRESH, DEFAULT_FABRIC_LABEL,
-    DEFAULT_MAX_NODES, DEFAULT_REPORT_INTERVAL, DclSection, MAX_FABRIC_LABEL_LEN,
+    DEFAULT_MAX_CACHE_SIZE, DEFAULT_MAX_IMAGE_SIZE, DEFAULT_MAX_NODES, DEFAULT_REPORT_INTERVAL,
+    DclSection, MAX_FABRIC_LABEL_LEN, UpdatesSection,
 };
 #[cfg(feature = "bluetooth")]
 pub use model::{BluetoothProxySection, BluetoothSection, HostWifiBackend, WifiSection};

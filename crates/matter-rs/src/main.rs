@@ -493,6 +493,8 @@ A device whose attestation is not accepted is not commissioned; the answer names
 
 `window open` opens a commissioning window on a device of the controller, so that another ecosystem can add it as well, and prints the pairing codes of that window: the manual code and the text of the QR code. They are made for this one window, are printed this once and are stored nowhere; the window closes by itself after 15 minutes (`--minutes`, 3 to 15) or with `window close`. `admins list` reads from the device which administrators it has, this controller among them; `admins remove` takes another one off the device after a confirmation that names it (`--yes` skips the question), and never the controller itself.
 
+`update list` shows for every node the version it runs and the firmware update that was found for it; `update check` asks the ledger of the Connectivity Standards Alliance and reads the folder of update files now. Nothing is installed by itself: `update install NODE --version NUMBER` installs the update found for one node, and only then is its file downloaded; the version is named so that nothing else is installed than what was looked at. It prints the steps and ends with 0 when the device runs the new version. There is one update at a time. `update cancel` ends it, until the device was told to apply it. `update status` shows what is in progress and how the last update of a node ended. Where updates come from is configured in `[controller.updates]`.
+
 `radio open` lets a machine lend its Bluetooth radio to a controller that has none where the new device is: a laptop or a small board next to the device runs `matter-ble-proxy` (from PyPI) with the address this command prints, and `discover` and `commission --over bluetooth` then go through that machine's radio. The address ends in a secret made for this opening; it is printed this once, stored nowhere, and worth nothing after 15 minutes (`--minutes`, 1 to 60), after `radio close`, after another `radio open` and after a restart of the service. A machine that is in stays connected until `radio close`. It needs `[bluetooth.proxy]` in the configuration and a build with the Cargo feature `ble-proxy`.
 
 How it works: `matter-rs run` in controller mode listens on the Unix socket control.sock in its state directory, which only the user of the service and root can open. Run the command as one of them. The state directory is taken from the configuration file; name it with --state-dir when the command's environment differs from the service's. The management API offers the same operations under /api/v1/controller.
@@ -632,6 +634,54 @@ enum NodesCommand {
     Radio {
         #[command(subcommand)]
         command: NodeRadioCommand,
+    },
+    /// Find firmware updates for the nodes and install one.
+    Update {
+        #[command(subcommand)]
+        command: NodeUpdateCommand,
+    },
+}
+
+#[cfg(feature = "role-controller")]
+#[derive(Debug, Subcommand)]
+enum NodeUpdateCommand {
+    /// List the nodes with the version each runs and the update that was found for it,
+    /// and say what the ledger and the folder of update files gave.
+    List,
+    /// Ask the ledger and read the folder of update files now, for one node or for all.
+    /// Nothing is downloaded and nothing is installed.
+    Check {
+        /// The node id; every node without it.
+        #[arg(value_name = "NODE")]
+        node: Option<u64>,
+    },
+    /// Print the update of one node: what was found, what is in progress, how the last
+    /// update ended.
+    Status {
+        /// The node id.
+        #[arg(value_name = "NODE")]
+        node: u64,
+    },
+    /// Install the update that was found for a node. The version is named, so that nothing
+    /// else is installed than what was looked at; it is refused unless it is the version
+    /// found. The steps are printed as they happen.
+    Install {
+        /// The node id.
+        #[arg(value_name = "NODE")]
+        node: u64,
+        /// The version to install: the number `update list` prints.
+        #[arg(long, value_name = "NUMBER")]
+        version: u32,
+        /// Start the update and do not follow it.
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// Cancel the update of a node. Once the device was told to apply the update, it
+    /// cannot be cancelled any more.
+    Cancel {
+        /// The node id.
+        #[arg(value_name = "NODE")]
+        node: u64,
     },
 }
 
@@ -1358,6 +1408,30 @@ fn nodes(
         NodesCommand::Radio {
             command: NodeRadioCommand::Close,
         } => Action::Ask(Request::RadioClose),
+        NodesCommand::Update {
+            command: NodeUpdateCommand::List,
+        } => Action::Ask(Request::Updates),
+        NodesCommand::Update {
+            command: NodeUpdateCommand::Check { node },
+        } => Action::Ask(Request::UpdateCheck(node)),
+        NodesCommand::Update {
+            command: NodeUpdateCommand::Status { node },
+        } => Action::Ask(Request::UpdateStatus(node)),
+        NodesCommand::Update {
+            command:
+                NodeUpdateCommand::Install {
+                    node,
+                    version,
+                    no_wait,
+                },
+        } => Action::Install {
+            node,
+            version,
+            wait: !no_wait,
+        },
+        NodesCommand::Update {
+            command: NodeUpdateCommand::Cancel { node },
+        } => Action::Ask(Request::UpdateCancel(node)),
         NodesCommand::Admins {
             command: NodeAdminsCommand::List { node },
         } => Action::Ask(Request::Admins(node)),
@@ -1733,6 +1807,55 @@ mod tests {
             help.contains("15 where the service searches over Bluetooth, 5 for the network"),
             "{help}"
         );
+    }
+
+    #[cfg(feature = "role-controller")]
+    #[test]
+    fn an_installation_names_its_node_and_its_version() {
+        use clap::Parser as _;
+
+        let update = |arguments: &[&str]| {
+            let line = ["matter-rs", "nodes", "update"].iter().chain(arguments);
+            Cli::try_parse_from(line).map(|cli| match cli.command {
+                super::Command::Nodes {
+                    command: super::NodesCommand::Update { command },
+                    ..
+                } => command,
+                _ => panic!("no update"),
+            })
+        };
+        assert!(matches!(
+            update(&["install", "5", "--version", "6650"]),
+            Ok(super::NodeUpdateCommand::Install {
+                node: 5,
+                version: 6650,
+                no_wait: false
+            })
+        ));
+        // Never "the newest" and never "every node".
+        assert!(update(&["install", "5"]).is_err());
+        assert!(update(&["install", "--version", "6650"]).is_err());
+        assert!(update(&["install", "5", "--version", "latest"]).is_err());
+        assert!(matches!(
+            update(&["check"]),
+            Ok(super::NodeUpdateCommand::Check { node: None })
+        ));
+        assert!(matches!(
+            update(&["check", "5"]),
+            Ok(super::NodeUpdateCommand::Check { node: Some(5) })
+        ));
+        assert!(matches!(
+            update(&["list"]),
+            Ok(super::NodeUpdateCommand::List)
+        ));
+        assert!(matches!(
+            update(&["status", "5"]),
+            Ok(super::NodeUpdateCommand::Status { node: 5 })
+        ));
+        assert!(matches!(
+            update(&["cancel", "5"]),
+            Ok(super::NodeUpdateCommand::Cancel { node: 5 })
+        ));
     }
 
     #[test]

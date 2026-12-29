@@ -2563,6 +2563,7 @@ dependencies = [
 name = "matter-rs-paa"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
  "log",
  "matter-rs-engine",
  "reqwest",

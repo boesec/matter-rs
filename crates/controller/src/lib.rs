@@ -37,6 +37,10 @@
 //! - **Other administrators** ([`admin`]): what removing another administrator from a device
 //!   needs before the device is told: a confirmation that names the entry by more than its
 //!   index, a list read just now, and that the entry is not the controller's own.
+//! - **Firmware updates** ([`updates`]): which update there is for a device, from what the
+//!   ledger lists for its product and what the operator's folder holds: every newer version
+//!   that applies is looked at, the folder wins for the same version, and a product nobody
+//!   says anything about is never called up to date.
 //! - **Groups** ([`groups`], Cargo feature `groups`): groups of endpoints of the
 //!   controller's nodes that one message switches: what every member device is to have
 //!   against what it was given, the steps that give and take it, and the record of both.
@@ -92,6 +96,7 @@ pub mod registry;
 pub mod subscription;
 #[cfg(feature = "thread")]
 pub mod thread;
+pub mod updates;
 
 pub use admin::AdminConfirmation;
 pub use error::Error;

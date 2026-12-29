@@ -450,6 +450,7 @@ mod tests {
                     wifi: None,
                     #[cfg(feature = "ble-proxy")]
                     lent: None,
+                    updates: crate::controller::updates::Settings::off(),
                     threads: crate::controller::Threads::Disabled,
                 },
                 None,

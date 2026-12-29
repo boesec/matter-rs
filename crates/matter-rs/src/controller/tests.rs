@@ -75,6 +75,7 @@ fn settings(max_nodes: usize, policy: AttestationPolicy) -> Settings {
         policy,
         radio: Radio::Disabled,
         wifi: None,
+        updates: super::updates::Settings::off(),
         #[cfg(feature = "ble-proxy")]
         lent: None,
         threads: super::Threads::Disabled,
@@ -1594,3 +1595,4 @@ mod outward;
 mod thread;
 #[cfg(all(feature = "thread-radio", target_os = "linux"))]
 mod thread_radio;
+mod updates;

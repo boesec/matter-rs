@@ -831,6 +831,10 @@
         "wifi": {
           "description": "The Wi-Fi network devices are given that are commissioned over Bluetooth, unless a\ncommissioning names its own. Needs a build with the Cargo feature `ble`. Changing it\ntakes a restart.",
           "$ref": "#/$defs/WifiSection"
+        },
+        "updates": {
+          "$ref": "#/$defs/UpdatesSection",
+          "description": "Firmware updates for the devices of the controller: where they are looked for."
         }
       },
       "description": "The controller role."
@@ -899,6 +903,54 @@
         "ssid"
       ],
       "description": "The Wi-Fi network a device is given when it is commissioned over Bluetooth and no other\nnetwork is named for that commissioning.\n\nA device that is not on a network yet needs one to be reached after its commissioning: the\ncontroller hands it the name and the password over the encrypted Bluetooth session. A\ndevice that is on the network already, or has a cable, is given nothing."
+    },
+    "UpdatesSection": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "check": {
+          "type": "boolean",
+          "description": "Ask the ledger which software versions there are for the products of the controller's\ndevices. The requests name vendor id, product id and version, nothing of the\ninstallation. With `false` the ledger is never asked for updates and no file is\ndownloaded; `dir` works as before.",
+          "default": true
+        },
+        "refresh": {
+          "type": "string",
+          "description": "How often the ledger is asked again: a whole number with a unit, `m` (minutes), `h`\n(hours) or `d` (days), such as `\"12h\"`; from `\"1h\"` to `\"30d\"`.",
+          "default": "24h"
+        },
+        "testnet": {
+          "type": "boolean",
+          "description": "Also ask the test ledger (`TestNet`), where vendors enter development devices. For\ndevelopment only: what is entered there is not what vendors release.",
+          "default": false
+        },
+        "ledger_url": {
+          "type": "string",
+          "description": "Ask a ledger at this address instead of the public ones: a stand-in, for tests. An\n`https://` address, or `http://` on the loopback interface (`127.0.0.1`, `[::1]`,\n`localhost`), without credentials, query or fragment. Whoever answers there decides\nwhich files are offered to your devices.",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "dir": {
+          "type": "string",
+          "description": "A folder with update files (`*.ota`, the Matter OTA image format). Each file says in\nits header which product and version it is for; a file that cannot be read is named in\nthe state of the updates and skipped. Files that are added are found within a minute,\nwithout a restart. The service only reads here: it never changes or deletes a file. For\nthe same version the file of the folder is used, not the one of the ledger. A relative\npath is relative to the directory of the configuration file."
+        },
+        "max_image_size": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 1,
+          "maximum": 4096,
+          "description": "The largest update file that is downloaded or taken from `dir`, in megabytes\n(1,000,000 bytes). A larger file is not offered, and the state says why.",
+          "default": 256
+        },
+        "max_cache_size": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 1,
+          "maximum": 16384,
+          "description": "The most space the service's own copies of update files take in the state directory,\nin megabytes; at least `max_image_size`. A file is copied there while it is installed\nand deleted afterwards.",
+          "default": 512
+        }
+      },
+      "description": "Firmware updates for the devices of the controller.\n\nThe controller looks for updates in two places. Vendors may enter their software versions\nand an update file for each in the Distributed Compliance Ledger; the controller asks it\nfor the products of its devices when it starts and then once per `refresh`. And `dir` is a\nfolder of update files of your own, which needs no internet. Nothing is ever installed by\nitself: an update is installed when it is asked for, for one device and one version\n(`matter-rs nodes update install`), and only then is a file downloaded. Changing any key\ntakes a restart."
     },
     "BluetoothSection": {
       "type": "object",

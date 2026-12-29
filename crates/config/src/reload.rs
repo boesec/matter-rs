@@ -21,7 +21,8 @@ use crate::load::Config;
 /// for `management.token_file` as well, `node.passcode_verifier` for every key of that table,
 /// `node.attestation` for every key of that table and the content of the files it names,
 /// `bridge.enabled` for the presence of the section, `controller.attestation` for every key of
-/// that table and its `dcl` table, `controller.wifi` for both keys of that table, and
+/// that table and its `dcl` table, `controller.wifi` for both keys of that table,
+/// `controller.updates` for every key of that table, and
 /// `bluetooth.enabled` for the presence of the section, `thread.enabled` for the presence
 /// of that one, and `thread.radio` for every key of that table.
 pub const RESTART_ONLY_KEYS: &[&str] = &[
@@ -60,6 +61,7 @@ pub const RESTART_ONLY_KEYS: &[&str] = &[
     "controller.fabric_label",
     "controller.attestation",
     "controller.wifi",
+    "controller.updates",
     "bluetooth.enabled",
     "bluetooth.adapter",
     "bluetooth.advertise",
@@ -169,7 +171,7 @@ fn restart_required(running: &Config, new: &Config) -> Vec<&'static str> {
     let both = management_a.zip(management_b);
     // A section that is absent is the defaults.
     #[cfg(feature = "role-controller")]
-    let (max_nodes, report_interval, fabric_label, attestation) = {
+    let (max_nodes, report_interval, fabric_label, attestation, updates) = {
         let a = running.controller.clone().unwrap_or_default();
         let b = new.controller.clone().unwrap_or_default();
         (
@@ -177,11 +179,13 @@ fn restart_required(running: &Config, new: &Config) -> Vec<&'static str> {
             a.report_interval != b.report_interval,
             a.fabric_label != b.fabric_label,
             a.attestation != b.attestation,
+            a.updates != b.updates,
         )
     };
     // Without the controller role the section is refused, so there is nothing to compare.
     #[cfg(not(feature = "role-controller"))]
-    let (max_nodes, report_interval, fabric_label, attestation) = (false, false, false, false);
+    let (max_nodes, report_interval, fabric_label, attestation, updates) =
+        (false, false, false, false, false);
     // Without Bluetooth the section and the table are refused, so there is nothing to compare.
     #[cfg(feature = "bluetooth")]
     let bluetooth_host_wifi = {
@@ -224,7 +228,7 @@ fn restart_required(running: &Config, new: &Config) -> Vec<&'static str> {
     // Without the feature the table is refused, so there is nothing to compare.
     #[cfg(not(feature = "thread-radio"))]
     let thread_radio = false;
-    let differs: [(&'static str, bool); 42] = [
+    let differs: [(&'static str, bool); 43] = [
         ("mode", running.mode != new.mode),
         ("node.vendor_id", a.vendor_id != b.vendor_id),
         ("node.product_id", a.product_id != b.product_id),
@@ -297,6 +301,7 @@ fn restart_required(running: &Config, new: &Config) -> Vec<&'static str> {
         ("controller.fabric_label", fabric_label),
         ("controller.attestation", attestation),
         ("controller.wifi", wifi),
+        ("controller.updates", updates),
         ("bluetooth.enabled", bluetooth_enabled),
         ("bluetooth.adapter", bluetooth_adapter),
         ("bluetooth.advertise", bluetooth_advertise),
@@ -665,7 +670,8 @@ mod tests {
             format!(
                 "{new}[controller]\nmax_nodes = 5\nreport_interval = 60\n\
                  fabric_label = \"other\"\n\
-                 [controller.attestation]\naccept = [\"unknown-root\"]\n"
+                 [controller.attestation]\naccept = [\"unknown-root\"]\n\
+                 [controller.updates]\ncheck = false\n"
             )
         } else {
             new

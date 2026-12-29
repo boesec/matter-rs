@@ -138,7 +138,7 @@ Every error has the same shape; `error` is a stable code, `message` is for peopl
 | `401` | `unauthorized` |
 | `403` | `token_required`, `not_local`, `host_not_allowed` |
 | `404`, `405` | `not_found`, `no_devices_file` (the configuration names none), `method_not_allowed`, `pairing_code_unknown`, `unknown_node`, `unknown_commissioning`, `unknown_admin`, `unknown_group`, `unknown_member` |
-| `409` | `radio_not_enabled` (no lent Bluetooth radios are accepted), `no_free_fabric` (no place for a further fabric), `reload_refused` (the reloaded file needs more endpoints than the node runs with), `not_controller_mode`, `commissioning_in_progress`, `too_many_nodes`, `window_already_open`, `no_window_open`, `own_fabric`, `admin_changed`, `topic_taken` (another node, or another group, has the topic name), `too_many_groups`, `group_full`, `groups_not_enabled` (the record of the groups cannot be read), `thread_network_changed` (the Thread radio is on another network than the one that is to be left) |
+| `409` | `radio_not_enabled` (no lent Bluetooth radios are accepted), `no_free_fabric` (no place for a further fabric), `reload_refused` (the reloaded file needs more endpoints than the node runs with), `not_controller_mode`, `commissioning_in_progress`, `too_many_nodes`, `window_already_open`, `no_window_open`, `own_fabric`, `admin_changed`, `topic_taken` (another node, or another group, has the topic name), `too_many_groups`, `group_full`, `groups_not_enabled` (the record of the groups cannot be read), `thread_network_changed` (the Thread radio is on another network than the one that is to be left), `update_not_found` (the version is not the firmware update found for the node), `update_in_progress` (there is one firmware update at a time), `no_update` (no update of the node is in progress), `update_not_cancellable` (the device was told to apply its update already) |
 | `412` | `config_changed`, `devices_file_changed`, `exposure_changed` (the answer carries the current `ETag`) |
 | `413` | `body_too_large` |
 | `422` | `invalid_config`, `invalid_devices_file` (with `diagnostics`), `invalid_pairing_code`, `network_credentials_missing` (a device needs a network and none was given), `no_groups_cluster` (the endpoint serves no groups) |
@@ -404,6 +404,11 @@ build without the feature has no such routes (`404`).
 | `DELETE /controller/nodes/{node}` | Removes the node; the query `wait_s` (default 30, 0 to 300) says how many seconds the answer may wait; `0` only starts the removal. `200` when it is gone, `202` while the device is still being told. Always needs the token |
 | `POST /controller/nodes/{node}/window` | Body (optional): `{"minutes": 15}` (3 to 15). Opens a commissioning window on the device and answers its pairing codes, `manual_code` and `qr_text`, this once. Always needs the token |
 | `DELETE /controller/nodes/{node}/window` | Closes the window that is open on the device. Always needs the token |
+| `GET /controller/updates` | The firmware updates of every node: `nodes` (each as the route below answers it), `in_progress` (the node whose update is in progress), `ledger` (`check`, `ledgers`, `refresh_s`, `last_check` with `time` and `error`), `folder` (`path`, `images`, `problems` with `file` and `problem`, `error`; `null` when none is configured) and `limits`. Always needs the token |
+| `POST /controller/updates/check` | Body (optional): `{"node": <id>}`. Asks the ledger and reads the folder of update files now, for that node or for every node; nothing is downloaded or installed. Answers that node, or everything. Always needs the token |
+| `GET /controller/nodes/{node}/update` | The firmware of one node: `installed` (`version`, `version_string`), `updatable`, `availability`, `found` (`version`, `version_string`, `source`, `ledger`, `file`, `size`, `release_notes`), `newer`, `checked`, `known_since`, `update` (the one in progress: `version`, `source`, `step`, `started`, `cancellable`, `download`, `transfer`, `waiting`) and `last` (how the last one ended: `version`, `source`, `from_version`, `started`, `ended`, `end`, `message`, `fault`, `runs`). Always needs the token |
+| `POST /controller/nodes/{node}/update` | Body: `{"version": <number>}`. Installs the update that was found for the node; the version is the confirmation. `202` when the update has begun, with the node. Always needs the token |
+| `DELETE /controller/nodes/{node}/update` | Cancels the update of the node and answers the node afterwards. Always needs the token |
 | `GET /controller/nodes/{node}/admins` | The administrators the device has now: `fabric_index`, `vendor_id`, `fabric_id`, `node_id`, `label`, `root_public_key`, and `ours` for the controller's own entry. Always needs the token |
 | `DELETE /controller/nodes/{node}/admins/{fabric_index}?vendor_id=..&fabric_id=..` | Removes another administrator from the device; the query repeats the entry's vendor id and fabric id as the confirmation. Always needs the token |
 | `POST /controller/discover` | Body (optional): `{"window_s": 5, "over": "network" \| "bluetooth" \| "both", "discriminator": ..., "vendor_id": ..., "product_id": ...}`. The commissionable devices that announced themselves within the window, each with its `medium` (`network` or `bluetooth`). `window_s` is 1 to 60; without it the service listens for 15 seconds when it searches over Bluetooth, alone or next to the network, and for 5 when it searches the network only (`"over": "network"`, or Bluetooth not built, not switched on or not usable right now). The answer's `window_s` says how long it listened, so a client should allow for that before it gives up. `over` says where it really looked and `not_searched` what it left out (see below). A window under 1.5 s asks the network only once and can miss a device that is there (see [Searching](controller.md#searching)). Always needs the token |
@@ -493,6 +498,23 @@ build without the feature has no such routes (`404`).
   (`409 window_already_open`, also for a window another administrator opened); closing where
   none is open is `409 no_window_open`. A device that does not answer is
   `504 node_unreachable`, one that refuses `502 device_refused`.
+- **Firmware updates.** The [controller guide](controller.md#firmware-updates) says where
+  updates come from and what the service contacts for them. `availability` is `available`
+  (`found` can be installed), `up-to-date`, `newer-without-file` (the ledger lists a newer
+  version that cannot be installed; `newer` says which and why), `no-information` (no entry in
+  the ledger, or the ledger is not asked: this does not mean the device is current), `unknown`
+  or `not-supported` (the device takes no updates over Matter). What is not known is `null`.
+  An installation names one node and the version that `found` shows for it now
+  (`409 update_not_found` for anything else); there is one update at a time, and a further
+  request is refused, not queued (`409 update_in_progress`, with `node` and `version` of the
+  one in progress). The `POST` answers when the update has begun: follow it with the `GET`,
+  whose `update.step` goes from `downloading` or `copying` over `starting` to the device's
+  steps (`checking`, `announcing`, `waiting-for-query`, `offered`, `transferring`,
+  `transferred`, `applying`), and whose `last.end` is `updated` or says why not. There is no
+  event stream. The `DELETE` cancels until the device was told to apply the image
+  (`409 update_not_cancellable` afterwards, `409 no_update` when none is in progress). An
+  update the service was stopped in ends as `interrupted`, and `installed` shows what the
+  device runs then; the last result of a node stays until the node is removed.
 - **Other administrators.** The list is read from the device for every request. `fabric_id` and
   `node_id` are 16 hexadecimal digits, because they are 64-bit numbers; what a device does not
   say is `null`. A removal names the entry by its `fabric_index` and must repeat its `vendor_id`

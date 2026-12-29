@@ -13,6 +13,8 @@
 //!   ([`actor`]), which also runs the one commissioning there is at a time.
 //! - [`trust`] wires in the attestation trust roots: the configured directory, the cache
 //!   and the ledger, fetched without delaying the node.
+//! - [`updates`] finds firmware updates for the nodes, in the ledger and in a folder of the
+//!   operator, and installs one when it is asked for.
 //! - [`Host`] starts and stops the lot.
 //! - `outward` shows the nodes to the adapters (the picture the MQTT adapter mirrors) and
 //!   carries out what they ask the devices for; [`bridged`] is the built-in adapter that
@@ -100,6 +102,7 @@ mod tests;
 #[cfg(feature = "thread")]
 pub(crate) mod thread;
 pub(crate) mod trust;
+pub(crate) mod updates;
 mod view;
 
 /// The controller's own node id on its fabric.
@@ -152,6 +155,8 @@ pub(crate) struct Settings {
     /// The Wi-Fi network a device found over Bluetooth is given when its commissioning
     /// names none. Its `Debug` output shows neither the name nor the password.
     pub(crate) wifi: Option<NetworkCredentials>,
+    /// Where firmware updates for the nodes are looked for, and the limits.
+    pub(crate) updates: updates::Settings,
     /// The radios other machines lend, where the configuration accepts them.
     #[cfg(feature = "ble-proxy")]
     pub(crate) lent: Option<crate::lent_radio::LentRadios>,
@@ -582,6 +587,8 @@ enum Op {
     Node(u64, oneshot::Sender<Result<Value, Failure>>),
     /// Whether the registry has the node.
     Known(u64, oneshot::Sender<bool>),
+    /// What every node is and runs, for the firmware updates.
+    Firmware(oneshot::Sender<Vec<updates::NodeFacts>>),
     Commission {
         code: Secret<String>,
         label: Option<String>,
@@ -705,6 +712,8 @@ pub(crate) struct ControllerService {
     /// Where commands for groups leave from; none without a controller.
     #[cfg_attr(not(feature = "groups"), allow(dead_code, reason = "used with groups"))]
     groups: Option<Arc<groups::Sender>>,
+    /// The firmware updates of the nodes; none without a controller.
+    updates: Option<Arc<updates::Updates>>,
     /// Reads what the node does about being paired over Bluetooth; empty where the
     /// configuration does not make it advertise.
     #[cfg(feature = "ble")]
@@ -738,6 +747,19 @@ impl ControllerService {
                 "the controller did not answer in time",
             )),
         }
+    }
+
+    /// What every node is and runs, as the registry has it now.
+    async fn firmware(&self) -> Result<Vec<updates::NodeFacts>, Failure> {
+        self.ask(Op::Firmware).await
+    }
+
+    /// The firmware updates of a controller that runs.
+    fn updates(&self) -> Result<&Arc<updates::Updates>, Failure> {
+        if let Some(refusal) = self.shared.refusal() {
+            return Err(refusal);
+        }
+        self.updates.as_ref().ok_or_else(stopping)
     }
 
     /// Serves one request.
@@ -859,6 +881,13 @@ impl ControllerService {
             Request::RadioOpen { minutes } => self.lend(Some(minutes)),
             Request::RadioClose => self.lend(None),
             Request::Admins(node) => self.admins(node).await,
+            Request::Updates => self.updates()?.list(self).await,
+            Request::UpdateCheck(node) => self.updates()?.check(self, node).await,
+            Request::UpdateStatus(node) => self.updates()?.status(self, node).await,
+            Request::UpdateInstall { node, version } => {
+                self.updates()?.install(self, node, version).await
+            }
+            Request::UpdateCancel(node) => self.updates()?.cancel(self, node).await,
             // Answered above.
             Request::ThreadNetworks
             | Request::ThreadNetwork(_)
@@ -1613,6 +1642,8 @@ pub(crate) struct Host {
     service: ControllerService,
     stop: Option<oneshot::Sender<()>>,
     actor: Option<JoinHandle<()>>,
+    /// What keeps the findings of firmware updates current, where something is looked at.
+    finding: Option<JoinHandle<()>>,
 }
 
 impl Host {
@@ -1661,9 +1692,16 @@ impl Host {
         let (changes, commissioning) = watch::channel(None);
         let (stop, stopped) = oneshot::channel();
         let groups = groups::Sender::new(Arc::clone(&controller));
+        let updates = updates::Updates::load(
+            shared.settings.updates.clone(),
+            Arc::clone(&storage),
+            Arc::clone(&controller),
+        );
+        let looks = shared.settings.updates.check || shared.settings.updates.dir.is_some();
         let actor = tokio::spawn(actor::run(actor::Parts {
             controller: Arc::clone(&controller),
             storage,
+            updates: Arc::clone(&updates),
             shared: Arc::clone(&shared),
             ops: received,
             commissioning: changes,
@@ -1671,19 +1709,24 @@ impl Host {
             outward,
             groups: Arc::clone(&groups),
         }));
+        let service = ControllerService {
+            shared,
+            ops,
+            commissioning,
+            controller: Some(controller),
+            discoveries: Arc::new(Semaphore::new(DISCOVERIES)),
+            groups: Some(groups),
+            updates: Some(Arc::clone(&updates)),
+            #[cfg(feature = "ble")]
+            pairing: Arc::default(),
+        };
+        // Without a ledger and without a folder there is nothing to keep current.
+        let finding = looks.then(|| tokio::spawn(updates.run(service.clone())));
         Self {
-            service: ControllerService {
-                shared,
-                ops,
-                commissioning,
-                controller: Some(controller),
-                discoveries: Arc::new(Semaphore::new(DISCOVERIES)),
-                groups: Some(groups),
-                #[cfg(feature = "ble")]
-                pairing: Arc::default(),
-            },
+            service,
             stop: Some(stop),
             actor: Some(actor),
+            finding,
         }
     }
 
@@ -1711,11 +1754,13 @@ impl Host {
                 controller: None,
                 discoveries: Arc::new(Semaphore::new(DISCOVERIES)),
                 groups: None,
+                updates: None,
                 #[cfg(feature = "ble")]
                 pairing: Arc::default(),
             },
             stop: None,
             actor: None,
+            finding: None,
         }
     }
 
@@ -1733,6 +1778,10 @@ impl Host {
             if health.phase == Phase::Running {
                 health.phase = Phase::Stopping;
             }
+        }
+        if let Some(finding) = self.finding.take() {
+            finding.abort();
+            let _ = finding.await;
         }
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
@@ -1849,6 +1898,7 @@ pub(crate) async fn start(
         }),
         #[cfg(not(any(feature = "ble", feature = "ble-proxy")))]
         wifi: None,
+        updates: updates::Settings::configured(&section.updates, state_dir),
         #[cfg(feature = "ble-proxy")]
         lent,
         #[cfg(feature = "thread")]

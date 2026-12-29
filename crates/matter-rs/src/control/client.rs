@@ -122,6 +122,15 @@ pub(crate) enum Action {
         /// Do not ask.
         yes: bool,
     },
+    /// A firmware update of a node; with `wait` it is followed until it has ended.
+    Install {
+        /// The node.
+        node: u64,
+        /// The version to install.
+        version: u32,
+        /// Whether to follow the update until it has ended.
+        wait: bool,
+    },
     /// The removal of another administrator from a node; it is still to be confirmed.
     RemoveAdmin {
         /// The node.
@@ -312,6 +321,42 @@ pub(crate) fn run(
                 }
                 request
             }
+            Action::Install {
+                node,
+                version,
+                wait,
+            } => {
+                let request = Request::UpdateInstall { node, version };
+                if wait {
+                    let mut open = Connection::open(&state_dir).await?;
+                    let mut state = match open.ask(&request, json).await {
+                        Ok(begun) => begun,
+                        Err(failure) => return Ok((request, Err(failure))),
+                    };
+                    if !json {
+                        eprintln!(
+                            "the update goes on when this command is stopped; `matter-rs nodes \
+                             update cancel {node}` cancels it"
+                        );
+                    }
+                    // Followed by asking: the update is the service's, not this command's.
+                    let mut shown_step = String::new();
+                    while !state["update"].is_null() {
+                        let step = update_progress(&state["update"]);
+                        if !json && step != shown_step {
+                            eprintln!("{}", lines(&step));
+                            shown_step = step;
+                        }
+                        tokio::time::sleep(INSTALL_POLL).await;
+                        state = match open.ask(&Request::UpdateStatus(node), json).await {
+                            Ok(state) => state,
+                            Err(failure) => return Ok((request, Err(failure))),
+                        };
+                    }
+                    return Ok((request, Ok(state)));
+                }
+                request
+            }
             Action::RemoveAdmin {
                 node,
                 fabric_index,
@@ -360,6 +405,10 @@ pub(crate) fn run(
                 println!("{}", json_line(&answer));
             } else {
                 print!("{}", lines(&render(&request, &answer)));
+            }
+            // An update that was followed to its end and did not update the device.
+            if matches!(request, Request::UpdateInstall { .. }) && update_failed(&answer) {
+                return ExitCode::from(EXIT_FAILURE);
             }
             ExitCode::SUCCESS
         }
@@ -1186,6 +1235,11 @@ fn render(request: &Request, answer: &Value) -> String {
             answer["disconnected"]
         ),
         Request::Admins(_) => render_admins(answer),
+        Request::Updates | Request::UpdateCheck(None) => render_updates(answer),
+        Request::UpdateCheck(Some(_))
+        | Request::UpdateStatus(_)
+        | Request::UpdateInstall { .. }
+        | Request::UpdateCancel(_) => render_update(answer),
         Request::ThreadNetworks => render_thread_networks(answer),
         Request::ThreadNetwork(_) => render_thread_network(answer),
         Request::ThreadImport { .. } => format!(
@@ -1291,6 +1345,234 @@ fn render(request: &Request, answer: &Value) -> String {
             )
         }
     }
+}
+
+/// How often an update that is followed is asked for.
+const INSTALL_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether the answer to an installation is an update that has ended without updating the
+/// device. An update that is still in progress has not failed.
+fn update_failed(node: &Value) -> bool {
+    node["update"].is_null() && node["last"]["end"] != "updated"
+}
+
+/// A version as people read it: the number, and the vendor's text for it where there is one.
+fn version_words(version: &Value, version_string: &Value) -> String {
+    match (version, version_string.as_str()) {
+        (Value::Null, _) => String::from("-"),
+        (version, Some(name)) => format!("{version} ({})", shown(name)),
+        (version, None) => version.to_string(),
+    }
+}
+
+/// Where an update that was found comes from.
+fn found_source(found: &Value) -> String {
+    match found["source"].as_str() {
+        Some("folder") => format!("folder, file {}", text(&found["file"])),
+        Some("ledger") => format!("ledger {}", text(&found["ledger"])),
+        _ => text(&found["source"]),
+    }
+}
+
+/// Where an update in progress is, in one line.
+fn update_progress(update: &Value) -> String {
+    let mut out = format!(
+        "update to version {}: {}",
+        update["version"],
+        text(&update["step"])
+    );
+    let amount = match update["step"].as_str() {
+        Some("downloading" | "copying") => &update["download"],
+        _ => &update["transfer"],
+    };
+    if amount.is_object() && update["step"] != "applying" {
+        out.push_str(&format!(", {} of {} bytes", amount["done"], amount["size"]));
+    }
+    if let Some(waiting) = update["waiting"].as_str() {
+        out.push_str(&format!("; the device says it is {}", shown(waiting)));
+    }
+    out
+}
+
+/// What there is for a node, in a few words for a table.
+fn availability_words(node: &Value) -> String {
+    match node["availability"].as_str() {
+        Some("available") => {
+            version_words(&node["found"]["version"], &node["found"]["version_string"])
+        }
+        Some("up-to-date") => String::from("up to date"),
+        Some("no-information") => String::from("no information"),
+        Some("newer-without-file") => {
+            format!("{} is listed, no file", node["newer"]["version"])
+        }
+        Some("not-supported") => String::from("takes no updates"),
+        Some("unknown") => String::from("not known"),
+        _ => text(&node["availability"]),
+    }
+}
+
+/// The firmware updates of every node.
+fn render_updates(answer: &Value) -> String {
+    let nodes = answer["nodes"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut out = if nodes.is_empty() {
+        String::from("no nodes; `matter-rs nodes commission` adds a device\n")
+    } else {
+        let rows: Vec<Vec<String>> = nodes
+            .iter()
+            .map(|node| {
+                vec![
+                    text(&node["node"]),
+                    version_words(
+                        &node["installed"]["version"],
+                        &node["installed"]["version_string"],
+                    ),
+                    availability_words(node),
+                    if node["found"].is_object() {
+                        found_source(&node["found"])
+                    } else {
+                        String::from("-")
+                    },
+                    if node["update"].is_object() {
+                        text(&node["update"]["step"])
+                    } else {
+                        text(&node["last"]["end"])
+                    },
+                    text(&node["label"]),
+                ]
+            })
+            .collect();
+        table(
+            &["NODE", "INSTALLED", "UPDATE", "SOURCE", "LAST", "LABEL"],
+            &rows,
+        )
+    };
+    let ledger = &answer["ledger"];
+    if ledger["check"] == true {
+        let names: Vec<String> = ledger["ledgers"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .map(text)
+            .collect();
+        out.push_str(&format!("ledger: {}", names.join(", ")));
+        match &ledger["last_check"] {
+            Value::Null => out.push_str("; not asked yet\n"),
+            check => match check["error"].as_str() {
+                None => out.push_str("; the last question was answered\n"),
+                Some(error) => out.push_str(&format!(
+                    "; could not be asked: {}; what was known before is shown\n",
+                    shown(error)
+                )),
+            },
+        }
+    } else {
+        out.push_str(
+            "ledger: not asked (`controller.updates.check` is off); \"no information\" does \
+             not mean up to date\n",
+        );
+    }
+    let folder = &answer["folder"];
+    if folder.is_object() {
+        out.push_str(&format!(
+            "folder: {}: {} image file(s)\n",
+            text(&folder["path"]),
+            folder["images"]
+        ));
+        if let Some(error) = folder["error"].as_str() {
+            out.push_str(&format!("folder: {}\n", shown(error)));
+        }
+        for problem in folder["problems"].as_array().map_or(&[][..], Vec::as_slice) {
+            out.push_str(&format!(
+                "folder: {} is left out: {}\n",
+                text(&problem["file"]),
+                text(&problem["problem"])
+            ));
+        }
+    }
+    if let Some(node) = answer["in_progress"].as_u64() {
+        out.push_str(&format!("an update of node {node} is in progress\n"));
+    }
+    out
+}
+
+/// The firmware update of one node.
+fn render_update(node: &Value) -> String {
+    let id = &node["node"];
+    let mut out = format!(
+        "node {id}{}: runs version {}\n",
+        match node["label"].as_str() {
+            Some(label) => format!(" ({})", shown(label)),
+            None => String::new(),
+        },
+        version_words(
+            &node["installed"]["version"],
+            &node["installed"]["version_string"],
+        ),
+    );
+    let found = &node["found"];
+    match node["availability"].as_str() {
+        Some("available") => {
+            out.push_str(&format!(
+                "update: version {} from the {}, {} bytes\n",
+                version_words(&found["version"], &found["version_string"]),
+                found_source(found),
+                found["size"],
+            ));
+            if let Some(notes) = found["release_notes"].as_str() {
+                out.push_str(&format!("release notes: {}\n", shown(notes)));
+            }
+            if node["update"].is_null() {
+                out.push_str(&format!(
+                    "install it with `matter-rs nodes update install {id} --version {}`\n",
+                    found["version"]
+                ));
+            }
+        }
+        Some("up-to-date") => {
+            out.push_str("update: none; the ledger lists nothing newer for this product\n");
+        }
+        Some("no-information") => out.push_str(
+            "update: no information: the ledger has no entry for this product or is not asked, \
+             and the folder has nothing newer. This does not mean the device is up to date\n",
+        ),
+        Some("newer-without-file") => out.push_str(&format!(
+            "update: the ledger lists version {}, which cannot be installed: {}\n",
+            node["newer"]["version"],
+            text(&node["newer"]["reason"])
+        )),
+        Some("not-supported") => {
+            out.push_str("update: the device takes no updates over Matter\n");
+        }
+        _ => out.push_str("update: not known yet\n"),
+    }
+    if let Some(error) = node["checked"]["error"].as_str() {
+        out.push_str(&format!(
+            "ledger: could not be asked: {}{}\n",
+            shown(error),
+            if node["known_since"].is_null() {
+                ""
+            } else {
+                "; what was known before is shown"
+            }
+        ));
+    }
+    if node["update"].is_object() {
+        out.push_str(&format!(
+            "in progress: {}\n",
+            update_progress(&node["update"])
+        ));
+    }
+    let last = &node["last"];
+    if last.is_object() {
+        out.push_str(&format!(
+            "last update: to version {} from the {}: {}: {}\n",
+            last["version"],
+            text(&last["source"]),
+            text(&last["end"]),
+            text(&last["message"])
+        ));
+    }
+    out
 }
 
 /// The members of a group as a table.
@@ -2282,6 +2564,7 @@ mod tests {
         Connection, Lines, MAX_LINE, bluetooth_pairing, explain, is_unsafe_to_show, is_yes,
         json_line, lines, password_line, read_limited, removal, render, render_admins,
         render_discovered, render_node, render_nodes, render_state, searching, shown, table,
+        update_failed,
     };
     #[cfg(feature = "thread-radio")]
     use super::{form_question, leave_question, names_shown_network, radio_is_free};
@@ -3726,5 +4009,168 @@ mod tests {
             read_limited(&b"34970112332\n"[..]).expect("read"),
             "34970112332\n"
         );
+    }
+
+    fn update_node() -> Value {
+        json!({
+            "node": 5, "label": "Desk", "state": "subscribed",
+            "vendor_id": 4874, "product_id": 80,
+            "installed": {"version": 6200, "version_string": "1.2.0"},
+            "updatable": true, "availability": "available",
+            "found": {
+                "version": 6650, "version_string": "1.4.0", "source": "ledger",
+                "ledger": "MainNet", "file": null, "size": 881_923,
+                "release_notes": "https://example.org/notes",
+            },
+            "newer": null, "checked": {"time": 1_700_000_000, "error": null},
+            "known_since": 1_700_000_000, "update": null, "last": null,
+        })
+    }
+
+    #[test]
+    fn the_updates_are_listed_with_their_source_and_what_was_asked() {
+        let mut folder = update_node();
+        folder["node"] = json!(6);
+        folder["label"] = Value::Null;
+        folder["found"] = json!({
+            "version": 7, "version_string": null, "source": "folder", "ledger": null,
+            "file": "plug-7.ota", "size": 5000, "release_notes": null,
+        });
+        folder["last"] = json!({"version": 6, "source": "folder", "end": "cancelled"});
+        let mut quiet = update_node();
+        quiet["node"] = json!(7);
+        quiet["availability"] = json!("no-information");
+        quiet["found"] = Value::Null;
+        let answer = json!({
+            "nodes": [update_node(), folder, quiet],
+            "in_progress": null,
+            "ledger": {
+                "check": true, "ledgers": ["MainNet"], "refresh_s": 86400,
+                "last_check": {"time": 1_700_000_000, "error": null},
+            },
+            "folder": {
+                "path": "/srv/updates", "images": 1,
+                "problems": [{"file": "broken.ota", "problem": "it is no image"}],
+                "error": null,
+            },
+            "limits": {"max_image_size": 256_000_000_u64, "max_cache_size": 512_000_000_u64},
+        });
+        let text = render(&Request::Updates, &answer);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].starts_with("NODE"), "{text}");
+        assert!(lines[1].contains("6200 (1.2.0)") && lines[1].contains("6650 (1.4.0)"));
+        assert!(lines[1].contains("ledger MainNet") && lines[1].contains("Desk"));
+        assert!(lines[2].contains("folder, file plug-7.ota") && lines[2].contains("cancelled"));
+        assert!(lines[3].contains("no information"));
+        assert!(text.contains("ledger: MainNet; the last question was answered\n"));
+        assert!(text.contains("folder: /srv/updates: 1 image file(s)\n"));
+        assert!(text.contains("folder: broken.ota is left out: it is no image\n"));
+
+        let off = json!({
+            "nodes": [], "in_progress": 5,
+            "ledger": {"check": false, "ledgers": [], "refresh_s": 86400, "last_check": null},
+            "folder": null,
+        });
+        let text = render(&Request::Updates, &off);
+        assert!(text.contains("does not mean up to date"), "{text}");
+        assert!(text.contains("an update of node 5 is in progress\n"));
+
+        let mut failed = answer.clone();
+        failed["ledger"]["last_check"]["error"] = json!("ledger MainNet: no answer");
+        let text = render(&Request::Updates, &failed);
+        assert!(text.contains("could not be asked: ledger MainNet: no answer; what was known"));
+    }
+
+    #[test]
+    fn the_update_of_a_node_says_how_to_install_it_and_how_the_last_one_ended() {
+        let text = render(&Request::UpdateStatus(5), &update_node());
+        assert_eq!(
+            text,
+            "node 5 (Desk): runs version 6200 (1.2.0)\n\
+             update: version 6650 (1.4.0) from the ledger MainNet, 881923 bytes\n\
+             release notes: https://example.org/notes\n\
+             install it with `matter-rs nodes update install 5 --version 6650`\n"
+        );
+
+        let mut running = update_node();
+        running["update"] = json!({
+            "version": 6650, "source": "ledger", "step": "transferring", "cancellable": true,
+            "download": {"done": 881_923, "size": 881_923},
+            "transfer": {"done": 4096, "size": 881_923}, "waiting": null,
+        });
+        let text = render(&Request::UpdateStatus(5), &running);
+        assert!(!text.contains("install it with"), "{text}");
+        assert!(
+            text.contains(
+                "in progress: update to version 6650: transferring, 4096 of 881923 bytes\n"
+            )
+        );
+        assert!(!update_failed(&running), "one in progress has not failed");
+
+        let mut ended = update_node();
+        ended["availability"] = json!("newer-without-file");
+        ended["found"] = Value::Null;
+        ended["newer"] =
+            json!({"version": 9082, "reason": "the vendor entered no update file for it"});
+        ended["checked"]["error"] = json!("ledger MainNet: no answer");
+        ended["last"] = json!({
+            "version": 6650, "source": "ledger", "end": "device-refused",
+            "message": "the device refused the update",
+        });
+        let text = render(&Request::UpdateCheck(Some(5)), &ended);
+        assert!(text.contains(
+            "update: the ledger lists version 9082, which cannot be installed: the vendor \
+             entered no update file for it\n"
+        ));
+        assert!(
+            text.contains("ledger: could not be asked: ledger MainNet: no answer; what was known")
+        );
+        assert!(text.contains(
+            "last update: to version 6650 from the ledger: device-refused: the device refused \
+             the update\n"
+        ));
+        assert!(update_failed(&ended));
+        ended["last"]["end"] = json!("updated");
+        assert!(!update_failed(&ended));
+
+        for (availability, words) in [
+            ("up-to-date", "nothing newer"),
+            ("no-information", "does not mean the device is up to date"),
+            ("not-supported", "takes no updates over Matter"),
+            ("unknown", "not known yet"),
+        ] {
+            let mut node = update_node();
+            node["availability"] = json!(availability);
+            node["found"] = Value::Null;
+            let text = render(&Request::UpdateStatus(5), &node);
+            assert!(text.contains(words), "{availability}: {text}");
+        }
+    }
+
+    #[test]
+    fn hostile_text_of_a_ledger_a_file_name_or_a_device_is_shown_escaped() {
+        let mut node = update_node();
+        node["label"] = json!(HOSTILE);
+        node["installed"]["version_string"] = json!(HOSTILE);
+        node["found"]["version_string"] = json!(HOSTILE);
+        node["found"]["release_notes"] = json!(HOSTILE);
+        node["found"]["ledger"] = json!(HOSTILE);
+        node["checked"]["error"] = json!(HOSTILE);
+        node["update"] = json!({"version": 2, "step": HOSTILE, "waiting": HOSTILE});
+        node["last"] = json!({"version": 2, "source": HOSTILE, "end": HOSTILE, "message": HOSTILE});
+        assert_safe(&render(&Request::UpdateStatus(5), &node));
+        let mut folder = node.clone();
+        folder["found"]["source"] = json!("folder");
+        folder["found"]["file"] = json!(HOSTILE);
+        folder["availability"] = json!(HOSTILE);
+        let answer = json!({
+            "nodes": [node, folder],
+            "ledger": {"check": true, "ledgers": [HOSTILE], "last_check": {"error": HOSTILE}},
+            "folder": {
+                "path": HOSTILE, "images": 0, "error": HOSTILE,
+                "problems": [{"file": HOSTILE, "problem": HOSTILE}],
+            },
+        });
+        assert_safe(&render(&Request::Updates, &answer));
     }
 }

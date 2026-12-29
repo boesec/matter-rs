@@ -1,6 +1,6 @@
 [package]
 name = "matter-rs-paa"
-description = "Attestation trust roots of the matter-rs controller: a directory, the DCL, a cache."
+description = "What the matter-rs controller takes from the DCL: attestation trust roots and software versions."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,6 +17,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 # The HTTPS client for the ledger's REST interface; see the workspace manifest.
 reqwest = { workspace = true }
+# The digest of an update file, which the ledger writes in base64. Already in the dependency
+# graph through the HTTP client.
+base64 = { workspace = true }
 # TLS to the ledger: the same rustls setup as the MQTT adapter (ring provider, system roots).
 rustls = { workspace = true }
 rustls-native-certs = { workspace = true }

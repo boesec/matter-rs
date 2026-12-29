@@ -67,7 +67,13 @@ pub fn status_of(code: &str) -> StatusCode {
         | "thread_network_changed"
         | "groups_not_enabled"
         | "too_many_groups"
-        | "group_full" => StatusCode::CONFLICT,
+        | "group_full"
+        // An update that is not the one found, a second one beside the one in progress,
+        // none to cancel, or one that cannot be cancelled any more.
+        | "update_not_found"
+        | "update_in_progress"
+        | "no_update"
+        | "update_not_cancellable" => StatusCode::CONFLICT,
         "exposure_changed" => StatusCode::PRECONDITION_FAILED,
         // The request is well formed and cannot be carried out as it is: a pairing code that
         // is none, a device that needs a network the request did not name.
@@ -447,6 +453,67 @@ pub(super) async fn close_window(
         let mut arguments = Map::new();
         arguments.insert(String::from("node"), id(&node, "the node id")?);
         call(&state, "window_close", arguments).await
+    };
+    answer(result.await)
+}
+
+/// The firmware updates of every node: what each runs, what was found and where, the update
+/// in progress and how the last one ended.
+pub(super) async fn updates(State(state): State<AppState>) -> Response {
+    answer(call(&state, "updates", Map::new()).await)
+}
+
+/// Asks the ledger and reads the folder of update files now: for the node the body names,
+/// or for every node. Nothing is downloaded and nothing is installed.
+pub(super) async fn check_updates(
+    State(state): State<AppState>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let result = async { call(&state, "update_check", arguments(body)?).await };
+    answer(result.await)
+}
+
+pub(super) async fn update(State(state): State<AppState>, Path(node): Path<String>) -> Response {
+    let result = async {
+        let mut arguments = Map::new();
+        arguments.insert(String::from("node"), id(&node, "the node id")?);
+        call(&state, "update_status", arguments).await
+    };
+    answer(result.await)
+}
+
+/// Installs the update that was found for a node. The body names the version: that is the
+/// confirmation, and the source refuses any other version than the one found. The answer
+/// comes when the update has begun, `202`; the update of the node shows how it goes on.
+pub(super) async fn install_update(
+    State(state): State<AppState>,
+    Path(node): Path<String>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    log::info!(
+        "management API: firmware update of a node requested by {}",
+        peer_text(peer.map(|Extension(ConnectInfo(peer))| peer))
+    );
+    let result = async {
+        let mut arguments = arguments(body)?;
+        arguments.insert(String::from("node"), id(&node, "the node id")?);
+        call(&state, "update_install", arguments).await
+    };
+    match result.await {
+        Ok(value) => (StatusCode::ACCEPTED, Json(value)).into_response(),
+        Err(refused) => failure(refused),
+    }
+}
+
+pub(super) async fn cancel_update(
+    State(state): State<AppState>,
+    Path(node): Path<String>,
+) -> Response {
+    let result = async {
+        let mut arguments = Map::new();
+        arguments.insert(String::from("node"), id(&node, "the node id")?);
+        call(&state, "update_cancel", arguments).await
     };
     answer(result.await)
 }
@@ -857,6 +924,10 @@ mod tests {
             ("group_full", StatusCode::CONFLICT),
             ("no_groups_cluster", StatusCode::UNPROCESSABLE_ENTITY),
             ("network_unavailable", StatusCode::SERVICE_UNAVAILABLE),
+            ("update_not_found", StatusCode::CONFLICT),
+            ("update_in_progress", StatusCode::CONFLICT),
+            ("no_update", StatusCode::CONFLICT),
+            ("update_not_cancellable", StatusCode::CONFLICT),
             (
                 "a code of a later version",
                 StatusCode::INTERNAL_SERVER_ERROR,

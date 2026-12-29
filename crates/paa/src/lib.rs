@@ -1,4 +1,9 @@
-//! The attestation trust roots of the controller.
+//! What the controller takes from the Distributed Compliance Ledger of the Connectivity
+//! Standards Alliance: the attestation trust roots (this module) and the software versions
+//! vendors entered for their products, with their update files ([`software`]). Both use the
+//! one HTTP client of the crate, with the same limits.
+//!
+//! # The attestation trust roots
 //!
 //! A Matter device proves its origin with a certificate chain that ends in a Product Attestation
 //! Authority (PAA). Which PAAs a controller trusts is its own decision. This crate collects them
@@ -58,6 +63,8 @@
 
 mod dcl;
 mod files;
+mod http;
+pub mod software;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -86,9 +93,6 @@ pub const TESTNET_URL: &str = "https://on.test-net.dcl.csa-iot.org";
 
 /// After a failed refresh the next one is tried this soon (or after the period, if shorter).
 pub const RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
-
-/// The longest one request to a ledger may take.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A ledger to fetch approved roots from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,6 +143,16 @@ impl Ledger {
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Whether the ledger's address is plain HTTP on the loopback interface: a stand-in on
+    /// the machine itself, for tests. Only such a ledger may name files that are fetched over
+    /// plain HTTP, and only from the loopback interface.
+    #[must_use]
+    pub fn is_plain_loopback(&self) -> bool {
+        reqwest::Url::parse(&self.url).is_ok_and(|url| {
+            url.scheme() == "http" && url.host_str().is_some_and(http::is_loopback)
+        })
     }
 }
 
@@ -202,7 +216,7 @@ pub enum Error {
 pub struct TrustStore {
     settings: Settings,
     inspector: Inspector,
-    client: tokio::sync::OnceCell<reqwest::Client>,
+    http: http::Http,
 }
 
 impl TrustStore {
@@ -212,7 +226,7 @@ impl TrustStore {
         Self {
             settings,
             inspector,
-            client: tokio::sync::OnceCell::new(),
+            http: http::Http::default(),
         }
     }
 
@@ -305,11 +319,13 @@ impl TrustStore {
             ledger: ledger.name.clone(),
             reason,
         };
-        let client = self
-            .client
-            .get_or_try_init(|| async { build_client() })
-            .await?;
-        let body = get(client, &format!("{}/dcl/pki/root-certificates", ledger.url))
+        self.http.client().await.map_err(Error::Client)?;
+        let body = self
+            .http
+            .get(
+                &format!("{}/dcl/pki/root-certificates", ledger.url),
+                dcl::MAX_BODY,
+            )
             .await
             .map_err(fetch)?;
         let list = dcl::parse_root_list(&body).map_err(fetch)?;
@@ -332,7 +348,7 @@ impl TrustStore {
                 dcl::path_segment(&id.subject),
                 dcl::path_segment(&id.subject_key_id)
             );
-            let body = get(client, &url).await.map_err(fetch)?;
+            let body = self.http.get(&url, dcl::MAX_BODY).await.map_err(fetch)?;
             let certificates = dcl::parse_certificates(&body).map_err(fetch)?;
             let origin = format!("ledger {} entry {}", ledger.name, id.subject_key_id);
             if certificates.is_empty() {
@@ -407,76 +423,4 @@ impl<'a> Roots<'a> {
             additional_roots,
         }
     }
-}
-
-/// The HTTP client: rustls with the ring provider and the system's root certificates, the same
-/// setup as the MQTT adapter's TLS.
-fn build_client() -> Result<reqwest::Client, Error> {
-    let mut store = rustls::RootCertStore::empty();
-    let native = rustls_native_certs::load_native_certs();
-    let (added, _ignored) = store.add_parsable_certificates(native.certs);
-    if added == 0 {
-        log::warn!(
-            "attestation roots: the system has no usable TLS root certificates; the ledgers cannot be verified"
-        );
-    }
-    let provider = Arc::new(ring_provider());
-    let tls = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|error| Error::Client(error.to_string()))?
-        .with_root_certificates(store)
-        .with_no_client_auth();
-    reqwest::Client::builder()
-        .use_preconfigured_tls(tls)
-        .timeout(REQUEST_TIMEOUT)
-        .connect_timeout(REQUEST_TIMEOUT)
-        .build()
-        .map_err(|error| Error::Client(error.to_string()))
-}
-
-/// The `ring` crypto provider of rustls, as the MQTT adapter uses it.
-///
-/// rustls marks this constructor deprecated because *ring* offers no post-quantum key exchange;
-/// the provider itself is maintained as before. The alternative, `aws-lc-rs`, needs a C
-/// toolchain for every cross target and makes the binary considerably larger; what is fetched
-/// here is public, so post-quantum key exchange is not a goal.
-#[expect(
-    deprecated,
-    reason = "the ring provider is chosen deliberately; it lacks post-quantum key exchange only"
-)]
-fn ring_provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::ring::default_provider()
-}
-
-/// One GET; the body, bounded by [`dcl::MAX_BODY`].
-async fn get(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {
-    let mut response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|error| describe(&error))?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(format!("{url} answered {status}"));
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|error| describe(&error))? {
-        if body.len() + chunk.len() > dcl::MAX_BODY {
-            return Err(format!("{url} answered more than {} bytes", dcl::MAX_BODY));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
-}
-
-/// A request error with its causes; reqwest's own text stops at "error sending request".
-fn describe(error: &reqwest::Error) -> String {
-    let mut text = error.to_string();
-    let mut source = std::error::Error::source(error);
-    while let Some(cause) = source {
-        text.push_str(": ");
-        text.push_str(&cause.to_string());
-        source = cause.source();
-    }
-    text
 }
