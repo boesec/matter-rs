@@ -1426,6 +1426,16 @@ async fn handle_request<C, B, T, K, R, S, const NS: usize, const NE: usize>(
                 .and(im.factory_reset().await.map_err(|e| facade_error(&e)))
                 .and(index.remove_all().map_err(Error::Storage))
                 .and(side.factory_reset());
+            // The reset ended the controller, so the node is no provider of firmware
+            // updates any more. That is taken out here, as a part of the reset, and not
+            // found as a change of the root endpoint afterwards: a change is counted in the
+            // configuration version, which is kept in the storage, and the count would put
+            // a record of the time before back into the storage the reset just emptied.
+            // Nobody is left to be told either: the reset took every fabric and session.
+            #[cfg(feature = "controller")]
+            table
+                .borrow_mut()
+                .set_root_cluster(&crate::controller::update::CLUSTER, false);
             reply.complete(result);
         }
         Request::Stop(reply) | Request::EndpointsReady(reply) => {
