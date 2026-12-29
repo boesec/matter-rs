@@ -323,12 +323,12 @@ fn printed_discovery_bits(output: &Output) -> u8 {
 
 #[test]
 fn pairing_info_names_the_network_without_advertise() {
-    for (name, bluetooth) in [
-        ("no-bluetooth", ""),
-        ("advertise-off", "[bluetooth]\nadvertise = false\n"),
-    ] {
-        let output = pairing_info_with(name, bluetooth);
-        assert_eq!(printed_discovery_bits(&output), 0b100, "{name}");
+    let output = pairing_info_with("no-bluetooth", "");
+    assert_eq!(printed_discovery_bits(&output), 0b100);
+    // A build with no Bluetooth of any kind refuses the section altogether.
+    if cfg!(any(feature = "ble", feature = "ble-proxy")) {
+        let output = pairing_info_with("advertise-off", "[bluetooth]\nadvertise = false\n");
+        assert_eq!(printed_discovery_bits(&output), 0b100);
     }
 }
 
