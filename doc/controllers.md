@@ -56,6 +56,18 @@ features or versions.
 - A composed device is shown as a head without a function, with its parts as separate devices named
   by ordinals.
 
+## The time of the bridge
+
+- The bridge takes its time from the clock of its host and follows every correction of it. Keep
+  that clock synchronised (NTP). The bridge never sets it.
+- An ecosystem that sets the time of the bridge (`SetUTCTime`) is told that it is not accepted
+  (`TimeNotAccepted`), so an ecosystem with a wrong clock changes nothing. Matter provides for that
+  answer, and pairing goes on after it in the Matter SDK. This has been tested with our own
+  controller, not with the ecosystems on this page.
+- A host clock that is older than the program itself is not used, as on a board without a battery
+  that has not reached a time server yet. The log says so with a warning. Until the clock is set the
+  bridge takes the time from an ecosystem, and from then on from the host.
+
 ## Apple Home
 
 - On 2026-12-27 Apple Home was paired with this bridge. It adds two fabrics: the second one over the
@@ -74,5 +86,4 @@ features or versions.
   - `NOC chain refused`: the certificate of a new fabric and the check it does not pass.
   - `The … is accepted, but has expired` or `… is not valid yet`: a certificate of a new fabric
     outside its validity period, and by how many seconds. With `CASE:` in front it is one of a
-    connection that is being set up. The bridge compares with its own clock, which it has from an
-    ecosystem and not from the host.
+    connection that is being set up. The bridge compares with the clock of its host.
