@@ -3,11 +3,13 @@
 //!
 //! The cases of the controller suite cover what every engine does with an update. These are
 //! about what is this engine's own: that the image is never held in memory, that the access
-//! the device is given on the controller's node ends with the update, that the provider
+//! the device is given on the controller's node ends with the update, that an update leaves
+//! the subscriptions and requests of the other nodes alone, that the provider
 //! cluster is there only while the controller is, what a transfer that goes silent ends as,
 //! and that the facade reads an image header as rs-matter does.
 
-use std::sync::Arc;
+use std::future::poll_fn;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,15 +18,14 @@ use matter_rs_engine::contract::block_on_within;
 use matter_rs_engine::contract::controller::{
     ControllerFixture, DeviceUnderControl, UpdatableLight, UpdateBehaviour,
 };
-#[cfg(target_os = "linux")]
-use matter_rs_engine::testing::update::PatternImage;
-use matter_rs_engine::testing::update::TestImage;
+use matter_rs_engine::testing::update::{PatternImage, TestImage};
 #[cfg(target_os = "linux")]
 use matter_rs_engine::update::MAX_READ_LEN;
 use matter_rs_engine::{
-    AttributeId, AttributeOutcome, AttributePath, ClusterId, ControllerEvent, ControllerRunning,
-    DigestAlgorithm, Error, ImageHeader, ImageSource, MemoryStorage, NodeId, ProductId,
-    ROOT_ENDPOINT, RequestorState, UpdateEnd, UpdateRequest, UpdateStep, UpdateTiming, Value,
+    AttributeId, AttributeOutcome, AttributePath, BoxFuture, ClusterId, CommandId, CommandPath,
+    ConcreteAttributePath, ControllerEvent, ControllerRunning, DigestAlgorithm, Error, ImageHeader,
+    ImageReadError, ImageSource, MemoryStorage, NodeId, ProductId, ROOT_ENDPOINT, RequestorState,
+    SubscribeRequest, SubscriptionId, UpdateEnd, UpdateRequest, UpdateStep, UpdateTiming, Value,
     VendorId,
 };
 use rs_matter::ota::OtaImageHeader;
@@ -33,12 +34,20 @@ use super::update_device::Answer;
 #[cfg(target_os = "linux")]
 use crate::controller_on_rsmatter::alone;
 use crate::controller_on_rsmatter::{
-    ControllerNode, Fixture, SecondAdmin, UpdatingLight, accepting,
+    ControllerNode, Fixture, Light, SecondAdmin, UpdatingLight, accepting,
 };
 
 const NODE: NodeId = NodeId::new(0x41);
 
 const TIMEOUT: Duration = Duration::from_secs(120);
+
+/// A second light, whose updates nobody asks for.
+const OTHER_NODE: NodeId = NodeId::new(0x42);
+
+const ON_OFF: ClusterId = ClusterId::new(0x0006);
+const ON_OFF_ATTRIBUTE: AttributeId = AttributeId::new(0x0000);
+const OFF: CommandId = CommandId::new(0x00);
+const ON: CommandId = CommandId::new(0x01);
 
 const DESCRIPTOR: ClusterId = ClusterId::new(0x001D);
 const SERVER_LIST: AttributeId = AttributeId::new(0x0001);
@@ -318,6 +327,288 @@ fn the_access_of_an_update_that_broke_off_is_gone() {
         "the update ended as {end:?}"
     );
     assert_eq!(world.light.question(), Answer::Refused);
+    world.end();
+}
+
+/// An image whose transfer goes only as far as the test lets it, so that the test knows that
+/// the transfer has begun and has not ended while it does something else.
+///
+/// The engine reads an image once from its start to its end to check it before the device is
+/// told about it, and those reads pass. Every read after that is the transfer's, and one that
+/// goes beyond the limit waits until the limit is raised. The wait is a pending future, as a
+/// slow disk would be: whatever else the engine does meanwhile goes on.
+struct PacedImage {
+    image: PatternImage,
+    state: Mutex<Pace>,
+    changed: Condvar,
+}
+
+struct Pace {
+    /// The image was read to its end once: what is read from now on is sent.
+    checked: bool,
+    /// How far into the file the transfer may read.
+    limit: u64,
+    /// The transfer wants to read beyond the limit, and this wakes it.
+    held: Option<Waker>,
+}
+
+impl PacedImage {
+    fn new(image: PatternImage, limit: u64) -> Self {
+        Self {
+            image,
+            state: Mutex::new(Pace {
+                checked: false,
+                limit,
+                held: None,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Pace> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Lets the transfer read up to `limit`.
+    fn allow(&self, limit: u64) {
+        let held = {
+            let mut pace = self.lock();
+            pace.limit = limit;
+            pace.held.take()
+        };
+        if let Some(held) = held {
+            held.wake();
+        }
+    }
+
+    /// Waits until the transfer has read all it may and asks for more.
+    fn wait_until_held(&self) {
+        let (pace, timeout) = self
+            .changed
+            .wait_timeout_while(self.lock(), TIMEOUT, |pace| pace.held.is_none())
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            !timeout.timed_out(),
+            "the transfer did not get to byte {}",
+            pace.limit
+        );
+    }
+}
+
+impl ImageSource for PacedImage {
+    fn size(&self) -> u64 {
+        self.image.size()
+    }
+
+    fn read_at<'a>(
+        &'a self,
+        offset: u64,
+        buffer: &'a mut [u8],
+    ) -> BoxFuture<'a, Result<usize, ImageReadError>> {
+        Box::pin(async move {
+            let end = self.size().min(offset + buffer.len() as u64);
+            poll_fn(|context| {
+                let mut pace = self.lock();
+                if !pace.checked || end <= pace.limit {
+                    return Poll::Ready(());
+                }
+                pace.held = Some(context.waker().clone());
+                self.changed.notify_all();
+                Poll::Pending
+            })
+            .await;
+            let read = self.image.read_at(offset, buffer).await;
+            if end == self.size() {
+                self.lock().checked = true;
+            }
+            read
+        })
+    }
+}
+
+/// Lets a held transfer run to its end when the test is over, also when it failed: the
+/// update is waited for before the failure is reported.
+struct LetRun<'a>(&'a PacedImage);
+
+impl Drop for LetRun<'_> {
+    fn drop(&mut self) {
+        self.0.allow(u64::MAX);
+    }
+}
+
+/// Pulls the controller's events into `seen` until one fits `wanted`.
+fn pull_until(
+    world: &World,
+    seen: &mut Vec<ControllerEvent>,
+    wanted: impl Fn(&ControllerEvent) -> bool,
+) {
+    loop {
+        let event = block_on_within(world.controller.next_event(), TIMEOUT)
+            .unwrap_or_else(|error| panic!("the events ended ({error}) after {seen:?}"));
+        let found = wanted(&event);
+        seen.push(event);
+        if found {
+            return;
+        }
+    }
+}
+
+/// The values of `OnOff` the reports of `subscription` in `event` carry.
+fn reported(event: &ControllerEvent, subscription: SubscriptionId) -> Vec<bool> {
+    let ControllerEvent::Report {
+        subscription: of,
+        attributes,
+        ..
+    } = event
+    else {
+        return Vec::new();
+    };
+    if *of != subscription {
+        return Vec::new();
+    }
+    attributes
+        .iter()
+        .map(|report| match &report.outcome {
+            AttributeOutcome::Value {
+                value: Value::Bool(on),
+                ..
+            } => *on,
+            other => panic!("OnOff was reported as {other:?}"),
+        })
+        .collect()
+}
+
+/// While one node fetches its image, another goes on as before: each change of it is
+/// reported, in order, on the subscription it already had, and it answers requests. The
+/// image is let through in slices, one for each change, so that the transfer goes on while
+/// the change is under way and cannot have ended before the last of them.
+#[test]
+fn an_update_leaves_the_subscriptions_of_other_nodes_alone() {
+    const PAYLOAD: u64 = 1024 * 1024;
+    const CHANGES: u64 = 8;
+
+    let world = World::new(UpdateBehaviour::Takes);
+    let other = Light::new();
+    block_on_within(
+        world
+            .controller
+            .commission(other.pairing_target(), OTHER_NODE, accepting()),
+        TIMEOUT,
+    )
+    .expect("the other light is commissioned");
+    let path = ConcreteAttributePath::new(other.endpoint(), ON_OFF, ON_OFF_ATTRIBUTE);
+    let subscription = block_on_within(
+        world.controller.subscribe(
+            OTHER_NODE,
+            SubscribeRequest {
+                attributes: vec![path.into()],
+                events: Vec::new(),
+                min_interval: Duration::ZERO,
+                max_interval: Duration::from_secs(30),
+                event_min: None,
+                keep_subscriptions: true,
+            },
+        ),
+        TIMEOUT,
+    )
+    .expect("the other light is subscribed to");
+    let mut seen = Vec::new();
+    pull_until(&world, &mut seen, |event| {
+        matches!(event, ControllerEvent::SubscriptionEstablished { subscription: id, .. }
+            if *id == subscription)
+    });
+    let mut expected = vec![false];
+
+    let firmware = world.light.firmware();
+    let version = firmware.software_version + 1;
+    let pattern = PatternImage::new(firmware.vendor_id, firmware.product_id, version, PAYLOAD);
+    let size = pattern.size();
+    // A slice before the first change, one for each change and one for the end.
+    let slice = size / (CHANGES + 2);
+    let image = Arc::new(PacedImage::new(pattern, slice));
+    let request = request(
+        version,
+        Arc::clone(&image) as Arc<dyn ImageSource>,
+        UpdateTiming::default(),
+    );
+
+    let end = world.update_while(request, || {
+        let _let_run = LetRun(&image);
+        pull_until(&world, &mut seen, |event| {
+            matches!(event, ControllerEvent::UpdateProgress { node, sent, .. }
+                if *node == NODE && *sent > 0)
+        });
+        image.wait_until_held();
+
+        for change in 1..=CHANGES {
+            let on = change % 2 == 1;
+            image.allow(slice * (change + 1));
+            // In turns the change is the controller's command and the device's own.
+            if change % 4 < 2 {
+                let command = CommandPath::new(other.endpoint(), ON_OFF, if on { ON } else { OFF });
+                let result = block_on_within(
+                    world
+                        .controller
+                        .invoke(OTHER_NODE, command, Value::Null, None),
+                    TIMEOUT,
+                )
+                .expect("the other light is invoked during the transfer");
+                assert!(result.is_success(), "{result:?}");
+            } else {
+                other.set_on_off(on);
+            }
+            expected.push(on);
+            pull_until(&world, &mut seen, |event| {
+                reported(event, subscription).contains(&on)
+            });
+
+            let reports = block_on_within(
+                world.controller.read(OTHER_NODE, vec![path.into()]),
+                TIMEOUT,
+            )
+            .expect("the other light is read during the transfer");
+            assert!(
+                matches!(&reports[..], [report] if matches!(
+                    &report.outcome,
+                    AttributeOutcome::Value { value: Value::Bool(read), .. } if *read == on
+                )),
+                "{reports:?}"
+            );
+            // The slice is through, and the transfer is still not at its end.
+            image.wait_until_held();
+        }
+    });
+    assert_eq!(end, UpdateEnd::Updated { version });
+    assert_eq!(world.light.fetched(), size);
+
+    // The subscription is still the one it was.
+    let on = !expected[expected.len() - 1];
+    other.set_on_off(on);
+    expected.push(on);
+    pull_until(&world, &mut seen, |event| {
+        reported(event, subscription).contains(&on)
+    });
+    seen.extend(world.events());
+
+    let values: Vec<bool> = seen
+        .iter()
+        .flat_map(|event| reported(event, subscription))
+        .collect();
+    assert_eq!(values, expected, "{seen:?}");
+    let established = seen
+        .iter()
+        .filter(|event| {
+            matches!(event, ControllerEvent::SubscriptionEstablished { node, .. }
+                if *node == OTHER_NODE)
+        })
+        .count();
+    assert_eq!(established, 1, "{seen:?}");
+    assert!(
+        !seen
+            .iter()
+            .any(|event| matches!(event, ControllerEvent::SubscriptionLost { .. })),
+        "{seen:?}"
+    );
     world.end();
 }
 
