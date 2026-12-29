@@ -43,6 +43,8 @@
 //! | `unsubscribe <id>` | Ends the subscription |
 //! | `decommission <node>` | Removes the controller's fabric from the device |
 //! | `forget <node>` | Drops what the controller holds for the node |
+//! | `update <node> <version> <path>` | Gives the device the firmware image in the file at `<path>`, which is to make it run `<version>`, and follows the update to its end. Result: `end=<name> <end>`, with the name of the end (`updated`, `image-refused`, `no-answer`, ...) and its debug form; the steps and the progress are printed as events |
+//! | `cancel-update <node>` | Cancels the update of `<node>` |
 //! | `quit` | Stops the controller and the node; the process exits |
 //!
 //! Ids are decimal or `0x` hex. A value is `null`, `true`, `false`, an integer with its kind
@@ -67,9 +69,9 @@ use matter_rs_engine::{
     Attestation, AttestationFindingKind, AttestationPolicy, AttestationTrust, AttributeId,
     AttributeOutcome, AttributeWrite, ClusterId, CommandId, CommandPath, CommissionableFilter,
     ConcreteAttributePath, ControllerEvent, ControllerIdentity, ControllerRunning,
-    DirectoryStorage, EndpointId, Engine, Error, InvokeResult, NetworkConfig, NodeId, NodeIdentity,
-    NodeRole, PairingTarget, ProductId, Secret, Storage, SubscribeRequest, SubscriptionId, Value,
-    VendorId,
+    DirectoryStorage, EndpointId, Engine, Error, FileImage, ImageFault, InvokeResult,
+    NetworkConfig, NodeId, NodeIdentity, NodeRole, PairingTarget, ProductId, Secret, Storage,
+    SubscribeRequest, SubscriptionId, UpdateEnd, UpdateRequest, Value, VendorId,
 };
 use matter_rs_engine_rsmatter::RsMatterEngine;
 
@@ -169,6 +171,12 @@ enum Command {
         max_interval: Duration,
     },
     Unsubscribe(SubscriptionId),
+    Update {
+        node: NodeId,
+        version: u32,
+        path: PathBuf,
+    },
+    CancelUpdate(NodeId),
     Decommission(NodeId),
     Forget(NodeId),
     Quit,
@@ -321,6 +329,20 @@ fn parse_command(text: &str) -> Result<Command, String> {
             parse_number(id, "the subscription id")
                 .map(|id| Command::Unsubscribe(SubscriptionId::new(id)))
         }
+        "update" => {
+            let (node, rest) = word(rest);
+            let (version, path) = word(rest);
+            let version = parse_number(version.ok_or("the version is missing")?, "the version")?;
+            if path.trim_end().is_empty() {
+                return Err(String::from("the path of the image is missing"));
+            }
+            Ok(Command::Update {
+                node: parse_node(node)?,
+                version,
+                path: PathBuf::from(path.trim_end()),
+            })
+        }
+        "cancel-update" => Ok(Command::CancelUpdate(parse_node(word(rest).0)?)),
         "quit" => Ok(Command::Quit),
         other => Err(format!("unknown command {other}")),
     }
@@ -403,6 +425,25 @@ fn execute(controller: &dyn ControllerRunning, command: Command) -> Result<Strin
             Ok(format!("subscription={id}"))
         }
         Command::Unsubscribe(id) => block_on(controller.unsubscribe(id)).map(|()| String::new()),
+        Command::Update {
+            node,
+            version,
+            path,
+        } => {
+            let end = match FileImage::open(&path) {
+                Ok(image) => {
+                    block_on(controller.update(node, UpdateRequest::new(version, Arc::new(image))))?
+                }
+                // A file that cannot be opened is an image that cannot be read.
+                Err(error) => UpdateEnd::ImageRefused(ImageFault::Unreadable {
+                    reason: error.to_string(),
+                }),
+            };
+            Ok(format!("end={} {end:?}", end.name()))
+        }
+        Command::CancelUpdate(node) => {
+            block_on(controller.cancel_update(node)).map(|()| String::new())
+        }
         Command::Read(node, path) => {
             let reports = block_on(controller.read(node, vec![path.into()]))?;
             let report = reports
@@ -593,6 +634,7 @@ fn run(options: &Options) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::time::Duration;
 
     use matter_rs_engine::{
@@ -708,6 +750,18 @@ mod tests {
             parse_command("unsubscribe 4"),
             Ok(Command::Unsubscribe(SubscriptionId::new(4)))
         );
+        assert_eq!(
+            parse_command("update 17 2 /tmp/an image.ota"),
+            Ok(Command::Update {
+                node: NodeId::new(17),
+                version: 2,
+                path: PathBuf::from("/tmp/an image.ota"),
+            })
+        );
+        assert_eq!(
+            parse_command("cancel-update 0x11"),
+            Ok(Command::CancelUpdate(NodeId::new(17)))
+        );
         assert_eq!(parse_command("quit"), Ok(Command::Quit));
     }
 
@@ -738,6 +792,12 @@ mod tests {
             "subscribe 17 1 6",
             "unsubscribe",
             "unsubscribe one",
+            "update",
+            "update 17",
+            "update 17 2",
+            "update 17 two /tmp/image.ota",
+            "update 17 0x100000000 /tmp/image.ota",
+            "cancel-update",
         ] {
             assert!(parse_command(line).is_err(), "{line:?}");
         }
