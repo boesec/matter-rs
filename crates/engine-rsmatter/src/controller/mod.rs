@@ -33,8 +33,8 @@ use matter_rs_engine::{
     BluetoothState, BoxFuture, CommandPath, Commissionable, CommissionableFilter, CommissionedNode,
     CommissioningOptions, ControllerCapabilities, ControllerEvent, ControllerFabricInfo,
     ControllerIdentity, ControllerRunning, Error, FabricIndex, InvokeResult, NodeFabric, NodeId,
-    OpenedWindow, PairingTarget, SearchOver, StopReason, SubscribeRequest, SubscriptionId, Value,
-    WriteResult,
+    OpenedWindow, PairingTarget, SearchOver, StopReason, SubscribeRequest, SubscriptionId,
+    UpdateEnd, UpdateRequest, Value, WriteResult,
 };
 
 #[cfg(feature = "groups")]
@@ -61,6 +61,11 @@ mod own_fabric_tests;
 mod removal_tests;
 pub(crate) mod signal;
 pub(crate) mod state;
+pub(crate) mod update;
+#[cfg(test)]
+pub(crate) mod update_device;
+#[cfg(test)]
+mod update_tests;
 
 /// How many paths one read, write or subscribe request may name: what fits one request
 /// message with room to spare. rs-matter sends a request in one message.
@@ -226,17 +231,20 @@ pub(crate) const SETUP_SLOTS: usize = 4;
 ///   subscriptions ([`state::Controller::watch`]) and the supervision of a stop are polled:
 ///   one entry, whatever the number of jobs, because they share the waker;
 /// - one for each slot of the interactions ([`EXCHANGE_SLOTS`]);
-/// - one for each slot of the commissionings and discoveries ([`SETUP_SLOTS`]).
+/// - one for each slot of the commissionings and discoveries ([`SETUP_SLOTS`]);
+/// - one for the task of the firmware update in progress, of which there is one at most
+///   ([`update`]): it waits for its device for minutes, and holds no slot meanwhile.
 ///
-/// The tasks of the controller have wakers of their own, but none of them sleeps on a timer
-/// outside a slot: a task that waits for its turn waits for the slot, and an established
-/// subscription has no task. A node without a controller needs the first entry only.
+/// The other tasks of the controller have wakers of their own, but none of them sleeps on a
+/// timer outside a slot: a task that waits for its turn waits for the slot, and an
+/// established subscription has no task. A node without a controller needs the first entry
+/// only.
 ///
-/// That is 21 entries of the 128 a build with the feature `controller` has
+/// That is 22 entries of the 128 a build with the feature `controller` has
 /// ([`TIMER_QUEUE`]), and it does not grow with the number of devices, subscriptions or
 /// requests. The queue is one for the process: the rest is room for further nodes in the
 /// same process, as in this crate's tests.
-pub(crate) const MAX_TIMERS: usize = 1 + EXCHANGE_SLOTS + SETUP_SLOTS;
+pub(crate) const MAX_TIMERS: usize = 1 + EXCHANGE_SLOTS + SETUP_SLOTS + 1;
 
 /// The size of embassy's timer queue in a build with the feature `controller`: the Cargo
 /// feature `generic-queue-128` of `embassy-time-queue-utils`, which this crate's feature
@@ -438,6 +446,12 @@ pub(crate) enum Command {
         fields: Value,
         reply: Reply<Result<(), Error>>,
     },
+    Update {
+        node: NodeId,
+        request: UpdateRequest,
+        reply: Reply<Result<UpdateEnd, Error>>,
+    },
+    CancelUpdate(NodeId, Reply<Result<(), Error>>),
     Stop(Reply<Result<(), Error>>),
 }
 
@@ -455,7 +469,9 @@ impl Command {
             | Self::RemoveFabric { reply, .. }
             | Self::UpdateFabricLabel { reply, .. }
             | Self::Unsubscribe(_, reply)
+            | Self::CancelUpdate(_, reply)
             | Self::Stop(reply) => reply.complete(Err(error)),
+            Self::Update { reply, .. } => reply.complete(Err(error)),
             Self::Fabric(reply) => reply.complete(Err(error)),
             Self::OpenWindow { reply, .. } => reply.complete(Err(error)),
             Self::Fabrics(_, reply) => reply.complete(Err(error)),
@@ -677,6 +693,32 @@ impl ControllerRunning for ControllerHandle {
 
     fn unsubscribe(&self, subscription: SubscriptionId) -> BoxFuture<'_, Result<(), Error>> {
         self.command(|reply| Command::Unsubscribe(subscription, reply))
+    }
+
+    fn update(
+        &self,
+        node: NodeId,
+        request: UpdateRequest,
+    ) -> BoxFuture<'_, Result<UpdateEnd, Error>> {
+        let (reply, future) = Reply::new();
+        let queued = if self.shared.is_running() {
+            self.node.enqueue(Request::Controller(Command::Update {
+                node,
+                request,
+                reply,
+            }))
+        } else {
+            Err(Error::NotRunning)
+        };
+        Box::pin(async move {
+            queued?;
+            // A reply that was dropped belongs to an update that ended with its controller.
+            future.await.unwrap_or(Ok(UpdateEnd::Interrupted))
+        })
+    }
+
+    fn cancel_update(&self, node: NodeId) -> BoxFuture<'_, Result<(), Error>> {
+        self.command(|reply| Command::CancelUpdate(node, reply))
     }
 
     fn capabilities(&self) -> ControllerCapabilities {

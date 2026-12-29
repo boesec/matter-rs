@@ -168,6 +168,9 @@ pub(crate) struct NodeConfig {
     pub(crate) host_clock: ReadClock,
     #[cfg(test)]
     pub(crate) floods: Option<crate::flood::Floods>,
+    /// What makes the node a device that takes firmware updates, in the tests of them.
+    #[cfg(all(test, feature = "controller"))]
+    pub(crate) requestor: Option<Arc<crate::controller::update_device::Script>>,
     /// How a commissioning comes back to a device that is busy.
     #[cfg(feature = "controller")]
     pub(crate) busy_retry: crate::controller::commission::BusyRetry,
@@ -356,6 +359,8 @@ fn run_node(
         host_clock,
         #[cfg(test)]
         floods,
+        #[cfg(all(test, feature = "controller"))]
+        requestor,
         #[cfg(feature = "controller")]
         busy_retry,
         #[cfg(feature = "ble-transport")]
@@ -475,6 +480,13 @@ fn run_node(
     let index = Arc::new(KeyIndex::load(Arc::clone(&storage)).map_err(Error::Storage)?);
     let kv = matter.kv(FacadeKvStore::new(Arc::clone(&storage), Arc::clone(&index)));
     matter.startup(&kv).map_err(|e| facade_error(&e))?;
+    // This start counts: General Diagnostics' `RebootCount` goes up with every start of the
+    // node. rs-matter leaves the one write to its product, so that a device in a boot loop
+    // does not wear out its flash; a service on a disk has no such worry. A controller tells
+    // by this count that a device started again without a new firmware version.
+    matter
+        .persist_reboot_count(&kv)
+        .map_err(|e| facade_error(&e))?;
     // From the start on; nobody can have subscribed to anything yet.
     let clock = HostClock::new(host_clock);
     clock.follow(matter, &());
@@ -528,6 +540,36 @@ fn run_node(
         matter,
         &clock,
     );
+    // A node with a controller is the provider of the firmware updates the controller gives:
+    // the cluster answers from the update in progress, and is listed on the root endpoint
+    // only while the controller is started.
+    #[cfg(feature = "controller")]
+    let updates = Rc::new(crate::controller::update::Updates::new());
+    #[cfg(feature = "controller")]
+    let system = system.chain(
+        crate::controller::update::serves,
+        rs_matter::dm::clusters::ota_prov::OtaProviderHandler::new(
+            Dataver::new_rand(&mut crypto.rand().map_err(|e| facade_error(&e.into()))?),
+            matter,
+            crate::controller::update::Registry(Rc::clone(&updates)),
+        )
+        .adapt(),
+    );
+    // In the tests of the updates a node can be the device that takes one.
+    #[cfg(all(test, feature = "controller"))]
+    let requestor_state = crate::controller::update_device::State::new();
+    #[cfg(all(test, feature = "controller"))]
+    let system = {
+        use crate::controller::update_device::{CLUSTER, Device, serves};
+        if requestor.is_some() {
+            table.borrow_mut().set_root_cluster(&CLUSTER, true);
+        }
+        let dataver = Dataver::new_rand(&mut crypto.rand().map_err(|e| facade_error(&e.into()))?);
+        system.chain(
+            serves,
+            rs_matter::dm::Async(Device::new(requestor, matter, &requestor_state, dataver)),
+        )
+    };
     let data_model = (
         TableMetadata(Rc::clone(&table)),
         system
@@ -550,8 +592,9 @@ fn run_node(
     // The controller's state exists with the node, started or not: it knows which fabric of
     // the table is the controller's, and it takes the reports devices send.
     #[cfg(feature = "controller")]
-    let controller =
-        Controller::new(matter, Arc::clone(&storage), scope_at_start).with_busy_retry(busy_retry);
+    let controller = Controller::new(matter, Arc::clone(&storage), scope_at_start)
+        .with_busy_retry(busy_retry)
+        .with_updates(Rc::clone(&updates));
     #[cfg(feature = "controller")]
     let im = InteractionModel::new_with_reports(
         matter,
@@ -574,12 +617,21 @@ fn run_node(
     // rs-matter's handlers of the Interaction Model and the Secure Channel, behind the door
     // that keeps session starts from taking every responder.
     let handlers = DefaultResponder::new(&im);
-    let responder = Responder::new(
-        "Responder",
-        Door::new(matter, &crypto, handlers.responder().handler()),
+    let answers = handlers.responder().handler();
+    // A device that is updated fetches its image over BDX: one protocol more to answer,
+    // for that device alone.
+    #[cfg(feature = "controller")]
+    let transfers = crate::controller::update::Transfers {
         matter,
-        0,
+        updates: Rc::clone(&updates),
+    };
+    #[cfg(feature = "controller")]
+    let answers = rs_matter::respond::ChainedExchangeHandler::new(
+        rs_matter::bdx::PROTO_ID_BDX,
+        &transfers,
+        answers,
     );
+    let responder = Responder::new("Responder", Door::new(matter, &crypto, answers), matter, 0);
 
     let matter_socket: Async<UdpSocket> = network::register(matter_socket)
         .map_err(|e| io_error("registering the Matter socket", &e))?;
@@ -771,6 +823,18 @@ fn run_node(
         // can be given a Wi-Fi: every client is told that the root endpoint changed.
         #[cfg(feature = "host-wifi")]
         if host.wifi.settle(&host.network) && table.borrow_mut().set_on_wifi(host.wifi.is_on_wifi())
+        {
+            im.notify_endpoint_changed(ROOT_ENDPOINT_ID);
+            if let Err(error) = im.bump_configuration_version() {
+                log::warn!("configuration version not bumped: {error:?}");
+            }
+        }
+        // The node is a provider of firmware updates exactly while its controller is
+        // started: every client is told that the root endpoint changed.
+        #[cfg(feature = "controller")]
+        if table
+            .borrow_mut()
+            .set_root_cluster(&crate::controller::update::CLUSTER, controller.is_active())
         {
             im.notify_endpoint_changed(ROOT_ENDPOINT_ID);
             if let Err(error) = im.bump_configuration_version() {

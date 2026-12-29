@@ -69,6 +69,8 @@ pub struct RsMatterEngine {
     host_clock: ReadClock,
     #[cfg(test)]
     floods: Option<crate::flood::Floods>,
+    #[cfg(all(test, feature = "controller"))]
+    requestor: Option<Arc<crate::controller::update_device::Script>>,
     #[cfg(feature = "controller")]
     controller_subscriptions: usize,
     #[cfg(feature = "controller")]
@@ -114,6 +116,8 @@ impl RsMatterEngine {
             host_clock: system_clock(),
             #[cfg(test)]
             floods: None,
+            #[cfg(all(test, feature = "controller"))]
+            requestor: None,
             #[cfg(feature = "controller")]
             controller_subscriptions: crate::controller::DEFAULT_CONTROLLER_SUBSCRIPTIONS,
             #[cfg(feature = "controller")]
@@ -271,6 +275,17 @@ impl RsMatterEngine {
         self
     }
 
+    /// Makes the node a device that takes firmware updates, with what `script` says it does
+    /// with one. For the in-process tests of the controller's updates.
+    #[cfg(all(test, feature = "controller"))]
+    pub(crate) fn with_requestor(
+        mut self,
+        script: Arc<crate::controller::update_device::Script>,
+    ) -> Self {
+        self.requestor = Some(script);
+        self
+    }
+
     /// Lets the test keep the node's sockets from running empty.
     #[cfg(test)]
     pub(crate) fn with_floods(mut self, floods: crate::flood::Floods) -> Self {
@@ -423,6 +438,8 @@ impl Engine for RsMatterEngine {
                     host_clock: Arc::clone(&self.host_clock),
                     #[cfg(test)]
                     floods: self.floods.clone(),
+                    #[cfg(all(test, feature = "controller"))]
+                    requestor: self.requestor.clone(),
                     #[cfg(feature = "controller")]
                     busy_retry: self.busy_retry,
                     #[cfg(feature = "ble-transport")]

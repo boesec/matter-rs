@@ -9,7 +9,7 @@
 
 use std::cell::RefCell;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::thread::{self, JoinHandle};
@@ -21,14 +21,15 @@ use matter_rs_engine::contract::controller::join_group_over_the_wire;
 use matter_rs_engine::contract::controller::{BluetoothLight, BluetoothUnderTest, LightNetwork};
 use matter_rs_engine::contract::controller::{
     ControllerFixture, ControllerUnderTest, DeviceUnderControl, NodeUnderController, OtherAdmin,
+    UpdatableLight, UpdateBehaviour, UpdatesUnderTest,
 };
 use matter_rs_engine::contract::{block_on_within, clean_up_within, drop_within};
 use matter_rs_engine::testing::{block_on, block_on_unbounded};
 use matter_rs_engine::{
     Attestation, AttestationFindingKind, AttestationPolicy, AttributeId, ClusterDescription,
     ClusterId, CommandId, CommandPath, CommissionableFilter, CommissioningState, CommissioningStep,
-    ConcreteAttributePath, ControllerEngine, ControllerEvent, ControllerRunning, DeviceType,
-    DeviceTypeId, EndpointDescription, EndpointId, Engine, Error, Event, FabricIndex,
+    ConcreteAttributePath, ControllerEngine, ControllerEvent, ControllerRunning, DeviceFirmware,
+    DeviceType, DeviceTypeId, EndpointDescription, EndpointId, Engine, Error, Event, FabricIndex,
     MemoryStorage, NetworkConfig, NodeId, NodeIdentity, NodeRole, PairingTarget, ProductId,
     Response, Running, Secret, Status, StopReason, Storage, Value, VendorId, Window,
 };
@@ -203,6 +204,8 @@ struct LightState {
     attestation: Attestation,
     storage: Arc<dyn Storage>,
     on: AtomicBool,
+    /// The software version the light runs: that of its identity until an update is applied.
+    software_version: AtomicU32,
     node: Mutex<Option<Arc<dyn Running>>>,
     /// The Matter port the light starts on: 0 for one the system picks.
     port: AtomicU16,
@@ -362,6 +365,32 @@ impl Light {
         )
     }
 
+    /// A light that takes firmware updates and does with them what `script` says.
+    pub(crate) fn taking_updates(script: Arc<crate::controller::update_device::Script>) -> Self {
+        Self::built_on(
+            RsMatterEngine::new().with_requestor(script),
+            identity("light"),
+            Arc::new(MemoryStorage::new()),
+            false,
+        )
+    }
+
+    /// What the light says it is and runs.
+    pub(crate) fn firmware(&self) -> DeviceFirmware {
+        DeviceFirmware {
+            vendor_id: self.state.identity.vendor_id,
+            product_id: self.state.identity.product_id,
+            software_version: self.state.software_version.load(Ordering::SeqCst),
+        }
+    }
+
+    /// Starts the stopped light again as a device does that applied an image: with the
+    /// software version `version`.
+    pub(crate) fn start_with_version(&self, version: u32) {
+        self.state.software_version.store(version, Ordering::SeqCst);
+        self.start();
+    }
+
     /// What the light is to a commissioner.
     #[cfg(feature = "ble-advertise")]
     pub(crate) fn identity(&self) -> &NodeIdentity {
@@ -419,6 +448,7 @@ impl Light {
         let light = Self {
             state: Arc::new(LightState {
                 engine: FixtureEngine::new(engine),
+                software_version: AtomicU32::new(identity.software_version),
                 identity,
                 attestation,
                 storage,
@@ -462,9 +492,14 @@ impl Light {
 
     fn try_start_adding(&self, add_others: impl FnOnce(&dyn Running)) -> Result<(), Error> {
         let state = &self.state;
+        let software_version = state.software_version.load(Ordering::SeqCst);
         let node = block_on_within(
             state.engine.start(
-                state.identity.clone(),
+                NodeIdentity {
+                    software_version,
+                    software_version_string: format!("0.0.{}", software_version - 1),
+                    ..state.identity.clone()
+                },
                 NetworkConfig {
                     port: state.port.load(Ordering::SeqCst),
                     ..network()
@@ -937,6 +972,102 @@ impl ControllerFixture for Fixture {
     #[cfg(feature = "ble-transport")]
     fn bluetooth(&self) -> Option<Box<dyn BluetoothUnderTest + '_>> {
         Some(Box::new(FakeBluetooth { air: &self.air }))
+    }
+
+    fn updates(&self) -> Option<Box<dyn UpdatesUnderTest + '_>> {
+        Some(Box::new(UpdatingLights))
+    }
+}
+
+/// The lights of a fixture that take firmware updates.
+struct UpdatingLights;
+
+impl UpdatesUnderTest for UpdatingLights {
+    fn light(&self, behaviour: UpdateBehaviour) -> Box<dyn UpdatableLight> {
+        Box::new(UpdatingLight::new(behaviour))
+    }
+}
+
+/// A light that takes firmware updates with rs-matter's OTA requestor, and its firmware: the
+/// part of a device that restarts it once an image is applied.
+pub(crate) struct UpdatingLight {
+    light: Arc<Light>,
+    script: Arc<crate::controller::update_device::Script>,
+    gone: Arc<AtomicBool>,
+    firmware: Option<JoinHandle<()>>,
+}
+
+impl UpdatingLight {
+    pub(crate) fn new(behaviour: UpdateBehaviour) -> Self {
+        use crate::controller::update_device::{Restart, Script};
+
+        let script = Script::new(behaviour);
+        let light = Arc::new(Light::taking_updates(Arc::clone(&script)));
+        let gone = Arc::new(AtomicBool::new(false));
+        let firmware = {
+            let (light, script, gone) =
+                (Arc::clone(&light), Arc::clone(&script), Arc::clone(&gone));
+            thread::Builder::new()
+                .name(String::from("firmware"))
+                .spawn(move || {
+                    while !gone.load(Ordering::SeqCst) {
+                        let Some(restart) = script.next_restart(Duration::from_millis(50)) else {
+                            continue;
+                        };
+                        light.stop_cleanly();
+                        match restart {
+                            Restart::With(version) => light.start_with_version(version),
+                            Restart::Same => light.start_again(),
+                            Restart::Never => {}
+                        }
+                    }
+                })
+                .expect("the light's firmware thread starts")
+        };
+        Self {
+            light,
+            script,
+            gone,
+            firmware: Some(firmware),
+        }
+    }
+
+    /// The light itself.
+    pub(crate) fn light(&self) -> &Light {
+        &self.light
+    }
+
+    /// How many bytes of an image the light fetched in all.
+    pub(crate) fn fetched(&self) -> u64 {
+        self.script.fetched()
+    }
+
+    /// The light asks the controller's node for an update: what it is told.
+    pub(crate) fn question(&self) -> crate::controller::update_device::Answer {
+        self.script.question(NODE_TIMEOUT)
+    }
+}
+
+impl Drop for UpdatingLight {
+    fn drop(&mut self) {
+        self.gone.store(true, Ordering::SeqCst);
+        if let Some(firmware) = self.firmware.take() {
+            let _ = firmware.join();
+        }
+    }
+}
+
+impl UpdatableLight for UpdatingLight {
+    fn device(&self) -> &dyn DeviceUnderControl {
+        &*self.light
+    }
+
+    fn firmware(&self) -> DeviceFirmware {
+        self.light.firmware()
+    }
+
+    fn asks_for_update(&self) -> Option<u32> {
+        self.script.ask(NODE_TIMEOUT)
     }
 }
 

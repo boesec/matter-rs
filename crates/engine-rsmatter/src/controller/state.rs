@@ -53,7 +53,7 @@ use std::time::Duration;
 use embassy_time::{Instant, Timer};
 use matter_rs_engine::{
     AttestationTrust, ControllerEvent, ControllerFabricInfo, ControllerIdentity, Error, NodeId,
-    StopReason, Storage, SubscriptionId, SubscriptionLossCause,
+    StopReason, Storage, SubscriptionId, SubscriptionLossCause, UpdateStep,
 };
 #[cfg(not(feature = "ble-transport"))]
 use matter_rs_engine::{BluetoothFault, BluetoothState};
@@ -73,6 +73,7 @@ use super::fabric::{self, Authority, is_operational_node_id};
 use super::gate::{Gate, NodeGate};
 use super::interact::{Gathered, LIVENESS_ALLOWANCE, Link, Primed, report_event};
 use super::signal::{Notice, Signal};
+use super::update::{self, Updates};
 use super::{
     ABSENT_SLOTS, Command, ControllerOptions, ControllerShared, EXCHANGE_SLOTS, LOOKUP_PATIENCE,
     MAX_ABSENT_NODES, MAX_PATHS_PER_REQUEST, NODE_SLOTS, SETUP_SLOTS, SUBSCRIBE_SLOTS,
@@ -212,6 +213,9 @@ pub(crate) struct Controller {
     /// fabric table got room after an attempt that found it full.
     restore: Notice,
     recovery: RefCell<Recovery>,
+    /// The firmware update in progress, which the node's provider cluster and its
+    /// transfers answer from.
+    pub(crate) updates: Rc<Updates>,
 }
 
 /// A commissioning in progress, waiting for its turn included: taken off the controller's
@@ -265,7 +269,14 @@ impl Controller {
             busy_retry: BusyRetry::default(),
             restore: Notice::new(),
             recovery: RefCell::new(Recovery::default()),
+            updates: Rc::new(Updates::new()),
         }
+    }
+
+    /// Makes the controller keep its update where the node's provider cluster looks.
+    pub(crate) fn with_updates(mut self, updates: Rc<Updates>) -> Self {
+        self.updates = updates;
+        self
     }
 
     /// Sets how a commissioning comes back to a device that is busy.
@@ -382,6 +393,8 @@ impl Controller {
         for cancel in active.commissionings.values() {
             cancel.raise();
         }
+        // So does an update, and its device reaches the provider over the fabric.
+        self.updates.interrupt();
         active.shared.push_event(ControllerEvent::FabricLost);
         self.restore.notify();
     }
@@ -491,6 +504,14 @@ impl Controller {
         if let Some(active) = &*self.active.borrow() {
             active.shared.push_event(event);
         }
+    }
+
+    /// What the controller is on its fabric, while it is started.
+    pub(crate) fn fabric_info(&self) -> Option<ControllerFabricInfo> {
+        self.active
+            .borrow()
+            .as_ref()
+            .map(|active| active.info.clone())
     }
 
     /// The compressed fabric id of the controller's fabric and the controller's node id in
@@ -608,6 +629,8 @@ impl Controller {
         };
         // Hidden before anything looks at the fabric table again.
         self.fabric.set(Some(index));
+        // No device is let in to the provider before an update of this controller.
+        update::revoke(matter, index);
         {
             // What the controller before this one went through says nothing about this one.
             let mut recovery = self.recovery.borrow_mut();
@@ -914,6 +937,17 @@ impl Controller {
         drop(slot);
         drop(of_node);
         reply.complete(result);
+    }
+
+    /// Runs `work` with `node` when its turn comes, as [`interact`](Self::interact) does,
+    /// for a task that has more than one thing to ask and answers its product itself.
+    pub(crate) async fn in_turn<T>(&self, node: NodeId, work: impl Future<Output = T>) -> T {
+        let of_node = self.per_node.acquire(node.raw()).await;
+        let slot = self.exchanges.acquire().await;
+        let result = slot.run(work).await;
+        drop(slot);
+        drop(of_node);
+        result
     }
 
     /// Runs a commissioning or a discovery when its turn comes and completes `reply` with
@@ -1562,6 +1596,37 @@ where
                 }),
             }
         }
+        Command::Update {
+            node,
+            request,
+            reply,
+        } => {
+            // The fabric first: without it no device is reached, and none gets in.
+            let begun = controller
+                .fabric_index()
+                .and_then(|_| controller.updates.begin(node));
+            match begun {
+                Err(error) => reply.complete(Err(error)),
+                Ok(begun) => {
+                    controller.emit(ControllerEvent::UpdateStep {
+                        node,
+                        step: UpdateStep::Checking,
+                    });
+                    ctx.tasks.spawn(0, async move {
+                        // Dropped with the task, however it ends: the update is over then.
+                        let ticket = update::Ticket::new(link, begun, node);
+                        let work = update::run(&ticket, &request);
+                        // An update nobody waits for any more is given up.
+                        let ended = select(reply.abandoned(), work).await;
+                        drop(ticket);
+                        if let Either::Second(ended) = ended {
+                            reply.complete(ended);
+                        }
+                    });
+                }
+            }
+        }
+        Command::CancelUpdate(node, reply) => reply.complete(controller.updates.cancel(node)),
         Command::Stop(reply) => controller.begin_stop(reply),
     }
 }

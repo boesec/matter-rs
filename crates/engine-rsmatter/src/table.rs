@@ -168,6 +168,31 @@ fn root_clusters_on_wifi(ethernet: &'static [Cluster<'static>]) -> &'static [Clu
     })
 }
 
+/// `base` with `extra` behind it, for a root endpoint that serves one cluster more than its
+/// kind of node has. Built once for each pair and kept, as the lists themselves are.
+#[cfg(feature = "controller")]
+fn root_clusters_with(
+    base: &'static [Cluster<'static>],
+    extra: &[Cluster<'static>],
+) -> &'static [Cluster<'static>] {
+    /// The lists that were built, by the list they extend and the ids they add.
+    type Built = BTreeMap<(usize, Vec<u32>), &'static [Cluster<'static>]>;
+    static BUILT: Mutex<Built> = Mutex::new(BTreeMap::new());
+
+    if extra.is_empty() {
+        return base;
+    }
+    let key = (
+        base.as_ptr() as usize,
+        extra.iter().map(|cluster| cluster.id).collect(),
+    );
+    let mut built = BUILT.lock().unwrap_or_else(PoisonError::into_inner);
+    built.entry(key).or_insert_with(|| {
+        let clusters: Vec<Cluster<'static>> = base.iter().chain(extra).cloned().collect();
+        clusters.leak()
+    })
+}
+
 /// The device types of the aggregator endpoint.
 const AGGREGATOR_DEVICE_TYPES: &[DeviceType] = &[DEV_TYPE_AGGREGATOR];
 
@@ -429,6 +454,12 @@ pub(crate) struct Table {
     /// The clusters of the root endpoint while the node is one on Ethernet.
     #[cfg(feature = "host-wifi")]
     root_on_ethernet: &'static [Cluster<'static>],
+    /// The clusters of the root endpoint for its kind of node, without the further ones.
+    #[cfg(feature = "controller")]
+    root_base: &'static [Cluster<'static>],
+    /// The further clusters the root endpoint serves at the moment, by their ids.
+    #[cfg(feature = "controller")]
+    root_extra: Vec<Cluster<'static>>,
 }
 
 fn new_dataver() -> Dataver {
@@ -456,17 +487,20 @@ impl Table {
             shapes: ShapeCache::default(),
             #[cfg(feature = "host-wifi")]
             root_on_ethernet: ROOT.clusters,
+            #[cfg(feature = "controller")]
+            root_base: ROOT.clusters,
+            #[cfg(feature = "controller")]
+            root_extra: Vec::new(),
         }
     }
 
-    /// Makes the root endpoint that of a node on Wi-Fi, or of a node on Ethernet again.
-    /// Returns whether that changed it.
-    #[cfg(feature = "host-wifi")]
-    pub(crate) fn set_on_wifi(&mut self, wifi: bool) -> bool {
-        let clusters = if wifi {
-            root_clusters_on_wifi(self.root_on_ethernet)
-        } else {
-            self.root_on_ethernet
+    /// Gives the root endpoint the clusters of its kind of node, `clusters`, and the
+    /// further ones it serves. Returns whether that changed it.
+    fn set_root_clusters(&mut self, clusters: &'static [Cluster<'static>]) -> bool {
+        #[cfg(feature = "controller")]
+        let clusters = {
+            self.root_base = clusters;
+            root_clusters_with(clusters, &self.root_extra)
         };
         let Some(root) = self
             .endpoints
@@ -480,20 +514,48 @@ impl Table {
         changed
     }
 
+    /// Makes the root endpoint serve `cluster` beside the clusters of its kind of node, or
+    /// no longer. Returns whether that changed it.
+    #[cfg(feature = "controller")]
+    pub(crate) fn set_root_cluster(&mut self, cluster: &Cluster<'static>, served: bool) -> bool {
+        let at = self
+            .root_extra
+            .iter()
+            .position(|extra| extra.id == cluster.id);
+        match (at, served) {
+            (Some(_), true) | (None, false) => return false,
+            (Some(at), false) => {
+                self.root_extra.remove(at);
+            }
+            (None, true) => {
+                self.root_extra.push(cluster.clone());
+                self.root_extra.sort_by_key(|extra| extra.id);
+            }
+        }
+        self.set_root_clusters(self.root_base)
+    }
+
+    /// Makes the root endpoint that of a node on Wi-Fi, or of a node on Ethernet again.
+    /// Returns whether that changed it.
+    #[cfg(feature = "host-wifi")]
+    pub(crate) fn set_on_wifi(&mut self, wifi: bool) -> bool {
+        let clusters = if wifi {
+            root_clusters_on_wifi(self.root_on_ethernet)
+        } else {
+            self.root_on_ethernet
+        };
+        self.set_root_clusters(clusters)
+    }
+
     /// The table with these attributes of Basic Information left out of the root endpoint's
     /// metadata: a client finds them neither in `AttributeList` nor by reading them.
     pub(crate) fn leaving_out(mut self, attributes: &[AttributeId]) -> Self {
-        if let Some(root) = self
-            .endpoints
-            .iter_mut()
-            .find(|endpoint| endpoint.id == ROOT.id)
+        let clusters = root_clusters_without(attributes);
+        #[cfg(feature = "host-wifi")]
         {
-            root.clusters = root_clusters_without(attributes);
-            #[cfg(feature = "host-wifi")]
-            {
-                self.root_on_ethernet = root.clusters;
-            }
+            self.root_on_ethernet = clusters;
         }
+        self.set_root_clusters(clusters);
         self
     }
 
