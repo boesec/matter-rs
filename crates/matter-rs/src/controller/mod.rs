@@ -1649,8 +1649,8 @@ pub(crate) struct Host {
 
 impl Host {
     /// Starts the actor as [`start_with`](Self::start_with) does, with a picture of the
-    /// nodes nobody reads.
-    #[cfg(test)]
+    /// nodes nobody reads. Only the tests of the control socket use it, which is on Unix only.
+    #[cfg(all(test, unix))]
     pub(crate) fn start(
         controller: Arc<dyn ControllerRunning>,
         fabric: Option<ControllerFabricInfo>,

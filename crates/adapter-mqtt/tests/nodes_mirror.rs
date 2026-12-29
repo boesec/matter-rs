@@ -1338,9 +1338,7 @@ async fn the_firmware_of_a_node_is_shown_and_an_update_started_by_its_version() 
 
     // A device that takes no updates any more has no such item.
     hub.update(HALL, None);
-    let gone = watcher
-        .expect_where("the deletion", |message| is_deletion(message))
-        .await;
+    let gone = watcher.expect_where("the deletion", is_deletion).await;
     assert_eq!(gone.topic, "fw/status/nodes/hall/update");
     harness.shutdown().await;
 }
