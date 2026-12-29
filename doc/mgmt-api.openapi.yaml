@@ -1130,6 +1130,223 @@ paths:
           $ref: "#/components/responses/ControllerUnavailable"
         "504":
           $ref: "#/components/responses/NodeUnreachable"
+  /api/v1/controller/updates:
+    get:
+      operationId: listFirmwareUpdates
+      summary: The firmware updates of the nodes.
+      description: |
+        For every node: the version its device runs, the update that was found for it and
+        where, the update in progress and how the last one ended. With it, what the ledger
+        and the folder of update files gave. The folder is read for this answer; the ledger
+        is not asked (that is `POST /api/v1/controller/updates/check`, and the service does
+        it by itself at start and once per `controller.updates.refresh`).
+
+        `no-information` is not `up-to-date`: a product without an entry in the ledger, or a
+        ledger that is not asked, says nothing about whether the device is current.
+
+        Always needs the token.
+      responses:
+        "200":
+          description: The updates.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FirmwareUpdates"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/NotControllerMode"
+        "503":
+          $ref: "#/components/responses/ControllerUnavailable"
+  /api/v1/controller/updates/check:
+    post:
+      operationId: checkFirmwareUpdates
+      summary: Asks the ledger and reads the folder of update files now.
+      description: |
+        For the node the body names, or for every node. Asks the configured ledgers for the
+        software versions of the nodes' products and reads the folder. Nothing is downloaded
+        and nothing is installed. A ledger that cannot be asked is no failure of this
+        request: the answer shows what was known before, with the failure in `checked.error`
+        and `ledger.last_check.error`. With `controller.updates.check` off, no ledger is
+        asked.
+
+        Always needs the token.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                node:
+                  description: The node to check; every node without it.
+                  type: integer
+      responses:
+        "200":
+          description: The update of the node that was named, or the updates of every node.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/NodeFirmwareUpdate"
+                  - $ref: "#/components/schemas/FirmwareUpdates"
+        "400":
+          $ref: "#/components/responses/ControllerInvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/UnknownNode"
+        "409":
+          $ref: "#/components/responses/NotControllerMode"
+        "413":
+          $ref: "#/components/responses/BodyTooLarge"
+        "503":
+          $ref: "#/components/responses/ControllerUnavailable"
+        "504":
+          description: |
+            `timeout`: the ledgers did not answer within two minutes. What was learned until
+            then is kept.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/controller/nodes/{node}/update:
+    get:
+      operationId: getNodeFirmwareUpdate
+      summary: The firmware update of one node.
+      description: |
+        What the device runs, what was found, the update in progress with its step and its
+        progress, and how the last update ended. Poll this while an update is in progress.
+        Always needs the token.
+      parameters:
+        - $ref: "#/components/parameters/Node"
+      responses:
+        "200":
+          description: The update of the node.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NodeFirmwareUpdate"
+        "400":
+          $ref: "#/components/responses/ControllerInvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/UnknownNode"
+        "409":
+          $ref: "#/components/responses/NotControllerMode"
+        "503":
+          $ref: "#/components/responses/ControllerUnavailable"
+    post:
+      operationId: installNodeFirmwareUpdate
+      summary: Installs the update that was found for a node.
+      description: |
+        Installs one version on one node. The body names the version: that is the
+        confirmation, and it is refused unless it is the version `found` shows for the node
+        now. There is no request for "the newest" or for several nodes.
+
+        The answer comes when the update has begun. The file is then copied from the folder
+        or downloaded from the address the ledger states, checked against the size and the
+        digest of the ledger, and offered to the device; the update of the node shows the
+        step and how it ended. While the device applies the image it is unreachable for a
+        short time, and going back to the old version is usually not possible.
+
+        There is one update at a time. A further request is refused, not queued.
+
+        Always needs the token.
+      parameters:
+        - $ref: "#/components/parameters/Node"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [version]
+              properties:
+                version:
+                  description: The software version to install, as `found.version` shows it.
+                  type: integer
+                  minimum: 0
+                  maximum: 4294967295
+      responses:
+        "202":
+          description: The update has begun; the node with its update in progress.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NodeFirmwareUpdate"
+        "400":
+          $ref: "#/components/responses/ControllerInvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/UnknownNode"
+        "409":
+          description: |
+            `update_not_found` (with `node` and `availability`): the version is not the
+            update found for the node, or none is found, or the device takes no updates.
+            `update_in_progress` (with `node` and `version` of the one in progress): there
+            is one update at a time. Nothing was begun. Or `not_controller_mode`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/BodyTooLarge"
+        "500":
+          description: |
+            `storage`: it could not be written down that an update is in progress. Nothing
+            was begun.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/ControllerUnavailable"
+    delete:
+      operationId: cancelNodeFirmwareUpdate
+      summary: Cancels the update of a node.
+      description: |
+        Ends the update in progress of the node: the download, or the transfer to the
+        device. Once the device was told to apply the image it cannot be taken back. The
+        answer is the node afterwards, with `last.end` `cancelled`. Always needs the token.
+      parameters:
+        - $ref: "#/components/parameters/Node"
+      responses:
+        "200":
+          description: The node after the cancellation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NodeFirmwareUpdate"
+        "400":
+          $ref: "#/components/responses/ControllerInvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/UnknownNode"
+        "409":
+          description: |
+            `no_update` (with `node`): no update of the node is in progress.
+            `update_not_cancellable` (with `node`): the device was told to apply the image
+            already. Or `not_controller_mode`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/ControllerUnavailable"
   /api/v1/controller/discover:
     post:
       operationId: discoverCommissionable
@@ -3391,6 +3608,225 @@ components:
           description: The warnings about the configuration with the written devices file.
           items:
             $ref: "#/components/schemas/Diagnostic"
+    NodeFirmwareUpdate:
+      description: |
+        The firmware of one node: one state for every interface. Members that are not known
+        are null; none is replaced by a default.
+      type: object
+      required: [node, installed, availability]
+      properties:
+        node:
+          type: integer
+        label:
+          type: [string, "null"]
+        state:
+          description: The state of the node, as the list of nodes shows it.
+          type: [string, "null"]
+        vendor_id:
+          type: [integer, "null"]
+        product_id:
+          type: [integer, "null"]
+        installed:
+          description: What the device runs, as it reports it.
+          type: object
+          properties:
+            version:
+              type: [integer, "null"]
+            version_string:
+              type: [string, "null"]
+        updatable:
+          description: |
+            Whether the device has the OTA requestor cluster. Null while its structure is
+            not known.
+          type: [boolean, "null"]
+        availability:
+          description: |
+            `available`: `found` can be installed. `up-to-date`: the ledger lists the
+            product and nothing newer that is valid. `newer-without-file`: the ledger lists
+            a newer version that cannot be installed, see `newer`. `no-information`: the
+            ledger has no entry for the product or is not asked, and the folder has nothing
+            newer; this does not mean the device is current. `unknown`: the device has not
+            said what it runs, or the ledger was not asked yet. `not-supported`: the device
+            takes no updates over Matter.
+          type: string
+          enum: [available, up-to-date, newer-without-file, no-information, unknown, not-supported]
+        found:
+          description: The update that can be installed.
+          type: [object, "null"]
+          properties:
+            version:
+              type: integer
+            version_string:
+              type: [string, "null"]
+            source:
+              description: Where its file comes from. The folder wins for the same version.
+              type: string
+              enum: [ledger, folder]
+            ledger:
+              description: The name of the ledger, for `ledger`.
+              type: [string, "null"]
+            file:
+              description: The name of the file in the folder, for `folder`.
+              type: [string, "null"]
+            size:
+              description: The size of the file in bytes.
+              type: integer
+            release_notes:
+              description: The address of the vendor's release notes.
+              type: [string, "null"]
+        newer:
+          description: A newer version the ledger lists that cannot be installed, and why.
+          type: [object, "null"]
+          properties:
+            version:
+              type: integer
+            reason:
+              type: string
+        checked:
+          description: When the ledger was last asked for this product, and why it failed.
+          type: [object, "null"]
+          properties:
+            time:
+              description: Seconds since 1970.
+              type: integer
+            error:
+              type: [string, "null"]
+        known_since:
+          description: When the ledger last answered for this product, seconds since 1970.
+          type: [integer, "null"]
+        update:
+          description: The update in progress.
+          type: [object, "null"]
+          properties:
+            version:
+              type: integer
+            source:
+              type: string
+              enum: [ledger, folder]
+            step:
+              description: |
+                `downloading` or `copying` (the file comes into the service's folder),
+                `starting`, then the steps of the device: `checking`, `announcing`,
+                `waiting-for-query`, `offered`, `transferring`, `transferred`, `applying`.
+              type: string
+            started:
+              description: Seconds since 1970.
+              type: integer
+            cancellable:
+              type: boolean
+            download:
+              type: [object, "null"]
+              properties:
+                done:
+                  type: integer
+                size:
+                  type: integer
+            transfer:
+              type: [object, "null"]
+              properties:
+                done:
+                  type: integer
+                size:
+                  type: integer
+            waiting:
+              description: What the device says it is doing, when a step takes longer.
+              type: [string, "null"]
+        last:
+          description: |
+            How the last update of the node ended. Kept across restarts, until the node is
+            removed.
+          type: [object, "null"]
+          properties:
+            version:
+              type: integer
+            source:
+              type: string
+              enum: [ledger, folder]
+            from_version:
+              description: What the device ran when the update began.
+              type: [integer, "null"]
+            started:
+              type: integer
+            ended:
+              type: integer
+            end:
+              description: |
+                `updated`, or why not: `download-failed`, `file-refused`, `not-started`,
+                `image-refused`, `no-requestor`, `not-possible`, `device-busy`,
+                `device-refused`, `no-answer`, `transfer-broken`, `source-failed`,
+                `not-applied`, `cancelled`, or `interrupted` (the service stopped while the
+                update was in progress; `installed` shows what the device runs now). Further
+                names may follow.
+              type: string
+            message:
+              type: string
+            fault:
+              description: What is wrong with the image, for `image-refused`.
+              type: [string, "null"]
+            runs:
+              description: The version the device runs after an update it did not apply.
+              type: [integer, "null"]
+    FirmwareUpdates:
+      type: object
+      required: [nodes]
+      properties:
+        nodes:
+          type: array
+          items:
+            $ref: "#/components/schemas/NodeFirmwareUpdate"
+        in_progress:
+          description: The node whose update is in progress.
+          type: [integer, "null"]
+        ledger:
+          type: object
+          properties:
+            check:
+              description: Whether the ledgers are asked (`controller.updates.check`).
+              type: boolean
+            ledgers:
+              type: array
+              items:
+                type: string
+            refresh_s:
+              type: integer
+            last_check:
+              type: [object, "null"]
+              properties:
+                time:
+                  type: integer
+                error:
+                  type: [string, "null"]
+        folder:
+          description: The folder of update files, when one is configured.
+          type: [object, "null"]
+          properties:
+            path:
+              type: string
+            images:
+              description: How many update files it holds.
+              type: integer
+            problems:
+              description: The files that are left out, by name, with the reason.
+              type: array
+              items:
+                type: object
+                properties:
+                  file:
+                    type: string
+                  problem:
+                    type: string
+            error:
+              description: Why the folder cannot be read.
+              type: [string, "null"]
+        limits:
+          type: object
+          properties:
+            max_image_size:
+              description: Bytes.
+              type: integer
+            max_cache_size:
+              description: Bytes.
+              type: integer
     ControllerState:
       type: object
       required:

@@ -219,6 +219,38 @@ fn table() -> Vec<Entry> {
             Access::Token,
             axum::routing::delete(controller::remove_admin),
         ),
+        // Firmware updates. Asking the ledger reaches out to the internet and an installation
+        // changes a device for good, so all of it needs the token.
+        entry(
+            "/controller/updates",
+            Method::GET,
+            Access::Token,
+            get(controller::updates),
+        ),
+        entry(
+            "/controller/updates/check",
+            Method::POST,
+            Access::Token,
+            post(controller::check_updates),
+        ),
+        entry(
+            "/controller/nodes/{node}/update",
+            Method::GET,
+            Access::Token,
+            get(controller::update),
+        ),
+        entry(
+            "/controller/nodes/{node}/update",
+            Method::POST,
+            Access::Token,
+            post(controller::install_update),
+        ),
+        entry(
+            "/controller/nodes/{node}/update",
+            Method::DELETE,
+            Access::Token,
+            axum::routing::delete(controller::cancel_update),
+        ),
         entry(
             "/controller/discover",
             Method::POST,
@@ -1204,9 +1236,9 @@ mod tests {
         assert_eq!(
             routes.len(),
             if cfg!(feature = "ble-proxy") {
-                32
+                37
             } else if cfg!(feature = "controller") {
-                29
+                34
             } else {
                 14
             } + if cfg!(feature = "thread") { 6 } else { 0 }

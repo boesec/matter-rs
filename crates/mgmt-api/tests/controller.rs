@@ -140,6 +140,24 @@ fn controller_app(name: &str, with_token: bool) -> (Router, Asked) {
                 Ok(json!({"node": 2, "removed": true, "fabric": "removed"}))
             }
             "remove" => Ok(json!({"node": arguments["node"], "removed": false})),
+            "updates" => Ok(json!({"nodes": [{"node": 2, "availability": "available"}],
+                                   "in_progress": null})),
+            "update_check" => Ok(match arguments.get("node") {
+                Some(node) => json!({"node": node, "availability": "up-to-date"}),
+                None => json!({"nodes": [], "in_progress": null}),
+            }),
+            "update_status" if arguments["node"] == 9 => Err(failure("unknown_node")),
+            "update_status" => Ok(json!({"node": arguments["node"], "update": null})),
+            "update_install" if arguments["node"] == 3 => Err(failure("update_in_progress")),
+            "update_install" if arguments["version"] != 7 => Err(failure("update_not_found")),
+            "update_install" => Ok(json!({
+                "node": arguments["node"],
+                "update": {"version": arguments["version"], "step": "copying"},
+            })),
+            "update_cancel" if arguments["node"] == 3 => Err(failure("no_update")),
+            "update_cancel" if arguments["node"] == 4 => Err(failure("update_not_cancellable")),
+            "update_cancel" => Ok(json!({"node": arguments["node"], "update": null,
+                                         "last": {"end": "cancelled"}})),
             "window_open" if arguments["node"] == 3 => Err(failure("window_already_open")),
             "window_open" if arguments["node"] == 4 => Err(failure("node_unreachable")),
             "window_open" if arguments["node"] == 5 => Err(failure("device_refused")),
@@ -346,6 +364,11 @@ async fn everything_else_needs_the_token() {
         (Method::DELETE, "/api/v1/controller/nodes/2/window"),
         (Method::GET, "/api/v1/controller/nodes/2/admins"),
         (Method::DELETE, "/api/v1/controller/nodes/2/admins/2"),
+        (Method::GET, "/api/v1/controller/updates"),
+        (Method::POST, "/api/v1/controller/updates/check"),
+        (Method::GET, "/api/v1/controller/nodes/2/update"),
+        (Method::POST, "/api/v1/controller/nodes/2/update"),
+        (Method::DELETE, "/api/v1/controller/nodes/2/update"),
         (Method::POST, "/api/v1/controller/discover"),
         (Method::POST, "/api/v1/controller/commissioning"),
         (Method::GET, "/api/v1/controller/commissioning/7"),
@@ -670,6 +693,120 @@ async fn bluetooth_and_the_network_of_a_device_are_passed_on() {
         assert!(!record.contains(WIFI_PASSWORD), "{record}");
         assert!(!record.contains(WIFI_NAME), "{record}");
         assert!(!record.contains(PAIRING_CODE), "{record}");
+    }
+}
+
+#[tokio::test]
+async fn firmware_updates_are_listed_checked_installed_and_cancelled() {
+    let (app, asked) = controller_app("controller-updates", true);
+    let answer = get("/api/v1/controller/updates")
+        .authorized()
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    assert_eq!(answer.json()["nodes"][0]["availability"], "available");
+    assert_eq!(last(&asked), (String::from("updates"), json!({})));
+
+    // A check of every node, and of one.
+    let answer = call(Method::POST, "/api/v1/controller/updates/check")
+        .authorized()
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    assert_eq!(last(&asked), (String::from("update_check"), json!({})));
+    let answer = call(Method::POST, "/api/v1/controller/updates/check")
+        .authorized()
+        .body(r#"{"node": 2}"#)
+        .send(&app)
+        .await;
+    assert_eq!(answer.json()["availability"], "up-to-date");
+    assert_eq!(
+        last(&asked),
+        (String::from("update_check"), json!({"node": 2}))
+    );
+
+    let answer = get("/api/v1/controller/nodes/2/update")
+        .authorized()
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    assert_eq!(
+        last(&asked),
+        (String::from("update_status"), json!({"node": 2}))
+    );
+    let answer = get("/api/v1/controller/nodes/9/update")
+        .authorized()
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::NOT_FOUND);
+
+    // An installation names its version, and is answered when it has begun.
+    let answer = call(Method::POST, "/api/v1/controller/nodes/2/update")
+        .authorized()
+        .body(r#"{"version": 7, "node": 77}"#)
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::ACCEPTED, "{}", answer.text);
+    assert_eq!(answer.json()["update"]["version"], 7);
+    assert_eq!(
+        last(&asked),
+        (
+            String::from("update_install"),
+            json!({"node": 2, "version": 7})
+        ),
+        "the node of the path wins over one in the body"
+    );
+    for (node, body, code) in [
+        (2, r#"{"version": 8}"#, "update_not_found"),
+        (3, r#"{"version": 7}"#, "update_in_progress"),
+    ] {
+        let answer = call(
+            Method::POST,
+            &format!("/api/v1/controller/nodes/{node}/update"),
+        )
+        .authorized()
+        .body(body)
+        .send(&app)
+        .await;
+        assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.text);
+        assert_eq!(answer.json()["error"], code);
+    }
+    // What is no request does not reach the controller.
+    for (path, body) in [
+        ("/api/v1/controller/nodes/2/update", "[7]"),
+        ("/api/v1/controller/nodes/x/update", r#"{"version": 7}"#),
+        ("/api/v1/controller/updates/check", "2"),
+    ] {
+        let before = count(&asked);
+        let answer = call(Method::POST, path)
+            .authorized()
+            .body(body)
+            .send(&app)
+            .await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{path} {body}");
+        assert_eq!(count(&asked), before);
+    }
+
+    let answer = call(Method::DELETE, "/api/v1/controller/nodes/2/update")
+        .authorized()
+        .send(&app)
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    assert_eq!(answer.json()["last"]["end"], "cancelled");
+    assert_eq!(
+        last(&asked),
+        (String::from("update_cancel"), json!({"node": 2}))
+    );
+    for (node, code) in [(3, "no_update"), (4, "update_not_cancellable")] {
+        let answer = call(
+            Method::DELETE,
+            &format!("/api/v1/controller/nodes/{node}/update"),
+        )
+        .authorized()
+        .send(&app)
+        .await;
+        assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.text);
+        assert_eq!(answer.json()["error"], code);
     }
 }
 
