@@ -200,6 +200,8 @@ mod status;
 mod storage;
 #[cfg(feature = "testing")]
 pub mod testing;
+#[cfg(feature = "controller")]
+pub mod update;
 mod value;
 
 pub use bluetooth::{BluetoothAdvertising, BluetoothFault};
@@ -244,4 +246,11 @@ pub use status::Status;
 #[cfg(feature = "std")]
 pub use storage::{DirectoryStorage, MemoryStorage};
 pub use storage::{Storage, StorageError};
+#[cfg(all(feature = "controller", feature = "std"))]
+pub use update::FileImage;
+#[cfg(feature = "controller")]
+pub use update::{
+    DeviceFirmware, DigestAlgorithm, ImageDigest, ImageFault, ImageHeader, ImageReadError,
+    ImageSource, RequestorState, UpdateEnd, UpdateRequest, UpdateStep, UpdateTiming,
+};
 pub use value::{Kind, Value, ValueError};

@@ -24,7 +24,7 @@ use crate::storage::StorageError;
 /// instead of re-exporting it.
 ///
 /// The variants of the controller contract (from `InvalidRequest` to
-/// `NetworkUnavailable`) exist with the feature `controller` only.
+/// `UpdateNotCancellable`) exist with the feature `controller` only.
 ///
 /// The variants grow with the facade. New variants are not a breaking change for callers because
 /// the enum is non-exhaustive. Messages never contain attribute values or secrets, only ids.
@@ -238,6 +238,18 @@ pub enum Error {
     #[cfg(feature = "controller")]
     #[error("the node has no network that reaches a group")]
     NetworkUnavailable,
+    /// An update is in progress already, of this node: the engine gives one at a time.
+    #[cfg(feature = "controller")]
+    #[error("an update of node {0} is in progress")]
+    UpdateInProgress(NodeId),
+    /// No update of this node is in progress.
+    #[cfg(feature = "controller")]
+    #[error("no update of node {0} is in progress")]
+    NoUpdate(NodeId),
+    /// The node was told to apply its update already; that cannot be taken back.
+    #[cfg(feature = "controller")]
+    #[error("node {0} is applying its update already")]
+    UpdateNotCancellable(NodeId),
     /// The storage failed.
     #[error("storage error")]
     Storage(#[from] StorageError),

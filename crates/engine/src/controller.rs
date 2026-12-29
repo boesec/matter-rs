@@ -132,6 +132,15 @@
 //!   is the product's part, done with [`ControllerRunning::invoke`] and
 //!   [`ControllerRunning::write`] on the devices' Group Key Management, Groups and Access
 //!   Control clusters.
+//! - **A device is updated on request, one node and one version at a time.**
+//!   [`ControllerRunning::update`] offers one image to one node of the controller's fabric,
+//!   after it has checked the image against what the device reports about itself, and
+//!   follows the device until it runs the new version or the update has ended in another
+//!   way; every end has a name ([`UpdateEnd`]). Nobody else is offered anything, and the
+//!   access the device needs on the controller's node ends with the update. The image is
+//!   read in pieces from an [`ImageSource`] and never held in memory. The rules of an
+//!   update, and which check is whose, are in the [`update`](crate::update) module. An
+//!   engine that gives no updates answers [`Error::Unsupported`].
 //! - **The controller names only its own fabric.**
 //!   [`ControllerRunning::update_fabric_label`] sets the label the node keeps for the
 //!   controller's fabric, which other administrators see; a node that refuses it keeps the
@@ -154,6 +163,10 @@ use crate::id::{
 };
 use crate::secret::Secret;
 use crate::status::Status;
+pub use crate::update::{
+    DeviceFirmware, DigestAlgorithm, ImageDigest, ImageFault, ImageHeader, ImageReadError,
+    ImageSource, RequestorState, UpdateEnd, UpdateRequest, UpdateStep, UpdateTiming,
+};
 use crate::value::Value;
 
 /// A Matter engine that can start a controller on the node it runs.
@@ -475,6 +488,61 @@ pub trait ControllerRunning: Send + Sync {
         Box::pin(async {
             Err(Error::Unsupported {
                 operation: "commands for groups",
+            })
+        })
+    }
+
+    /// Updates the firmware of `node` to the version and with the image of `request`, and
+    /// resolves when the update has ended, with how it ended.
+    ///
+    /// The engine reads what the device runs, checks the image against it (see the
+    /// [`update`](crate::update) module for every check), tells the device that this node
+    /// has an update for it, offers the image to that device alone, serves its download and
+    /// waits for the device to come back with the new version. The steps are reported as
+    /// [`ControllerEvent::UpdateStep`] and the transfer as
+    /// [`ControllerEvent::UpdateProgress`], all queued before the call resolves. An update
+    /// takes as long as the device takes: minutes, with a device that asks its user, more.
+    ///
+    /// The default is an engine that gives no updates.
+    ///
+    /// # Errors
+    ///
+    /// Only what keeps an update from beginning is an error; everything after that is an
+    /// [`UpdateEnd`]. [`Error::Unsupported`] by an engine that gives no updates,
+    /// [`Error::UpdateInProgress`] while another update is in progress,
+    /// [`Error::FabricMissing`] while the controller's fabric is missing on its node,
+    /// [`Error::NotRunning`] after `stop`.
+    fn update(
+        &self,
+        node: NodeId,
+        request: UpdateRequest,
+    ) -> BoxFuture<'_, Result<UpdateEnd, Error>> {
+        let _ = (node, request);
+        Box::pin(async {
+            Err(Error::Unsupported {
+                operation: "firmware updates",
+            })
+        })
+    }
+
+    /// Cancels the update of `node`: it ends as [`UpdateEnd::Cancelled`], the device is
+    /// offered nothing any more and a transfer in progress is broken off. Resolves as soon
+    /// as the update was told; [`update`](ControllerRunning::update) resolves when it has
+    /// ended.
+    ///
+    /// The default is an engine that gives no updates.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] by an engine that gives no updates, [`Error::NoUpdate`] when
+    /// no update of that node is in progress, [`Error::UpdateNotCancellable`] once the
+    /// device was told to apply the image ([`UpdateStep::Applying`]), [`Error::NotRunning`]
+    /// after `stop`.
+    fn cancel_update(&self, node: NodeId) -> BoxFuture<'_, Result<(), Error>> {
+        let _ = node;
+        Box::pin(async {
+            Err(Error::Unsupported {
+                operation: "firmware updates",
             })
         })
     }
@@ -1752,6 +1820,34 @@ pub enum ControllerEvent {
     NodeAnnounced {
         /// The node.
         node: NodeId,
+    },
+    /// The update of `node` reached a step ([`ControllerRunning::update`]). Each step at
+    /// most once, in ascending order.
+    UpdateStep {
+        /// The node that is updated.
+        node: NodeId,
+        /// The step that begins.
+        step: UpdateStep,
+    },
+    /// How much of the image `node` has been sent. Sent while the device fetches the image,
+    /// when another hundredth of it is through, and once at its end.
+    UpdateProgress {
+        /// The node that is updated.
+        node: NodeId,
+        /// How many bytes of the file the device has been sent.
+        sent: u64,
+        /// The size of the file.
+        size: u64,
+    },
+    /// `node` did not go on with its update in time and says that it is still at it: the
+    /// engine waits once more ([`UpdateTiming::extensions`]).
+    UpdateDelayed {
+        /// The node that is updated.
+        node: NodeId,
+        /// The step the update is in.
+        step: UpdateStep,
+        /// What the device says about its update.
+        state: RequestorState,
     },
     /// The controller's fabric is gone from the fabric table of its node: an administrator of
     /// another fabric of the node removed it. Every subscription has ended, each established
